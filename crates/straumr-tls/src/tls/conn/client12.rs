@@ -53,8 +53,9 @@ use crate::tls::codec::handshake12::{
     signed_message,
 };
 use crate::tls::codec::{
-    CipherSuite, ClientHello, ExtensionType, NamedGroup, Random, ReadCursor, ServerHello,
-    SignatureScheme, cert_type, hs_type, read_handshake, with_len_u16, with_len_u24,
+    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
+    Random, ReadCursor, ServerHello, SignatureScheme, cert_type, hs_type, read_handshake,
+    with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::HashAlg;
 use crate::tls::crypto::aead12::RecordCrypter12;
@@ -69,7 +70,7 @@ use crate::tls::crypto::sign::{is_tls12_signature_scheme, key_fits_ecdhe_ecdsa};
 use crate::tls::crypto::{AeadAlg, Transcript, verify_signature_tls12};
 use crate::tls::keylog::KeyLog;
 use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls_verified, verify_hostname};
-use crate::tls::{AlertDescription, ContentType, Error, ProtocolVersion};
+use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use crate::x509::{AnyPublicKey, Certificate, Time};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -1390,7 +1391,7 @@ impl ClientConnection12 {
     /// Queues a fatal alert with `description` and closes the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
-        drop(self.rec.emit_alert(&[2u8, description.as_u8()])); // level = fatal
+        drop(self.rec.emit_alert(Alert::fatal(description)));
         self.close();
     }
 
@@ -1433,10 +1434,6 @@ impl Engine12 for ClientConnection12 {
         ClientConnection12::handle_handshake(self, msg)
     }
 
-    fn alert_for(error: &Error) -> AlertDescription {
-        alert_for(error)
-    }
-
     fn close(&mut self) {
         ClientConnection12::close(self);
     }
@@ -1464,8 +1461,8 @@ impl ClientConnection12 {
             // stream of them cannot make us queue an unbounded backlog.
             if !self.hello_request_warned {
                 self.hello_request_warned = true;
-                let alert = [1u8, AlertDescription::NoRenegotiation.as_u8()]; // level = warning
-                self.rec.emit_alert(&alert)?;
+                self.rec
+                    .emit_alert(Alert::warning(AlertDescription::NoRenegotiation))?;
             }
             return Ok(());
         }
@@ -1799,7 +1796,7 @@ impl ClientConnection12 {
             )?;
             (alloc::vec![spki], key)
         } else {
-            let chain = parse_certificate_list_12(body)?;
+            let chain = CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain();
             if chain.is_empty() {
                 return Err(Error::BadCertificate);
             }
@@ -2378,62 +2375,12 @@ pub(crate) const GROUPS_12: [NamedGroup; 3] = [
     NamedGroup::SECP384R1,
 ];
 
-/// Parses a TLS 1.2 `Certificate` message body (RFC 5246 §7.4.2): a single
-/// `certificate_list<0..2^24-1>` of `ASN.1Cert<1..2^24-1>`. No per-cert
-/// extensions (unlike TLS 1.3).
-pub(crate) fn parse_certificate_list_12(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-    let mut c = ReadCursor::new(body);
-    let list = c.vec_u24()?;
-    c.expect_empty()?;
-    let mut entries = ReadCursor::new(list);
-    let mut certs = Vec::new();
-    while !entries.is_empty() {
-        if certs.len() >= crate::tls::pki::MAX_CERTIFICATE_ENTRIES {
-            return Err(Error::PathLimit);
-        }
-        let cert = entries.vec_u24()?.to_vec();
-        if cert.is_empty() {
-            return Err(Error::BadCertificate);
-        }
-        certs.push(cert);
-    }
-    Ok(certs)
-}
-
 fn build_finished(verify_data: &[u8; 12]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + 12);
     out.push(hs_type::FINISHED);
     out.extend_from_slice(&[0, 0, 12]); // u24 length
     out.extend_from_slice(verify_data);
     out
-}
-
-/// Maps an internal error to the alert to send the peer.
-fn alert_for(error: &Error) -> AlertDescription {
-    if let Some(alert) = error.certificate_alert() {
-        return alert;
-    }
-    match error {
-        Error::Decode => AlertDescription::DecodeError,
-        Error::UnexpectedMessage => AlertDescription::UnexpectedMessage,
-        Error::BadRecordMac => AlertDescription::BadRecordMac,
-        Error::BadCertificate => AlertDescription::BadCertificate,
-        Error::UnsupportedVersion => AlertDescription::ProtocolVersion,
-        Error::PeerMisbehaved | Error::InappropriateState | Error::IllegalParameter => {
-            AlertDescription::IllegalParameter
-        }
-        Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
-        Error::TooManyRecords | Error::PlaintextBufferFull | Error::Entropy(_) => {
-            AlertDescription::InternalError
-        }
-        Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
-        Error::DecryptError => AlertDescription::DecryptError,
-        Error::CertificateRequired => AlertDescription::CertificateRequired,
-        Error::OcspResponseInvalid => AlertDescription::BadCertificate,
-
-        _ => AlertDescription::HandshakeFailure,
-    }
 }
 
 #[cfg(test)]

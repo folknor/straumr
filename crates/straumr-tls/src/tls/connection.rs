@@ -196,10 +196,7 @@ impl super::CertificateVerifier for Platform {
         self.0.blocks()
     }
     fn verify(&self, peer: &super::PeerCertificates<'_>) -> Result<(), AlertDescription> {
-        self.check(peer).map_err(|e| {
-            e.certificate_alert()
-                .unwrap_or(AlertDescription::BadCertificate)
-        })
+        self.check(peer).map_err(|e| e.alert())
     }
     fn check(&self, peer: &super::PeerCertificates<'_>) -> Result<(), Error> {
         let bad = Error::CertificateRejected(AlertDescription::BadCertificate);
@@ -491,7 +488,7 @@ impl ServerConnectionAuto {
                     &mut self.aborted_out,
                     super::ContentType::Alert,
                     ProtocolVersion::TLSv1_2,
-                    &[2, description.as_u8()],
+                    &super::Alert::fatal(description).encode(),
                 ));
             }
         }
@@ -1177,7 +1174,7 @@ impl Connection {
             // Another protocol's text would be taken for a record header and
             // a length that never arrives.
             if !super::codec::could_start_tls(*first) {
-                self.abort_with_alert(AlertDescription::UnexpectedMessage)?;
+                self.abort_with_alert(Error::NotTls.alert())?;
                 return Err(Error::NotTls);
             }
             self.heard = true;
@@ -1511,8 +1508,8 @@ impl Connection {
     /// caller must still [`pop`](Self::pop) and send it before closing the
     /// transport ([`drive`](Self::drive) reports
     /// [`Step::WantWrite`] until it is drained). Afterwards the connection
-    /// is dead: [`feed`](Self::feed), [`send`](Self::send),
-    /// [`handshake`](Self::handshake) and [`drive`](Self::drive) fail with
+    /// is dead. [`feed`](Self::feed), [`send`](Self::send) and
+    /// [`drive`](Self::drive) fail with
     /// [`Error::InappropriateState`]. A second call queues nothing.
     ///
     /// For a graceful shutdown use [`close`](Self::close) (`close_notify`)
@@ -5414,6 +5411,26 @@ mod tests {
             client.is_handshake_complete() && server.is_handshake_complete(),
             "device-signed handshake must complete and verify"
         );
+    }
+
+    #[test]
+    fn malformed_alert_level_sends_decode_error_on_every_engine() {
+        let malformed = [21, 3, 3, 0, 2, 7, 90];
+        for mut peer in [
+            Connection::client(&tls12_client_cfg()).unwrap(),
+            Connection::client(&tls13_client_cfg(None)).unwrap(),
+            Connection::server(&tls12_server_cfg()).unwrap(),
+            Connection::server(&tls13_server_cfg(false)).unwrap(),
+        ] {
+            // Drain the ClientHello, if any.
+            drop(peer.pop());
+            assert_eq!(peer.feed(&malformed), Err(Error::Decode));
+            let reply = peer.pop().unwrap();
+            assert_eq!(reply[0], 21);
+            assert_eq!(&reply[3..], &[0, 2, 2, 50]);
+            assert!(!peer.received_close_notify());
+            assert!(peer.drive().is_err());
+        }
     }
 
     /// A plaintext `close_notify` record injected before the handshake

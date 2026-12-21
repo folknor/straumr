@@ -12,10 +12,9 @@
 
 use super::client12::SuiteParams12;
 use super::common::RecordBuffers;
-use crate::tls::codec::Random;
 use crate::tls::codec::{
-    MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments, is_legal_record_version,
-    read_record_with_max, write_record,
+    AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random,
+    fragments, is_legal_record_version, read_record_with_max, write_record,
 };
 use crate::tls::crypto::record_prot::RecordProtection;
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
@@ -212,15 +211,15 @@ impl Records12 {
     }
 
     /// Queues an alert, protected once our write key is in.
-    pub(super) fn emit_alert(&mut self, body: &[u8; 2]) -> Result<(), Error> {
+    pub(super) fn emit_alert(&mut self, alert: Alert) -> Result<(), Error> {
         // RFC 5246 §7.2.1: nothing follows our own close_notify.
-        if self.sent_close_notify && *body != [1, AlertDescription::CloseNotify.as_u8()] {
+        if self.sent_close_notify {
             return Ok(());
         }
         if self.write.is_some() {
-            self.emit_encrypted(ContentType::Alert, body)
+            self.emit_encrypted(ContentType::Alert, &alert.encode())
         } else {
-            self.emit_plain(ContentType::Alert, body);
+            self.emit_plain(ContentType::Alert, &alert.encode());
             self.check_write_error()
         }
     }
@@ -230,8 +229,7 @@ impl Records12 {
         if self.sent_close_notify || self.write_error.is_some() {
             return;
         }
-        let body = [1u8, AlertDescription::CloseNotify.as_u8()]; // level = warning
-        match self.emit_alert(&body) {
+        match self.emit_alert(Alert::warning(AlertDescription::CloseNotify)) {
             Ok(()) => self.sent_close_notify = true,
             Err(error) => {
                 self.write_error.get_or_insert(error);
@@ -371,7 +369,9 @@ impl Records12 {
                 }
                 ContentType::Alert => {
                     let plain = self.open(&header, frag)?;
-                    return Ok(Some(parse_alert(&self.io.inbuf[plain])?));
+                    return Ok(Some(Incoming12::Alert(Alert::decode(
+                        &self.io.inbuf[plain],
+                    )?)));
                 }
                 _ => return Err(Error::UnexpectedMessage),
             }
@@ -388,16 +388,6 @@ pub(crate) fn record_fragment_cap(peer_limit: Option<u16>) -> usize {
     peer_limit.map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
         usize::from(l).min(MAX_PLAINTEXT_FRAGMENT)
     })
-}
-
-fn parse_alert(body: &[u8]) -> Result<Incoming12, Error> {
-    if body.len() != 2 || !matches!(body[0], 1 | 2) {
-        return Err(Error::Decode);
-    }
-    Ok(Incoming12::Alert(Alert {
-        fatal: body[0] == 2,
-        description: AlertDescription::from_u8(body[1]),
-    }))
 }
 
 /// What the two hellos settle, set together: a suite never exists without
@@ -479,16 +469,13 @@ pub(super) trait Engine12 {
     /// The handshake completed: the peer was authenticated.
     fn handshake_completed(&self) -> bool;
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error>;
-    /// The alert to send the peer for `error`.
-    fn alert_for(error: &Error) -> AlertDescription;
     /// Parks the engine in its closed state.
     fn close(&mut self);
 }
 
 /// Queues the fatal alert for `error` and closes the engine.
 pub(super) fn fail<E: Engine12>(engine: &mut E, error: &Error) {
-    let body = [2u8, E::alert_for(error).as_u8()]; // level = fatal
-    drop(engine.records().emit_alert(&body));
+    drop(engine.records().emit_alert(Alert::fatal(error.alert())));
     engine.close();
 }
 
@@ -546,33 +533,17 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
             fail(engine, &e);
             return Err(e);
         }
-        match alert.description {
-            // A close_notify before the handshake completed is not a
-            // graceful shutdown: the peer was never authenticated (and a
-            // plaintext alert is trivially injectable). Fail the handshake
-            // hard so no caller mistakes the closed engine for a completed
-            // one.
-            AlertDescription::CloseNotify if !engine.handshake_completed() => {
-                engine.close();
-                engine.records().close_ccs_window();
-                return Err(Error::AlertReceived(AlertDescription::CloseNotify));
-            }
-            AlertDescription::CloseNotify => {
+        match InboundAlertPolicy::Tls12.classify(alert, engine.handshake_completed()) {
+            AlertAction::Continue => {}
+            AlertAction::Close => {
                 engine.records().received_close_notify = true;
                 engine.close();
                 return Ok(());
             }
-            // RFC 5246 §7.2.2: only at warning level - a fatal-level alert
-            // is fatal whatever its description.
-            AlertDescription::UserCanceled | AlertDescription::NoRenegotiation if !alert.fatal => {}
-            _ => {
-                // Any other alert (fatal, or a warning we do not recognise
-                // as benign) ends the connection: no further records are
-                // processed and writes are refused (RFC 5246 §7.2.2),
-                // matching the TLS 1.3 core.
+            AlertAction::Fatal(description) => {
                 engine.close();
                 engine.records().close_ccs_window();
-                return Err(Error::AlertReceived(alert.description));
+                return Err(Error::AlertReceived(description));
             }
         }
     }

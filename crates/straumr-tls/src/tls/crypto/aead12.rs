@@ -45,7 +45,7 @@ use super::prf;
 use super::schedule::HashAlg;
 use super::suite::AeadAlg;
 use crate::cipher::AeadTag;
-use crate::tls::{ContentType, Error, ProtocolVersion};
+use crate::tls::{Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
 
 /// `SecurityParameters.fixed_iv_length`: the per-direction IV bytes the
@@ -240,7 +240,10 @@ impl RecordCrypter12 {
         // (close_notify or a fatal alert) and nothing else.
         if self.seq < self.max_records
             && ct == ContentType::Alert
-            && matches!(payload, [1, 0] | [2, _])
+            && Alert::decode(payload).is_ok_and(|alert| {
+                alert.level == AlertLevel::Fatal
+                    || alert.description == AlertDescription::CloseNotify
+            })
         {
             return Ok(());
         }

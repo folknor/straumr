@@ -1,11 +1,16 @@
 //! TLS wire encoding/decoding: a small cursor + length-prefix helpers, plus
 //! record framing and handshake message structures.
 
+mod alert;
+mod certificate;
 pub(crate) mod extension;
 mod handshake;
 pub(crate) mod handshake12;
 mod primitives;
 mod record;
+
+pub(crate) use alert::{AlertAction, InboundAlertPolicy};
+pub(crate) use certificate::{CertificateFormat, CertificateList};
 
 #[allow(unused_imports)]
 pub(crate) use handshake::{

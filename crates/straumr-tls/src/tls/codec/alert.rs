@@ -1,0 +1,120 @@
+//! Alert framing and inbound semantics (RFC 5246 §7.2, RFC 8446 §6).
+
+use crate::tls::{Alert, AlertDescription, AlertLevel, Error};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboundAlertPolicy {
+    Tls12,
+    Tls13,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AlertAction {
+    Continue,
+    Close,
+    Fatal(AlertDescription),
+}
+
+impl Alert {
+    pub(crate) fn warning(description: AlertDescription) -> Self {
+        Self {
+            level: AlertLevel::Warning,
+            description,
+        }
+    }
+
+    pub(crate) fn fatal(description: AlertDescription) -> Self {
+        Self {
+            level: AlertLevel::Fatal,
+            description,
+        }
+    }
+
+    pub(crate) fn encode(self) -> [u8; 2] {
+        [self.level as u8, self.description.as_u8()]
+    }
+
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
+        let &[level, description] = body else {
+            return Err(Error::Decode);
+        };
+        let level = match level {
+            1 => AlertLevel::Warning,
+            2 => AlertLevel::Fatal,
+            _ => return Err(Error::Decode),
+        };
+        Ok(Self {
+            level,
+            description: AlertDescription::from_u8(description),
+        })
+    }
+}
+
+impl InboundAlertPolicy {
+    pub(crate) fn classify(self, alert: Alert, handshake_completed: bool) -> AlertAction {
+        // TLS 1.2 fatal alerts always abort. In TLS 1.3 the description
+        // alone determines severity once the wire fields have decoded.
+        if self == Self::Tls12 && alert.level == AlertLevel::Fatal {
+            return AlertAction::Fatal(alert.description);
+        }
+        match alert.description {
+            AlertDescription::UserCanceled => AlertAction::Continue,
+            AlertDescription::NoRenegotiation if self == Self::Tls12 => AlertAction::Continue,
+            // A peer that closed before authentication never completed
+            // the handshake. Never present that as a clean end of data.
+            AlertDescription::CloseNotify if handshake_completed => AlertAction::Close,
+            other => AlertAction::Fatal(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Alert, AlertAction::*, AlertDescription::*, Error, InboundAlertPolicy::*};
+
+    #[test]
+    fn only_two_octets_and_defined_levels_decode() {
+        for body in [&[][..], &[1], &[1, 0, 0]] {
+            assert_eq!(Alert::decode(body), Err(Error::Decode));
+        }
+        for byte in 0..=255 {
+            if !matches!(byte, 1 | 2) {
+                assert_eq!(Alert::decode(&[byte, 90]), Err(Error::Decode));
+            }
+            for level in [1, 2] {
+                let body = [level, byte];
+                assert_eq!(Alert::decode(&body).unwrap().encode(), body);
+            }
+        }
+    }
+
+    #[test]
+    fn severity_and_closure_depend_on_version_and_authentication() {
+        for desc in [UserCanceled, NoRenegotiation] {
+            assert_eq!(Tls12.classify(Alert::warning(desc), false), Continue);
+            assert_eq!(Tls12.classify(Alert::fatal(desc), true), Fatal(desc));
+        }
+        for alert in [Alert::warning, Alert::fatal] {
+            assert_eq!(Tls13.classify(alert(UserCanceled), false), Continue);
+            assert_eq!(
+                Tls13.classify(alert(NoRenegotiation), true),
+                Fatal(NoRenegotiation)
+            );
+            assert_eq!(Tls13.classify(alert(CloseNotify), true), Close);
+            for policy in [Tls12, Tls13] {
+                assert_eq!(
+                    policy.classify(alert(CloseNotify), false),
+                    Fatal(CloseNotify)
+                );
+                for desc in [BadRecordMac, Unknown(255)] {
+                    assert_eq!(policy.classify(alert(desc), true), Fatal(desc));
+                }
+            }
+        }
+        assert_eq!(Tls12.classify(Alert::warning(CloseNotify), true), Close);
+        assert_eq!(
+            Tls12.classify(Alert::fatal(CloseNotify), true),
+            Fatal(CloseNotify)
+        );
+    }
+}

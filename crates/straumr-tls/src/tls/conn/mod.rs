@@ -10399,7 +10399,8 @@ mod audit_regression_tests {
 
 #[cfg(test)]
 mod conformance {
-    use super::{client, client12, common, server};
+    use super::common;
+    use crate::tls::codec::{CertificateFormat, CertificateList};
     use crate::tls::{
         Error,
         codec::{SignatureScheme, extension as ext},
@@ -10421,10 +10422,18 @@ mod conformance {
                 msg.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..]);
                 msg.extend(bytes);
                 if tls13 {
-                    results.push(client::parse_certificate_list(&msg).map(|c| c.len()));
-                    results.push(server::parse_certificate_list(&msg).map(|c| c.len()));
+                    results.push(
+                        CertificateList::decode(&msg, CertificateFormat::Tls13Server)
+                            .map(|c| c.len()),
+                    );
+                    results.push(
+                        CertificateList::decode(&msg, CertificateFormat::Tls13Client)
+                            .map(|c| c.len()),
+                    );
                 } else {
-                    results.push(client12::parse_certificate_list_12(&msg).map(|c| c.len()));
+                    results.push(
+                        CertificateList::decode(&msg, CertificateFormat::Tls12).map(|c| c.len()),
+                    );
                 }
             }
             for actual in results {

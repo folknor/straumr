@@ -26,9 +26,9 @@ use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CipherSuite, ClientHello, ExtensionType, HRR_RANDOM, KeyUpdate, NamedGroup, NewSessionTicket,
-    Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake, with_len_u16,
-    with_len_u24,
+    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, HRR_RANDOM,
+    KeyUpdate, NamedGroup, NewSessionTicket, Random, ReadCursor, ServerHello, SignatureScheme,
+    hs_type, read_handshake, with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, binder_finished_key, certificate_verify_content,
@@ -1559,7 +1559,7 @@ impl<R: RngCore> ServerConnection<R> {
             match self.core.next_message() {
                 Ok(Some(Incoming::Handshake(msg))) => {
                     if let Err(e) = self.handle_handshake(&msg) {
-                        self.core.send_alert(alert_for(&e));
+                        self.core.send_alert(e.alert());
                         self.close();
                         return Err(e);
                     }
@@ -1575,7 +1575,7 @@ impl<R: RngCore> ServerConnection<R> {
                     // `WaitClientFinished` must be rejected, not buffered into
                     // `app_in` before the client Finished is verified.
                     if self.state != State::Connected && self.early_data_remaining.is_none() {
-                        self.core.send_alert(AlertDescription::UnexpectedMessage);
+                        self.core.send_alert(Error::UnexpectedMessage.alert());
                         self.close();
                         // `ConnectionCore` never buffered the plaintext (the
                         // handshake is incomplete, so the peer is not
@@ -1594,12 +1594,12 @@ impl<R: RngCore> ServerConnection<R> {
                         && let Some(remaining) = self.early_data_remaining.as_mut()
                     {
                         let Ok(consumed) = u32::try_from(plaintext_len) else {
-                            self.core.send_alert(AlertDescription::UnexpectedMessage);
+                            self.core.send_alert(Error::UnexpectedMessage.alert());
                             self.close();
                             return Err(Error::UnexpectedMessage);
                         };
                         if consumed > *remaining {
-                            self.core.send_alert(AlertDescription::UnexpectedMessage);
+                            self.core.send_alert(Error::UnexpectedMessage.alert());
                             self.close();
                             return Err(Error::UnexpectedMessage);
                         }
@@ -1607,31 +1607,17 @@ impl<R: RngCore> ServerConnection<R> {
                     }
                 }
                 Ok(Some(Incoming::Alert(alert))) => {
-                    if alert.description == AlertDescription::UserCanceled {
-                        if let Err(e) = self.core.io.budget.control() {
-                            self.core.send_alert(alert_for(&e));
-                            self.close();
-                            return Err(e);
+                    match self.core.receive_alert(alert, self.handshake_completed) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            self.received_close_notify = true;
+                            return Ok(());
                         }
-                        continue;
-                    }
-                    if alert.description == AlertDescription::CloseNotify {
-                        // Before the handshake completes the peer is not
-                        // authenticated (and an unprotected alert is trivially
-                        // injectable): a close_notify there is a handshake
-                        // failure, never a graceful shutdown.
-                        if !self.handshake_completed {
+                        Err(error) => {
                             self.close();
-                            return Err(Error::AlertReceived(AlertDescription::CloseNotify));
+                            return Err(error);
                         }
-                        self.received_close_notify = true; // The TLS 1.3 write side remains open.
-                        // RFC 8446 §6.1: whatever follows the closure alert
-                        // is ignored, including bytes already buffered.
-                        self.core.discard_input();
-                        return Ok(());
                     }
-                    self.close();
-                    return Err(Error::AlertReceived(alert.description));
                 }
                 // A latched write-side failure (see
                 // `ConnectionCore::check_write_error`) means a record we
@@ -1642,14 +1628,14 @@ impl<R: RngCore> ServerConnection<R> {
                     if self.core.take_key_update_reply()
                         && let Err(e) = self.send_key_update(false)
                     {
-                        self.core.send_alert(alert_for(&e));
+                        self.core.send_alert(e.alert());
                         self.state = State::Closed;
                         return Err(e);
                     }
                     return self.core.check_write_error();
                 }
                 Err(e) => {
-                    self.core.send_alert(alert_for(&e));
+                    self.core.send_alert(e.alert());
                     self.close();
                     return Err(e);
                 }
@@ -1859,7 +1845,7 @@ impl<R: RngCore> ServerConnection<R> {
         // only TLS 1.2 - but if `supported_versions` also offers 1.3, that's
         // an attacker-driven downgrade and we refuse with the dedicated
         // `inappropriate_fallback` (86) alert, as the TLS 1.2 engine does
-        // (`AlertDescription::INAPPROPRIATE_FALLBACK`).
+        // (`AlertDescription::InappropriateFallback`).
         const TLS_FALLBACK_SCSV: super::super::codec::CipherSuite =
             super::super::codec::CipherSuite(super::client12::TLS_FALLBACK_SCSV);
         if ch.cipher_suites.contains(&TLS_FALLBACK_SCSV)
@@ -2949,7 +2935,7 @@ impl<R: RngCore> ServerConnection<R> {
         if msg_type != hs_type::CERTIFICATE {
             return Err(Error::UnexpectedMessage);
         }
-        let chain = parse_certificate_list(body)?;
+        let chain = CertificateList::decode(body, CertificateFormat::Tls13Client)?.into_chain();
         self.core.transcript.update(raw);
         let policy = self
             .config
@@ -3408,39 +3394,6 @@ impl<R: RngCore> ServerConnection<R> {
         c.handshake_completed = true;
         Ok(c)
     }
-}
-
-pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-    let mut c = ReadCursor::new(body);
-    // RFC 8446 §4.4.2: the context echoes the `CertificateRequest`'s, which
-    // is always empty for handshake authentication (see
-    // `send_certificate_request`).
-    if !c.vec_u8()?.is_empty() {
-        return Err(Error::IllegalParameter);
-    }
-    let list = c.vec_u24()?;
-    c.expect_empty()?;
-
-    let mut entries = ReadCursor::new(list);
-    let mut certs = Vec::new();
-    while !entries.is_empty() {
-        // Bound the chain length: the body is capped only by the handshake
-        // reassembly limit, so without this an unauthenticated client can
-        // hand chain validation tens of thousands of entries. Mirrors the
-        // client-side `MAX_CERTIFICATE_ENTRIES`.
-        if certs.len() >= super::client::MAX_CERTIFICATE_ENTRIES {
-            return Err(Error::PathLimit);
-        }
-        let cert = entries.vec_u24()?.to_vec();
-        if cert.is_empty() {
-            return Err(Error::Decode);
-        }
-        if !crate::tls::codec::parse_extensions(entries.vec_u16()?)?.is_empty() {
-            return Err(Error::UnsupportedExtension);
-        }
-        certs.push(cert);
-    }
-    Ok(certs)
 }
 
 /// PSK accepted from the client's ClientHello: the recovered PSK bytes and
@@ -4241,38 +4194,6 @@ pub(crate) fn open_ticket13(
     })
 }
 
-/// Maps an internal error to the alert to send the peer.
-fn alert_for(error: &Error) -> AlertDescription {
-    if let Some(alert) = error.certificate_alert() {
-        return alert;
-    }
-    match error {
-        Error::Decode => AlertDescription::DecodeError,
-        Error::UnexpectedMessage => AlertDescription::UnexpectedMessage,
-        Error::BadRecordMac => AlertDescription::BadRecordMac,
-        // A rejected client certificate (mTLS) is `bad_certificate`, as on
-        // the client side - not a generic `handshake_failure`.
-        Error::BadCertificate => AlertDescription::BadCertificate,
-        Error::UnsupportedVersion => AlertDescription::ProtocolVersion,
-        Error::InappropriateFallback => AlertDescription::INAPPROPRIATE_FALLBACK,
-        Error::PeerMisbehaved | Error::InappropriateState | Error::IllegalParameter => {
-            AlertDescription::IllegalParameter
-        }
-        Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords | Error::PlaintextBufferFull | Error::Entropy(_) => {
-            AlertDescription::InternalError
-        }
-        Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
-        Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
-        Error::MissingExtension => AlertDescription::MissingExtension,
-        Error::DecryptError => AlertDescription::DecryptError,
-        Error::CertificateRequired => AlertDescription::CertificateRequired,
-        Error::OcspResponseInvalid => AlertDescription::BadCertificate,
-
-        _ => AlertDescription::HandshakeFailure,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4738,7 +4659,7 @@ mod tests {
             .collect();
         let err = forged_ch_result(exts).unwrap_err();
         assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(alert_for(&err), AlertDescription::MissingExtension);
+        assert_eq!(err.alert(), AlertDescription::MissingExtension);
     }
 
     /// RFC 8446 §9.2: `supported_groups` without `key_share` is
@@ -4751,7 +4672,7 @@ mod tests {
             .collect();
         let err = forged_ch_result(exts).unwrap_err();
         assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(alert_for(&err), AlertDescription::MissingExtension);
+        assert_eq!(err.alert(), AlertDescription::MissingExtension);
     }
 
     /// RFC 8446 §9.2: `key_share` without `supported_groups` is
@@ -4764,7 +4685,7 @@ mod tests {
             .collect();
         let err = forged_ch_result(exts).unwrap_err();
         assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(alert_for(&err), AlertDescription::MissingExtension);
+        assert_eq!(err.alert(), AlertDescription::MissingExtension);
     }
 
     /// Feeds a forged TLS 1.3 ClientHello advertising `groups` and sharing
@@ -4859,7 +4780,7 @@ mod tests {
             .collect();
         let err = forged_ch_result(exts).unwrap_err();
         assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(alert_for(&err), AlertDescription::MissingExtension);
+        assert_eq!(err.alert(), AlertDescription::MissingExtension);
     }
 
     /// RFC 8446 §4.2.9: `pre_shared_key` without `psk_key_exchange_modes`
@@ -4875,7 +4796,7 @@ mod tests {
         exts.push(psk);
         let err = forged_ch_result(exts).unwrap_err();
         assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(alert_for(&err), AlertDescription::MissingExtension);
+        assert_eq!(err.alert(), AlertDescription::MissingExtension);
     }
 
     /// RFC 8446 §4.2.9: a client that only offers `psk_ke` may legally omit

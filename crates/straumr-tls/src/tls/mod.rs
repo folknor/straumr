@@ -37,7 +37,7 @@ pub(crate) use conn::ClientCertConfig;
 pub use conn::ReplayWindow;
 pub use connection::{Connection, ResumptionSession, SignatureRequest, Step};
 pub use crypto::HashAlg;
-pub use error::{Alert, AlertDescription, Error};
+pub use error::{Alert, AlertDescription, AlertLevel, Error};
 pub use groups::NamedGroup;
 pub use handover::ExportedState;
 pub use keylog::KeyLog;

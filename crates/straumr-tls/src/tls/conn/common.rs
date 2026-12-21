@@ -9,7 +9,8 @@
 //! messages and emitting handshake messages.
 
 use super::super::codec::{
-    MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments, read_record, write_record,
+    AlertAction, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments, read_record,
+    write_record,
 };
 use super::super::crypto::{AEAD_TAG_LEN, RecordCrypter, Transcript};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
@@ -574,12 +575,36 @@ impl ConnectionCore {
         }
     }
 
+    /// Returns whether the peer closed its write stream gracefully. The
+    /// local write side stays open after a TLS 1.3 close_notify.
+    pub(super) fn receive_alert(
+        &mut self,
+        alert: Alert,
+        handshake_completed: bool,
+    ) -> Result<bool, Error> {
+        match InboundAlertPolicy::Tls13.classify(alert, handshake_completed) {
+            AlertAction::Continue => {
+                if let Err(error) = self.io.budget.control() {
+                    self.send_alert(error.alert());
+                    return Err(error);
+                }
+                Ok(false)
+            }
+            AlertAction::Close => {
+                // RFC 8446 §6.1 also covers bytes already buffered.
+                self.discard_input();
+                Ok(true)
+            }
+            AlertAction::Fatal(description) => Err(Error::AlertReceived(description)),
+        }
+    }
+
     /// Sends a fatal alert.
     pub(crate) fn send_alert(&mut self, description: AlertDescription) {
         if self.sent_close_notify {
             return;
         }
-        let body = [2, description.as_u8()]; // level = fatal
+        let body = Alert::fatal(description).encode();
         self.emit_record(ContentType::Alert, &body);
     }
 
@@ -587,7 +612,7 @@ impl ConnectionCore {
     pub(crate) fn send_close_notify(&mut self) {
         if !self.sent_close_notify {
             self.sent_close_notify = true;
-            let body = [1, AlertDescription::CloseNotify.as_u8()];
+            let body = Alert::warning(AlertDescription::CloseNotify).encode();
             self.emit_record(ContentType::Alert, &body);
         }
     }
@@ -838,7 +863,7 @@ impl ConnectionCore {
                 if self.read.is_some() {
                     return Err(Error::UnexpectedMessage);
                 }
-                return Ok(Some(parse_alert(fragment)?));
+                return Ok(Some(Incoming::Alert(Alert::decode(fragment)?)));
             }
             _ => return Err(Error::UnexpectedMessage),
         }
@@ -893,7 +918,7 @@ impl ConnectionCore {
                 if content.is_empty() {
                     return Err(Error::UnexpectedMessage);
                 }
-                Ok(Some(parse_alert(content)?))
+                Ok(Some(Incoming::Alert(Alert::decode(content)?)))
             }
             _ => Err(Error::UnexpectedMessage),
         }
@@ -1033,17 +1058,6 @@ pub(crate) fn check_raw_public_key(
     } else {
         Err(Error::BadCertificate)
     }
-}
-
-/// Parses a 2-byte alert body.
-pub(crate) fn parse_alert(body: &[u8]) -> Result<Incoming, Error> {
-    if body.len() != 2 {
-        return Err(Error::Decode);
-    }
-    Ok(Incoming::Alert(Alert {
-        fatal: body[0] == 2,
-        description: AlertDescription::from_u8(body[1]),
-    }))
 }
 
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)

@@ -803,7 +803,7 @@ fn server_certificate_verifier_chooses_the_alert() {
     let (client_leaf, client_key) =
         ca.issue(b"srv-verifier-client", "client.example", 3, &validity());
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
-        let verifier = Recorder::new(Err(AlertDescription::ACCESS_DENIED));
+        let verifier = Recorder::new(Err(AlertDescription::AccessDenied));
         let server_cfg = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
             .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
             .verification_time(now())
@@ -819,12 +819,12 @@ fn server_certificate_verifier_chooses_the_alert() {
         let out = run(&mut client, &mut server);
         assert_eq!(
             out.server,
-            Err(Error::CertificateRejected(AlertDescription::ACCESS_DENIED)),
+            Err(Error::CertificateRejected(AlertDescription::AccessDenied)),
             "{v:?}"
         );
         assert_eq!(
             out.client,
-            Err(Error::AlertReceived(AlertDescription::ACCESS_DENIED)),
+            Err(Error::AlertReceived(AlertDescription::AccessDenied)),
             "{v:?}"
         );
         let seen = verifier.seen.lock().unwrap();
@@ -937,12 +937,12 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
 fn certificate_alert_codes() {
     assert_eq!(AlertDescription::UNKNOWN_CA.as_u8(), 48);
     assert_eq!(AlertDescription::CERTIFICATE_REVOKED.as_u8(), 44);
-    assert_eq!(AlertDescription::ACCESS_DENIED.as_u8(), 49);
+    assert_eq!(AlertDescription::AccessDenied.as_u8(), 49);
     assert_eq!(AlertDescription::CertificateExpired.as_u8(), 45);
     for a in [
         AlertDescription::UNKNOWN_CA,
         AlertDescription::CERTIFICATE_REVOKED,
-        AlertDescription::ACCESS_DENIED,
+        AlertDescription::AccessDenied,
     ] {
         assert_eq!(AlertDescription::from_u8(a.as_u8()), a);
     }

@@ -1,16 +1,27 @@
 //! TLS errors and alerts.
 
-/// A TLS alert: a severity-less description code plus a `fatal` flag.
+/// The wire severity of a TLS alert. TLS 1.3 infers severity from the description.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum AlertLevel {
+    /// Warning (1).
+    Warning = 1,
+    /// Fatal (2).
+    Fatal = 2,
+}
+
+/// A TLS alert as carried on the wire.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Alert {
-    /// Whether the alert is fatal (level 2) rather than a warning (level 1).
-    pub fatal: bool,
+    /// The encoded severity.
+    pub level: AlertLevel,
     /// The alert description.
     pub description: AlertDescription,
 }
 
 /// TLS alert description codes (RFC 8446 §6).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum AlertDescription {
     /// `close_notify` (0).
     CloseNotify,
@@ -33,6 +44,8 @@ pub enum AlertDescription {
     CertificateUnknown,
     /// `illegal_parameter` (47).
     IllegalParameter,
+    /// `access_denied` (49) - a valid certificate failed access control.
+    AccessDenied,
     /// `decode_error` (50).
     DecodeError,
     /// `decrypt_error` (51).
@@ -41,6 +54,8 @@ pub enum AlertDescription {
     ProtocolVersion,
     /// `internal_error` (80).
     InternalError,
+    /// `inappropriate_fallback` (86) - RFC 7507 §3.
+    InappropriateFallback,
     /// `missing_extension` (109).
     MissingExtension,
     /// `unsupported_extension` (110).
@@ -52,46 +67,23 @@ pub enum AlertDescription {
     /// `certificate_required` (116) - RFC 8446 §6: server demanded a client
     /// certificate but the client offered none.
     CertificateRequired,
-    /// `user_canceled` (90) - RFC 5246 §7.2.1: a warning-level peer notice
-    /// indicating no protocol failure, just user-initiated close. In TLS
-    /// 1.2 this is non-fatal; TLS 1.3 §6 elides the warning/fatal split.
+    /// `user_canceled` (90). Benign at warning level in TLS 1.2
+    /// (RFC 5246 §7.2.2) and at either level in TLS 1.3 (RFC 8446 §6.1).
     UserCanceled,
-    /// `no_renegotiation` (100) - RFC 5246 §7.2.1: a warning-level peer
-    /// notice that a renegotiation request was refused. Non-fatal.
+    /// `no_renegotiation` (100). Benign only at warning level in
+    /// TLS 1.2 (RFC 5246 §7.2.2).
     NoRenegotiation,
     /// An unrecognized alert code.
     Unknown(u8),
 }
 
 impl AlertDescription {
-    /// `inappropriate_fallback` (86) - RFC 7507 §3: the client offered
-    /// `TLS_FALLBACK_SCSV` while the server can negotiate a higher protocol
-    /// version than the ClientHello asked for, so the downgrade was not the
-    /// client's real ceiling.
-    ///
-    /// Spelled as an associated constant over the [`Unknown`](Self::Unknown)
-    /// catch-all rather than a variant of its own: this enum is not
-    /// `#[non_exhaustive]`, so a new variant would break every downstream
-    /// exhaustive `match`. [`as_u8`](Self::as_u8) and
-    /// [`from_u8`](Self::from_u8) round-trip it correctly either way.
-    pub const INAPPROPRIATE_FALLBACK: AlertDescription = AlertDescription::Unknown(86);
-
-    /// `certificate_revoked` (44) - RFC 8446 §6.2: the peer's certificate
-    /// was revoked by its signer. Spelled as an associated constant for the
-    /// same reason as [`INAPPROPRIATE_FALLBACK`](Self::INAPPROPRIATE_FALLBACK).
+    /// `certificate_revoked` (44).
     pub const CERTIFICATE_REVOKED: AlertDescription = AlertDescription::Unknown(44);
 
     /// `unknown_ca` (48) - RFC 8446 §6.2: a valid chain was received but no
     /// trusted CA issued it (OpenSSL reports it as `tlsv1 alert unknown ca`).
-    /// Spelled as an associated constant for the same reason as
-    /// [`INAPPROPRIATE_FALLBACK`](Self::INAPPROPRIATE_FALLBACK).
     pub const UNKNOWN_CA: AlertDescription = AlertDescription::Unknown(48);
-
-    /// `access_denied` (49) - RFC 8446 §6.2: a valid certificate was
-    /// received, but access control refused the peer. Spelled as an
-    /// associated constant for the same reason as
-    /// [`INAPPROPRIATE_FALLBACK`](Self::INAPPROPRIATE_FALLBACK).
-    pub const ACCESS_DENIED: AlertDescription = AlertDescription::Unknown(49);
 
     /// The 8-bit wire encoding.
     pub fn as_u8(self) -> u8 {
@@ -106,10 +98,12 @@ impl AlertDescription {
             AlertDescription::CertificateExpired => 45,
             AlertDescription::CertificateUnknown => 46,
             AlertDescription::IllegalParameter => 47,
+            AlertDescription::AccessDenied => 49,
             AlertDescription::DecodeError => 50,
             AlertDescription::DecryptError => 51,
             AlertDescription::ProtocolVersion => 70,
             AlertDescription::InternalError => 80,
+            AlertDescription::InappropriateFallback => 86,
             AlertDescription::MissingExtension => 109,
             AlertDescription::UnsupportedExtension => 110,
             AlertDescription::UnrecognizedName => 112,
@@ -134,10 +128,12 @@ impl AlertDescription {
             45 => AlertDescription::CertificateExpired,
             46 => AlertDescription::CertificateUnknown,
             47 => AlertDescription::IllegalParameter,
+            49 => AlertDescription::AccessDenied,
             50 => AlertDescription::DecodeError,
             51 => AlertDescription::DecryptError,
             70 => AlertDescription::ProtocolVersion,
             80 => AlertDescription::InternalError,
+            86 => AlertDescription::InappropriateFallback,
             109 => AlertDescription::MissingExtension,
             110 => AlertDescription::UnsupportedExtension,
             112 => AlertDescription::UnrecognizedName,
@@ -407,22 +403,78 @@ impl Error {
         ) && *self != Error::CertificateRejected(AlertDescription::InternalError)
     }
 
-    /// The alert a certificate-verification failure is answered with, for
-    /// the errors whose alert is the same in every engine; `None` leaves the
-    /// choice to the engine's own table.
-    pub(crate) fn certificate_alert(&self) -> Option<AlertDescription> {
+    /// The fatal alert for a local failure, shared across roles and versions.
+    /// Drivers handle peer alerts and recoverable backpressure without sending
+    /// a reply. Local API and configuration failures have no peer cause.
+    pub(crate) fn alert(&self) -> AlertDescription {
+        use AlertDescription as A;
         match self {
-            Error::PathLimit | Error::CertificateNameMismatch => {
-                Some(AlertDescription::BadCertificate)
-            }
-            Error::UnknownIssuer | Error::SelfSignedCertificate => {
-                Some(AlertDescription::UNKNOWN_CA)
-            }
-            Error::CertificateExpired => Some(AlertDescription::CertificateExpired),
-            Error::NoVerificationTime => Some(AlertDescription::InternalError),
-            Error::CertificateRevoked => Some(AlertDescription::CERTIFICATE_REVOKED),
-            Error::CertificateRejected(a) => Some(*a),
-            _ => None,
+            Self::Decode => A::DecodeError,
+            Self::UnexpectedMessage | Self::NotTls => A::UnexpectedMessage,
+            Self::BadRecordMac => A::BadRecordMac,
+            Self::HandshakeFailure | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
+            Self::UnsupportedVersion => A::ProtocolVersion,
+            Self::BadCertificate
+            | Self::PathLimit
+            | Self::CertificateNameMismatch
+            | Self::OcspResponseInvalid => A::BadCertificate,
+            Self::UnknownIssuer | Self::SelfSignedCertificate => A::UNKNOWN_CA,
+            Self::CertificateExpired => A::CertificateExpired,
+            Self::CertificateRevoked => A::CERTIFICATE_REVOKED,
+            Self::CertificateRejected(alert) => *alert,
+            Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
+            Self::RecordOverflow => A::RecordOverflow,
+            Self::InappropriateFallback => A::InappropriateFallback,
+            Self::NoApplicationProtocol => A::NoApplicationProtocol,
+            Self::UnsupportedExtension => A::UnsupportedExtension,
+            Self::MissingExtension => A::MissingExtension,
+            Self::DecryptError => A::DecryptError,
+            Self::CertificateRequired => A::CertificateRequired,
+            Self::AlertReceived(_)
+            | Self::InappropriateState
+            | Self::TooManyRecords
+            | Self::NoVerificationTime
+            | Self::MissingServerName
+            | Self::Config(_)
+            | Self::Entropy(_)
+            | Self::IdentityKeyMismatch
+            | Self::UnsupportedKeyType
+            | Self::PlaintextBufferFull
+            | Self::OutputBufferFull
+            | Self::UnsupportedExportFormat => A::InternalError,
+        }
+    }
+
+    /// Restrict the wire mapping to errors about a peer certificate.
+    #[cfg(feature = "system-trust")]
+    pub(crate) fn certificate_alert(&self) -> Option<AlertDescription> {
+        self.is_certificate_error().then(|| self.alert())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AlertDescription as A, Error};
+
+    #[test]
+    fn shared_failure_alerts() {
+        for (error, code) in [
+            (Error::NotTls, 10),
+            (Error::ExtendedMasterSecretRequired, 40),
+            (Error::PathLimit, 42),
+            (Error::CertificateRevoked, 44),
+            (Error::SelfSignedCertificate, 48),
+            (Error::CertificateRejected(A::AccessDenied), 49),
+            (Error::NoVerificationTime, 80),
+            (Error::OutputBufferFull, 80),
+            (Error::UnsupportedKeyType, 80),
+            (Error::IdentityKeyMismatch, 80),
+            (Error::InappropriateFallback, 86),
+            (Error::MissingExtension, 109),
+            (Error::UnsupportedExtension, 110),
+        ] {
+            assert_eq!(error.alert(), A::from_u8(code));
+            assert_eq!(error.alert().as_u8(), code);
         }
     }
 }

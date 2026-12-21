@@ -30,9 +30,7 @@
 //! Records go through [`Records12`], shared with the TLS 1.2 client; the
 //! alert and close rules run in [`record12::drive`].
 
-use super::client12::{
-    GROUPS_12, SUITES_12, SigKind, SuiteParams12, lookup_suite_12, parse_certificate_list_12,
-};
+use super::client12::{GROUPS_12, SUITES_12, SigKind, SuiteParams12, lookup_suite_12};
 #[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
 use super::server::ServerKey;
@@ -54,8 +52,9 @@ use crate::tls::codec::handshake12::{
     signed_message,
 };
 use crate::tls::codec::{
-    CipherSuite, ClientHello, ExtensionType, NamedGroup, Random, ReadCursor, ServerHello,
-    SignatureScheme, cert_type, hs_type, read_handshake, with_len_u24,
+    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
+    Random, ReadCursor, ServerHello, SignatureScheme, cert_type, hs_type, read_handshake,
+    with_len_u24,
 };
 use crate::tls::crypto::Transcript;
 use crate::tls::crypto::aead12::RecordCrypter12;
@@ -69,7 +68,7 @@ use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, Ve
 use crate::tls::crypto::verify_signature_tls12;
 use crate::tls::keylog::KeyLog;
 use crate::tls::pki::RootCertStore;
-use crate::tls::{AlertDescription, ContentType, Error, ProtocolVersion};
+use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use crate::x509::AnyPublicKey;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -876,7 +875,7 @@ impl<R: RngCore> ServerConnection12<R> {
     /// Queues a fatal alert with `description` and closes the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
-        drop(self.rec.emit_alert(&[2u8, description.as_u8()])); // level = fatal
+        drop(self.rec.emit_alert(Alert::fatal(description)));
         self.close();
     }
 
@@ -923,7 +922,7 @@ impl<R: RngCore> ServerConnection12<R> {
                 if !self.declined_hello {
                     self.declined_hello = true;
                     self.rec
-                        .emit_alert(&[1, AlertDescription::NoRenegotiation.as_u8()])?;
+                        .emit_alert(Alert::warning(AlertDescription::NoRenegotiation))?;
                 }
                 Ok(())
             }
@@ -1646,7 +1645,7 @@ impl<R: RngCore> ServerConnection12<R> {
                 alloc::vec![spki]
             }
         } else {
-            parse_certificate_list_12(body)?
+            CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain()
         };
         let policy = self
             .config
@@ -2153,34 +2152,6 @@ fn apply_downgrade_sentinel(sr: &mut [u8; 32]) {
     sr[24..].copy_from_slice(&SENTINEL);
 }
 
-/// Maps an internal error to the alert to send the peer.
-fn alert_for(error: &Error) -> AlertDescription {
-    if let Some(alert) = error.certificate_alert() {
-        return alert;
-    }
-    match error {
-        Error::Decode => AlertDescription::DecodeError,
-        Error::UnexpectedMessage => AlertDescription::UnexpectedMessage,
-        Error::BadRecordMac => AlertDescription::BadRecordMac,
-        Error::BadCertificate => AlertDescription::BadCertificate,
-        Error::UnsupportedVersion => AlertDescription::ProtocolVersion,
-        Error::PeerMisbehaved | Error::InappropriateState | Error::IllegalParameter => {
-            AlertDescription::IllegalParameter
-        }
-        Error::InappropriateFallback => AlertDescription::INAPPROPRIATE_FALLBACK,
-        Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords | Error::PlaintextBufferFull | Error::Entropy(_) => {
-            AlertDescription::InternalError
-        }
-        Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
-        Error::DecryptError => AlertDescription::DecryptError,
-        Error::CertificateRequired => AlertDescription::CertificateRequired,
-        Error::OcspResponseInvalid => AlertDescription::BadCertificate,
-
-        _ => AlertDescription::HandshakeFailure,
-    }
-}
-
 impl<R: RngCore> Engine12 for ServerConnection12<R> {
     fn records(&mut self) -> &mut Records12 {
         &mut self.rec
@@ -2207,10 +2178,6 @@ impl<R: RngCore> Engine12 for ServerConnection12<R> {
 
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
         ServerConnection12::handle_handshake(self, msg)
-    }
-
-    fn alert_for(error: &Error) -> AlertDescription {
-        alert_for(error)
     }
 
     fn close(&mut self) {

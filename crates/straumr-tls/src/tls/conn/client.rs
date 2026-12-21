@@ -17,9 +17,9 @@ use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CipherSuite, ClientHello, ExtensionType, KeyUpdate, NamedGroup, NewSessionTicket as NstWire,
-    Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake, with_len_u16,
-    with_len_u24,
+    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, KeyUpdate,
+    NamedGroup, NewSessionTicket as NstWire, Random, ReadCursor, ServerHello, SignatureScheme,
+    hs_type, read_handshake, with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, binder_finished_key, certificate_verify_content,
@@ -42,14 +42,6 @@ use crate::tls::limits::{
     MAX_CONSECUTIVE_KEY_UPDATES, MAX_HRR_COOKIE_LEN, MAX_OFFERED_EXTERNAL_PSKS,
     MAX_SESSION_TICKET_LEN,
 };
-
-/// Ceiling on `CertificateEntry` structures in a server `Certificate`
-/// message. A real chain is a leaf plus a handful of intermediates; RFC 8446
-/// sets no limit, but the message body is bounded only by the 128 KiB
-/// handshake-reassembly cap, which leaves room for ~26,000 zero-length
-/// entries to be collected and handed to path validation. Shared with the
-/// server, which applies the same ceiling to a client's `Certificate`.
-pub(super) use crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
 
 /// A client certificate + signing key, set on [`ClientConfig`] to satisfy a
 /// server's `CertificateRequest` (mTLS, RFC 8446 §4.3.2).
@@ -1943,31 +1935,17 @@ impl ClientConnection {
                     }
                 }
                 Ok(Some(Incoming::Alert(alert))) => {
-                    if alert.description == AlertDescription::UserCanceled {
-                        if let Err(e) = self.core.io.budget.control() {
-                            self.core.send_alert(alert_for(&e));
-                            self.close();
-                            return Err(e);
+                    match self.core.receive_alert(alert, self.handshake_completed) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            self.received_close_notify = true;
+                            return Ok(());
                         }
-                        continue;
-                    }
-                    if alert.description == AlertDescription::CloseNotify {
-                        // Before the handshake completes the peer is not
-                        // authenticated (and an unprotected alert is trivially
-                        // injectable): a close_notify there is a handshake
-                        // failure, never a graceful shutdown.
-                        if !self.handshake_completed {
+                        Err(error) => {
                             self.close();
-                            return Err(Error::AlertReceived(AlertDescription::CloseNotify));
+                            return Err(error);
                         }
-                        self.received_close_notify = true; // The TLS 1.3 write side remains open.
-                        // RFC 8446 §6.1: whatever follows the closure alert
-                        // is ignored, including bytes already buffered.
-                        self.core.discard_input();
-                        return Ok(());
                     }
-                    self.close();
-                    return Err(Error::AlertReceived(alert.description));
                 }
                 // A latched write-side failure (see
                 // `ConnectionCore::check_write_error`) means a record we
@@ -1992,7 +1970,7 @@ impl ClientConnection {
     }
 
     fn fail(&mut self, error: &Error) {
-        self.core.send_alert(alert_for(error));
+        self.core.send_alert(error.alert());
         self.close();
     }
 
@@ -2996,10 +2974,8 @@ impl ClientConnection {
         if msg_type != hs_type::CERTIFICATE {
             return Err(Error::UnexpectedMessage);
         }
-        let entries = parse_certificate_list(body)?;
-        if entries.is_empty() {
-            return Err(Error::BadCertificate);
-        }
+        let entries = CertificateList::decode(body, CertificateFormat::Tls13Server)?;
+        let exts = entries.leaf_extensions().ok_or(Error::BadCertificate)?;
         // RFC 7250 §4.2: when RawPublicKey is the negotiated server-cert
         // type, the CertificateEntry list MUST have exactly one entry and
         // its body is the bare `SubjectPublicKeyInfo` DER (no X.509
@@ -3012,7 +2988,7 @@ impl ClientConnection {
             }
             self.stapled_crls = crate::tls::pki::CrlStore::new();
             self.peer_ocsp_response = None;
-            self.cert_chain = entries.into_iter().map(|(c, _)| c).collect();
+            self.cert_chain = entries.into_chain();
             self.core.transcript.update(raw);
             self.state = State::WaitCertificateVerify;
             return Ok(());
@@ -3023,29 +2999,27 @@ impl ClientConnection {
         // crate-private `CRL_RESPONSE` staple.
         let mut stapled = crate::tls::pki::CrlStore::new();
         let mut stapled_ocsp: Option<Vec<u8>> = None;
-        if let Some((_leaf, exts)) = entries.first() {
-            for (ty, data) in exts {
-                if *ty == crate::tls::codec::ExtensionType::CRL_RESPONSE {
-                    // Best-effort: `add_der` enforces wire-format
-                    // well-formedness; a malformed staple is dropped silently
-                    // since stapling is purely advisory.
-                    if stapled.add_der(data.clone()).is_err() {
-                        // Dropped: see above.
-                    }
-                } else if *ty == crate::tls::codec::ExtensionType::STATUS_REQUEST {
-                    // RFC 8446 §4.4.2.1: the leaf's `status_request`
-                    // extension body is the RFC 6066 `CertificateStatus`
-                    // shape (u8 status_type ‖ u24-len response). Decode lazily;
-                    // a malformed body fails the handshake.
-                    let ocsp = ext::parse_certificate_status(data)
-                        .map_err(|_| Error::OcspResponseInvalid)?;
-                    stapled_ocsp = Some(ocsp);
+        for (ty, data) in exts {
+            if *ty == crate::tls::codec::ExtensionType::CRL_RESPONSE {
+                // Best-effort: `add_der` enforces wire-format
+                // well-formedness; a malformed staple is dropped silently
+                // since stapling is purely advisory.
+                if stapled.add_der(data.clone()).is_err() {
+                    // Dropped: see above.
                 }
+            } else if *ty == crate::tls::codec::ExtensionType::STATUS_REQUEST {
+                // RFC 8446 §4.4.2.1: the leaf's `status_request`
+                // extension body is the RFC 6066 `CertificateStatus`
+                // shape (u8 status_type ‖ u24-len response). Decode lazily;
+                // a malformed body fails the handshake.
+                let ocsp =
+                    ext::parse_certificate_status(data).map_err(|_| Error::OcspResponseInvalid)?;
+                stapled_ocsp = Some(ocsp);
             }
         }
         self.stapled_crls = stapled;
         self.peer_ocsp_response = stapled_ocsp;
-        self.cert_chain = entries.into_iter().map(|(c, _)| c).collect();
+        self.cert_chain = entries.into_chain();
         self.core.transcript.update(raw);
         self.state = State::WaitCertificateVerify;
         Ok(())
@@ -3462,35 +3436,6 @@ impl ClientConnection {
     }
 }
 
-/// Maps an internal error to the alert to send the peer.
-fn alert_for(error: &Error) -> AlertDescription {
-    if let Some(alert) = error.certificate_alert() {
-        return alert;
-    }
-    match error {
-        Error::Decode => AlertDescription::DecodeError,
-        Error::UnexpectedMessage => AlertDescription::UnexpectedMessage,
-        Error::BadRecordMac => AlertDescription::BadRecordMac,
-        Error::BadCertificate => AlertDescription::BadCertificate,
-        Error::UnsupportedVersion => AlertDescription::ProtocolVersion,
-        Error::PeerMisbehaved | Error::InappropriateState | Error::IllegalParameter => {
-            AlertDescription::IllegalParameter
-        }
-        Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords | Error::PlaintextBufferFull | Error::Entropy(_) => {
-            AlertDescription::InternalError
-        }
-        Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
-        Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
-        Error::MissingExtension => AlertDescription::MissingExtension,
-        Error::DecryptError => AlertDescription::DecryptError,
-        Error::CertificateRequired => AlertDescription::CertificateRequired,
-        Error::OcspResponseInvalid => AlertDescription::BadCertificate,
-
-        _ => AlertDescription::HandshakeFailure,
-    }
-}
-
 /// Returns the hash function fixed by a cipher suite, if we recognize the
 /// suite identifier.
 fn suite_hash(s: CipherSuite) -> Option<HashAlg> {
@@ -3558,43 +3503,6 @@ fn patch_psk_binders(
 
 fn is_hello_retry_request(random: &Random) -> bool {
     random == &crate::tls::codec::HRR_RANDOM
-}
-
-/// One entry in the TLS 1.3 `Certificate` message: the cert DER and the
-/// parsed per-cert extension list (RFC 8446 §4.4.2).
-type CertificateEntry = (Vec<u8>, Vec<crate::tls::codec::RawExtension>);
-
-/// Parses a TLS 1.3 `Certificate` message body into the per-entry
-/// `(cert_der, extensions)` tuples (end-entity first).
-pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<CertificateEntry>, Error> {
-    let mut c = ReadCursor::new(body);
-    // RFC 8446 §4.4.2: `certificate_request_context` SHALL be zero length
-    // when the Certificate authenticates the server.
-    if !c.vec_u8()?.is_empty() {
-        return Err(Error::IllegalParameter);
-    }
-    let list = c.vec_u24()?;
-    c.expect_empty()?;
-
-    let mut entries = ReadCursor::new(list);
-    let mut out: Vec<CertificateEntry> = Vec::new();
-    while !entries.is_empty() {
-        // Bound the chain length. The body is only capped by
-        // `MAX_HANDSHAKE_REASSEMBLY` (128 KiB), so without this a peer can
-        // hand `verify_chain_with_crls_verified` tens of thousands of zero-length
-        // entries. No legitimate chain is anywhere near this long.
-        if out.len() >= MAX_CERTIFICATE_ENTRIES {
-            return Err(Error::PathLimit);
-        }
-        let cert = entries.vec_u24()?.to_vec();
-        let exts_bytes = entries.vec_u16()?;
-        if cert.is_empty() {
-            return Err(Error::Decode);
-        }
-        let exts = crate::tls::codec::parse_extensions(exts_bytes)?;
-        out.push((cert, exts));
-    }
-    Ok(out)
 }
 
 /// Builds a `Finished` handshake message from its `verify_data`.
