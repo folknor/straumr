@@ -48,31 +48,35 @@ fn cookie_value(s: &str) -> bool {
     s.bytes()
         .all(|b| b.is_ascii_graphic() && !b"\",;\\".contains(&b))
 }
-pub fn cookies<'a>(h: &RequestHead<'a>) -> impl Iterator<Item = (&'a str, &'a str)> {
+// Keep the name of malformed pairs so a lookup can reject a malformed
+// occurrence of its key even when another occurrence is valid.
+fn cookie_pairs<'a>(h: &RequestHead<'a>) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
     h.header_all("cookie")
-        .filter_map(|v| std::str::from_utf8(v).ok())
-        .flat_map(|s| s.split(';'))
-        .filter_map(|s| s.trim_ascii().split_once('='))
-}
-/// Fail closed on ambiguous session cookies.
-pub fn cookie<'a>(h: &RequestHead<'a>, key: &str) -> Option<&'a str> {
-    let mut found = None;
-    for line in h.header_all("cookie") {
-        for pair in line.split(|b| *b == b';') {
+        .flat_map(|line| line.split(|&b| b == b';'))
+        .filter_map(|pair| {
             let pair = pair.trim_ascii();
-            let Some(i) = pair.iter().position(|b| *b == b'=') else {
-                continue;
-            };
-            if pair[..i].trim_ascii() == key.as_bytes() {
-                let value = std::str::from_utf8(&pair[i + 1..]).ok()?;
-                if found.is_some() || !cookie_value(value) || i != key.len() {
-                    return None;
-                }
-                found = Some(value);
-            }
-        }
-    }
-    found
+            let equals = pair.iter().position(|&b| b == b'=')?;
+            let (raw_name, raw_value) = (&pair[..equals], &pair[equals + 1..]);
+            let name = std::str::from_utf8(raw_name.trim_ascii()).ok()?;
+            let value = std::str::from_utf8(raw_value).ok().filter(|value| {
+                name.len() == raw_name.len() && is_token(name.as_bytes()) && cookie_value(value)
+            });
+            Some((name, value))
+        })
+}
+
+/// Iterate over valid cookie pairs in header order, including duplicates.
+pub fn cookies<'a>(h: &RequestHead<'a>) -> impl Iterator<Item = (&'a str, &'a str)> {
+    cookie_pairs(h).filter_map(|(name, value)| Some((name, value?)))
+}
+
+/// Return the unique valid occurrence of a cookie, failing closed if any
+/// other occurrence of that name has an equals sign, even if malformed.
+pub fn cookie<'a>(h: &RequestHead<'a>, key: &str) -> Option<&'a str> {
+    let mut matches = cookie_pairs(h).filter(|&(name, _)| name == key);
+    let (_, value) = matches.next()?;
+    let value = value?;
+    matches.next().is_none().then_some(value)
 }
 /// Host-only HttpOnly session cookie. Use secure on HTTPS, including behind a proxy.
 pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> io::Result<String> {
@@ -470,4 +474,38 @@ fn parse_port(p: &str) -> Result<u16, WalkError> {
 
 fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ServerConn, ServerEvent};
+
+    #[test]
+    fn cookies_share_pair_validation_and_lookup_requires_uniqueness() {
+        let request = b"GET / HTTP/1.1\r\nHost: example\r\n\
+            Cookie: good=a=b; empty=; bad name=x; spaced =x; quoted=\"x\"; opaque=\xff\r\n\
+            Cookie: spaced=ok; duplicate=first\r\n\
+            Cookie: duplicate=second\r\n\r\n";
+        let mut conn = ServerConn::new();
+        assert_eq!(conn.feed(request), request.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("expected request");
+        };
+        assert_eq!(
+            cookies(&head).collect::<Vec<_>>(),
+            [
+                ("good", "a=b"),
+                ("empty", ""),
+                ("spaced", "ok"),
+                ("duplicate", "first"),
+                ("duplicate", "second"),
+            ]
+        );
+        assert_eq!(cookie(&head, "good"), Some("a=b"));
+        assert_eq!(cookie(&head, "empty"), Some(""));
+        for name in ["bad name", "spaced", "quoted", "opaque", "duplicate"] {
+            assert_eq!(cookie(&head, name), None);
+        }
+    }
 }
