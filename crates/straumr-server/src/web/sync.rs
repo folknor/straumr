@@ -264,7 +264,8 @@ impl App {
     }
     /// A [`blocking_route`](Self::blocking_route) with a limit of its own: at
     /// most `parallel` calls at once on any driver, no waiting queue, 503
-    /// beyond. An executing handler retains its slot until it returns, even
+    /// beyond. Offloaded calls also count against [`max_workers`](Self::max_workers).
+    /// An executing handler retains its slot until it returns, even
     /// after shutdown.
     pub fn sync_route(
         &mut self,
@@ -275,16 +276,17 @@ impl App {
         handler: impl Fn(Request) -> Reply + Send + Sync + 'static,
     ) {
         let slots = Arc::new(Workers::new(parallel));
+        let workers = std::sync::Arc::<_>::clone(&self.workers);
         let handler = Arc::new(handler);
-        self.route(method, path, max_body, move |req| {
+        self.route(method, path, max_body, move |req| -> Task<Reply> {
+            let Some(slot) = slots.permit() else {
+                return Box::pin(async { Response::new(503).into() });
+            };
             let handler = Arc::clone(&handler);
-            match slots.permit() {
-                Some(permit) if req.inline => Box::pin(async move {
-                    let _permit = permit;
-                    handler(req)
-                }),
-                permit => launch(permit, req, move |req| handler(req)),
-            }
+            workers.run(req, move |req| {
+                let _slot = slot;
+                handler(req)
+            })
         });
     }
     /// A layer written as a plain function. Call [`SyncNext::run`] for the
@@ -317,8 +319,8 @@ impl App {
         }));
     }
     /// Maximum concurrent offloaded synchronous handlers, layers and body
-    /// sources for this app. The blocking server runs these inline. The
-    /// default is 256.
+    /// sources for this app. The blocking server runs synchronous handlers,
+    /// layers and uncompressed writers inline. The default is 256.
     pub fn max_workers(&mut self, limit: usize) {
         self.workers.limit.store(limit, Ordering::Relaxed);
     }
@@ -418,9 +420,9 @@ pub(super) fn pipe(
     workers: &Arc<Workers>,
     threads: &Threads,
     info: &ContextInfo,
-) -> Reader {
+) -> io::Result<Reader> {
     let Some(permit) = workers.permit() else {
-        return Box::new(FailedReader(io::ErrorKind::WouldBlock));
+        return Err(io::ErrorKind::WouldBlock.into());
     };
     let (tx, rx) = async_channel::bounded(1);
     // Room for every block in flight, so a spent one is never dropped.
@@ -443,19 +445,19 @@ pub(super) fn pipe(
             phase: straumr_diagnostics::ServerPhase::Spawn,
             kind: error.kind(),
         });
-        return Box::new(FailedReader(error.kind()));
+        return Err(error);
     }
-    Box::new(Incoming {
+    Ok(Box::new(Incoming {
         back: Some(back_tx),
         pull: false,
         data: Box::pin(rx),
         pending: false,
         ended: false,
         current: Cursor::new(Vec::new()),
-    })
+    }))
 }
 
-struct FailedReader(io::ErrorKind);
+pub(super) struct FailedReader(pub(super) io::ErrorKind);
 
 impl futures_lite::io::AsyncRead for FailedReader {
     fn poll_read(

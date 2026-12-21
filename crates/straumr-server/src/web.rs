@@ -74,7 +74,7 @@ type SyncReader = Box<dyn io::Read + Send>;
 type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 #[cfg(feature = "compression")]
 type SourceTransform =
-    Box<dyn FnOnce(&Arc<sync::Workers>, &Threads, &ContextInfo) -> Reader + Send>;
+    Box<dyn FnOnce(&Arc<sync::Workers>, &Threads, &ContextInfo) -> io::Result<Reader> + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
 type Opening = Box<
     dyn FnOnce(
@@ -105,8 +105,17 @@ impl Source {
         threads: &Threads,
         info: &ContextInfo,
     ) -> Reader {
+        self.try_into_async(workers, threads, info)
+            .unwrap_or_else(|error| Box::new(sync::FailedReader(error.kind())))
+    }
+    fn try_into_async(
+        self,
+        workers: &Arc<sync::Workers>,
+        threads: &Threads,
+        info: &ContextInfo,
+    ) -> io::Result<Reader> {
         let producer = match self {
-            Self::Async(reader) => return reader,
+            Self::Async(reader) => return Ok(reader),
             Self::Blocking(mut reader) => {
                 Box::new(move |out: &mut dyn io::Write| {
                     let copied = io::copy(&mut reader, out);

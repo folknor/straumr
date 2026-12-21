@@ -720,3 +720,72 @@ fn parked_sessions_echo_hear_news_and_drain() {
     }
     assert_eq!(server.ended(), 0);
 }
+
+#[test]
+fn limited_routes_share_the_app_offload_budget() {
+    let mut app = App::default();
+    app.max_workers(0);
+    app.sync_route("GET", "/", 0, 1, |_| Response::new(204).into());
+    let request = get("/");
+    let reply = futures_lite::future::block_on(app.exchange(&request, Default::default())).unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 503"));
+    app.max_workers(1);
+    let reply = futures_lite::future::block_on(app.exchange(&request, Default::default())).unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 204"));
+    app.max_workers(0);
+    let server = Running::start(Server::new(app));
+    assert!(server.ask(&request).starts_with("HTTP/1.1 204"));
+    server.finish();
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn compressed_writer_requires_a_worker_before_the_head() {
+    let mut app = App::default();
+    app.max_workers(0);
+    app.blocking_route("GET", "/", 0, |req| {
+        Reply::writer(Response::new(200), None, |_| unreachable!()).compress(&req.head.view())
+    });
+    let server = Running::start(Server::new(app));
+    assert!(
+        server
+            .ask(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
+            .starts_with("HTTP/1.1 503")
+    );
+    let reply = server.ask(b"HEAD / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n");
+    assert!(reply.starts_with("HTTP/1.1 200"));
+    assert!(reply.contains("content-encoding: gzip"));
+    server.finish();
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn compressed_writer_silence_releases_the_connection() {
+    let mut app = App::default();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    app.blocking_route("GET", "/stalled", 0, move |req| {
+        let gate = std::sync::Arc::<_>::clone(&gate);
+        Reply::writer(Response::new(200), None, move |_| {
+            let _released = gate.lock().unwrap().recv();
+            Ok(())
+        })
+        .compress(&req.head.view())
+    });
+    app.blocking_route("GET", "/", 0, |_| Response::new(204));
+    let mut server = Server::new(app);
+    server.config.silence = Duration::from_millis(50);
+    server.admission.max_connections = 1;
+    let server = Running::start(server);
+    let mut peer = server.connect();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    peer.write_all(b"GET /stalled HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
+        .unwrap();
+    assert!(head(&mut peer).starts_with("HTTP/1.1 200"));
+    let mut tail = Vec::new();
+    peer.read_to_end(&mut tail).unwrap();
+    assert!(!tail.ends_with(b"0\r\n\r\n"));
+    assert!(server.ask(&get("/")).starts_with("HTTP/1.1 204"));
+    release.send(()).unwrap();
+    server.finish();
+}

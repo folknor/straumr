@@ -366,13 +366,13 @@ impl Reply {
                 response,
                 None,
                 Source::Transform(Box::new(move |workers, threads, info| {
-                    Box::new(Encoded {
-                        source: source.into_async(workers, threads, info),
+                    Ok(Box::new(Encoded {
+                        source: source.try_into_async(workers, threads, info)?,
                         codec,
                         left,
                         output,
                         done,
-                    })
+                    }))
                 })),
             ),
         }

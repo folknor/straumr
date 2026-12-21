@@ -9,6 +9,8 @@
 //! So does a [`Reply::session`](super::Reply::session) between its events,
 //! which suits many mostly idle WebSockets. Finished threads wait a while for
 //! the next connection that has work before they end.
+//! Async response sources, including compressed writers on workers, have
+//! a per-read [`Config::silence`] budget.
 //!
 //! ```no_run
 //! use std::{io, net::TcpListener, time::Duration};
@@ -321,6 +323,8 @@ impl Worker {
             head: true,
             cell,
             idle_buffer_timeout: self.config.idle_buffer_timeout,
+            silence: self.config.silence,
+            read_slice: self.config.read_slice.min(crate::clock::MAX_OS_TIMEOUT),
         };
         let done = drive(
             &mut wire,
@@ -584,6 +588,8 @@ struct Direct<'a> {
     head: bool,
     cell: &'a ParkCell,
     idle_buffer_timeout: Duration,
+    silence: Duration,
+    read_slice: Duration,
 }
 impl Direct<'_> {
     fn link(&mut self) -> &mut Link {
@@ -657,7 +663,24 @@ impl Wire for Direct<'_> {
                 }
             }
         }
-        futures_lite::AsyncReadExt::read(r.reader(workers, threads, info), b).await
+        let deadline = Deadline::new(self.link().now(), self.silence);
+        let signal = Arc::new(Signal {
+            thread: thread::current(),
+            woken: AtomicBool::new(false),
+        });
+        let waker = Waker::from(std::sync::Arc::<_>::clone(&signal));
+        let mut cx = Context::from_waker(&waker);
+        let reader = r.reader(workers, threads, info);
+        loop {
+            let link = self.link();
+            let left = deadline.left(link.now())?.min(link.remaining()?);
+            if let Poll::Ready(result) = Pin::new(&mut **reader).poll_read(&mut cx, b) {
+                return result;
+            }
+            if !signal.woken.swap(false, Ordering::AcqRel) {
+                thread::park_timeout(left.min(self.read_slice));
+            }
+        }
     }
     async fn exchange(
         &mut self,
@@ -670,7 +693,7 @@ impl Wire for Direct<'_> {
         req.inline = true;
         let head = req.head.view();
         if head.framing() == BodyFraming::None {
-            return Ok(app.call(req).await);
+            return Ok(prepare_reply(c, app, app.call(req).await));
         }
         let upload = Upload {
             link: self.link.take().expect("returned by the exchange"),
@@ -697,7 +720,7 @@ impl Wire for Direct<'_> {
         *c = upload.conn;
         match upload.broken {
             Some(error) => Err(error),
-            None => Ok(reply),
+            None => Ok(prepare_reply(c, app, reply)),
         }
     }
     fn inline(&self) -> bool {
@@ -719,6 +742,32 @@ impl Wire for Direct<'_> {
     fn idle(&mut self, idle: bool) {
         self.slot().idle(idle);
     }
+}
+
+// Start a compressed writer before the driver sends its headers. Bodyless
+// responses must never start the producer or take an offload permit.
+#[cfg(feature = "compression")]
+fn prepare_reply(conn: &ServerConn, app: &App, mut reply: Reply) -> Reply {
+    if conn.response_carries_content(reply.response.status())
+        && matches!(reply.source, Some(Source::Transform(_)))
+    {
+        let (workers, threads, info) = reply.offload.take().expect("set by App::call");
+        match reply
+            .source
+            .take()
+            .unwrap()
+            .try_into_async(&workers, &threads, &info)
+        {
+            Ok(reader) => reply.source = Some(Source::Async(reader)),
+            Err(_) => reply = app.decorate(crate::Response::new(503).into()),
+        }
+    }
+    reply
+}
+
+#[cfg(not(feature = "compression"))]
+fn prepare_reply(_: &ServerConn, _: &App, reply: Reply) -> Reply {
+    reply
 }
 
 /// A connection in the middle of a request body.
