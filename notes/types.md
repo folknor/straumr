@@ -99,7 +99,7 @@ Reported by the http-core and ws hunters.
 `status_allows_body(u16, Method)`, `is_redirect(u16)`,
 `has_complete_representation(u16)`, `status_class(u16) -> Option<_>`,
 `reason_phrase(u16)` and `HttpError::status() -> Option<u16>`. In ws:
-`HandshakeError::NotSwitching(u16)`, `Refusal::status() -> u16`,
+`ResponseRejected::NotSwitching(u16)`, `Refusal::status() -> u16`,
 `write_refusal(status: u16, ..)` (`policy.rs:647`, which checks 400..=599 at
 run time), `verify(status: u16, ..)` and `head::status_line -> u16`.
 
@@ -283,29 +283,6 @@ runs_own_verifier}` methods with the free functions deleted, and the connector's
 its type. `RawKeyTrust::{Pinned(set), RefuseAll, AcceptUnverified}`. `PeerRole`
 and `ChainStatus` enums for the verifier.
 
-## TYP-009 - Handshake phase flags that describe one state machine each
-
-Reported by the tls-handshake hunter.
-
-The server's 0-RTT receive side is now one read epoch in the TLS 1.3 core
-(`ReadEpoch` in `tls/conn/common.rs`), as is the peer-close fact. What is
-left is in the engines:
-
-- Client 0-RTT: `early_data_offered`, `early_data_was_offered`,
-  `early_data_accepted`, `cets`, `early_data_suite` and
-  `deferred_client_hs_secret` (`tls/conn/client.rs`) describe one write-side
-  machine: offered, withdrawn by HelloRetryRequest, accepted or rejected in
-  EncryptedExtensions, ended by EndOfEarlyData. An `EarlyData` enum.
-- PSK: `psk_accepted`, `psk_mode`, `external_psk_identity` and the server's
-  `psk_used` form one outcome: `enum PskOutcome { None, Resumed { mode },
-  External { identity, mode } }`.
-- HRR: `hrr_processed`, `hrr_selected_group` and `hrr_selected_suite` on the
-  client, and the server's `hrr_selected_group`, which handover import fills
-  with a placeholder group just to report that a retry happened.
-  `Option<HrrSelection>`.
-- Close: `handshake_completed` and `State::Closed` still cannot say why the
-  engine closed (graceful, failed, peer alert); a `CloseReason` on `Closed`.
-
 ## TYP-011 - Two certificate alerts still use Unknown codes
 
 `AlertDescription::UNKNOWN_CA` and `CERTIFICATE_REVOKED` in `tls/error.rs`
@@ -416,27 +393,19 @@ accessor and no empty chain, owned by pki.
 
 ## PKI
 
-## TYP-021 - OIDs as `Vec<u64>`, and extension criticality as a discarded tuple bool
+## TYP-021 - Separate key-purpose and policy OIDs from raw arc vectors
 
-Reported by the tls-pki hunter.
+`ExtendedKeyUsage` already represents absent and present EKU on
+certificates and trust anchors. Its entries and `permits` argument still
+use raw arcs, and `tls/pki/policy.rs` uses a local `Vec<u64>` alias. Give
+EKU a `KeyPurpose` and certificate policies a separate `PolicyOid` so
+callers cannot mix the domains. Consider a borrowed OID representation or
+encoded constants to avoid allocating an arc vector for comparisons.
 
-`extended_key_usages() -> Vec<Vec<u64>>`, `TrustAnchor::extended_key_usages:
-Vec<Vec<u64>>`, and `policy.rs`'s `type Oid = Vec<u64>` (a local alias, not a
-type). `certificate_policies() -> Option<(Vec<Vec<u64>>, bool)>`,
-`policy_mappings() -> Option<(Vec<(Vec<u64>, Vec<u64>)>, bool)>`,
-`policy_constraints() -> Option<(Option<u32>, Option<u32>, bool)>` and
-`inhibit_any_policy() -> Option<(u32, bool)>`, where the trailing `bool` is
-criticality and every consumer discards it with `_crit`. An EKU set and a
-policy set are different domains that share one primitive, so a policy OID can
-be checked against an EKU set without complaint. In `der/`, `Reader::read_oid`
-returns body bytes, `parse_oid` allocates a `Vec<u64>`, and every comparison is
-against `&[u64]` consts.
-
-Shape proposed: `ExtendedKeyUsage { Absent, Present(Vec<KeyPurpose>) }` with
-`permits(purpose, any_eku_ok)`, and a separate `PolicyOid`. Use a borrowed or
-interned `ObjectIdentifier`, or compare encoded OID bytes against `const`
-encoded bodies, which removes the per-call allocation and the arc-vector type
-at once.
+Certificate policies, policy mappings, policy constraints and inhibit-any-policy
+accessors return criticality booleans that their consumers discard. Remove
+criticality from the value APIs while retaining extension criticality
+handling in certificate validation.
 
 ## TYP-022 - "No time" travels as `Option<&Time>`; `Time` can be undatable
 
@@ -484,52 +453,13 @@ Reported by the tls-pki hunter.
 certificate, and session-ticket binding hashes the tag in `conn/resume/server.rs`. Shape
 proposed: `DistrustEntry::{Spki, Cert}` with a stable `tag()` owned beside it.
 
-## TYP-026 - Verifier refusals collapse to `BadCertificate`; OCSP outcomes to `Malformed`
+## TYP-026 - Preserve the rejected critical extension's identity
 
-Reported by the tls-pki hunter, rated high.
-
-- Nearly every verifier refusal is `tls::Error::BadCertificate`: a CA lacking
-  BC, missing keyCertSign, EKU mismatch, pathLen exceeded, a name-constraint
-  violation, a distrusted key, CRL undetermined, a policy failure, serial zero,
-  an unsupported critical extension. `search.rs::rejection` then collapses it
-  into `CertificateRejection::Invalid`. An operator cannot tell "your
-  intermediate lacks serverAuth" from "distrusted key", and a machine caller
-  cannot branch on it. Around 60 `map_err(|_| Error::BadCertificate)` sites in
-  `verify.rs` alone.
-- `remember()` (`search.rs:348`) ranks failures by comparing `Error` variants
-  (UnknownIssuer < BadCertificate < Expired < Revoked). That ranking is a
-  domain decision, and it is expressible only because the errors are coarse.
-- `blame_self_signed` (`search.rs:184`) can rewrite `BadCertificate` from any
-  failure into `SelfSignedCertificate` when the leaf happens to be
-  self-signed: a classification heuristic over a catch-all.
-- The `rejected` list in `Search::verify` keeps a refused intermediate's
-  subject only if a lenient `from_der` succeeds. Its error then becomes the
-  reported failure for any child naming that subject, which is diagnostic only.
-- `check_signature_policy` returns `straumr_diagnostics::CrlRejection` even
-  when it gates certificate signatures (`verify.rs:494`): a CRL-diagnostic type
-  doing duty as a general policy verdict. The certificate path then erases it
-  with `map_err(|_| BadCertificate)`.
-- x509 OCSP returns `Error::Malformed` for "stale staple", "future
-  thisUpdate", "no row for leaf" and "max-age exceeded", and
-  `Error::Verification` for a nonce mismatch, responder EKU or responder
-  validity (`x509/ocsp.rs:596-598` says so). The TLS layer folds it all into
-  `OcspResponseInvalid`, so an application using the public `OcspResponse` API
-  cannot tell "stale, refetch" from "forged".
-- `CrlStore::add_der` and `RootCertStore::add_der` report `x509::Error`, so a
-  root refused for malformed nameConstraints and one refused for an
-  unrecognised critical extension both read as `Verification` / `Malformed`.
-- macOS maps `CFErrorGetCode` integers inline (`system/macos.rs:205-210`,
-  `-67818 | -67819`, and so on), while Windows has a named `code` table and
-  `decide::alert`. The macOS table is untested magic numbers.
-
-Shape proposed: an internal `PathError` enum (`NotCa`, `KeyUsage(KeyUsageBit)`,
-`Purpose`, `PathLen`, `NameConstraint(form)`, `Distrusted`,
-`RevocationUndetermined`, `Policy`, `UnsupportedCritical(oid)`, `Expired`,
-`Revoked`, `UnknownIssuer`, `Limit(kind)`) with `PathError::severity()`, mapped
-to the alert and the public `Error` at one boundary. Diagnostics get the precise
-cause, and the self-signed heuristic goes away. A typed OCSP outcome that
-separates stale from forged. The macOS table under named constants (see the
-`system/` entry in `structural.md`).
+`CertProfile::check_critical_extensions` in `x509/mod.rs` drops the
+unrecognized OID when it returns `Error::Verification`. Path and store
+errors can identify an unsupported critical extension but cannot identify
+which one. Carry the OID through the local role check and refusal without
+logging peer-controlled data in diagnostics.
 
 ---
 
@@ -610,15 +540,6 @@ class by which method it calls. The hunter found no misuse. Shape proposed: a
 `Public<T>` / `Secret<T>` wrapper on the exponent argument, so a wrong choice
 is a compile error.
 
-## TYP-040 - The PBES2 cipher choice and IV as a tuple
-
-Reported by the tls-crypto-sym hunter.
-
-`parse_cipher_algid -> (CipherChoice, Vec<u8>)` (`pbes2.rs:502`), with the IV
-length re-validated per arm (`pbes2.rs:353,375`). Shape proposed:
-`CipherParams::{Aes256Gcm { nonce: [u8;12] }, Aes256Cbc { iv: [u8;16] }}`,
-parsed once, which makes the per-arm length checks unconstructible.
-
 ---
 
 ## HTTP
@@ -670,41 +591,6 @@ Shape proposed: `WireBytes` / `DecodedBytes` newtypes, or one `BodyLimits {
 wire, decoded, buffered }` that `Request` overrides as a whole. One `BodyBudget`
 with a typed "short" versus "over" outcome.
 
-## TYP-048 - The HTTP/1 exchange is keyed by a fake HTTP/2 stream id
-
-Reported by the http-client hunter.
-
-`const H1: StreamId = StreamId::ZERO` (`session.rs:25`). The active-exchange map,
-`finish`, `end` (`if key == H1 { retire }`), `uploads`' stack array and
-`readable` all treat stream 0 as "the HTTP/1 exchange", and `finish` checks
-`job.protocol` again to decide whether a stream id is meaningful. Shape
-proposed: `enum ExchangeKey { H1, H2(StreamId) }`, or better, split `Session`
-per protocol (see the engine-adapter entry in `structural.md`).
-
-## TYP-049 - Pool records as bare tuples and strings
-
-Reported by the http-client hunter.
-
-`Origin.connections: Vec<(Option<String>, Entry)>` and `failure:
-Option<(Instant, Option<String>, Error)>` (`client.rs:146-150`). The pool key is
-a `String` from `url.origin().ascii_serialization()`, and the partition is an
-`Option<String>` (a URL path) compared to the failure's partition by `==`.
-`Error::at_origin` re-serializes the origin separately. Shape proposed:
-`OriginKey` and `RoutePartition(Option<String>)` types, plus a `DialFailure {
-at, partition, error }` struct.
-
-## TYP-050 - HTTP/2 header sensitivity as a parallel `&[bool]`
-
-Reported by the http-client hunter.
-
-`send_request_sensitive(parts, end, &sensitive)` (`h2/conn/mod.rs:2289`, built
-in `session.rs:374`). The flags are indexed by position in `RequestParts.fields`.
-The session then pushes `content-length` and `expect` after the user fields,
-which get no flag only because they come last. Inserting any synthesised field
-earlier would shift every flag onto the wrong field. Shape proposed: carry the
-flag in the field (`(name, value, Sensitivity)` or `HeaderField::sensitive`).
-That also removes a `Vec<bool>` per request (see `performance.md`).
-
 ## TYP-052 - `straumr_http::Target` encodes a proxy concept as `tunnel: bool`
 
 Reported by the proxy hunter.
@@ -735,28 +621,6 @@ milliseconds as `NonZeroU64`, while every sibling field is a `Duration`, and
 `BodyLimit(u64)` into http-core so the parser, route and collection APIs can
 share the type. Migrate the parser callers across crates, keeping the parser
 ceiling independent of the application budgets.
-
-## TYP-055 - Route params as `Vec<(String, String)>` of raw text
-
-Reported by the server hunter.
-
-`Request::params` (`web.rs:315`) is a loosely keyed list looked up by linear
-scan, and `param()` returns the raw percent-encoded text. The doc on
-`decode_component` warns against decoding twice or using it as a path. Shape
-proposed: `Params` holding `RawSegment` values, distinct from decoded ones.
-`files::Directory::serve(raw: &str)` takes a `RawSegment`/`RawTail`, so "pass the
-raw tail" is a type rather than a doc sentence.
-
-## TYP-057 - The peer as `Option<SocketAddr>` with `None` meaning Unix
-
-Reported by the server hunter.
-
-The listener carries `peer: Option<SocketAddr>` where `None` means Unix
-(`listener.rs:333,580`, `endpoint.rs:153`), and splits events into `Rejected`
-and `RejectedUnix` for that reason (`listener.rs:18-27`). The web layer has a real
-`Peer { Tcp, Unix, InProcess }` (`web.rs:285`) and converts with
-`map_or(Peer::Unix, Peer::Tcp)` (`web/blocking.rs:290`). Shape proposed: use
-`Peer` from the listener up, and fold the two `Rejected` variants into one.
 
 ## TYP-059 - Server outcomes a caller cannot branch on
 
@@ -804,87 +668,15 @@ and nothing in the crate ever passes `Some`: a dead axis. Shape proposed: one
 
 ## WebSocket
 
-## TYP-065 - `HandshakeError` is four error types in one
+## TYP-066 - The WebSocket policy setter still takes a boolean
 
-Reported by the ws hunter.
-
-It mixes server-side request refusals (`NotGet` ... `UnexpectedBody`),
-client-side response failures (`NotSwitching`, `AcceptMismatch`,
-`UnexpectedExtension`), caller configuration errors (`InvalidRequest` is used
-for bad `OriginPolicy::allow` entries, bad `with_hosts` entries and bad
-`write_request` arguments; `InvalidExtraHeader`; `InvalidStatus`), URL errors
-(`InvalidScheme`, `InvalidUrl`, `ParserDisagreement`), dial preconditions
-(`ProxyCredentialToServer`) and reader misuse (`BufferShrank`). `status()` gives
-400 for every client-side or config variant, where that status means nothing
-(`error.rs:314`), so a server that matches on `status()` can be handed a client
-error and answer 400 with no complaint.
-
-Shape proposed: `RequestRefusal` (each variant carries its status, with no
-default arm), `ResponseRejected`, `ConfigError` and `UrlError`. Only
-`RequestRefusal` gets `status()` and `write_response()`.
-
-## TYP-066 - Transport security as `bool`, `Option<bool>` and `certificate: bool`
-
-Reported by the ws hunter.
-
-`WsUrl.secure` (`url.rs:35`), `AcceptPolicy.secure: Option<bool>`
-(`policy.rs:277`) and `DialError::Tls { certificate: bool }` (`dial.rs:453`). The
-`Option<bool>` is a tri-state ("TLS", "plain", "unknown, maybe behind a proxy")
-whose meaning lives in the docs only. Shape proposed: `enum Transport { Plain,
-Tls }`, and for the policy `enum Endpoint { Known(Transport), BehindProxy }`. A
-`Scheme { Ws, Wss }` owns the default port (CON-062).
-
-## TYP-067 - WebSocket configuration strings validated later, or never
-
-Reported by the ws hunter.
-
-- `OriginPolicy::AllowList { origins: Vec<String> }` is a public enum variant,
-  so it can be built unvalidated, and the unit test does exactly that
-  (`policy.rs:906`). `OriginPolicy` is `#[non_exhaustive]`, but its variants
-  and fields are public, so outside code can match on them and build
-  `AllowList` directly. Every `permits()` parses every entry again
-  (`policy.rs:240`).
-- `AcceptPolicy.hosts: Vec<String>` is parsed again on every `check`
-  (`policy.rs:482`).
-- `ClientHandshake.protocols: Vec<String>`, `.origin: Option<String>` and
-  `.headers: Vec<(String, Vec<u8>)>` are checked only at `write_request`. The
-  builder accepts garbage, and the error turns up later as `InvalidRequest`,
-  `InvalidProtocol` or `InvalidExtraHeader`.
-
-Shape proposed: an owned `WebOrigin` (scheme, host, effective port), an
-`Authority` (host plus optional port), `Token`/`Subprotocol` and `ExtraHeader`,
-each checked once at construction, with `with_protocols`, `with_origin` and
-`with_header` returning `Result` or taking the validated type. Make
-`OriginPolicy` opaque.
-
-## TYP-068 - `ServerHandshake` as a string with an index array
-
-Reported by the ws hunter.
-
-`buf: String` plus `ends: [usize; 4]`, with `part(i)` using the magic indices
-0..3 (`handshake.rs:179-187, 479`). Protocols are joined with `,` and split
-again. Shape proposed: a typed record (`target: Range`, `host: Range`, `origin:
-Option<Range>`, `protocols: SmallVec<Range>`) over the one buffer, which keeps
-the single allocation and removes the index arithmetic. `host` is stored as the
-parsed `HostPort`, because policy parses it again.
-
-## TYP-070 - Give WebSocket Close messages an owned frame
-
-Reported by the ws hunter.
-
-`Message::Close(Option<(CloseCode, String)>)` still uses a bare tuple next to
-the borrowed `CloseFrame`. Give the owned frame named code and reason fields,
-preserve the no-status case, and migrate the tuple patterns in
-`straumr-server/tests/threads.rs` together with the WebSocket callers.
-
-## TYP-072 - `Refusal` keeps raw head bytes and re-parses them on every access
-
-Reported by the ws hunter.
-
-`Refusal { status, head: Vec<u8> }` runs `split()` again on each `headers()` or
-`header()` call and in `Debug` (`head.rs:222-249`), and silently returns nothing
-if that fails. Shape proposed: parse it once into `(status, Vec<(Range,
-Range)>)`.
+Replace `AcceptPolicy::with_secure(bool)` in `straumr-ws/src/server/policy.rs`
+with `with_endpoint(Endpoint)`. The policy stores and exposes `Endpoint`.
+Use `Endpoint::Known(Transport::Plain)` or `Endpoint::Known(Transport::Tls)`
+for a known public scheme and `Endpoint::BehindProxy` when unknown.
+Update the WS examples and tests, `straumr-server/README.md`,
+`straumr-server/examples/async_server.rs` and `straumr-server/tests/threads.rs`
+together.
 
 ---
 

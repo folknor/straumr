@@ -20,42 +20,6 @@ lives here rather than in `consolidations.md`.
 
 ---
 
-## BUG-300 - TLS 1.3 enforces our record size limit only from the application keys
-
-Both TLS 1.3 engines hand the core our negotiated RFC 8449 limit only when
-the read side reaches the application epoch (`install_application` in
-`tls/conn/common.rs`, called from the client's `finish_client_flight` and the
-server's `on_client_finished`). RFC 8449 §4 binds protected records, so the
-client's handshake-protected flight (Certificate, CertificateVerify,
-Finished) can exceed the limit the server echoed and still be accepted; the
-client, which learns the outcome in EncryptedExtensions, has the same gap
-for the rest of the server's flight. Accepted 0-RTT records fall under the
-limit of the handshake that issued the ticket, not this one. Arm the limit
-on the handshake epoch once it is known and test both roles with an
-oversized protected handshake record.
-
-## BUG-263 - TLS 1.2 accepts tickets arbitrarily far ahead of the server clock
-
-`straumr-tls/src/tls/conn/server12.rs` in `try_resume` computes ticket age
-with `now.saturating_sub(parsed.creation_time)`. A nonzero issuance time
-in the future therefore passes the lifetime check with age zero, however
-large the difference. This can extend ticket acceptance after a clock
-rollback or across listeners sharing keys with skewed clocks. TLS 1.3
-already limits future issuance to 60 seconds of skew. Decide the allowed
-skew for TLS 1.2 and test both edges with an injected clock and a sealed
-ticket. A rejected ticket should fall back to a full handshake.
-
-## BUG-211 - A TLS 1.3 abort can send a graceful closure alert
-
-`Connection::abort_with_alert` in `tls/connection.rs` promises a fatal
-alert but accepts any `AlertDescription`. After a TLS 1.3 handshake,
-passing `CloseNotify` sends level 2 with code 0. RFC 8446 §6 gives the
-description precedence, so the peer reports a clean end of data. Code 90
-(`UserCanceled`) lets the peer continue. `CertificateVerifier::verify` can
-also choose either code for a rejection. Restrict fatal alert choices
-at both API boundaries, including the equivalent `Unknown(u8)` values,
-and test what the peer observes.
-
 ## BUG-005 - An RFC 5958 v2 RSA PKCS#8 key is rejected; five PKCS#8 envelope parsers
 
 Reported by the tls-crypto-asym hunter.
@@ -123,9 +87,9 @@ why not?
   fields minus `te`, and handles `host` on its own.
 - `straumr-http-core/src/request.rs:242` `forward_from` has its own list:
   `content-length`, `host`, `proxy-authorization`.
-- `straumr-http/src/client.rs:444-449` rejects (`Error::Invalid`) managed
-  fields plus `host`, `expect` and `proxy-authorization`, which also covers
-  `te`.
+- `straumr-http/src/client/policy.rs` `ReservedHeader::classify` still
+  classifies reserved roles locally. A shared classifier must preserve
+  admission's typed refusal source on `ErrorKind::Invalid`.
 - `straumr-http/src/h2/conn/mod.rs:2355` (`send_request_sensitive`) silently
   drops connection-specific fields and `host`, and accepts `content-length`
   but cross-checks it. `send_head` (`mod.rs:1941`) also drops them silently.
@@ -159,8 +123,8 @@ Defects:
   hunter notes that silent dropping is how framing smuggling survives a
   refactor.
 
-The refusal reason (framing, hop-by-hop, handshake-owned, routing) is lost
-everywhere: names are `&str` and the verdict is a `bool`.
+The low-level boolean checks lose the refusal reason (framing, hop-by-hop,
+handshake-owned, routing).
 
 Owner proposed: a `FieldRole` enum in http-core `fields.rs`, computed once per
 name: `Framing`, `HopByHop`, `Routing` (host), `Expectation`,
@@ -173,32 +137,20 @@ also gets `is_proxy_credential(name)` and `is_connect_forbidden(name)` in the
 style of `be5b631`. The proxy's CONNECT writer is filed in `structural.md` (the
 proxy should drive `ClientConn`).
 
-## BUG-016 - "Is this host loopback?" has four answers that disagree
+## BUG-016 - HTTP and proxy classify loopback hosts independently
 
 Reported by both the http-client and proxy hunters.
 
-Sites:
-- `straumr-http/src/client.rs:451-465` (`https_or_loopback`): only the literal
-  `localhost` (mapped to 127.0.0.1 only) and loopback IP literals.
-  `::ffff:127.0.0.1` is not canonicalised.
-- `straumr-http/src/socket.rs:129-132` `loopback_name`: `localhost`,
-  `*.localhost`, a trailing dot, any case, resolved to both v4 and v6.
-- `straumr-proxy/src/bypass.rs:92-95`: `localhost`, `*.localhost`, or a
-  canonical loopback IP, so `::ffff:127.0.0.1` counts.
-- `straumr-proxy/src/auth.rs:82` `LoginPolicy::allows`: a literal loopback IP
-  only. This is deliberately stricter for credential disclosure, and the proxy
-  hunter considers it a distinct question.
+`straumr-http` uses `socket::loopback_name` for both admission and local
+resolution, but `straumr-proxy/src/bypass.rs` repeats the localhost suffix
+and trailing-dot rules. IP canonicalisation is also separate in HTTP
+`RequestPolicy::route` and proxy host handling.
 
-Defects:
-- `http://app.localhost/` resolves to loopback without DNS, and the proxy
-  layer bypasses it, yet `https_or_loopback` rejects it as non-loopback.
-- `localhost.` is rejected by the client but resolved as loopback by the
-  socket.
-
-Owner proposed: one `Host::loopback() -> Option<LoopbackKind { Literal,
-LocalhostName }>` on a typed host, in http-core or a shared host module. Each
-policy then picks the kinds it accepts, explicitly. See the host-identity entry
-in `types.md`.
+Share a typed host classifier distinguishing canonical loopback IP literals
+from localhost names. HTTP direct loopback and proxy bypass accept both.
+Keep `LoginPolicy::allows` stricter for credential disclosure, accepting
+only literals for its loopback exception. See the host-identity entry in
+`types.md`.
 
 ## BUG-023 - The server ignores `x-gzip`; three content-coding negotiations break ties differently
 
@@ -241,63 +193,19 @@ Result<ContentCoding, NotAcceptable>` with one documented tie-break order. On
 the client, one `DecodePlan` computed once per request, with both the header
 string and the matcher derived from `ContentCoding::ALL`.
 
-## BUG-025 - The documented server-side WebSocket recipe has no Origin check and wrong refusals
+## BUG-025 - Two server Reply doctests bypass the WebSocket acceptance policy
 
-Reported by the ws hunter, with the family-test side from the sftp and
-family-tests hunter.
+The `Reply::takeover` and `Reply::session` examples in
+`straumr-server/src/web/reply.rs` build a 101 directly from
+`ServerHandshake::from_request`. This skips the Origin check and lets a
+foreign page open a socket with the user's cookies. Both examples turn
+all errors into 400, losing the version negotiation response.
 
-Three sites write the 101:
-- `straumr-ws/src/handshake.rs:697` `ServerHandshake::write_response`.
-- `straumr-ws/src/handshake.rs:731` `ServerHandshake::response_fields`.
-- `straumr-http-core/src/message.rs:248` `Response::switching_protocols`.
-
-Each writes `upgrade` and `connection`. Using `response_fields` together with
-`switching_protocols`, the natural combination behind straumr-server, emits
-both fields twice.
-
-The defect: the straumr-server docs (`web.rs:511-523, 548-558`) build the 101
-by hand with only `sec-websocket-accept`. They skip `AcceptPolicy::check`
-entirely, so the documented recipe has no Origin check and no CSWSH defence,
-and they answer every refusal with 400 instead of `err.status()`. That means
-426 for a bad version, without the required `sec-websocket-version` header.
-
-The family tests show the same gap. `Upgraded.state: Box<dyn Any + Send>`
-(`straumr-server/src/web/drive.rs:69`) is recovered with
-`*up.state.downcast().unwrap()` in three places (`family.rs:98, 259, 351`). The
-handshake glue that validates the request and builds the 101 exists only in
-`straumr-server/examples/support/upgrade.rs`, which the family test pulls in
-with `#[path]`. Every user of server plus ws has to rewrite that glue, and the
-downcast fails only at run time.
-
-Owner proposed: `straumr-ws` owns an `Upgrade` value built only from `Decision`
-(see the `Decision` entry in `types.md`), behind a `server` feature, for
-example `ws::upgrade::reply(&RequestView) -> Result<(Response, Connection)>`.
-Pair it with a typed hand-off (a generic `Upgraded<S, St>` or a ws-side
-`downcast` helper). The server consumes it through `Response::from(upgrade)` or
-a `websocket_upgrade(policy)` helper, and never assembles the fields itself.
-The family test then calls the crate API, not an example file.
-
-## BUG-332 - CONNECT can settle a stored password on a caller's authorization header
-
-A proxy can have both credentials and a caller-supplied `Proxy-Authorization`
-header. In `straumr-proxy/src/connector.rs`, the tunnel path admits the
-password even though `Handshake::own_authorization` suppresses Basic and
-Digest. A 407 to the replacement header can then block the unsent password
-on a later request to the same proxy, and a 2xx can mark it proven. The
-forward path skips admission for a replacement header. Separate the
-replacement header's outcome from the stored password throughout admission,
-`ProxyConnector::check`, and the handshake. Cover both status classes and
-a later request without the replacement header.
-
-## BUG-333 - Forwarding hides a login that Basic cannot carry
-
-For a proxy username containing a colon, `Proxy::preemptive_basic` correctly
-holds back the login. Given only a Basic challenge, CONNECT surfaces
-`InvalidInput::BasicCredentials`. In `straumr-proxy/src/http.rs`,
-`Exchange::response` reports `AuthenticationRequired` instead. Repeating
-the request can only get the same challenge. Report the invalid login
-when the challenge selects Basic, while keeping Digest available where
-offered and leaving an unsent password out of the refusal cache.
+Use `AcceptPolicy::upgrade(&req.head.view())` in both routes. Pass the
+response and connection from `Upgrade::into_parts()` to the handoff and
+its closure. Return `refused.response().into()` on failure so a foreign
+Origin gets 403 and an unsupported version gets 426 with
+`sec-websocket-version: 13`.
 
 ## BUG-033 - Two `Proxy-Authenticate` parsers disagree, so a malformed field can still offer NTLM
 
@@ -328,52 +236,3 @@ Owner proposed: one `Challenges` type, parsed once per 407, with
 and Digest all query it. The RFC 9110 challenge grammar is general HTTP, so
 `straumr-http-core` next to `fields.rs` is the better home: the HTTP client
 will need it for `WWW-Authenticate`.
-
-## BUG-215 - A late HTTP/1.1 upload call can write to a later request
-
-After a streamed upload finishes and its response is read, a caller can
-reuse the same `ClientConn` for a second streamed upload. A late `send_body`
-from the first upload writes into the second one and can end its wait for
-100 Continue. A late `end_body` or `end_body_with_trailers` can finish it.
-The methods check only `body_refused` and the current `ReqWrite` in
-`crates/straumr-http-core/src/client.rs`. Bind these calls to the request
-that opened the upload and reject stale calls before changing its framing,
-output or continue state. This occurs with sequential reuse at depth one.
-
-## BUG-275 - The HTTP/1 client can send a new request after EOF
-
-In `crates/straumr-http-core/src/client.rs`, feed a complete HTTP/1.1
-response with `Content-Length: 0`, record EOF and poll through
-`ResponseEnd`. With no unread bytes, `can_send()` is false but
-`is_reusable()` is true. Before another poll, `send_request` changes the
-settled connection to idle and writes a new request that cannot get a
-response. The same write succeeds after EOF on an idle connection.
-
-Check EOF consistently when advertising reuse and admitting new requests.
-Keep processing buffered responses to already pipelined requests and keep
-reporting truncation for incomplete ones.
-
-## BUG-304 - A policy mapping through anyPolicy can lose its issuer policy
-
-In `crates/straumr-tls/src/tls/pki/policy.rs`, `apply_policy_mappings` updates
-existing nodes only. With mappings allowed, an intermediate asserting only
-`anyPolicy` and mapping A to B, followed by a leaf asserting B, leaves only
-B in the user domain. The internal policy verifier rejects a requirement
-for A. RFC 5280 §6.1.4(b)(1) also creates a sibling for A under the
-anyPolicy parent when the current row has anyPolicy but lacks A. Give it
-the full mapped subject set and count it against the same node cap.
-Cover both allowed and inhibited mapping with explicit policy inputs.
-
-## BUG-336 - SFTP sends a write before checking for offset overflow
-
-In `crates/straumr-sftp/src/client.rs`, `Client::write_at` waits for a
-successful WRITE before calling `advance`. A one-byte write at `u64::MAX`
-can therefore change the file even though the caller gets
-`LimitExceeded(Limit::Offset)`. This also matters with append access, where
-the server may ignore the offset. `send_file` queues a chunk before checking
-its end offset, so settling pending requests can deliver that chunk after
-the local limit check fails.
-
-Check the whole range before the first write for a known buffer and check
-each streamed chunk before queueing it. Use a scripted peer to verify the
-last fitting range succeeds and the overflowing write never arrives.

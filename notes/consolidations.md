@@ -138,74 +138,14 @@ then staple) and re-parses `chain.first()` from DER on every resumption.
 Owner proposed: a `pki::verify_server(config, chain, name, staple, time)`
 called by both the engines and resumption.
 
-## CON-017 - "Was the OCSP response signed by the issuer or by a delegated responder?"
+## CON-019 - Use one signature-policy query at call sites
 
-Reported by the tls-pki hunter.
-
-`x509/ocsp.rs::check_for_cert_with_issuer_info` decides it (it tries the
-issuer key, then the responder) and returns only the status.
-`tls/pki/ocsp.rs:111` re-decides it by verifying the response signature under
-the issuer key a second time, purely to learn which branch was taken, so that it
-can then apply distrust and revocation to the responder. That costs a duplicate
-public-key verification per staple. The responder's
-revocation check also gets a fresh `Work::default()` (`tls/pki/ocsp.rs:131`): a
-second, separate budget outside the verification's own.
-
-The x509-side responder policy (EKU, keyUsage, CA:FALSE, validity,
-CertProfile) and the pki-side distrust and revocation for the same responder
-sit in different layers. That split is what forces the re-decision (see the
-dependency-edge entry in `structural.md`).
-
-Owner proposed: the x509 check returns `VerifiedStaple { status, signer:
-Signer::Issuer | Signer::Delegated(Certificate) }`, and the TLS layer matches on
-`signer`.
-
-## CON-018 - Path and chain limits are still scattered
-
-Reported by the tls-pki hunter.
-
-Sites:
-- `PathBudget::default()` (`tls/pki/mod.rs`): signatures 64, expansions 512,
-  closures 32, depth 10, policy_nodes 1000.
-- `check_chain_size`: entries 64 (`MAX_CERTIFICATE_ENTRIES`), 128 KiB per
-  certificate, 512 KiB per chain. The constants are function-local.
-- The name-constraint comparisons cap: a literal `100_000` inline in
-  `enforce_name_constraints` (`verify.rs:750`), not in `PathBudget`, even
-  though it lives on `Work`.
-- `MAX_RDN_ATTRS = 8` (`verify.rs:1203`), the policy-extension entry caps in
-  x509, and the `CrlStore` doc's "64 KiB extension / 128 KiB handshake
-  message" prose that justifies not capping.
-- Windows and macOS call `check_chain_size` themselves (`system/decide.rs`,
-  `system/macos.rs:125`).
-
-`81fc0c9` consolidated the peer limits, and these verifier limits are what
-remains. Owner proposed: one `VerifyLimits` struct (every field, including
-comparisons and RDN attributes) that `Work` carries and the platform verifiers
-read.
-
-## CON-019 - Which signature-policy question: CertificateVerify or chain
-
-Reported by the tls-pki hunter.
-
-`permits`, `permits_certificate` and `advertises(scheme, certificate)` each
-answer part of it. The sha512-PKCS#1 exception is coded three times: the
-`chain_sha512_rsa` flag, the id string `"rsa-pkcs1-sha512"`, and the `0x0601`
-code point. `SignaturePolicy::is_modern` re-derives "equals `modern()`" by an
-order-sensitive field compare, so a new field added to the struct and forgotten
-there gives a silent false.
-
-Owner proposed: a `Use::{Handshake, Chain}` parameter on a single `permits`,
-and `#[derive(PartialEq)]` over a canonical (sorted) permitted set.
-
-## CON-021 - Where the revocation-applicability rule lives
-
-Reported by the tls-pki hunter.
-
-`check_revocation` decides "issuer lacks cRLSign, so undetermined". The x509
-CRL parser separately refuses delta and IDP CRLs at add time, and the store
-doc restates the opt-in rule. The hunter finds this acceptable, but proposes
-that `CrlStore` expose `coverage(issuer) -> Coverage::{NotRequested,
-Lists(..)}`, so the rule lives with the store rather than in `verify.rs` prose.
+Expose the use-aware check in `signature_registry/mod.rs` as a single
+`permits` query. Replace the separate `permits_algorithm`, `permits` and
+`permits_certificate` calls in TLS negotiation, signing and X.509 certificate
+verification. Express whether a key is available and whether the use is
+`Handshake` or `Chain`. Keep explicit TLS 1.2 PKCS#1 SHA-512 verification
+opt-in separate from handshake advertisement.
 
 ## CON-023 - Curve facts and the curve backend are restated outside `CurveId`
 
@@ -423,34 +363,18 @@ headers)` takes the layer's `BodyFraming` as input. Standalone, it calls the
 http-core framing function. ws never interprets Content-Length itself; with a
 parsed head the check is `head.framing() != BodyFraming::None`.
 
-## CON-038 - "Which `#list` elements does this value hold?"
+## CON-038 - Share HTTP list splitting in WebSocket, proxy and CORS readers
 
-Reported by the http-core, ws and server hunters.
-
-Sites:
-- Core `list_elements` (`scan.rs:281`, `grammar.rs:185`), which is quote-aware,
-  and `ListElements` / `RequestHead::header_list` (`head.rs:1768`).
-- `straumr-ws/src/grammar.rs:19 list`, which splits on every comma. ws fails
-  closed (a quoted member spoils the list), so there is no wrong accept, but
-  the server's upgrade detection uses core's splitter, so the two can classify
-  the same `Connection`/`Upgrade` value differently.
-- `straumr-proxy/src/handshake.rs:704`, which splits on every comma, and the
-  proxy `challenge`'s own quote tracker (`handshake.rs:670-697`).
-- `straumr-server/src/web/compress.rs:266, 268, 275, 277` (`cache-control`,
-  `vary`), the `content-type` media type (`compress.rs:259`), entity-tag lists
-  (`files.rs:56-80`, with its own quote toggling), `Accept-Encoding`
-  (`coding.rs`), `access-control-request-headers` (`headers.rs:107`, a plain
-  `split(',')`), and cookies (BUG-024). `compress.rs` hand-rolls this because
-  the outgoing `Response` has no `header_list`.
-- `straumr-server/src/web/headers.rs:471 is_tchar` duplicates
-  `grammar::is_token`, which the same file imports at line 8, and `trim_ows`
-  duplicates `grammar::trim_ows`.
-
-The comma splitters are harmless for token-only lists.
-
-Owner proposed: core `list_elements` / `ListElements` on both incoming and
-outgoing field stores (see the `FieldBlock` entry in `structural.md`). ws keeps
-only its "member must be a token" check.
+- `straumr-ws/src/grammar.rs` still splits every comma in `list`. Use
+  `straumr_http_core::grammar::list_elements` and keep the handshake's
+  token and protocol checks.
+- `straumr-proxy/src/handshake.rs` tracks quoted strings and escapes in
+  `Fields::offers`. Use the response head's `header_list` for the split.
+  Authentication still owns challenge boundaries and parameter parsing.
+- `straumr-server/src/web/cors.rs` splits `Access-Control-Request-Headers`
+  by comma and rejects empty members. Preserve that rejection and the
+  single-field check when sharing the walker. The ordinary HTTP iterator
+  skips empty members.
 
 ## CON-039 - Hop-by-hop membership is kept twice and held together by a test
 
@@ -507,22 +431,6 @@ accessor) that owns `status()` and `io_kind()`, and one sans-IO `UploadPump`
 yielding `NeedRead(deadline) | NeedWrite(bytes) | Data | End |
 Failed(UploadFailure)`. `BodyError` and `UploadFailure` become one type. The
 override becomes `match (failure, reply.body)`.
-
-## CON-042 - "May this request be pipelined?"
-
-Reported by the http-core hunter.
-
-Sites: `ClientConn::can_send` (`client.rs:804-820`) for the request in flight;
-`send_pipelined` (`client.rs:699-709`) for the new request, with its own
-conditions; and `next_queued` (`client.rs:729-733`), which hard-codes
-`idempotent = true`, `upgrade_asked = false` and `connect: false` on the
-assumption that the second check already ran. They agree today because CONNECT
-is not idempotent and the two lists happen to cover the same cases.
-
-Owner proposed: one `fn pipelinable(&RequestPlan) -> Result<(),
-NotPipelinable>` on a per-request record (see the `RequestPlan` entry in
-`structural.md`). The queue stores those records, so `next_queued` copies one
-and no longer resets fields by hand.
 
 ## CON-043 - "Was the request sent?" (retry safety)
 
@@ -665,15 +573,16 @@ Owner proposed: one `probe(read_now: impl FnMut(&mut [u8]) ->
 io::Result<Option<usize>>)` that takes the transport's try-read.
 `Endpoint::try_read` and `tls::Stream::try_read` already have that shape.
 
-## CON-059 - "Bytes left in the declared body" is checked four times
+## CON-059 - Use the engine's length counter in the server reply driver
 
-Reported by the server hunter.
+`straumr-server/src/web/drive.rs` still keeps a second countdown in `Sink`.
+Use a `ServerConn::response_body_length()` snapshot to check buffered and
+incoming bytes before writing. Use core's `BodyLength` for the zero-length
+producer and surplus-byte checks in `Nothing` and `expect_eof`.
 
-`web/drive.rs:600`'s `Sink` and `Nothing` re-derive "the producer wrote a
-different length than declared" separately from the engine's `length_reached`
-and `BodyLengthMismatch`. `Encoded::push` (`compress.rs:104`) and
-`expect_eof` are the other checks. Owner proposed: the engine owns "bytes left
-in the declared body" and exposes it.
+Keep the zero-length probe before sending the head and hold the last
+fixed-length block until the producer succeeds. Only the driver can probe
+the source for EOF or a late error.
 
 ---
 
@@ -693,19 +602,6 @@ Owner proposed: a `Scheme` enum in http-core (`Http, Https, Ws, Wss`) with
 `default_port()` and `is_secure()`. The ws transport flag and the proxy's
 target scheme map onto it (see the scheme entries in `types.md`).
 
-## CON-063 - What a non-101 response means on the WebSocket client
-
-Reported by the ws hunter.
-
-`HeadReader::client` → `verify` → `HandshakeError::NotSwitching(status)`
-throws away the headers (Location, WWW-Authenticate, Retry-After).
-`HeadReader::upgrade` (`pub(crate)`, `handshake.rs:1432`) returns
-`Error::Refused(Refusal)` with the headers kept. So the public sans-IO API gets
-the poorer answer and the drivers get the richer one.
-
-Owner proposed: one client opening machine (see `structural.md`) that returns
-`Opened | Refused(Refusal) | Rejected(ResponseRejected)`. `NotSwitching` goes.
-
 ## CON-066 - Two URL parsers kept in step by a run-time agreement check
 
 Reported by the ws hunter.
@@ -718,23 +614,6 @@ Owner proposed: one parser. Either `straumr_http::Url` learns `ws`/`wss` and
 `WsUrl` becomes a thin view (scheme, authority, origin-form target with the raw
 bytes kept), or `WsUrl` produces the connector `Target` directly without a
 second parse.
-
-## CON-068 - The WebSocket opening I/O loop, three to five times
-
-Reported by the ws hunter.
-
-Server: `blocking::accept_handshake` (`blocking.rs:224`) and
-`tokio::accept_with` (`tokio.rs:1036`), each with the same "best-effort refusal
-write plus report" policy. Client: `blocking::connect_handshake` (`392`),
-`tokio::connect_with` (`1097`) and `dial::upgrade` (`dial.rs:357`). There are
-three `read_some` variants (blocking, tokio, and dial's inline one). The shared
-decisions are the chunk size, EOF meaning `UnexpectedEof`, what to do on
-refusal, and how leftover bytes are handed over. `dial::upgrade` also squeezes
-`Error::Protocol/Closed` into `DialError::Io(io::Error::other(..))`, turning a
-typed outcome into prose.
-
-Owner proposed: the sans-IO client opening in `structural.md`, symmetric with
-the server's `Acceptor`, so each driver is about 20 lines of I/O around it.
 
 ---
 
@@ -786,4 +665,3 @@ session decodes once into the typed answer (`StatVfs`, `Limits`,
 `OneName(Vec<u8>)`, `Data(Vec<u8>)`). `refused`'s unreachable branch, the
 `Name(mut names) if !names.is_empty()` guard (`client.rs:453`) and the second
 decodes all go away. The hunter likens this to the typestate move in `ed029df`.
-

@@ -205,80 +205,36 @@ that was verified. The hunter calls this the PKI analogue of `ed029df` and puts
 it first in its suggested order: most of its type and decision findings fall out
 of it.
 
-## STR-014 - Split `verify.rs`, and collapse six entry points into one `Verifier`
+## STR-014 - Migrate TLS engine callers to the PKI verifier
 
-Reported by the tls-pki hunter.
+The clients and resumption in `tls/conn/client{,12}.rs` and
+`tls/connection.rs` still call `verify_chain_with_crls_verified`. Both
+servers call the free function `verify_client_chain`. Have these callers
+construct `pki::search::Verifier` with the checked time and appropriate
+purpose, use the returned `VerifiedChain`, and remove both functions.
+Route engine key reads through `SignaturePolicy::key_from_spki` and remove
+`cert_key` and `spki_key` in the same change.
 
-`verify.rs` is 6,360 lines (about 1,500 of code). It holds the verification
-entry points (six near-identical wrappers: `verify_chain`, `_with_crls`,
-`_with_crls_verified`, `_for_purpose`, `_with_policy`, `verify_client_chain`),
-the TLS key reads (`cert_key`, `spki_key`, thin wrappers over
-`SignaturePolicy::key_from_spki`),
-revocation (`check_revocation`), signature gating, per-position constraints,
-anchor constraints, the name-constraint engine (DNS, IP, email, URI and DN
-matching with RFC 4518 normalisation), hostname verification (`reference_name`,
-`dns_name_matches`, PSL use), and public `impl Config` / `impl RootCertStore`
-methods.
+## STR-016 - Finish moving hostname helpers, certificate roles and JOSE signing
 
-Move:
-- `pki/name_constraints.rs`: the subtree matchers and
-  `enforce_name_constraints`, a natural fuzz and differential target.
-- `pki/identity.rs`: `ReferenceName`, `verify_hostname`, wildcard and PSL,
-  which also explains why `x509/identity.rs` reaches up into
-  `tls::pki::reference_name` (STR-016). `public_suffix.rs` (142 lines plus a
-  generated table) is used only for the wildcard rule and belongs here too.
-- `pki/revocation.rs`: CRL and OCSP evaluation together. Today
-  `check_revocation` lives in `verify.rs` and stapling in `ocsp.rs`, and
-  responder revocation crosses between them.
-- One `Verifier { roots, crls, time: CheckTime, policy, purpose, limits }`
-  with `.verify(chain) -> VerifiedChain`. `Search` already is this struct, and
-  the wrappers are argument shuffling. `PolicyOptions` is only ever `none()`
-  outside tests (`require` is `cfg(test)`), so either expose it as a real
-  configuration knob or make the test-only entry point the only way in. Today
-  production threads a parameter that can never be anything but the default.
-- The roughly 4,800 lines of tests in one module split along the same seams,
-  with the name-constraint tests next to the name-constraint engine.
+- Move `looks_like_ip_literal` and `has_empty_dns_label` from `x509/cert.rs`
+  to `ident.rs` alongside `ReferenceName`. Update `x509/cert/parse.rs` and
+  the PKI identity and name-constraint matchers to use that module.
+- Unify `CertProfile` in `x509/mod.rs`, `CaRole` in `x509/cert.rs`, EKU
+  roles and the PKI chain purpose under a PKI role that drives critical
+  extension recognition, EKU, keyUsage and CA status. Cover anchors,
+  intermediates, both TLS leaf purposes and delegated OCSP responders.
+- Move `Ps256Signer` out of `x509/identity.rs` and the X.509 exports into
+  the signing primitives or a JOSE module, updating its callers.
 
-## STR-016 - PKI dependency edges that point the wrong way
+## STR-017 - Finish the hostname move and decide how to expose certificate issuance
 
-Reported by the tls-pki hunter.
+Move the hostname lexing helpers from `x509/cert.rs` with the hostname
+matcher in `tls/pki/verify.rs` so both use the same module.
 
-- `x509/identity.rs:60` calls `crate::tls::pki::reference_name`, so the x509
-  layer depends on TLS PKI. `x509/cert.rs` exports `looks_like_ip_literal` and
-  `has_empty_dns_label` as `pub(crate)` helpers that `verify.rs` reaches into.
-  All of these belong in one leaf hostname module (`x509::name`, or a new
-  `ident` module) that both use.
-- `x509/ocsp.rs` depends on `signature_registry::SignaturePolicy` and
-  implements delegated-responder policy (EKU, keyUsage, CA:FALSE, validity,
-  CertProfile), which is path-validation policy inside the parser area, while
-  distrust and revocation for the same responder live in `tls/pki/ocsp.rs`.
-  Either the whole responder decision moves into `tls/pki` (x509 parses and
-  verifies a signature under a given key, and pki decides who may sign), or all
-  of it moves into x509. The current split forces CON-017.
-- `CertProfile` (`x509/mod.rs`) encodes role-specific critical-extension
-  recognition, a PKI policy, in x509. It is a third role enum next to
-  `ChainPurpose` and the implicit leaf/CA/anchor/responder roles. One `Role`
-  enum in pki should drive critical-extension recognition, EKU and keyUsage
-  requirements, and CA status together.
-- `x509/identity.rs` holds `Ps256Signer`, a JOSE signer. It is not X.509, and
-  belongs with the signing primitives or in a `jose` module.
-- `check_signature_policy` returns `straumr_diagnostics::CrlRejection`, so the
-  diagnostics crate's type is doing domain-verdict duty (TYP-026).
-
-## STR-017 - `x509/cert.rs` does four jobs
-
-Reported by the tls-pki hunter.
-
-Its 4,116 lines hold building and issuing (`issue*`, `self_signed*`, `prepare`,
-`build_tbs*`, `legacy_extensions`), parsing and accessors, name-constraint
-parsing (`NameConstraints`, `NameSubtrees`, CIDR mask checks), and hostname
-lexing (`looks_like_ip_literal`, `parse_ipv4`).
-
-Move: `cert/build.rs`, `cert/parse.rs` (→ `ParsedCert`), `name_constraints.rs`
-(types plus parser, shared with the pki matcher), and the hostname module from
-STR-016. The issuance builders are test-CA tooling, and the hunter suggests
-putting them behind a feature, since they widen the audit surface of the accept
-path.
+Decide whether certificate issuance should be feature-gated. It is exposed
+through the public X.509 API today, and a feature would need to cover its
+workspace callers and the all-feature gate configuration.
 
 ## STR-018 - `system/`: a backend enum, and a pure decision half for macOS
 
@@ -388,23 +344,6 @@ test fixtures, in which case they belong in a `#[cfg(test)] mod fixtures` next t
 their users, not on the public type. Today the shipped API looks different from
 the tested one.
 
-## STR-025 - Test-only bignum algorithms beside production ones
-
-Reported by the tls-crypto-asym hunter.
-
-`bignum/mod.rs:15-21` compiles `ct_inverse`, `inverse` and `prime` (483, 270 and
-570 lines) only for tests, while production uses `safegcd`. If they are oracles
-for safegcd, they belong in a `bignum/oracle/` test tree, named as oracles.
-Otherwise, delete them. As it stands, the module list reads as three inversion
-algorithms of equal standing.
-
-## STR-028 - Migrate proxy authentication to the shared legacy digests
-
-Enable `straumr-tls/legacy-digests` for proxy authentication and switch
-`ntlm.rs` and `digest.rs` to `straumr_tls::hash::legacy::{Md4, Md5}` and
-the shared `Hmac<Md5>`. Remove `straumr-proxy/src/md.rs` and its module
-declaration. The TLS crate carries the RFC digest and HMAC vectors.
-
 ## STR-029 - `kdf/pbes2.rs` is a key-container format, not a KDF
 
 Reported by the tls-crypto-sym hunter.
@@ -462,14 +401,6 @@ reference oracles (CON-025) test the same property.
 
 ## HTTP
 
-## STR-360 - The sans-IO HTTP build pulls in two driver dependencies
-
-`straumr-http/Cargo.toml` unconditionally enables `async-lock` and
-`futures-lite`. Their uses in `src/` all require `blocking` or `tokio`.
-The minimal sweep of `brokkr check -p straumr-http` reports both as unused.
-Make both optional and activate them from each driver feature. Check the
-driverless build as well as the two drivers independently.
-
 ## STR-033 - Move the HTTP/2 engine out of the client crate
 
 Reported by the http-client hunter, as its headline. The server hunter's ALPN
@@ -495,71 +426,6 @@ The server's TLS listener refuses any configured ALPN other than `http/1.1`
 is a policy the TLS config cannot express itself. The server hunter notes that
 if h2 server support lands, this check and the hard 505 and HTTP/1.1
 assumptions move together, so they should sit next to each other.
-
-## STR-034 - One role-parameterised h2 `Stream` with role-specific meanings
-
-Reported by the http-client hunter.
-
-`Connection<R: Role>` is a typestate, but `Stream` (`h2/conn/mod.rs:492`) is
-shared. For the client, `responded: true` means "the head left"
-(`mod.rs:2416`), and for the server it means "a response was sent". The
-`priority` and `protocol` (server) and `send_length`/`response_status` (client)
-fields share one struct. Move: `Stream<R::StreamState>`, or split the per-role
-halves, in the spirit of `ed029df`. `client_tests.rs` and `tests.rs` sit side by
-side under `h2/conn/` because the module holds both roles, and they split
-naturally with this move and STR-033.
-
-## STR-035 - `session.rs` is three jobs; normalise both engines behind one adapter
-
-Reported by the http-client hunter.
-
-`session.rs` (1,087 lines) is: (1) a cross-thread pipe and permit protocol
-(`Capacity`, `Permit`, `Pipe`, `Incoming`, `Reservation`); (2) protocol
-adaptation (`Wire::{One, Two}`, with `match self { One(..) => .., Two(..) => ..
-}` in `output`, `consume`, `reset`, `begin`, `send`, `received` and `drain`); and
-(3) per-exchange policy (timeouts, expect-continue, interim, upload completion).
-`Wire::One(Box<ClientConn>, Vec<u8>, usize)` is a bare tuple
-that re-implements an output buffer the h2 engine owns internally.
-
-Move: a `trait Engine { begin, send, poll -> ExchangeEvent, output, consume }`
-with `H1Engine` and `H2Engine` adapters that emit one normalised event enum
-(`Head { status, headers, framing }`, `Data`, `End`, `Interim`,
-`Failed(Dispatch, kind)`). The session pump becomes protocol-agnostic. The
-adapters report dispatch state and the `H1 = StreamId::ZERO` trick (TYP-048)
-goes away.
-
-## STR-036 - Extract the admission and redirect policy from `Client::follow`
-
-Reported by the http-client hunter.
-
-`client.rs::follow` is a 200-line loop holding a sans-IO redirect policy.
-Request admissibility (scheme, userinfo, CONNECT, managed fields), loopback
-pinning, default headers, limit checks, resume validation, redirect
-classification (the rewrite rule, cross-origin header scrubbing,
-content-header stripping, the downgrade ban, hop counting) and decode selection
-are all inline. The high-level client has almost no unit tests of its policies
-(one clock test in `client.rs`); redirect, admission and pool decisions are
-testable only end to end.
-
-Move: `RequestPolicy::admit(&Request, &Config) -> Result<Admitted>`, owning
-BUG-013's client side, BUG-016 and TYP-046. And `RedirectPolicy::next(&Sent,
-&Head) -> RedirectStep { Final, Follow(Request), Refused(reason) }`, pure and
-unit-testable without a socket, which fixes TYP-051's silent fall-through and
-owns CON-049.
-
-## STR-037 - `acquire` mixes pool topology with admission and dialing
-
-Reported by the http-client hunter.
-
-`client.rs:221-404` takes the pool lock four times and interleaves the origin
-LRU, idle eviction, dial-failure caching, per-host caps, the global semaphore
-with victim eviction (it evicts an idle connection from any origin, line 333),
-and the connect itself. The `Pool` type is `Arc<Mutex<HashMap<String,
-Origin>>>` with all its logic in `Client`.
-
-Move: a `Pool` type with `checkout(key, partition) -> Checkout::{
-Reused(Reservation), Dial(DialTicket), Failed(Error)}` and `checkin`, with the
-I/O kept in `Client`. The state then sits with the behaviour that acts on it.
 
 ## STR-038 - Two connect stacks: `Connector` and `ConnectRoute`
 
@@ -593,13 +459,11 @@ for peer limits, and drop the stack-array coupling.
 
 Reported by the http-client and http-core hunters.
 
-- `retry_after` and `after` (instant saturation) live in `straumr-http`'s
-  `request.rs` next to the error type. They belong in http-core (header grammar)
-  and in `clock`, respectively.
-- `request.rs` holds the error type, which should be its own module.
+- `retry_after` lives in `straumr-http/src/request.rs`. Move Retry-After
+  header parsing into http-core.
 - `DEFAULT_TCP_KEEPALIVE` lives in the sans-IO http-core's `lib.rs`, and
   `straumr-http`'s `socket` re-exports it. It is a driver and transport
-  concern, owned by the grammar crate.
+  concern currently owned by the grammar crate.
 - `straumr-http/src/tls.rs`'s `TlsPolicy` is used by the proxy, ws and the
   client. It is trust-policy glue that might belong in straumr-tls as a
   client-config factory, rather than in the HTTP client.
@@ -622,22 +486,6 @@ chunked }, Sent}`; and `Failed { request_line_is_head }` as its own variant, so
 the synthesised method is not computed from a `self.info` that might be `EMPTY`.
 `respond` then becomes `match (exchange, response_phase)` with no flag checks.
 The hunter calls this the shape `ed029df` removed from the TLS 1.2 engine.
-
-## STR-042 - `ClientConn` needs a per-request record
-
-Reported by the http-core hunter.
-
-`asked`, `upgrade_asked`, `upgrade_offer`, `keep_alive`, `idempotent`,
-`req_chunked`, `waiting_continue`, `body_refused`, `interim_bytes` and
-`interim_count` all describe the request being answered, and are spread across
-the struct. `Queued` keeps only `asked` and `close`, and `next_queued` fills in
-the rest with constants.
-
-Move: a `RequestPlan` (method, asked, offer, close, expect, body mode) produced
-by `write_request`, and a ring of `RequestPlan`s. `send_request` and
-`send_pipelined` then share all their code except one guard, and CONNECT can be
-excluded from the pipeline explicitly, where today it relies on CONNECT being
-non-idempotent. This owns CON-042 and TYP-044.
 
 ## STR-043 - Outgoing and incoming fields are two unrelated stores
 
@@ -715,37 +563,6 @@ converts at every response (`session.rs:236`, `:598`, `:605`), and
 Move, pre-1.0: choose one. Either core grows a `Status`/`Method`/`FieldName`
 vocabulary that `straumr-http` re-exports, or core types implement `From` into
 and out of `http` in one module.
-
-## STR-047 - Module seams inside http-core
-
-Reported by the http-core hunter.
-
-- `class.rs`, `grammar.rs` and `scan.rs` are three layers over one grammar.
-  `grammar.rs` is the public re-export of `scan.rs` functions under the same
-  names (`is_token`, `trim_ows`, `is_host_value`, `parse_decimal`, ...).
-  `scan.rs` is 1,131 lines mixing grammar predicates with `push_hex` and
-  `push_decimal` (writers) and `find_byte` (SIMD-ish search). Split by role:
-  `grammar` (predicates, public), `wire::write` (number and field writers),
-  `memchr`.
-- `message.rs` owns `Response` and also the outgoing-field validation that
-  `Request` uses (`push_field`, `check_field`, `check_trailers`,
-  `check_upgrade_protocol`). That validation is BUG-013's outgoing policy and
-  belongs next to `fields.rs`.
-- `forward.rs` implements methods on `RequestHead`, which is fine, but
-  `Request::forward_from` (in `request.rs`) keeps its own drop list next to it.
-  Put the whole proxy-forwarding policy (hop-by-hop, plus "rebuilt by the
-  proxy": CL, host, proxy-auth) in `forward.rs` as one `ForwardPolicy`.
-- `head.rs` (2,096 lines) holds the scanner, field parsing, `Version`,
-  `BodyFraming`, `TargetForm`, `FieldFacts`, target validation,
-  `interpret_request`, the `Headers` iterators and `RequestHead`, while
-  `response.rs` holds `interpret_response`. The two interpreters should sit in
-  one `interpret.rs` with their shared `scan_fields`, `body_framing` and
-  `FieldFacts::persistence`.
-- `request.rs` and `response.rs` are behind the `client` feature, but
-  `response.rs` is the response parser and `message.rs` is the response
-  builder, so the names are swapped relative to their contents. Rename to
-  `out/request.rs`, `out/response.rs`, `parse/request.rs` and
-  `parse/response.rs`, or similar.
 
 ## STR-048 - Cross-crate HTTP tests: a differential head corpus and the missing seams
 
@@ -837,24 +654,11 @@ twice, and `serve_with_context` writes `#[cfg(not(feature="tls"))] tls: false`
 in two places. Move: the listener source carries `Security { Plain,
 Tls(Acceptor) }` once, and the registry entry asks the transport how to wake it.
 
-## STR-052 - `web.rs` and `headers.rs` each do several unrelated jobs
+## STR-052 - SSE event encoding lives in `web::headers`
 
-Reported by the server hunter.
-
-`web.rs` (775 lines) holds the `Body` reader and route-limit meter, the
-`Incoming` packet channel reader, `Reply` construction (eight constructors
-across four delivery mechanisms), `Upgrade`, the `Source` conversion to async,
-`App` with CORS, dispatch, 415 and 417, `permissive_origin`, and
-`decode_component`. `headers.rs` is five things: auth credentials, cookies,
-CORS, SSE event encoding, and forwarded-IP walking.
-
-Move: `body.rs` (Body, Incoming, and BlockingBody from `sync.rs`), `reply.rs`
-(Reply, Source, Upgrade, with TYP-056's sum type), `app.rs` (App, Next,
-dispatch), and `cors.rs` (`preflight` from `headers.rs` plus
-`permissive_origin`; the CORS policy is currently split across two files).
-`client_ip` with its RFC 7239 parser is a real module and belongs in its own
-`forwarded.rs`, or in http-core's `forward.rs`, which already holds
-`is_hop_by_hop`.
+Move `event` and `HEARTBEAT` from the request-header helpers to an SSE
+module with the event response helpers. Update callers, including the
+blocking session coverage in `straumr-server/tests/threads.rs`.
 
 ## STR-055 - Tokio multi-listener admission and the separate stub driver
 
@@ -920,18 +724,6 @@ Refused(Refusal) | Rejected(..)`. It also returns the `Connection` built with th
 right entropy (today dial builds it a third way, `dial.rs:234`). blocking, tokio
 and dial then each become about 20 lines of I/O around it, which absorbs
 CON-068.
-
-## STR-061 - `ws/handshake.rs` mixes four jobs, and `policy.rs` extends it
-
-Reported by the ws hunter.
-
-`handshake.rs` (1,750 lines) holds the accept-key computation, server request
-validation, client request writing and response verification, and the resumable
-`HeadReader`. `policy.rs` then extends `ServerHandshake` with `accept()`
-(`policy.rs:589`), so the server type's behaviour is spread over two files.
-Move: split by side, into `server/{request.rs, policy.rs, acceptor.rs}` and
-`client/{request.rs, verify.rs, opening.rs}`, with `accept_key` in `keys.rs`,
-which already claims the nonce.
 
 ## STR-064 - WebSocket tests are grouped by when they were written
 
@@ -1073,30 +865,6 @@ a transport and opens the way to fuzzing the reorder logic. And `atomic.rs`
 owning `Atomic` with all its transitions (`opened(handle)`, `commit_queued(id)`,
 `outcome(reply)`), with the client only storing it.
 
-## STR-074 - `sftp/limits.rs` is a grab-bag, and `OUTPUT_BUFFER` bounds nothing
-
-Reported by the sftp hunter.
-
-It mixes protocol bounds (`MAX_PACKET`, `MAX_HANDLE`), session bounds
-(`MAX_OUTSTANDING`, `CLOSE_RESERVE`, `OUTPUT_BUFFER`), driver buffer sizes
-(`IO_BUFFER`, `RECEIVE_BUFFER`, `SEND_BUFFER`, `STDERR_*`), `SessionOptions`
-defaults, backoff timings and timeout validation. `OUTPUT_BUFFER` is used only as
-a compaction trigger (`session.rs:159`) and bounds nothing, though its doc says
-"Maximum buffered request bytes": either enforce it in `Session::queue` or rename
-it. Move: each constant into the module that enforces it, keeping one table for
-the real cross-module limits, as `81fc0c9` did.
-
-## STR-075 - A dropped `RemoteFile` leaks its server handle until disconnect
-
-Reported by the sftp hunter.
-
-The `RemoteFile.session: u64` id comes from a global counter and is checked at
-run time (`ForeignHandle`), which the hunter finds acceptable. But dropping a
-`RemoteFile` leaks the server handle until disconnect, and `must_use` is the only
-guard. The client already has a cleanup path (`transient`/`close_abandoned`).
-Move: a drop-registered close queue, such as a shared `Arc<Mutex<Vec<Handle>>>`
-drained by `settle`, which makes a leak impossible without adding a lifetime.
-
 ## STR-076 - SFTP tests: no round-trip property test of the wire model
 
 Reported by the sftp hunter.
@@ -1107,15 +875,3 @@ the server side from the typed model, so there is no round-trip property test
 (`Request` encode → server decode, and the reverse). Move: a small `#[cfg(test)]`
 or `test-support` server codec, which allows proptest round-trips without
 weakening the hand-written oracle.
-
-## STR-077 - Small SFTP smells: a dead failure value and a late limit
-
-Reported by the sftp hunter.
-
-- The blocking `Pipes::pump` builds `Closed(Failure { io })`, but `Client::fail`
-  replaces the failure with `last_words()`. Only the `poll_failure` merge keeps
-  `io`. That works, but the value built in `pump` is dead.
-- `Request::encode` reports `LimitExceeded("the request is too long")` only
-  after the whole body has been encoded (`wire.rs:367`). A `write_at` larger
-  than `write_chunk` cannot hit it, but the public `Request::Write` with
-  arbitrary data can. The hunter calls this fine, just late.
