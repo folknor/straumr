@@ -35,10 +35,12 @@
 //! same [`super::common::RecordBuffers`] the TLS 1.3 core uses; the alert and
 //! close rules run in [`record12::drive`].
 
+use super::StoredSession12;
 use super::client::ClientCertConfig;
 use super::client::ClientKey;
 #[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
+use super::resume::client::{SessionScope, SessionVersion};
 use crate::ct::ConstantTimeEq;
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
@@ -374,114 +376,13 @@ pub(crate) const DOWNGRADE_SENTINEL_TLS11_OR_BELOW: [u8; 8] =
 /// RFC 7507 §4: the `TLS_FALLBACK_SCSV` pseudo-suite codepoint.
 pub(crate) const TLS_FALLBACK_SCSV: u16 = 0x5600;
 
-/// A resumable session for the TLS 1.2 client (RFC 5077). Persist this
-/// across connections; pass it back via [`ClientConfig12::with_session`] to
-/// attempt resumption.
-///
-/// The `Debug` output redacts the master secret and the ticket bytes.
-#[derive(Clone)]
-pub struct StoredSession12 {
-    /// The opaque ticket bytes received in `NewSessionTicket`. We re-present
-    /// these unchanged in the next ClientHello's `session_ticket` extension.
-    pub ticket: Vec<u8>,
-    /// The 48-byte master secret derived on the originating connection - the
-    /// resumed handshake's PRF expands this into a fresh key block.
-    pub master_secret: [u8; 48],
-    /// The cipher-suite of the originating connection. The resumed handshake
-    /// MUST pick this same suite.
-    pub cipher_suite: u16,
-    /// ALPN protocol negotiated on the originating connection, if any.
-    pub alpn: Option<Vec<u8>>,
-    /// Wall-clock time the NST arrived (for caller-side expiry). The server
-    /// has its own expiry policy; both are advisory.
-    pub received_at: Option<Time>,
-    /// RFC 7627 §5.3 - whether the originating session used Extended Master
-    /// Secret. Resumption MUST preserve this status: if `true`, the resumed
-    /// handshake's `extended_master_secret` MUST be negotiated; if `false`,
-    /// it MUST NOT. Cross-EMS resumption is rejected with
-    /// `IllegalParameter`.
-    pub ems_used: bool,
-    /// The server name the originating handshake authenticated. An
-    /// abbreviated handshake carries no certificate, so the session is only
-    /// offered to this same name (ASCII case-insensitive).
-    pub server_name: String,
-    /// Whether the originating handshake verified the server certificate. A
-    /// session minted with verification off is never resumed under a config
-    /// that verifies - it would inherit an unauthenticated peer.
-    pub verify_certificates: bool,
-    /// The `ticket_lifetime_hint` from `NewSessionTicket` (RFC 5077 §3.3).
-    /// `0` means the server gave no hint and the ticket has no client-side
-    /// expiry.
-    pub lifetime_seconds: u32,
-}
-
-impl StoredSession12 {
-    /// Whether this session may be offered on a connection to `server_name`
-    /// with the given verification setting at time `now` (`None`: no clock,
-    /// so no expiry check). Mirrors the TLS 1.3 [`super::StoredSession`]
-    /// scoping: same name, no weaker verification context, not expired -
-    /// and, like it, a ticket no longer than the 16 KiB the client stores
-    /// (a larger one could not be re-presented in a ClientHello).
-    pub(crate) fn usable_for(
-        &self,
-        server_name: &str,
-        verify_certificates: bool,
-        now: Option<Time>,
-    ) -> bool {
-        let expired = match (now, self.received_at.as_ref()) {
-            (Some(now), Some(at)) => now.to_unix().checked_sub(at.to_unix()).is_none_or(|age| {
-                age >= u64::from(crate::tls::limits::SESSION_LIFETIME_MAX_12)
-                    || (self.lifetime_seconds != 0 && age >= u64::from(self.lifetime_seconds))
-            }),
-            _ => true,
-        };
-        self.ems_used
-            && !self.ticket.is_empty()
-            && self.ticket.len() <= crate::tls::limits::MAX_SESSION_TICKET_LEN
-            && self.server_name.eq_ignore_ascii_case(server_name)
-            && self.verify_certificates == verify_certificates
-            && !expired
-    }
-}
-
-impl core::fmt::Debug for StoredSession12 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StoredSession12")
-            .field(
-                "ticket",
-                &format_args!("<{} bytes, redacted>", self.ticket.len()),
-            )
-            .field("master_secret", &format_args!("<48 bytes, redacted>"))
-            .field("cipher_suite", &format_args!("{:#06x}", self.cipher_suite))
-            .field("alpn", &self.alpn)
-            .field("received_at", &self.received_at)
-            .field("ems_used", &self.ems_used)
-            .field("server_name", &self.server_name)
-            .field("verify_certificates", &self.verify_certificates)
-            .field("lifetime_seconds", &self.lifetime_seconds)
-            .finish_non_exhaustive()
-    }
-}
-
-// A stored session is the long-lived home of a connection's master secret
-// (it outlives the connection that derived it, waiting for resumption).
-// Scrub the secret when the session is dropped, with the crate's volatile
-// `zeroize` stores.
-impl Drop for StoredSession12 {
-    fn drop(&mut self) {
-        super::wipe(&mut self.master_secret);
-    }
-}
-
-/// Drops `config.session` unless [`StoredSession12::usable_for`] allows
-/// offering it to `server_name` under this config - the check the TLS 1.3
-/// client applies to its own sessions.
+/// Drop an ineligible session before constructing the ClientHello.
 fn drop_unusable_session(config: &mut ClientConfig12, server_name: &str) {
-    let now = config.clock.unix_seconds().map(Time::from_unix);
+    let now = config.clock.unix_seconds();
     if config
         .session
         .as_ref()
-        .is_some_and(|s| !s.usable_for(server_name, config.verify_certificates, now))
+        .is_some_and(|s| !s.offerable(server_name, config.verify_certificates, now))
     {
         config.session = None;
     }
@@ -723,10 +624,7 @@ pub struct ClientConnection12 {
     client_cert_scheme: Option<SignatureScheme>,
     /// RFC 5077 resumption: the most recent ticket we received from the
     /// server (set when a `NewSessionTicket` arrives during the handshake).
-    received_ticket: Option<(Vec<u8>, Time)>,
-    /// Lifetime hint from the received NST, in seconds. Held for caller
-    /// consumption (currently unused by the state machine).
-    received_ticket_lifetime: u32,
+    received_ticket: Option<SessionScope>,
     /// RFC 5077 §3.3 permits exactly one `NewSessionTicket` per handshake.
     /// Set when the first one is consumed; a repeat is `unexpected_message`.
     /// Without this a peer could stream NSTs for as long as it liked - each
@@ -844,7 +742,6 @@ impl ClientConnection12 {
         let resume_session_id = config
             .session
             .as_ref()
-            .filter(|s| !s.ticket.is_empty())
             .map(|_| {
                 let mut sid = alloc::vec![0u8; 32];
                 rng.try_fill_bytes(&mut sid).map_err(Error::Entropy)?;
@@ -885,7 +782,6 @@ impl ClientConnection12 {
             cert_request_received: false,
             client_cert_scheme: None,
             received_ticket: None,
-            received_ticket_lifetime: 0,
             nst_received: false,
             resumed: false,
             resume_session_id,
@@ -954,7 +850,7 @@ impl ClientConnection12 {
         // compat-mode `legacy_session_id` without a ticket never resumes.
         let carried_ticket =
             ext::find(&ch.extensions, ExtensionType::SESSION_TICKET).is_some_and(|t| {
-                !t.is_empty() && config.session.as_ref().is_some_and(|s| s.ticket == t)
+                !t.is_empty() && config.session.as_ref().is_some_and(|s| s.scope.ticket == t)
             });
         let resume_session_id =
             (carried_ticket && !ch.session_id.is_empty()).then(|| ch.session_id.clone());
@@ -1014,7 +910,6 @@ impl ClientConnection12 {
             cert_request_received: false,
             client_cert_scheme: None,
             received_ticket: None,
-            received_ticket_lifetime: 0,
             nst_received: false,
             resumed: false,
             resume_session_id,
@@ -1090,7 +985,7 @@ impl ClientConnection12 {
             .config
             .session
             .as_ref()
-            .map(|s| s.ticket.as_slice())
+            .map(|s| s.scope.ticket.as_slice())
             .unwrap_or(&[]);
         extensions.push(ext::session_ticket(ticket_bytes));
         // RFC 7250 §3 server_certificate_type / client_certificate_type,
@@ -1216,17 +1111,12 @@ impl ClientConnection12 {
             return None;
         }
         let (hello, master) = self.session.keyed().ok()?;
-        let (ticket, received_at) = self.received_ticket.take()?;
         Some(StoredSession12 {
-            ticket,
+            scope: self.received_ticket.take()?,
             master_secret: master,
             cipher_suite: hello.suite.suite.0,
             alpn: self.alpn_negotiated.clone(),
-            received_at: Some(received_at),
             ems_used: self.ems_negotiated,
-            server_name: self.server_name.clone(),
-            verify_certificates: self.config.verify_certificates,
-            lifetime_seconds: self.received_ticket_lifetime,
         })
     }
 
@@ -2254,22 +2144,17 @@ impl ClientConnection12 {
             }
             self.nst_received = true;
             let nst = NewSessionTicket12::decode(body)?;
-            // RFC 5077 puts the ticket in a u16 field (~64 KiB), but it is
-            // re-presented verbatim in a later ClientHello's
-            // `session_ticket` extension, so an oversized one is a hello we
-            // could not encode. Like the TLS 1.3 client, keep only tickets up
-            // to `MAX_SESSION_TICKET_LEN`; the handshake itself is unaffected.
-            if !nst.ticket.is_empty()
-                && nst.ticket.len() <= crate::tls::limits::MAX_SESSION_TICKET_LEN
-            {
-                self.received_ticket = self
-                    .config
-                    .clock
-                    .unix_seconds()
-                    .map(Time::from_unix)
-                    .map(|time| (nst.ticket, time));
-                self.received_ticket_lifetime = nst.lifetime;
-            }
+            let version = SessionVersion::Tls12 {
+                ems: self.ems_negotiated,
+            };
+            self.received_ticket = SessionScope::capture(
+                version,
+                &self.server_name,
+                self.config.verify_certificates,
+                self.config.clock.as_ref(),
+                nst.ticket,
+                nst.lifetime,
+            );
             self.transcript.update(raw);
             return Ok(());
         }
@@ -3025,8 +2910,8 @@ mod tests {
         // Once the server's Finished has verified, the ticket is released.
         c.handshake_completed = true;
         let s = c.take_session().expect("session after completion");
-        assert_eq!(s.ticket, alloc::vec![0xEE; 16]);
-        assert_eq!(s.lifetime_seconds, 3600);
+        assert_eq!(s.scope.ticket, alloc::vec![0xEE; 16]);
+        assert_eq!(s.scope.lifetime_seconds, 3600);
     }
 
     /// The TLS 1.2 counterpart of the TLS 1.3 check: with a clock that has no
@@ -3097,15 +2982,17 @@ mod tests {
     /// RFC 5077 §3.4 - a stored session for the client unit tests below.
     fn stored_session(suite: CipherSuite) -> StoredSession12 {
         StoredSession12 {
-            ticket: alloc::vec![0xab; 40],
+            scope: SessionScope {
+                ticket: alloc::vec![0xab; 40],
+                received_at: crate::tls::connection::clock().unwrap(),
+                server_name: String::from("example.com"),
+                verify_certificates: true,
+                lifetime_seconds: 0,
+            },
             master_secret: [0x42; 48],
             cipher_suite: suite.0,
             alpn: None,
-            received_at: super::system_now(),
             ems_used: true,
-            server_name: String::from("example.com"),
-            verify_certificates: true,
-            lifetime_seconds: 0,
         }
     }
 
@@ -3152,17 +3039,17 @@ mod tests {
         for len in [crate::tls::limits::MAX_SESSION_TICKET_LEN + 1, 65535] {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-huge-ticket", b"nonce", &[]);
             let mut s = stored_session(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-            s.ticket = alloc::vec![0x41; len];
+            s.scope.ticket = alloc::vec![0x41; len];
             let cfg = ClientConfig12::new(RootCertStore::new()).with_session(s);
             let mut c = ClientConnection12::new(cfg, "example.com", &mut rng).unwrap();
             assert!(client_hello_session_id(&c.write_tls()).is_empty());
         }
         // At the bound it is still usable.
         let mut s = stored_session(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-        s.ticket = alloc::vec![0x41; crate::tls::limits::MAX_SESSION_TICKET_LEN];
-        assert!(s.usable_for("example.com", true, super::system_now()));
-        s.ticket.push(0x41);
-        assert!(!s.usable_for("example.com", true, super::system_now()));
+        s.scope.ticket = alloc::vec![0x41; crate::tls::limits::MAX_SESSION_TICKET_LEN];
+        assert!(s.offerable("example.com", true, crate::tls::connection::clock()));
+        s.scope.ticket.push(0x41);
+        assert!(!s.offerable("example.com", true, crate::tls::connection::clock()));
     }
 
     /// A NewSessionTicket larger than the client will ever re-present is
@@ -3254,9 +3141,9 @@ mod tests {
         };
         let session = |verified: bool, lifetime: u32| {
             let mut s = stored_session(suite);
-            s.received_at = Some(issued.clone());
-            s.verify_certificates = verified;
-            s.lifetime_seconds = lifetime;
+            s.scope.received_at = issued.to_unix();
+            s.scope.verify_certificates = verified;
+            s.scope.lifetime_seconds = lifetime;
             s
         };
         let hour_later = Time::utc(2030, 1, 1, 1, 0, 0);
@@ -3274,9 +3161,9 @@ mod tests {
         // A zero hint still has the local one-day ceiling.
         let no_hint = session(true, 0);
         for time in [issued.to_unix() - 1, issued.to_unix() + 86400] {
-            assert!(!no_hint.usable_for("example.com", true, Some(Time::from_unix(time))));
+            assert!(!no_hint.offerable("example.com", true, Some(time)));
         }
-        assert!(!no_hint.usable_for("example.com", true, None));
+        assert!(!no_hint.offerable("example.com", true, None));
         assert!(offered(session(true, 0), "example.com", hour_later.clone()));
         assert!(!offered(
             session(true, 7200),

@@ -7,7 +7,9 @@
 //! own `Finished`, after which application data flows under the application
 //! traffic keys.
 
+use super::StoredSession;
 use super::common::{ConnectionCore, Incoming};
+use super::resume::client::{SessionScope, SessionVersion};
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
 use crate::hash::{Hmac, Sha256, Sha384};
@@ -463,81 +465,6 @@ impl ClientConfig {
     }
 }
 
-/// A resumable session, returned by [`ClientConnection::take_session`] after a
-/// completed handshake. Pass it back via [`ClientConfig::with_session`] to
-/// attempt PSK resumption on the next connection to the same server.
-///
-/// The `Debug` output redacts the PSK and the ticket bytes: the PSK is a
-/// long-lived secret (anyone holding it can resume the session and decrypt
-/// its 0-RTT data) and the ticket identifies it on the wire.
-#[derive(Clone)]
-pub struct StoredSession {
-    /// The server we connected to (used to scope sessions in the caller's
-    /// cache; the wire identity is the ticket bytes alone).
-    pub server_name: String,
-    /// The ticket bytes (`identity` in the wire format), to be re-presented in
-    /// the next ClientHello.
-    pub ticket: Vec<u8>,
-    /// The PSK derived from `resumption_master_secret` and the ticket's
-    /// nonce. Held in a [`Zeroizing`] buffer: a stored session outlives the
-    /// connection that minted it (it sits in a cache waiting for a resume),
-    /// and anyone holding this value can resume the session and read its
-    /// 0-RTT data.
-    pub psk: Zeroizing<Vec<u8>>,
-    /// Randomizer the server added; XORed into the reported ticket age to
-    /// avoid linkability across resumptions.
-    pub age_add: u32,
-    /// Lifetime hint, in seconds; the ticket should not be used past this
-    /// many seconds after `received_at`.
-    pub lifetime_seconds: u32,
-    /// Wall-clock time the NewSessionTicket arrived (for age computation).
-    pub received_at: Time,
-    /// `max_early_data_size` from the ticket, when the server advertised
-    /// 0-RTT capability.
-    pub max_early_data_size: Option<u32>,
-    /// ALPN protocol negotiated on the originating connection, if any.
-    pub negotiated_alpn: Option<Vec<u8>>,
-    /// Hash function of the original cipher suite (PSK binders and key
-    /// schedule are tied to it).
-    pub cipher_suite_hash: HashAlg,
-    /// Whether the connection that issued this ticket actually verified the
-    /// server's certificate chain. A resumed handshake presents no
-    /// certificate at all, so a session minted with verification off carries
-    /// no authenticated identity: it is never offered by a connection that
-    /// does verify.
-    pub verify_certificates: bool,
-    /// IANA id of the cipher suite negotiated on the originating connection.
-    /// RFC 8446 §4.6.1: 0-RTT is keyed under this suite, so early data is
-    /// only offered - and only accepted - when the resumed handshake lands
-    /// on it again. `0` means "unknown" and simply disables 0-RTT.
-    pub cipher_suite: u16,
-}
-
-impl core::fmt::Debug for StoredSession {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StoredSession")
-            .field("server_name", &self.server_name)
-            .field(
-                "ticket",
-                &format_args!("<{} bytes, redacted>", self.ticket.len()),
-            )
-            .field("psk", &format_args!("<{} bytes, redacted>", self.psk.len()))
-            .field("lifetime_seconds", &self.lifetime_seconds)
-            .field("received_at", &self.received_at)
-            .field("max_early_data_size", &self.max_early_data_size)
-            .field("negotiated_alpn", &self.negotiated_alpn)
-            .field("verify_certificates", &self.verify_certificates)
-            .field("cipher_suite_hash", &self.cipher_suite_hash)
-            .field("cipher_suite", &format_args!("{:#06x}", self.cipher_suite))
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(test)]
-fn system_now() -> Option<Time> {
-    crate::tls::connection::clock().map(Time::from_unix)
-}
-
 /// The client handshake progress.
 #[derive(PartialEq, Eq)]
 enum State {
@@ -768,9 +695,8 @@ pub struct ClientConnection {
     /// Set to `true` if the server accepted our PSK offer. Drives the
     /// resumption-specific code paths after SH.
     psk_accepted: bool,
-    /// Wall-clock time at which the handshake started (used as the wall clock
-    /// for the resulting [`StoredSession::received_at`]).
-    handshake_start: Option<Time>,
+    /// Unix seconds used for the offer and its obfuscated ticket age.
+    handshake_start: Option<u64>,
     /// The most recent session built from a NewSessionTicket - ready to be
     /// moved out via [`Self::take_session`].
     stored_session: Option<StoredSession>,
@@ -877,7 +803,7 @@ pub struct ReceivedSessionTicket {
 impl ReceivedSessionTicket {
     fn from_wire(nst: NstWire) -> Result<Self, Error> {
         // RFC 8446 §4.6.1 caps the lifetime at 7 days.
-        if nst.ticket_lifetime > crate::tls::limits::TICKET_LIFETIME_MAX {
+        if nst.ticket_lifetime > SessionVersion::Tls13.max_age() {
             return Err(Error::Decode);
         }
         // Look up an optional early_data extension (type 0x002a).
@@ -1238,41 +1164,15 @@ impl ClientConnection {
         let offer_tls12 = config.offer_tls12;
         let mut random: Random = [0u8; 32];
         rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
-        // RFC 8446 §4.6.1 / §2.2: a stored session is scoped to the server
-        // it was issued by and to its advertised lifetime. Offering a PSK
-        // also means the resumed handshake carries no certificate at all, so
-        // a session must never be presented to a different name than the one
-        // whose certificate authenticated it, nor after it has expired. Drop
-        // the offer (the handshake then proceeds as a full one) when:
-        //
-        //  * the requested `server_name` differs from the stored one
-        //    (ASCII-case-insensitive, as host names are),
-        //  * a clock is available and `received_at + lifetime_seconds` has
-        //    passed, or
-        //  * the ticket is too large to fit a ClientHello at all
-        //    (see `MAX_SESSION_TICKET_LEN`).
+        // Use the same instant for both offers and the obfuscated PSK age.
         let mut config = config;
-        if let Some(session) = config.session.as_ref() {
-            let expired = config
-                .clock
-                .unix_seconds()
-                .map(Time::from_unix)
-                .and_then(|now| now.to_unix().checked_sub(session.received_at.to_unix()))
-                .is_none_or(|age| {
-                    age >= u64::from(
-                        session
-                            .lifetime_seconds
-                            .min(crate::tls::limits::TICKET_LIFETIME_MAX),
-                    )
-                });
-            let wrong_mode = config.verify_certificates != session.verify_certificates;
-            if !session.server_name.eq_ignore_ascii_case(server_name)
-                || expired
-                || wrong_mode
-                || session.ticket.len() > MAX_SESSION_TICKET_LEN
-            {
-                config.session = None;
-            }
+        let now = config.clock.unix_seconds();
+        if config
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.offerable(server_name, config.verify_certificates, now))
+        {
+            config.session = None;
         }
 
         // RFC 8446 §4.2.9: a PSK is only usable in an advertised mode. With
@@ -1285,16 +1185,11 @@ impl ClientConnection {
         // RFC 5077 §3.4: a TLS 1.2 ticket rides only on a hello that offers
         // 1.2, and goes with a fresh random `session_id` whose echo tells the
         // downgraded engine the server resumed.
-        let now = config.clock.unix_seconds();
         if !offer_tls12
-            || config.tls12_session.as_ref().is_some_and(|s| {
-                s.ticket.len() > MAX_SESSION_TICKET_LEN
-                    || !s.usable_for(
-                        server_name,
-                        config.verify_certificates,
-                        now.map(Time::from_unix),
-                    )
-            })
+            || config
+                .tls12_session
+                .as_ref()
+                .is_some_and(|s| !s.offerable(server_name, config.verify_certificates, now))
         {
             config.tls12_session = None;
         }
@@ -1370,7 +1265,7 @@ impl ClientConnection {
             psk_mode: None,
             external_psk_identity: None,
             psk_accepted: false,
-            handshake_start: now.map(Time::from_unix),
+            handshake_start: now,
             stored_session: None,
             rms: None,
             early_data_offered: false,
@@ -1394,7 +1289,7 @@ impl ClientConnection {
         // only select a PSK together with a suite of its hash).
         if let Some(session) = conn.config.session.as_ref() {
             conn.psk_offered.push(OfferedPsk {
-                identity: session.ticket.clone(),
+                identity: session.scope.ticket.clone(),
                 psk: session.psk.clone(),
                 hash: session.cipher_suite_hash,
                 external: false,
@@ -1568,7 +1463,7 @@ impl ClientConnection {
                 self.config
                     .tls12_session
                     .as_ref()
-                    .map_or(&[][..], |s| s.ticket.as_slice()),
+                    .map_or(&[][..], |s| s.scope.ticket.as_slice()),
             ));
         }
         // RFC 6066 §3: SNI carries a host name only. Omit it when there is no
@@ -1712,15 +1607,10 @@ impl ClientConnection {
     /// milliseconds since the ticket was issued, plus `ticket_age_add`,
     /// modulo 2^32.
     fn compute_obfuscated_age(&self, session: &StoredSession) -> u32 {
-        let elapsed_ms = self
-            .handshake_start
-            .as_ref()
-            .map(|now| {
-                let now_s = now.to_unix();
-                let then_s = session.received_at.to_unix();
-                now_s.saturating_sub(then_s).saturating_mul(1000)
-            })
-            .unwrap_or(0);
+        let elapsed_ms = self.handshake_start.map_or(0, |now| {
+            now.saturating_sub(session.scope.received_at)
+                .saturating_mul(1000)
+        });
         let elapsed_ms_u32 = u32::try_from(elapsed_ms & u64::from(u32::MAX))
             .expect("ticket age is reduced modulo 2^32");
         elapsed_ms_u32.wrapping_add(session.age_add)
@@ -2017,20 +1907,22 @@ impl ClientConnection {
                 let nst = NstWire::decode(body)?;
                 let received = ReceivedSessionTicket::from_wire(nst.clone())?;
                 self.last_ticket = Some(received.clone());
-                // RFC 8446 §4.6.1: a `ticket_lifetime` of zero means the
-                // ticket must be discarded immediately - never offer it.
-                if received.lifetime_seconds == 0 {
+                // Keep the wire metadata visible even for discarded tickets.
+                let Some(scope) = SessionScope::capture(
+                    SessionVersion::Tls13,
+                    &self.server_name,
+                    self.config.verify_certificates,
+                    self.config.clock.as_ref(),
+                    received.ticket,
+                    received.lifetime_seconds,
+                ) else {
+                    if nst.ticket.len() > MAX_SESSION_TICKET_LEN {
+                        straumr_diagnostics::report!(
+                            straumr_diagnostics::Event::TlsOversizedTicket
+                        );
+                    }
                     return Ok(());
-                }
-
-                // A ticket too large to fit a later ClientHello is useless
-                // for resumption (and would otherwise be carried all the way
-                // to the encoder): keep it visible via `last_session_ticket`
-                // but never build a resumable session from it.
-                if received.ticket.len() > MAX_SESSION_TICKET_LEN {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::TlsOversizedTicket);
-                    return Ok(());
-                }
+                };
 
                 // Derive the PSK and build a StoredSession ready for the next
                 // connection. Requires `resumption_master_secret` (set when our
@@ -2039,20 +1931,12 @@ impl ClientConnection {
                     let hash_len = suite.hash.output_len();
                     let mut psk = Zeroizing::new(alloc::vec![0u8; hash_len]);
                     psk_from_resumption(suite.hash, rms, &nst.ticket_nonce, &mut psk);
-                    let Some(received_at) = self.config.clock.unix_seconds().map(Time::from_unix)
-                    else {
-                        return Ok(());
-                    };
                     self.stored_session = Some(StoredSession {
-                        server_name: self.server_name.clone(),
-                        ticket: received.ticket.clone(),
+                        scope,
                         psk,
                         age_add: received.age_add,
-                        lifetime_seconds: received.lifetime_seconds,
-                        received_at,
                         max_early_data_size: received.max_early_data_size,
                         negotiated_alpn: self.alpn_negotiated.clone(),
-                        verify_certificates: self.config.verify_certificates,
                         cipher_suite_hash: suite.hash,
                         cipher_suite: suite.suite.0,
                     });
@@ -3772,17 +3656,17 @@ mod tests {
     fn client_rejects_early_data_in_ee_without_psk_acceptance() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ee-ed-nopsk", b"nonce", &[]);
         let session = StoredSession {
-            server_name: "h".into(),
-            ticket: alloc::vec![0x41; 16],
+            scope: SessionScope {
+                server_name: "h".into(),
+                ticket: alloc::vec![0x41; 16],
+                lifetime_seconds: 7200,
+                received_at: crate::tls::connection::clock().unwrap(),
+                verify_certificates: true,
+            },
             psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
             age_add: 0,
-            lifetime_seconds: 7200,
-            // Must be "now": a session past `received_at + lifetime_seconds`
-            // is dropped from the offer (RFC 8446 §4.6.1).
-            received_at: system_now().unwrap_or_else(|| Time::from_unix(0)),
             max_early_data_size: Some(1024),
             negotiated_alpn: None,
-            verify_certificates: true,
             cipher_suite_hash: HashAlg::Sha256,
             cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,
         };
@@ -3823,15 +3707,17 @@ mod tests {
     fn early_data_extension_only_when_early_data_is_offered() {
         let hello = |suite: u16, restrict: Option<alloc::vec::Vec<u16>>| {
             let session = StoredSession {
-                server_name: "h".into(),
-                ticket: alloc::vec![0x41; 16],
+                scope: SessionScope {
+                    server_name: "h".into(),
+                    ticket: alloc::vec![0x41; 16],
+                    lifetime_seconds: 7200,
+                    received_at: crate::tls::connection::clock().unwrap(),
+                    verify_certificates: true,
+                },
                 psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
                 age_add: 0,
-                lifetime_seconds: 7200,
-                received_at: system_now().unwrap_or_else(|| Time::from_unix(0)),
                 max_early_data_size: Some(1024),
                 negotiated_alpn: None,
-                verify_certificates: true,
                 cipher_suite_hash: HashAlg::Sha256,
                 cipher_suite: suite,
             };
@@ -4286,15 +4172,17 @@ mod tests {
     /// A stored TLS 1.2 session for `name`, minted with verification on.
     fn session12(ticket: Vec<u8>, name: &str) -> super::super::StoredSession12 {
         super::super::StoredSession12 {
-            ticket,
+            scope: SessionScope {
+                ticket,
+                received_at: crate::tls::connection::clock().unwrap(),
+                server_name: String::from(name),
+                verify_certificates: true,
+                lifetime_seconds: 0,
+            },
             master_secret: [0x42; 48],
             cipher_suite: 0xC02F,
             alpn: None,
-            received_at: crate::tls::connection::clock().map(crate::x509::Time::from_unix),
             ems_used: true,
-            server_name: String::from(name),
-            verify_certificates: true,
-            lifetime_seconds: 0,
         }
     }
 
@@ -4560,22 +4448,22 @@ mod tests {
     /// that issued it and to its lifetime. Since a resumed handshake
     /// carries no certificate, offering the PSK to another name - or long
     /// after it expired - must not happen.
-    // Session tickets / PSK resumption need a wall clock: without `std`,
-    // `now()` is 0, no ticket is issued and the age check never runs.
     #[test]
     fn client_only_offers_a_session_to_its_own_server_within_its_lifetime() {
         fn session(name: &str, age_secs: u64) -> StoredSession {
-            let now = system_now().map(|t| t.to_unix()).unwrap_or(1_700_000_000);
+            let now = crate::tls::connection::clock().unwrap();
             StoredSession {
-                server_name: name.into(),
-                ticket: alloc::vec![0x41; 16],
+                scope: SessionScope {
+                    server_name: name.into(),
+                    ticket: alloc::vec![0x41; 16],
+                    lifetime_seconds: 3600,
+                    received_at: now.saturating_sub(age_secs),
+                    verify_certificates: true,
+                },
                 psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
                 age_add: 0,
-                lifetime_seconds: 3600,
-                received_at: Time::from_unix(now.saturating_sub(age_secs)),
                 max_early_data_size: None,
                 negotiated_alpn: None,
-                verify_certificates: true,
                 cipher_suite_hash: HashAlg::Sha256,
                 cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,
             }
@@ -4597,13 +4485,13 @@ mod tests {
         assert!(!offers_psk(session("h.example", 7200), "h.example"));
         // Too large to ever fit a ClientHello.
         let mut huge = session("h.example", 10);
-        huge.ticket = alloc::vec![0x41; MAX_SESSION_TICKET_LEN + 1];
+        huge.scope.ticket = alloc::vec![0x41; MAX_SESSION_TICKET_LEN + 1];
         assert!(!offers_psk(huge, "h.example"));
         // Minted without certificate verification: a verifying connection
         // must not inherit that weaker context (a resumed handshake presents
         // no certificate at all).
         let mut unverified = session("h.example", 10);
-        unverified.verify_certificates = false;
+        unverified.scope.verify_certificates = false;
         assert!(!offers_psk(unverified, "h.example"));
     }
 }

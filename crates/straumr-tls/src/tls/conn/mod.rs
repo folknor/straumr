@@ -4,11 +4,11 @@ mod client;
 mod client12;
 mod common;
 mod record12;
+mod resume;
 mod server;
 mod server12;
 #[cfg(test)]
 mod stream;
-mod ticket12;
 
 pub(crate) use client::ClientConfig;
 // `Connection::ech_accepted` reads the client
@@ -16,14 +16,14 @@ pub(crate) use client::ClientConfig;
 #[allow(unused_imports)]
 pub(crate) use client::{
     ClientCertConfig, ClientConnection, DEFAULT_GROUPS, DEFAULT_SHARE_GROUPS,
-    ReceivedSessionTicket, SUPPORTED_GROUPS, StoredSession, select_offered_groups,
+    ReceivedSessionTicket, SUPPORTED_GROUPS, select_offered_groups,
 };
 // The signing key behind a client identity: `tls::crypto::sign` signs the
 // client `CertificateVerify` of every engine with it.
 pub(crate) use client::ClientKey;
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
-pub(crate) use client12::StoredSession12;
+pub(crate) use resume::client::{ResumptionSessionKind, StoredSession, StoredSession12};
 // The buffer hand-over behind `Connection::pop_into` and `recv_into`.
 pub(crate) use common::drain_into;
 // The TLS 1.2 suite and group tables, for the version-spanning connection.
@@ -2042,7 +2042,7 @@ mod loopback_tests {
         assert!(s2.psk_used(), "same SNI must resume");
         // Another name: the ticket does not open, full handshake.
         let mut moved = session;
-        moved.server_name = "other.example".into();
+        moved.scope.server_name = "other.example".into();
         let (_, s3) = run("other.example", Some(moved), b"sni-bind-3");
         assert!(!s3.psk_used(), "a ticket must not resume under another SNI");
     }
@@ -3098,7 +3098,7 @@ mod loopback_tests {
             .client_handshake_traffic_secret()
             .expect("client handshake secret");
         let mut crypter =
-            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &Secret::new(&chts));
+            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &Secret::new(&chts));
         let forged = crypter
             .encrypt(ContentType::ApplicationData, b"smuggled-1rtt")
             .expect("encrypt forged record");
@@ -6390,8 +6390,8 @@ mod tls12_loopback_tests {
         }
         let mut session = client.take_session().expect("ticket issued");
         // Tamper a byte in the middle of the ticket.
-        let i = session.ticket.len() / 2;
-        session.ticket[i] ^= 0x01;
+        let i = session.scope.ticket.len() / 2;
+        session.scope.ticket[i] ^= 0x01;
 
         // Phase 2: tampered ticket -> server falls back to fresh handshake.
         let (server_config2, _) = rsa_server12();
@@ -9225,7 +9225,7 @@ mod audit_regression_tests {
         use crate::tls::crypto::{AeadAlg, HashAlg, RecordCrypter, Secret};
 
         let mut reader =
-            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &Secret::new(shts));
+            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &Secret::new(shts));
         let mut prefix = Vec::new();
         let mut messages = Vec::new();
         let mut off = 0usize;
@@ -9288,7 +9288,7 @@ mod audit_regression_tests {
             // Regroup: EE, Cert, CV each in their own record; Finished
             // shares a record with `trailing`.
             let mut writer =
-                RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &Secret::new(&shts));
+                RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &Secret::new(&shts));
             let mut wire = prefix;
             for m in &messages[..3] {
                 wire.extend_from_slice(&writer.encrypt(ContentType::Handshake, m).unwrap());
@@ -9497,20 +9497,22 @@ mod audit_regression_tests {
     /// `Debug` (log lines, panic messages, `{:?}` in error paths).
     #[test]
     fn stored_sessions_redact_secrets_in_debug() {
+        use super::resume::client::SessionScope;
         use crate::tls::conn::{StoredSession, StoredSession12};
         use crate::tls::crypto::HashAlg;
-        use crate::x509::Time;
 
         let s = StoredSession {
-            server_name: "h".into(),
-            ticket: alloc::vec![0xAB; 16],
+            scope: SessionScope {
+                server_name: "h".into(),
+                ticket: alloc::vec![0xAB; 16],
+                lifetime_seconds: 60,
+                received_at: 0,
+                verify_certificates: true,
+            },
             psk: crate::zeroize::Zeroizing::new(alloc::vec![0xCD; 32]),
             age_add: 0,
-            lifetime_seconds: 60,
-            received_at: Time::from_unix(0),
             max_early_data_size: None,
             negotiated_alpn: None,
-            verify_certificates: true,
             cipher_suite_hash: HashAlg::Sha256,
             cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,
         };
@@ -9523,15 +9525,17 @@ mod audit_regression_tests {
         );
 
         let s12 = StoredSession12 {
-            ticket: alloc::vec![0xAB; 16],
+            scope: SessionScope {
+                ticket: alloc::vec![0xAB; 16],
+                received_at: crate::tls::connection::clock().unwrap(),
+                server_name: alloc::string::String::from("example.com"),
+                verify_certificates: true,
+                lifetime_seconds: 0,
+            },
             master_secret: [0xEE; 48],
             cipher_suite: 0xC02F,
             alpn: None,
-            received_at: crate::tls::connection::clock().map(crate::x509::Time::from_unix),
             ems_used: true,
-            server_name: alloc::string::String::from("example.com"),
-            verify_certificates: true,
-            lifetime_seconds: 0,
         };
         let d = alloc::format!("{s12:?}");
         assert!(d.contains("redacted"), "{d}");

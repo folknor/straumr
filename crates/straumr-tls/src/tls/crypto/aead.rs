@@ -22,6 +22,44 @@ use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
 use crate::tls::{ContentType, Error};
 use alloc::vec::Vec;
 
+/// An unexpanded record key, wiped after the cipher absorbs it.
+pub(crate) enum AeadKey {
+    Aes128([u8; 16]),
+    Aes256([u8; 32]),
+    ChaCha20Poly1305([u8; 32]),
+}
+
+impl AeadKey {
+    pub(crate) fn new(alg: AeadAlg) -> Self {
+        match alg {
+            AeadAlg::Aes128Gcm => Self::Aes128([0; 16]),
+            AeadAlg::Aes256Gcm => Self::Aes256([0; 32]),
+            AeadAlg::ChaCha20Poly1305 => Self::ChaCha20Poly1305([0; 32]),
+        }
+    }
+
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Aes128(key) => key,
+            Self::Aes256(key) | Self::ChaCha20Poly1305(key) => key,
+        }
+    }
+
+    pub(crate) fn algorithm(&self) -> AeadAlg {
+        match self {
+            Self::Aes128(_) => AeadAlg::Aes128Gcm,
+            Self::Aes256(_) => AeadAlg::Aes256Gcm,
+            Self::ChaCha20Poly1305(_) => AeadAlg::ChaCha20Poly1305,
+        }
+    }
+}
+
+impl Drop for AeadKey {
+    fn drop(&mut self) {
+        wipe(self.bytes_mut());
+    }
+}
+
 /// The record-protection AEAD, keyed for the negotiated suite.
 pub(crate) enum Aead {
     Aes128(Gcm<Aes128>),
@@ -52,34 +90,11 @@ impl Aead {
         }
     }
 
-    /// Builds an AEAD for the given algorithm from a raw key. The key length
-    /// must match `alg` (16 for AES-128, 32 for AES-256/ChaCha20).
-    ///
-    /// The stack copy of the key is wiped once the cipher has absorbed it, so
-    /// the raw record key is not left behind on the stack frame.
-    pub(crate) fn from_key(alg: AeadAlg, key: &[u8]) -> Self {
-        match alg {
-            AeadAlg::Aes128Gcm => {
-                let mut k = [0u8; 16];
-                k.copy_from_slice(&key[..16]);
-                let a = Aead::Aes128(Gcm::new(Aes128::new(&k)));
-                wipe(&mut k);
-                a
-            }
-            AeadAlg::Aes256Gcm => {
-                let mut k = [0u8; 32];
-                k.copy_from_slice(&key[..32]);
-                let a = Aead::Aes256(Gcm::new(Aes256::new(&k)));
-                wipe(&mut k);
-                a
-            }
-            AeadAlg::ChaCha20Poly1305 => {
-                let mut k = [0u8; 32];
-                k.copy_from_slice(&key[..32]);
-                let a = Aead::ChaCha20Poly1305(ChaCha20Poly1305::new(&k));
-                wipe(&mut k);
-                a
-            }
+    pub(crate) fn from_key(key: &AeadKey) -> Self {
+        match key {
+            AeadKey::Aes128(key) => Self::Aes128(Gcm::new(Aes128::new(key))),
+            AeadKey::Aes256(key) => Self::Aes256(Gcm::new(Aes256::new(key))),
+            AeadKey::ChaCha20Poly1305(key) => Self::ChaCha20Poly1305(ChaCha20Poly1305::new(key)),
         }
     }
 }
@@ -122,17 +137,11 @@ pub(crate) struct RecordCrypter {
 
 impl RecordCrypter {
     /// Derives the write/read key and IV from a traffic secret (RFC 8446 §7.3)
-    /// and starts the sequence counter at zero. `alg` selects the AEAD; `key_len`
-    /// is its key size in bytes (16 for AES-128, 32 for AES-256/ChaCha20).
-    ///
-    /// The derived key bytes are wiped as soon as the AEAD has absorbed them
-    /// (the heap `Vec` from `traffic_key_iv` and the stack copy alike), so a
-    /// `KeyUpdate` does not strew successive record keys through freed heap;
-    /// the static IV is wiped by [`RecordCrypter`]'s `Drop`.
-    pub(crate) fn new(hash: HashAlg, alg: AeadAlg, key_len: usize, secret: &Secret) -> Self {
-        let (mut key, iv) = traffic_key_iv(hash, secret, key_len);
-        let aead = Aead::from_key(alg, &key);
-        wipe(&mut key);
+    /// and starts the sequence counter at zero. The raw key is wiped after
+    /// cipher construction and the static IV is wiped on teardown.
+    pub(crate) fn new(hash: HashAlg, alg: AeadAlg, secret: &Secret) -> Self {
+        let (key, iv) = traffic_key_iv(hash, secret, alg);
+        let aead = Aead::from_key(&key);
         RecordCrypter {
             aead,
             iv,
@@ -561,8 +570,7 @@ mod tests {
             "../../../testdata/rfc8448_server_flight_record.hex"
         ));
 
-        let mut c =
-            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &server_hs_secret());
+        let mut c = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &server_hs_secret());
         let out = c.encrypt(ContentType::Handshake, &payload).unwrap();
         assert_eq!(out, record);
     }
@@ -576,8 +584,7 @@ mod tests {
             "../../../testdata/rfc8448_server_flight_record.hex"
         ));
 
-        let mut c =
-            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &server_hs_secret());
+        let mut c = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &server_hs_secret());
         let mut header = [0u8; 5];
         header.copy_from_slice(&record[..5]);
         let (ct, content) = c.decrypt(&header, &record[5..]).unwrap();
@@ -593,8 +600,7 @@ mod tests {
         let mut bad = record.clone();
         *bad.last_mut().unwrap() ^= 0x01;
 
-        let mut c =
-            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &server_hs_secret());
+        let mut c = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &server_hs_secret());
         let mut header = [0u8; 5];
         header.copy_from_slice(&bad[..5]);
         assert!(matches!(
@@ -606,8 +612,8 @@ mod tests {
     #[test]
     fn inner_plaintext_limit_includes_padding() {
         let secret = Secret::new(&[0x77; 32]);
-        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, 16);
-        let aead = Aead::from_key(AeadAlg::Aes128Gcm, &key);
+        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
+        let aead = Aead::from_key(&key);
         for size in [16385, 16386] {
             let mut inner = alloc::vec![0;size];
             inner[0] = 42;
@@ -617,7 +623,7 @@ mod tests {
             let header = [23, 3, 1, hi, lo];
             let tag = aead.encrypt(&iv, &header, &mut inner);
             inner.extend_from_slice(&tag.0);
-            let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+            let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
             let result = reader.decrypt(&header, &inner);
             if size == 16385 {
                 assert_eq!(result, Ok((ContentType::ApplicationData, alloc::vec![42])));
@@ -635,8 +641,8 @@ mod tests {
     #[test]
     fn read_side_accepts_records_past_the_write_side_cap() {
         let secret = Secret::new(&[0x77u8; 32]);
-        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, 16);
-        let aead = Aead::from_key(AeadAlg::Aes128Gcm, &key);
+        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
+        let aead = Aead::from_key(&key);
 
         // A peer that never rekeyed: its record five past our write cap.
         let cap = AeadAlg::Aes128Gcm.max_tls_write_records_per_key();
@@ -652,7 +658,7 @@ mod tests {
         let mut fragment = inner;
         fragment.extend_from_slice(&tag.0);
 
-        let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+        let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
         reader.set_seq_for_test(seq);
         let (ct, content) = reader
             .decrypt(&header, &fragment)
@@ -662,7 +668,7 @@ mod tests {
         assert_eq!(reader.seq(), seq + 1);
 
         // The write side still stops at the per-key cap.
-        let mut writer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+        let mut writer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
         writer.set_seq_for_test(cap - 1);
         assert!(writer.encrypt(ContentType::ApplicationData, b"x").is_ok());
         assert!(matches!(
@@ -703,7 +709,7 @@ mod tests {
     #[test]
     fn chacha_write_runs_to_the_sequence_wrap() {
         let secret = Secret::new(&[0x42u8; 32]);
-        let mut w = RecordCrypter::new(HashAlg::Sha256, AeadAlg::ChaCha20Poly1305, 32, &secret);
+        let mut w = RecordCrypter::new(HashAlg::Sha256, AeadAlg::ChaCha20Poly1305, &secret);
         w.set_seq_for_test(23_726_566);
         assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());
         w.set_seq_for_test(u64::MAX - 1);

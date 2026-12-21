@@ -46,7 +46,6 @@ pub(crate) struct SuiteParams {
     /// The handshake/HKDF hash.
     pub(crate) hash: HashAlg,
     /// The AEAD key length in bytes (16 for AES-128, 32 for AES-256/ChaCha20).
-    pub(crate) key_len: usize,
     /// The record-protection AEAD.
     pub(crate) aead: AeadAlg,
 }
@@ -56,7 +55,7 @@ impl SuiteParams {
     /// keyed from `secret`, supplying the suite's hash, AEAD, and key length in
     /// one call instead of spelling all three out at every key-install site.
     pub(crate) fn crypter(&self, secret: &super::schedule::Secret) -> super::aead::RecordCrypter {
-        super::aead::RecordCrypter::new(self.hash, self.aead, self.key_len, secret)
+        super::aead::RecordCrypter::new(self.hash, self.aead, secret)
     }
 }
 
@@ -65,19 +64,16 @@ pub(crate) const SUPPORTED: [SuiteParams; 3] = [
     SuiteParams {
         suite: CipherSuite::AES_128_GCM_SHA256,
         hash: HashAlg::Sha256,
-        key_len: 16,
         aead: AeadAlg::Aes128Gcm,
     },
     SuiteParams {
         suite: CipherSuite::AES_256_GCM_SHA384,
         hash: HashAlg::Sha384,
-        key_len: 32,
         aead: AeadAlg::Aes256Gcm,
     },
     SuiteParams {
         suite: CipherSuite::CHACHA20_POLY1305_SHA256,
         hash: HashAlg::Sha256,
-        key_len: 32,
         aead: AeadAlg::ChaCha20Poly1305,
     },
 ];

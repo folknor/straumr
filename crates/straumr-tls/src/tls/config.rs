@@ -1321,7 +1321,7 @@ impl ConfigBuilder {
         self
     }
     /// Pin certificate and revocation checks to this instant. This disables
-    /// server early data. Ticket age and expiry still use the system clock.
+    /// server early data. Ticket age and expiry still use [`Self::clock`].
     pub fn verification_time(mut self, t: Time) -> Self {
         self.inner.verification_time = Some(t);
         self

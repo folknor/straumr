@@ -1552,7 +1552,7 @@ std::thread_local! {
 fn tls_gcm_dispatch() {
     use crate::tls::{
         ContentType,
-        crypto::{AeadAlg, HashAlg, RecordCrypter, Secret, aead12::RecordCrypter12},
+        crypto::{AeadAlg, AeadKey, HashAlg, RecordCrypter, Secret, aead12::RecordCrypter12},
     };
     let data = [42; 16384];
     let alg = AeadAlg::Aes128Gcm;
@@ -1581,13 +1581,12 @@ fn tls_gcm_dispatch() {
         }};
     }
     exchange!(
-        RecordCrypter12::new(alg, &[1; 16], &[2; 4]),
+        RecordCrypter12::new(AeadKey::Aes128([1; 16]), &[2; 4]),
         crate::tls::ProtocolVersion::TLSv1_2
     );
     exchange!(RecordCrypter::new(
         HashAlg::Sha256,
         alg,
-        16,
         &Secret::new(&[3; 32])
     ));
     std::eprintln!(

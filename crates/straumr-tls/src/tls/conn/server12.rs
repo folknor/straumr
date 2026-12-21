@@ -33,8 +33,11 @@
 use super::client12::{GROUPS_12, SUITES_12, SigKind, SuiteParams12, lookup_suite_12};
 #[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
+#[cfg(test)]
+use super::resume::FixedClock;
+use super::resume::server::{ClientAuthPolicy, TicketDomain, TicketPolicy};
+use super::resume::ticket12::{Ticket12Plaintext, open_ticket, seal_ticket};
 use super::server::ServerKey;
-use super::ticket12::{Ticket12Plaintext, open_ticket, seal_ticket};
 
 use crate::ct::ConstantTimeEq;
 use crate::ec::x25519::X25519PrivateKey;
@@ -101,7 +104,7 @@ pub(crate) struct ServerConfig12 {
     /// validates the client's chain against `roots`. When `required` is
     /// `true`, an empty client `Certificate` aborts with
     /// `certificate_required`. `None` skips mTLS entirely.
-    client_auth: Option<ClientAuthPolicy12>,
+    client_auth: Option<ClientAuthPolicy>,
     /// RFC 5077 ticket-encryption key. When set, the server emits a
     /// `NewSessionTicket` on fresh full handshakes and accepts resumption
     /// from clients that present a valid ticket. `None` disables tickets.
@@ -171,19 +174,6 @@ pub(crate) struct ServerConfig12 {
     /// accepts, instead of the first in the server's own order. See
     /// [`crate::tls::Config::prefer_server_cipher_order`].
     pub(crate) prefer_client_order: bool,
-}
-
-/// Client-authentication policy for a TLS 1.2 server (RFC 5246 §7.4.4 +
-/// §7.4.6 + §7.4.8). Parallels [`super::server::ClientAuthPolicy`] - kept
-/// separate so the TLS 1.2 path is not coupled to the TLS 1.3 server's
-/// config layout.
-pub(crate) struct ClientAuthPolicy12 {
-    /// Trust anchors used to validate the client chain.
-    pub roots: RootCertStore,
-    /// When `true`, an empty client `Certificate` aborts the handshake with
-    /// `certificate_required`. When `false`, an empty `Certificate` is
-    /// accepted and no `CertificateVerify` is required.
-    pub required: bool,
 }
 
 // The ticket key seals (and unseals) every RFC 5077 ticket this server
@@ -366,10 +356,7 @@ impl ServerConfig12 {
         self
     }
 
-    /// Sets the verification clock used to enforce the `notBefore`/`notAfter`
-    /// validity period of client certificates under mTLS. Set this on `no_std`
-    /// targets (where the system clock is unavailable) or for reproducible
-    /// verification; under `std` the system clock is used when this is unset.
+    /// Pin certificate checks only. Ticket expiry uses the configured wall clock.
     pub fn with_verification_time(mut self, t: crate::x509::Time) -> Self {
         self.verification_time = Some(t);
         self
@@ -400,7 +387,7 @@ impl ServerConfig12 {
     /// key - is ignored and the client is put through a full handshake with
     /// `CertificateRequest`.
     pub fn with_client_auth(mut self, roots: RootCertStore, required: bool) -> Self {
-        self.client_auth = Some(ClientAuthPolicy12 { roots, required });
+        self.client_auth = Some(ClientAuthPolicy { roots, required });
         self
     }
 
@@ -574,10 +561,8 @@ pub struct ServerConnection12<R: RngCore> {
     /// report. `None` until then, and on a connection without client
     /// authentication.
     peer_signature_scheme: Option<SignatureScheme>,
-    /// RFC 5077: whether the peer advertised the `session_ticket` extension
-    /// in its CH. Drives whether we echo the empty extension in SH and emit
-    /// `NewSessionTicket` after our Finished.
-    peer_offered_session_ticket: bool,
+    /// The ServerHello committed us to sending NewSessionTicket before CCS.
+    ticket_promised: bool,
     /// RFC 6066 §8: whether the peer offered `status_request` in its CH.
     /// Drives whether we echo the empty extension in SH and emit a
     /// `CertificateStatus` handshake message after `Certificate`. Effective
@@ -653,7 +638,7 @@ impl<R: RngCore> ServerConnection12<R> {
             ske_scheme: None,
             cert_request_schemes: Vec::new(),
             peer_signature_scheme: None,
-            peer_offered_session_ticket: false,
+            ticket_promised: false,
             peer_offered_ocsp_staple: false,
             resumed: false,
             client_session_id: Vec::new(),
@@ -1077,7 +1062,6 @@ impl<R: RngCore> ServerConnection12<R> {
         // `session_ticket` extension. An empty body = "support, no ticket";
         // non-empty = "please resume this ticket".
         let ticket_ext = ext::find(&ch.extensions, ExtensionType::SESSION_TICKET);
-        self.peer_offered_session_ticket = ticket_ext.is_some();
 
         let resume = ticket_ext
             .filter(|t| !t.is_empty())
@@ -1172,6 +1156,10 @@ impl<R: RngCore> ServerConnection12<R> {
             return Ok(());
         }
 
+        // Only promise a ticket on a fresh EMS handshake. The clock may
+        // change before Finished, but the ServerHello commitment cannot.
+        self.ticket_promised =
+            ticket_ext.is_some() && self.ems_negotiated && self.tickets().clock().is_some();
         // FRESH HANDSHAKE PATH.
         // Without signature_algorithms RFC 5246 §7.4.1.4.1 defaults
         // to SHA-1, which this profile does not support.
@@ -1257,78 +1245,16 @@ impl<R: RngCore> ServerConnection12<R> {
         Ok(())
     }
 
-    fn ticket_now(&self) -> Option<u64> {
-        self.config.clock.unix_seconds().filter(|t| *t != 0)
-    }
-
-    /// Whether this engine can issue / accept RFC 5077 tickets: a key must be
-    /// configured *and* a clock must be available to bound their lifetime.
-    fn tickets_available(&self) -> bool {
-        self.ems_negotiated && self.config.ticket_key.is_some() && self.ticket_now().is_some()
-    }
-
-    /// The effective ticket-sealing key: the configured `ticket_key` bound to
-    /// this listener's client-auth trust configuration (present/absent, the
-    /// `required` flag, and every trust anchor's subject + SPKI).
-    ///
-    /// Two listeners that share a `ticket_key` but trust different client
-    /// roots therefore derive different sealing keys, so a ticket minted by
-    /// one simply fails to open at the other and the handshake falls back to
-    /// a full one. Without this binding a ticket that records "the client was
-    /// authenticated" is honoured by any listener holding the key, no matter
-    /// whose CA signed that client - a cross-listener authentication bypass.
-    /// Tickets in the pre-binding format likewise fail to open (never fail
-    /// open) and fall back to a full handshake.
-    fn ticket_seal_key(&self) -> Option<[u8; 32]> {
-        use crate::hash::Hmac;
-        let key = self.config.ticket_key.as_ref()?;
-        let mut mac = Hmac::<Sha256>::new(key);
-        // A domain separator kept as first spelled; see `TICKET12_AAD`.
-        mac.update(b"purecrypto tls12 ticket client-auth binding v1");
-        match self.config.client_auth.as_ref() {
-            None => mac.update(&[0u8]),
-            Some(policy) => {
-                mac.update(&[1u8, u8::from(policy.required)]);
-                for (subject, spki) in policy.roots.anchor_identities() {
-                    mac.update(&u32::try_from(subject.len()).ok()?.to_be_bytes());
-                    mac.update(subject);
-                    mac.update(&u32::try_from(spki.len()).ok()?.to_be_bytes());
-                    mac.update(spki);
-                }
-                // A distrust entry added since the ticket was issued must
-                // not be skipped by resuming it. An empty list adds nothing,
-                // so tickets of stores without one are unaffected.
-                for (tag, hash) in policy.roots.distrust_identities() {
-                    mac.update(&[tag]);
-                    mac.update(hash);
-                }
-                // Likewise a CRL added since issuance: a resumed handshake
-                // re-uses the issuing handshake's chain verification and
-                // never consults the CRL store, so a ticket minted before a
-                // revocation was published must stop opening. An empty
-                // store adds nothing (pre-existing tickets unaffected).
-                for digest in self.config.crls.digests() {
-                    mac.update(b"crl");
-                    mac.update(digest);
-                }
-            }
+    fn tickets(&self) -> TicketPolicy<'_> {
+        TicketPolicy {
+            domain: TicketDomain::Tls12(self.peer_server_name.as_deref()),
+            key: self.config.ticket_key.as_ref(),
+            client_auth: self.config.client_auth.as_ref(),
+            crls: &self.config.crls,
+            raw_keys: &self.config.expected_client_raw_public_keys,
+            verification_time: self.config.verification_time.as_ref(),
+            clock: self.config.clock.as_ref(),
         }
-        // RFC 6066 §3: a session may only be resumed under the server name
-        // it was established for. The ticket is bound to the SNI of the
-        // handshake that issued it (and the current ClientHello's on
-        // resumption - `peer_server_name` is settled before `try_resume`),
-        // so a ticket presented under another name fails to open and the
-        // server runs a full handshake. No SNI adds nothing, keeping
-        // SNI-less tickets compatible.
-        if let Some(name) = self.peer_server_name.as_deref() {
-            mac.update(b"sni");
-            mac.update(&u32::try_from(name.len()).ok()?.to_be_bytes());
-            mac.update(name.to_ascii_lowercase().as_bytes());
-        }
-        let out = mac.finalize();
-        let mut bound = [0u8; 32];
-        bound.copy_from_slice(out.as_ref());
-        Some(bound)
     }
 
     /// RFC 5077 §3.4: try to decrypt the client's ticket, recover its
@@ -1340,67 +1266,16 @@ impl<R: RngCore> ServerConnection12<R> {
         ticket: &[u8],
         offered: &[crate::tls::codec::CipherSuite],
     ) -> Option<ResumedState> {
-        // No clock ⇒ no way to expire the ticket: refuse to resume.
-        let now = self.ticket_now()?;
-        let mut key = self.ticket_seal_key()?;
-        let opened = open_ticket(&key, ticket);
-        super::wipe(&mut key);
-        let mut plain = opened?;
-        let parsed = Ticket12Plaintext::decode(&plain);
-        // The decrypted plaintext buffer holds the master secret - scrub it
-        // as soon as the structured copy exists (or the parse failed).
-        super::wipe(&mut plain);
-        let parsed = parsed?;
-        // An abbreviated handshake performs no client authentication, so it
-        // can only stand in for the identity the issuing handshake
-        // established. When this listener requires a client certificate, a
-        // ticket from a handshake that never authenticated the client
-        // (another listener sharing the key) is not usable: ignore it and
-        // run a full handshake - which will demand the certificate.
-        if self.config.client_auth.as_ref().is_some_and(|p| p.required)
-            && parsed.client_leaf.is_none()
-        {
+        let policy = self.tickets();
+        let clock = policy.clock()?;
+        let now = clock.now;
+        let key = policy.seal_key()?;
+        let parsed = {
+            let plain = open_ticket(&key, ticket)?;
+            Ticket12Plaintext::decode(&plain)?
+        };
+        if !policy.accepts_client(parsed.client_leaf.as_deref(), &clock) {
             return None;
-        }
-        // The recorded client identity must still be valid *now*: a resumed
-        // handshake re-uses the issuing handshake's authentication, and an
-        // expired (or not-yet-valid, or unparsable) certificate must not be
-        // carried across it. Fall back to a full handshake, which re-verifies
-        // the chain from scratch.
-        if let Some(leaf) = parsed.client_leaf.as_ref() {
-            // Discriminate on the validity period, not on whether the bytes
-            // "parse as a certificate": `Certificate::from_der` only checks
-            // the outer SEQUENCE, which a bare SPKI also satisfies, so a
-            // raw-key identity used to land in the X.509 arm, fail
-            // `validity()`, and never resume.
-            let validity = crate::x509::Certificate::from_der(leaf.clone())
-                .ok()
-                .and_then(|cert| cert.validity().ok());
-            match validity {
-                Some(validity) => {
-                    if !validity.accepts(
-                        self.config
-                            .verification_time
-                            .as_ref()
-                            .unwrap_or(&crate::x509::Time::from_unix(now)),
-                    ) {
-                        return None;
-                    }
-                }
-                // RFC 7250: a raw-key client identity is a bare SPKI with no
-                // validity period; it remains acceptable exactly while it
-                // is on this listener's allowlist (the whole trust root for
-                // that path). Anything else fails that check too - full
-                // handshake.
-                None => {
-                    super::common::check_raw_public_key(
-                        true,
-                        &self.config.expected_client_raw_public_keys,
-                        leaf,
-                    )
-                    .ok()?;
-                }
-            }
         }
         let suite_code = crate::tls::codec::CipherSuite(parsed.cipher_suite);
         // The resumed suite MUST be one the client is still offering, and
@@ -1525,7 +1400,7 @@ impl<R: RngCore> ServerConnection12<R> {
         // ticket. On a successful resume we do NOT issue a new ticket this
         // round (simplifies the flow); the extension is therefore absent in
         // SH on resume.
-        if self.peer_offered_session_ticket && !self.resumed && self.tickets_available() {
+        if self.ticket_promised {
             extensions.push(ext::session_ticket(&[]));
         }
         // RFC 6066 §8: echo an empty `status_request` in SH only when the
@@ -1976,7 +1851,7 @@ impl<R: RngCore> ServerConnection12<R> {
         // RFC 5077 §3.3: NewSessionTicket comes AFTER the client's Finished
         // but BEFORE our CCS. Emit it under the plaintext (pre-CCS) write
         // path so the wire ordering matches the spec.
-        if self.peer_offered_session_ticket && self.tickets_available() {
+        if self.ticket_promised {
             self.emit_session_ticket(suite, &master)?;
         }
 
@@ -2040,17 +1915,15 @@ impl<R: RngCore> ServerConnection12<R> {
         suite: SuiteParams12,
         master: &[u8; 48],
     ) -> Result<(), Error> {
-        // Bound to this listener's client-auth trust configuration, so the
-        // ticket can only be resumed by a listener with the same roots.
-        let mut key = self.ticket_seal_key().ok_or(Error::InappropriateState)?;
-        // We never issue a ticket we cannot expire (see `ticket_now`).
-        let creation_time = match self.ticket_now() {
-            Some(t) => t,
-            None => {
-                super::wipe(&mut key);
-                return Ok(());
-            }
+        let policy = self.tickets();
+        let Some(clock) = policy.clock() else {
+            // The clock disappeared after ServerHello. Honour the promise
+            // with the RFC 5077 empty ticket, never an unexpirable one.
+            self.send_session_ticket(Vec::new());
+            return Ok(());
         };
+        let creation_time = clock.now;
+        let key = policy.seal_key().ok_or(Error::InappropriateState)?;
         // Record the authenticated client leaf (if any) so a resumed
         // handshake can prove it was client-authenticated and restore
         // `peer_certificates()`. The ticket format carries it under a u16
@@ -2070,7 +1943,6 @@ impl<R: RngCore> ServerConnection12<R> {
             .as_ref()
             .is_some_and(|l| l.len() > Ticket12Plaintext::max_client_leaf_len(alpn_len))
         {
-            super::wipe(&mut key);
             Vec::new()
         } else {
             let plain = Ticket12Plaintext {
@@ -2083,14 +1955,7 @@ impl<R: RngCore> ServerConnection12<R> {
                 alpn: self.alpn_negotiated.clone(),
                 client_leaf,
             };
-            // `encode()` serialises the master secret into a transient
-            // buffer; scrub it once the AEAD-sealed ticket has been
-            // produced. (`plain` itself wipes on drop.)
-            let mut plain_bytes = plain.encode();
-            let ticket = seal_ticket(&mut self.rng, &key, &plain_bytes);
-            super::wipe(&mut plain_bytes);
-            super::wipe(&mut key);
-            let ticket = ticket?;
+            let ticket = seal_ticket(&mut self.rng, &key, plain.encode())?;
             // A ticket over the ceiling every client keeps to could never be
             // presented again; send the empty one instead.
             if ticket.len() > crate::tls::limits::MAX_SESSION_TICKET_LEN {
@@ -2099,6 +1964,11 @@ impl<R: RngCore> ServerConnection12<R> {
                 ticket
             }
         };
+        self.send_session_ticket(ticket);
+        Ok(())
+    }
+
+    fn send_session_ticket(&mut self, ticket: Vec<u8>) {
         let nst = NewSessionTicket12 {
             lifetime: self.config.ticket_lifetime,
             ticket,
@@ -2109,7 +1979,6 @@ impl<R: RngCore> ServerConnection12<R> {
         // client's expected verify_data matches).
         self.transcript.update(&nst);
         self.rec.emit_plain(ContentType::Handshake, &nst);
-        Ok(())
     }
 }
 
@@ -2912,7 +2781,7 @@ mod tests {
         client_leaf: Option<Vec<u8>>,
         creation_time: u64,
     ) -> Vec<u8> {
-        let key = engine.ticket_seal_key().expect("ticket key configured");
+        let key = engine.tickets().seal_key().expect("ticket key configured");
         let plain = Ticket12Plaintext {
             cipher_suite: TICKET_SUITE.0,
             master_secret: [0x5au8; 48],
@@ -2921,7 +2790,7 @@ mod tests {
             alpn: None,
             client_leaf,
         };
-        seal_ticket(&mut engine.rng, &key, &plain.encode()).unwrap()
+        seal_ticket(&mut engine.rng, &key, plain.encode()).unwrap()
     }
 
     fn ticket_engine(config: ServerConfig12) -> ServerConnection12<HmacDrbg<Sha256>> {
@@ -3031,7 +2900,7 @@ mod tests {
         };
 
         let mut issuer = ticket_engine(cfg(&leaf_a));
-        let created = issuer.ticket_now().unwrap();
+        let created = issuer.tickets().clock().unwrap().now;
         let ticket = seal_test_ticket(&mut issuer, Some(leaf_a.clone()), created);
 
         // Same trust configuration: resumption works.
@@ -3066,7 +2935,7 @@ mod tests {
                 .with_verification_time(Time::utc(2026, 1, 1, 0, 0, 0))
         };
         let mut engine = ticket_engine(cfg());
-        let created = engine.ticket_now().unwrap();
+        let created = engine.tickets().clock().unwrap().now;
         let plain = Ticket12Plaintext {
             cipher_suite: TICKET_SUITE.0,
             master_secret: [0x11u8; 48],
@@ -3076,7 +2945,7 @@ mod tests {
             client_leaf: None,
         };
         // Sealed under the raw configured key, as the old code did.
-        let legacy_ticket = seal_ticket(&mut engine.rng, &key, &plain.encode()).unwrap();
+        let legacy_ticket = seal_ticket(&mut engine.rng, &key, plain.encode()).unwrap();
         let mut server = ticket_engine(cfg());
         assert!(server.try_resume(&legacy_ticket, &[TICKET_SUITE]).is_none());
     }
@@ -3104,7 +2973,7 @@ mod tests {
 
         // In-window: resumption is allowed.
         let mut issuer = ticket_engine(cfg(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let created = issuer.ticket_now().unwrap();
+        let created = issuer.tickets().clock().unwrap().now;
         let ticket = seal_test_ticket(&mut issuer, Some(leaf.clone()), created);
         let mut ok = ticket_engine(cfg(Time::utc(2026, 1, 1, 1, 0, 0)));
         assert!(ok.try_resume(&ticket, &[TICKET_SUITE]).is_some());
@@ -3112,7 +2981,7 @@ mod tests {
         // After the leaf expired: refused (the full handshake will re-verify).
         let mut late =
             ticket_engine(cfg(Time::utc(2026, 7, 1, 0, 0, 0)).with_ticket_lifetime(7 * 24 * 3600));
-        let created_late = late.ticket_now().unwrap();
+        let created_late = late.tickets().clock().unwrap().now;
         let ticket_late = seal_test_ticket(&mut late, Some(leaf), created_late);
         assert!(late.try_resume(&ticket_late, &[TICKET_SUITE]).is_none());
     }
@@ -3149,7 +3018,7 @@ mod tests {
         };
 
         let mut listed = ticket_engine(base().add_expected_client_raw_public_key(spki.clone()));
-        let created = listed.ticket_now().unwrap();
+        let created = listed.tickets().clock().unwrap().now;
         let ticket = seal_test_ticket(&mut listed, Some(spki.clone()), created);
         let resumed = listed.try_resume(&ticket, &[TICKET_SUITE]);
         assert_eq!(resumed.and_then(|r| r.client_leaf.clone()), Some(spki));
@@ -3159,9 +3028,36 @@ mod tests {
         assert!(delisted.try_resume(&ticket, &[TICKET_SUITE]).is_none());
     }
 
-    /// Expiry is enforced against the configured verification time, so a
-    /// clock-less (`no_std`) build no longer accepts tickets forever. A
-    /// ticket older than `ticket_lifetime` is refused.
+    /// An unavailable clock prevents redemption. If it disappears after
+    /// ServerHello, send the promised NewSessionTicket with an empty ticket.
+    #[test]
+    fn tls12_ticket_clock_loss() {
+        let mut engine = ticket_engine(test_rsa_server_config().with_ticket_key([0x22; 32]));
+        let now = engine.tickets().clock().unwrap().now;
+        let ticket = seal_test_ticket(&mut engine, None, now);
+        assert!(engine.try_resume(&ticket, &[TICKET_SUITE]).is_some());
+        for absent in [None, Some(0)] {
+            alloc::sync::Arc::get_mut(&mut engine.config).unwrap().clock =
+                alloc::sync::Arc::new(FixedClock(absent));
+            assert!(engine.tickets().clock().is_none());
+            assert!(engine.try_resume(&ticket, &[TICKET_SUITE]).is_none());
+            engine
+                .emit_session_ticket(lookup_suite_12(TICKET_SUITE).unwrap(), &[0x5a; 48])
+                .unwrap();
+            let out = engine.write_tls();
+            let record = crate::tls::codec::read_record(&out).unwrap().unwrap();
+            assert_eq!(
+                record.fragment,
+                NewSessionTicket12 {
+                    lifetime: engine.config.ticket_lifetime,
+                    ticket: Vec::new()
+                }
+                .encode()
+            );
+        }
+    }
+
+    /// Certificate time never replaces the wall clock for ticket expiry.
     #[test]
     fn tls12_ticket_expiry_uses_live_time_with_pinned_cert_time() {
         use crate::x509::Time;
@@ -3173,7 +3069,7 @@ mod tests {
                 .with_verification_time(Time::utc(2026, 1, 1, 12, 0, 0))
         };
         let mut engine = ticket_engine(cfg());
-        let now = engine.ticket_now().unwrap();
+        let now = engine.tickets().clock().unwrap().now;
 
         let fresh = seal_test_ticket(&mut engine, None, now - 60);
         assert!(engine.try_resume(&fresh, &[TICKET_SUITE]).is_some());
@@ -3203,9 +3099,9 @@ mod tests {
                 .with_verification_time(Time::utc(2026, 1, 1, 12, 0, 0))
         };
         let mut issuer = ticket_engine(cfg());
-        let now = issuer.ticket_now().unwrap();
+        let now = issuer.tickets().clock().unwrap().now;
         // The issuing connection negotiated `h2`.
-        let seal = issuer.ticket_seal_key().unwrap();
+        let seal = issuer.tickets().seal_key().unwrap();
         let plain = Ticket12Plaintext {
             cipher_suite: TICKET_SUITE.0,
             master_secret: [0x5au8; 48],
@@ -3214,7 +3110,7 @@ mod tests {
             alpn: Some(b"h2".to_vec()),
             client_leaf: None,
         };
-        let ticket = seal_ticket(&mut issuer.rng, &seal, &plain.encode()).unwrap();
+        let ticket = seal_ticket(&mut issuer.rng, &seal, plain.encode()).unwrap();
 
         // This ClientHello offered no ALPN: nothing may be sent back.
         let mut silent = ticket_engine(cfg());
@@ -3269,7 +3165,7 @@ mod tests {
             }
         };
         let mut issuer = ticket_engine(cfg(None));
-        let created = issuer.ticket_now().unwrap();
+        let created = issuer.tickets().clock().unwrap().now;
         let ticket = seal_test_ticket(&mut issuer, Some(leaf.clone()), created);
 
         // Unchanged (empty) CRL store: resumes.
@@ -3315,7 +3211,7 @@ mod tests {
                 .is_some()
         };
         let mut issuer = engine_for(Some("a.example"));
-        let created = issuer.ticket_now().unwrap();
+        let created = issuer.tickets().clock().unwrap().now;
         let ticket = seal_test_ticket(&mut issuer, None, created);
 
         assert!(resumes(Some("a.example"), &ticket));

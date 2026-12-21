@@ -16,6 +16,15 @@
 
 use super::DEFAULT_GROUPS;
 use super::common::{ConnectionCore, Incoming};
+#[cfg(test)]
+use super::resume::FixedClock;
+use super::resume::server::{ClientAuthPolicy, TicketDomain, TicketPolicy};
+#[cfg(test)]
+use super::resume::ticket13::{
+    TICKET13_AAD, TICKET13_FORMAT, TICKET13_FORMAT_AUTH, TICKET13_FORMAT_SUITE, ticket13_aad,
+};
+use super::resume::ticket13::{TicketPlaintext, decrypt_ticket, seal_ticket13};
+#[cfg(test)]
 use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
@@ -231,17 +240,6 @@ impl ServerKey {
             (key, _) => key,
         }
     }
-}
-
-/// validate the presented client chain against, and whether a client cert
-/// is required (`certificate_required` alert on absence).
-pub(crate) struct ClientAuthPolicy {
-    /// Trust anchors for the client chain.
-    pub roots: crate::tls::RootCertStore,
-    /// When `true`, an empty client certificate (no auth) aborts the
-    /// handshake with `certificate_required`. When `false`, an empty
-    /// Certificate is accepted and no `CertificateVerify` is required.
-    pub required: bool,
 }
 
 /// Configuration for a TLS server: a certificate chain and its signing key.
@@ -484,17 +482,8 @@ impl ServerConfig {
         self
     }
 
-    /// Sets the verification clock used to enforce the `notBefore`/`notAfter`
-    /// validity period of client certificates under mTLS. Set this on `no_std`
-    /// targets (where the system clock is unavailable) or for reproducible
-    /// verification; under `std` the system clock is used when this is unset.
-    ///
-    /// The same time is the session-ticket clock, and it is a constant: for
-    /// as long as this config is in use, ticket expiry is evaluated at that
-    /// one instant (a ticket valid then never expires here) and 0-RTT is
-    /// neither advertised nor accepted, because the RFC 8446 §8.2 freshness
-    /// check cannot bound replay without a clock that advances (see
-    /// [`Self::with_max_early_data`]). 1-RTT resumption is unaffected.
+    /// Pin certificate checks and disable 0-RTT. Ticket expiry still
+    /// uses the configured wall clock.
     pub fn with_verification_time(mut self, t: crate::x509::Time) -> Self {
         self.verification_time = Some(t);
         self
@@ -646,10 +635,7 @@ impl ServerConfig {
     /// client-auth trust configuration, so two listeners sharing a ticket key
     /// but trusting different client CAs cannot resume each other's sessions.
     ///
-    /// A clock is required: tickets carry a creation timestamp and are
-    /// expired against it, so if neither [`Self::with_verification_time`] nor
-    /// a system clock (`std`) is available, no ticket is issued and none is
-    /// accepted - a ticket that can never expire is a permanent bearer token.
+    /// Issuance and resumption both require a nonzero wall-clock reading.
     pub fn with_ticket_key(mut self, key: [u8; 32]) -> Self {
         self.ticket_key = Some(key);
         self
@@ -677,14 +663,8 @@ impl ServerConfig {
     /// the process-wide one unless [`Self::with_replay_window`] installs
     /// another.
     ///
-    /// The freshness window needs a clock that advances, which here means
-    /// the system clock (`std`). Under a pinned
-    /// [`Self::with_verification_time`] - the only clock a `no_std` server
-    /// has - the expected ticket age never changes, so the server fails
-    /// closed: it does not advertise early data in its tickets and refuses
-    /// any 0-RTT flight, transparently falling back to the (replay-safe)
-    /// 1-RTT handshake. A `ReplayWindow` does not change that, since it
-    /// only remembers a binder for the freshness horizon.
+    /// A pinned certificate time disables both advertisement and acceptance
+    /// of early data, including when a replay window is installed.
     pub fn with_max_early_data(mut self, max: u32) -> Self {
         self.max_early_data_size = max;
         self
@@ -965,8 +945,6 @@ pub struct ServerConnection<R: RngCore> {
     /// Set once after the handshake completes to drive one-shot
     /// NewSessionTicket emission on the next process loop.
     pending_nst: bool,
-    #[cfg(test)]
-    test_ticket_time: Option<u64>,
     /// `resumption_master_secret`, computed at the client's Finished. Seed
     /// for ticket PSKs.
     rms: Option<Secret>,
@@ -1095,8 +1073,6 @@ impl<R: RngCore> ServerConnection<R> {
             external_psk_identity: None,
             client_psk_modes: Vec::new(),
             pending_nst: false,
-            #[cfg(test)]
-            test_ticket_time: None,
             rms: None,
             early_data_accepted: false,
             consecutive_key_updates: 0,
@@ -1914,16 +1890,8 @@ impl<R: RngCore> ServerConnection<R> {
             accept_early = false;
         }
 
-        // Anti-replay floor (RFC 8446 §8 / Appendix E.5): never accept 0-RTT
-        // unless the §8.2 freshness window is an actual bound for this
-        // flight, i.e. it ran against a live clock. A pinned
-        // `verification_time` never advances, so a captured early-data
-        // flight would stay "fresh" forever; fall back to the
-        // spec-compliant 1-RTT path instead. A `ReplayWindow` does not lift
-        // this: it only remembers a binder for the freshness horizon
-        // (`REPLAY_WINDOW_RETENTION_MS`) and relies on freshness to reject
-        // the flight afterwards. (`age_fresh` is already `false` in that
-        // case; this is the explicit backstop.)
+        // Keep the RFC 8446 §8 freshness requirement explicit. The replay
+        // window alone forgets binders after the freshness horizon.
         let freshness_active = psk_state.as_ref().is_some_and(|s| s.age_checked);
         if accept_early && !freshness_active {
             accept_early = false;
@@ -3124,33 +3092,25 @@ impl<R: RngCore> ServerConnection<R> {
         // Issue one NewSessionTicket if a ticket key is configured. We do
         // this immediately on transition to Connected so the ticket rides
         // out in the same write_tls() drain as our Finished's responses.
-        // A ticket we cannot expire (no clock configured) is a permanent
-        // bearer token, so `tickets_available()` also gates on the clock.
-        if self.tickets_available() && self.client_can_use_tickets() {
+        if self.client_can_use_tickets() {
             self.pending_nst = true;
             self.emit_session_ticket()?;
         }
         Ok(())
     }
 
-    /// Emits one NewSessionTicket (RFC 8446 §4.6.1) under the current write
-    /// key. The ticket is a `nonce(12) ‖ AES-256-GCM(ticket_key, nonce, cleartext)`
-    /// blob where `cleartext = creation_unix_time_u64 ‖ ticket_age_add_u32 ‖
-    /// psk ‖ alpn_len_u8 ‖ alpn`.
+    /// Emits one NewSessionTicket (RFC 8446 §4.6.1).
     fn emit_session_ticket(&mut self) -> Result<(), Error> {
         if !self.pending_nst {
             return Ok(());
         }
-        // Bound to this listener's client-auth trust configuration, so the
-        // ticket can only be resumed by a listener with the same roots.
-        let key = crate::zeroize::Zeroizing::new(
-            self.ticket_seal_key().ok_or(Error::InappropriateState)?,
-        );
-        // We never issue a ticket we cannot expire (see `ticket_now`).
-        let Some(creation) = self.ticket_now() else {
+        let policy = self.tickets();
+        let Some(clock) = policy.clock() else {
             self.pending_nst = false;
             return Ok(());
         };
+        let creation = clock.now;
+        let key = policy.seal_key().ok_or(Error::InappropriateState)?;
         // The suite and resumption_master_secret over Hash(CH..client
         // Finished), set on on_client_finished.
         let (Some(suite), Some(rms)) = (self.suite, self.rms.clone()) else {
@@ -3215,7 +3175,7 @@ impl<R: RngCore> ServerConnection<R> {
         let ticket = seal_ticket13(
             &mut self.rng,
             &key,
-            &ticket13_aad(self.peer_server_name.as_deref()),
+            self.peer_server_name.as_deref(),
             &plain,
         )?;
         drop(plain);
@@ -3232,7 +3192,7 @@ impl<R: RngCore> ServerConnection<R> {
         let mut extensions = Vec::new();
         // Only advertise 0-RTT when it can actually be accepted (not under
         // a pinned `verification_time`).
-        if self.early_data_available() {
+        if clock.allows_early_data(self.config.max_early_data_size) {
             extensions.push(ext::early_data_with_size(self.config.max_early_data_size));
         }
         let nst = NewSessionTicket {
@@ -3416,10 +3376,7 @@ struct AcceptedPsk {
     /// RFC 8446 §8.2: whether the client's reported ticket age
     /// (de-obfuscated with `ticket_age_add`) agrees with the server-side
     /// expected age within [`MAX_TICKET_AGE_DEVIATION_MS`]. `false` refuses
-    /// 0-RTT only - 1-RTT resumption proceeds normally. Always `false` when
-    /// the ticket clock is not live (a pinned `verification_time`, see
-    /// `ServerConnection::ticket_clock`): agreement with a clock that never
-    /// advances says nothing about how old the flight is.
+    /// 0-RTT only. Pinned certificate time still allows 1-RTT resumption.
     age_fresh: bool,
     /// Whether the §8.2 freshness check ran against a live clock, i.e.
     /// whether it is an actual anti-replay bound for this flight. `false`
@@ -3487,28 +3444,16 @@ fn psk_binder(
 }
 
 impl<R: RngCore> ServerConnection<R> {
-    fn ticket_now(&self) -> Option<u64> {
-        self.ticket_clock().map(|(now, _)| now)
-    }
-
-    // A pinned certificate time disables 0-RTT, never ticket expiry.
-    fn ticket_clock(&self) -> Option<(u64, bool)> {
-        let now = self.config.clock.unix_seconds();
-        #[cfg(test)]
-        let now = self.test_ticket_time.or(now);
-        now.filter(|t| *t != 0)
-            .map(|now| (now, self.config.verification_time.is_none()))
-    }
-
-    fn early_data_available(&self) -> bool {
-        self.config.max_early_data_size > 0 && self.ticket_clock().is_some_and(|(_, live)| live)
-    }
-
-    /// Whether this engine can issue / accept RFC 8446 §4.6.1 tickets: a key
-    /// must be configured *and* a clock must be available to bound their
-    /// lifetime.
-    fn tickets_available(&self) -> bool {
-        self.config.ticket_key.is_some() && self.ticket_now().is_some()
+    fn tickets(&self) -> TicketPolicy<'_> {
+        TicketPolicy {
+            domain: TicketDomain::Tls13,
+            key: self.config.ticket_key.as_ref(),
+            client_auth: self.config.client_auth.as_ref(),
+            crls: &self.config.crls,
+            raw_keys: &self.config.expected_client_raw_public_keys,
+            verification_time: self.config.verification_time.as_ref(),
+            clock: self.config.clock.as_ref(),
+        }
     }
 
     /// RFC 8446 §4.2.9: "Servers SHOULD NOT send NewSessionTicket with
@@ -3522,79 +3467,6 @@ impl<R: RngCore> ServerConnection<R> {
             .psk_modes
             .iter()
             .any(|m| self.client_psk_modes.contains(&m.wire()))
-    }
-
-    fn ticket_seal_key(&self) -> Option<[u8; 32]> {
-        let key = self.config.ticket_key.as_ref()?;
-        let mut mac = Hmac::<Sha256>::new(key);
-        // A domain separator kept as first spelled; see `TICKET13_AAD`.
-        mac.update(b"purecrypto tls13 ticket client-auth binding v1");
-        match self.config.client_auth.as_ref() {
-            None => mac.update(&[0u8]),
-            Some(policy) => {
-                mac.update(&[1u8, u8::from(policy.required)]);
-                for (subject, spki) in policy.roots.anchor_identities() {
-                    mac.update(&u32::try_from(subject.len()).ok()?.to_be_bytes());
-                    mac.update(subject);
-                    mac.update(&u32::try_from(spki.len()).ok()?.to_be_bytes());
-                    mac.update(spki);
-                }
-                // A distrust entry added since the ticket was issued must
-                // not be skipped by resuming it. An empty list adds nothing,
-                // so tickets of stores without one are unaffected.
-                for (tag, hash) in policy.roots.distrust_identities() {
-                    mac.update(&[tag]);
-                    mac.update(hash);
-                }
-                // Likewise a CRL added since issuance: a resumed handshake
-                // re-uses the issuing handshake's chain verification and
-                // never consults the CRL store, so a ticket minted before a
-                // revocation was published must stop opening. An empty
-                // store adds nothing (pre-existing tickets unaffected).
-                for digest in self.config.crls.digests() {
-                    mac.update(b"crl");
-                    mac.update(digest);
-                }
-            }
-        }
-        let out = mac.finalize();
-        let mut bound = [0u8; 32];
-        bound.copy_from_slice(out.as_ref());
-        Some(bound)
-    }
-
-    /// Whether a client leaf recorded in a ticket may still stand in for
-    /// client authentication at unix time `now`. An X.509 leaf must be
-    /// inside its validity period. A leaf with no parsable validity period
-    /// can only be an RFC 7250 raw public key (a bare SPKI); it remains
-    /// acceptable exactly while it is on this listener's allowlist - the
-    /// whole trust root for that path - so removing a key from the
-    /// allowlist also revokes its tickets. Mirrors the TLS 1.2 engine's
-    /// `try_resume`.
-    ///
-    /// The discriminator is the validity period, not whether the bytes
-    /// "parse as a certificate": `Certificate::from_der` only checks the
-    /// outer SEQUENCE, which a bare SPKI also satisfies. Either way the
-    /// check fails closed - bytes that are neither an in-window
-    /// certificate nor an allowlisted key are refused.
-    fn resumable_client_leaf(&self, leaf: &[u8], now: u64) -> bool {
-        let validity = crate::x509::Certificate::from_der(leaf.to_vec())
-            .ok()
-            .and_then(|cert| cert.validity().ok());
-        match validity {
-            Some(v) => v.accepts(
-                self.config
-                    .verification_time
-                    .as_ref()
-                    .unwrap_or(&crate::x509::Time::from_unix(now)),
-            ),
-            None => super::common::check_raw_public_key(
-                true,
-                &self.config.expected_client_raw_public_keys,
-                leaf,
-            )
-            .is_ok(),
-        }
     }
 
     /// Tries to accept a `pre_shared_key` offer from the ClientHello.
@@ -3635,19 +3507,10 @@ impl<R: RngCore> ServerConnection<R> {
         raw: &[u8],
         transcript_prefix: &[u8],
     ) -> Result<Option<AcceptedPsk>, Error> {
-        // Tickets: no clock ⇒ no way to expire a ticket: refuse to resume
-        // rather than honour a permanent bearer token (see `ticket_now`).
-        // They are sealed under the key bound to this listener's
-        // client-auth trust configuration, so a ticket minted by a listener
-        // with different client roots simply fails to open (full
-        // handshake). The derived key is wiped on every exit path
-        // (including the `?`s below).
-        let tickets = match (self.ticket_clock(), self.ticket_seal_key()) {
-            (Some((now, live)), Some(key)) => {
-                Some((now, live, crate::zeroize::Zeroizing::new(key)))
-            }
-            _ => None,
-        };
+        let policy = self.tickets();
+        let tickets = policy
+            .clock()
+            .and_then(|clock| Some((clock, policy.seal_key()?)));
         let external_psks: &[ExternalPsk] =
             if self.config.client_auth.as_ref().is_some_and(|p| p.required) {
                 &[]
@@ -3682,9 +3545,8 @@ impl<R: RngCore> ServerConnection<R> {
         }
         let truncated = &raw[..raw.len() - binders_field_len];
 
-        // RFC 8446 §4.6.1 + §8.1: enforce ticket expiry on decrypt. The
-        // clock is guaranteed non-zero here, so the age check is
-        // unconditional - a clock-less build never reaches this point.
+        // RFC 8446 §4.6.1 + §8.1: enforce expiry when opening a ticket.
+        // External PSKs remain usable without a ticket clock.
         let ticket_lifetime = self.config.ticket_lifetime;
         // The server name this ClientHello asks for: a ticket only opens
         // under the one it was issued for (`ticket13_aad`). A malformed
@@ -3745,35 +3607,16 @@ impl<R: RngCore> ServerConnection<R> {
                     client_auth_secs: 0,
                 }));
             }
-            let Some((now, clock_live, ticket_key)) = tickets.as_ref() else {
+            let Some((clock, ticket_key)) = tickets.as_ref() else {
                 continue;
             };
-            let (now, clock_live) = (*now, *clock_live);
+            let now = clock.now;
             let Some(decrypted) =
                 decrypt_ticket(ticket_key, sni.as_deref(), ticket, now, ticket_lifetime)
             else {
                 continue;
             };
-            // A PSK handshake skips client authentication, so it can only
-            // stand in for the identity the issuing handshake established.
-            // When this listener requires a client certificate, a ticket
-            // from a handshake that never authenticated the client (another
-            // listener sharing the key) is not usable: ignore it and run a
-            // full handshake - which will demand the certificate.
-            if self.config.client_auth.as_ref().is_some_and(|p| p.required)
-                && decrypted.client_leaf.is_none()
-            {
-                continue;
-            }
-            // The recorded client identity must still be acceptable *now*,
-            // exactly as the TLS 1.2 engine's `try_resume` demands: a
-            // resumed handshake re-uses the issuing handshake's
-            // authentication, and an expired (or not-yet-valid) certificate
-            // must not be carried across it. Skip the ticket - ending in a
-            // full handshake, which re-verifies the chain from scratch.
-            if let Some(leaf) = decrypted.client_leaf.as_ref()
-                && !self.resumable_client_leaf(leaf, now)
-            {
+            if !policy.accepts_client(decrypted.client_leaf.as_deref(), clock) {
                 continue;
             }
             let TicketPlaintext {
@@ -3807,15 +3650,9 @@ impl<R: RngCore> ServerConnection<R> {
             // forward-dated report marks the PSK as unfit for 0-RTT -
             // resumption itself is unaffected.
             //
-            // The check is only a replay bound against a clock that
-            // advances. Under a pinned `verification_time` the expected age
-            // is a constant, so a captured flight that matched once would
-            // match forever (and the `ReplayWindow`, which forgets a binder
-            // once freshness is supposed to have taken over, would re-admit
-            // it every retention period). Such a clock therefore never
-            // yields a fresh ticket: 0-RTT is refused, 1-RTT resumption
-            // proceeds.
-            let age_fresh = clock_live && {
+            // A pinned certificate time permits 1-RTT resumption only.
+            let age_checked = clock.allows_early_data(self.config.max_early_data_size);
+            let age_fresh = age_checked && {
                 let client_age_ms = obfuscated_age.wrapping_sub(age_add) as u64;
                 let expected_age_ms = now.saturating_sub(creation_secs).saturating_mul(1000);
                 client_age_ms.abs_diff(expected_age_ms) <= MAX_TICKET_AGE_DEVIATION_MS
@@ -3827,7 +3664,7 @@ impl<R: RngCore> ServerConnection<R> {
                 external: None,
                 alpn,
                 age_fresh,
-                age_checked: clock_live,
+                age_checked,
                 suite,
                 selected_identity,
                 selected_binder: presented.clone(),
@@ -3837,361 +3674,6 @@ impl<R: RngCore> ServerConnection<R> {
         }
         Ok(None)
     }
-}
-
-/// Associated data every TLS 1.3 ticket is sealed under. Distinct from the
-/// TLS 1.2 value (`ticket12::TICKET12_AAD`) so the two formats are
-/// cryptographically domain-separated even though `Config::ticket_key`
-/// feeds both engines: a ticket minted by one can never authenticate under
-/// the other, regardless of how the plaintext happens to parse.
-/// The label's text names the library this crate was cut from. It stays:
-/// it is only a domain separator, and a new spelling would make every
-/// ticket already issued unreadable to the next build.
-pub(crate) const TICKET13_AAD: &[u8] = b"purecrypto tls13 ticket v1";
-/// Leading byte of the TLS 1.3 ticket plaintext: format/version tag.
-/// `0x13` is the original layout; `0x14` adds the issuing `cipher_suite`
-/// right after `ticket_age_add` (RFC 8446 §4.6.1: 0-RTT is keyed under the
-/// suite the ticket was issued with, so a ticket that does not name one
-/// cannot be used for early data).
-const TICKET13_FORMAT: u8 = 0x13;
-/// Like [`TICKET13_FORMAT`] plus `cipher_suite u16`.
-const TICKET13_FORMAT_SUITE: u8 = 0x14;
-/// Current ticket format: like [`TICKET13_FORMAT_SUITE`] plus, after the
-/// client leaf, the time that leaf was actually authenticated
-/// (`client_auth_time u64`). A ticket issued after a PSK-resumed handshake
-/// re-embeds the leaf the *previous* ticket carried; without this field the
-/// leaf would be re-stamped with each ticket's fresh `creation_time` and the
-/// chain of resumptions would never re-check the identity again.
-const TICKET13_FORMAT_AUTH: u8 = 0x15;
-/// Like [`TICKET13_FORMAT_AUTH`] plus, at the very end, the transport
-/// address the ticket was issued to (`peer_addr_len u8 ‖ peer_addr`). The
-/// TLS engines record no address; the codec keeps the layout readable.
-pub(crate) const TICKET13_FORMAT_ADDR: u8 = 0x16;
-
-/// Decoded ticket payload: the original PSK plus the ALPN protocol that was
-/// negotiated on the connection that issued the ticket (empty when none was),
-/// the issuance timestamp, the `ticket_age_add` obfuscator - the latter two
-/// feed the RFC 8446 §8.2 ticket-age freshness check on 0-RTT - and the
-/// client leaf certificate when the issuing handshake authenticated the
-/// client, with the time of that authentication.
-///
-/// Plaintext layout (v1):
-///
-/// ```text
-/// format          u8      // TICKET13_FORMAT_AUTH (0x13 / 0x14 = the older
-///                         // layouts, see the constants)
-/// creation_time   u64     // unix seconds (server clock at issuance)
-/// ticket_age_add  u32
-/// cipher_suite    u16     // present iff format >= TICKET13_FORMAT_SUITE
-/// psk_len         u8
-/// psk             psk_len bytes
-/// alpn_len        u8
-/// alpn            alpn_len bytes
-/// client_auth     u8      // 1 if the issuing handshake authenticated the client
-/// leaf_len        u16     // present iff client_auth == 1
-/// leaf            leaf_len bytes (DER)
-/// client_auth_time u64    // present iff client_auth == 1 and
-///                         // format >= TICKET13_FORMAT_AUTH; unix seconds of
-///                         // the full handshake that verified `leaf`
-/// peer_addr_len   u8      // present iff format == TICKET13_FORMAT_ADDR
-/// peer_addr       peer_addr_len bytes (the client's transport address)
-/// ```
-pub(crate) struct TicketPlaintext {
-    /// The resumption PSK the ticket carries, wiped on drop.
-    pub(crate) psk: crate::zeroize::Zeroizing<Vec<u8>>,
-    pub(crate) alpn: Vec<u8>,
-    pub(crate) creation_secs: u64,
-    pub(crate) age_add: u32,
-    /// The cipher suite of the handshake that issued this ticket. `None` for
-    /// a legacy (`TICKET13_FORMAT`) ticket, which still resumes but is never
-    /// eligible for 0-RTT - early data is keyed under the issuing suite and
-    /// we cannot tell what it was.
-    pub(crate) suite: Option<CipherSuite>,
-    pub(crate) client_leaf: Option<Vec<u8>>,
-    /// When `client_leaf` is `Some`: the unix time of the full handshake that
-    /// verified it - carried unchanged across every ticket issued down a
-    /// chain of resumptions, so the whole chain expires `ticket_lifetime`
-    /// after that one verification. Older formats did not record it and are
-    /// treated as authenticated at `creation_secs`. Meaningless (and equal
-    /// to `creation_secs`) without a leaf.
-    pub(crate) client_auth_secs: u64,
-    /// The transport address the ticket was issued to, when the issuing
-    /// engine records one (see [`TICKET13_FORMAT_ADDR`]).
-    pub(crate) peer_addr: Option<Vec<u8>>,
-}
-
-impl TicketPlaintext {
-    /// Serialises the layout documented on the type, in the newest format
-    /// the fields call for: [`TICKET13_FORMAT_ADDR`] when an address is
-    /// recorded, [`TICKET13_FORMAT_AUTH`] otherwise. A leaf, an ALPN name
-    /// or an address too long for its length field is left out (the ticket
-    /// then records no identity / protocol / address, which only ever
-    /// narrows what it can be used for). The returned buffer holds the PSK
-    /// and wipes itself on drop.
-    pub(crate) fn encode(&self) -> crate::zeroize::Zeroizing<Vec<u8>> {
-        let leaf = self
-            .client_leaf
-            .as_deref()
-            .filter(|l| l.len() <= u16::MAX as usize);
-        let addr = self
-            .peer_addr
-            .as_deref()
-            .filter(|a| a.len() <= u8::MAX as usize);
-        let alpn: &[u8] = if self.alpn.len() <= u8::MAX as usize {
-            &self.alpn
-        } else {
-            &[]
-        };
-        // Every ticket this crate issues carries a hash-sized PSK (32 / 48).
-        let psk = &self.psk[..self.psk.len().min(u8::MAX as usize)];
-        let mut plain = crate::zeroize::Zeroizing::new(Vec::with_capacity(
-            1 + 8
-                + 4
-                + 2
-                + 1
-                + psk.len()
-                + 1
-                + alpn.len()
-                + 1
-                + 2
-                + leaf.map_or(0, <[u8]>::len)
-                + 8
-                + 1
-                + addr.map_or(0, <[u8]>::len),
-        ));
-        plain.push(if addr.is_some() {
-            TICKET13_FORMAT_ADDR
-        } else {
-            TICKET13_FORMAT_AUTH
-        });
-        plain.extend_from_slice(&self.creation_secs.to_be_bytes());
-        plain.extend_from_slice(&self.age_add.to_be_bytes());
-        plain.extend_from_slice(&self.suite.map(|s| s.0).unwrap_or(0).to_be_bytes());
-        plain.push(u8::try_from(psk.len()).expect("PSK is clamped to 255 bytes"));
-        plain.extend_from_slice(psk);
-        plain.push(u8::try_from(alpn.len()).expect("ALPN is at most 255 bytes"));
-        plain.extend_from_slice(alpn);
-        match leaf {
-            Some(leaf) => {
-                plain.push(1);
-                plain.extend_from_slice(
-                    &u16::try_from(leaf.len())
-                        .expect("oversized client leaves are omitted")
-                        .to_be_bytes(),
-                );
-                plain.extend_from_slice(leaf);
-                plain.extend_from_slice(&self.client_auth_secs.to_be_bytes());
-            }
-            None => plain.push(0),
-        }
-        if let Some(addr) = addr {
-            plain.push(u8::try_from(addr.len()).expect("oversized address contexts are omitted"));
-            plain.extend_from_slice(addr);
-        }
-        plain
-    }
-}
-
-/// Seals a ticket plaintext under `key`: `nonce(12) ‖ AES-256-GCM(key,
-/// nonce, plain) ‖ tag(16)`, bound to `aad` ([`TICKET13_AAD`] for TLS 1.3),
-/// so a ticket minted for one format never opens as another even though
-/// `Config::ticket_key` feeds them all. The serialised plaintext (which holds
-/// the PSK) wipes itself on the way out.
-///
-/// Random 96-bit nonces bound the key's lifetime: the caller must rotate
-/// `key` well before 2^32 tickets have been sealed under it (NIST SP
-/// 800-38D §8.3).
-pub(crate) fn seal_ticket13<R: RngCore>(
-    rng: &mut R,
-    key: &[u8; 32],
-    aad: &[u8],
-    plain: &TicketPlaintext,
-) -> Result<Vec<u8>, Error> {
-    let mut nonce = [0u8; 12];
-    rng.try_fill_bytes(&mut nonce).map_err(Error::Entropy)?;
-    let gcm = Gcm::new(Aes256::new(key));
-    // Plaintext until `encrypt` overwrites it in place; `Zeroizing` covers
-    // the copy that `Vec` growth may have left behind.
-    let mut buf = plain.encode();
-    let tag = gcm.encrypt(Nonce96(nonce), aad, &mut buf);
-    let mut ticket = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
-    ticket.extend_from_slice(&nonce);
-    ticket.extend_from_slice(&buf);
-    ticket.extend_from_slice(&tag.0);
-    Ok(ticket)
-}
-
-/// Decrypts a ticket bound to `key`. The wire layout is `nonce(12) ‖
-/// ciphertext ‖ tag(16)` sealed under [`TICKET13_AAD`], with the cleartext
-/// described on [`TicketPlaintext`]. Returns `None` on any structural or
-/// authentication failure.
-///
-/// RFC 8446 §4.6.1 + §8.1: the embedded `creation_unix_time_u64` is enforced
-/// against `ticket_lifetime_secs` (with a ±60 s clock-skew tolerance). A
-/// ticket older than `ticket_lifetime_secs + 60`, one minted more than 60 s
-/// in the future, or one carrying no timestamp at all (`creation_time == 0`)
-/// is rejected - silent fallback to a fresh 1-RTT handshake, matching the
-/// TLS 1.2 `try_resume` policy. A recorded client authentication is bounded
-/// the same way: a ticket whose `client_auth_time` is more than
-/// `ticket_lifetime_secs + 60` in the past is rejected however fresh the
-/// ticket itself is, so re-issuing tickets across resumed handshakes cannot
-/// extend an identity indefinitely. Only `ticket_lifetime_secs == 0`
-/// (lifetime enforcement explicitly disabled) skips both comparisons; the
-/// caller is responsible for supplying a real `now_secs` (see
-/// `ServerConnection::ticket_now`).
-///
-/// `sni` is the server name of the resuming ClientHello: the ticket only
-/// opens when it matches the one it was issued under (see
-/// [`ticket13_aad`]).
-fn decrypt_ticket(
-    key: &[u8; 32],
-    sni: Option<&str>,
-    ticket: &[u8],
-    now_secs: u64,
-    ticket_lifetime_secs: u32,
-) -> Option<TicketPlaintext> {
-    open_ticket13(
-        key,
-        &ticket13_aad(sni),
-        ticket,
-        now_secs,
-        ticket_lifetime_secs,
-    )
-}
-
-/// The associated data a TLS 1.3 ticket is sealed under: [`TICKET13_AAD`],
-/// extended with the SNI `host_name` of the issuing handshake (ASCII
-/// case-folded) when it carried one. A session is bound to the server name
-/// it was established for (RFC 8446 §4.6.1, RFC 6066 §3): a ClientHello
-/// presenting the ticket under a different name - or with/without SNI when
-/// the issuing one was the other way - fails to open it and simply runs a
-/// full handshake. Binding the name into the AEAD instead of the plaintext
-/// leaves the plaintext layout untouched; tickets sealed before
-/// the binding (under the bare AAD) still resume only when no SNI was sent.
-fn ticket13_aad(sni: Option<&str>) -> Vec<u8> {
-    let mut aad = TICKET13_AAD.to_vec();
-    if let Some(name) = sni {
-        // NUL never occurs in `TICKET13_AAD`, so the extension is
-        // unambiguous.
-        aad.extend_from_slice(b"\0sni\0");
-        aad.extend(name.bytes().map(|b| b.to_ascii_lowercase()));
-    }
-    aad
-}
-
-/// [`decrypt_ticket`] under an explicit associated-data string. Every check
-/// documented there applies unchanged.
-pub(crate) fn open_ticket13(
-    key: &[u8; 32],
-    aad: &[u8],
-    ticket: &[u8],
-    now_secs: u64,
-    ticket_lifetime_secs: u32,
-) -> Option<TicketPlaintext> {
-    if ticket.len() < 12 + AeadTag::LEN {
-        return None;
-    }
-    let nonce: &[u8; 12] = ticket[..12].try_into().ok()?;
-    let body = &ticket[12..];
-    let (ct, tag_slice) = body.split_at(body.len() - AeadTag::LEN);
-    let tag: &[u8; AeadTag::LEN] = tag_slice.try_into().ok()?;
-    // `Zeroizing`, not a manual wipe at the end: every `?`/`return None`
-    // below (a malformed plaintext, an expired ticket) used to leave the
-    // decrypted PSK sitting in this buffer.
-    let mut buf = crate::zeroize::Zeroizing::new(ct.to_vec());
-    let gcm = Gcm::new(Aes256::new(key));
-    if gcm
-        .try_decrypt(Nonce96(*nonce), aad, &mut buf, &AeadTag(*tag))
-        .is_err()
-    {
-        return None;
-    }
-    // Parse the plaintext (layout on `TicketPlaintext`).
-    let mut c = crate::tls::codec::ReadCursor::new(&buf);
-    let format = c.u8().ok()?;
-    if format != TICKET13_FORMAT
-        && format != TICKET13_FORMAT_SUITE
-        && format != TICKET13_FORMAT_AUTH
-        && format != TICKET13_FORMAT_ADDR
-    {
-        return None;
-    }
-    let creation_secs = c.u64().ok()?;
-    let age_add = c.u32().ok()?;
-    let suite = if format != TICKET13_FORMAT {
-        Some(CipherSuite(c.u16().ok()?))
-    } else {
-        None
-    };
-    // Every ticket this engine issues carries a real timestamp (we refuse to
-    // issue without a clock), so a zero `creation_time` - what a clock-less
-    // build used to mint, and what could never be expired - is itself a
-    // reason to refuse.
-    if creation_secs == 0 {
-        return None;
-    }
-    // RFC 8446 §4.6.1 + §8.1: enforce ticket age. The caller always supplies
-    // a real clock (`try_accept_psk` bails out without one); the check is
-    // skipped only when the lifetime is explicitly zeroed.
-    const SKEW_SECS: u64 = 60;
-    if ticket_lifetime_secs != 0 {
-        // Past: now - creation must not exceed lifetime + skew.
-        if now_secs.saturating_sub(creation_secs) > ticket_lifetime_secs as u64 + SKEW_SECS {
-            return None;
-        }
-        // Future: a ticket minted more than `SKEW_SECS` ahead of our clock
-        // is implausible (clock smear or attacker-forged plaintext under a
-        // compromised ticket key).
-        if creation_secs > now_secs.saturating_add(SKEW_SECS) {
-            return None;
-        }
-    }
-    let psk = crate::zeroize::Zeroizing::new(c.vec_u8().ok()?.to_vec());
-    let alpn = c.vec_u8().ok()?.to_vec();
-    let client_leaf = match c.u8().ok()? {
-        0 => None,
-        1 => Some(c.vec_u16().ok()?.to_vec()),
-        _ => return None,
-    };
-    let client_auth_secs = match (&client_leaf, format) {
-        (Some(_), TICKET13_FORMAT_AUTH | TICKET13_FORMAT_ADDR) => c.u64().ok()?,
-        // Older formats stamped no authentication time: they were only
-        // ever issued by a full handshake at `creation_secs`.
-        _ => creation_secs,
-    };
-    let peer_addr = if format == TICKET13_FORMAT_ADDR {
-        Some(c.vec_u8().ok()?.to_vec())
-    } else {
-        None
-    };
-    c.expect_empty().ok()?;
-    if client_leaf.is_some() {
-        // A recorded identity is only as old as the handshake that verified
-        // it. A chain of PSK-resumed handshakes re-issues tickets that carry
-        // the leaf forward, each with a fresh `creation_secs`; the
-        // authentication time is what keeps that chain from outliving the
-        // lifetime a single ticket would have had. Zero (never stamped) and
-        // "authenticated after issuance" are both impossible for a ticket
-        // this engine minted.
-        if client_auth_secs == 0 || client_auth_secs > creation_secs {
-            return None;
-        }
-        if ticket_lifetime_secs != 0
-            && now_secs.saturating_sub(client_auth_secs) > ticket_lifetime_secs as u64 + SKEW_SECS
-        {
-            return None;
-        }
-    }
-    Some(TicketPlaintext {
-        psk,
-        alpn,
-        creation_secs,
-        age_add,
-        suite,
-        client_leaf,
-        client_auth_secs,
-        peer_addr,
-    })
 }
 
 #[cfg(test)]
@@ -4491,7 +3973,8 @@ mod tests {
         assert!(super::decrypt_ticket(&key, None, &synth_ticket(&key, now, b""), now, 0).is_some());
 
         // Same plaintext, sealed under the TLS 1.2 AAD.
-        let t12 = synth_ticket_with_aad(&key, now, b"", super::super::ticket12::TICKET12_AAD);
+        let t12 =
+            synth_ticket_with_aad(&key, now, b"", super::super::resume::ticket12::TICKET12_AAD);
         assert!(super::decrypt_ticket(&key, None, &t12, now, 0).is_none());
         // ... and under the empty AAD older builds used.
         let legacy = synth_ticket_with_aad(&key, now, b"", &[]);
@@ -4499,7 +3982,7 @@ mod tests {
 
         // A real TLS 1.2 ticket (its own plaintext layout) under the same key.
         let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"xfmt", b"nonce", &[]);
-        let plain12 = super::super::ticket12::Ticket12Plaintext {
+        let plain12 = super::super::resume::ticket12::Ticket12Plaintext {
             cipher_suite: 0xC02F,
             master_secret: [0x11; 48],
             creation_time: now,
@@ -4508,7 +3991,7 @@ mod tests {
             client_leaf: None,
         }
         .encode();
-        let real12 = super::super::ticket12::seal_ticket(&mut rng, &key, &plain12).unwrap();
+        let real12 = super::super::resume::ticket12::seal_ticket(&mut rng, &key, plain12).unwrap();
         assert!(super::decrypt_ticket(&key, None, &real12, now, 0).is_none());
     }
 
@@ -4843,7 +4326,7 @@ mod tests {
         );
         // Tickets are sealed under the client-auth-bound key, not the raw
         // configured one.
-        let seal_key = server.ticket_seal_key().expect("ticket key configured");
+        let seal_key = server.tickets().seal_key().expect("ticket key configured");
         // Real ticket at index 1; PSK is the synth_ticket's fixed `[0xAB; 32]`.
         // Stamp it with the engine's own clock so it is not rejected as expired.
         let real_ticket = synth_ticket(&seal_key, crate::tls::connection::clock().unwrap(), b"");
@@ -5124,16 +4607,15 @@ mod tests {
         cert.to_der().to_vec()
     }
 
-    fn ticket_engine(cfg: ServerConfig) -> ServerConnection<ScriptedRng> {
-        let mut server = ServerConnection::new(
+    fn ticket_engine(mut cfg: ServerConfig) -> ServerConnection<ScriptedRng> {
+        cfg.clock = Arc::new(FixedClock(Some(TEST_TICKET_NOW)));
+        ServerConnection::new(
             cfg,
             ScriptedRng {
-                data: alloc::vec![0u8; 64],
+                data: alloc::vec![0u8;64],
                 pos: 0,
             },
-        );
-        server.test_ticket_time = Some(TEST_TICKET_NOW);
-        server
+        )
     }
 
     /// A ticket issued by a listener that trusts client-auth root A must NOT
@@ -5157,7 +4639,7 @@ mod tests {
         };
 
         let issuer = ticket_engine(cfg(&anchor_a));
-        let seal_a = issuer.ticket_seal_key().unwrap();
+        let seal_a = issuer.tickets().seal_key().unwrap();
         let ticket = synth_ticket(&seal_a, TEST_TICKET_NOW, b"");
         let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
 
@@ -5196,9 +4678,8 @@ mod tests {
         );
     }
 
-    /// Ticket expiry is enforced against the configured `verification_time`,
-    /// so it no longer depends on a `std` wall clock: a ticket older than
-    /// `ticket_lifetime` is refused and the handshake falls back to 1-RTT.
+    /// Only the configured wall clock ages a ticket, even when certificate
+    /// verification is pinned.
     #[test]
     fn tls13_ticket_expiry_uses_the_configured_clock() {
         let key = [0x55u8; 32];
@@ -5209,8 +4690,8 @@ mod tests {
                 .with_verification_time(Time::from_unix(TEST_TICKET_NOW))
         };
         let engine = ticket_engine(cfg());
-        assert_eq!(engine.ticket_now(), Some(TEST_TICKET_NOW));
-        let seal = engine.ticket_seal_key().unwrap();
+        assert_eq!(engine.tickets().clock().unwrap().now, TEST_TICKET_NOW);
+        let seal = engine.tickets().seal_key().unwrap();
 
         let fresh = synth_ticket(&seal, TEST_TICKET_NOW - 60, b"");
         let (raw, ch) = psk_client_hello(&fresh, &[0xABu8; 32], 60_000);
@@ -5228,7 +4709,7 @@ mod tests {
         assert!(engine.try_accept_psk(&ch, &raw, &[]).unwrap().is_none());
 
         // The configured clock is what is honoured: the same ticket that the
-        // in-window engine accepts is refused by one whose `verification_time`
+        // in-window engine accepts is refused only once its wall clock
         // has moved past the lifetime.
         let ticket = synth_ticket(&seal, TEST_TICKET_NOW, b"");
         let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
@@ -5240,12 +4721,12 @@ mod tests {
                 .with_verification_time(Time::from_unix(TEST_TICKET_NOW + 4 * 3600)),
         );
         assert!(late.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
-        late.test_ticket_time = Some(TEST_TICKET_NOW + 4 * 3600);
+        Arc::get_mut(&mut late.config).unwrap().clock =
+            Arc::new(FixedClock(Some(TEST_TICKET_NOW + 4 * 3600)));
         assert!(late.try_accept_psk(&ch, &raw, &[]).unwrap().is_none());
     }
 
-    /// With no usable clock (a `no_std` build, modelled here by a verification
-    /// time that maps to Unix 0) the server issues no ticket and accepts none:
+    /// With no usable wall clock the server issues no ticket and accepts none:
     /// a ticket that can never expire is a permanent bearer token.
     #[test]
     fn tls13_without_a_clock_no_ticket_is_issued_or_accepted() {
@@ -5255,8 +4736,8 @@ mod tests {
                 .with_ticket_key(key)
                 .with_verification_time(Time::from_unix(TEST_TICKET_NOW)),
         );
-        assert!(clocked.tickets_available());
-        let seal = clocked.ticket_seal_key().unwrap();
+        assert!(clocked.tickets().clock().is_some());
+        let seal = clocked.tickets().seal_key().unwrap();
         let ticket = synth_ticket(&seal, TEST_TICKET_NOW, b"");
         let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
         assert!(clocked.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
@@ -5267,10 +4748,10 @@ mod tests {
                 .with_ticket_key(key)
                 .with_verification_time(Time::from_unix(0)),
         );
-        clockless.test_ticket_time = Some(0);
-        assert_eq!(clockless.ticket_now(), None);
+        Arc::get_mut(&mut clockless.config).unwrap().clock = Arc::new(FixedClock(Some(0)));
+
         assert!(
-            !clockless.tickets_available(),
+            clockless.tickets().clock().is_none(),
             "no clock must disable ticket issuance"
         );
         assert!(
@@ -5355,8 +4836,8 @@ mod tests {
 
         // In-window: resumption is allowed and the identity restored.
         let ok = ticket_engine(cfg(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let now = ok.ticket_now().unwrap();
-        let seal = ok.ticket_seal_key().unwrap();
+        let now = ok.tickets().clock().unwrap().now;
+        let seal = ok.tickets().seal_key().unwrap();
         let ticket = synth_authenticated_ticket(&seal, now, &leaf, now);
         let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
         let accepted = ok.try_accept_psk(&ch, &raw, &[]).unwrap();
@@ -5365,7 +4846,7 @@ mod tests {
         // After the leaf expired: refused, even though the ticket itself
         // is fresh.
         let late = ticket_engine(cfg(Time::utc(2026, 7, 1, 0, 0, 0)));
-        let now = late.ticket_now().unwrap();
+        let now = late.tickets().clock().unwrap().now;
         let ticket = synth_authenticated_ticket(&seal, now, &leaf, now);
         let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
         assert!(
@@ -5397,14 +4878,14 @@ mod tests {
         };
 
         let listed = ticket_engine(base().add_expected_client_raw_public_key(spki.clone()));
-        let seal = listed.ticket_seal_key().unwrap();
+        let seal = listed.tickets().seal_key().unwrap();
         let ticket = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &spki, TEST_TICKET_NOW);
         let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
         assert!(listed.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
 
         // Same trust roots (so the same sealing key), key no longer listed.
         let delisted = ticket_engine(base());
-        assert_eq!(delisted.ticket_seal_key(), Some(seal));
+        assert_eq!(*delisted.tickets().seal_key().unwrap(), *seal);
         assert!(
             delisted.try_accept_psk(&ch, &raw, &[]).unwrap().is_none(),
             "a raw key removed from the allowlist must not be resumed"
@@ -5481,7 +4962,7 @@ mod tests {
             let out = server.write_tls();
             let rec = read_record(&out).unwrap().unwrap();
             let nst = NewSessionTicket::decode(&rec.fragment[4..]).unwrap();
-            let seal = server.ticket_seal_key().unwrap();
+            let seal = server.tickets().seal_key().unwrap();
             super::decrypt_ticket(&seal, None, &nst.ticket, TEST_TICKET_NOW, 0).unwrap()
         };
 
@@ -5600,8 +5081,9 @@ mod tests {
             if let Some(store) = store {
                 cfg = cfg.with_crls(store);
             }
-            ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"crl-bind-s", b"n", &[]))
-                .ticket_seal_key()
+            *ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"crl-bind-s", b"n", &[]))
+                .tickets()
+                .seal_key()
                 .unwrap()
         };
         let none = seal_key(None);

@@ -24,6 +24,7 @@
 //! monomorphization and stores secrets in a length-tagged [`Secret`] buffer so
 //! a single type holds either a 32- or 48-byte secret.
 
+use super::{aead::AeadKey, suite::AeadAlg};
 use crate::hash::{Digest, Hmac, Sha256, Sha384};
 use crate::kdf::{Prk, hkdf_expand, hkdf_extract};
 use crate::tls::Error;
@@ -389,9 +390,9 @@ pub(crate) fn next_traffic_secret(alg: HashAlg, prev: &Secret) -> Secret {
 }
 
 /// Derives the AEAD write key and IV from a traffic secret (RFC 8446 §7.3).
-pub(crate) fn traffic_key_iv(alg: HashAlg, secret: &Secret, key_len: usize) -> (Vec<u8>, [u8; 12]) {
-    let mut key = alloc::vec![0u8; key_len];
-    expand_label_dyn(alg, secret.as_slice(), b"key", &[], &mut key);
+pub(crate) fn traffic_key_iv(alg: HashAlg, secret: &Secret, aead: AeadAlg) -> (AeadKey, [u8; 12]) {
+    let mut key = AeadKey::new(aead);
+    expand_label_dyn(alg, secret.as_slice(), b"key", &[], key.bytes_mut());
     let mut iv = [0u8; 12];
     expand_label_dyn(alg, secret.as_slice(), b"iv", &[], &mut iv);
     (key, iv)
@@ -466,12 +467,16 @@ mod tests {
         );
 
         // Server handshake key/iv (AES-128 → 16-byte key).
-        let (skey, siv) = traffic_key_iv(alg, &shts, 16);
+        let (AeadKey::Aes128(skey), siv) = traffic_key_iv(alg, &shts, AeadAlg::Aes128Gcm) else {
+            panic!("expected an AES-128 key");
+        };
         assert_eq!(skey, from_hex::<16>("3fce516009c21727d0f2e4e86ee403bc"));
         assert_eq!(siv, from_hex::<12>("5d313eb2671276ee13000b30"));
 
         // Client handshake key/iv.
-        let (ckey, civ) = traffic_key_iv(alg, &chts, 16);
+        let (AeadKey::Aes128(ckey), civ) = traffic_key_iv(alg, &chts, AeadAlg::Aes128Gcm) else {
+            panic!("expected an AES-128 key");
+        };
         assert_eq!(ckey, from_hex::<16>("dbfaa693d1762c5b666af5d950258d01"));
         assert_eq!(civ, from_hex::<12>("5bd3c71b836e0b76bb73265f"));
 

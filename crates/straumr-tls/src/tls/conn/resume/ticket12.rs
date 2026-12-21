@@ -38,16 +38,13 @@
 //! MUST keep the same status (EMS↔EMS or legacy↔legacy). A cross-EMS
 //! resumption attempt is rejected with `IllegalParameter`.
 
-use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
+use super::server::{NONCE_LEN, TAG_LEN};
 use crate::rng::RngCore;
+use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
-/// The fixed-size header of the encrypted ticket: 12-byte GCM nonce.
-const NONCE_LEN: usize = 12;
-/// AES-256-GCM authentication tag length.
-const TAG_LEN: usize = AeadTag::LEN;
 /// Associated data every TLS 1.2 ticket is sealed under (see the module
-/// docs; the TLS 1.3 counterpart is `server::TICKET13_AAD`).
+/// docs; the TLS 1.3 counterpart is `ticket13::TICKET13_AAD`).
 /// The label's text names the library this crate was cut from. It stays:
 /// it is only a domain separator, and a new spelling would make every
 /// ticket already issued unreadable to the next build.
@@ -108,7 +105,7 @@ impl core::fmt::Debug for Ticket12Plaintext {
 // stack frame (the same volatile-store wipe as `X25519PrivateKey`).
 impl Drop for Ticket12Plaintext {
     fn drop(&mut self) {
-        super::wipe(&mut self.master_secret);
+        crate::tls::conn::wipe(&mut self.master_secret);
     }
 }
 
@@ -216,53 +213,14 @@ impl Ticket12Plaintext {
 pub(crate) fn seal_ticket<R: RngCore>(
     rng: &mut R,
     key: &[u8; 32],
-    plain: &[u8],
+    plain: Vec<u8>,
 ) -> Result<Vec<u8>, crate::tls::Error> {
-    seal_ticket_with_aad(rng, key, TICKET12_AAD, plain)
+    super::server::seal(rng, key, TICKET12_AAD, Zeroizing::new(plain))
 }
 
-/// [`seal_ticket`] under an explicit associated-data string, so a ticket
-/// sealed for one purpose never opens as another under a shared key.
-pub(crate) fn seal_ticket_with_aad<R: RngCore>(
-    rng: &mut R,
-    key: &[u8; 32],
-    aad: &[u8],
-    plain: &[u8],
-) -> Result<Vec<u8>, crate::tls::Error> {
-    let mut nonce = [0u8; NONCE_LEN];
-    rng.try_fill_bytes(&mut nonce)
-        .map_err(crate::tls::Error::Entropy)?;
-    let gcm = Gcm::new(Aes256::new(key));
-    let mut buf = plain.to_vec();
-    let tag = gcm.encrypt(Nonce96(nonce), aad, &mut buf);
-    let mut ticket = Vec::with_capacity(NONCE_LEN + buf.len() + TAG_LEN);
-    ticket.extend_from_slice(&nonce);
-    ticket.extend_from_slice(&buf);
-    ticket.extend_from_slice(&tag.0);
-    Ok(ticket)
-}
-
-/// Decrypts a ticket sealed by `seal_ticket`. Returns `None` on any
-/// structural / AEAD failure - callers fall back to a fresh full handshake.
-pub(crate) fn open_ticket(key: &[u8; 32], ticket: &[u8]) -> Option<Vec<u8>> {
-    open_ticket_with_aad(key, TICKET12_AAD, ticket)
-}
-
-/// [`open_ticket`] under an explicit associated-data string (see
-/// [`seal_ticket_with_aad`]).
-pub(crate) fn open_ticket_with_aad(key: &[u8; 32], aad: &[u8], ticket: &[u8]) -> Option<Vec<u8>> {
-    if ticket.len() < NONCE_LEN + TAG_LEN {
-        return None;
-    }
-    let nonce: &[u8; NONCE_LEN] = ticket[..NONCE_LEN].try_into().ok()?;
-    let body = &ticket[NONCE_LEN..];
-    let (ct, tag_slice) = body.split_at(body.len() - TAG_LEN);
-    let tag: &[u8; TAG_LEN] = tag_slice.try_into().ok()?;
-    let mut buf = ct.to_vec();
-    let gcm = Gcm::new(Aes256::new(key));
-    gcm.try_decrypt(Nonce96(*nonce), aad, &mut buf, &AeadTag(*tag))
-        .ok()?;
-    Some(buf)
+/// Authenticate under the TLS 1.2 domain before decoding.
+pub(crate) fn open_ticket(key: &[u8; 32], ticket: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    super::server::open(key, TICKET12_AAD, ticket)
 }
 
 #[cfg(test)]
@@ -397,12 +355,16 @@ mod tests {
 
     #[test]
     fn open_ticket_rejects_tls13_aad() {
-        use crate::cipher::{Aes256, Gcm};
+        use crate::cipher::{Aes256, Gcm, Nonce96};
         let key = [0x42u8; 32];
         let nonce = [7u8; 12];
         let gcm = Gcm::new(Aes256::new(&key));
         let mut buf = b"payload".to_vec();
-        let tag = gcm.encrypt(Nonce96(nonce), super::super::server::TICKET13_AAD, &mut buf);
+        let tag = gcm.encrypt(
+            Nonce96(nonce),
+            super::super::ticket13::TICKET13_AAD,
+            &mut buf,
+        );
         let mut ticket = nonce.to_vec();
         ticket.extend_from_slice(&buf);
         ticket.extend_from_slice(&tag.0);
@@ -421,10 +383,10 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"ticket12", b"nonce", &[]);
         let key = [0x42u8; 32];
         let plain = b"the quick brown fox jumps over the lazy dog";
-        let ticket = seal_ticket(&mut rng, &key, plain).unwrap();
+        let ticket = seal_ticket(&mut rng, &key, plain.to_vec()).unwrap();
         assert!(ticket.len() > NONCE_LEN + TAG_LEN);
         let recovered = open_ticket(&key, &ticket).unwrap();
-        assert_eq!(recovered, plain);
+        assert_eq!(recovered.as_slice(), plain);
     }
 
     #[test]
@@ -432,7 +394,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"ticket12-tamper", b"nonce", &[]);
         let key = [0x42u8; 32];
         let plain = b"payload";
-        let mut ticket = seal_ticket(&mut rng, &key, plain).unwrap();
+        let mut ticket = seal_ticket(&mut rng, &key, plain.to_vec()).unwrap();
         // Flip a byte inside the ciphertext.
         let i = ticket.len() / 2;
         ticket[i] ^= 1;

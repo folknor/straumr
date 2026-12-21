@@ -14,6 +14,7 @@ use crate::rng::{CryptoRng, RngCore};
 
 use super::config::Versions;
 use super::config::{Config, ConfigError, ServerAuth};
+use super::conn::ResumptionSessionKind;
 use super::error::{AlertDescription, Error};
 use super::groups::NamedGroup;
 use super::opts::{ClientOpts, CommonOpts, ServerOpts};
@@ -131,15 +132,7 @@ pub(super) fn clock() -> Option<u64> {
 impl ResumptionSession {
     fn valid(&self, config: &Config, name: Option<&str>, now: u64, verified: bool) -> bool {
         let evidence = &self.1;
-        let cap = match self.0 {
-            ResumptionSessionKind::Tls12(_) => u64::from(super::limits::SESSION_LIFETIME_MAX_12),
-            ResumptionSessionKind::Tls13(_) => u64::from(super::limits::TICKET_LIFETIME_MAX),
-        };
-        if evidence.verified != verified
-            || now
-                .checked_sub(evidence.issued)
-                .is_none_or(|age| age >= cap)
-        {
+        if evidence.verified != verified || !self.0.evidence_current(evidence.issued, now) {
             return false;
         }
         if !verified {
@@ -307,12 +300,6 @@ fn prepare_client(cfg: &Config) -> Result<PreparedClient, Error> {
         resumption,
         capture,
     })
-}
-
-#[derive(Clone)]
-enum ResumptionSessionKind {
-    Tls13(super::conn::StoredSession),
-    Tls12(super::conn::StoredSession12),
 }
 
 /// A unified TLS connection (client or server, any supported

@@ -1104,7 +1104,7 @@ mod tests {
             Ok(Some(Incoming::Handshake(_)))
         ));
         let secret = Secret::new(&[7; 32]);
-        let crypter = || RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+        let crypter = || RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
         core.set_read(crypter()).unwrap();
         let mut wire = crypter()
             .encrypt(ContentType::ApplicationData, b"test")
@@ -1184,7 +1184,6 @@ mod tests {
         core.set_write(RecordCrypter::new(
             HashAlg::Sha256,
             AeadAlg::Aes128Gcm,
-            16,
             &secret,
         ));
         core.set_peer_record_size_limit(100);
@@ -1204,7 +1203,6 @@ mod tests {
         core.set_write(RecordCrypter::new(
             HashAlg::Sha256,
             AeadAlg::Aes128Gcm,
-            16,
             &secret,
         ));
         core.send_application_data(&alloc::vec![0u8; MAX_PLAINTEXT_FRAGMENT + 1]);
@@ -1269,12 +1267,11 @@ mod tests {
             (ContentType::ApplicationData, &b""[..]),
             (ContentType::Alert, &[1u8, 0][..]),
         ] {
-            let mut peer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+            let mut peer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
             let mut core = ConnectionCore::new();
             core.set_read(RecordCrypter::new(
                 HashAlg::Sha256,
                 AeadAlg::Aes128Gcm,
-                16,
                 &secret,
             ))
             .unwrap();
@@ -1293,12 +1290,11 @@ mod tests {
         }
 
         // Protected positive control.
-        let mut peer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+        let mut peer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
         let mut core = ConnectionCore::new();
         core.set_read(RecordCrypter::new(
             HashAlg::Sha256,
             AeadAlg::Aes128Gcm,
-            16,
             &secret,
         ))
         .unwrap();
@@ -1318,7 +1314,7 @@ mod tests {
 
         let mut core = ConnectionCore::new();
         let secret = Secret::new(&[0x5au8; 32]);
-        let mut crypter = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+        let mut crypter = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
         // Park the counter one record below the cap: the first record still
         // goes out, the second cannot be protected.
         crypter.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key() - 1);
@@ -1361,14 +1357,12 @@ mod tests {
         // on, `stale` stands in for the 0-RTT key the server never installed.
         let real_secret = Secret::new(&[0x11u8; 32]);
         let stale_secret = Secret::new(&[0x22u8; 32]);
-        let mut peer_writer =
-            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &real_secret);
+        let mut peer_writer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &real_secret);
 
         let mut core = ConnectionCore::new();
         core.set_read(RecordCrypter::new(
             HashAlg::Sha256,
             AeadAlg::Aes128Gcm,
-            16,
             &real_secret,
         ))
         .unwrap();
@@ -1378,7 +1372,7 @@ mod tests {
         // Three records the reader cannot decrypt (the "early data"), then a
         // genuine record at read sequence number 0.
         let mut wire = Vec::new();
-        let mut stale = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &stale_secret);
+        let mut stale = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &stale_secret);
         for _ in 0..3 {
             wire.extend_from_slice(
                 &stale
@@ -1425,7 +1419,6 @@ mod tests {
         core.set_read(RecordCrypter::new(
             HashAlg::Sha256,
             AeadAlg::Aes128Gcm,
-            16,
             &Secret::new(&[0x11u8; 32]),
         ))
         .unwrap();
@@ -1433,7 +1426,6 @@ mod tests {
         let mut stale = RecordCrypter::new(
             HashAlg::Sha256,
             AeadAlg::Aes128Gcm,
-            16,
             &Secret::new(&[0x22u8; 32]),
         );
         let mut wire = Vec::new();
@@ -1458,12 +1450,11 @@ mod tests {
         use crate::tls::crypto::{HashAlg, RecordCrypter, Secret};
 
         let secret = Secret::new(&[0x33u8; 32]);
-        let mut peer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+        let mut peer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
         let mut core = ConnectionCore::new();
         core.set_read(RecordCrypter::new(
             HashAlg::Sha256,
             AeadAlg::Aes128Gcm,
-            16,
             &secret,
         ))
         .unwrap();
