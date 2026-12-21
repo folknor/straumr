@@ -10,8 +10,8 @@ use std::{
 
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, HandshakeError, Keepalive,
-    Message, OriginPolicy, WsError, blocking,
+    AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, Keepalive, Message, OriginPolicy,
+    OwnedCloseFrame, RequestRefusal, WsError, blocking,
 };
 
 fn listener() -> (TcpListener, String) {
@@ -58,12 +58,18 @@ fn test_blocking_echo_round_trip_and_close() {
     ws.close(CloseCode::NORMAL, "done").unwrap();
     assert_eq!(
         ws.read().unwrap(),
-        Message::Close(Some((CloseCode::NORMAL, String::new())))
+        Message::Close(Some(OwnedCloseFrame {
+            code: CloseCode::NORMAL,
+            reason: String::new()
+        }))
     );
     assert!(matches!(ws.read(), Err(Error::Closed)));
     let seen = server.join().unwrap();
     assert!(seen.contains(&Message::Ping(ControlPayload::new(b"p").unwrap())));
-    assert!(seen.contains(&Message::Close(Some((CloseCode::NORMAL, "done".into())))));
+    assert!(seen.contains(&Message::Close(Some(OwnedCloseFrame {
+        code: CloseCode::NORMAL,
+        reason: "done".into()
+    }))));
 }
 
 #[test]
@@ -84,7 +90,7 @@ fn test_blocking_foreign_origin_refused_403() {
     );
     assert!(matches!(
         server.join().unwrap(),
-        Err(Error::Handshake(HandshakeError::OriginRefused))
+        Err(Error::Request(RequestRefusal::OriginRefused))
     ));
 }
 
@@ -138,7 +144,10 @@ fn test_blocking_idle_timeout_through_read_timeout() {
     );
     assert_eq!(
         ws.read().unwrap(),
-        Message::Close(Some((CloseCode::GOING_AWAY, String::new())))
+        Message::Close(Some(OwnedCloseFrame {
+            code: CloseCode::GOING_AWAY,
+            reason: String::new()
+        }))
     );
 }
 

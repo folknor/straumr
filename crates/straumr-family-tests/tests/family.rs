@@ -1,6 +1,3 @@
-#[path = "../../straumr-server/examples/support/upgrade.rs"]
-mod upgrade;
-
 use std::{
     io::{self, BufRead, BufReader, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -55,7 +52,15 @@ fn app() -> App {
             Reply::reader(Response::new(200), None, io::Cursor::new(data))
         },
     );
-    upgrade::echo_route(&mut app);
+    app.route("GET", "/ws", BodyLimit(0), |req| async move {
+        match ws::AcceptPolicy::new().upgrade(&req.head.view()) {
+            Ok(upgrade) => {
+                let (response, connection) = upgrade.into_parts();
+                Reply::upgrade(response, connection)
+            }
+            Err(refused) => refused.response().into(),
+        }
+    });
     app
 }
 
@@ -126,7 +131,7 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
             let mut socket = ws::blocking::WebSocket::from_upgraded(
                 up.stream,
                 &up.leftover,
-                *up.state.downcast().unwrap(),
+                ws::Upgrade::recover(up.state).unwrap(),
             );
             let message = socket.read().unwrap();
             socket.send(&message).unwrap();
@@ -314,7 +319,7 @@ mod asynchronous {
                     let mut socket = ws::tokio::WebSocket::from_upgraded(
                         up.stream,
                         &up.leftover,
-                        *up.state.downcast().unwrap(),
+                        ws::Upgrade::recover(up.state).unwrap(),
                     );
                     let message = socket.recv().await.unwrap().unwrap();
                     socket.send(message).await.unwrap();
@@ -406,7 +411,7 @@ mod asynchronous {
                     let mut socket = ws::tokio::WebSocket::from_upgraded(
                         up.stream,
                         &up.leftover,
-                        *up.state.downcast().unwrap(),
+                        ws::Upgrade::recover(up.state)?,
                     );
                     let message = socket.recv().await.unwrap().map_err(io::Error::other)?;
                     socket.send(message).await.map_err(io::Error::other)?;

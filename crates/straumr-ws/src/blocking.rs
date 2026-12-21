@@ -24,7 +24,7 @@
 //! assert_eq!(ws.read()?, Message::Text("hello".into()));
 //! ws.close(CloseCode::NORMAL, "")?;
 //! // The peer's answer, then the end of the closing handshake.
-//! assert_eq!(ws.read()?, Message::Close(Some((CloseCode::NORMAL, String::new()))));
+//! assert_eq!(ws.read()?, Message::Close(Some(straumr_ws::OwnedCloseFrame {code: CloseCode::NORMAL, reason: String::new()})));
 //! assert!(matches!(ws.read(), Err(Error::Closed)));
 //! server.join().expect("server thread")?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -107,7 +107,7 @@ fn read_some<S: Read>(stream: &mut S, buf: &mut Vec<u8>) -> Result<(), Error> {
 ///
 /// # Errors
 ///
-/// [`Error::Io`]; [`Error::Handshake`] after the refusal was written.
+/// [`Error::Io`]; [`Error::Request`] after attempting to write the refusal.
 ///
 /// # Examples
 ///
@@ -252,7 +252,7 @@ fn accept_handshake<S: Read + Write>(
                         straumr_diagnostics::Event::WsRefusalWriteFailed { kind: error.kind() }
                     );
                 }
-                return Err(Error::Handshake(refused));
+                return Err(Error::Request(refused));
             }
         }
     }
@@ -264,8 +264,8 @@ fn accept_handshake<S: Read + Write>(
 ///
 /// # Errors
 ///
-/// [`Error::Io`], [`Error::Handshake`] (a refusal, a bad response, or
-/// `RandomUnavailable`).
+/// [`Error::Io`], [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
+/// [`Error::Protocol`] if the random source fails.
 ///
 /// # Examples
 ///

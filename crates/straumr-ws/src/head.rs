@@ -12,7 +12,7 @@
 //! handshake request has none, and a refused response's body is not read.
 
 use crate::{
-    error::HandshakeError,
+    error::{RequestRefusal, ResponseRejected},
     grammar::{is_field_value, is_token},
 };
 
@@ -38,18 +38,36 @@ impl<'a> Head<'a> {
     }
 }
 
-/// How far the line scan got: carried between calls so that a head that
-/// arrives in pieces is scanned once in total, not once per piece.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct Scan {
-    scanner: straumr_http_core::UpgradeHeadScan,
-    last_len: usize,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeadError {
+    HeadTooLarge,
+    MalformedHead,
 }
+
+impl From<HeadError> for RequestRefusal {
+    fn from(error: HeadError) -> Self {
+        match error {
+            HeadError::HeadTooLarge => Self::HeadTooLarge,
+            HeadError::MalformedHead => Self::MalformedHead,
+        }
+    }
+}
+
+impl From<HeadError> for ResponseRejected {
+    fn from(error: HeadError) -> Self {
+        match error {
+            HeadError::HeadTooLarge => Self::HeadTooLarge,
+            HeadError::MalformedHead => Self::MalformedHead,
+        }
+    }
+}
+
+pub(crate) use straumr_http_core::UpgradeHeadScan as Scan;
 
 /// Splits the head off the front of `bytes`: `Ok(None)` until the blank
 /// line that ends it has arrived. One-shot: every call scans from the
 /// start. [`split_resume`] is the resumable form.
-pub(crate) fn split(bytes: &[u8]) -> Result<Option<Head<'_>>, HandshakeError> {
+pub(crate) fn split(bytes: &[u8]) -> Result<Option<Head<'_>>, HeadError> {
     split_resume(&mut Scan::default(), bytes)
 }
 
@@ -62,7 +80,7 @@ pub(crate) fn split(bytes: &[u8]) -> Result<Option<Head<'_>>, HandshakeError> {
 pub(crate) fn split_resume<'a>(
     state: &mut Scan,
     bytes: &'a [u8],
-) -> Result<Option<Head<'a>>, HandshakeError> {
+) -> Result<Option<Head<'a>>, HeadError> {
     split_with_limit(state, bytes, MAX_HEAD)
 }
 
@@ -70,33 +88,28 @@ pub(crate) fn split_with_limit<'a>(
     state: &mut Scan,
     bytes: &'a [u8],
     limit: usize,
-) -> Result<Option<Head<'a>>, HandshakeError> {
+) -> Result<Option<Head<'a>>, HeadError> {
     if limit == 0 {
-        return Err(HandshakeError::HeadTooLarge);
+        return Err(HeadError::HeadTooLarge);
     }
-    if bytes.len() < state.last_len {
-        return Err(HandshakeError::BufferShrank);
-    }
-    let parsed = state.scanner.scan(bytes, limit).map_err(|error| {
+    let parsed = state.scan(bytes, limit).map_err(|error| {
         use straumr_http_core::HttpError;
         match error {
             HttpError::HeadersTooLarge
             | HttpError::StartLineTooLong
-            | HttpError::FieldLineTooLong => HandshakeError::HeadTooLarge,
-            _ => HandshakeError::MalformedHead,
+            | HttpError::FieldLineTooLong => HeadError::HeadTooLarge,
+            _ => HeadError::MalformedHead,
         }
     })?;
     let Some((first, len)) = parsed else {
         if bytes.len() >= limit {
-            return Err(HandshakeError::HeadTooLarge);
+            return Err(HeadError::HeadTooLarge);
         }
-        state.last_len = bytes.len();
         return Ok(None);
     };
     if len > limit {
-        return Err(HandshakeError::HeadTooLarge);
+        return Err(HeadError::HeadTooLarge);
     }
-    state.last_len = len;
     let fields = &bytes[first.len() + 2..len - 2];
     Ok(Some(Head { first, fields, len }))
 }
@@ -288,7 +301,13 @@ mod tests {
             }
         }
         assert_eq!(len, Some(wire.len()));
-        assert_eq!(state.last_len, wire.len());
+        // The public reader owns the length check across calls.
+        let mut reader = crate::HeadReader::new();
+        assert!(reader.server(&wire[..wire.len() - 1]).unwrap().is_none());
+        assert_eq!(
+            reader.server(&wire[..wire.len() - 2]),
+            Err(crate::HeadReadError::BufferShrank)
+        );
     }
 
     #[test]
@@ -316,7 +335,7 @@ mod tests {
         );
         assert_eq!(
             split_resume(&mut state, b"GET / HTTP/1.1\rx").unwrap_err(),
-            HandshakeError::MalformedHead
+            HeadError::MalformedHead
         );
     }
 

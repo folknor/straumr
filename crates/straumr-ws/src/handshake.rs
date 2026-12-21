@@ -20,7 +20,7 @@ use std::{
 
 use crate::{
     conn::Connection,
-    error::HandshakeError,
+    error::{ConfigError, HeadReadError, RequestRefusal, ResponseRejected, WsError},
     grammar::{self, is_token},
     head::{self, is_visible},
     keepalive::Keepalive,
@@ -204,7 +204,7 @@ fn is_target(s: &str) -> bool {
 ///     .with_protocols(&["chat"])?;
 /// policy.check(&handshake)?.write_response(&mut response);
 /// assert!(response.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
-/// # Ok::<(), straumr_ws::HandshakeError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerHandshake {
@@ -251,14 +251,14 @@ fn reserved(name: &str) -> bool {
 
 /// Checks an extra header: a token name that is not reserved, and a field
 /// value with no control bytes.
-pub(crate) fn check_extra(name: &str, value: &[u8]) -> Result<(), HandshakeError> {
+pub(crate) fn check_extra(name: &str, value: &[u8]) -> Result<(), ConfigError> {
     if !is_token(name.as_bytes())
         || reserved(name)
         || !grammar::is_field_value(value)
         || value.first().is_some_and(|b| *b == b' ' || *b == b'\t')
         || value.last().is_some_and(|b| *b == b' ' || *b == b'\t')
     {
-        return Err(HandshakeError::InvalidExtraHeader);
+        return Err(ConfigError::InvalidExtraHeader);
     }
     Ok(())
 }
@@ -277,7 +277,7 @@ impl ServerHandshake {
 
     /// The most subprotocols accepted from one request, over all its
     /// `Sec-WebSocket-Protocol` fields; one more is
-    /// [`HandshakeError::InvalidProtocol`].
+    /// [`RequestRefusal::InvalidProtocol`].
     ///
     /// # Examples
     ///
@@ -303,17 +303,17 @@ impl ServerHandshake {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::NotGet`], [`MalformedHead`](HandshakeError::MalformedHead)
-    /// (bad target), [`InvalidHost`](HandshakeError::InvalidHost),
-    /// [`MissingUpgrade`](HandshakeError::MissingUpgrade),
-    /// [`MissingConnectionUpgrade`](HandshakeError::MissingConnectionUpgrade),
-    /// [`UnsupportedVersion`](HandshakeError::UnsupportedVersion),
-    /// [`MissingKey`](HandshakeError::MissingKey),
-    /// [`InvalidKey`](HandshakeError::InvalidKey),
-    /// [`InvalidOrigin`](HandshakeError::InvalidOrigin),
-    /// [`InvalidProtocol`](HandshakeError::InvalidProtocol),
-    /// [`UnexpectedBody`](HandshakeError::UnexpectedBody). Answer with
-    /// [`HandshakeError::write_response`].
+    /// [`RequestRefusal::NotGet`], [`MalformedHead`](RequestRefusal::MalformedHead)
+    /// (bad target), [`InvalidHost`](RequestRefusal::InvalidHost),
+    /// [`MissingUpgrade`](RequestRefusal::MissingUpgrade),
+    /// [`MissingConnectionUpgrade`](RequestRefusal::MissingConnectionUpgrade),
+    /// [`UnsupportedVersion`](RequestRefusal::UnsupportedVersion),
+    /// [`MissingKey`](RequestRefusal::MissingKey),
+    /// [`InvalidKey`](RequestRefusal::InvalidKey),
+    /// [`InvalidOrigin`](RequestRefusal::InvalidOrigin),
+    /// [`InvalidProtocol`](RequestRefusal::InvalidProtocol),
+    /// [`UnexpectedBody`](RequestRefusal::UnexpectedBody). Answer with
+    /// [`RequestRefusal::write_response`].
     ///
     /// # Examples
     ///
@@ -331,18 +331,18 @@ impl ServerHandshake {
     /// let handshake = ServerHandshake::from_request("GET", "/rpc", headers)?;
     /// assert_eq!(handshake.target(), "/rpc");
     /// assert_eq!(handshake.host(), "127.0.0.1:8080");
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn from_request<'h, I>(
         method: &str,
         target: &str,
         headers: I,
-    ) -> Result<Self, HandshakeError>
+    ) -> Result<Self, RequestRefusal>
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
         if method != "GET" {
-            return Err(HandshakeError::NotGet);
+            return Err(RequestRefusal::NotGet);
         }
         // Origin-form only: a resource name starting with `/` (RFC 6455
         // section 4.1). An absolute-form target would carry an authority
@@ -350,7 +350,7 @@ impl ServerHandshake {
         // check a value the target overrides; `*` and authority-form are
         // not WebSocket requests.
         if target.starts_with("//") || !is_target(target) {
-            return Err(HandshakeError::MalformedHead);
+            return Err(RequestRefusal::MalformedHead);
         }
         let mut upgrade = Listed::default();
         let mut connection = Listed::default();
@@ -388,10 +388,10 @@ impl ServerHandshake {
             } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
                 for p in grammar::list(value) {
                     let Some(slot) = protocols.get_mut(protocol_count) else {
-                        return Err(HandshakeError::InvalidProtocol);
+                        return Err(RequestRefusal::InvalidProtocol);
                     };
                     if !is_token(p) {
-                        return Err(HandshakeError::InvalidProtocol);
+                        return Err(RequestRefusal::InvalidProtocol);
                     }
                     *slot = p;
                     protocol_count += 1;
@@ -399,30 +399,30 @@ impl ServerHandshake {
             }
         }
         if body {
-            return Err(HandshakeError::UnexpectedBody);
+            return Err(RequestRefusal::UnexpectedBody);
         }
         if hosts != 1 || grammar::HostPort::parse(host).is_none() {
-            return Err(HandshakeError::InvalidHost);
+            return Err(RequestRefusal::InvalidHost);
         }
         if !upgrade.ok() {
-            return Err(HandshakeError::MissingUpgrade);
+            return Err(RequestRefusal::MissingUpgrade);
         }
         if !connection.ok() {
-            return Err(HandshakeError::MissingConnectionUpgrade);
+            return Err(RequestRefusal::MissingConnectionUpgrade);
         }
         if versions != 1 || !version_ok {
-            return Err(HandshakeError::UnsupportedVersion);
+            return Err(RequestRefusal::UnsupportedVersion);
         }
         if keys != 1 {
-            return Err(HandshakeError::MissingKey);
+            return Err(RequestRefusal::MissingKey);
         }
         if !is_opening_key(key) {
-            return Err(HandshakeError::InvalidKey);
+            return Err(RequestRefusal::InvalidKey);
         }
         // Two Origins would let a policy check read one and a later layer
         // trust the other; refuse rather than pick.
         if origins > 1 || (origins == 1 && !is_visible(origin)) {
-            return Err(HandshakeError::InvalidOrigin);
+            return Err(RequestRefusal::InvalidOrigin);
         }
         let protocols = protocols.get(..protocol_count).unwrap_or(&[]);
         let origin = if origins == 1 { origin } else { &[] };
@@ -434,10 +434,10 @@ impl ServerHandshake {
         // `MAX_HEAD` bytes, in one allocation.
         let mut buf = String::with_capacity(len);
         let mut ends = [0usize; 4];
-        let push = |bytes: &[u8], buf: &mut String| -> Result<(), HandshakeError> {
+        let push = |bytes: &[u8], buf: &mut String| -> Result<(), RequestRefusal> {
             // Every part was checked to be ASCII (visible or tokens), so this
             // never fails.
-            let text = core::str::from_utf8(bytes).map_err(|_| HandshakeError::MalformedHead)?;
+            let text = core::str::from_utf8(bytes).map_err(|_| RequestRefusal::MalformedHead)?;
             buf.push_str(text);
             Ok(())
         };
@@ -478,7 +478,7 @@ impl ServerHandshake {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::MalformedHead`], [`HeadTooLarge`](HandshakeError::HeadTooLarge),
+    /// [`RequestRefusal::MalformedHead`], [`HeadTooLarge`](RequestRefusal::HeadTooLarge),
     /// and everything [`from_request`](Self::from_request) reports.
     ///
     /// # Examples
@@ -493,16 +493,10 @@ impl ServerHandshake {
     /// assert_eq!(ServerHandshake::from_head(&request[..40])?, None);
     /// let (handshake, len) = ServerHandshake::from_head(request)?.expect("complete");
     /// assert_eq!((handshake.target(), len), ("/rpc", request.len()));
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn from_head(bytes: &[u8]) -> Result<Option<(Self, usize)>, HandshakeError> {
-        let Some(head) = head::split(bytes)? else {
-            return Ok(None);
-        };
-        let (method, target) =
-            head::request_line(head.first).ok_or(HandshakeError::MalformedHead)?;
-        let handshake = Self::from_request(method, target, head.fields())?;
-        Ok(Some((handshake, head.len)))
+    pub fn from_head(bytes: &[u8]) -> Result<Option<(Self, usize)>, RequestRefusal> {
+        HeadReader::new().read_server(bytes)
     }
 
     /// Part `i` of the record (see `ends`).
@@ -583,7 +577,7 @@ impl ServerHandshake {
     /// ])?;
     /// assert_eq!(h.select_protocol(["v2.rpc", "v1.rpc"]), Some("v2.rpc"));
     /// assert_eq!(h.select_protocol(["V2.RPC"]), None);
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn select_protocol<'p>(
@@ -620,7 +614,7 @@ impl ServerHandshake {
 /// // `connection` draws one from the OS.
 /// let conn = client.connection_with_seed([7; 32]);
 /// assert_eq!(conn.role(), straumr_ws::Role::Client);
-/// # Ok::<(), straumr_ws::HandshakeError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientHandshake {
@@ -640,7 +634,7 @@ impl ClientHandshake {
     ///
     /// The OS source can fail (a sandbox that filters the system call). This
     /// constructor then fails closed: [`write_request`](Self::write_request)
-    /// returns [`HandshakeError::RandomUnavailable`] and writes nothing; it
+    /// returns [`ConfigError::MissingNonce`] and writes nothing; it
     /// never falls back to a predictable nonce and never panics. Use
     /// [`try_new`](Self::try_new) to see the failure up front.
     ///
@@ -661,36 +655,32 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::RandomUnavailable`].
+    /// [`WsError::RandomUnavailable`].
     ///
     /// # Examples
     ///
     /// ```
     /// let client = straumr_ws::ClientHandshake::try_new()?;
     /// assert_eq!(client.key().len(), 24);
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn try_new() -> Result<Self, HandshakeError> {
-        Ok(Self::with_nonce(Self::draw_nonce(None)?))
+    pub fn try_new() -> Result<Self, WsError> {
+        Ok(Self::with_nonce(opening_nonce(None)?))
     }
 
     /// A handshake with a fresh nonce from a caller's cryptographically secure source.
     ///
     /// # Errors
     ///
-    /// Returns [`HandshakeError::RandomUnavailable`] if the source fails.
-    pub fn try_with_entropy(fill: &Entropy) -> Result<Self, HandshakeError> {
-        Ok(Self::with_nonce(Self::draw_nonce(Some(fill))?))
-    }
-
-    fn draw_nonce(source: Option<&Entropy>) -> Result<[u8; 16], HandshakeError> {
-        opening_nonce(source).map_err(|_| HandshakeError::RandomUnavailable)
+    /// Propagates the error returned by the supplied entropy source.
+    pub fn try_with_entropy(fill: &Entropy) -> Result<Self, WsError> {
+        Ok(Self::with_nonce(opening_nonce(Some(fill))?))
     }
 
     /// Request options for a dialer, which draws a fresh nonce on each opening.
     ///
     /// Calling [`Self::write_request`] or [`Self::verify`] directly on a template
-    /// returns [`HandshakeError::RandomUnavailable`].
+    /// returns [`ConfigError::MissingNonce`] or [`ResponseRejected::MissingNonce`].
     #[must_use]
     pub const fn template() -> Self {
         Self {
@@ -720,8 +710,8 @@ impl ClientHandshake {
 
     /// Resolve the request options with a fresh nonce from the dialer's source.
     #[cfg(feature = "dial")]
-    pub(crate) fn renewed(&self, source: Option<&Entropy>) -> Result<Self, HandshakeError> {
-        let fresh = Self::with_nonce(Self::draw_nonce(source)?);
+    pub(crate) fn renewed(&self, source: Option<&Entropy>) -> Result<Self, WsError> {
+        let fresh = Self::with_nonce(opening_nonce(source)?);
         Ok(Self {
             opening: fresh.opening,
             ..self.clone()
@@ -780,7 +770,7 @@ impl ClientHandshake {
     /// let mut out = Vec::new();
     /// h.write_request("a", "/", &mut out)?;
     /// assert!(out.windows(39).any(|w| w == b"sec-websocket-protocol: jsonrpc, v2.rpc"));
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn with_protocols(mut self, protocols: &[&str]) -> Self {
@@ -799,7 +789,7 @@ impl ClientHandshake {
     /// let mut out = Vec::new();
     /// h.write_request("127.0.0.1:8080", "/rpc", &mut out)?;
     /// assert!(out.windows(30).any(|w| w == b"origin: http://127.0.0.1:8080\r"));
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn with_origin(mut self, origin: &str) -> Self {
@@ -817,7 +807,7 @@ impl ClientHandshake {
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{ClientHandshake, HandshakeError};
+    /// use straumr_ws::{ClientHandshake, ConfigError};
     ///
     /// let h = ClientHandshake::with_nonce([0; 16]).with_header("authorization", b"Bearer t0k3n");
     /// let mut out = Vec::new();
@@ -825,8 +815,8 @@ impl ClientHandshake {
     /// assert!(out.ends_with(b"authorization: Bearer t0k3n\r\n\r\n"));
     ///
     /// let bad = ClientHandshake::with_nonce([0; 16]).with_header("Sec-WebSocket-Key", b"x");
-    /// assert_eq!(bad.write_request("a", "/", &mut out), Err(HandshakeError::InvalidExtraHeader));
-    /// # Ok::<(), HandshakeError>(())
+    /// assert_eq!(bad.write_request("a", "/", &mut out), Err(ConfigError::InvalidExtraHeader));
+    /// # Ok::<(), ConfigError>(())
     /// ```
     #[must_use]
     pub fn with_header(mut self, name: &str, value: &[u8]) -> Self {
@@ -853,10 +843,9 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::InvalidRequest`] when `host` is not a host with an
-    /// optional port, `path` does not start with `/`, or `path` or the
-    /// origin holds anything but visible ASCII, or `path` a `#`; [`HandshakeError::InvalidProtocol`] for an
-    /// offered protocol that is not a token. Nothing is written then.
+    /// [`ConfigError::MissingNonce`] for a template, or a [`ConfigError`]
+    /// naming the invalid host, request target, origin, protocol or extra
+    /// header. Validation finishes before any bytes are written.
     ///
     /// # Examples
     ///
@@ -866,20 +855,23 @@ impl ClientHandshake {
         host: &str,
         path: &str,
         out: &mut Vec<u8>,
-    ) -> Result<(), HandshakeError> {
-        let (key, _) = self
-            .opening
-            .as_ref()
-            .ok_or(HandshakeError::RandomUnavailable)?;
+    ) -> Result<(), ConfigError> {
+        let (key, _) = self.opening.as_ref().ok_or(ConfigError::MissingNonce)?;
         let origin_ok = self
             .origin
             .as_deref()
             .is_none_or(|o| is_visible(o.as_bytes()));
-        if grammar::HostPort::parse(host.as_bytes()).is_none() || !is_target(path) || !origin_ok {
-            return Err(HandshakeError::InvalidRequest);
+        if grammar::HostPort::parse(host.as_bytes()).is_none() {
+            return Err(ConfigError::InvalidHost);
+        }
+        if !is_target(path) {
+            return Err(ConfigError::InvalidTarget);
+        }
+        if !origin_ok {
+            return Err(ConfigError::InvalidOrigin);
         }
         if self.protocols.iter().any(|p| !is_token(p.as_bytes())) {
-            return Err(HandshakeError::InvalidProtocol);
+            return Err(ConfigError::InvalidProtocol);
         }
         for (name, value) in &self.headers {
             check_extra(name, value)?;
@@ -985,25 +977,26 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::NotSwitching`] for a status other than 101,
-    /// [`MissingUpgrade`](HandshakeError::MissingUpgrade),
-    /// [`MissingConnectionUpgrade`](HandshakeError::MissingConnectionUpgrade),
-    /// [`AcceptMismatch`](HandshakeError::AcceptMismatch),
-    /// [`UnexpectedExtension`](HandshakeError::UnexpectedExtension) for any
+    /// [`ResponseRejected::MissingNonce`] for a template,
+    /// [`ResponseRejected::NotSwitching`] for a status other than 101,
+    /// [`MissingUpgrade`](ResponseRejected::MissingUpgrade),
+    /// [`MissingConnectionUpgrade`](ResponseRejected::MissingConnectionUpgrade),
+    /// [`AcceptMismatch`](ResponseRejected::AcceptMismatch),
+    /// [`UnexpectedExtension`](ResponseRejected::UnexpectedExtension) for any
     /// `Sec-WebSocket-Extensions` field (this client offers no extension),
-    /// [`InvalidProtocol`](HandshakeError::InvalidProtocol) for a protocol
+    /// [`InvalidProtocol`](ResponseRejected::InvalidProtocol) for a protocol
     /// that was not offered, or more than one `Sec-WebSocket-Protocol`.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{ClientHandshake, HandshakeError};
+    /// use straumr_ws::{ClientHandshake, ResponseRejected};
     ///
     /// let client = ClientHandshake::with_nonce([1; 16]);
     /// let bad = [("Upgrade", &b"websocket"[..]), ("Connection", b"upgrade"),
     ///            ("Sec-WebSocket-Accept", b"AAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
-    /// assert_eq!(client.verify(101, bad), Err(HandshakeError::AcceptMismatch));
-    /// assert_eq!(client.verify(403, []), Err(HandshakeError::NotSwitching(403)));
+    /// assert_eq!(client.verify(101, bad), Err(ResponseRejected::AcceptMismatch));
+    /// assert_eq!(client.verify(403, []), Err(ResponseRejected::NotSwitching(403)));
     ///
     /// let client = ClientHandshake::with_nonce(*b"the sample nonce").with_protocols(&["chat"]);
     /// let good = [
@@ -1012,18 +1005,18 @@ impl ClientHandshake {
     /// ];
     /// let verified = client.verify(101, good)?;
     /// assert_eq!(verified.protocol, Some("chat"));
-    /// # Ok::<(), HandshakeError>(())
+    /// # Ok::<(), ResponseRejected>(())
     /// ```
-    pub fn verify<'h, I>(&self, status: u16, headers: I) -> Result<Verified<'_>, HandshakeError>
+    pub fn verify<'h, I>(&self, status: u16, headers: I) -> Result<Verified<'_>, ResponseRejected>
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
         let (_, expected) = self
             .opening
             .as_ref()
-            .ok_or(HandshakeError::RandomUnavailable)?;
+            .ok_or(ResponseRejected::MissingNonce)?;
         if status != 101 {
-            return Err(HandshakeError::NotSwitching(status));
+            return Err(ResponseRejected::NotSwitching(status));
         }
         let mut upgrade = false;
         let mut connection = Listed::default();
@@ -1034,7 +1027,7 @@ impl ClientHandshake {
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("upgrade") {
                 if !only_websocket(value) {
-                    return Err(HandshakeError::MissingUpgrade);
+                    return Err(ResponseRejected::MissingUpgrade);
                 }
                 upgrade = true;
             } else if name.eq_ignore_ascii_case("connection") {
@@ -1044,7 +1037,7 @@ impl ClientHandshake {
                 accept_ok = value == expected.as_bytes();
             } else if name.eq_ignore_ascii_case("sec-websocket-extensions") {
                 // None was offered, so the field itself is a violation.
-                return Err(HandshakeError::UnexpectedExtension);
+                return Err(ResponseRejected::UnexpectedExtension);
             } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
                 protocol_fields += 1;
                 selected = self
@@ -1053,21 +1046,21 @@ impl ClientHandshake {
                     .find(|p| p.as_bytes() == value)
                     .map(String::as_str);
                 if selected.is_none() {
-                    return Err(HandshakeError::InvalidProtocol);
+                    return Err(ResponseRejected::InvalidProtocol);
                 }
             }
         }
         if !upgrade {
-            return Err(HandshakeError::MissingUpgrade);
+            return Err(ResponseRejected::MissingUpgrade);
         }
         if !connection.ok() {
-            return Err(HandshakeError::MissingConnectionUpgrade);
+            return Err(ResponseRejected::MissingConnectionUpgrade);
         }
         if accepts != 1 || !accept_ok {
-            return Err(HandshakeError::AcceptMismatch);
+            return Err(ResponseRejected::AcceptMismatch);
         }
         if protocol_fields > 1 {
-            return Err(HandshakeError::InvalidProtocol);
+            return Err(ResponseRejected::InvalidProtocol);
         }
         Ok(Verified { protocol: selected })
     }
@@ -1083,7 +1076,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::MalformedHead`], [`HeadTooLarge`](HandshakeError::HeadTooLarge),
+    /// [`ResponseRejected::MalformedHead`], [`HeadTooLarge`](ResponseRejected::HeadTooLarge),
     /// and everything [`verify`](Self::verify) reports.
     ///
     /// # Examples
@@ -1092,11 +1085,11 @@ impl ClientHandshake {
     pub fn verify_head(
         &self,
         bytes: &[u8],
-    ) -> Result<Option<(Verified<'_>, usize)>, HandshakeError> {
+    ) -> Result<Option<(Verified<'_>, usize)>, ResponseRejected> {
         let Some(head) = head::split(bytes)? else {
             return Ok(None);
         };
-        let status = head::status_line(head.first).ok_or(HandshakeError::MalformedHead)?;
+        let status = head::status_line(head.first).ok_or(ResponseRejected::MalformedHead)?;
         let verified = self.verify(status, head.fields())?;
         Ok(Some((verified, head.len)))
     }
@@ -1162,27 +1155,73 @@ pub struct Verified<'a> {
 /// }
 /// let (handshake, len) = done.expect("complete");
 /// assert_eq!((handshake.target(), len), ("/chat", request.len()));
-/// # Ok::<(), straumr_ws::HandshakeError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct HeadReader {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeadReader<E> {
     scan: head::Scan,
     interim: usize,
-    /// The error the last read ended with: repeated until `reset`.
-    failed: Option<HandshakeError>,
+    last_len: usize,
+    failed: Option<HeadReadError<E>>,
 }
 
-impl HeadReader {
-    /// A reader at the start of a head.
-    ///
-    /// # Examples
-    ///
-    /// See [`HeadReader`].
+impl<E> Default for HeadReader<E> {
+    fn default() -> Self {
+        Self {
+            scan: head::Scan::default(),
+            interim: 0,
+            last_len: 0,
+            failed: None,
+        }
+    }
+}
+
+impl<E> HeadReader<E> {
+    /// A reader at the start of a head. The first call to [`HeadReader::server`]
+    /// or [`HeadReader::client`] determines the reader's error type.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    fn read<T>(
+        &mut self,
+        len: usize,
+        parse: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, HeadReadError<E>>
+    where
+        E: Copy,
+    {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let result = if len < self.last_len {
+            Err(HeadReadError::BufferShrank)
+        } else {
+            self.last_len = len;
+            parse(self).map_err(HeadReadError::Rejected)
+        };
+        self.failed = result.as_ref().err().copied();
+        result
+    }
+
+    /// Starts over, for the next head.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut reader = straumr_ws::HeadReader::new();
+    /// assert_eq!(reader.server(b"GET / HTTP/1.1\r\n")?, None);
+    /// reader.reset();
+    /// assert_eq!(reader, straumr_ws::HeadReader::new());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl HeadReader<RequestRefusal> {
     /// Reads a client's request head from `bytes` (the same buffer as on
     /// the previous call, grown at the end): `Ok(None)` until the head is
     /// complete, then the handshake and the head's length, as
@@ -1190,7 +1229,7 @@ impl HeadReader {
     ///
     /// # Errors
     ///
-    /// As [`ServerHandshake::from_head`]; [`HandshakeError::BufferShrank`]
+    /// As [`ServerHandshake::from_head`]; [`HeadReadError::BufferShrank`]
     /// when `bytes` is shorter than what was already scanned.
     ///
     /// # Examples
@@ -1199,30 +1238,25 @@ impl HeadReader {
     pub fn server(
         &mut self,
         bytes: &[u8],
-    ) -> Result<Option<(ServerHandshake, usize)>, HandshakeError> {
-        if let Some(e) = self.failed {
-            return Err(e);
-        }
-        let r = Self::read_server(&mut self.scan, bytes);
-        if let Err(e) = r {
-            self.failed = Some(e);
-        }
-        r
+    ) -> Result<Option<(ServerHandshake, usize)>, HeadReadError<RequestRefusal>> {
+        self.read(bytes.len(), |reader| reader.read_server(bytes))
     }
 
-    fn read_server(
-        scan: &mut head::Scan,
+    // One-shot reads and driver-owned, append-only buffers need no misuse check.
+    pub(crate) fn read_server(
+        &mut self,
         bytes: &[u8],
-    ) -> Result<Option<(ServerHandshake, usize)>, HandshakeError> {
-        let Some(head) = head::split_resume(scan, bytes)? else {
+    ) -> Result<Option<(ServerHandshake, usize)>, RequestRefusal> {
+        let Some(head) = head::split_resume(&mut self.scan, bytes)? else {
             return Ok(None);
         };
         let (method, target) =
-            head::request_line(head.first).ok_or(HandshakeError::MalformedHead)?;
+            head::request_line(head.first).ok_or(RequestRefusal::MalformedHead)?;
         let handshake = ServerHandshake::from_request(method, target, head.fields())?;
         Ok(Some((handshake, head.len)))
     }
-
+}
+impl HeadReader<ResponseRejected> {
     /// Reads a server's response head from `bytes` (the same buffer as on
     /// the previous call, grown at the end) and verifies it against
     /// `handshake`: `Ok(None)` until the head is complete, then what was
@@ -1231,7 +1265,7 @@ impl HeadReader {
     /// # Errors
     ///
     /// As [`ClientHandshake::verify_head`];
-    /// [`HandshakeError::BufferShrank`] when `bytes` is shorter than what
+    /// [`HeadReadError::BufferShrank`] when `bytes` is shorter than what
     /// was already scanned.
     ///
     /// # Examples
@@ -1246,42 +1280,35 @@ impl HeadReader {
     /// assert_eq!(reader.client(&client, &response[..20])?, None);
     /// let (verified, len) = reader.client(&client, response)?.expect("complete");
     /// assert_eq!((verified.protocol, len), (None, response.len()));
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn client<'c>(
         &mut self,
         handshake: &'c ClientHandshake,
         bytes: &[u8],
-    ) -> Result<Option<(Verified<'c>, usize)>, HandshakeError> {
-        if let Some(e) = self.failed {
-            return Err(e);
-        }
-        let r = (|| {
-            let Some((status, head)) = self.response(bytes)? else {
+    ) -> Result<Option<(Verified<'c>, usize)>, HeadReadError<ResponseRejected>> {
+        self.read(bytes.len(), |reader| {
+            let Some((status, head)) = reader.response(bytes)? else {
                 return Ok(None);
             };
             let verified = handshake.verify(status, head.fields())?;
-            Ok(Some((verified, self.interim + head.len)))
-        })();
-        if let Err(e) = r {
-            self.failed = Some(e);
-        }
-        r
+            Ok(Some((verified, reader.interim + head.len)))
+        })
     }
 
-    pub(crate) fn response<'a>(
+    fn response<'a>(
         &mut self,
         bytes: &'a [u8],
-    ) -> Result<Option<(u16, head::Head<'a>)>, HandshakeError> {
+    ) -> Result<Option<(u16, head::Head<'a>)>, ResponseRejected> {
         loop {
-            let remaining = bytes
-                .get(self.interim..)
-                .ok_or(HandshakeError::BufferShrank)?;
+            // The public reader checks length before scanning. Drivers
+            // own the buffer and only append between calls.
+            let remaining = &bytes[self.interim..];
             let budget = head::MAX_HEAD - self.interim;
             let Some(head) = head::split_with_limit(&mut self.scan, remaining, budget)? else {
                 return Ok(None);
             };
-            let status = head::status_line(head.first).ok_or(HandshakeError::MalformedHead)?;
+            let status = head::status_line(head.first).ok_or(ResponseRejected::MalformedHead)?;
             if status == 101 || !(100..=199).contains(&status) {
                 return Ok(Some((status, head)));
             }
@@ -1308,21 +1335,6 @@ impl HeadReader {
             )));
         }
         Ok(Some((handshake.verify(status, head.fields())?, end)))
-    }
-
-    /// Starts over, for the next head.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut reader = straumr_ws::HeadReader::new();
-    /// assert_eq!(reader.server(b"GET / HTTP/1.1\r\n")?, None);
-    /// reader.reset();
-    /// assert_eq!(reader, straumr_ws::HeadReader::new());
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
-    /// ```
-    pub fn reset(&mut self) {
-        *self = Self::default();
     }
 }
 impl Default for ClientHandshake {
@@ -1372,22 +1384,22 @@ mod tests {
         assert!(ServerHandshake::from_request("GET", "/", ok).is_ok());
         assert_eq!(
             ServerHandshake::from_request("POST", "/", ok),
-            Err(HandshakeError::NotGet)
+            Err(RequestRefusal::NotGet)
         );
         assert_eq!(
             ServerHandshake::from_request("get", "/", ok),
-            Err(HandshakeError::NotGet)
+            Err(RequestRefusal::NotGet)
         );
         assert_eq!(
             ServerHandshake::from_request("GET", "/a b", ok),
-            Err(HandshakeError::MalformedHead)
+            Err(RequestRefusal::MalformedHead)
         );
         let expect = [
-            HandshakeError::InvalidHost,
-            HandshakeError::MissingUpgrade,
-            HandshakeError::MissingConnectionUpgrade,
-            HandshakeError::UnsupportedVersion,
-            HandshakeError::MissingKey,
+            RequestRefusal::InvalidHost,
+            RequestRefusal::MissingUpgrade,
+            RequestRefusal::MissingConnectionUpgrade,
+            RequestRefusal::UnsupportedVersion,
+            RequestRefusal::MissingKey,
         ];
         for (i, e) in expect.into_iter().enumerate() {
             assert_eq!(
@@ -1399,20 +1411,20 @@ mod tests {
         twice.push(("sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQ=="));
         assert_eq!(
             ServerHandshake::from_request("GET", "/", twice),
-            Err(HandshakeError::MissingKey)
+            Err(RequestRefusal::MissingKey)
         );
         let mut two_versions: Vec<(&str, &[u8])> = ok.to_vec();
         two_versions.push(("sec-websocket-version", b"13"));
         assert_eq!(
             ServerHandshake::from_request("GET", "/", two_versions),
-            Err(HandshakeError::UnsupportedVersion)
+            Err(RequestRefusal::UnsupportedVersion)
         );
         for bad_version in [&b"8"[..], b"13, 8", b"013", b""] {
             let mut h = without(3);
             h.push(("Sec-WebSocket-Version", bad_version));
             assert_eq!(
                 ServerHandshake::from_request("GET", "/", h),
-                Err(HandshakeError::UnsupportedVersion),
+                Err(RequestRefusal::UnsupportedVersion),
                 "{bad_version:?}"
             );
         }
@@ -1428,7 +1440,7 @@ mod tests {
             h.push(("Sec-WebSocket-Key", bad_key));
             assert_eq!(
                 ServerHandshake::from_request("GET", "/", h),
-                Err(HandshakeError::InvalidKey),
+                Err(RequestRefusal::InvalidKey),
                 "{bad_key:?}"
             );
         }
@@ -1436,7 +1448,7 @@ mod tests {
         proto.push(("Sec-WebSocket-Protocol", b"a b"));
         assert_eq!(
             ServerHandshake::from_request("GET", "/", proto),
-            Err(HandshakeError::InvalidProtocol)
+            Err(RequestRefusal::InvalidProtocol)
         );
         // More than 64 offered protocols are refused rather than stored.
         let list: Vec<u8> = b"a,".repeat(65);
@@ -1444,7 +1456,7 @@ mod tests {
         proto.push(("Sec-WebSocket-Protocol", &list));
         assert_eq!(
             ServerHandshake::from_request("GET", "/", proto),
-            Err(HandshakeError::InvalidProtocol)
+            Err(RequestRefusal::InvalidProtocol)
         );
         // Offers across several fields accumulate, in order.
         let mut proto: Vec<(&str, &[u8])> = ok.to_vec();
@@ -1466,36 +1478,36 @@ mod tests {
         // string is not a token.
         assert_eq!(
             with("Sec-WebSocket-Protocol", b"\"a,b\""),
-            Err(HandshakeError::InvalidProtocol)
+            Err(RequestRefusal::InvalidProtocol)
         );
         // An unterminated quote or a control byte is not a list at all.
         assert_eq!(
             with("Sec-WebSocket-Protocol", b"chat, \"x"),
-            Err(HandshakeError::InvalidProtocol)
+            Err(RequestRefusal::InvalidProtocol)
         );
         assert_eq!(
             with("Sec-WebSocket-Protocol", b"chat\x00"),
-            Err(HandshakeError::InvalidProtocol)
+            Err(RequestRefusal::InvalidProtocol)
         );
         // `upgrade` inside quotes or a comment is not the token.
         let mut h = without(2);
         h.push(("Connection", b"\"upgrade\""));
         assert_eq!(
             ServerHandshake::from_request("GET", "/", h),
-            Err(HandshakeError::MissingConnectionUpgrade)
+            Err(RequestRefusal::MissingConnectionUpgrade)
         );
         let mut h = without(1);
         h.push(("Upgrade", b"(websocket) h2c"));
         assert_eq!(
             ServerHandshake::from_request("GET", "/", h),
-            Err(HandshakeError::MissingUpgrade)
+            Err(RequestRefusal::MissingUpgrade)
         );
         // A list that does not parse holds nothing (fail closed).
         let mut h = without(1);
         h.push(("Upgrade", b"websocket, \"x"));
         assert_eq!(
             ServerHandshake::from_request("GET", "/", h),
-            Err(HandshakeError::MissingUpgrade)
+            Err(RequestRefusal::MissingUpgrade)
         );
         // Empty elements are fine; a member that is no token spoils the
         // field, and the whole request, whatever another field says.
@@ -1507,7 +1519,7 @@ mod tests {
             h.push(("Connection", bad));
             assert_eq!(
                 ServerHandshake::from_request("GET", "/", h),
-                Err(HandshakeError::MissingConnectionUpgrade)
+                Err(RequestRefusal::MissingConnectionUpgrade)
             );
         }
         for (value, ok) in [
@@ -1523,12 +1535,12 @@ mod tests {
             h.push(("Host", host));
             assert_eq!(
                 ServerHandshake::from_request("GET", "/", h),
-                Err(HandshakeError::InvalidHost)
+                Err(RequestRefusal::InvalidHost)
             );
         }
         assert_eq!(
             ServerHandshake::from_request("GET", "/a#b", rfc_headers()),
-            Err(HandshakeError::MalformedHead)
+            Err(RequestRefusal::MalformedHead)
         );
     }
 
@@ -1549,54 +1561,59 @@ mod tests {
         ext.push(("Sec-WebSocket-Extensions", b"permessage-deflate"));
         assert_eq!(
             client.verify(101, ext),
-            Err(HandshakeError::UnexpectedExtension)
+            Err(ResponseRejected::UnexpectedExtension)
         );
         let mut empty_ext = good.to_vec();
         empty_ext.push(("Sec-WebSocket-Extensions", b" , "));
         assert_eq!(
             client.verify(101, empty_ext),
-            Err(HandshakeError::UnexpectedExtension)
+            Err(ResponseRejected::UnexpectedExtension)
         );
         // A value that is not a list is refused, not read as empty.
         let mut broken_ext = good.to_vec();
         broken_ext.push(("Sec-WebSocket-Extensions", b"\"x"));
         assert_eq!(
             client.verify(101, broken_ext),
-            Err(HandshakeError::UnexpectedExtension)
+            Err(ResponseRejected::UnexpectedExtension)
         );
         let mut other = good.to_vec();
         other[3] = ("Sec-WebSocket-Protocol", b"superchat");
         assert_eq!(
             client.verify(101, other),
-            Err(HandshakeError::InvalidProtocol)
+            Err(ResponseRejected::InvalidProtocol)
         );
         let mut twice = good.to_vec();
         twice.push(("Sec-WebSocket-Protocol", b"chat"));
         assert_eq!(
             client.verify(101, twice),
-            Err(HandshakeError::InvalidProtocol)
+            Err(ResponseRejected::InvalidProtocol)
         );
         let mut two_accepts = good.to_vec();
         two_accepts.push(("Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
         assert_eq!(
             client.verify(101, two_accepts),
-            Err(HandshakeError::AcceptMismatch)
+            Err(ResponseRejected::AcceptMismatch)
         );
         assert_eq!(
             client.verify(101, good[1..].to_vec()),
-            Err(HandshakeError::MissingUpgrade)
+            Err(ResponseRejected::MissingUpgrade)
         );
         let mut no_conn = good.to_vec();
         let _removed = no_conn.remove(1);
         assert_eq!(
             client.verify(101, no_conn),
-            Err(HandshakeError::MissingConnectionUpgrade)
+            Err(ResponseRejected::MissingConnectionUpgrade)
         );
         let mut out = Vec::new();
-        for (host, path) in [("a b", "/"), ("a", "x"), ("", "/"), ("a", "")] {
+        for (host, path, error) in [
+            ("a b", "/", ConfigError::InvalidHost),
+            ("a", "x", ConfigError::InvalidTarget),
+            ("", "/", ConfigError::InvalidHost),
+            ("a", "", ConfigError::InvalidTarget),
+        ] {
             assert_eq!(
                 client.write_request(host, path, &mut out),
-                Err(HandshakeError::InvalidRequest),
+                Err(error),
                 "{host:?} {path:?}"
             );
         }
@@ -1604,7 +1621,7 @@ mod tests {
             ClientHandshake::with_nonce([0; 16])
                 .with_protocols(&["a b"])
                 .write_request("a", "/", &mut out),
-            Err(HandshakeError::InvalidProtocol)
+            Err(ConfigError::InvalidProtocol)
         );
         assert!(out.is_empty());
     }

@@ -30,9 +30,13 @@
 //!
 //! ## A server behind any HTTP server
 //!
-//! [`ServerHandshake::from_request`] takes the method, the target, and the
-//! header fields as `(name, value)` pairs, and gives back the fields of the
-//! `101`. The HTTP server sends them, then hands over the stream and
+//! For straumr-server use [`AcceptPolicy::upgrade`] and return
+//! [`RequestRefusal::response`] on failure.
+//!
+//! For other servers, [`ServerHandshake::from_request`] takes the method, the target, and the
+//! header fields as `(name, value)` pairs. [`AcceptPolicy::check`] authorizes
+//! the upgrade and supplies the 101 fields. The HTTP server sends them,
+//! then hands over the stream and
 //! whatever bytes it had read past the head.
 //!
 //! ```
@@ -53,10 +57,10 @@
 //! let connection = policy.connection();
 //! // blocking::WebSocket::from_upgraded(stream, &leftover, connection)
 //! # let _ = connection;
-//! # Ok::<(), straumr_ws::HandshakeError>(())
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! A refusal ([`HandshakeError`]) knows its HTTP [`status`](HandshakeError::status).
+//! A refusal ([`RequestRefusal`]) knows its HTTP [`status`](RequestRefusal::status).
 //! Without an HTTP server, [`blocking::accept`] and its async counterpart read
 //! the request from the stream themselves.
 //!
@@ -106,13 +110,17 @@ mod policy;
 mod prepared;
 #[cfg(feature = "tokio")]
 pub mod tokio;
+mod upgrade;
 mod url;
 
-pub use close::{CloseCode, CloseFrame};
+pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
 pub use conn::{Connection, Event, Role, Sender, State};
 #[cfg(feature = "dial")]
 pub use dial::{DialError, Dialer, Stage};
-pub use error::{CallRefusal, Error, HandshakeError, WsError};
+pub use error::{
+    CallRefusal, ConfigError, Error, HeadReadError, RequestRefusal, ResponseRejected, UrlError,
+    WsError,
+};
 pub use handshake::{
     AcceptKey, ClientHandshake, HeadReader, ServerHandshake, Verified, accept_key,
 };
@@ -126,6 +134,7 @@ pub use policy::{
 pub use prepared::PreparedMessage;
 #[cfg(feature = "dial")]
 pub use straumr_http::{Connector, Direct, TlsPolicy};
+pub use upgrade::Upgrade;
 pub use url::WsUrl;
 
 #[cfg(test)]
@@ -137,10 +146,13 @@ mod tests {
         assert::<crate::ServerHandshake>();
         assert::<crate::ClientHandshake>();
         assert::<crate::WsError>();
-        assert::<crate::HandshakeError>();
+        assert::<crate::RequestRefusal>();
         assert::<crate::Error>();
         assert::<crate::Limits>();
-        assert::<crate::HeadReader>();
+        assert::<crate::HeadReader<crate::RequestRefusal>>();
+        assert::<crate::HeadReader<crate::ResponseRejected>>();
+        assert::<crate::ConfigError>();
+        assert::<crate::UrlError>();
         assert::<crate::AcceptPolicy>();
         assert::<crate::OriginPolicy>();
         assert::<crate::Acceptor>();

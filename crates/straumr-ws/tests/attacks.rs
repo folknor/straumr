@@ -8,8 +8,8 @@ mod common;
 
 use common::{Ev, client_frame, drive, server_frame};
 use straumr_ws::{
-    AcceptPolicy, Acceptor, CloseCode, Connection, Event, HandshakeError, HeadReader, Keepalive,
-    Limits, Millis, OriginPolicy, ServerHandshake, WsError, accept, frame,
+    AcceptPolicy, Acceptor, CloseCode, Connection, Event, HeadReader, Keepalive, Limits, Millis,
+    OriginPolicy, RequestRefusal, ServerHandshake, WsError, accept, frame,
 };
 
 trait ReplaceHost {
@@ -39,7 +39,7 @@ fn request(extra: &str) -> Vec<u8> {
 fn test_attack_cswsh_foreign_origin_refused_403() {
     let wire = request("Origin: https://evil.example\r\n");
     let refused = accept(&wire).unwrap_err();
-    assert_eq!(refused, HandshakeError::OriginRefused);
+    assert_eq!(refused, RequestRefusal::OriginRefused);
     assert_eq!(refused.status(), 403);
     let mut out = Vec::new();
     refused.write_response(&mut out);
@@ -61,7 +61,7 @@ fn test_attack_cswsh_lookalike_origins_refused() {
         let wire = request(&format!("Origin: {origin}\r\n"));
         assert_eq!(
             accept(&wire).unwrap_err(),
-            HandshakeError::OriginRefused,
+            RequestRefusal::OriginRefused,
             "{origin}"
         );
     }
@@ -85,14 +85,14 @@ fn test_attack_cswsh_same_origin_forms_accepted() {
         Acceptor::with_policy(strict)
             .accept(&request(""))
             .unwrap_err(),
-        HandshakeError::OriginRefused
+        straumr_ws::HeadReadError::Rejected(RequestRefusal::OriginRefused)
     );
 }
 
 #[test]
 fn test_attack_cswsh_two_origins_refused() {
     let wire = request("Origin: https://chat.example\r\nOrigin: https://evil.example\r\n");
-    assert_eq!(accept(&wire).unwrap_err(), HandshakeError::InvalidOrigin);
+    assert_eq!(accept(&wire).unwrap_err(), RequestRefusal::InvalidOrigin);
 }
 
 // T-3: request smuggling through a body on the upgrade request.
@@ -110,10 +110,10 @@ fn test_attack_smuggled_body_refused_400() {
         let wire = request(extra);
         assert_eq!(
             ServerHandshake::from_head(&wire).unwrap_err(),
-            HandshakeError::UnexpectedBody,
+            RequestRefusal::UnexpectedBody,
             "{extra:?}"
         );
-        assert_eq!(HandshakeError::UnexpectedBody.status(), 400);
+        assert_eq!(RequestRefusal::UnexpectedBody.status(), 400);
     }
     let fields = [
         ("Host", &b"chat.example"[..]),
@@ -125,7 +125,7 @@ fn test_attack_smuggled_body_refused_400() {
     ];
     assert_eq!(
         ServerHandshake::from_request("GET", "/", fields),
-        Err(HandshakeError::UnexpectedBody)
+        Err(RequestRefusal::UnexpectedBody)
     );
 }
 
@@ -172,7 +172,10 @@ fn test_attack_slow_head_oversized_refused_431() {
             break;
         }
     }
-    assert_eq!(result.unwrap_err(), HandshakeError::HeadTooLarge);
+    assert_eq!(
+        result.unwrap_err(),
+        straumr_ws::HeadReadError::Rejected(RequestRefusal::HeadTooLarge)
+    );
 }
 
 #[test]
@@ -182,7 +185,7 @@ fn test_attack_slow_head_shrunk_buffer_refused() {
     assert_eq!(reader.server(&wire[..30]).unwrap(), None);
     assert_eq!(
         reader.server(&wire[..10]).unwrap_err(),
-        HandshakeError::BufferShrank
+        straumr_ws::HeadReadError::BufferShrank
     );
 }
 
@@ -286,8 +289,12 @@ fn test_attack_dns_rebinding_foreign_host_refused_403() {
         .with_hosts(&["chat.example"])
         .unwrap();
     let wire = request("").replace_host("attacker.example");
-    let e = Acceptor::with_policy(policy).accept(&wire).unwrap_err();
-    assert_eq!((e, e.status()), (HandshakeError::HostRefused, 403));
+    let straumr_ws::HeadReadError::Rejected(e) =
+        Acceptor::with_policy(policy).accept(&wire).unwrap_err()
+    else {
+        panic!("fresh reader reported buffer misuse");
+    };
+    assert_eq!((e, e.status()), (RequestRefusal::HostRefused, 403));
 }
 
 // T-5: header flood.
@@ -297,18 +304,18 @@ fn test_attack_header_flood_refused() {
     let many = "Sec-WebSocket-Protocol: p\r\n".repeat(65);
     assert_eq!(
         accept(&request(&many)).unwrap_err(),
-        HandshakeError::InvalidProtocol
+        RequestRefusal::InvalidProtocol
     );
     // Offers are ignored, so only the head's budget bounds them.
     let offers = "Sec-WebSocket-Extensions: e\r\n".repeat(1000);
     assert_eq!(
         accept(&request(&offers)).unwrap_err(),
-        HandshakeError::HeadTooLarge
+        RequestRefusal::HeadTooLarge
     );
     let huge = format!("X-Pad: {}\r\n", "a".repeat(ServerHandshake::MAX_HEAD));
     assert_eq!(
         accept(&request(&huge)).unwrap_err(),
-        HandshakeError::HeadTooLarge
+        RequestRefusal::HeadTooLarge
     );
 }
 

@@ -174,8 +174,15 @@ Server::new(app).tcp(listener, async { stop.await.unwrap() }).await?;
 
 ## WebSocket
 
-A route validates the handshake, then hands the connection over. This uses
-straumr-ws. On the blocking server `Reply::takeover` runs the session as a
+Use `straumr_ws::AcceptPolicy::upgrade` to check the handshake, apply the
+Origin, Host and subprotocol policy, and build the response. The default
+allows a missing Origin and checks a supplied Origin against Host. These
+plain HTTP examples pin the scheme with `with_secure(false)`. Use
+`with_secure(true)` on a TLS endpoint and `with_hosts` to restrict the
+server names. A refusal supplies its own response, including the supported
+version for a 426.
+
+On the blocking server `Reply::takeover` runs the session as a
 closure on the connection's thread. `Reply::session` keeps it on the poller
 instead and calls it when the peer sends something, when its `Notify` is rung
 from another thread, and when the server stops; its reads never wait. That is
@@ -184,11 +191,11 @@ same to either.
 
 ```rust
 use std::io;
-use straumr_server::{BodyLimit, Response, web::{App, Reply, Upgraded, blocking::Stream}};
-use straumr_ws::{CloseCode, Connection, ServerHandshake, blocking::WebSocket};
+use straumr_server::{BodyLimit, web::{App, Reply, Upgraded, blocking::Stream}};
+use straumr_ws::{AcceptPolicy, CloseCode, Connection, blocking::WebSocket};
 
-fn echo(up: Upgraded<Stream>) -> io::Result<()> {
-    let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+fn echo(up: Upgraded<Stream>, connection: Connection) -> io::Result<()> {
+    let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
     loop {
         match ws.read() {
             Ok(message) if message.is_data() => ws.send(&message).map_err(io::Error::other)?,
@@ -209,14 +216,12 @@ fn echo(up: Upgraded<Stream>) -> io::Result<()> {
 
 let mut app = App::default();
 app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
-    let h = req.head.view();
-    match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
-        Ok(ws) => Reply::takeover(
-            Response::switching_protocols("websocket")
-                .header("sec-websocket-accept", ws.accept_key().as_bytes()),
-            echo,
-        ),
-        Err(_) => Response::new(400).into(),
+    match AcceptPolicy::new().with_secure(false).upgrade(&req.head.view()) {
+        Ok(upgrade) => {
+            let (head, connection) = upgrade.into_parts();
+            Reply::takeover(head, move |up| echo(up, connection))
+        }
+        Err(refused) => refused.response().into(),
     }
 });
 ```
@@ -225,25 +230,24 @@ On Tokio the route replies with `Reply::upgrade` and the listener's callback
 owns the connection:
 
 ```rust,no_run
-use straumr_server::{BodyLimit, Response, web::{App, Reply, runtime::Server}};
-use straumr_ws::{Connection, ServerHandshake, tokio::WebSocket};
+use straumr_server::{BodyLimit, web::{App, Reply, runtime::Server}};
+use straumr_ws::{AcceptPolicy, Upgrade, tokio::WebSocket};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 let mut app = App::default();
 app.route("GET", "/ws", BodyLimit(0), |req| async move {
-    let h = req.head.view();
-    match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
-        Ok(ws) => Reply::upgrade(
-            Response::switching_protocols("websocket")
-                .header("sec-websocket-accept", ws.accept_key().as_bytes()),
-            (),
-        ),
-        Err(_) => Response::new(400).into(),
+    match AcceptPolicy::new().with_secure(false).upgrade(&req.head.view()) {
+        Ok(upgrade) => {
+            let (head, connection) = upgrade.into_parts();
+            Reply::upgrade(head, connection)
+        }
+        Err(refused) => refused.response().into(),
     }
 });
 Server::new(app)
     .tcp_with(listener, stop, |s| async { Ok(s) }, |up| async move {
-        let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+        let connection = Upgrade::recover(up.state)?;
+        let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
         while let Some(Ok(message)) = ws.recv().await {
             if message.as_text().is_some() && ws.send(message).await.is_err() {
                 break;

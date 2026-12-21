@@ -126,7 +126,7 @@ impl Event<'_> {
 }
 
 fn owned_close(frame: Option<CloseFrame<'_>>) -> Message {
-    Message::Close(frame.map(|f| (f.code, f.reason.into())))
+    Message::Close(frame.map(Into::into))
 }
 
 #[derive(Debug)]

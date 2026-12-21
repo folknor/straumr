@@ -172,6 +172,25 @@ pub struct CloseFrame<'a> {
     pub reason: &'a str,
 }
 
+/// The owned status and reason of a [`Message::Close`](crate::Message::Close).
+/// Sending checks that the code is sendable and the reason fits in 123 bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedCloseFrame {
+    /// WebSocket close status.
+    pub code: CloseCode,
+    /// UTF-8 reason following the status.
+    pub reason: String,
+}
+
+impl From<CloseFrame<'_>> for OwnedCloseFrame {
+    fn from(frame: CloseFrame<'_>) -> Self {
+        Self {
+            code: frame.code,
+            reason: frame.reason.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

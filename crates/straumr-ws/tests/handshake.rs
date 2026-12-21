@@ -5,7 +5,8 @@
 
 use proptest::prelude::*;
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, HandshakeError, OriginPolicy, ServerHandshake, accept_key,
+    AcceptPolicy, ClientHandshake, ConfigError, OriginPolicy, RequestRefusal, ResponseRejected,
+    ServerHandshake, accept_key,
 };
 
 /// RFC 6455 section 1.2's request.
@@ -108,7 +109,7 @@ fn test_origin_absent_accepted_repeated_refused() {
         };
         assert_eq!(
             ServerHandshake::from_head(&wire),
-            Err(HandshakeError::InvalidOrigin),
+            Err(RequestRefusal::InvalidOrigin),
             "{bad:?}"
         );
     }
@@ -118,11 +119,11 @@ fn test_origin_absent_accepted_repeated_refused() {
 fn test_host_missing_or_repeated_refused() {
     assert_eq!(
         ServerHandshake::from_head(&request_with("", "host")),
-        Err(HandshakeError::InvalidHost)
+        Err(RequestRefusal::InvalidHost)
     );
     assert_eq!(
         ServerHandshake::from_head(&request_with("Host: other\r\n", "")),
-        Err(HandshakeError::InvalidHost)
+        Err(RequestRefusal::InvalidHost)
     );
 }
 
@@ -154,7 +155,7 @@ fn test_from_head_malformed_heads_refused() {
     ] {
         assert_eq!(
             ServerHandshake::from_head(bad),
-            Err(HandshakeError::MalformedHead),
+            Err(RequestRefusal::MalformedHead),
             "{:?}",
             String::from_utf8_lossy(bad)
         );
@@ -162,7 +163,7 @@ fn test_from_head_malformed_heads_refused() {
     // A bare LF is refused as soon as it arrives, not after 16 KiB.
     assert_eq!(
         ServerHandshake::from_head(b"GET / HTTP/1.1\n"),
-        Err(HandshakeError::MalformedHead)
+        Err(RequestRefusal::MalformedHead)
     );
 }
 
@@ -172,9 +173,9 @@ fn test_head_over_budget_refused_431() {
     big.resize(ServerHandshake::MAX_HEAD, b'p');
     assert_eq!(
         ServerHandshake::from_head(&big),
-        Err(HandshakeError::HeadTooLarge)
+        Err(RequestRefusal::HeadTooLarge)
     );
-    assert_eq!(HandshakeError::HeadTooLarge.status(), 431);
+    assert_eq!(RequestRefusal::HeadTooLarge.status(), 431);
     big.truncate(ServerHandshake::MAX_HEAD - 1);
     assert_eq!(ServerHandshake::from_head(&big), Ok(None));
 }
@@ -182,20 +183,20 @@ fn test_head_over_budget_refused_431() {
 #[test]
 fn test_refusal_each_status_written() {
     let mut out = Vec::new();
-    HandshakeError::UnsupportedVersion.write_response(&mut out);
+    RequestRefusal::UnsupportedVersion.write_response(&mut out);
     assert_eq!(
         out,
         b"HTTP/1.1 426 Upgrade Required\r\nsec-websocket-version: 13\r\n\
 content-length: 0\r\nconnection: close\r\n\r\n"
     );
     out.clear();
-    HandshakeError::InvalidKey.write_response(&mut out);
+    RequestRefusal::InvalidKey.write_response(&mut out);
     assert_eq!(
         out,
         b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
     );
     out.clear();
-    HandshakeError::HeadTooLarge.write_response(&mut out);
+    RequestRefusal::HeadTooLarge.write_response(&mut out);
     assert!(out.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"));
 }
 
@@ -235,26 +236,26 @@ fn test_client_verify_head_bad_responses_refused() {
     let client = ClientHandshake::with_nonce([1; 16]);
     assert_eq!(
         client.verify_head(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"),
-        Err(HandshakeError::NotSwitching(403))
+        Err(ResponseRejected::NotSwitching(403))
     );
     assert_eq!(
         client.verify_head(b"HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"),
-        Err(HandshakeError::AcceptMismatch)
+        Err(ResponseRejected::AcceptMismatch)
     );
     assert_eq!(
         client.verify_head(b"HTTP/1.0 101 OK\r\n\r\n"),
-        Err(HandshakeError::MalformedHead)
+        Err(ResponseRejected::MalformedHead)
     );
     assert_eq!(
         client.verify_head(b"HTTP/1.1 1O1 OK\r\n\r\n"),
-        Err(HandshakeError::MalformedHead)
+        Err(ResponseRejected::MalformedHead)
     );
     let mut out = Vec::new();
     assert_eq!(
         ClientHandshake::with_nonce([0; 16])
             .with_origin("http://a b")
             .write_request("a", "/", &mut out),
-        Err(HandshakeError::InvalidRequest)
+        Err(ConfigError::InvalidOrigin)
     );
     assert!(out.is_empty());
 }
@@ -273,7 +274,7 @@ fn opening_key_requires_canonical_base64_for_sixteen_bytes() {
         );
         assert!(matches!(
             ServerHandshake::from_head(&request),
-            Err(HandshakeError::InvalidKey)
+            Err(RequestRefusal::InvalidKey)
         ));
     }
 }
@@ -379,7 +380,7 @@ fn test_client_verify_unoffered_extension_refused() {
         ];
         assert_eq!(
             client.verify(101, fields),
-            Err(straumr_ws::HandshakeError::UnexpectedExtension)
+            Err(straumr_ws::ResponseRejected::UnexpectedExtension)
         );
     }
 }
@@ -399,7 +400,7 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
         let h = straumr_ws::ClientHandshake::with_nonce([0; 16]).with_header(name, value);
         assert_eq!(
             h.write_request("a", "/", &mut out),
-            Err(straumr_ws::HandshakeError::InvalidExtraHeader),
+            Err(straumr_ws::ConfigError::InvalidExtraHeader),
             "{name}"
         );
     }
@@ -413,7 +414,7 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     let decision = AcceptPolicy::new().check(&server).unwrap();
     assert_eq!(
         decision.write_response_with(&[("Sec-WebSocket-Accept", b"x")], &mut out),
-        Err(straumr_ws::HandshakeError::InvalidExtraHeader)
+        Err(straumr_ws::ConfigError::InvalidExtraHeader)
     );
     assert!(out.is_empty());
     decision
@@ -422,4 +423,75 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
     assert!(text.ends_with("set-cookie: a=b; HttpOnly\r\n\r\n"));
+}
+
+#[test]
+fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
+    use straumr_http_core::{FieldSpan, Limits, Parsed, parse_request_head};
+    use straumr_ws::{Connection, Upgrade};
+
+    let mut fields = [FieldSpan::default(); 16];
+    let Parsed::Complete { head, .. } =
+        parse_request_head(RFC_REQUEST, &Limits::new(), &mut fields).unwrap()
+    else {
+        panic!("incomplete request");
+    };
+    let request = head.view();
+    assert_eq!(
+        AcceptPolicy::new().upgrade(&request).unwrap_err(),
+        RequestRefusal::OriginRefused
+    );
+    let policy = AcceptPolicy::new()
+        .with_origins(OriginPolicy::allow(&["http://example.com"]).unwrap())
+        .with_protocols(&["superchat", "chat"])
+        .unwrap()
+        .require_protocol()
+        .with_limits(straumr_ws::Limits::new().with_max_message(8192));
+    let (response, connection) = policy.upgrade(&request).unwrap().into_parts();
+    assert_eq!(response.status(), 101);
+    assert_eq!(
+        response.header_fields().collect::<Vec<_>>(),
+        [
+            (&b"connection"[..], &b"upgrade"[..]),
+            (b"upgrade", b"websocket"),
+            (b"sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            (b"sec-websocket-protocol", b"superchat"),
+        ]
+    );
+    let recovered = Upgrade::recover(Box::new(connection)).unwrap();
+    assert_eq!(recovered.limits().max_message(), 8192);
+    assert!(Upgrade::recover(Box::new(())).is_err());
+    assert!(Upgrade::recover(Box::new(Connection::client_with_seed([7; 32]))).is_err());
+}
+
+#[test]
+fn template_has_no_nonce_for_writing_or_verification() {
+    let client = ClientHandshake::template();
+    let mut out = Vec::new();
+    assert_eq!(
+        client.write_request("host", "/", &mut out),
+        Err(ConfigError::MissingNonce)
+    );
+    assert!(out.is_empty());
+    assert_eq!(client.verify(101, []), Err(ResponseRejected::MissingNonce));
+}
+
+#[test]
+fn shrinking_after_an_interim_response_is_a_sticky_reader_error() {
+    use straumr_ws::{HeadReadError, HeadReader};
+
+    let client = ClientHandshake::with_nonce([1; 16]);
+    let mut reader = HeadReader::new();
+    let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 ";
+    assert_eq!(reader.client(&client, bytes), Ok(None));
+    assert_eq!(
+        reader.client(&client, &[]),
+        Err(HeadReadError::BufferShrank)
+    );
+    assert_eq!(
+        reader.client(&client, bytes),
+        Err(HeadReadError::BufferShrank)
+    );
+    reader.reset();
+    assert_eq!(reader.client(&client, bytes), Ok(None));
 }

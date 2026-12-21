@@ -16,7 +16,7 @@ use straumr_server::{
         headers,
     },
 };
-use straumr_ws::{CloseCode, Connection, Message, ServerHandshake, blocking::WebSocket};
+use straumr_ws::{AcceptPolicy, CloseCode, Connection, Message, blocking::WebSocket};
 
 const TIME: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(200);
@@ -561,8 +561,8 @@ fn one_worker_serves_nested_synchronous_calls() {
     server.finish();
 }
 
-fn session(up: Upgraded<Stream>) -> io::Result<()> {
-    let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+fn session(up: Upgraded<Stream>, connection: Connection) -> io::Result<()> {
+    let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
     loop {
         match ws.read() {
             Ok(message) if message.is_data() => ws.send(&message).map_err(io::Error::other)?,
@@ -581,20 +581,42 @@ fn session(up: Upgraded<Stream>) -> io::Result<()> {
 fn sockets() -> App {
     let mut app = App::default();
     app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
-        let h = req.head.view();
-        let Ok(ws) = ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
-            return Response::new(400).into();
+        let (head, connection) = match AcceptPolicy::new()
+            .with_secure(false)
+            .upgrade(&req.head.view())
+        {
+            Ok(upgrade) => upgrade.into_parts(),
+            Err(refused) => return refused.response().into(),
         };
-        Reply::takeover(
-            Response::switching_protocols("websocket")
-                .header("sec-websocket-accept", ws.accept_key().as_bytes()),
-            session,
-        )
+        Reply::takeover(head, move |up| session(up, connection))
     });
     app.blocking_route("GET", "/tokio", BodyLimit(0), |_| {
         Reply::upgrade(Response::switching_protocols("websocket"), ())
     });
     app
+}
+
+#[test]
+fn websocket_refusals_preserve_policy_and_version() {
+    let app = sockets();
+    let request = |origin: &str, version: &str| {
+        let head = format!(
+            "GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: {version}\r\n\
+             Origin: {origin}\r\n\r\n"
+        );
+        let out = futures_lite::future::block_on(app.exchange(head.as_bytes(), Default::default()));
+        String::from_utf8(out.unwrap())
+            .unwrap()
+            .to_ascii_lowercase()
+    };
+    let foreign = request("http://evil.example", "13");
+    assert!(foreign.starts_with("http/1.1 403 "), "{foreign}");
+    assert!(!foreign.contains("sec-websocket-accept"));
+    let old = request("http://a", "8");
+    assert!(old.starts_with("http/1.1 426 "), "{old}");
+    assert!(old.contains("\r\nsec-websocket-version: 13\r\n"), "{old}");
+    assert!(old.contains("\r\nconnection: close\r\n"), "{old}");
 }
 
 #[test]
@@ -613,10 +635,10 @@ fn websocket_sessions_drain() {
     ws.send_text("hello").unwrap();
     assert_eq!(ws.read().unwrap().as_text(), Some("hello"));
     server.stop.shutdown();
-    let Message::Close(Some((code, _))) = ws.read().unwrap() else {
+    let Message::Close(Some(frame)) = ws.read().unwrap() else {
         panic!("no goodbye");
     };
-    assert_eq!(code, CloseCode::GOING_AWAY);
+    assert_eq!(frame.code, CloseCode::GOING_AWAY);
     assert_eq!(server.ended(), 0);
 }
 
@@ -646,15 +668,16 @@ fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
     let mut app = App::default();
     app.blocking_route("GET", "/ws", BodyLimit(0), move |req| {
         let subscribers = std::sync::Arc::<_>::clone(&subscribers);
-        let h = req.head.view();
-        let Ok(ws) = ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
-            return Response::new(400).into();
+        let (head, connection) = match AcceptPolicy::new()
+            .with_secure(false)
+            .upgrade(&req.head.view())
+        {
+            Ok(upgrade) => upgrade.into_parts(),
+            Err(refused) => return refused.response().into(),
         };
-        let head = Response::switching_protocols("websocket")
-            .header("sec-websocket-accept", ws.accept_key().as_bytes());
         Reply::session(head, move |up, notify| {
             subscribers.lock().unwrap().push(notify);
-            let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+            let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
             Ok(move |event: Event| {
                 let failed = io::Error::other;
                 match event {
@@ -721,10 +744,10 @@ fn parked_sessions_echo_hear_news_and_drain() {
             news if news.as_text() == Some("news") => ws.read().unwrap(),
             message => message,
         };
-        let Message::Close(Some((code, _))) = message else {
+        let Message::Close(Some(frame)) = message else {
             panic!("no goodbye: {message:?}");
         };
-        assert_eq!(code, CloseCode::GOING_AWAY);
+        assert_eq!(frame.code, CloseCode::GOING_AWAY);
         assert!(matches!(ws.read(), Err(straumr_ws::Error::Closed)));
     }
     assert_eq!(server.ended(), 0);

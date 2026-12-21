@@ -6,8 +6,8 @@ mod common;
 use common::{client_frame, decode_frames, drive};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
-    CloseCode, Connection, Event, Limits, Message, MessageKind, PreparedMessage, State, WsError,
-    frame::Opcode,
+    CloseCode, Connection, Event, Limits, Message, MessageKind, OwnedCloseFrame, PreparedMessage,
+    State, WsError, frame::Opcode,
 };
 
 fn budgeted(bytes: u64) -> Connection {
@@ -222,7 +222,10 @@ fn test_send_owned_messages_and_to_message() {
         Message::from(&[1u8][..]),
         Message::Ping(ControlPayload::new(&[2]).unwrap()),
         Message::Pong(ControlPayload::new(&[3]).unwrap()),
-        Message::Close(Some((CloseCode::NORMAL, "bye".into()))),
+        Message::Close(Some(OwnedCloseFrame {
+            code: CloseCode::NORMAL,
+            reason: "bye".into(),
+        })),
     ] {
         conn.send(&m).unwrap();
     }
@@ -250,7 +253,10 @@ fn test_send_owned_messages_and_to_message() {
     let event = server.poll().unwrap();
     assert_eq!(
         event.to_message(),
-        Some(Message::Close(Some((CloseCode::NORMAL, "ok".into()))))
+        Some(Message::Close(Some(OwnedCloseFrame {
+            code: CloseCode::NORMAL,
+            reason: "ok".into()
+        })))
     );
 }
 

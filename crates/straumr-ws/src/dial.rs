@@ -21,7 +21,7 @@ use straumr_http::{
 use crate::{
     WsError,
     conn::Connection,
-    error::HandshakeError,
+    error::{ConfigError, ResponseRejected, UrlError},
     handshake::ClientHandshake,
     head::{self, Refusal},
     keys::Entropy,
@@ -216,18 +216,18 @@ impl Dialer {
             .checked_add(self.timeout)
             .ok_or(DialError::DeadlineOverflow)?;
         // All that can be wrong with the request, before anything is dialled.
-        let url = WsUrl::parse(url).map_err(DialError::Invalid)?;
+        let url = WsUrl::parse(url).map_err(DialError::Url)?;
         let handshake = handshake
             .renewed(self.entropy.as_deref())
-            .map_err(DialError::Invalid)?;
+            .map_err(DialError::ConnectionSetup)?;
         // It is for a proxy, and this request goes to the server.
         if handshake.has_header("proxy-authorization") {
-            return Err(DialError::Invalid(HandshakeError::ProxyCredentialToServer));
+            return Err(DialError::Config(ConfigError::ProxyCredentialToServer));
         }
         let mut request = Vec::new();
         handshake
             .write_request(url.authority(), url.target(), &mut request)
-            .map_err(DialError::Invalid)?;
+            .map_err(DialError::Config)?;
         let connection = if let Some(fill) = self.entropy.clone() {
             handshake.connection_with_entropy(move |dest| fill(dest))
         } else {
@@ -236,7 +236,7 @@ impl Dialer {
         .map_err(DialError::ConnectionSetup)?;
 
         let target = Target {
-            url: http_url(&url).ok_or(DialError::Invalid(HandshakeError::ParserDisagreement))?,
+            url: http_url(&url).ok_or(DialError::Url(UrlError::ParserDisagreement))?,
             address: self.address,
             protocol: Protocol::Http1,
             keepalive: self.keepalive,
@@ -384,7 +384,7 @@ async fn upgrade(
             }
             Ok(None) => {}
             Err(crate::Error::Refused(refusal)) => return Err(DialError::Refused(refusal)),
-            Err(crate::Error::Handshake(error)) => return Err(DialError::Handshake(error)),
+            Err(crate::Error::Response(error)) => return Err(DialError::Response(error)),
             Err(error) => return Err(DialError::Io(io::Error::other(error))),
         }
     }
@@ -423,10 +423,10 @@ pub enum Stage {
 /// # Examples
 ///
 /// ```
-/// use straumr_ws::{ClientHandshake, DialError, Dialer, HandshakeError, blocking};
+/// use straumr_ws::{ClientHandshake, DialError, Dialer, UrlError, blocking};
 ///
 /// match blocking::dial("http://a.example/", &ClientHandshake::template(), &Dialer::new()) {
-///     Err(DialError::Invalid(e)) => assert_eq!(e, HandshakeError::InvalidScheme),
+///     Err(DialError::Url(e)) => assert_eq!(e, UrlError::InvalidScheme),
 ///     Err(DialError::Refused(r)) if r.status() == 401 => println!("log in again"),
 ///     Err(DialError::Tls { certificate: true, .. }) => println!("not trusted"),
 ///     Err(DialError::Timeout(stage)) => println!("too slow: {stage:?}"),
@@ -436,8 +436,10 @@ pub enum Stage {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum DialError {
-    /// The URL or the request cannot be sent. Nothing was dialled.
-    Invalid(HandshakeError),
+    /// The URL cannot be used. Nothing was dialled.
+    Url(UrlError),
+    /// The request cannot be sent. Nothing was dialled.
+    Config(ConfigError),
     /// The WebSocket connection could not be initialized.
     ConnectionSetup(crate::WsError),
     /// The name lookup or the TCP connection failed.
@@ -456,7 +458,7 @@ pub enum DialError {
     /// followed.
     Refused(Refusal),
     /// The server's answer is not HTTP/1.1, or a `101` that breaks the rules.
-    Handshake(HandshakeError),
+    Response(ResponseRejected),
     /// The stream broke during the upgrade.
     Io(io::Error),
     /// [`Dialer::with_timeout`] passed.
@@ -468,7 +470,8 @@ pub enum DialError {
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(e) => write!(f, "invalid request: {e}"),
+            Self::Url(e) => write!(f, "URL: {e}"),
+            Self::Config(e) => write!(f, "invalid request: {e}"),
             Self::ConnectionSetup(e) => write!(f, "WebSocket setup failed: {e}"),
             Self::Connect(e) => write!(f, "connection failed: {e}"),
             Self::Tls {
@@ -478,7 +481,7 @@ impl fmt::Display for DialError {
             Self::Tls { source, .. } => write!(f, "TLS failed: {source}"),
             Self::Connector(e) => write!(f, "connector: {e}"),
             Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
-            Self::Handshake(e) => write!(f, "handshake: {e}"),
+            Self::Response(e) => write!(f, "handshake: {e}"),
             Self::Io(e) => write!(f, "the stream broke during the upgrade: {e}"),
             Self::DeadlineOverflow => f.write_str("the dial timeout exceeds the clock range"),
             Self::Timeout(stage) => f.write_str(match stage {
@@ -495,7 +498,9 @@ impl fmt::Display for DialError {
 impl std::error::Error for DialError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Invalid(e) | Self::Handshake(e) => Some(e),
+            Self::Url(e) => Some(e),
+            Self::Config(e) => Some(e),
+            Self::Response(e) => Some(e),
             Self::Connect(e) | Self::Io(e) | Self::Tls { source: e, .. } => Some(e),
             Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),

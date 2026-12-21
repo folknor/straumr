@@ -12,8 +12,8 @@ use std::{
 };
 
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, CloseCode, Connection, Event, HandshakeError, HeadReader,
-    Keepalive, Limits, Millis, OriginPolicy, PreparedMessage, ServerHandshake, State, WsError,
+    AcceptPolicy, ClientHandshake, CloseCode, Connection, Event, HeadReadError, HeadReader,
+    Keepalive, Limits, Millis, OriginPolicy, PreparedMessage, RequestRefusal, ServerHandshake, State, WsError,
     WsUrl, frame::FrameHeader,
 };
 
@@ -235,7 +235,10 @@ fn server_head(data: &[u8]) {
             break r;
         }
     };
-    assert_eq!(got, ServerHandshake::from_head(&bytes[..end]));
+    assert_eq!(
+        got,
+        ServerHandshake::from_head(&bytes[..end]).map_err(HeadReadError::Rejected)
+    );
     if let Ok(Some((h, len))) = got {
         assert!(len <= end && !h.host().is_empty());
         let mut out = Vec::new();
@@ -248,7 +251,10 @@ fn server_head(data: &[u8]) {
 fn client_head(data: &[u8]) {
     let client = ClientHandshake::with_nonce(*b"the sample nonce").with_protocols(&["chat", "v2"]);
     let one_shot = client.verify_head(data);
-    assert_eq!(one_shot, HeadReader::new().client(&client, data));
+    assert_eq!(
+        one_shot.map_err(HeadReadError::Rejected),
+        HeadReader::new().client(&client, data)
+    );
     if let Ok(Some((verified, len))) = one_shot {
         assert!(verified.protocol.is_none_or(|p| p == "chat" || p == "v2"));
         let text = String::from_utf8_lossy(&data[..len]);
@@ -298,7 +304,7 @@ fn handshake_key(data: &[u8]) {
         && value(&data[21]).is_some_and(|v| v % 16 == 0);
     match ServerHandshake::from_request("GET", "/", fields) {
         Ok(_) => assert!(canonical, "{data:?}"),
-        Err(e) => assert!(!canonical && e == HandshakeError::InvalidKey, "{e}"),
+        Err(e) => assert!(!canonical && e == RequestRefusal::InvalidKey, "{e}"),
     }
 }
 

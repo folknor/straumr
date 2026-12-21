@@ -673,7 +673,7 @@ impl Connection {
             Message::Binary(data) => self.send_binary(data),
             Message::Ping(payload) => self.send_ping(payload.as_ref()),
             Message::Pong(payload) => self.send_pong(payload.as_ref()),
-            Message::Close(Some((code, reason))) => self.close(*code, reason),
+            Message::Close(Some(frame)) => self.close(frame.code, &frame.reason),
             Message::Close(None) => self.writer.close(None, ""),
         }
     }

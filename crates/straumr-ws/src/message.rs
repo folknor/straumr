@@ -3,7 +3,7 @@
 
 use std::{string::String, vec::Vec};
 
-use crate::{close::CloseCode, frame::ControlPayload};
+use crate::{close::OwnedCloseFrame, frame::ControlPayload};
 
 /// An owned message, as the drivers send and receive it.
 /// [`Event`](crate::Event) is the borrowed, zero-copy form.
@@ -15,7 +15,7 @@ use crate::{close::CloseCode, frame::ControlPayload};
 ///
 /// assert_eq!(Message::from("hi"), Message::Text("hi".to_string()));
 /// assert_eq!(Message::from(vec![1, 2]), Message::Binary(vec![1, 2]));
-/// let bye = Message::Close(Some((CloseCode::NORMAL, "done".to_string())));
+/// let bye = Message::Close(Some(straumr_ws::OwnedCloseFrame {code: CloseCode::NORMAL, reason: "done".to_string()}));
 /// assert!(bye.is_close());
 /// ```
 #[non_exhaustive]
@@ -30,7 +30,7 @@ pub enum Message {
     /// A Pong, payload at most 125 bytes.
     Pong(ControlPayload),
     /// A Close, with its status code and reason (`None`: no status code).
-    Close(Option<(CloseCode, String)>),
+    Close(Option<OwnedCloseFrame>),
 }
 
 impl Message {

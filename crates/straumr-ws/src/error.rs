@@ -1,5 +1,5 @@
 //! Error types: protocol and usage errors on an open connection
-//! ([`WsError`]) and opening-handshake refusals ([`HandshakeError`]).
+//! ([`WsError`]) and opening-handshake refusals ([`RequestRefusal`]).
 
 use std::{fmt, io};
 
@@ -238,29 +238,29 @@ impl core::error::Error for WsError {}
 
 /// Why an opening handshake was refused.
 ///
-/// On the server, answer with [`write_response`](HandshakeError::write_response)
-/// (or, behind an HTTP layer, with [`status`](HandshakeError::status) and,
-/// for [`UnsupportedVersion`](HandshakeError::UnsupportedVersion), the
+/// On the server, answer with [`write_response`](RequestRefusal::write_response)
+/// (or, behind an HTTP layer, with [`status`](RequestRefusal::status) and,
+/// for [`UnsupportedVersion`](RequestRefusal::UnsupportedVersion), the
 /// `sec-websocket-version: 13` header RFC 6455 section 4.4 requires), then
-/// close the connection. On the client, the connection cannot be used.
+/// close the connection.
 ///
 /// # Examples
 ///
 /// ```
-/// use straumr_ws::{HandshakeError, ServerHandshake};
+/// use straumr_ws::{RequestRefusal, ServerHandshake};
 ///
 /// let headers = [("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
 ///                ("Sec-WebSocket-Version", b"8"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ==")];
 /// let err = ServerHandshake::from_request("GET", "/", headers).unwrap_err();
-/// assert_eq!(err, HandshakeError::UnsupportedVersion);
+/// assert_eq!(err, RequestRefusal::UnsupportedVersion);
 /// assert_eq!(err.status(), 426);
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HandshakeError {
+pub enum RequestRefusal {
     /// The request method is not `GET`.
     NotGet,
-    /// The head is not strict HTTP/1.1: a bad request or status line (only
+    /// The head is not strict HTTP/1.1: a bad request line (only
     /// `HTTP/1.1` is accepted), a bare CR or LF, a malformed field line,
     /// or (from [`from_request`](crate::ServerHandshake::from_request)) a
     /// target that is empty or not visible ASCII.
@@ -283,36 +283,8 @@ pub enum HandshakeError {
     InvalidKey,
     /// `Sec-WebSocket-Version` is missing, repeated, or not `13`.
     UnsupportedVersion,
-    /// A `Sec-WebSocket-Protocol` entry is not a token, or the protocol the
-    /// server chose was not offered.
+    /// A `Sec-WebSocket-Protocol` offer is invalid or exceeds the limit.
     InvalidProtocol,
-    /// The client side: the response status is not 101.
-    NotSwitching(u16),
-    /// The client side: `Sec-WebSocket-Accept` is missing or does not match
-    /// the key that was sent.
-    AcceptMismatch,
-    /// The client side: the server accepted an extension that was not
-    /// offered: this client offers none, so any `Sec-WebSocket-Extensions`.
-    UnexpectedExtension,
-    /// A host, path, or origin passed to
-    /// [`ClientHandshake`](crate::ClientHandshake) is empty or contains
-    /// whitespace or control characters, or the path does not start with
-    /// `/`.
-    InvalidRequest,
-    /// URL scheme must be ws or wss.
-    InvalidScheme,
-    /// The WebSocket URL contains an invalid authority or request target.
-    InvalidUrl,
-    /// An extra handshake header has a reserved name or invalid syntax.
-    InvalidExtraHeader,
-    /// Proxy authorization cannot be sent to the WebSocket server.
-    ProxyCredentialToServer,
-    /// WebSocket URL could not be represented as an HTTP target.
-    ParserDisagreement,
-    /// Handshake buffer is shorter than the bytes already scanned.
-    BufferShrank,
-    /// Refusal status must be between 400 and 599.
-    InvalidStatus,
     /// The upgrade request declares a body (`Transfer-Encoding`, or a
     /// `Content-Length` other than `0`). The bytes after the head must be
     /// WebSocket frames only, or a front proxy that reads the body would
@@ -326,66 +298,12 @@ pub enum HandshakeError {
     /// The server's policy requires a subprotocol and the client offered
     /// none of the server's. Answer `400`.
     ProtocolRequired,
-    /// The client side: the random source failed, so no
-    /// unpredictable nonce exists for this handshake. Nothing is written;
-    /// retry later or fail the connection attempt.
-    RandomUnavailable,
     /// The server's policy refused the `Host`: it is not one of this
     /// server's names (DNS rebinding). Answer `403`.
     HostRefused,
 }
 
-impl HandshakeError {
-    /// The HTTP status a server should answer a refused request with: 426
-    /// for an unsupported version, 431 for an oversized head, 403 for a
-    /// refused Origin, 400 otherwise (client-side errors also report 400,
-    /// and [`RandomUnavailable`](Self::RandomUnavailable) 500; they are not
-    /// answered).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq!(straumr_ws::HandshakeError::InvalidKey.status(), 400);
-    /// assert_eq!(straumr_ws::HandshakeError::UnsupportedVersion.status(), 426);
-    /// assert_eq!(straumr_ws::HandshakeError::OriginRefused.status(), 403);
-    /// ```
-    #[must_use]
-    pub const fn status(&self) -> u16 {
-        match self {
-            Self::UnsupportedVersion => 426,
-            Self::HeadTooLarge => 431,
-            Self::OriginRefused | Self::HostRefused => 403,
-            Self::RandomUnavailable => 500,
-            _ => 400,
-        }
-    }
-
-    /// Appends the complete HTTP response refusing the request: the
-    /// [`status`](Self::status) line, `sec-websocket-version: 13` for an
-    /// unsupported version, an empty body, and `connection: close`. Close
-    /// the connection after writing it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut out = Vec::new();
-    /// straumr_ws::HandshakeError::MissingUpgrade.write_response(&mut out);
-    /// assert_eq!(out, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-    /// ```
-    pub fn write_response(&self, out: &mut Vec<u8>) {
-        let status = self.status();
-        crate::policy::write_refusal_head(status, out);
-        if status == 426 {
-            // budget: fixed
-            out.extend_from_slice(b"sec-websocket-version: 13\r\n");
-        }
-        // budget: fixed
-        out.extend_from_slice(crate::policy::REFUSAL_FIELDS);
-        out.extend_from_slice(b"\r\n");
-    }
-}
-
-impl fmt::Display for HandshakeError {
+impl fmt::Display for RequestRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotGet => f.write_str("the opening handshake must be a GET request"),
@@ -403,55 +321,241 @@ impl fmt::Display for HandshakeError {
             Self::InvalidKey => f.write_str("Sec-WebSocket-Key is not 16 base64-encoded bytes"),
             Self::UnsupportedVersion => f.write_str("Sec-WebSocket-Version must be 13"),
             Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
+            Self::UnexpectedBody => f.write_str(
+                "the upgrade request declares a body (Transfer-Encoding or Content-Length)",
+            ),
+            Self::OriginRefused => f.write_str("the Origin is not allowed to connect"),
+            Self::ProtocolRequired => f.write_str("none of the server's subprotocols was offered"),
+            Self::HostRefused => f.write_str("the Host is not one of this server's names"),
+        }
+    }
+}
+
+impl core::error::Error for RequestRefusal {}
+
+impl RequestRefusal {
+    /// The HTTP status a server should answer a refused request with: 426
+    /// for an unsupported version, 431 for an oversized head, 403 for a
+    /// refused Origin or Host, 400 otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::RequestRefusal::InvalidKey.status(), 400);
+    /// assert_eq!(straumr_ws::RequestRefusal::UnsupportedVersion.status(), 426);
+    /// assert_eq!(straumr_ws::RequestRefusal::OriginRefused.status(), 403);
+    /// ```
+    #[must_use]
+    pub const fn status(&self) -> u16 {
+        match self {
+            Self::UnsupportedVersion => 426,
+            Self::HeadTooLarge => 431,
+            Self::OriginRefused | Self::HostRefused => 403,
+            Self::NotGet
+            | Self::MalformedHead
+            | Self::InvalidHost
+            | Self::InvalidOrigin
+            | Self::MissingUpgrade
+            | Self::MissingConnectionUpgrade
+            | Self::MissingKey
+            | Self::InvalidKey
+            | Self::InvalidProtocol
+            | Self::UnexpectedBody
+            | Self::ProtocolRequired => 400,
+        }
+    }
+
+    /// Appends the complete HTTP response refusing the request: the
+    /// [`status`](Self::status) line, `sec-websocket-version: 13` for an
+    /// unsupported version, an empty body, and `connection: close`. Close
+    /// the connection after writing it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut out = Vec::new();
+    /// straumr_ws::RequestRefusal::MissingUpgrade.write_response(&mut out);
+    /// assert_eq!(out, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    /// ```
+    pub fn write_response(&self, out: &mut Vec<u8>) {
+        let status = self.status();
+        crate::policy::write_refusal_head(status, out);
+        if status == 426 {
+            // budget: fixed
+            out.extend_from_slice(b"sec-websocket-version: 13\r\n");
+        }
+        // budget: fixed
+        out.extend_from_slice(crate::policy::REFUSAL_FIELDS);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// Why the client could not verify an opening response.
+///
+/// ```compile_fail
+/// straumr_ws::ResponseRejected::AcceptMismatch.status();
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResponseRejected {
+    /// The response status is not 101.
+    NotSwitching(u16),
+    /// Malformed HTTP/1.1 response head.
+    MalformedHead,
+    /// Response heads exceeded the opening byte budget.
+    HeadTooLarge,
+    /// No `Upgrade` field listing `websocket`.
+    MissingUpgrade,
+    /// No `Connection` field listing `upgrade`.
+    MissingConnectionUpgrade,
+    /// `Sec-WebSocket-Accept` is missing or does not match
+    /// the key that was sent.
+    AcceptMismatch,
+    /// The server accepted an extension that was not
+    /// offered: this client offers none, so any `Sec-WebSocket-Extensions`.
+    UnexpectedExtension,
+    /// Invalid, repeated, or unoffered subprotocol.
+    InvalidProtocol,
+    /// The handshake has no opening nonce.
+    MissingNonce,
+}
+
+impl fmt::Display for ResponseRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::NotSwitching(status) => {
                 write!(
                     f,
                     "server answered {status} instead of 101 Switching Protocols"
                 )
             }
+            Self::MalformedHead => f.write_str("the HTTP head is not well-formed HTTP/1.1"),
+            Self::HeadTooLarge => write!(
+                f,
+                "the HTTP head exceeds {} KiB",
+                crate::head::MAX_HEAD / 1024
+            ),
+            Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
+            Self::MissingConnectionUpgrade => f.write_str("missing `Connection: upgrade`"),
             Self::AcceptMismatch => f.write_str("Sec-WebSocket-Accept does not match the key"),
             Self::UnexpectedExtension => {
                 f.write_str("server accepted an extension that was not offered")
             }
-            Self::InvalidScheme => f.write_str("URL scheme must be ws or wss"),
-            Self::InvalidUrl => f.write_str("invalid WebSocket URL"),
-            Self::InvalidExtraHeader => f.write_str("reserved or malformed extra handshake header"),
-            Self::ProxyCredentialToServer => {
-                f.write_str("proxy authorization cannot be sent to the WebSocket server")
-            }
-            Self::ParserDisagreement => {
-                f.write_str("WebSocket URL could not be represented as an HTTP target")
-            }
-            Self::BufferShrank => {
-                f.write_str("handshake buffer is shorter than the bytes already scanned")
-            }
-            Self::InvalidStatus => f.write_str("refusal status must be between 400 and 599"),
-            Self::InvalidRequest => f.write_str(
-                "host, path, or origin is empty or contains whitespace or control characters",
-            ),
-            Self::UnexpectedBody => f.write_str(
-                "the upgrade request declares a body (Transfer-Encoding or Content-Length)",
-            ),
-            Self::OriginRefused => f.write_str("the Origin is not allowed to connect"),
-            Self::ProtocolRequired => f.write_str("none of the server's subprotocols was offered"),
-            Self::RandomUnavailable => f.write_str("the random source failed"),
-            Self::HostRefused => f.write_str("the Host is not one of this server's names"),
+            Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
+            Self::MissingNonce => f.write_str("the handshake has no opening nonce"),
         }
     }
 }
 
-impl core::error::Error for HandshakeError {}
+impl core::error::Error for ResponseRejected {}
+
+/// Invalid handshake options or response writer arguments.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConfigError {
+    /// Invalid request host or Host allowlist entry.
+    InvalidHost,
+    /// Invalid Origin header or origin allowlist entry.
+    InvalidOrigin,
+    /// The request target is not a path and optional query.
+    InvalidTarget,
+    /// A configured subprotocol is not a token.
+    InvalidProtocol,
+    /// An extra handshake header has a reserved name or invalid syntax.
+    InvalidExtraHeader,
+    /// Refusal status must be between 400 and 599.
+    InvalidStatus,
+    /// Proxy authorization cannot be sent to the WebSocket server.
+    ProxyCredentialToServer,
+    /// The handshake has no opening nonce.
+    MissingNonce,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHost => f.write_str("invalid configured host"),
+            Self::InvalidOrigin => f.write_str("invalid configured origin"),
+            Self::InvalidTarget => f.write_str("invalid request target"),
+            Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
+            Self::InvalidExtraHeader => f.write_str("reserved or malformed extra handshake header"),
+            Self::InvalidStatus => f.write_str("refusal status must be between 400 and 599"),
+            Self::ProxyCredentialToServer => {
+                f.write_str("proxy authorization cannot be sent to the WebSocket server")
+            }
+            Self::MissingNonce => f.write_str("the handshake has no opening nonce"),
+        }
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
+/// Why a WebSocket URL could not be used.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UrlError {
+    /// URL scheme must be ws or wss.
+    InvalidScheme,
+    /// The WebSocket URL contains an invalid authority or request target.
+    InvalidUrl,
+    /// WebSocket URL could not be represented as an HTTP target.
+    ParserDisagreement,
+}
+
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidScheme => f.write_str("URL scheme must be ws or wss"),
+            Self::InvalidUrl => f.write_str("invalid WebSocket URL"),
+            Self::ParserDisagreement => {
+                f.write_str("WebSocket URL could not be represented as an HTTP target")
+            }
+        }
+    }
+}
+
+impl core::error::Error for UrlError {}
+
+/// An incremental reader needs a growing buffer. Only a rejected head
+/// carries a request refusal or a response verification failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeadReadError<E> {
+    /// The caller shortened the buffer between reads.
+    BufferShrank,
+    /// The handshake failed.
+    Rejected(E),
+}
+
+impl<E: fmt::Display> fmt::Display for HeadReadError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BufferShrank => {
+                f.write_str("handshake buffer is shorter than the bytes already scanned")
+            }
+            Self::Rejected(e) => e.fmt(f),
+        }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Rejected(e) => Some(e),
+            Self::BufferShrank => None,
+        }
+    }
+}
 
 /// Why a driver call ([`blocking`](crate::blocking) or `tokio`) failed.
 ///
 /// # Examples
 ///
 /// ```
-/// use straumr_ws::{Error, HandshakeError, WsError};
+/// use straumr_ws::{Error, RequestRefusal, WsError};
 ///
 /// let e = Error::from(WsError::InvalidUtf8);
 /// assert_eq!(e.to_string(), "protocol: text is not valid UTF-8");
-/// assert!(matches!(Error::from(HandshakeError::OriginRefused), Error::Handshake(_)));
+/// assert!(matches!(Error::from(RequestRefusal::OriginRefused), Error::Request(_)));
 /// assert!(Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).is_timeout());
 /// ```
 #[non_exhaustive]
@@ -462,9 +566,12 @@ pub enum Error {
     /// The connection failed, with its Close frame sent if one could be; or
     /// a call was refused.
     Protocol(WsError),
-    /// The opening handshake was refused. On the server side the refusal was
-    /// written first.
-    Handshake(HandshakeError),
+    /// The server refused the request and attempted to write the refusal.
+    Request(RequestRefusal),
+    /// The client could not verify the server's response.
+    Response(ResponseRejected),
+    /// Invalid local handshake options.
+    Config(ConfigError),
     /// The server sent a final HTTP response declining the upgrade.
     Refused(crate::Refusal),
     /// The connection is closed, or closing after this end's Close: nothing
@@ -526,7 +633,9 @@ impl fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "i/o: {e}"),
             Self::Protocol(e) => write!(f, "protocol: {e}"),
-            Self::Handshake(e) => write!(f, "handshake: {e}"),
+            Self::Request(e) => write!(f, "request refused: {e}"),
+            Self::Response(e) => write!(f, "response rejected: {e}"),
+            Self::Config(e) => write!(f, "configuration: {e}"),
             Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
             Self::Closed => f.write_str("the connection is closed"),
         }
@@ -538,7 +647,9 @@ impl std::error::Error for Error {
         match self {
             Self::Io(e) => Some(e),
             Self::Protocol(e) => Some(e),
-            Self::Handshake(e) => Some(e),
+            Self::Request(e) => Some(e),
+            Self::Response(e) => Some(e),
+            Self::Config(e) => Some(e),
             Self::Closed | Self::Refused(_) => None,
         }
     }
@@ -556,9 +667,21 @@ impl From<WsError> for Error {
     }
 }
 
-impl From<HandshakeError> for Error {
-    fn from(e: HandshakeError) -> Self {
-        Self::Handshake(e)
+impl From<RequestRefusal> for Error {
+    fn from(e: RequestRefusal) -> Self {
+        Self::Request(e)
+    }
+}
+
+impl From<ResponseRejected> for Error {
+    fn from(e: ResponseRejected) -> Self {
+        Self::Response(e)
+    }
+}
+
+impl From<ConfigError> for Error {
+    fn from(e: ConfigError) -> Self {
+        Self::Config(e)
     }
 }
 
@@ -616,10 +739,10 @@ mod tests {
             "close reason over 123 bytes"
         );
         assert!(
-            HandshakeError::NotSwitching(404)
+            ResponseRejected::NotSwitching(404)
                 .to_string()
                 .contains("404")
         );
-        assert_eq!(HandshakeError::UnsupportedVersion.status(), 426);
+        assert_eq!(RequestRefusal::UnsupportedVersion.status(), 426);
     }
 }

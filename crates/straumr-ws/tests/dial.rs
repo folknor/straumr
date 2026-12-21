@@ -19,7 +19,7 @@ use straumr_tls::{
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, HandshakeError, Message, Stage,
+    AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, Message, ResponseRejected, Stage,
     TlsPolicy, blocking, tokio as ws,
 };
 
@@ -317,8 +317,8 @@ fn test_interim_responses_precede_the_answer() {
         while s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_ok() {}
     });
     fails(&format!("ws://{addr}/"), &request(), &Dialer::new(), |e| {
-        let large = HandshakeError::HeadTooLarge;
-        assert!(matches!(e, DialError::Handshake(e) if *e == large), "{e:?}");
+        let large = ResponseRejected::HeadTooLarge;
+        assert!(matches!(e, DialError::Response(e) if *e == large), "{e:?}");
     });
 }
 
@@ -329,9 +329,9 @@ fn test_bad_switch_and_broken_streams() {
           Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
     );
     fails(&format!("ws://{wrong}/"), &request(), &Dialer::new(), |e| {
-        let mismatch = HandshakeError::AcceptMismatch;
+        let mismatch = ResponseRejected::AcceptMismatch;
         assert!(
-            matches!(e, DialError::Handshake(e) if *e == mismatch),
+            matches!(e, DialError::Response(e) if *e == mismatch),
             "{e:?}"
         );
     });
@@ -527,7 +527,11 @@ fn test_invalid_requests_dial_nothing() {
         (good, plain.with_protocols(&["a b"])),
     ] {
         fails(url, &request, &dialer, |e| {
-            assert!(matches!(e, DialError::Invalid(_)), "{url} {e:?}");
+            if url == good {
+                assert!(matches!(e, DialError::Config(_)), "{url} {e:?}");
+            } else {
+                assert!(matches!(e, DialError::Url(_)), "{url} {e:?}");
+            }
         });
     }
     assert!(asked.lock().unwrap().is_empty());

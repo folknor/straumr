@@ -613,7 +613,7 @@ impl Item<'_> {
             }
             Self::Message(Message::Ping(b) | Message::Pong(b)) => control(b.as_ref().len()),
             Self::Message(Message::Close(frame)) => {
-                control(frame.as_ref().map_or(0, |(_, reason)| 2 + reason.len()))
+                control(frame.as_ref().map_or(0, |frame| 2 + frame.reason.len()))
             }
         }
     }
@@ -673,7 +673,7 @@ async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> io::R
 ///
 /// # Errors
 ///
-/// [`Error::Io`]; [`Error::Handshake`] after the refusal was written.
+/// [`Error::Io`]; [`Error::Request`] after attempting to write the refusal.
 ///
 /// # Examples
 ///
@@ -738,7 +738,7 @@ where
                         straumr_diagnostics::Event::WsRefusalWriteFailed { kind: error.kind() }
                     );
                 }
-                return Err(Error::Handshake(refused));
+                return Err(Error::Request(refused));
             }
         }
     }
@@ -750,7 +750,8 @@ where
 ///
 /// # Errors
 ///
-/// [`Error::Io`], [`Error::Handshake`].
+/// [`Error::Io`], [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
+/// [`Error::Protocol`] if the random source fails.
 ///
 /// # Examples
 ///

@@ -16,7 +16,7 @@ use std::{
 
 use crate::{
     conn::Connection,
-    error::HandshakeError,
+    error::{ConfigError, HeadReadError, RequestRefusal},
     grammar::{HostPort, Origin, is_token, trim_ows},
     handshake::{AcceptKey, HeadReader, ServerHandshake, check_extra},
     keepalive::Keepalive,
@@ -46,7 +46,7 @@ use crate::{
 /// let same = OriginPolicy::same_origin();
 /// assert!(same.permits(Some("https://chat.example.com"), "chat.example.com"));
 /// assert!(!same.permits(Some("https://evil.example"), "chat.example.com"));
-/// # Ok::<(), straumr_ws::HandshakeError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,25 +151,25 @@ impl OriginPolicy {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::InvalidRequest`] for an entry that is not such an
+    /// [`ConfigError::InvalidOrigin`] for an entry that is not such an
     /// origin; nothing is built.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{HandshakeError, OriginPolicy};
+    /// use straumr_ws::{ConfigError, OriginPolicy};
     ///
     /// assert!(OriginPolicy::allow(&["https://a.example", "http://[::1]:8080"]).is_ok());
     /// for bad in ["https://a.example/", "a.example", "null", "ftp://a.example", "https://u@a.example"] {
-    ///     assert_eq!(OriginPolicy::allow(&[bad]), Err(HandshakeError::InvalidRequest), "{bad}");
+    ///     assert_eq!(OriginPolicy::allow(&[bad]), Err(ConfigError::InvalidOrigin), "{bad}");
     /// }
     /// ```
-    pub fn allow(origins: &[&str]) -> Result<Self, HandshakeError> {
+    pub fn allow(origins: &[&str]) -> Result<Self, ConfigError> {
         // budget: caller
         let mut list = Vec::with_capacity(origins.len());
         for entry in origins {
             if web_origin(entry.as_bytes()).is_none() || entry.trim() != *entry {
-                return Err(HandshakeError::InvalidRequest);
+                return Err(ConfigError::InvalidOrigin);
             }
             list.push(entry.to_string());
         }
@@ -268,7 +268,7 @@ impl OriginPolicy {
 ///     .require_protocol()
 ///     .with_limits(Limits::new().with_max_message(1 << 20));
 /// assert_eq!(policy.limits().max_message(), 1 << 20);
-/// # Ok::<(), straumr_ws::HandshakeError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -321,13 +321,13 @@ impl<'a> Decision<'a> {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::InvalidExtraHeader`] for a bad extra header.
+    /// [`ConfigError::InvalidExtraHeader`] for a bad extra header.
     /// Nothing is written then.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{HandshakeError, ServerHandshake};
+    /// use straumr_ws::{ConfigError, ServerHandshake};
     ///
     /// let h = ServerHandshake::from_request("GET", "/", [
     ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
@@ -338,14 +338,14 @@ impl<'a> Decision<'a> {
     /// decision.write_response_with(&[("x-served-by", b"edge-1")], &mut out)?;
     /// assert!(out.ends_with(b"x-served-by: edge-1\r\n\r\n"));
     /// let bad = decision.write_response_with(&[("Upgrade", b"h2c")], &mut out);
-    /// assert_eq!(bad, Err(HandshakeError::InvalidExtraHeader));
-    /// # Ok::<(), HandshakeError>(())
+    /// assert_eq!(bad, Err(ConfigError::InvalidExtraHeader));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn write_response_with(
         &self,
         extra: &[(&str, &[u8])],
         out: &mut Vec<u8>,
-    ) -> Result<(), HandshakeError> {
+    ) -> Result<(), ConfigError> {
         for (name, value) in extra {
             check_extra(name, value)?;
         }
@@ -367,7 +367,8 @@ impl<'a> Decision<'a> {
     /// The `101` response's header fields as `(name, value)` pairs, for an
     /// HTTP server that writes the status line itself: `upgrade`, `connection`,
     /// `sec-websocket-accept`, and `sec-websocket-protocol` when one is
-    /// selected.
+    /// selected. For straumr-server use [`AcceptPolicy::upgrade`], which
+    /// leaves both hop-by-hop fields to the HTTP writer.
     ///
     /// # Examples
     ///
@@ -387,7 +388,7 @@ impl<'a> Decision<'a> {
     ///     ("sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
     ///     ("sec-websocket-protocol", b"chat"),
     /// ]);
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn response_fields(&self) -> ResponseFields<'a> {
@@ -417,7 +418,7 @@ impl<'a> Decision<'a> {
     /// decision.write_response(&mut out);
     /// assert_eq!(out, b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
     ///     connection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
         // budget: max_head: fixed lines, the accept value, and one protocol from the request
@@ -496,19 +497,19 @@ impl AcceptPolicy {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::InvalidProtocol`] for an entry that is not a token.
+    /// [`ConfigError::InvalidProtocol`] for an entry that is not a token.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{AcceptPolicy, HandshakeError};
+    /// use straumr_ws::{AcceptPolicy, ConfigError};
     ///
     /// assert!(AcceptPolicy::new().with_protocols(&["chat"]).is_ok());
-    /// assert_eq!(AcceptPolicy::new().with_protocols(&["a b"]), Err(HandshakeError::InvalidProtocol));
+    /// assert_eq!(AcceptPolicy::new().with_protocols(&["a b"]), Err(ConfigError::InvalidProtocol));
     /// ```
-    pub fn with_protocols(mut self, preference: &[&str]) -> Result<Self, HandshakeError> {
+    pub fn with_protocols(mut self, preference: &[&str]) -> Result<Self, ConfigError> {
         if preference.iter().any(|p| !is_token(p.as_bytes())) {
-            return Err(HandshakeError::InvalidProtocol);
+            return Err(ConfigError::InvalidProtocol);
         }
         // budget: caller
         self.protocols = preference.iter().map(ToString::to_string).collect();
@@ -516,7 +517,7 @@ impl AcceptPolicy {
     }
 
     /// Refuses a client that offers none of this server's subprotocols
-    /// ([`HandshakeError::ProtocolRequired`]), instead of accepting it with
+    /// ([`RequestRefusal::ProtocolRequired`]), instead of accepting it with
     /// no subprotocol.
     ///
     /// # Examples
@@ -567,28 +568,28 @@ impl AcceptPolicy {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::InvalidRequest`] for an entry that is not an
+    /// [`ConfigError::InvalidHost`] for an entry that is not an
     /// authority (userinfo, an empty or invalid port, a path).
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{AcceptPolicy, HandshakeError};
+    /// use straumr_ws::{AcceptPolicy, ConfigError};
     ///
     /// let p = AcceptPolicy::new().with_hosts(&["chat.example.com", "[::1]:8080"])?;
     /// assert_eq!(p.hosts().count(), 2);
     /// for bad in ["u@chat.example", "chat.example:", "chat.example:65536", "chat.example/x", ""] {
-    ///     assert_eq!(AcceptPolicy::new().with_hosts(&[bad]), Err(HandshakeError::InvalidRequest));
+    ///     assert_eq!(AcceptPolicy::new().with_hosts(&[bad]), Err(ConfigError::InvalidHost));
     /// }
-    /// # Ok::<(), HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn with_hosts(mut self, hosts: &[&str]) -> Result<Self, HandshakeError> {
+    pub fn with_hosts(mut self, hosts: &[&str]) -> Result<Self, ConfigError> {
         // budget: caller
         let mut list = Vec::with_capacity(hosts.len());
         for entry in hosts {
             match HostPort::parse(entry.as_bytes()) {
                 Some(hp) if !hp.empty_port => list.push(entry.to_string()),
-                _ => return Err(HandshakeError::InvalidRequest),
+                _ => return Err(ConfigError::InvalidHost),
             }
         }
         self.hosts = list;
@@ -605,7 +606,7 @@ impl AcceptPolicy {
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{AcceptPolicy, HandshakeError, ServerHandshake};
+    /// use straumr_ws::{AcceptPolicy, RequestRefusal, ServerHandshake};
     ///
     /// let h = ServerHandshake::from_request("GET", "/", [
     ///     ("Host", &b"chat.example"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
@@ -614,8 +615,8 @@ impl AcceptPolicy {
     /// ])?;
     /// assert!(AcceptPolicy::new().check(&h).is_ok()); // scheme not compared
     /// let wss = AcceptPolicy::new().with_secure(true);
-    /// assert_eq!(wss.check(&h), Err(HandshakeError::OriginRefused)); // an http page
-    /// # Ok::<(), HandshakeError>(())
+    /// assert_eq!(wss.check(&h), Err(RequestRefusal::OriginRefused)); // an http page
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn with_secure(mut self, secure: bool) -> Self {
@@ -711,13 +712,13 @@ impl AcceptPolicy {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::OriginRefused`] (answer 403),
-    /// [`HandshakeError::ProtocolRequired`] (answer 400).
+    /// [`RequestRefusal::HostRefused`] or [`RequestRefusal::OriginRefused`] (answer 403),
+    /// [`RequestRefusal::ProtocolRequired`] (answer 400).
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{AcceptPolicy, HandshakeError, ServerHandshake};
+    /// use straumr_ws::{AcceptPolicy, RequestRefusal, ServerHandshake};
     ///
     /// let h = ServerHandshake::from_request("GET", "/", [
     ///     ("Host", &b"chat.example"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
@@ -728,25 +729,25 @@ impl AcceptPolicy {
     /// assert_eq!(policy.check(&h)?.protocol(), Some("v2"));
     ///
     /// let strict = AcceptPolicy::new().with_protocols(&["v3"])?.require_protocol();
-    /// assert_eq!(strict.check(&h), Err(HandshakeError::ProtocolRequired));
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// assert_eq!(strict.check(&h), Err(RequestRefusal::ProtocolRequired));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn check<'h>(
         &self,
         handshake: &'h ServerHandshake,
-    ) -> Result<Decision<'h>, HandshakeError> {
+    ) -> Result<Decision<'h>, RequestRefusal> {
         if !self.host_allowed(handshake.host()) {
-            return Err(HandshakeError::HostRefused);
+            return Err(RequestRefusal::HostRefused);
         }
         if !self
             .origins
             .permits_on_transport(handshake.origin(), handshake.host(), self.secure)
         {
-            return Err(HandshakeError::OriginRefused);
+            return Err(RequestRefusal::OriginRefused);
         }
         let protocol = handshake.select_protocol(self.protocols.iter().map(String::as_str));
         if protocol.is_none() && self.require_protocol {
-            return Err(HandshakeError::ProtocolRequired);
+            return Err(RequestRefusal::ProtocolRequired);
         }
         Ok(Decision {
             accept: handshake.accept_key(),
@@ -763,12 +764,12 @@ impl ServerHandshake {
     /// # Errors
     ///
     /// As [`AcceptPolicy::check`]; nothing is written. Answer with
-    /// [`HandshakeError::write_response`].
+    /// [`RequestRefusal::write_response`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{AcceptPolicy, HandshakeError, ServerHandshake};
+    /// use straumr_ws::{AcceptPolicy, RequestRefusal, ServerHandshake};
     ///
     /// let request = b"GET / HTTP/1.1\r\nHost: a.example\r\nUpgrade: websocket\r\n\
     ///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -776,16 +777,16 @@ impl ServerHandshake {
     /// let (h, _) = ServerHandshake::from_head(request)?.expect("complete");
     /// let mut out = Vec::new();
     /// let refused = h.accept(&AcceptPolicy::new(), &mut out).unwrap_err();
-    /// assert_eq!(refused, HandshakeError::OriginRefused);
+    /// assert_eq!(refused, RequestRefusal::OriginRefused);
     /// refused.write_response(&mut out);
     /// assert!(out.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
-    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn accept(
         &self,
         policy: &AcceptPolicy,
         out: &mut Vec<u8>,
-    ) -> Result<Connection, HandshakeError> {
+    ) -> Result<Connection, RequestRefusal> {
         let decision = policy.check(self)?;
         decision.write_response(out);
         Ok(policy.connection())
@@ -795,12 +796,12 @@ impl ServerHandshake {
 /// Appends a complete refusal response: `HTTP/1.1 <status> <reason>`,
 /// `content-length: 0`, `connection: close`, and `retry-after` when given.
 /// For refusals a server decides itself: 403 by policy, 429 for a rate
-/// limit, 503 when shedding load. (A [`HandshakeError`] writes its own
-/// with [`HandshakeError::write_response`].)
+/// limit, 503 when shedding load. (A [`RequestRefusal`] writes its own
+/// with [`RequestRefusal::write_response`].)
 ///
 /// # Errors
 ///
-/// [`HandshakeError::InvalidStatus`] for a status outside 400 to 599;
+/// [`ConfigError::InvalidStatus`] for a status outside 400 to 599;
 /// nothing is written.
 ///
 /// # Examples
@@ -811,15 +812,15 @@ impl ServerHandshake {
 /// assert_eq!(out, b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\
 ///     connection: close\r\nretry-after: 30\r\n\r\n");
 /// assert!(straumr_ws::write_refusal(200, None, &mut out).is_err());
-/// # Ok::<(), straumr_ws::HandshakeError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn write_refusal(
     status: u16,
     retry_after_seconds: Option<u32>,
     out: &mut Vec<u8>,
-) -> Result<(), HandshakeError> {
+) -> Result<(), ConfigError> {
     if !(400..=599).contains(&status) {
-        return Err(HandshakeError::InvalidStatus);
+        return Err(ConfigError::InvalidStatus);
     }
     // budget: fixed: the status line and optional retry delay.
     write_refusal_head(status, out);
@@ -865,9 +866,9 @@ pub struct Accepted {
 ///
 /// # Errors
 ///
-/// Every [`HandshakeError`] of [`ServerHandshake::from_head`], plus
-/// [`HandshakeError::OriginRefused`]. Answer with
-/// [`HandshakeError::write_response`] and close the transport.
+/// Every [`RequestRefusal`] of [`ServerHandshake::from_head`], plus
+/// [`RequestRefusal::OriginRefused`]. Answer with
+/// [`RequestRefusal::write_response`] and close the transport.
 ///
 /// # Examples
 ///
@@ -889,8 +890,8 @@ pub struct Accepted {
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, HandshakeError> {
-    Acceptor::new().accept(bytes)
+pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
+    Acceptor::new().read_growing(bytes)
 }
 
 /// The resumable form of [`accept`], for a head read in pieces: each byte
@@ -918,11 +919,11 @@ pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, HandshakeError> {
 ///     }
 /// }
 /// assert!(accepted.expect("complete").response.starts_with(b"HTTP/1.1 101 "));
-/// # Ok::<(), straumr_ws::HandshakeError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct Acceptor {
-    reader: HeadReader,
+    reader: HeadReader<RequestRefusal>,
     policy: AcceptPolicy,
 }
 
@@ -953,8 +954,8 @@ impl Acceptor {
     pub(crate) fn reply(
         &mut self,
         bytes: &[u8],
-    ) -> Result<Option<Accepted>, (HandshakeError, Vec<u8>)> {
-        self.accept(bytes).map_err(|error| {
+    ) -> Result<Option<Accepted>, (RequestRefusal, Vec<u8>)> {
+        self.read_growing(bytes).map_err(|error| {
             let mut response = Vec::new();
             error.write_response(&mut response);
             (error, response)
@@ -965,14 +966,31 @@ impl Acceptor {
     ///
     /// # Errors
     ///
-    /// As [`accept`]; [`HandshakeError::BufferShrank`] when `bytes` is
+    /// As [`accept`]; [`HeadReadError::BufferShrank`] when `bytes` is
     /// shorter than on the previous call.
     ///
     /// # Examples
     ///
     /// See [`Acceptor`].
-    pub fn accept(&mut self, bytes: &[u8]) -> Result<Option<Accepted>, HandshakeError> {
-        let Some((handshake, head_len)) = self.reader.server(bytes)? else {
+    pub fn accept(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<Accepted>, HeadReadError<RequestRefusal>> {
+        let parsed = self.reader.server(bytes)?;
+        self.finish(bytes, parsed).map_err(HeadReadError::Rejected)
+    }
+
+    fn read_growing(&mut self, bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
+        let parsed = self.reader.read_server(bytes)?;
+        self.finish(bytes, parsed)
+    }
+
+    fn finish(
+        &self,
+        bytes: &[u8],
+        parsed: Option<(ServerHandshake, usize)>,
+    ) -> Result<Option<Accepted>, RequestRefusal> {
+        let Some((handshake, head_len)) = parsed else {
             return Ok(None);
         };
         // budget: max_head: the 101 response (`write_response`)
@@ -1116,11 +1134,11 @@ mod tests {
         ] {
             assert_eq!(
                 p.check(&handshake(bad, None)),
-                Err(HandshakeError::HostRefused),
+                Err(RequestRefusal::HostRefused),
                 "{bad}"
             );
         }
-        assert_eq!(HandshakeError::HostRefused.status(), 403);
+        assert_eq!(RequestRefusal::HostRefused.status(), 403);
         // With the endpoint's scheme known, a port-less entry means its default.
         let tls = p.clone().with_secure(true);
         assert!(tls.check(&handshake("chat.example:443", None)).is_ok());
@@ -1138,7 +1156,7 @@ mod tests {
         );
         assert_eq!(
             wss.check(&handshake("a.example", Some("http://a.example"))),
-            Err(HandshakeError::OriginRefused)
+            Err(RequestRefusal::OriginRefused)
         );
         let ws = AcceptPolicy::new().with_secure(false);
         assert!(
@@ -1161,7 +1179,7 @@ mod tests {
         );
         assert_eq!(
             policy.check(&handshake("a.example", Some("https://a.example"))),
-            Err(HandshakeError::OriginRefused)
+            Err(RequestRefusal::OriginRefused)
         );
     }
 
@@ -1174,11 +1192,11 @@ mod tests {
         write_refusal(499, None, &mut out).unwrap();
         assert!(out.starts_with(b"HTTP/1.1 499 Client Error\r\n"));
         for error in [
-            HandshakeError::MissingUpgrade,
-            HandshakeError::OriginRefused,
-            HandshakeError::UnsupportedVersion,
-            HandshakeError::HeadTooLarge,
-            HandshakeError::RandomUnavailable,
+            RequestRefusal::MissingUpgrade,
+            RequestRefusal::OriginRefused,
+            RequestRefusal::UnsupportedVersion,
+            RequestRefusal::HeadTooLarge,
+            RequestRefusal::InvalidKey,
         ] {
             let mut out = Vec::new();
             error.write_response(&mut out);
@@ -1190,7 +1208,7 @@ mod tests {
             let mut out = Vec::new();
             assert_eq!(
                 write_refusal(bad, None, &mut out),
-                Err(HandshakeError::InvalidStatus)
+                Err(ConfigError::InvalidStatus)
             );
             assert!(out.is_empty());
         }
@@ -1200,7 +1218,7 @@ mod tests {
     fn test_origin_allow_entry_with_whitespace_refused() {
         assert_eq!(
             OriginPolicy::allow(&[" https://a.example"]),
-            Err(HandshakeError::InvalidRequest)
+            Err(ConfigError::InvalidOrigin)
         );
     }
 }

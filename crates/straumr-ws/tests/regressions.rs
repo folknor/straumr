@@ -6,8 +6,8 @@ mod common;
 use common::{Ev, client_frame, drive};
 use core::time::Duration;
 use straumr_ws::{
-    ClientHandshake, CloseCode, Connection, Event, HandshakeError, HeadReader, Keepalive, Limits,
-    Millis, ServerHandshake, State, Tick, WsError, frame::apply_mask,
+    ClientHandshake, CloseCode, Connection, Event, HeadReader, Keepalive, Limits, Millis,
+    RequestRefusal, ServerHandshake, State, Tick, WsError, frame::apply_mask,
 };
 
 #[test]
@@ -319,7 +319,7 @@ fn test_server_target_origin_form_only() {
         let head = request(target, "");
         assert_eq!(
             ServerHandshake::from_head(&head).err(),
-            Some(HandshakeError::MalformedHead),
+            Some(RequestRefusal::MalformedHead),
             "{target}"
         );
     }
@@ -359,12 +359,16 @@ fn test_head_reader_error_sticky_until_reset() {
     let bad = request("http://evil.example/", "");
     assert_eq!(
         reader.server(&bad).err(),
-        Some(HandshakeError::MalformedHead)
+        Some(straumr_ws::HeadReadError::Rejected(
+            RequestRefusal::MalformedHead
+        ))
     );
     let good = request("/chat", "");
     assert_eq!(
         reader.server(&good).err(),
-        Some(HandshakeError::MalformedHead)
+        Some(straumr_ws::HeadReadError::Rejected(
+            RequestRefusal::MalformedHead
+        ))
     );
     reader.reset();
     assert!(reader.server(&good).unwrap().is_some());
@@ -487,7 +491,7 @@ fn test_idle_timeout_at_largest_time() {
 /// `websocket` (RFC 6455 section 4.1).
 #[test]
 fn test_client_upgrade_must_be_websocket_alone() {
-    use straumr_ws::{ClientHandshake, HandshakeError};
+    use straumr_ws::{ClientHandshake, ResponseRejected};
     let client = ClientHandshake::with_nonce(*b"the sample nonce");
     let fields = |upgrade: &'static [u8]| {
         [
@@ -502,6 +506,6 @@ fn test_client_upgrade_must_be_websocket_alone() {
     );
     assert_eq!(
         client.verify(101, fields(b"websocket, h2c")),
-        Err(HandshakeError::MissingUpgrade)
+        Err(ResponseRejected::MissingUpgrade)
     );
 }

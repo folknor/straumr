@@ -1,7 +1,7 @@
 //! `ws:` and `wss:` URLs (RFC 6455 section 3).
 
 use crate::{
-    error::HandshakeError,
+    error::UrlError,
     grammar::{Host, HostPort},
     head::is_visible,
 };
@@ -28,7 +28,7 @@ use crate::{
 /// let local = WsUrl::parse("ws://[::1]:9222")?;
 /// assert_eq!((local.host(), local.port()), ("::1", 9222));
 /// assert_eq!((local.authority(), local.target()), ("[::1]:9222", "/"));
-/// # Ok::<(), straumr_ws::HandshakeError>(())
+/// # Ok::<(), straumr_ws::UrlError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WsUrl {
@@ -51,8 +51,8 @@ impl WsUrl {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::InvalidScheme`] for an unsupported scheme and
-    /// [`HandshakeError::InvalidUrl`] for other malformed URLs.
+    /// [`UrlError::InvalidScheme`] for an unsupported scheme and
+    /// [`UrlError::InvalidUrl`] for other malformed URLs.
     ///
     /// # Examples
     ///
@@ -65,18 +65,18 @@ impl WsUrl {
     /// ```
     ///
     /// ```
-    /// use straumr_ws::{HandshakeError, WsUrl};
-    /// assert_eq!(WsUrl::parse("http://a/"), Err(HandshakeError::InvalidScheme));
+    /// use straumr_ws::{UrlError, WsUrl};
+    /// assert_eq!(WsUrl::parse("http://a/"), Err(UrlError::InvalidScheme));
     /// ```
-    pub fn parse(url: &str) -> Result<Self, HandshakeError> {
+    pub fn parse(url: &str) -> Result<Self, UrlError> {
         if let Some((scheme, _)) = url.split_once("://")
             && crate::grammar::is_token(scheme.as_bytes())
             && !scheme.eq_ignore_ascii_case("ws")
             && !scheme.eq_ignore_ascii_case("wss")
         {
-            return Err(HandshakeError::InvalidScheme);
+            return Err(UrlError::InvalidScheme);
         }
-        Self::read(url).ok_or(HandshakeError::InvalidUrl)
+        Self::read(url).ok_or(UrlError::InvalidUrl)
     }
 
     fn read(url: &str) -> Option<Self> {
@@ -181,9 +181,9 @@ impl WsUrl {
 }
 
 impl std::str::FromStr for WsUrl {
-    type Err = HandshakeError;
+    type Err = UrlError;
 
-    fn from_str(url: &str) -> Result<Self, HandshakeError> {
+    fn from_str(url: &str) -> Result<Self, UrlError> {
         Self::parse(url)
     }
 }
@@ -251,11 +251,7 @@ mod tests {
             "ws://a/%zz",
             "ws://a/%4",
         ] {
-            assert_eq!(
-                WsUrl::parse(bad),
-                Err(HandshakeError::InvalidUrl),
-                "{bad:?}"
-            );
+            assert_eq!(WsUrl::parse(bad), Err(UrlError::InvalidUrl), "{bad:?}");
         }
     }
 }

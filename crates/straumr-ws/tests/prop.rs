@@ -533,7 +533,7 @@ proptest! {
             }
         }
         let got = got.unwrap();
-        prop_assert_eq!(got, straumr_ws::ServerHandshake::from_head(&wire[..end]));
+        prop_assert_eq!(got, straumr_ws::ServerHandshake::from_head(&wire[..end]).map_err(straumr_ws::HeadReadError::Rejected));
     }
 
     #[test]

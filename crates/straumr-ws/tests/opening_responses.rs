@@ -108,7 +108,7 @@ async fn test_tokio_opening_deadline() {
 
 #[test]
 fn test_opening_response_budget_is_cumulative() {
-    use straumr_ws::{HandshakeError, HeadReader, ServerHandshake};
+    use straumr_ws::{HeadReadError, HeadReader, ResponseRejected, ServerHandshake};
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     let mut reader = HeadReader::new();
     let ordinary = [INTERIM, SWITCH].concat();
@@ -132,7 +132,7 @@ fn test_opening_response_budget_is_cumulative() {
     large.extend_from_slice(SWITCH);
     assert_eq!(
         reader.client(&handshake, &large),
-        Err(HandshakeError::HeadTooLarge)
+        Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge))
     );
 }
 
@@ -168,7 +168,7 @@ fn test_tcp_opening_restores_timeouts_after_refusal() {
                 blocking::accept_tcp_until(stream, &straumr_ws::AcceptPolicy::new(), deadline)
                     .err()
                     .unwrap();
-            assert!(matches!(error, Error::Handshake(_)));
+            assert!(matches!(error, Error::Request(_)));
         } else {
             let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
             let error = blocking::connect_tcp_until(stream, "localhost", "/", &handshake, deadline)

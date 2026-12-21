@@ -15,7 +15,8 @@ use std::{
 use common::{client_frame, close_payload, server_frame};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
-    ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message, WsError, WsUrl,
+    ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message, OwnedCloseFrame,
+    WsError, WsUrl,
     blocking::{self, WebSocket},
 };
 
@@ -114,7 +115,10 @@ fn test_blocking_every_cut_of_a_transcript() {
                     Message::text("κόσμε"),
                     Message::Ping(ControlPayload::new(b"ping").unwrap()),
                     Message::Binary(vec![1, 2, 3, 4]),
-                    Message::Close(Some((CloseCode::NORMAL, "bye".into()))),
+                    Message::Close(Some(OwnedCloseFrame {
+                        code: CloseCode::NORMAL,
+                        reason: "bye".into()
+                    })),
                 ],
                 "cut {cut}"
             );

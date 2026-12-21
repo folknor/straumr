@@ -22,8 +22,8 @@ use common::{client_frame, close_payload, raw, server_frame};
 use futures_util::{SinkExt, StreamExt, stream};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, HandshakeError, Keepalive, Limits,
-    Message, PreparedMessage, WsError,
+    AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message,
+    OwnedCloseFrame, PreparedMessage, RequestRefusal, WsError,
     tokio::{self as ws, RecvHalf, SendHalf, WebSocket},
 };
 use tokio::{
@@ -41,7 +41,10 @@ fn client(stream: DuplexStream) -> WebSocket<DuplexStream> {
 }
 
 fn normal() -> Message {
-    Message::Close(Some((CloseCode::NORMAL, String::new())))
+    Message::Close(Some(OwnedCloseFrame {
+        code: CloseCode::NORMAL,
+        reason: String::new(),
+    }))
 }
 
 async fn next<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocket<S>) -> Message {
@@ -108,7 +111,10 @@ async fn test_async_tcp_echo_and_close_both_roles() {
         control,
         [
             Message::Ping(ControlPayload::new(b"p").unwrap()),
-            Message::Close(Some((CloseCode::NORMAL, "done".into())))
+            Message::Close(Some(OwnedCloseFrame {
+                code: CloseCode::NORMAL,
+                reason: "done".into()
+            }))
         ]
     );
 }
@@ -122,7 +128,7 @@ async fn test_async_refusals_reach_both_ends() {
     let (s, c) = tokio::join!(ws::accept(a), ws::connect_with(b, "a.example", "/", &hs));
     assert!(matches!(
         s.unwrap_err(),
-        Error::Handshake(HandshakeError::OriginRefused)
+        Error::Request(RequestRefusal::OriginRefused)
     ));
     assert!(matches!(
         c.unwrap_err(),
@@ -167,7 +173,10 @@ fn transcript(frame: Frame) -> (Vec<u8>, Vec<Message>) {
         Message::Pong(ControlPayload::default()),
         Message::Binary(vec![1, 2, 3, 4]),
         Message::Text("a".repeat(200)),
-        Message::Close(Some((CloseCode::NORMAL, "bye".into()))),
+        Message::Close(Some(OwnedCloseFrame {
+            code: CloseCode::NORMAL,
+            reason: "bye".into(),
+        })),
     ];
     (wire, messages)
 }
@@ -1025,7 +1034,10 @@ async fn test_async_failed_send_does_not_hide_the_peers_close() {
     assert_eq!(next(&mut ws).await, Message::text("last words"));
     assert_eq!(
         next(&mut ws).await,
-        Message::Close(Some((CloseCode::POLICY_VIOLATION, "no".into())))
+        Message::Close(Some(OwnedCloseFrame {
+            code: CloseCode::POLICY_VIOLATION,
+            reason: "no".into()
+        }))
     );
     assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
     assert!(ws.recv().await.is_none());
@@ -1418,7 +1430,10 @@ async fn test_async_finish_lets_the_close_survive_unread_input() {
     });
     assert_eq!(
         recv.recv().await.unwrap().unwrap(),
-        Message::Close(Some((CloseCode::MESSAGE_TOO_BIG, String::new())))
+        Message::Close(Some(OwnedCloseFrame {
+            code: CloseCode::MESSAGE_TOO_BIG,
+            reason: String::new()
+        }))
     );
     sending.abort();
     drop(sending.await);

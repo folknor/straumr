@@ -10,16 +10,14 @@ use std::{
     time::Duration,
 };
 
-use straumr_ws::{
-    ClientHandshake, CloseCode, Connection, Event, HandshakeError, ServerHandshake, WsError,
-};
+use straumr_ws::{ClientHandshake, CloseCode, Connection, Event, ServerHandshake, WsError};
 
 /// Reads until `parse` reports a complete head (`Ok(Some)`) or refuses it;
 /// returns its result and the bytes that arrived after the head.
-fn read_head<T>(
+fn read_head<T, E>(
     stream: &mut TcpStream,
-    parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>, HandshakeError>,
-) -> Result<(T, Vec<u8>), HandshakeError> {
+    parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>, E>,
+) -> Result<(T, Vec<u8>), E> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -151,9 +149,9 @@ fn connect(
         .unwrap();
     stream.write_all(&request).unwrap();
     let (selected, rest) = read_head(&mut stream, |buf| {
-        Ok(handshake
-            .verify_head(buf)?
-            .map(|(v, n)| (v.protocol.map(str::to_string), n)))
+        handshake
+            .verify_head(buf)
+            .map(|result| result.map(|(v, n)| (v.protocol.map(str::to_string), n)))
     })
     .unwrap();
     let mut conn = Connection::client();
