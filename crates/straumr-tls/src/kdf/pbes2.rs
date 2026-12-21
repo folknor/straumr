@@ -92,7 +92,7 @@ impl Pbes2Params {
     /// The PBKDF2 iteration count of [`Pbes2Params::default`] (the OWASP
     /// recommendation for PBKDF2-HMAC-SHA256).
     pub const DEFAULT_ITERATIONS: u32 = 600_000;
-    /// The largest `salt_len` [`encrypt`] accepts; a longer salt buys nothing
+    /// The largest PBKDF2 salt length accepted; a longer salt buys nothing
     /// and only grows the envelope.
     pub const MAX_SALT_LEN: usize = 1024;
 }
@@ -109,11 +109,12 @@ impl Default for Pbes2Params {
     }
 }
 
-/// What [`decrypt_with_limits`] accepts from an envelope it opens. The
-/// iteration count and the cipher are chosen by whoever wrote the envelope,
-/// so they are the caller's policy, not the format's.
+/// PBKDF2 parameter limits for writing and reading envelopes, and the
+/// cipher policy for reading them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Pbes2Limits {
+    /// The smallest PBKDF2 salt length accepted, in bytes. Empty salts are always rejected.
+    pub min_salt_len: usize,
     /// The smallest PBKDF2 iteration count accepted.
     pub min_iterations: u32,
     /// The largest PBKDF2 iteration count accepted. The count is
@@ -126,15 +127,40 @@ pub struct Pbes2Limits {
 }
 
 impl Pbes2Limits {
-    /// The limits of [`decrypt`]: a floor that rejects fixture-style counts
+    /// The limits of [`encrypt`] and [`decrypt`]: an eight-byte salt floor,
+    /// an iteration floor that rejects fixture-style counts
     /// and OpenSSL's historical default of 2048, a ceiling an order of
     /// magnitude above [`Pbes2Params::DEFAULT_ITERATIONS`], and CBC allowed
     /// for interoperability.
     pub const DEFAULT: Self = Self {
+        min_salt_len: 8,
         min_iterations: 10_000,
         max_iterations: 10_000_000,
         allow_cbc: true,
     };
+
+    fn validate_salt_len(&self, salt_len: usize) -> Result<(), Error> {
+        if salt_len < self.min_salt_len.max(1) {
+            return Err(Error::WeakKdfParameters);
+        }
+        if salt_len > Pbes2Params::MAX_SALT_LEN {
+            return Err(Error::ExcessiveKdfParameters);
+        }
+        Ok(())
+    }
+
+    fn validate_iterations(&self, iterations: u32) -> Result<(), Error> {
+        let min = self.min_iterations.max(1);
+        let max = self.max_iterations;
+        if !(min..=max).contains(&iterations) {
+            return Err(Error::IterationsOutOfRange {
+                iterations,
+                min,
+                max,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for Pbes2Limits {
@@ -157,14 +183,11 @@ pub enum Error {
     /// derived key was somehow wrong. Returned as one variant to avoid a
     /// padding oracle.
     Decryption,
-    /// KDF parameters below the floor we accept. On decrypt: an empty
-    /// PBKDF2 salt. On [`encrypt`]: a `salt_len` under 8 bytes (RFC 8018
-    /// §A.2), or a zero iteration count.
+    /// The PBKDF2 salt is shorter than the minimum accepted.
     WeakKdfParameters,
-    /// On [`encrypt`]: a `salt_len` above [`Pbes2Params::MAX_SALT_LEN`].
+    /// The PBKDF2 salt exceeds [`Pbes2Params::MAX_SALT_LEN`].
     ExcessiveKdfParameters,
-    /// On decrypt: the envelope's PBKDF2 iteration count lies outside the
-    /// [`Pbes2Limits`] in force.
+    /// The PBKDF2 iteration count lies outside the accepted range.
     IterationsOutOfRange {
         /// The count the envelope carries.
         iterations: u32,
@@ -222,32 +245,22 @@ const PEM_LABEL: &str = "ENCRYPTED PRIVATE KEY";
 /// Encrypts `pkcs8_der` with `password`. Generates random salt + IV.
 /// Returns the DER-encoded `EncryptedPrivateKeyInfo`.
 ///
-/// Returns [`Error::WeakKdfParameters`] when `params.salt_len < 8` (RFC 8018
-/// §A.2) or the PBKDF2 iteration count is zero, and
-/// [`Error::ExcessiveKdfParameters`] when `params.salt_len` exceeds
-/// [`Pbes2Params::MAX_SALT_LEN`]. No randomness is drawn and no key is
-/// derived on error. The iteration count is otherwise the caller's choice:
-/// it is not held to [`Pbes2Limits`].
+/// Applies [`Pbes2Limits::DEFAULT`] to the PBKDF2 parameters before
+/// drawing randomness or deriving a key.
 pub fn encrypt(
     pkcs8_der: &[u8],
     password: &[u8],
     params: &Pbes2Params,
     rng: &mut impl RngCore,
 ) -> Result<Vec<u8>, Error> {
-    if params.salt_len < 8 {
-        return Err(Error::WeakKdfParameters);
-    }
-    if params.salt_len > Pbes2Params::MAX_SALT_LEN {
-        return Err(Error::ExcessiveKdfParameters);
-    }
+    let limits = Pbes2Limits::DEFAULT;
+    limits.validate_salt_len(params.salt_len)?;
     let iterations = match params.kdf {
         KdfChoice::Pbkdf2HmacSha256 { iterations } | KdfChoice::Pbkdf2HmacSha512 { iterations } => {
             iterations
         }
     };
-    if iterations == 0 {
-        return Err(Error::WeakKdfParameters);
-    }
+    limits.validate_iterations(iterations)?;
 
     // 1. Salt.
     let mut salt = alloc::vec![0u8; params.salt_len];
@@ -305,12 +318,9 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, E
 }
 
 /// Decrypts the encrypted-PKCS#8 envelope with `password`, accepting only
-/// what `limits` allows. An iteration count outside
-/// `limits.min_iterations..=limits.max_iterations` is
-/// [`Error::IterationsOutOfRange`], carrying the observed count; a CBC
-/// envelope under `allow_cbc: false` is [`Error::UnsupportedAlgorithm`]; an
-/// empty PBKDF2 salt is [`Error::WeakKdfParameters`]. All of these are
-/// checked before any key is derived.
+/// what `limits` allows. The salt length, iteration count and CBC policy
+/// are checked before deriving a key. Empty salts and zero iterations are
+/// always rejected, as are salts above [`Pbes2Params::MAX_SALT_LEN`].
 pub fn decrypt_with_limits(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
@@ -435,28 +445,11 @@ fn parse_kdf_algid(
     let mut p = kdf_seq.read_sequence().map_err(|_| Error::BadEncoding)?;
     kdf_seq.finish().map_err(|_| Error::BadEncoding)?;
 
-    let salt = p
-        .read_octet_string()
-        .map_err(|_| Error::BadEncoding)?
-        .to_vec();
-    // An empty salt makes the derived key a pure function of the password, so
-    // one precomputed table breaks every file encrypted with this envelope.
-    // RFC 8018 §4.1 requires a salt; reject its absence like any other
-    // below-floor KDF parameter. (Only emptiness is rejected: real-world
-    // envelopes use 8- or 16-byte salts, and `encrypt` requires ≥ 8, but a
-    // short-yet-present salt is left to interoperate.)
-    if salt.is_empty() {
-        return Err(Error::WeakKdfParameters);
-    }
+    let salt = p.read_octet_string().map_err(|_| Error::BadEncoding)?;
+    limits.validate_salt_len(salt.len())?;
     let iter_bytes = p.read_integer_bytes().map_err(|_| Error::BadEncoding)?;
     let iterations = iteration_count_to_u32(iter_bytes)?;
-    if !(limits.min_iterations..=limits.max_iterations).contains(&iterations) {
-        return Err(Error::IterationsOutOfRange {
-            iterations,
-            min: limits.min_iterations,
-            max: limits.max_iterations,
-        });
-    }
+    limits.validate_iterations(iterations)?;
 
     // Optional keyLength: skip if present (we always derive 32 bytes for
     // AES-256). If declared, sanity-check it.
@@ -494,7 +487,7 @@ fn parse_kdf_algid(
     };
 
     p.finish().map_err(|_| Error::BadEncoding)?;
-    Ok((prf_kdf, salt))
+    Ok((prf_kdf, salt.to_vec()))
 }
 
 /// Decodes the cipher `AlgorithmIdentifier`, returning the cipher choice
@@ -683,7 +676,7 @@ mod tests {
     }
 
     /// `encrypt` refuses a short salt and a zero iteration count as
-    /// `WeakKdfParameters` and never touches the RNG when it does.
+    /// `WeakKdfParameters` or `IterationsOutOfRange` and leaves the RNG untouched.
     #[test]
     fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
         let inner = synthetic_pkcs8();
@@ -696,16 +689,22 @@ mod tests {
             encrypt(&inner, b"pass", &short_salt, &mut rng),
             Err(Error::WeakKdfParameters)
         );
-        let zero_iter = Pbes2Params {
-            kdf: KdfChoice::Pbkdf2HmacSha512 { iterations: 0 },
-            ..Pbes2Params::default()
-        };
-        assert_eq!(
-            encrypt(&inner, b"pass", &zero_iter, &mut rng),
-            Err(Error::WeakKdfParameters)
-        );
-        // Both rejected calls left the RNG stream untouched: the same seed
-        // now yields the same blob as a fresh generator.
+        let limits = Pbes2Limits::DEFAULT;
+        for iterations in [0, limits.min_iterations - 1, limits.max_iterations + 1] {
+            let params = Pbes2Params {
+                kdf: KdfChoice::Pbkdf2HmacSha512 { iterations },
+                ..Pbes2Params::default()
+            };
+            assert_eq!(
+                encrypt(&inner, b"pass", &params, &mut rng),
+                Err(Error::IterationsOutOfRange {
+                    iterations,
+                    min: limits.min_iterations,
+                    max: limits.max_iterations,
+                })
+            );
+        }
+        // The rejected calls left the RNG stream untouched.
         let params = Pbes2Params {
             kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
             ..Pbes2Params::default()
@@ -905,7 +904,7 @@ mod tests {
     /// table for every such file - so it must be rejected outright, with a
     /// well-formed 16-byte salt otherwise identical envelope accepted.
     #[test]
-    fn reject_empty_pbkdf2_salt() {
+    fn enforce_pbkdf2_salt_limits() {
         let build = |salt: &[u8]| {
             let prf = encode_sequence(
                 &[oid_tlv(OID_HMAC_WITH_SHA256), crate::der::encode_null()].concat(),
@@ -928,8 +927,22 @@ mod tests {
             encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat())
         };
         assert_eq!(decrypt(&build(&[]), b"x"), Err(Error::WeakKdfParameters));
-        // With a salt the parameters pass, and the (garbage) ciphertext then
-        // fails the decryption check instead.
+        assert_eq!(
+            decrypt(&build(&[0; 7]), b"x"),
+            Err(Error::WeakKdfParameters)
+        );
+        assert_eq!(
+            decrypt(&build(&[0; Pbes2Params::MAX_SALT_LEN + 1]), b"x"),
+            Err(Error::ExcessiveKdfParameters)
+        );
+        let legacy = Pbes2Limits {
+            min_salt_len: 7,
+            ..Pbes2Limits::DEFAULT
+        };
+        assert_eq!(
+            decrypt_with_limits(&build(&[0; 7]), b"x", &legacy),
+            Err(Error::Decryption)
+        );
         assert_eq!(decrypt(&build(&[7u8; 16]), b"x"), Err(Error::Decryption));
     }
 
