@@ -493,28 +493,57 @@ fn driver_resume_rejects_unverified_responses() {
 
 #[test]
 fn driver_manual_redirect_and_cross_origin_secrets() {
-    for policy in [
-        Redirect::Manual,
-        Redirect::Follow(std::num::NonZeroUsize::new(5).unwrap()),
+    let cap = std::num::NonZeroUsize::new(5).unwrap();
+    for (policy, location, refusal) in [
+        (Redirect::Manual, "http://other.invalid/", None),
+        (
+            Redirect::Follow(cap),
+            "http://other.invalid/",
+            Some(RedirectRefusal::CrossOriginBody),
+        ),
+        (
+            Redirect::SameOrigin(cap),
+            "http://other.invalid/",
+            Some(RedirectRefusal::CrossOrigin),
+        ),
+        (
+            Redirect::Follow(cap),
+            "/next",
+            Some(RedirectRefusal::UnreplayableBody),
+        ),
+        (Redirect::Follow(cap), "", None),
     ] {
-        let (url, t) = server(|mut s| {
+        let (url, t) = server(move |mut s| {
             head(&mut s);
             let mut buf = [0; 6];
             s.read_exact(&mut buf).unwrap();
-            s.write_all(b"HTTP/1.1 307 Redirect\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
+            assert_eq!(&buf, b"secret");
+            let location = if location.is_empty() {
+                String::new()
+            } else {
+                format!("Location: {location}\r\n")
+            };
+            write!(
+                s,
+                "HTTP/1.1 307 Redirect\r\n{location}Content-Length: 4\r\n\r\nstay"
+            )
+            .unwrap();
         });
         let c = BlockingClient::new(Config {
             redirects: policy,
             ..setup()
         });
+        let body = if refusal == Some(RedirectRefusal::UnreplayableBody) {
+            Body::stream(futures_lite::io::Cursor::new(b"secret"), Some(6))
+        } else {
+            Body::bytes(b"secret")
+        };
         let r = c
-            .send(
-                Request::new(Method::POST, &url)
-                    .unwrap()
-                    .body(Body::bytes(b"secret")),
-            )
+            .send(Request::new(Method::POST, &url).unwrap().body(body))
             .unwrap();
         assert_eq!(r.status, 307);
+        assert_eq!(r.redirect_refused, refusal);
+        assert_eq!(r.text().unwrap(), "stay");
         t.join().unwrap();
     }
 }

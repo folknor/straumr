@@ -23,6 +23,21 @@ pub enum Redirect {
     SameOrigin(NonZeroUsize),
     Follow(NonZeroUsize),
 }
+/// Why automatic redirect handling returned the redirect response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectRefusal {
+    /// The destination has a different origin and the policy is same-origin only.
+    CrossOrigin,
+    /// Following to a different origin would forward the request body.
+    CrossOriginBody,
+    /// Following requires replaying a body that can only be sent once.
+    UnreplayableBody,
+}
+
+fn can_forward_cross_origin(value: &HeaderValue) -> bool {
+    !value.is_sensitive()
+}
+
 /// Allowed URL schemes for requests and redirect destinations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SchemePolicy {
@@ -493,7 +508,7 @@ impl Client {
                 None
             };
             if let Some(agent) = &cfg.user_agent
-                && (!left_origin || !agent.is_sensitive())
+                && (!left_origin || can_forward_cross_origin(agent))
             {
                 req.headers.entry(USER_AGENT).or_insert(agent.clone());
             }
@@ -558,6 +573,7 @@ impl Client {
             } else {
                 None
             };
+            let mut redirect_refused = None;
             if let Some(location) = target {
                 let new = url
                     .join(location.to_str().map_err(|_| Error::Redirect)?)
@@ -565,9 +581,13 @@ impl Client {
                 let cross = new.origin() != url.origin();
                 let rewrite = status == 303 && method != Method::HEAD
                     || matches!(status, 301 | 302) && method == Method::POST;
-                let allowed =
-                    !cross || !matches!(redirects, Redirect::SameOrigin(_)) && (empty || rewrite);
-                if allowed && (rewrite || retry.is_some()) {
+                if cross && matches!(redirects, Redirect::SameOrigin(_)) {
+                    redirect_refused = Some(RedirectRefusal::CrossOrigin);
+                } else if cross && !empty && !rewrite {
+                    redirect_refused = Some(RedirectRefusal::CrossOriginBody);
+                } else if !rewrite && retry.is_none() {
+                    redirect_refused = Some(RedirectRefusal::UnreplayableBody);
+                } else {
                     let cap = match redirects {
                         Redirect::Follow(n) | Redirect::SameOrigin(n) => n.get(),
                         Redirect::Manual => 0,
@@ -585,7 +605,7 @@ impl Client {
                         let mut clean = HeaderMap::new();
                         for k in [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT] {
                             if let Some(v) = headers.get(&k)
-                                && !v.is_sensitive()
+                                && can_forward_cross_origin(v)
                             {
                                 clean.insert(k, v.clone());
                             }
@@ -633,15 +653,19 @@ impl Client {
             } else {
                 reader
             };
-            return Ok(Response::new(
-                head,
+            return Ok(Response {
+                status: head.status,
                 url,
-                reader,
-                crate::clock::Deadline::new(end, &cfg.clock, self.driver),
-                limit,
+                protocol: head.protocol,
+                headers: head.headers,
+                redirect_refused,
+                upload_complete: head.upload_complete,
+                reader: Some(reader),
+                deadline: crate::clock::Deadline::new(end, &cfg.clock, self.driver),
+                left: limit,
                 expected,
-                cfg.limits.buffered_body,
-            ));
+                buffered_body: cfg.limits.buffered_body,
+            });
         }
     }
 }
@@ -651,6 +675,8 @@ pub struct Response {
     pub url: Url,
     pub protocol: Protocol,
     pub headers: HeaderMap,
+    /// The reason automatic redirect handling stopped at this response, if refused.
+    pub redirect_refused: Option<RedirectRefusal>,
     upload_complete: Arc<std::sync::atomic::AtomicBool>,
     reader: Option<Reader>,
     deadline: crate::clock::Deadline,
@@ -663,33 +689,12 @@ impl std::fmt::Debug for Response {
         f.debug_struct("Response")
             .field("status", &self.status)
             .field("protocol", &self.protocol)
+            .field("redirect_refused", &self.redirect_refused)
             .field("headers", &crate::request::DebugHeaders(&self.headers))
             .finish_non_exhaustive()
     }
 }
 impl Response {
-    fn new(
-        head: session::Head,
-        url: Url,
-        reader: Reader,
-        deadline: crate::clock::Deadline,
-        left: u64,
-        expected: Option<u64>,
-        buffered_body: u64,
-    ) -> Self {
-        Self {
-            status: head.status,
-            url,
-            protocol: head.protocol,
-            headers: head.headers,
-            upload_complete: head.upload_complete,
-            reader: Some(reader),
-            deadline,
-            buffered_body,
-            left,
-            expected,
-        }
-    }
     /// Whether the transport has accepted the request body. A successful
     /// response can arrive earlier. This does not prove remote persistence.
     pub fn upload_complete(&self) -> bool {
