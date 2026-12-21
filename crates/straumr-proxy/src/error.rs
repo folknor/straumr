@@ -1,4 +1,5 @@
 use std::{fmt, io};
+use straumr_http::h1::HttpError;
 
 /// Why a lookup or a connection failed. A message never quotes a URL, a
 /// credential, a script or anything a proxy sent. A source is the error of
@@ -13,13 +14,15 @@ use std::{fmt, io};
 pub enum Error {
     /// A setting, a target or a credential that cannot be used.
     Invalid(InvalidInput),
+    /// The CONNECT authority or a field cannot be written.
+    InvalidConnect(HttpError),
     Unsupported(UnsupportedFeature),
     /// Resolving or reaching the origin failed before sending a request.
     OriginDial(io::Error),
     /// Resolving or reaching the configured proxy failed.
     ProxyDial(io::Error),
     /// A named environment setting could not be read as a proxy.
-    InvalidEnvironment(ProxyVariable),
+    InvalidEnvironment(crate::ProxyVariable),
     /// A system settings source supplied an unusable proxy setting.
     InvalidSystemSettings(crate::Origin),
     /// A system settings helper failed to provide readable settings.
@@ -90,6 +93,7 @@ impl Error {
             | Self::Io(_) => true,
             Self::ProxyTls { certificate, .. } => !certificate,
             Self::Invalid(_)
+            | Self::InvalidConnect(_)
             | Self::Unsupported(_)
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_)
@@ -172,7 +176,6 @@ reasons! {
         ProxyPort => "proxy port",
         ProxyHost => "proxy host",
         ProxyScheme => "proxy scheme",
-        ProxyHeader => "proxy header",
         BasicCredentials => "Basic credentials",
         SocksCredentials => "SOCKS credentials",
         DigestCredentials => "Digest credentials",
@@ -231,6 +234,7 @@ pub enum ProxyViolation {
     /// protocol.
     ReplyTooLong,
     Http(HttpViolation),
+    HttpResponse(HttpError),
     Socks(SocksViolation),
     Ntlm(NtlmViolation),
 }
@@ -238,6 +242,7 @@ impl fmt::Display for ProxyViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReplyTooLong => f.write_str("reply too long"),
+            Self::HttpResponse(why) => why.fmt(f),
             Self::Http(why) => why.fmt(f),
             Self::Socks(why) => why.fmt(f),
             Self::Ntlm(why) => why.fmt(f),
@@ -248,12 +253,7 @@ impl fmt::Display for ProxyViolation {
 reasons! {
     /// An HTTP proxy's reply to CONNECT, or its login exchange.
     HttpViolation {
-        MalformedHead => "malformed response head",
-        HeadTooLong => "response head too long",
-        MalformedChunked => "malformed chunked reply",
-        MalformedTrailers => "malformed chunk trailers",
         MalformedResponse => "malformed proxy response",
-        IncompleteResponse => "incomplete proxy response",
         UnaskedUpgrade => "upgrade that was not asked for",
         TooManyLoginRequests => "login took too many requests",
         ClosedDuringLogin => "connection closed during the login",
@@ -289,7 +289,8 @@ reasons! {
 reasons! {
     /// Handshake states that should be impossible.
     Invariant {
-        UnknownChunkEvent => "unknown chunk event",
+        HttpEvent => "unexpected HTTP client event",
+        HttpInput => "HTTP client did not accept the requested input",
     }
 }
 
@@ -389,31 +390,6 @@ impl fmt::Display for SettingsProgramFailure {
     }
 }
 
-/// Environment variable used to select a proxy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ProxyVariable {
-    Http,
-    Https,
-    All,
-}
-
-impl ProxyVariable {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Http => "HTTP_PROXY",
-            Self::Https => "HTTPS_PROXY",
-            Self::All => "ALL_PROXY",
-        }
-    }
-}
-
-impl fmt::Display for ProxyVariable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {
@@ -429,6 +405,7 @@ impl fmt::Display for Error {
             Self::InvalidSystemSettings(origin) => {
                 write!(f, "invalid system proxy settings ({origin:?})")
             }
+            Self::InvalidConnect(why) => write!(f, "invalid CONNECT request: {why}"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::OriginDial(_) => f.write_str("connection to the origin failed"),
@@ -466,6 +443,12 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::InvalidConnect(error) | Self::Protocol(ProxyViolation::HttpResponse(error)) => {
+                Some(error)
+            }
+            Self::Protocol(ProxyViolation::Http(HttpViolation::UnaskedUpgrade)) => {
+                Some(&HttpError::UnexpectedUpgrade)
+            }
             Self::SystemRead(error) => Some(error.as_ref()),
             Self::Entropy(error) => Some(error),
             Self::PacLookup { cause, .. } => Some(cause),
@@ -508,6 +491,7 @@ impl From<Error> for io::Error {
             Error::Timeout => io::ErrorKind::TimedOut,
             Error::Closed => io::ErrorKind::UnexpectedEof,
             Error::Invalid(_)
+            | Error::InvalidConnect(_)
             | Error::InvalidEnvironment(_)
             | Error::InvalidSystemSettings(_)
             | Error::Misuse(_) => io::ErrorKind::InvalidInput,
@@ -532,5 +516,46 @@ impl From<Error> for io::Error {
             | Error::PacLookup { .. } => io::ErrorKind::Other,
         };
         io::Error::new(kind, e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reachability_for_route_selection_and_pac_fetches() {
+        let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
+        for (error, unreachable) in [
+            (Error::OriginDial(broken()), true),
+            (Error::ProxyDial(broken()), true),
+            (Error::Io(broken()), true),
+            (Error::Timeout, true),
+            (Error::Closed, true),
+            (
+                Error::ProxyTls {
+                    source: broken(),
+                    certificate: false,
+                },
+                true,
+            ),
+            (
+                Error::ProxyTls {
+                    source: broken(),
+                    certificate: true,
+                },
+                false,
+            ),
+            (Error::OriginTls(broken()), false),
+            (Error::AuthenticationRequired, false),
+            (Error::AuthenticationRejected, false),
+            (Error::Refused { status: 502 }, false),
+            (Error::Socks(3), false),
+            (Error::Protocol(ProxyViolation::ReplyTooLong), false),
+            (Error::InvalidConnect(HttpError::ReservedHeader), false),
+            (Error::InvalidEnvironment(crate::ProxyVariable::Http), false),
+        ] {
+            assert_eq!(error.unreachable(), unreachable, "{error:?}");
+        }
     }
 }

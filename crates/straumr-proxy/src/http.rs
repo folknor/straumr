@@ -140,6 +140,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::Entropy(_) => ErrorKind::RandomUnavailable,
         Error::Timeout => ErrorKind::ConnectTimeout,
         Error::Invalid(_)
+        | Error::InvalidConnect(_)
         | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)
         | Error::Unsupported(_)

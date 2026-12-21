@@ -50,3 +50,61 @@ impl LoginVerdict {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_success_after_disclosure_proves_a_login() {
+        use LoginVerdict::*;
+        let empty = Challenges::default();
+        let basic = Challenges::new([&b"Basic realm=test"[..]]);
+        let digest = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth"[..]]);
+        let both = Challenges::new([&b"Basic, Digest realm=r, nonce=n, qop=auth"[..]]);
+        for (status, sent, offers, expected) in [
+            (200, Sent::Anonymous, &empty, Unknown),
+            (200, Sent::Credentials, &empty, Accepted),
+            (299, Sent::Credentials, &empty, Accepted),
+            (300, Sent::Credentials, &empty, Unknown),
+            (403, Sent::Credentials, &empty, Unknown),
+            (407, Sent::Anonymous, &basic, Unknown),
+            (407, Sent::Credentials, &basic, Refused),
+            (407, Sent::Credentials, &both, Refused),
+            (407, Sent::Credentials, &empty, Refused),
+            (502, Sent::Credentials, &empty, Unknown),
+        ] {
+            let verdict = LoginVerdict::judge(status, sent, offers);
+            assert_eq!(
+                std::mem::discriminant(&verdict),
+                std::mem::discriminant(&expected),
+                "{status}"
+            );
+        }
+        let Retry(first) = LoginVerdict::judge(407, Sent::Credentials, &digest) else {
+            panic!("Digest alone can replace preemptive Basic");
+        };
+        let stale = Challenges::new([&b"Digest realm=r, nonce=n2, qop=auth, stale=true"[..]]);
+        let Retry(second) = LoginVerdict::judge(407, Sent::Digest(&first), &stale) else {
+            panic!("allow one stale nonce renewal");
+        };
+        for (status, offers, expected) in [
+            (403, &empty, Unknown),
+            (407, &stale, Refused),
+            (502, &empty, Unknown),
+            (204, &empty, Accepted),
+        ] {
+            let verdict = LoginVerdict::judge(status, Sent::Digest(&second), offers);
+            assert_eq!(
+                std::mem::discriminant(&verdict),
+                std::mem::discriminant(&expected),
+                "{status}"
+            );
+            assert_eq!(second.proven(), status == 204);
+        }
+        assert!(matches!(
+            LoginVerdict::judge(407, Sent::Digest(&second), &digest),
+            Retry(_)
+        ));
+    }
+}

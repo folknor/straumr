@@ -30,7 +30,7 @@ pub enum Step<'a> {
 }
 
 /// Bounds on what a proxy may send, apart from any time limit.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Limits {
     response: HttpLimits,
     total: NonZeroUsize,
@@ -49,13 +49,18 @@ impl Limits {
             .ok_or(Error::Invalid(crate::InvalidInput::TotalLimit))?;
         let legs = NonZeroUsize::new(login_requests)
             .ok_or(Error::Invalid(crate::InvalidInput::LoginLimit))?;
-        // The wire-byte cap already bounds how many fields fit in a head.
-        // Keep the independent field-count ceiling.
-        let response = HttpLimits::new()
+        // Keep the field-count ceiling and the independent chunk and
+        // trailer budgets for 407 bodies when raising the head budget.
+        let body = HttpLimits::new();
+        let response = body
             .try_with_max_start_line(head_bytes)
             .and_then(|limits| limits.try_with_max_header_bytes(head_bytes))
             .and_then(|limits| limits.try_with_max_field_line(head_bytes))
             .and_then(|limits| limits.try_with_max_headers(65_536))
+            .and_then(|l| l.try_with_max_chunk_line(body.max_chunk_line()))
+            .and_then(|l| l.try_with_max_chunk_extension_bytes(body.max_chunk_extension_bytes()))
+            .and_then(|l| l.try_with_max_trailer_bytes(body.max_trailer_bytes()))
+            .and_then(|l| l.try_with_max_trailer_fields(body.max_trailer_fields()))
             .map_err(|_| Error::Invalid(crate::InvalidInput::HeadLimit))?
             .with_max_body(total.get() as u64);
         Ok(Self {
@@ -229,7 +234,7 @@ impl Handshake {
         }
         self.left -= bytes.len();
         match &mut self.protocol {
-            Protocol::Connect(h) => h.receive(bytes, self.left),
+            Protocol::Connect(h) => h.receive(bytes),
             Protocol::Socks4(h) => h.receive(bytes),
             Protocol::Socks5(h) => h.receive(bytes),
         }

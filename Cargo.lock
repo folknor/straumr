@@ -1548,6 +1548,7 @@ dependencies = [
  "proptest",
  "straumr-diagnostics",
  "straumr-http",
+ "straumr-http-core",
  "straumr-test-support",
  "straumr-tls",
  "tokio",

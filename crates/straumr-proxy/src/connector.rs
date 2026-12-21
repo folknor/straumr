@@ -481,7 +481,7 @@ impl ProxyConnector {
             let mut handshake = Handshake::selected(
                 proxy,
                 target,
-                self.limits.clone(),
+                self.limits,
                 provider.clone(),
                 Arc::clone(&self.entropy),
                 permit.as_ref().and_then(Permit::session),
@@ -798,7 +798,7 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         Error::Socks(code) => Cause::SocksRefusal(*code),
         Error::Closed => Cause::Closed,
         Error::Protocol(_) => Cause::Protocol,
-        Error::Invalid(_) => Cause::Invalid,
+        Error::Invalid(_) | Error::InvalidConnect(_) => Cause::Invalid,
         Error::Unsupported(_) => Cause::Unsupported,
         Error::LoginCapacity => Cause::LoginCapacity,
         Error::Entropy(_) => Cause::Entropy,

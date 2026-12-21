@@ -22,7 +22,7 @@ impl Attempt {
         entropy: &dyn EntropySource,
     ) -> Result<(Self, Option<http::HeaderValue>)> {
         if proxy.has_custom_authorization() {
-            return Ok((Self::Custom, None));
+            return Ok((Self::Custom, proxy.authorization.clone()));
         }
         if provider.is_some() {
             return Ok((Self::Anonymous(provider), None));

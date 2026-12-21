@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub(crate) use attempt::Attempt;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use challenge::Challenges;
+pub(crate) use credentials::ConfiguredLogins;
 pub use credentials::Credentials;
 pub(crate) use digest::Session;
 pub use ntlm::Ntlm;

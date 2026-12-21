@@ -36,20 +36,12 @@ impl Mode {
         if self != Self::Forward
             || proxy.scheme.is_socks()
             || provider.is_some()
-            || proxy
-                .headers
-                .iter()
-                .any(|(name, _)| name != http::header::PROXY_AUTHORIZATION)
+            || !proxy.connect_headers.is_empty()
         {
             return Ok(None);
         }
-        if proxy.headers.len() > 1 {
-            return Err(Error::Invalid(
-                crate::InvalidInput::DuplicateProxyAuthorization,
-            ));
-        }
         let permit = routes.admit(proxy).await?;
-        let authorization = if let Some((_, header)) = proxy.headers.first() {
+        let authorization = if let Some(header) = &proxy.authorization {
             Authorization::Header(header.clone())
         } else if let Some((session, login)) = permit
             .as_ref()
@@ -167,10 +159,6 @@ mod tests {
             .clone()
             .with_header("Proxy-Authorization", "Other abc")
             .unwrap();
-        let duplicate = auth
-            .clone()
-            .with_header("Proxy-Authorization", "Other def")
-            .unwrap();
         block_on(async {
             for proxy in [custom, Proxy::parse("socks5h://p").unwrap()] {
                 assert!(
@@ -197,12 +185,6 @@ mod tests {
                         .is_none()
                 );
             }
-            assert!(matches!(
-                Mode::Forward.prepare(&routes, &duplicate, None).await,
-                Err(Error::Invalid(
-                    crate::InvalidInput::DuplicateProxyAuthorization
-                ))
-            ));
         });
     }
 

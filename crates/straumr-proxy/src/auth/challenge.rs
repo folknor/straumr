@@ -2,6 +2,7 @@
 use super::LoginScheme;
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use straumr_http::h1::grammar::{is_tchar, is_token, list_elements, trim_ows};
 
 #[derive(Default)]
 pub(crate) struct Challenges {
@@ -78,145 +79,111 @@ impl Challenge {
     }
 }
 
-fn tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-fn t68char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"-._~+/".contains(&b)
+fn token68(data: &[u8]) -> bool {
+    let end = data.iter().position(|&b| b == b'=').unwrap_or(data.len());
+    end > 0
+        && data[..end]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(b))
+        && data[end..].iter().all(|&b| b == b'=')
 }
 
-/// Every challenge in one field value, RFC 9110 section 11.6.1. None when
-/// the value does not follow the grammar.
+fn parameter(value: &[u8]) -> Option<(String, String)> {
+    let eq = value.iter().position(|&b| b == b'=')?;
+    let name = trim_ows(&value[..eq]);
+    if !is_token(name) {
+        return None;
+    }
+    let raw = trim_ows(&value[eq + 1..]);
+    let text = if let Some(quoted) = raw.strip_prefix(b"\"") {
+        let mut bytes = quoted.strip_suffix(b"\"")?.iter().copied();
+        let mut decoded = Vec::new();
+        while let Some(b) = bytes.next() {
+            decoded.push(match b {
+                b'"' => return None,
+                b'\\' => bytes.next()?,
+                b => b,
+            });
+        }
+        String::from_utf8(decoded).ok()?
+    } else if is_token(raw) {
+        std::str::from_utf8(raw).ok()?.to_owned()
+    } else {
+        return None;
+    };
+    Some((std::str::from_utf8(name).ok()?.to_ascii_lowercase(), text))
+}
+
+/// Parse one field atomically. Both CONNECT and forwarding use the HTTP
+/// list walker per field: flattening repeated fields would let a parameter
+/// attach to a challenge from a different (possibly malformed) field.
 pub(super) fn parse(value: &[u8]) -> Option<Vec<Challenge>> {
-    let mut at = 0;
-    let ows = |at: &mut usize| {
-        while value.get(*at).is_some_and(|b| matches!(b, b' ' | b'\t')) {
-            *at += 1;
-        }
-    };
-    let token = |at: &mut usize| {
-        let start = *at;
-        while value.get(*at).copied().is_some_and(tchar) {
-            *at += 1;
-        }
-        std::str::from_utf8(&value[start..*at])
-            .unwrap_or_default()
-            .to_owned()
-    };
-    // An auth-param starting here, which leaves `at` past it.
-    let param = |at: &mut usize| -> Option<Option<(String, String)>> {
-        let start = *at;
-        let name = token(at);
-        ows(at);
-        if name.is_empty() || value.get(*at) != Some(&b'=') {
-            *at = start;
-            return Some(None);
-        }
-        *at += 1;
-        ows(at);
-        let text = if value.get(*at) == Some(&b'"') {
-            *at += 1;
-            let mut text = Vec::new();
-            loop {
-                match *value.get(*at)? {
-                    b'"' => break,
-                    b'\\' => {
-                        *at += 1;
-                        text.push(*value.get(*at)?);
-                    }
-                    b => text.push(b),
-                }
-                *at += 1;
-            }
-            *at += 1;
-            String::from_utf8(text).ok()?
-        } else {
-            let v = token(at);
-            if v.is_empty() {
-                // Not a parameter: token68 padding.
-                *at = start;
-                return Some(None);
-            }
-            v
-        };
-        Some(Some((name.to_ascii_lowercase(), text)))
-    };
     let mut out: Vec<Challenge> = Vec::new();
-    'challenges: loop {
-        while value
-            .get(at)
-            .is_some_and(|b| matches!(b, b' ' | b'\t' | b','))
-        {
-            at += 1;
-        }
-        if at == value.len() {
-            return Some(out);
-        }
-        let scheme = token(&mut at);
-        if scheme.is_empty() {
+    for member in list_elements(value) {
+        let end = member
+            .iter()
+            .position(|&b| !is_tchar(b))
+            .unwrap_or(member.len());
+        if end == 0 {
             return None;
         }
+        let tail = &member[end..];
+        let rest = trim_ows(tail);
+        if rest.starts_with(b"=") {
+            // Only a challenge already using auth-param can be continued.
+            let previous = out.last_mut().filter(|c| !c.params.is_empty())?;
+            previous.params.push(parameter(member)?);
+            continue;
+        }
         let mut challenge = Challenge {
-            scheme: scheme.to_ascii_lowercase(),
+            scheme: std::str::from_utf8(&member[..end])
+                .ok()?
+                .to_ascii_lowercase(),
             token68: None,
             params: Vec::new(),
         };
-        let spaced = value.get(at) == Some(&b' ');
-        ows(&mut at);
-        if spaced && at < value.len() && value[at] != b',' {
-            match param(&mut at)? {
-                Some(first) => {
-                    challenge.params.push(first);
-                    // More parameters follow commas, until a new scheme.
-                    loop {
-                        let back = at;
-                        ows(&mut at);
-                        if value.get(at) != Some(&b',') {
-                            at = back;
-                            break;
-                        }
-                        while value
-                            .get(at)
-                            .is_some_and(|b| matches!(b, b' ' | b'\t' | b','))
-                        {
-                            at += 1;
-                        }
-                        match param(&mut at)? {
-                            Some(p) => challenge.params.push(p),
-                            None => {
-                                out.push(challenge);
-                                continue 'challenges;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    let start = at;
-                    while value.get(at).copied().is_some_and(t68char) {
-                        at += 1;
-                    }
-                    if at == start {
-                        return None;
-                    }
-                    while value.get(at) == Some(&b'=') {
-                        at += 1;
-                    }
-                    challenge.token68 =
-                        Some(String::from_utf8_lossy(&value[start..at]).into_owned());
-                }
+        if !rest.is_empty() {
+            if !tail.starts_with(b" ") {
+                return None;
             }
-        }
-        ows(&mut at);
-        if at < value.len() && value[at] != b',' {
-            return None;
+            if token68(rest) {
+                challenge.token68 = Some(std::str::from_utf8(rest).ok()?.to_owned());
+            } else {
+                challenge.params.push(parameter(rest)?);
+            }
         }
         out.push(challenge);
     }
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuations_belong_to_one_field_and_one_parameter_list() {
+        let valid = parse(br#", Digest realm = "a, b",, nonce = "x\",y", Basic, "#).unwrap();
+        assert_eq!(valid[0].param("realm"), Some("a, b"));
+        assert_eq!(valid[0].param("nonce"), Some("x\",y"));
+        assert_eq!(valid[1].scheme, "basic");
+        for invalid in [
+            "nonce=x",
+            "Basic, nonce=x",
+            "NTLM YQ==, nonce=x",
+            "Basic realm=x, nonce=",
+            "NTLM, Basic realm=\"x\"junk",
+            "Basic realm=\"unterminated\\\"",
+            "NTLM\tYQ==",
+        ] {
+            assert!(parse(invalid.as_bytes()).is_none(), "{invalid}");
+        }
+        let offers = Challenges::new([&b"Digest realm=r"[..], b"nonce=n, Basic"]);
+        assert!(offers.malformed);
+        assert_eq!(offers.list.len(), 1);
+        assert_eq!(offers.list[0].param("nonce"), None);
+        assert!(!offers.basic());
+    }
+
     #[test]
     fn challenge_grammar() {
         let list = parse(b"Negotiate, NTLM TlRMTVNTUAAC==, Basic realm=\"a, \\\"b\\\"\", Digest nonce=x,qop=auth").unwrap();

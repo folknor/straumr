@@ -28,9 +28,12 @@ The HTTP adapter defaults to CONNECT even for plain HTTP. For proxies that
 require absolute form, use `HttpConnector::new(proxies).forward_http()`.
 This sends one plain HTTP/1.1 request per connection to an HTTP(S) proxy.
 HTTPS origins, address overrides, HTTP/2, connection-bound authentication
-and extra CONNECT fields still use tunnels. A plain HTTP tunnel does not
-encrypt the origin traffic. Plain HTTP connections are pooled by path since
-PAC scripts can choose different routes within an origin.
+and extra CONNECT fields still use tunnels. `Proxy::with_header` rejects
+framing, hop-by-hop, `Host` and `Expect` fields. A single
+`Proxy-Authorization` overrides the built-in login for both CONNECT and
+forwarding. A plain HTTP tunnel does not encrypt the origin traffic. Plain
+HTTP connections are pooled by path since PAC scripts can choose different
+routes within an origin.
 
 The HTTP client's connect deadline bounds the complete route and TLS setup.
 A 407 from a forward proxy or CONNECT maps to `ProxyAuthenticationRequired`
@@ -140,8 +143,8 @@ counts as success on both CONNECT and forwarded requests, even if the proxy
 never checked them. Other final replies apart from 407 leave the password
 verdict unchanged.
 
-`ResolverBuilder::login` adds a login to each returned proxy route with that exact
-scheme, host and port.
+`ResolverBuilder::login` supplies a default for routes without credentials.
+The first entry matching the exact scheme, host and port wins.
 
 Negotiate and NTLM take a `LoginProvider`. `Sspi` is the one for Windows.
 `Ntlm` computes NTLMv2 in Rust on every platform, from the proxy's
@@ -161,4 +164,6 @@ The handshake itself is `Handshake`, which does no IO. `drive` runs it on a
 stream of your own. A caller driving it directly must send the current
 request before supplying reply bytes and respect the maximum in
 `Step::Receive`. A handshake error is terminal (`Step::Failed`). The total
-reply budget includes all login rounds and reconnects.
+reply budget includes all login rounds and reconnects. The HTTP/1 client
+limits each request to 16 interim responses whose combined size must fit
+the head budget.

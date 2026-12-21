@@ -21,7 +21,32 @@ mod wininet;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) use posix::{DesktopEnvironment, read as read_posix};
 
-pub use straumr_diagnostics::ProxySettingsOrigin as Origin;
+/// Where the selected proxy settings came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Origin {
+    Windows,
+    MacOs,
+    Gnome,
+    Mate,
+    Kde,
+    NetworkManager,
+    Application,
+}
+
+impl From<Origin> for straumr_diagnostics::ProxySettingsOrigin {
+    fn from(origin: Origin) -> Self {
+        match origin {
+            Origin::Windows => Self::Windows,
+            Origin::MacOs => Self::MacOs,
+            Origin::Gnome => Self::Gnome,
+            Origin::Mate => Self::Mate,
+            Origin::Kde => Self::Kde,
+            Origin::NetworkManager => Self::NetworkManager,
+            Origin::Application => Self::Application,
+        }
+    }
+}
 
 /// A PAC script named by the settings, tried after automatic discovery.
 #[derive(Clone, PartialEq, Eq)]

@@ -1,7 +1,8 @@
 //! Which routes a target takes.
 use crate::{
-    Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, ProxyVariable, Result,
-    Route, SystemSettings, Target,
+    Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, Result, Route,
+    SystemSettings, Target,
+    auth::ConfiguredLogins,
     pac::{Engine, Pac, Source},
     target::RouteSlot,
     tuning::Budget,
@@ -12,6 +13,31 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+/// Environment variable used to select a proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProxyVariable {
+    Http,
+    Https,
+    All,
+}
+
+impl ProxyVariable {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP_PROXY",
+            Self::Https => "HTTPS_PROXY",
+            Self::All => "ALL_PROXY",
+        }
+    }
+}
+
+impl fmt::Display for ProxyVariable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
 
 /// Explicit routing that replaces the environment and the system. The values
 /// have the syntax of `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
@@ -90,7 +116,7 @@ struct Inner {
     kind: Kind,
     engine: Engine,
     timeout: Duration,
-    logins: Vec<(crate::proxy::ProxyAddr, Option<crate::Credentials>)>,
+    logins: ConfiguredLogins,
 }
 
 /// Chooses routes. Clones share caches.
@@ -172,9 +198,15 @@ impl Resolver {
     /// This can run programs, fetch a script and resolve names. Keep it off
     /// an async executor. `ProxyConnector` does.
     pub fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
+        let mut routes = self.select(target)?;
+        self.0.logins.apply(&mut routes);
+        Ok(routes)
+    }
+
+    fn select(&self, target: &Target) -> Result<Vec<Route>> {
         let inner = &*self.0;
         let budget = Budget::new(Arc::clone(&inner.clock), inner.timeout);
-        let mut routes = match &inner.kind {
+        let routes = match &inner.kind {
             Kind::Fixed(routes) => routes.clone(),
             Kind::Table(table) => table.proxies.routes(&table.bypass, target, |slot| {
                 Error::InvalidEnvironment(variable(slot))
@@ -187,7 +219,7 @@ impl Resolver {
             Kind::System(system) => match self.settings_with_budget(&budget)? {
                 Some(s) => {
                     straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::ProxySystemSettingsSelected(s.origin)
+                        straumr_diagnostics::Event::ProxySystemSettingsSelected(s.origin.into())
                     );
                     inner.system(s, target, system.failure, budget)?
                 }
@@ -196,15 +228,6 @@ impl Resolver {
         };
         if routes.is_empty() {
             return Err(Error::Invalid(crate::InvalidInput::EmptyRouteList));
-        }
-        for route in &mut routes {
-            if let Route::Proxy(p) = route
-                && p.credentials.is_none()
-                && let Some((_, login)) =
-                    inner.logins.iter().find(|(address, _)| address.matches(p))
-            {
-                p.credentials.clone_from(login);
-            }
         }
         Ok(routes)
     }
@@ -329,7 +352,7 @@ struct Options {
     auto_logon: bool,
     #[cfg(feature = "pac")]
     pac_tuning: crate::PacTuning,
-    logins: Vec<(crate::proxy::ProxyAddr, Option<crate::Credentials>)>,
+    logins: ConfiguredLogins,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -339,7 +362,7 @@ impl Default for Options {
             auto_logon: false,
             #[cfg(feature = "pac")]
             pac_tuning: crate::PacTuning::default(),
-            logins: Vec::new(),
+            logins: ConfiguredLogins::default(),
         }
     }
 }
@@ -454,9 +477,7 @@ impl ResolverBuilder {
     /// The login for a discovered proxy that comes without one. It is used
     /// only where scheme, host and port are those of this proxy.
     pub fn login(mut self, proxy: Proxy) -> Self {
-        self.options
-            .logins
-            .push((proxy.address(), proxy.credentials));
+        self.options.logins.add(proxy);
         self
     }
     /// Nothing is read from the system until the first lookup.
@@ -779,10 +800,25 @@ mod tests {
         assert!(Resolver::explicit(&bad).is_err());
     }
     #[test]
-    fn manual_slots_select_by_target_and_only_unset_slots_fall_back() {
+    fn unreadable_environment_slot_identifies_the_selected_variable() {
         let env = Resolver::builder()
             .environment([("HTTP_PROXY", "bad:port"), ("ALL_PROXY", "fallback:81")])
             .build();
+        for scheme in ["http", "ws"] {
+            let target = Target::new(scheme, "a.x", 81).unwrap();
+            assert!(matches!(
+                env.lookup(&target),
+                Err(Error::InvalidEnvironment(ProxyVariable::Http))
+            ));
+        }
+        for scheme in ["https", "wss", "imap"] {
+            let target = Target::new(scheme, "a.x", 81).unwrap();
+            assert_eq!(show(env.lookup(&target)), "http://fallback:81");
+        }
+    }
+
+    #[test]
+    fn unreadable_system_slot_identifies_the_settings_source() {
         let mut settings = SystemSettings::new(Origin::Application);
         settings.proxies.http = ProxySlot::Unreadable;
         settings.proxies.fallback = ProxySlot::Set(Proxy::parse("fallback:81").unwrap());
@@ -790,22 +826,16 @@ mod tests {
             .environment([("", ""); 0])
             .settings(settings)
             .build();
-        for scheme in ["http", "ws", "https", "wss", "imap"] {
+        for scheme in ["http", "ws"] {
             let target = Target::new(scheme, "a.x", 81).unwrap();
-            if matches!(scheme, "http" | "ws") {
-                assert!(matches!(
-                    env.lookup(&target),
-                    Err(Error::InvalidEnvironment(ProxyVariable::Http))
-                ));
-                assert!(matches!(
-                    system.lookup(&target),
-                    Err(Error::InvalidSystemSettings(Origin::Application))
-                ));
-            } else {
-                for resolver in [&env, &system] {
-                    assert_eq!(show(resolver.lookup(&target)), "http://fallback:81");
-                }
-            }
+            assert!(matches!(
+                system.lookup(&target),
+                Err(Error::InvalidSystemSettings(Origin::Application))
+            ));
+        }
+        for scheme in ["https", "wss", "imap"] {
+            let target = Target::new(scheme, "a.x", 81).unwrap();
+            assert_eq!(show(system.lookup(&target)), "http://fallback:81");
         }
     }
 

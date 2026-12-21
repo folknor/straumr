@@ -767,3 +767,66 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
         }
     }
 }
+
+#[test]
+fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
+    use std::error::Error as _;
+    use straumr_http::h1::HttpError;
+
+    let proxy = Proxy::parse("p").unwrap();
+    let target = Target::parse("https://o.x/").unwrap();
+    let ok = "HTTP/1.1 200 OK\r\nX: abc\r\n\r\n";
+    let interim = "HTTP/1.1 103 X\r\n\r\n";
+    for (limit, reply, expected) in [
+        (ok.len(), format!("{interim}{ok}"), None),
+        (
+            ok.len() - 1,
+            ok.to_owned(),
+            Some(HttpError::HeadersTooLarge),
+        ),
+        (
+            ok.len(),
+            interim.repeat(2) + ok,
+            Some(HttpError::HeadersTooLarge),
+        ),
+        (
+            1024,
+            interim.repeat(17) + ok,
+            Some(HttpError::TooManyInterim),
+        ),
+    ] {
+        let mut io = Script::new(reply + "tunnel");
+        let mut handshake =
+            Handshake::with(&proxy, &target, Limits::new(limit, 2048, 1).unwrap(), None).unwrap();
+        let result = drive(&mut io, &mut handshake);
+        if let Some(why) = expected {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<HttpError>(),
+                Some(&why)
+            );
+            assert_eq!(handshake.step(), Step::Failed);
+        } else {
+            assert_eq!(result.unwrap(), Progress::Open);
+            assert_eq!(io.rest(), b"tunnel");
+        }
+    }
+}
+
+#[test]
+fn a_broken_challenge_body_prevents_the_next_request() {
+    use std::error::Error as _;
+    use straumr_http::h1::HttpError;
+
+    let (mut handshake, _) = ntlm("http://p");
+    let mut io = Script::new(
+        "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+    );
+    let error = drive(&mut io, &mut handshake).unwrap_err();
+    assert_eq!(
+        error.source().unwrap().downcast_ref::<HttpError>(),
+        Some(&HttpError::InvalidChunkSize)
+    );
+    assert_eq!(io.sent().matches("CONNECT ").count(), 1);
+    assert!(!io.sent().contains("Proxy-Authorization"));
+}

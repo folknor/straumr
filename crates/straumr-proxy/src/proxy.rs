@@ -125,7 +125,8 @@ pub struct Proxy {
     pub(crate) host: Host<String>,
     pub(crate) port: u16,
     pub(crate) credentials: Option<Credentials>,
-    pub(crate) headers: Vec<(http::HeaderName, http::HeaderValue)>,
+    pub(crate) connect_headers: Vec<(http::HeaderName, http::HeaderValue)>,
+    pub(crate) authorization: Option<http::HeaderValue>,
 }
 impl Proxy {
     pub(crate) fn address(&self) -> ProxyAddr {
@@ -141,7 +142,8 @@ impl Proxy {
             host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::ProxyHost))?,
             port,
             credentials: None,
-            headers: Vec::new(),
+            connect_headers: Vec::new(),
+            authorization: None,
         })
     }
     /// Reads `[scheme://][user[:password]@]host[:port]`. The scheme defaults
@@ -197,24 +199,37 @@ impl Proxy {
         self.credentials = Some(credentials);
         Ok(self)
     }
-    /// A header for the CONNECT request. It is never sent into the tunnel.
-    /// A `Proxy-Authorization` given here replaces Basic credentials.
+    /// Extra fields require CONNECT and are never sent into the tunnel.
+    /// A single `Proxy-Authorization` replaces the built-in login and can
+    /// also be used when forwarding. CONNECT owns the authority, framing,
+    /// connection options and expectation handling.
     pub fn with_header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
+        use http::header::{EXPECT, HOST, PROXY_AUTHORIZATION};
+        use straumr_http_core::{
+            HttpError,
+            fields::{is_h1_managed_field, validate_field},
+        };
+
+        let value = value.as_ref();
+        validate_field(name, value).map_err(Error::InvalidConnect)?;
         let name = http::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| Error::Invalid(crate::InvalidInput::ProxyHeader))?;
-        if [
-            http::header::HOST,
-            http::header::CONTENT_LENGTH,
-            http::header::TRANSFER_ENCODING,
-        ]
-        .contains(&name)
-        {
-            return Err(Error::Invalid(crate::InvalidInput::ProxyHeader));
+            .map_err(|_| Error::InvalidConnect(HttpError::InvalidHeaderName))?;
+        if name == HOST || name == EXPECT || is_h1_managed_field(name.as_str()) {
+            return Err(Error::InvalidConnect(HttpError::ReservedHeader));
         }
-        let mut value = http::HeaderValue::from_bytes(value.as_ref())
-            .map_err(|_| Error::Invalid(crate::InvalidInput::ProxyHeader))?;
+        let mut value = http::HeaderValue::from_bytes(value)
+            .map_err(|_| Error::InvalidConnect(HttpError::InvalidHeaderValue))?;
         value.set_sensitive(true);
-        self.headers.push((name, value));
+        if name == PROXY_AUTHORIZATION {
+            if self.authorization.is_some() {
+                return Err(Error::Invalid(
+                    crate::InvalidInput::DuplicateProxyAuthorization,
+                ));
+            }
+            self.authorization = Some(value);
+        } else {
+            self.connect_headers.push((name, value));
+        }
         Ok(self)
     }
     pub fn scheme(&self) -> Scheme {
@@ -228,11 +243,7 @@ impl Proxy {
         self.port
     }
     pub(crate) fn has_custom_authorization(&self) -> bool {
-        !self.scheme.is_socks()
-            && self
-                .headers
-                .iter()
-                .any(|(name, _)| *name == http::header::PROXY_AUTHORIZATION)
+        !self.scheme.is_socks() && self.authorization.is_some()
     }
     pub fn has_credentials(&self) -> bool {
         self.credentials.is_some()
@@ -341,6 +352,93 @@ impl ManualProxies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_routes_select_only_the_applicable_slot() {
+        use crate::{Bypass, Dialect};
+        let proxy = |name| Proxy::parse(name).unwrap();
+        let bypass = Bypass::parse("direct.test", Dialect::NoProxy);
+        let mut table = ManualProxies {
+            http: ProxySlot::Unreadable,
+            https: ProxySlot::Set(proxy("secure")),
+            fallback: ProxySlot::Set(proxy("fallback")),
+        };
+        let resolve = |table: &ManualProxies, scheme: &str, host: &str| {
+            let target = Target::new(scheme, host, 81).unwrap();
+            table.routes(&bypass, &target, |slot| {
+                assert_eq!(slot, target.scheme().slot());
+                Error::InvalidSystemSettings(crate::Origin::Application)
+            })
+        };
+        for (scheme, expected) in [
+            ("http", None),
+            ("ws", None),
+            ("https", Some("secure")),
+            ("wss", Some("secure")),
+            ("imap", Some("fallback")),
+        ] {
+            let result = resolve(&table, scheme, "a.test");
+            if let Some(name) = expected {
+                assert_eq!(result.unwrap(), [Route::Proxy(proxy(name))]);
+            } else {
+                assert!(matches!(result, Err(Error::InvalidSystemSettings(_))));
+            }
+            assert_eq!(
+                resolve(&table, scheme, "direct.test").unwrap(),
+                [Route::Direct]
+            );
+        }
+        table.http = ProxySlot::Unset;
+        for scheme in ["http", "ws"] {
+            assert_eq!(
+                resolve(&table, scheme, "a.test").unwrap(),
+                [Route::Proxy(proxy("fallback"))]
+            );
+        }
+        table.fallback = ProxySlot::Unset;
+        assert_eq!(resolve(&table, "http", "a.test").unwrap(), [Route::Direct]);
+    }
+
+    #[test]
+    fn connect_fields_reserve_routing_framing_and_connection_control() {
+        use straumr_http::h1::HttpError;
+        let proxy = Proxy::parse("p").unwrap();
+        for name in [
+            "Host",
+            "content-length",
+            "TRANSFER-ENCODING",
+            "Connection",
+            "keep-alive",
+            "proxy-connection",
+            "Upgrade",
+            "TE",
+            "trailer",
+            "Expect",
+        ] {
+            assert!(
+                matches!(
+                    proxy.clone().with_header(name, "x"),
+                    Err(Error::InvalidConnect(HttpError::ReservedHeader))
+                ),
+                "{name}"
+            );
+        }
+        for value in [" leading", "trailing\t", "bad\r\nline"] {
+            assert!(matches!(
+                proxy.clone().with_header("X-Proxy", value),
+                Err(Error::InvalidConnect(_))
+            ));
+        }
+        let custom = proxy
+            .with_header("proxy-authorization", "Other abc")
+            .unwrap();
+        assert!(matches!(
+            custom.with_header("Proxy-Authorization", "Other def"),
+            Err(Error::Invalid(
+                crate::InvalidInput::DuplicateProxyAuthorization
+            ))
+        ));
+    }
 
     #[test]
     fn vendor_proxy_schemes() {

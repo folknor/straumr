@@ -1,4 +1,4 @@
-use crate::{Error, Result, Scheme};
+use crate::{Error, Proxy, Result, Route, Scheme, proxy::ProxyAddr};
 use std::fmt;
 
 /// A user name and password as raw bytes. Debug shows neither.
@@ -55,5 +55,56 @@ impl Credentials {
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Credentials(***)")
+    }
+}
+
+/// Credential defaults are applied after route selection. First match wins,
+/// including an explicit entry without credentials. A discovered login
+/// always takes precedence over a default.
+#[derive(Default)]
+pub(crate) struct ConfiguredLogins(Vec<(ProxyAddr, Option<Credentials>)>);
+
+impl ConfiguredLogins {
+    pub fn add(&mut self, proxy: Proxy) {
+        self.0.push((proxy.address(), proxy.credentials));
+    }
+
+    pub fn apply(&self, routes: &mut [Route]) {
+        for route in routes {
+            if let Route::Proxy(proxy) = route
+                && proxy.credentials.is_none()
+                && let Some((_, login)) = self.0.iter().find(|(address, _)| address.matches(proxy))
+            {
+                proxy.credentials.clone_from(login);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_fill_only_missing_credentials_on_the_exact_peer() {
+        let mut defaults = ConfiguredLogins::default();
+        for proxy in ["u:p@p:81", "other:p@p:81", "q:81", "u:p@q:81"] {
+            defaults.add(Proxy::parse(proxy).unwrap());
+        }
+        for (endpoint, expected) in [
+            ("p:81", "u:p@p:81"),
+            ("discovered:p@p:81", "discovered:p@p:81"),
+            ("p:80", "p:80"),
+            ("q:81", "q:81"),
+            ("https://p:81", "https://p:81"),
+            ("p.:81", "p.:81"),
+        ] {
+            let mut routes = [Route::Direct, Route::Proxy(Proxy::parse(endpoint).unwrap())];
+            defaults.apply(&mut routes);
+            assert_eq!(
+                routes,
+                [Route::Direct, Route::Proxy(Proxy::parse(expected).unwrap())]
+            );
+        }
     }
 }
