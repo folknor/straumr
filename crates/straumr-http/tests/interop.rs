@@ -386,13 +386,13 @@ lines.on("close",()=>process.exit(0))
         };
         assert!(matches!(
             BlockingClient::new(cfg.clone()).send(peer.get("/")),
-            Err(Error::OriginTls)
+            Err(e) if e == Error::OriginTls
         ));
         cfg.connector = Arc::new(Direct(TlsPolicy::with_roots(roots.clone())));
         let c = BlockingClient::new(cfg.clone());
         assert!(matches!(
             c.send(Request::get("https://wrong.invalid/").unwrap()),
-            Err(Error::OriginTls)
+            Err(e) if e == Error::OriginTls
         ));
         let r = c.send(peer.get("/")).unwrap();
         assert_eq!(r.protocol, protocol);

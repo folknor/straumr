@@ -101,8 +101,12 @@ impl Source {
         let producer = match self {
             Self::Async(reader) => return reader,
             Self::Blocking(mut reader) => {
-                Box::new(move |out: &mut dyn io::Write| io::copy(&mut reader, out).map(|_| ()))
-                    as Producer
+                Box::new(move |out: &mut dyn io::Write| {
+                    let copied = io::copy(&mut reader, out);
+                    // Deliver bytes already read before reporting a source error.
+                    let flushed = out.flush();
+                    copied.and(flushed)
+                }) as Producer
             }
             Self::Push(producer) => producer,
             #[cfg(feature = "compression")]

@@ -92,7 +92,11 @@ impl Deadline {
         }
     }
 
-    pub(crate) fn elapsed(&mut self, cx: &mut std::task::Context<'_>) -> bool {
-        self.clock.now_on(self.driver) >= self.end || self.timer.as_mut().poll(cx).is_ready()
+    pub(crate) fn expired(&self) -> bool {
+        self.clock.now_on(self.driver) >= self.end
+    }
+
+    pub(crate) fn poll_timer(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        self.timer.as_mut().poll(cx).is_ready()
     }
 }

@@ -323,6 +323,11 @@ impl From<RouteError> for DialError {
                 certificate: tls::is_certificate_error(&source),
                 source,
             },
+            RouteError::Connector(error)
+                if error.kind() == straumr_http::ErrorKind::ConnectTimeout =>
+            {
+                Self::Timeout(Stage::Connector)
+            }
             RouteError::Connector(error) => Self::Connector(error),
         }
     }

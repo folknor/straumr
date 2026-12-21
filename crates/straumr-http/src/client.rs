@@ -711,7 +711,7 @@ impl AsyncRead for Response {
         if out.is_empty() || s.reader.is_none() {
             return Poll::Ready(Ok(0));
         }
-        if s.deadline.elapsed(cx) {
+        if s.deadline.expired() {
             s.reader = None;
             return Poll::Ready(Err(io::Error::other(Error::TotalTimeout)));
         }
@@ -721,9 +721,14 @@ impl AsyncRead for Response {
             .unwrap_or(usize::MAX)
             .min(BODY_BLOCK)
             .min(out.len());
-        let n = match std::task::ready!(Pin::new(reader).poll_read(cx, &mut out[..max])) {
-            Ok(n) => n,
-            Err(e) => {
+        let n = match Pin::new(reader).poll_read(cx, &mut out[..max]) {
+            Poll::Ready(Ok(n)) => n,
+            Poll::Pending if s.deadline.poll_timer(cx) => {
+                s.reader = None;
+                return Poll::Ready(Err(io::Error::other(Error::TotalTimeout)));
+            }
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => {
                 s.reader = None;
                 return Poll::Ready(Err(e));
             }

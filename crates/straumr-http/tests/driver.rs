@@ -286,7 +286,7 @@ fn driver_policy() {
     );
     assert!(matches!(
         BlockingClient::default().send(Request::get("https://localhost").unwrap()),
-        Err(Error::Connect)
+        Err(e) if e == Error::Connect
     ));
     for name in [
         "content-length",

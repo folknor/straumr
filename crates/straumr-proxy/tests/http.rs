@@ -102,7 +102,7 @@ fn errors_hold_no_secrets() {
     let e = client(connector).send(Request::get("https://o.x/secret?token").unwrap());
     assert!(matches!(
         e.err(),
-        Some(straumr_http::Error::ProxyAuthenticationRejected)
+        Some(e) if e == straumr_http::Error::ProxyAuthenticationRejected
     ));
     let seen = seen.lock().unwrap();
     assert!(seen.len() >= 3 && seen[0].contains("refused the credentials"));
@@ -154,7 +154,7 @@ fn system_trust_refuses_a_private_origin() {
     let Err(e) = c.send(Request::get(&url).unwrap()) else {
         panic!("the private origin was accepted");
     };
-    assert!(matches!(e, straumr_http::Error::OriginTls), "{e:?}");
+    assert_eq!(e, straumr_http::Error::OriginTls);
     assert!(log.lock().unwrap().is_empty());
 }
 #[test]

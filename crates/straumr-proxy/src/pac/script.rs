@@ -699,7 +699,7 @@ fn fetch(location: &str, budget: Budget) -> std::result::Result<Option<Vec<u8>>,
     let request = Request::get(location).map_err(|_| "script location")?;
     let response = match client.send(request) {
         Ok(response) => response,
-        Err(straumr_http::Error::RedirectAfterDispatch) => {
+        Err(error) if error.kind() == straumr_http::ErrorKind::RedirectAfterDispatch => {
             return Err("the script redirect could not be followed");
         }
         Err(_) if *crate::util::lock(&unreachable) => {
