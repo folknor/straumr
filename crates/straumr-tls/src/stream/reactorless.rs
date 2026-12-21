@@ -167,7 +167,6 @@ mod tests {
     use super::*;
     use core::pin::pin;
     use core::task::Context;
-    use std::io::Read;
     use std::sync::Arc;
     use std::task::Wake;
     use std::time::{Duration, Instant};
@@ -227,6 +226,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cancelled_wait_releases_the_descriptor() {
+        use std::io::Read;
         use std::os::unix::net::UnixStream;
         let (device, mut peer) = UnixStream::pair().unwrap();
         let readiness = crate::tls::Readiness::new(device.into());

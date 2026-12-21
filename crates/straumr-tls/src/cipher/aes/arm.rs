@@ -142,7 +142,7 @@ pub(in crate::cipher) unsafe fn wipe(v: &mut [uint8x16_t]) {
 pub(super) unsafe fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
     unsafe {
         let s = vld1q_u8(state.as_ptr());
-        let k = vld1q_u8(rk);
+        let k = vld1q_u8(rk.as_ptr());
         let r = veorq_u8(vaesmcq_u8(vaeseq_u8(s, vdupq_n_u8(0))), k);
         let mut out = [0u8; 16];
         vst1q_u8(out.as_mut_ptr(), r);

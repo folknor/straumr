@@ -174,7 +174,7 @@ impl Session {
         url: Option<&str>,
         target: &Target,
         auto_logon: bool,
-        budget: crate::tuning::Budget,
+        budget: &crate::tuning::Budget,
     ) -> Result<Pac> {
         let url = url.map(wide);
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {

@@ -149,7 +149,7 @@ impl Engine {
                 .session
                 .as_ref()
                 .ok_or(Error::NativePac(crate::NativePacFailure::WinHttpStart))
-                .and_then(|session| session.evaluate(url, target, self.auto_logon, budget))
+                .and_then(|session| session.evaluate(url, target, self.auto_logon, &budget))
                 .map_err(|error| source.native_error(error));
         }
         #[cfg(all(not(windows), any(target_os = "macos", straumr_check_macos)))]

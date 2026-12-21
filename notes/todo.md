@@ -40,9 +40,10 @@ run passes. The other two, below, are open.
   Windows; the reset can reach the client before the reply, and a proxy that
   never answered rightly falls through. The fixture now reads the whole
   record. Unconfirmed until a Windows run passes.
-- Not a failure yet, but never compiled: straumr-sftp's Windows stderr
-  worker in `driver/blocking.rs` was restructured (cfg-gated beside the new
-  Unix poll path) on a host that builds only the Unix side.
+- Not a failure yet, but never run: straumr-sftp's Windows stderr worker in
+  `driver/blocking.rs` was restructured (cfg-gated beside the new Unix poll
+  path). It type-checks (`brokkr clippy --sweep windows-all`); no Windows run
+  has exercised it.
 - straumr-server `tests/blocking.rs`,
   `test_tcp_backpressure_ends_the_response_write`: `unwrap()` on
   `Err(Timeout)`. The CI-FIX change (fixed 64 KiB client receive buffer) did
