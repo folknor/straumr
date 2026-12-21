@@ -102,13 +102,12 @@ impl CrlStore {
     pub(crate) fn crls_with_issuer<'a>(
         &'a self,
         name_der: &'a [u8],
-    ) -> impl Iterator<Item = &'a CertificateRevocationList> + 'a {
+    ) -> impl Iterator<Item = (usize, &'a CertificateRevocationList)> + 'a {
         self.by_issuer
             .get(name_der)
             .into_iter()
             .flatten()
-            .filter_map(|&index| self.crls.get(index))
-            .map(|stored| &stored.crl)
+            .filter_map(|&index| self.crls.get(index).map(|stored| (index, &stored.crl)))
     }
 
     /// SHA-256 of every CRL's DER, in insertion order. Session-ticket
@@ -171,6 +170,7 @@ mod tests {
         // The CRL we get back is the one we stored (matches by signature).
         assert!(
             found[0]
+                .1
                 .verify_signature_with(&CertSigner::Rsa(&key).public_key())
                 .is_ok()
         );

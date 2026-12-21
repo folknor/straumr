@@ -30,8 +30,7 @@ use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
 use crate::x509::{
     AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsageRole, KeyUsage, KeyUsageBit, Time,
-    cert::{CaRole, anchor_allows_path},
-    oid,
+    cert::CaRole, oid,
 };
 use alloc::vec::Vec;
 
@@ -207,7 +206,7 @@ pub(crate) enum ChainPurpose {
 }
 
 impl ChainPurpose {
-    fn required_eku(self) -> &'static [u64] {
+    pub(super) fn required_eku(self) -> &'static [u64] {
         match self {
             Self::Server => oid::ID_KP_SERVER_AUTH,
             Self::Client => oid::ID_KP_CLIENT_AUTH,
@@ -377,7 +376,7 @@ pub(super) fn check_revocation(
     let issuer_spki = issuer_key.to_spki_der();
     let mut usable = false;
     use straumr_diagnostics::{CrlRejection, Event, report};
-    for crl in candidates {
+    for (index, crl) in candidates {
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
         // signatures.
@@ -401,7 +400,7 @@ pub(super) fn check_revocation(
                 continue;
             }
         }
-        if !work.check_crl(crl, issuer_key, &issuer_spki)? {
+        if !work.check_crl(index, crl, issuer_key, &issuer_spki)? {
             report!(Event::TlsCrlSkipped(CrlRejection::InvalidSignature));
             continue;
         }
@@ -455,246 +454,41 @@ pub(crate) fn check_signature_policy(
     Ok(())
 }
 
-/// Per-position chain constraints:
-///   * every non-leaf must have `basicConstraints.cA = true`;
-///   * every non-leaf with a `keyUsage` extension must include `keyCertSign`
-///     (RFC 5280 §4.2.1.3);
-///   * `pathLenConstraint` on a non-leaf bounds the number of *non-self-issued*
-///     intermediates between it and the leaf (RFC 5280 §6.1.4(h)/(l));
-///   * every non-leaf with an `extKeyUsage` extension must include
-///     `id-kp-serverAuth`/`id-kp-clientAuth` (or `anyExtendedKeyUsage`), so a
-///     TLS-scoped intermediate cannot smuggle an out-of-scope leaf;
-///   * if the leaf carries `keyUsage`, `digitalSignature` (bit 0) must be set;
-///   * if the leaf carries `extKeyUsage`, it must include the required purpose.
-///
-/// The trust anchor's *own* `pathLenConstraint` / `extKeyUsage` are not
-/// enforced here - the anchor is not part of `certs` (it lives in the
-/// [`RootCertStore`] and is excluded from processing per RFC 5280 §6.1) - but
-/// they are enforced separately by [`enforce_anchor_constraints`].
-pub(super) fn enforce_constraints(
-    certs: &[Certificate],
-    purpose: ChainPurpose,
-) -> Result<(), Error> {
-    let required = purpose.required_eku();
-    // RFC 5280 §6.1.4(h): a self-issued certificate (one whose subject equals
-    // its issuer but that is not a self-signed trust anchor) does not consume a
-    // pathLenConstraint "slot". We count only the non-self-issued intermediates
-    // that sit *below* a given CA toward the leaf.
-    let is_self_issued = |cert: &Certificate| -> bool {
-        match (cert.subject_der(), cert.issuer_der()) {
-            (Ok(s), Ok(i)) => s == i,
-            _ => false,
-        }
-    };
-
-    // `certs[0]` is the leaf, `certs[last]` is the topmost supplied
-    // certificate (its issuer is the trust anchor in the store).
-    for (i, cert) in certs.iter().enumerate().skip(1) {
-        // Every non-leaf in the supplied chain signs the cert below it, so it
-        // MUST be a CA per RFC 5280 §4.2.1.9.
-        let ca = cert.ca_status().map_err(|_| Error::BadCertificate)?;
-        let usage = cert.key_usage().map_err(|_| Error::BadCertificate)?;
-        if !ca.permits(usage, CaRole::Intermediate) {
-            return Err(Error::BadCertificate);
-        }
-        // RFC 5280 §4.2.1.12 chained to intermediates: an intermediate that
-        // carries an `extKeyUsage` extension constrains what may appear beneath
-        // it. A TLS-scoped intermediate must permit the required purpose
-        // (serverAuth/clientAuth) or `anyExtendedKeyUsage`. An intermediate
-        // with NO EKU extension is unconstrained and passes.
-        let ekus = cert
-            .extended_key_usages()
-            .map_err(|_| Error::BadCertificate)?;
-        if !ekus.permits(required, ExtendedKeyUsageRole::Ca) {
-            return Err(Error::BadCertificate);
-        }
-        // `pathLenConstraint = N` permits at most N non-self-issued
-        // intermediate certificates between this CA and any leaf. The
-        // intermediates below the CA at position `i` live at positions
-        // 1..=i-1; self-issued ones among them do not count (§6.1.4(h)).
-        if let CaStatus::Ca {
-            path_len: Some(plc),
-        } = ca
-        {
-            let intermediates_below = certs[1..i].iter().filter(|c| !is_self_issued(c)).count();
-            if (plc as usize) < intermediates_below {
-                return Err(Error::BadCertificate);
-            }
-        }
-    }
-
-    // Leaf: keyUsage (if present) must include digitalSignature; EKU (if
-    // present) must include the required purpose.
-    let leaf = &certs[0];
-    if !leaf
-        .key_usage()
-        .map_err(|_| Error::BadCertificate)?
-        .permits(KeyUsageBit::DigitalSignature)
-    {
-        return Err(Error::BadCertificate);
-    }
-    let ekus = leaf
-        .extended_key_usages()
-        .map_err(|_| Error::BadCertificate)?;
-    if !ekus.permits(required, ExtendedKeyUsageRole::TlsLeaf) {
-        return Err(Error::BadCertificate);
-    }
-    Ok(())
-}
-
-/// RFC 5937 - constraints the trust anchor declares on *itself*.
-///
-/// RFC 5280 §6.1 deliberately excludes the anchor's certificate from path
-/// processing (the anchor is "a name and a key"), so a root that says
-/// `basicConstraints: CA:TRUE, pathlen:0` or `extKeyUsage: codeSigning` was
-/// previously unconstrained in practice. RFC 5937 lets a relying party apply
-/// such constraints, and OpenSSL - which keeps the root in the chain - does.
-/// Every check fires **only when the anchor actually carries the extension**,
-/// so an ordinary root (the overwhelming majority: of the 117 embedded roots,
-/// two carry a pathLen and none carries an EKU) validates exactly as before.
-pub(super) fn enforce_anchor_constraints(
-    path: &[Certificate],
-    anchor: &TrustAnchor,
-    purpose: ChainPurpose,
-) -> Result<(), Error> {
-    if !anchor_allows_path(
-        anchor.pinned.is_none(),
-        path.len() == 1 && anchor.pinned.as_deref() == Some(path[0].to_der()),
-    ) {
-        return Err(Error::BadCertificate);
-    }
-    if let CaStatus::Ca {
-        path_len: Some(plc),
-    } = anchor.ca_status
-    {
-        let intermediates_below = path[1..]
-            .iter()
-            .filter(|c| match (c.subject_der(), c.issuer_der()) {
-                (Ok(s), Ok(i)) => s != i,
-                _ => true,
-            })
-            .count();
-        if (plc as usize) < intermediates_below {
-            return Err(Error::BadCertificate);
-        }
-    }
-    if !anchor
-        .extended_key_usages
-        .permits(purpose.required_eku(), ExtendedKeyUsageRole::Ca)
-    {
-        return Err(Error::BadCertificate);
-    }
-    Ok(())
-}
-
-/// RFC 5280 §6.1.4 - name-constraints propagation.
-///
-/// A CA's `nameConstraints` extension applies to **every** certificate that
-/// appears below it in the path - each subordinate intermediate CA *and* the
-/// end-entity leaf - not only the leaf. The earlier implementation collected
-/// every CA's permitted/excluded subtrees and applied them solely to the
-/// leaf's SAN entries, so a constrained CA could issue an out-of-constraint
-/// sub-CA that then issued an in-constraint leaf and the chain wrongly
-/// validated (the intermediate's own names were never checked).
-///
-/// This walks the presented chain from the topmost supplied CA downward: as
-/// each CA's constraints come into scope, they are enforced against the names
-/// of every certificate beneath it (intermediates and leaf) by
-/// [`enforce_constraints_on_cert`]. The constraints are applied whether or
-/// not the extension was marked critical (RFC 5280 §6.1.4 processes it
-/// regardless; CA/Browser Forum technically-constrained sub-CAs commonly
-/// carry it non-critical).
-///
-/// RFC 5280 §6.1.3(b): a self-issued certificate (subject equal to issuer)
-/// that is not the leaf is skipped - a CA re-certifying its own key under
-/// its own name is not a name the constraints were written for (its subject
-/// is the constrained CA's own, which need not sit inside the subtrees the
-/// CA imposes on others), and nothing in it is ever authenticated as an
-/// identity.
-///
-/// `anchor_constraints` carries the matched trust anchor's own
-/// `nameConstraints` (parsed and retained by [`RootCertStore`] when the root
-/// was added). The anchor sits above the topmost supplied CA, so its
-/// constraints are in scope for **every** certificate in the validated path
-/// - they seed the constraint state before the walk begins, exactly as an
-///   in-chain CA's constraints govern everything beneath it.
-pub(super) fn enforce_name_constraints(
-    certs: &[Certificate],
-    anchor_constraints: Option<&crate::x509::NameConstraints>,
-    purpose: ChainPurpose,
+/// Charge all comparisons on this edge to the shared search budget.
+pub(super) fn check_names(
+    cert: &Certificate,
+    in_scope: &[&crate::x509::NameConstraints],
+    server_leaf: bool,
     work: &mut super::search::Work,
 ) -> Result<(), Error> {
-    // Pre-parse each certificate's own constraints (only CAs, indices
-    // 1..=last, can declare governing constraints; index 0 is the leaf). The
-    // owned values live here so the `&` borrows accumulated in `in_scope`
-    // remain valid for the whole walk.
-    let mut ca_constraints: Vec<Option<crate::x509::NameConstraints>> =
-        Vec::with_capacity(certs.len());
-    ca_constraints.push(None); // leaf
-    for cert in certs.iter().skip(1) {
-        ca_constraints.push(cert.name_constraints().map_err(|_| Error::BadCertificate)?);
+    if in_scope.is_empty() {
+        return Ok(());
     }
-
-    // Walk from the topmost supplied CA (`certs[last]`) down to the leaf
-    // (`certs[0]`). The CA at index `i` issues the certificate at index
-    // `i - 1`, so a CA's constraints govern every certificate at a strictly
-    // lower index. We accumulate constraints as they come into scope (higher
-    // CAs first) and, for each subordinate certificate, enforce all in-scope
-    // CAs' constraints against that certificate's own names. The trust
-    // anchor issued `certs[last]`, so its constraints are in scope from the
-    // very first iteration.
-    let mut in_scope: Vec<&crate::x509::NameConstraints> = Vec::new();
-    if let Some(nc) = anchor_constraints {
-        in_scope.push(nc);
+    let sans = cert
+        .subject_alt_name_entries()
+        .map_err(|_| Error::BadCertificate)?;
+    let mut names = sans.len() + 1;
+    if !sans.iter().any(|(tag, _)| *tag == 0x81) {
+        names += crate::x509::email_addresses_in_name(
+            cert.subject_der().map_err(|_| Error::BadCertificate)?,
+        )
+        .map_err(|_| Error::BadCertificate)?
+        .len();
     }
-    for idx in (0..certs.len()).rev() {
-        let cert = &certs[idx];
-        let is_leaf = idx == 0;
-        let self_issued = !is_leaf
-            && cert.subject_der().map_err(|_| Error::BadCertificate)?
-                == cert.issuer_der().map_err(|_| Error::BadCertificate)?;
-        // Constraints declared by CAs above this position must hold for the
-        // certificate at `idx`. Only meaningful once at least one such
-        // constraint is in scope, i.e. for certificates that have a
-        // constraint-declaring CA above them.
-        if !in_scope.is_empty() && !self_issued {
-            let sans = cert
-                .subject_alt_name_entries()
-                .map_err(|_| Error::BadCertificate)?;
-            let mut names = sans.len() + 1;
-            if !sans.iter().any(|(tag, _)| *tag == 0x81) {
-                names += crate::x509::email_addresses_in_name(
-                    cert.subject_der().map_err(|_| Error::BadCertificate)?,
-                )
-                .map_err(|_| Error::BadCertificate)?
-                .len();
+    for nc in in_scope {
+        for set in [&nc.excluded, &nc.permitted] {
+            let count = set.dns.len()
+                + set.ip.len()
+                + set.email.len()
+                + set.uri.len()
+                + set.directory.len();
+            work.comparisons = work.comparisons.saturating_add(names.saturating_mul(count));
+            if work.comparisons > 100_000 {
+                return Err(Error::PathLimit);
             }
-            for nc in &in_scope {
-                for set in [&nc.excluded, &nc.permitted] {
-                    let count = set.dns.len()
-                        + set.ip.len()
-                        + set.email.len()
-                        + set.uri.len()
-                        + set.directory.len();
-                    work.comparisons = work.comparisons.saturating_add(names.saturating_mul(count));
-                    if work.comparisons > 100_000 {
-                        return Err(Error::PathLimit);
-                    }
-                }
-            }
-            enforce_constraints_on_cert(
-                cert,
-                &in_scope,
-                is_leaf && purpose == ChainPurpose::Server,
-            )?;
-        }
-        // This certificate's own constraints (if it is a CA that declared
-        // any) now come into scope for every certificate below it.
-        if let Some(nc) = &ca_constraints[idx] {
-            in_scope.push(nc);
         }
     }
-    Ok(())
+    enforce_constraints_on_cert(cert, in_scope, server_leaf)
 }
 
 /// Enforces the accumulated, in-scope name constraints (`active`) against a
@@ -1239,7 +1033,7 @@ pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Erro
 
 /// Whether `cert` names itself as its issuer and its own key signed it.
 pub(crate) fn is_self_signed(cert: &Certificate, policy: &SignaturePolicy) -> bool {
-    matches!((cert.subject_der(), cert.issuer_der()), (Ok(s), Ok(i)) if s == i)
+    cert.is_self_issued() == Ok(true)
         && cert_key(cert, policy)
             .is_ok_and(|key| verify_cert_against_issuer(cert, &key, policy).is_ok())
 }
@@ -1248,31 +1042,36 @@ pub(crate) fn is_ip_literal(host: &str) -> bool {
     host.parse::<core::net::IpAddr>().is_ok() || (!host.contains(':') && looks_like_ip(host))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeafKind {
+    EndEntity,
+    /// A CA may authenticate only as the exact locally configured certificate.
+    ExactAnchor,
+}
+
 pub(super) fn check_leaf_profile(
     cert: &Certificate,
     purpose: ChainPurpose,
-    allow_exact_ca_anchor: bool,
-) -> Result<(), Error> {
+) -> Result<LeafKind, Error> {
     let bad = |_| Error::BadCertificate;
     let ca = cert.ca_status().map_err(bad)?;
-    if (matches!(ca, CaStatus::Ca { .. }) && !allow_exact_ca_anchor)
-        || cert
-            .name_constraints()
-            .map_err(|_| Error::BadCertificate)?
-            .is_some()
-        || cert
-            .policy_mappings()
-            .map_err(|_| Error::BadCertificate)?
-            .is_some()
-        || cert
-            .inhibit_any_policy()
-            .map_err(|_| Error::BadCertificate)?
-            .is_some()
-        || !ca.permits(cert.key_usage().map_err(bad)?, CaRole::Leaf)
+    let usage = cert.key_usage().map_err(bad)?;
+    if cert.name_constraints().map_err(bad)?.is_some()
+        || cert.policy_mappings().map_err(bad)?.is_some()
+        || cert.inhibit_any_policy().map_err(bad)?.is_some()
+        || !ca.permits(usage, CaRole::Leaf)
+        || !usage.permits(KeyUsageBit::DigitalSignature)
+        || !cert
+            .extended_key_usages()
+            .map_err(bad)?
+            .permits(purpose.required_eku(), ExtendedKeyUsageRole::TlsLeaf)
     {
         return Err(Error::BadCertificate);
     }
-    enforce_constraints(core::slice::from_ref(cert), purpose)
+    Ok(match ca {
+        CaStatus::Ca { .. } => LeafKind::ExactAnchor,
+        _ => LeafKind::EndEntity,
+    })
 }
 
 pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
@@ -1280,7 +1079,10 @@ pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
     crate::x509::CertProfile::TlsPath
         .check_critical_extensions(&cert)
         .map_err(|_| Error::BadCertificate)?;
-    check_leaf_profile(&cert, ChainPurpose::Server, false)?;
+    // The platform preflight has no proof of an exact local anchor.
+    if check_leaf_profile(&cert, ChainPurpose::Server)? == LeafKind::ExactAnchor {
+        return Err(Error::BadCertificate);
+    }
     verify_hostname(&cert, name)
 }
 
@@ -1546,6 +1348,42 @@ mod tests {
                 verify_chain(&roots, &[der.to_vec()], None, &policy()).is_ok(),
                 accepted
             );
+        }
+    }
+
+    #[test]
+    fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
+        use crate::x509::{CertSigner, GeneralName, extension::*};
+
+        let key = rsa_test_key_a().to_boxed();
+        let signer = CertSigner::Rsa(&key);
+        let name = DistinguishedName::common_name("leaf.example");
+        let external = DistinguishedName::common_name("issuer");
+        for (issuer, ca) in [(&external, false), (&name, true)] {
+            let issue = |serial| {
+                Certificate::issue_with_extensions(
+                    &signer,
+                    issuer,
+                    &name,
+                    &signer.public_key(),
+                    &validity(),
+                    serial,
+                    &[
+                        basic_constraints(ca, None),
+                        subject_alt_name(&[GeneralName::Dns("leaf.example".into())]),
+                    ],
+                )
+                .unwrap()
+                .to_der()
+                .to_vec()
+            };
+            let pinned = issue(1);
+            let mut roots = RootCertStore::new();
+            roots.add_der(pinned.clone()).unwrap();
+            assert_eq!(platform_leaf(&pinned, "leaf.example").is_ok(), !ca);
+            verify_chain(&roots, &[pinned], None, &policy()).unwrap();
+            // Same subject, signing key, SAN and usages. Only the serial changed.
+            assert!(verify_chain(&roots, &[issue(2)], None, &policy()).is_err());
         }
     }
 
@@ -6047,6 +5885,100 @@ mod tests {
         ];
         assert!(matches!(
             verify_chain(&store, &chain, Some(&now), &policy()),
+            Err(Error::BadCertificate)
+        ));
+    }
+
+    #[test]
+    fn rollover_and_alternate_issuers_keep_independent_path_state() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::{CertSigner, extension::*};
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"policy-rollover", b"n", &[]);
+        let mut key = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let root = key();
+        let old = key();
+        let new = key();
+        let host = key();
+        let root = CertSigner::Ecdsa(&root);
+        let old = CertSigner::Ecdsa(&old);
+        let new = CertSigner::Ecdsa(&new);
+        let root_name = DistinguishedName::common_name("Root");
+        let ca = DistinguishedName::common_name("Issuing CA");
+        let root_cert = Certificate::self_signed_with_extensions(
+            &root,
+            &root_name,
+            &validity(),
+            1,
+            &[basic_constraints(true, Some(1))],
+        )
+        .unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_der(root_cert.to_der().to_vec()).unwrap();
+        let upper = Certificate::issue_with_extensions(
+            &root,
+            &root_name,
+            &ca,
+            &old.public_key(),
+            &validity(),
+            2,
+            &[
+                basic_constraints(true, Some(0)),
+                policy_constraints(Some(2), None),
+            ],
+        )
+        .unwrap();
+        let issue = |serial, subject: &DistinguishedName, extra: &[crate::x509::Extension]| {
+            let mut exts = alloc::vec![basic_constraints(true, None)];
+            exts.extend_from_slice(extra);
+            Certificate::issue_with_extensions(
+                &old,
+                &ca,
+                subject,
+                &new.public_key(),
+                &validity(),
+                serial,
+                &exts,
+            )
+            .unwrap()
+        };
+        let strict = issue(3, &ca, &[policy_constraints(Some(0), None)]);
+        let rollover = issue(4, &ca, &[]);
+        assert!(rollover.is_self_issued().unwrap());
+        assert!(!is_self_signed(&rollover, &policy()));
+        let leaf = |issuer| {
+            Certificate::issue_with_extensions(
+                &new,
+                issuer,
+                &DistinguishedName::common_name("host.example"),
+                &CertSigner::Ecdsa(&host).public_key(),
+                &validity(),
+                5,
+                &[basic_constraints(false, None)],
+            )
+            .unwrap()
+            .to_der()
+            .to_vec()
+        };
+        let mut chain = alloc::vec![leaf(&ca), upper.to_der().to_vec(), strict.to_der().to_vec()];
+        assert!(matches!(
+            verify_chain(&roots, &chain, None, &policy()),
+            Err(Error::BadCertificate)
+        ));
+        // Same subject and key, different policy. Both pathLen constraints
+        // are exhausted. Only a self-issued rollover can still succeed.
+        chain.push(rollover.to_der().to_vec());
+        let issuer = leaf_issuer(&roots, &chain, &policy()).unwrap();
+        assert_eq!(issuer.spki_der, rollover.spki_der().unwrap());
+        let other = DistinguishedName::common_name("Other CA");
+        let ordinary = issue(6, &other, &[]);
+        let chain = [
+            leaf(&other),
+            ordinary.to_der().to_vec(),
+            upper.to_der().to_vec(),
+        ];
+        assert!(matches!(
+            verify_chain(&roots, &chain, None, &policy()),
             Err(Error::BadCertificate)
         ));
     }

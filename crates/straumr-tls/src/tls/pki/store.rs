@@ -1,5 +1,6 @@
 //! A store of trusted root certificates (trust anchors).
 
+use super::policy::PolicyLimits;
 use crate::tls::Error;
 use crate::x509::{
     AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsage, KeyUsage, NameConstraints, cert::CaRole,
@@ -34,22 +35,34 @@ pub(crate) struct TrustAnchor {
     /// the store: the root certificate itself is not part of the validated
     /// path and is otherwise never hashed.
     pub(crate) cert_sha256: [u8; 32],
-    pub(crate) name_constraints: Option<NameConstraints>,
-    pub(crate) ca_status: CaStatus,
-    /// The anchor's own `keyUsage`, `Absent`
-    /// when the extension is absent. Like `ca_status`, consulted only when the
-    /// anchor issues a certificate other than itself: an anchor that carries
-    /// `keyUsage` without `keyCertSign` - again the pinned end-entity case,
-    /// typically `digitalSignature` only - may not issue certificates (RFC
-    /// 5280 §4.2.1.3; OpenSSL: `X509_V_ERR_KEYUSAGE_NO_CERTSIGN`).
     pub(crate) key_usage: KeyUsage,
-    /// The anchor's own `extKeyUsage` policy. Like
-    /// the CA path length limit, enforced only when present (RFC 5937): an
-    /// EKU-scoped root must permit the purpose the chain is being validated
-    /// for, the same rule in-chain CAs obey.
-    pub(crate) extended_key_usages: ExtendedKeyUsage,
-    /// A non-issuing anchor trusts only this exact certificate.
-    pub(crate) pinned: Option<Vec<u8>>,
+    pub(super) constraints: CaConstraints,
+    pub(super) policy_limits: PolicyLimits,
+}
+
+#[derive(Clone)]
+pub(super) struct CaConstraints {
+    pub status: CaStatus,
+    pub names: Option<NameConstraints>,
+    pub eku: ExtendedKeyUsage,
+}
+
+impl CaConstraints {
+    pub fn parse(cert: &Certificate) -> Result<Self, crate::x509::Error> {
+        Ok(Self {
+            status: cert.ca_status()?,
+            names: cert.name_constraints()?,
+            eku: cert.extended_key_usages()?,
+        })
+    }
+}
+
+impl TrustAnchor {
+    pub(super) fn issues(&self) -> bool {
+        self.constraints
+            .status
+            .permits(self.key_usage, CaRole::Anchor)
+    }
 }
 
 /// A set of trusted root certificates against which peer chains are verified.
@@ -103,7 +116,11 @@ impl RootCertStore {
     }
 
     /// Adds a trust anchor from a DER-encoded root certificate, recording its
-    /// subject name, public key, and any `nameConstraints` it declares.
+    /// subject name, public key, and issuing constraints. Path length,
+    /// EKU and name constraints apply to the path below the anchor.
+    /// Per RFC 5937 §2, each field of `policyConstraints` and the
+    /// `inhibitAnyPolicy` extension take effect immediately when present,
+    /// independently of criticality and the encoded skip count.
     ///
     /// A `nameConstraints` extension on the root is retained and enforced
     /// over every chain that anchors at it (RFC 5280 §6.1.4), exactly as an
@@ -127,17 +144,9 @@ impl RootCertStore {
         crate::x509::CertProfile::TrustAnchor.check_critical_extensions(&cert)?;
         let spki_der = cert.spki_der()?.to_vec();
         let cert_sha256 = cert.sha256_thumbprint();
-        let name_constraints = cert.name_constraints()?;
-        // RFC 5937 anchor constraints: keep the anchor's own
-        // `pathLenConstraint` and `extKeyUsage`, when it declares them, so the
-        // validator can honour them (see [`TrustAnchor`]). Both are optional
-        // fields; an anchor that carries neither is unconstrained exactly as
-        // before. A malformed extension is fail-closed like nameConstraints.
-        let ca_status = cert.ca_status()?;
+        let constraints = CaConstraints::parse(&cert)?;
         let key_usage = cert.key_usage()?;
-        let extended_key_usages = cert.extended_key_usages()?;
-        let may_issue = ca_status.permits(key_usage, CaRole::Anchor);
-        let pinned = (!may_issue).then(|| cert.to_der().to_vec());
+        let policy_limits = PolicyLimits::parse(&cert)?;
         Arc::make_mut(&mut self.by_subject)
             .entry(subject_der.clone())
             .or_default()
@@ -147,11 +156,9 @@ impl RootCertStore {
             key,
             spki_der,
             cert_sha256,
-            name_constraints,
-            ca_status,
+            constraints,
             key_usage,
-            extended_key_usages,
-            pinned,
+            policy_limits,
         });
         Ok(())
     }
@@ -213,17 +220,15 @@ impl RootCertStore {
     }
 
     /// Refuses `cert` when its fingerprint or its public key is distrusted.
-    pub(crate) fn check_distrust(&self, cert: &Certificate) -> Result<(), Error> {
-        if self.distrusted.is_empty() {
-            return Ok(());
-        }
+    /// Return the checked fingerprint for exact-anchor matching.
+    pub(crate) fn check_distrust(&self, cert: &Certificate) -> Result<[u8; 32], Error> {
         let spki = cert.spki_der().map_err(|_| Error::BadCertificate)?;
         self.check_distrust_spki(spki)?;
         let fp = cert.sha256_thumbprint();
         if self.distrusted.cert_sha256.contains(&fp) {
             return Err(Error::BadCertificate);
         }
-        Ok(())
+        Ok(fp)
     }
 
     /// Refuses a public key (`SubjectPublicKeyInfo` DER) that is distrusted.

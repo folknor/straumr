@@ -27,7 +27,7 @@ pub(crate) use verify::{
 };
 
 /// Work limits for one verification. Search branches share the signature,
-/// expansion and closure budgets. Each closure has its own policy-tree cap.
+/// expansion and closure budgets. The policy-tree cap applies at every depth.
 pub(super) struct PathBudget {
     signatures: usize,
     expansions: usize,

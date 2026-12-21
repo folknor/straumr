@@ -666,6 +666,12 @@ impl Certificate {
         Ok(bytes)
     }
 
+    /// Uses the same exact Name comparison as chain building. A rollover
+    /// can be self-issued without being signed by its new subject key.
+    pub(crate) fn is_self_issued(&self) -> Result<bool, Error> {
+        Ok(self.subject_der()? == self.issuer_der()?)
+    }
+
     /// The certificate subject.
     pub fn subject(&self) -> Result<DistinguishedName, Error> {
         let mut seq = self.tbs_after_algid()?;

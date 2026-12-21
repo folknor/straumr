@@ -322,11 +322,10 @@ impl CertProfile {
             | oid::KEY_USAGE
             | oid::EXT_KEY_USAGE
             | oid::SUBJECT_ALT_NAME => true,
-            oid::NAME_CONSTRAINTS => matches!(self, Self::TrustAnchor | Self::TlsPath),
-            oid::CERTIFICATE_POLICIES
-            | oid::POLICY_MAPPINGS
-            | oid::POLICY_CONSTRAINTS
-            | oid::INHIBIT_ANY_POLICY => matches!(self, Self::TlsPath),
+            oid::NAME_CONSTRAINTS | oid::POLICY_CONSTRAINTS | oid::INHIBIT_ANY_POLICY => {
+                matches!(self, Self::TrustAnchor | Self::TlsPath)
+            }
+            oid::CERTIFICATE_POLICIES | oid::POLICY_MAPPINGS => matches!(self, Self::TlsPath),
             oid::ID_PKIX_OCSP_NOCHECK => matches!(self, Self::OcspResponder),
             _ => false,
         }
@@ -364,8 +363,8 @@ mod profile_tests {
             (oid::NAME_CONSTRAINTS, [true, true, false]),
             (oid::CERTIFICATE_POLICIES, [false, true, false]),
             (oid::POLICY_MAPPINGS, [false, true, false]),
-            (oid::POLICY_CONSTRAINTS, [false, true, false]),
-            (oid::INHIBIT_ANY_POLICY, [false, true, false]),
+            (oid::POLICY_CONSTRAINTS, [true, true, false]),
+            (oid::INHIBIT_ANY_POLICY, [true, true, false]),
             (oid::ID_PKIX_OCSP_NOCHECK, [false, false, true]),
             (oid::ID_PKIX_OCSP_NONCE, [false; 3]),
             (oid::SUBJECT_KEY_IDENTIFIER, [false; 3]),
