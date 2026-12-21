@@ -1,0 +1,534 @@
+use super::*;
+
+/// The client processes a HelloRetryRequest: it rewrites its transcript,
+/// re-emits a ClientHello narrowed to the HRR-selected group, and is
+/// willing to continue.
+#[test]
+fn accepts_hello_retry_request_and_resends() {
+    use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
+
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"hrr-client", b"nonce", &[]);
+    // Offer X25519 and SECP256R1 but ship a share only for X25519; the
+    // server will "demand" SECP256R1.
+    let mut client = ClientConnection::new_with_offer_partial_shares(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+        &[NamedGroup::X25519],
+    );
+
+    // Drop the initial ClientHello so we can inspect the retry independently.
+    let _ch1 = client.write_tls();
+
+    // Feed the synthetic HRR forcing SECP256R1.
+    let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP256R1);
+    client.read_tls(&hrr);
+    client.process_new_packets().unwrap();
+
+    // The client must have emitted CH2. Pull it out and verify it carries
+    // exactly one key_share entry for SECP256R1.
+    let ch2_record = client.write_tls();
+    assert!(!ch2_record.is_empty(), "client must emit CH2 after HRR");
+    // The record is plaintext handshake; skip the 5-byte record header.
+    let body = &ch2_record[5..];
+    let mut c = ReadCursor::new(body);
+    let (ty, hsbody) = read_handshake(&mut c).unwrap();
+    assert_eq!(ty, crate::tls::codec::hs_type::CLIENT_HELLO);
+    let ch2 = ClientHello::decode(hsbody).unwrap();
+    // Locate the key_share extension and confirm its single entry is SECP256R1.
+    let ks_ext = ch2
+        .extensions
+        .iter()
+        .find(|(t, _)| *t == ExtensionType::KEY_SHARE)
+        .expect("CH2 has key_share");
+    let shares = crate::tls::codec::extension::parse_client_key_shares(&ks_ext.1).unwrap();
+    assert_eq!(shares.len(), 1, "exactly one share in CH2");
+    assert_eq!(shares[0].0, NamedGroup::SECP256R1);
+}
+
+/// A second HelloRetryRequest is rejected with `unexpected_message`
+/// (RFC 8446 §4.1.4).
+#[test]
+fn rejects_second_hello_retry_request() {
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"hrr2-client", b"nonce", &[]);
+    let mut client = ClientConnection::new_with_offer_partial_shares(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+        &[NamedGroup::X25519],
+    );
+    let _ch1 = client.write_tls();
+
+    // First HRR - accepted.
+    let hrr1 = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP256R1);
+    client.read_tls(&hrr1);
+    client.process_new_packets().unwrap();
+    let _ch2 = client.write_tls();
+
+    // Second HRR - must be rejected.
+    let hrr2 = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::X25519);
+    client.read_tls(&hrr2);
+    let err = client.process_new_packets().unwrap_err();
+    assert!(matches!(err, crate::tls::Error::UnexpectedMessage));
+}
+
+/// A HRR pointing at a group we did NOT offer is rejected with
+/// `illegal_parameter`.
+#[test]
+fn rejects_hrr_unoffered_group() {
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"hrr-bad-client", b"nonce", &[]);
+    // Offer only X25519. The HRR will ask for SECP256R1.
+    let mut client = ClientConnection::new_with_offer(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let _ch1 = client.write_tls();
+    let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP256R1);
+    client.read_tls(&hrr);
+    let err = client.process_new_packets().unwrap_err();
+    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+}
+
+/// RFC 8446 §4.1.4: the ServerHello that follows a HelloRetryRequest
+/// MUST carry the same cipher_suite the HRR selected. A server that
+/// pins one suite's hash into the HRR transcript and then switches to
+/// a different (even legitimately offered) suite in SH is rejected
+/// with `illegal_parameter`.
+#[test]
+fn rejects_sh_suite_switch_after_hrr() {
+    use crate::tls::codec::{ExtensionType, ServerHello};
+
+    // Builds a plaintext record carrying a minimal (non-HRR)
+    // ServerHello for `suite` with only `supported_versions`.
+    fn synthetic_sh_record(suite: CipherSuite) -> Vec<u8> {
+        let sh = ServerHello {
+            random: [0xAB; 32], // not the HRR sentinel, no downgrade tail
+            session_id: Vec::new(),
+            cipher_suite: suite,
+            extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),],
+        };
+        let body = sh.encode();
+        let mut out = Vec::new();
+        crate::tls::codec::write_record(
+            &mut out,
+            crate::tls::ContentType::Handshake,
+            crate::tls::ProtocolVersion::TLSv1_2,
+            &body,
+        )
+        .unwrap();
+        out
+    }
+
+    let fresh_client = |seed: &'static [u8]| {
+        let (_server_config, cert_der) = rsa_server();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert_der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
+        ClientConnection::new_with_offer_partial_shares(
+            client_config(roots),
+            "loopback.example",
+            &mut crng,
+            &[
+                CipherSuite::AES_128_GCM_SHA256,
+                CipherSuite::AES_256_GCM_SHA384,
+            ],
+            &[NamedGroup::X25519, NamedGroup::SECP256R1],
+            &[NamedGroup::X25519],
+        )
+    };
+
+    // Suite switch after HRR: offered, but not the HRR-pinned suite.
+    let mut client = fresh_client(b"hrr-suite-pin");
+    let _ch1 = client.write_tls();
+    let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP256R1);
+    client.read_tls(&hrr);
+    client.process_new_packets().unwrap();
+    let _ch2 = client.write_tls();
+    client.read_tls(&synthetic_sh_record(CipherSuite::AES_256_GCM_SHA384));
+    let err = client.process_new_packets().unwrap_err();
+    assert!(
+        matches!(err, crate::tls::Error::IllegalParameter),
+        "suite switch after HRR must be illegal_parameter, got {err:?}"
+    );
+
+    // Control: the same flow with the HRR-pinned suite passes the pin
+    // check and fails later for a different reason (the synthetic SH
+    // has neither key_share nor pre_shared_key - no key exchange at
+    // all, `missing_extension`), proving the rejection above is the pin.
+    let mut client = fresh_client(b"hrr-suite-pin-ok");
+    let _ch1 = client.write_tls();
+    let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP256R1);
+    client.read_tls(&hrr);
+    client.process_new_packets().unwrap();
+    let _ch2 = client.write_tls();
+    client.read_tls(&synthetic_sh_record(CipherSuite::AES_128_GCM_SHA256));
+    let err = client.process_new_packets().unwrap_err();
+    assert!(
+        matches!(err, crate::tls::Error::MissingExtension),
+        "matching suite must pass the pin (and fail on missing key_share), got {err:?}"
+    );
+}
+
+#[test]
+fn empty_retry_cookie_is_not_a_valid_change() {
+    let mut rng = HmacDrbg::<Sha256>::new(b"empty-cookie", b"nonce", &[]);
+    let mut client = ClientConnection::new(
+        client_config(RootCertStore::new()),
+        "loopback.example",
+        &mut rng,
+    )
+    .unwrap();
+    client.write_tls();
+    client.read_tls(&synthetic_cookie_only_hrr_record(&[]));
+    assert_eq!(client.process_new_packets(), Err(crate::tls::Error::Decode));
+}
+
+/// RFC 8446 §4.1.2: after a cookie-only HelloRetryRequest the client may
+/// only add the cookie; its `key_share` list must be the one CH1
+/// carried. The default client ships shares for a subset of its offered
+/// groups, and CH2 used to grow to a share per offered group.
+#[test]
+fn cookie_only_hrr_keeps_ch1_key_shares() {
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"cookie-hrr-client", b"nonce", &[]);
+    let mut client =
+        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let ch1 = client.write_tls();
+    let ch1_groups = client_hello_share_groups(&ch1);
+    assert_eq!(
+        ch1_groups.len(),
+        super::client::DEFAULT_SHARE_GROUPS.len(),
+        "CH1 carries the default shares only"
+    );
+
+    client.read_tls(&synthetic_cookie_only_hrr_record(b"stateless-cookie"));
+    client.process_new_packets().unwrap();
+    let ch2 = client.write_tls();
+    assert!(!ch2.is_empty(), "client must emit CH2 after HRR");
+    assert_eq!(client_hello_share_groups(&ch2), ch1_groups);
+}
+
+/// RFC 8446 §4.1.4: a HelloRetryRequest commits the server to TLS 1.3;
+/// a TLS 1.2 ServerHello after it is a version change the client MUST
+/// reject. A version-spanning client (`offer_tls12`) used to hand such a
+/// ServerHello to the TLS 1.2 engine as a legitimate downgrade.
+#[test]
+fn rejects_tls12_server_hello_after_hello_retry_request() {
+    use crate::tls::codec::{ServerHello, write_record};
+
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"hrr-then-12-client", b"nonce", &[]);
+    let mut config = client_config(roots);
+    config.offer_tls12 = true;
+    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let _ch1 = client.write_tls();
+
+    client.read_tls(&synthetic_cookie_only_hrr_record(b"c"));
+    client.process_new_packets().unwrap();
+    let _ch2 = client.write_tls();
+
+    // A TLS 1.2 ServerHello: no `supported_versions`, a 1.2 suite.
+    let sh = ServerHello {
+        random: [0x55; 32],
+        session_id: Vec::new(),
+        cipher_suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        extensions: Vec::new(),
+    };
+    let mut out = Vec::new();
+    write_record(
+        &mut out,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &sh.encode(),
+    )
+    .unwrap();
+    client.read_tls(&out);
+    let err = client.process_new_packets().unwrap_err();
+    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    assert!(!client.downgrade_requested());
+}
+
+/// End-to-end HelloRetryRequest: server with
+/// `preferred_key_exchange_group = SECP384R1` and client advertising
+/// `[X25519, SECP384R1]` but only shipping a share for X25519. The
+/// server should send HRR, the client should retry with a SECP384R1
+/// share, and the handshake should complete with bidirectional app
+/// data flowing.
+#[test]
+fn hello_retry_request_preferred_group_loopback() {
+    let (mut server_config, cert_der) = rsa_server();
+    server_config =
+        server_config.with_preferred_key_exchange_group(crate::tls::NamedGroup::Secp384r1);
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"hrr-loop-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"hrr-loop-server", b"nonce", &[]);
+
+    // Advertise X25519 and SECP384R1, ship a key_share only for X25519.
+    let mut client = ClientConnection::new_with_offer_partial_shares(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519, NamedGroup::SECP384R1],
+        &[NamedGroup::X25519],
+    );
+    let mut server = ServerConnection::new(server_config, srng);
+
+    // Drive the I/O loop. A successful HRR exchange adds an extra
+    // CH/SH round-trip, so 24 iterations is the practical ceiling.
+    drive_pair(&mut client, &mut server);
+
+    assert!(!client.is_handshaking(), "client did not finish after HRR");
+    assert!(!server.is_handshaking(), "server did not finish after HRR");
+
+    client.send_application_data(b"hrr ping").unwrap();
+    let c = client.write_tls();
+    server.read_tls(&c);
+    server.process_new_packets().unwrap();
+    assert_eq!(server.take_received_plaintext(), b"hrr ping");
+
+    server.send_application_data(b"hrr pong").unwrap();
+    let s = server.write_tls();
+    client.read_tls(&s);
+    client.process_new_packets().unwrap();
+    assert_eq!(client.take_received_plaintext(), b"hrr pong");
+}
+
+/// Negative: a CH2 that flips its `signature_algorithms` is rejected
+/// with `illegal_parameter` (RFC 8446 §4.1.4 immutability).
+#[test]
+fn hello_retry_request_immutability_violation() {
+    use crate::tls::codec::extension as ext;
+    use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
+
+    let (mut server_config, _cert_der) = rsa_server();
+    server_config =
+        server_config.with_preferred_key_exchange_group(crate::tls::NamedGroup::Secp384r1);
+    let srng = HmacDrbg::<Sha256>::new(b"hrr-imm-server", b"nonce", &[]);
+    let mut server = ServerConnection::new(server_config, srng);
+
+    // Build an honest client just to harvest a valid CH1.
+    let mut crng = HmacDrbg::<Sha256>::new(b"hrr-imm-client", b"nonce", &[]);
+    let mut roots = RootCertStore::new();
+    roots.add_der(_cert_der).unwrap();
+    let mut client = ClientConnection::new_with_offer_partial_shares(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519, NamedGroup::SECP384R1],
+        &[NamedGroup::X25519],
+    );
+
+    // Hand CH1 to the server; pull HRR back.
+    let ch1 = client.write_tls();
+    server.read_tls(&ch1);
+    server.process_new_packets().unwrap();
+    let hrr = server.write_tls();
+    assert!(!hrr.is_empty(), "server must emit HRR");
+
+    // Deliver HRR to the client so it builds CH2 honestly.
+    client.read_tls(&hrr);
+    client.process_new_packets().unwrap();
+    let ch2_record = client.write_tls();
+    assert!(!ch2_record.is_empty(), "client must emit CH2");
+
+    // Surgery on CH2: rewrite the `signature_algorithms` body to a
+    // single ED25519 entry so it differs from CH1 (which advertises
+    // the default broader set). u16 list_len(2) ‖ u16 ED25519(0x0807).
+    let body = &ch2_record[5..];
+    let mut c = ReadCursor::new(body);
+    let (_ty, hsbody) = read_handshake(&mut c).unwrap();
+    let mut ch2 = ClientHello::decode(hsbody).unwrap();
+    let _ = ext::find; // keep import live across cfg combos
+    for (t, b) in &mut ch2.extensions {
+        if *t == ExtensionType::SIGNATURE_ALGORITHMS {
+            *b = alloc::vec![0x00, 0x02, 0x08, 0x07];
+        }
+    }
+    let new_body = ch2.encode();
+    let mut new_record = Vec::new();
+    crate::tls::codec::write_record(
+        &mut new_record,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &new_body,
+    )
+    .unwrap();
+
+    server.read_tls(&new_record);
+    let err = server.process_new_packets().unwrap_err();
+    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+}
+
+/// TLS-CORE-7(c) - RFC 8446 §4.1.4: a HelloRetryRequest MUST NOT select
+/// a group the ClientHello already carried a `key_share` for; the client
+/// MUST abort with `illegal_parameter` instead of re-sending a share the
+/// server already had.
+#[test]
+fn client_rejects_hrr_selecting_an_already_shared_group() {
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"hrr-shared-c", b"nonce", &[]);
+    // Shares for BOTH offered groups.
+    let mut client = ClientConnection::new_with_offer(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+    );
+    let _ch1 = client.write_tls();
+    let hrr = retry_record(NamedGroup::SECP256R1);
+    client.read_tls(&hrr);
+    assert!(matches!(
+        client.process_new_packets(),
+        Err(Error::IllegalParameter)
+    ));
+    // Only the fatal alert goes out - no CH2.
+    let out = client.write_tls();
+    assert_eq!(out.first(), Some(&crate::tls::ContentType::Alert.as_u8()));
+    assert_eq!(out.len(), 5 + 2, "exactly one alert record, no CH2");
+}
+
+/// Builds a synthetic HelloRetryRequest record (handshake content type,
+/// plaintext): a `ServerHello` whose random is the HRR sentinel, carrying
+/// the given `selected_group` and the standard `supported_versions(TLS1.3)`.
+fn synthetic_hrr_record(suite: CipherSuite, selected_group: NamedGroup) -> Vec<u8> {
+    use crate::tls::codec::{ExtensionType, ServerHello, hs_type, put_u16};
+    // HRR magic random from RFC 8446 §4.1.3.
+    let hrr_random: [u8; 32] = [
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
+        0x33, 0x9c,
+    ];
+
+    // key_share extension body: selected_group u16.
+    let mut ks_body = Vec::new();
+    put_u16(&mut ks_body, selected_group.0);
+
+    // supported_versions extension body: 0x0304.
+    let sv_body = alloc::vec![0x03, 0x04];
+
+    let sh = ServerHello {
+        random: hrr_random,
+        session_id: Vec::new(),
+        cipher_suite: suite,
+        extensions: alloc::vec![
+            (ExtensionType::SUPPORTED_VERSIONS, sv_body),
+            (ExtensionType::KEY_SHARE, ks_body),
+        ],
+    };
+    let body = sh.encode();
+    assert_eq!(body[0], hs_type::SERVER_HELLO);
+
+    // Wrap as a handshake-type plaintext record.
+    let mut out = Vec::new();
+    crate::tls::codec::write_record(
+        &mut out,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &body,
+    )
+    .unwrap();
+    out
+}
+
+/// A HelloRetryRequest carrying only a `cookie` (RFC 8446 §4.2.2).
+fn synthetic_cookie_only_hrr_record(cookie: &[u8]) -> Vec<u8> {
+    use crate::tls::codec::{ExtensionType, ServerHello, write_record};
+    let hrr_random: [u8; 32] = [
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
+        0x33, 0x9c,
+    ];
+    let mut cookie_body = Vec::new();
+    crate::tls::codec::with_len_u16(&mut cookie_body, |b| b.extend_from_slice(cookie));
+    let sh = ServerHello {
+        random: hrr_random,
+        session_id: Vec::new(),
+        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+        extensions: alloc::vec![
+            (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+            (ExtensionType(0x002c), cookie_body),
+        ],
+    };
+    let mut out = Vec::new();
+    write_record(
+        &mut out,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &sh.encode(),
+    )
+    .unwrap();
+    out
+}
+
+/// The `key_share` groups of a plaintext ClientHello record.
+fn client_hello_share_groups(record: &[u8]) -> Vec<NamedGroup> {
+    use crate::tls::codec::extension as ext;
+    use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
+    let mut c = ReadCursor::new(&record[5..]);
+    let (ty, body) = read_handshake(&mut c).unwrap();
+    assert_eq!(ty, crate::tls::codec::hs_type::CLIENT_HELLO);
+    let ch = ClientHello::decode(body).unwrap();
+    let ks = ext::find(&ch.extensions, ExtensionType::KEY_SHARE).unwrap();
+    ext::parse_client_key_shares(ks)
+        .unwrap()
+        .into_iter()
+        .map(|(g, _)| g)
+        .collect()
+}
+
+/// A plaintext HelloRetryRequest record (AES_128_GCM_SHA256, TLS 1.3) whose
+/// `key_share` selects `selected_group`.
+fn retry_record(selected_group: crate::tls::codec::NamedGroup) -> Vec<u8> {
+    use crate::tls::codec::{CipherSuite, ExtensionType, ServerHello, put_u16, write_record};
+    let mut ks_body = Vec::new();
+    put_u16(&mut ks_body, selected_group.0);
+    let sh = ServerHello {
+        random: crate::tls::codec::HRR_RANDOM,
+        session_id: Vec::new(),
+        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+        extensions: alloc::vec![
+            (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+            (ExtensionType::KEY_SHARE, ks_body),
+        ],
+    };
+    let body = sh.encode();
+    let mut out = Vec::new();
+    write_record(
+        &mut out,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &body,
+    )
+    .unwrap();
+    out
+}

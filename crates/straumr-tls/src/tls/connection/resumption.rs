@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::super::config::{Config, ServerAuth};
+use super::super::config::Config;
 use super::super::conn::ResumptionSessionKind;
 use super::super::error::Error;
 
@@ -27,7 +27,7 @@ pub struct ResumptionSession(pub(super) ResumptionSessionKind, pub(super) Arc<Ev
 /// session so a resumption can be checked against it again.
 pub(super) struct Evidence {
     pub(super) issued: u64,
-    pub(super) verified: bool,
+    pub(super) verified: crate::tls::config::ChainStatus,
     pub(super) chain: Vec<Vec<u8>>,
     pub(super) staple: Option<Vec<u8>>,
 }
@@ -35,7 +35,7 @@ pub(super) struct Evidence {
 /// How a client connection records the evidence of the session it takes.
 pub(super) struct Capture {
     pub(super) issued: u64,
-    pub(super) verified: bool,
+    pub(super) verified: crate::tls::config::ChainStatus,
     pub(super) offered: Option<Arc<Evidence>>,
 }
 
@@ -45,13 +45,13 @@ impl ResumptionSession {
         config: &Config,
         name: Option<&str>,
         now: u64,
-        verified: bool,
+        verified: crate::tls::config::ChainStatus,
     ) -> bool {
         let evidence = &self.1;
         if evidence.verified != verified || !self.0.evidence_current(evidence.issued, now) {
             return false;
         }
-        if !verified {
+        if verified == crate::tls::config::ChainStatus::Unchecked {
             return true;
         }
         let Some(name) = name else {
@@ -107,8 +107,7 @@ pub(super) fn prepare_client(cfg: &Config) -> Result<PreparedClient, Error> {
     // Only a plain X.509 server checked by the built-in verifier leaves
     // evidence resumption can check again; a platform verifier runs as a
     // certificate verifier too.
-    let plain_x509 =
-        !cfg.server_trust_has_alternates() && !matches!(cfg.server_auth, ServerAuth::Platform(_));
+    let plain_x509 = !cfg.server_trust_has_alternates() && !cfg.server_auth.runs_own_verifier();
     let Some(issued) = cfg
         .clock
         .unix_seconds()
@@ -125,7 +124,7 @@ pub(super) fn prepare_client(cfg: &Config) -> Result<PreparedClient, Error> {
             capture: None,
         });
     };
-    let verified = matches!(cfg.server_auth, ServerAuth::Builtin);
+    let verified = cfg.server_auth.chain_status();
     let mut resumption = cfg.resumption.clone();
     if resumption
         .as_ref()

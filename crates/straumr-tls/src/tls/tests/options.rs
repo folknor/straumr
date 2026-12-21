@@ -103,53 +103,7 @@ fn unverifying_client(min: ProtocolVersion, max: ProtocolVersion) -> ConfigBuild
         .verify_certificates(false)
 }
 
-/// The outcome of [`run`]: each side's first error, if any.
-struct Outcome {
-    client: Result<(), Error>,
-    server: Result<(), Error>,
-}
-
-/// Drives `client` and `server` against each other until both complete or
-/// one fails. Bytes a failing side queued (its fatal alert) are still
-/// delivered to the peer, the way a host that flushes before closing would.
-fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
-    let mut out = Outcome {
-        client: Ok(()),
-        server: Ok(()),
-    };
-    for _ in 0..64 {
-        if out.client.is_ok()
-            && let Err(e) = client.drive()
-        {
-            out.client = Err(e);
-        }
-        let c = client.pop().unwrap();
-        if !c.is_empty()
-            && out.server.is_ok()
-            && let Err(e) = server.feed(&c)
-        {
-            out.server = Err(e);
-        }
-        if out.server.is_ok()
-            && let Err(e) = server.drive()
-        {
-            out.server = Err(e);
-        }
-        let s = server.pop().unwrap();
-        if !s.is_empty()
-            && out.client.is_ok()
-            && let Err(e) = client.feed(&s)
-        {
-            out.client = Err(e);
-        }
-        let done = client.is_handshake_complete() && server.is_handshake_complete();
-        let failed = out.client.is_err() || out.server.is_err();
-        if (done || failed) && c.is_empty() && s.is_empty() {
-            break;
-        }
-    }
-    out
-}
+use crate::tls::pair::run;
 
 /// A 1024-bit RSA server certificate is refused under the default 2048-bit
 /// floor, and accepted once the client opts in with `min_rsa_key_bits` -
@@ -1016,8 +970,8 @@ fn certificate_alert_codes() {
 /// OpenSSL-generated 512-bit RSA self-signed certificate for [`HOST`]
 /// (`openssl req -x509 -newkey rsa:512 -sha256`, CA:FALSE, serverAuth +
 /// clientAuth, valid 2026-10-29..2046-10-24) and its PKCS#8 key.
-const RSA512_CERT_PEM: &str = include_str!("../../testdata/rsa512_selfsigned_cert.pem");
-const RSA512_KEY_PEM: &str = include_str!("../../testdata/rsa512_selfsigned_key.pem");
+const RSA512_CERT_PEM: &str = include_str!("../../../testdata/rsa512_selfsigned_cert.pem");
+const RSA512_KEY_PEM: &str = include_str!("../../../testdata/rsa512_selfsigned_key.pem");
 
 /// End to end over TLS 1.2 (`ECDHE-RSA` with an `rsa_pkcs1_sha256`
 /// `ServerKeyExchange`): a 512-bit RSA server certificate is refused by
@@ -1101,7 +1055,7 @@ fn ticket_lifetime_bounds_resumption_on_both_versions() {
         let server_cfg = server_builder(v, v, chain.clone(), key.clone())
             .clock(std::sync::Arc::<HandClock>::clone(&clock))
             .ticket_key([0x42; 32])
-            .ticket_lifetime(LIFETIME)
+            .ticket_lifetime(crate::tls::TicketLifetime::new(LIFETIME).unwrap())
             .build()
             .unwrap();
         let client = |session: Option<crate::tls::ResumptionSession>| {

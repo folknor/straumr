@@ -27,6 +27,7 @@ mod engine;
 pub(crate) mod resumption;
 mod select;
 #[cfg(test)]
+#[path = "../tests/mod.rs"]
 mod tests;
 pub(crate) mod translate;
 
@@ -166,7 +167,8 @@ impl Connection {
     pub fn client(config: &Config) -> Result<Self, Error> {
         let plan = config.plan()?;
         let prepared = resumption::prepare_client(config)?;
-        let blocks = translate::client_verifier(config, &config.certificate_verifier)
+        let blocks = translate::common(config)
+            .client_verifier
             .as_ref()
             .is_some_and(|v| v.blocks());
         let engine: Box<dyn SessionEngine> = match plan.admitted {

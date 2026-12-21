@@ -176,6 +176,29 @@ pub(crate) enum ServerAuth {
     Platform(Arc<dyn CertificateVerifier>),
 }
 
+impl ServerAuth {
+    pub(crate) fn requires_name(&self) -> bool {
+        !matches!(self, Self::Dangerous)
+    }
+    pub(crate) fn runs_own_verifier(&self) -> bool {
+        matches!(self, Self::Platform(_))
+    }
+    pub(crate) fn chain_status(&self) -> ChainStatus {
+        match self {
+            Self::Builtin => ChainStatus::Verified,
+            Self::Dangerous | Self::Platform(_) => ChainStatus::Unchecked,
+        }
+    }
+}
+
+/// Whether the built-in path check applies. Platform verification runs
+/// separately and cannot issue reusable client evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChainStatus {
+    Verified,
+    Unchecked,
+}
+
 /// Supplies TLS certificate, ticket and replay-window timestamps.
 /// Share the same clock among connections sharing a replay window.
 pub trait Clock: Send + Sync {
@@ -266,12 +289,12 @@ pub struct Config {
     /// the lifetime the TLS 1.3 `NewSessionTicket` advertises (and the TLS
     /// 1.2 lifetime hint), and the age past which the server refuses a
     /// ticket it issued. Two hours by default; 1 to 604800 (seven days, RFC
-    /// 8446 §4.6.1), anything else is refused by [`ConfigBuilder::build`].
+    /// 8446 §4.6.1), validated by [`TicketLifetime::new`].
     /// Clients here keep a TLS 1.2 session for at most a day whatever the
     /// server says.
-    pub(crate) ticket_lifetime: u32,
-    /// Cap on bytes the server accepts as 0-RTT early data. `0` = no 0-RTT.
-    pub(crate) max_early_data_size: u32,
+    pub(crate) ticket_lifetime: TicketLifetime,
+    /// Cap on bytes the server accepts as 0-RTT early data. `None` disables 0-RTT.
+    pub(crate) max_early_data_size: Option<core::num::NonZeroU32>,
     /// 0-RTT replay window (TLS 1.3 server). `None` = the process-wide
     /// [`ReplayWindow::shared`]; there is no way to skip the check.
     pub(crate) replay_window: Option<ReplayWindow>,
@@ -332,7 +355,7 @@ pub struct Config {
     /// group or request a retry. TLS 1.2 uses X25519, P-256 and P-384.
     pub(crate) key_exchange_groups: Option<Vec<NamedGroup>>,
     /// `record_size_limit` extension (RFC 8449). `None` = library default.
-    pub(crate) record_size_limit: Option<u16>,
+    pub(crate) record_size_limit: Option<RecordSizeLimit>,
     /// Require Extended Master Secret in TLS 1.2 (default). Setting this
     /// to false permits full handshakes with legacy peers. Connections
     /// without EMS cannot resume or export keying material.
@@ -517,13 +540,14 @@ pub struct Config {
 /// computed once and shared behind an `Arc`.
 #[derive(Default)]
 pub(crate) struct Engines {
+    pub(crate) common: std::sync::OnceLock<Arc<super::opts::EngineCommon>>,
     pub(crate) plan: std::sync::OnceLock<Result<VersionPlan, ConfigError>>,
     pub(crate) server13: std::sync::OnceLock<Result<Arc<super::conn::ServerConfig>, super::Error>>,
     pub(crate) server12:
         std::sync::OnceLock<Result<Arc<super::conn::ServerConfig12>, super::Error>>,
     /// Without the resumption session, which each connection adds itself.
-    pub(crate) client13: std::sync::OnceLock<Result<super::conn::ClientConfig, super::Error>>,
-    pub(crate) client12: std::sync::OnceLock<Result<super::conn::ClientConfig12, super::Error>>,
+    pub(crate) client13: std::sync::OnceLock<super::conn::ClientConfig>,
+    pub(crate) client12: std::sync::OnceLock<super::conn::ClientConfig12>,
 }
 
 /// A caller-supplied peer-certificate check, installed via
@@ -642,8 +666,8 @@ impl Default for Config {
             stapled_crl: None,
             stapled_ocsp_response: None,
             ticket_key: None,
-            ticket_lifetime: super::limits::TICKET_LIFETIME_DEFAULT,
-            max_early_data_size: 0,
+            ticket_lifetime: TicketLifetime::default(),
+            max_early_data_size: None,
             replay_window: None,
             alpn_protocols: Vec::new(),
             cipher_suites: None,
@@ -766,7 +790,7 @@ impl Config {
         let tls13 = self.max_version == ProtocolVersion::TLSv1_3;
         // A hybrid-only client must not advertise a TLS 1.2 fallback.
         if self.key_exchange_groups.as_ref().is_some_and(Vec::is_empty) {
-            return Err(ConfigError::NoGroups);
+            return Err(ConfigError::NoUsableGroups);
         }
         let suites = self.cipher_suites.as_deref();
         let usable13 = tls13 && super::crypto::restriction_allows(suites, ProtocolVersion::TLSv1_3);
@@ -779,11 +803,11 @@ impl Config {
                 .iter()
                 .any(|g| super::codec::NamedGroup::TLS12.contains(&g.to_wire()))
         });
-        let usable =
-            Versions::from_flags(usable12 && groups12, usable13).ok_or(ConfigError::NoGroups)?;
+        let usable = Versions::from_flags(usable12 && groups12, usable13)
+            .ok_or(ConfigError::NoUsableGroups)?;
         Ok(VersionPlan {
             admitted: Versions::from_flags(tls12 && groups12, tls13)
-                .ok_or(ConfigError::NoGroups)?,
+                .ok_or(ConfigError::NoUsableGroups)?,
             usable,
         })
     }
@@ -823,10 +847,7 @@ impl Config {
         if self.rng.is_none() {
             return Err(ConfigError::MissingEntropySource);
         }
-        if !(1..=super::limits::TICKET_LIFETIME_MAX).contains(&self.ticket_lifetime) {
-            return Err(ConfigError::TicketLifetime);
-        }
-        if matches!(self.server_auth, ServerAuth::Platform(_))
+        if self.server_auth.runs_own_verifier()
             && (self.server_trust_has_alternates()
                 || !self.roots.is_empty()
                 || self.roots.distrust_identities().next().is_some()
@@ -898,6 +919,8 @@ impl VersionPlan {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ConfigError {
+    /// The connector has neither bundled nor explicit trust.
+    MissingTrust,
     /// [`Config::min_version`] or [`Config::max_version`] is not TLS 1.2 or
     /// TLS 1.3.
     UnsupportedVersion,
@@ -907,7 +930,7 @@ pub enum ConfigError {
     /// [`NamedGroup::ALL`].
     UnsupportedGroup,
     /// [`Config::key_exchange_groups`] leaves no usable group for the enabled versions.
-    NoGroups,
+    NoUsableGroups,
     /// The configured protocol range includes TLS 1.2, which cannot
     /// suspend the handshake for external signing.
     ExternalSigningRequiresTls13,
@@ -922,6 +945,8 @@ pub enum ConfigError {
     MissingEntropySource,
     /// [`Config::ticket_lifetime`] is zero or longer than seven days.
     TicketLifetime,
+    /// A record limit outside the RFC 8449 bounds.
+    RecordSizeLimit,
     /// [`ConfigBuilder::platform_verifier`] delegates trust to the platform,
     /// and something else that decides trust is also configured: roots,
     /// distrust entries, CRLs, a pinned verification time, a non-default
@@ -936,12 +961,13 @@ pub enum ConfigError {
 impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            ConfigError::MissingTrust => "enable webpki-roots or provide explicit trust",
             ConfigError::UnsupportedVersion => {
                 "TLS versions other than 1.2 and 1.3 are not supported"
             }
             ConfigError::InvertedVersions => "min_version is above max_version",
             ConfigError::UnsupportedGroup => "unsupported key-exchange group",
-            ConfigError::NoGroups => "no usable key-exchange group",
+            ConfigError::NoUsableGroups => "no usable key-exchange group",
             ConfigError::ExternalSigningRequiresTls13 => {
                 "external signing requires a minimum version of TLS 1.3"
             }
@@ -954,6 +980,7 @@ impl core::fmt::Display for ConfigError {
             ConfigError::MissingEntropySource => {
                 "Config has no entropy source (set ConfigBuilder::rng)"
             }
+            ConfigError::RecordSizeLimit => "record_size_limit must be 64 to 16385 bytes",
             ConfigError::TicketLifetime => "ticket_lifetime must be 1 s to 7 days",
             ConfigError::PlatformVerifierConflict => {
                 "a platform verifier cannot be combined with other trust settings"
@@ -1280,7 +1307,7 @@ impl ConfigBuilder {
     }
     /// TLS 1.2 / 1.3 server: seconds an issued ticket stays good. See
     /// [`Config::ticket_lifetime`].
-    pub fn ticket_lifetime(mut self, seconds: u32) -> Self {
+    pub fn ticket_lifetime(mut self, seconds: TicketLifetime) -> Self {
         self.inner.ticket_lifetime = seconds;
         self
     }
@@ -1300,7 +1327,7 @@ impl ConfigBuilder {
     /// accepts early data, replay window or not: every 0-RTT flight falls
     /// back to the 1-RTT handshake.
     pub fn max_early_data(mut self, max: u32) -> Self {
-        self.inner.max_early_data_size = max;
+        self.inner.max_early_data_size = core::num::NonZeroU32::new(max);
         self
     }
     /// TLS 1.3 server: the anti-replay set for 0-RTT, in place of the
@@ -1311,7 +1338,7 @@ impl ConfigBuilder {
         self
     }
     /// `record_size_limit` (RFC 8449) advertised on the wire.
-    pub fn record_size_limit(mut self, n: u16) -> Self {
+    pub fn record_size_limit(mut self, n: RecordSizeLimit) -> Self {
         self.inner.record_size_limit = Some(n);
         self
     }
@@ -1588,12 +1615,7 @@ mod tests {
                 base().versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2),
                 ConfigError::InvertedVersions,
             ),
-            (base().key_exchange_groups(&[]), ConfigError::NoGroups),
-            (base().ticket_lifetime(0), ConfigError::TicketLifetime),
-            (
-                base().ticket_lifetime(super::super::limits::TICKET_LIFETIME_MAX + 1),
-                ConfigError::TicketLifetime,
-            ),
+            (base().key_exchange_groups(&[]), ConfigError::NoUsableGroups),
             (base().cipher_suites(&[]), ConfigError::NoUsableCipherSuites),
             (
                 base()
@@ -1777,5 +1799,78 @@ mod tests {
             .stapled_ocsp_response(vec![1, 2, 3])
             .identity(chain_for(&second), SigningKey::Ed25519(second));
         assert!(first_install.inner.stapled_ocsp_response.is_some());
+    }
+}
+
+/// Lifetime of a server-issued ticket, from one second through seven days.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TicketLifetime(core::num::NonZeroU32);
+impl TicketLifetime {
+    pub fn new(seconds: u32) -> Result<Self, ConfigError> {
+        core::num::NonZeroU32::new(seconds)
+            .filter(|s| s.get() <= super::limits::TICKET_LIFETIME_MAX)
+            .map(Self)
+            .ok_or(ConfigError::TicketLifetime)
+    }
+    pub fn seconds(self) -> u32 {
+        self.0.get()
+    }
+}
+impl Default for TicketLifetime {
+    fn default() -> Self {
+        Self::new(super::limits::TICKET_LIFETIME_DEFAULT).expect("valid default ticket lifetime")
+    }
+}
+
+/// RFC 8449 protected plaintext limit from 64 through 16,385 bytes.
+/// TLS 1.3 includes the inner content type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordSizeLimit(u16);
+impl RecordSizeLimit {
+    pub fn new(bytes: u16) -> Result<Self, ConfigError> {
+        if (64..=super::codec::extension::RECORD_SIZE_LIMIT_MAX).contains(&bytes) {
+            Ok(Self(bytes))
+        } else {
+            Err(ConfigError::RecordSizeLimit)
+        }
+    }
+    pub fn bytes(self) -> u16 {
+        self.0
+    }
+
+    pub(crate) fn send_cap(self, version: ProtocolVersion) -> usize {
+        let inner = usize::from(version == ProtocolVersion::TLSv1_3);
+        (usize::from(self.0) - inner).min(super::codec::MAX_PLAINTEXT_FRAGMENT)
+    }
+
+    /// TLS 1.3 counts the entire inner plaintext, including any padding.
+    pub(crate) fn accepts_inbound(self, version: ProtocolVersion, len: usize) -> bool {
+        len <= self.send_cap(version) + usize::from(version == ProtocolVersion::TLSv1_3)
+    }
+}
+
+#[test]
+fn configured_limits() {
+    for n in [0, 63, 16386, u16::MAX] {
+        assert_eq!(RecordSizeLimit::new(n), Err(ConfigError::RecordSizeLimit));
+    }
+    for n in [0, 604801, u32::MAX] {
+        assert_eq!(TicketLifetime::new(n), Err(ConfigError::TicketLifetime));
+    }
+    for n in [1, 604800] {
+        assert_eq!(TicketLifetime::new(n).unwrap().seconds(), n);
+    }
+    for (version, min_cap, max_len) in [
+        (ProtocolVersion::TLSv1_2, 64, 16384),
+        (ProtocolVersion::TLSv1_3, 63, 16385),
+    ] {
+        let min = RecordSizeLimit::new(64).unwrap();
+        assert_eq!(min.send_cap(version), min_cap);
+        assert!(min.accepts_inbound(version, 64));
+        assert!(!min.accepts_inbound(version, 65));
+        let max = RecordSizeLimit::new(16385).unwrap();
+        assert_eq!(max.send_cap(version), 16384);
+        assert!(max.accepts_inbound(version, max_len));
+        assert!(!max.accepts_inbound(version, max_len + 1));
     }
 }

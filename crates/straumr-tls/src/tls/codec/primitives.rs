@@ -311,6 +311,8 @@ u16_id!(
         /// handshake message (type 25) in place of `Certificate`.
         #[expect(dead_code)]
         COMPRESS_CERTIFICATE = 0x001b,
+        /// ClientHello padding (RFC 7685).
+        PADDING = 0x0015,
         /// extended_master_secret (RFC 7627). Empty-body extension that, when
         /// echoed by both peers in CH/SH, switches the TLS 1.2 master-secret
         /// derivation to `PRF(premaster, "extended master secret",

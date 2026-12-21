@@ -72,36 +72,20 @@ fn client(version: ProtocolVersion, suite: u16, trust: &[u8]) -> ConfigBuilder {
     Config::builder()
         .os_rng()
         .versions(version, version)
-        .cipher_suites(&[super::SupportedCipherSuite::from_codepoint(suite).unwrap()])
+        .cipher_suites(&[crate::tls::SupportedCipherSuite::from_codepoint(suite).unwrap()])
         .alpn(vec![b"h2".to_vec()])
         .server_name(HOST)
         .roots(roots_of(trust))
         .verification_time(Time::utc(2030, 6, 1, 0, 0, 0))
 }
 
-/// Moves bytes both ways until neither side has any.
-fn pump(c: &mut Connection, s: &mut Connection) {
-    for _ in 0..64 {
-        let a = c.pop().unwrap();
-        if !a.is_empty() {
-            s.feed(&a).unwrap();
-        }
-        let b = s.pop().unwrap();
-        if !b.is_empty() {
-            c.feed(&b).unwrap();
-        }
-        if a.is_empty() && b.is_empty() {
-            return;
-        }
-    }
-    panic!("pump did not settle");
-}
+use crate::tls::pair::drive_pair;
 
 fn connect(client_cfg: &Config, server_cfg: &Config) -> (Connection, Connection) {
     let mut c = Connection::client(client_cfg).unwrap();
     let mut s = Connection::server(server_cfg).unwrap();
     drop(c.drive());
-    pump(&mut c, &mut s);
+    drive_pair(&mut c, &mut s);
     assert!(c.is_handshake_complete() && s.is_handshake_complete());
     (c, s)
 }
@@ -109,7 +93,7 @@ fn connect(client_cfg: &Config, server_cfg: &Config) -> (Connection, Connection)
 /// Sends `data` from `from` to `to` and returns what `to` received.
 fn echo(from: &mut Connection, to: &mut Connection, data: &[u8]) -> Vec<u8> {
     from.send(data).unwrap();
-    pump(from, to);
+    drive_pair(from, to);
     to.recv().unwrap()
 }
 
@@ -163,7 +147,7 @@ fn round_trip_every_suite() {
             let (mut c, mut s) = connect(&client_cfg, &server_cfg);
             assert_eq!(
                 s.negotiated_cipher_suite()
-                    .map(super::SupportedCipherSuite::codepoint),
+                    .map(crate::tls::SupportedCipherSuite::codepoint),
                 Some(suite)
             );
             // Several records each way so the sequence numbers are non-zero
@@ -201,10 +185,10 @@ fn round_trip_every_suite() {
             assert_eq!(echo(&mut c, &mut s, b"third process"), b"third process");
 
             s.close().unwrap();
-            pump(&mut c, &mut s);
+            drive_pair(&mut c, &mut s);
             assert!(c.received_close_notify());
             c.close().unwrap();
-            pump(&mut c, &mut s);
+            drive_pair(&mut c, &mut s);
             assert!(s.received_close_notify());
         }
     }
@@ -330,10 +314,13 @@ fn client_certificate_is_carried() {
 #[test]
 fn record_size_limit_is_carried() {
     let (sb, der) = server();
-    let server_cfg = sb.record_size_limit(1024).build().unwrap();
+    let server_cfg = sb
+        .record_size_limit(crate::tls::RecordSizeLimit::new(1024).unwrap())
+        .build()
+        .unwrap();
     for (version, suite) in [(V13, 0x1301), (V12, 0xC02B)] {
         let client_cfg = client(version, suite, &der)
-            .record_size_limit(512)
+            .record_size_limit(crate::tls::RecordSizeLimit::new(512).unwrap())
             .build()
             .unwrap();
         let (mut c, s) = connect(&client_cfg, &server_cfg);
@@ -384,7 +371,7 @@ fn export_requires_quiescence() {
         s.feed(&c.pop().unwrap()).unwrap();
         refused(&s);
         refused(&c);
-        pump(&mut c, &mut s);
+        drive_pair(&mut c, &mut s);
         refused(&c);
         s.export_established().unwrap();
 

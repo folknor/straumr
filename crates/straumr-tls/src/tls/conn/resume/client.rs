@@ -68,7 +68,7 @@ fn within_lifetime(start: u64, now: u64, lifetime: u32) -> bool {
 #[derive(Clone)]
 pub(crate) struct SessionScope {
     pub server_name: String,
-    pub verify_certificates: bool,
+    pub chain_status: crate::tls::config::ChainStatus,
     pub ticket: Vec<u8>,
     /// Unix seconds, independent of any pinned certificate time.
     pub received_at: u64,
@@ -79,7 +79,7 @@ impl SessionScope {
     pub fn capture(
         version: SessionVersion,
         name: &str,
-        verified: bool,
+        verified: crate::tls::config::ChainStatus,
         clock: &dyn Clock,
         ticket: Vec<u8>,
         seconds: u32,
@@ -89,7 +89,7 @@ impl SessionScope {
         }
         Some(Self {
             server_name: name.into(),
-            verify_certificates: verified,
+            chain_status: verified,
             ticket,
             received_at: clock.unix_seconds()?,
             lifetime_seconds: seconds,
@@ -100,12 +100,12 @@ impl SessionScope {
         &self,
         version: SessionVersion,
         name: &str,
-        verified: bool,
+        verified: crate::tls::config::ChainStatus,
         now: Option<u64>,
     ) -> bool {
         version.cacheable(&self.ticket, self.lifetime_seconds)
             && self.server_name.eq_ignore_ascii_case(name)
-            && self.verify_certificates == verified
+            && self.chain_status == verified
             && now.is_some_and(|now| {
                 within_lifetime(
                     self.received_at,
@@ -120,7 +120,7 @@ impl core::fmt::Debug for SessionScope {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SessionScope")
             .field("server_name", &self.server_name)
-            .field("verify_certificates", &self.verify_certificates)
+            .field("chain_status", &self.chain_status)
             .field(
                 "ticket",
                 &format_args!("<{} bytes, redacted>", self.ticket.len()),
@@ -132,7 +132,12 @@ impl core::fmt::Debug for SessionScope {
 }
 
 impl StoredSession {
-    pub fn offerable(&self, name: &str, verified: bool, now: Option<u64>) -> bool {
+    pub fn offerable(
+        &self,
+        name: &str,
+        verified: crate::tls::config::ChainStatus,
+        now: Option<u64>,
+    ) -> bool {
         self.scope
             .offerable(SessionVersion::Tls13, name, verified, now)
     }
@@ -143,7 +148,12 @@ impl StoredSession12 {
         SessionVersion::Tls12 { ems: self.ems_used }
     }
 
-    pub fn offerable(&self, name: &str, verified: bool, now: Option<u64>) -> bool {
+    pub fn offerable(
+        &self,
+        name: &str,
+        verified: crate::tls::config::ChainStatus,
+        now: Option<u64>,
+    ) -> bool {
         self.cipher_suite
             .is_some_and(|id| id.version() == crate::tls::ProtocolVersion::TLSv1_2)
             && self.scope.offerable(self.version(), name, verified, now)
@@ -171,9 +181,9 @@ pub(crate) struct StoredSession {
     pub age_add: u32,
     /// `max_early_data_size` from the ticket, when the server advertised
     /// 0-RTT capability.
-    pub max_early_data_size: Option<u32>,
+    pub max_early_data_size: Option<core::num::NonZeroU32>,
     /// Server limit negotiated under the ticket's original keys (RFC 8449).
-    pub early_record_limit: Option<u16>,
+    pub early_record_limit: Option<crate::tls::RecordSizeLimit>,
     /// ALPN protocol negotiated on the originating connection, if any.
     pub negotiated_alpn: Option<Vec<u8>>,
     /// RFC 8446 §4.6.1: 0-RTT is keyed under this suite, so early data is
@@ -210,7 +220,7 @@ pub(crate) struct StoredSession12 {
     pub scope: SessionScope,
     /// The 48-byte master secret derived on the originating connection - the
     /// resumed handshake's PRF expands this into a fresh key block.
-    pub master_secret: [u8; 48],
+    pub master_secret: crate::tls::secret::MasterSecret,
     /// The cipher-suite of the originating connection. The resumed handshake
     /// MUST pick this same suite.
     pub cipher_suite: Option<SupportedCipherSuite>,
@@ -236,16 +246,6 @@ impl core::fmt::Debug for StoredSession12 {
     }
 }
 
-// A stored session is the long-lived home of a connection's master secret
-// (it outlives the connection that derived it, waiting for resumption).
-// Scrub the secret when the session is dropped, with the crate's volatile
-// `zeroize` stores.
-impl Drop for StoredSession12 {
-    fn drop(&mut self) {
-        crate::tls::conn::wipe(&mut self.master_secret);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,7 +259,7 @@ mod tests {
             SessionScope::capture(
                 version,
                 "Example.org",
-                true,
+                crate::tls::config::ChainStatus::Verified,
                 &FixedClock(now),
                 alloc::vec![1; size],
                 lifetime,
@@ -278,16 +278,38 @@ mod tests {
             assert!(capture(version, 0, seconds, Some(1)).is_none());
             assert!(capture(version, MAX_SESSION_TICKET_LEN + 1, seconds, Some(1)).is_none());
             let mut scope = capture(version, MAX_SESSION_TICKET_LEN, seconds, Some(1)).unwrap();
-            let offered = |now| scope.offerable(version, "example.ORG", true, now);
+            let offered = |now| {
+                scope.offerable(
+                    version,
+                    "example.ORG",
+                    crate::tls::config::ChainStatus::Verified,
+                    now,
+                )
+            };
             assert!(offered(Some(1)));
             assert!(offered(Some(cap)));
             assert!(!offered(Some(cap + 1)));
             assert!(!offered(Some(0)));
             assert!(!offered(None));
-            assert!(!scope.offerable(version, "example.org", false, Some(1)));
-            assert!(!scope.offerable(version, "other.org", true, Some(1)));
+            assert!(!scope.offerable(
+                version,
+                "example.org",
+                crate::tls::config::ChainStatus::Unchecked,
+                Some(1)
+            ));
+            assert!(!scope.offerable(
+                version,
+                "other.org",
+                crate::tls::config::ChainStatus::Verified,
+                Some(1)
+            ));
             scope.ticket.clear();
-            assert!(!scope.offerable(version, "example.org", true, Some(1)));
+            assert!(!scope.offerable(
+                version,
+                "example.org",
+                crate::tls::config::ChainStatus::Verified,
+                Some(1)
+            ));
         }
     }
 }

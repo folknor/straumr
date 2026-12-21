@@ -8,10 +8,10 @@
 //! own pending key waiting for that CCS. [`drive`] is the processing loop both
 //! engines run over it, so alert handling and the close rules exist once.
 //!
-//! [`ConnectionCore`]: super::common::ConnectionCore
+//! [`ConnectionCore`]: super::record13::ConnectionCore
 
 use super::common::CloseReason;
-use super::common::RecordBuffers;
+use super::records::RecordBuffers;
 use crate::tls::codec::{
     AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random,
     fragments, is_legal_record_version, read_record_with_max, write_record,
@@ -81,11 +81,11 @@ pub(crate) struct Records12 {
     sent_close_notify: bool,
     /// The peer's `record_size_limit` (RFC 8449), bounding the plaintext of
     /// every protected record we send.
-    pub(super) peer_record_size_limit: Option<u16>,
+    pub(super) peer_record_size_limit: Option<crate::tls::RecordSizeLimit>,
     /// Our own `record_size_limit`, once the peer acknowledged it: a larger
     /// protected record from the peer is a fatal `record_overflow` (RFC 8449
     /// §4).
-    pub(super) inbound_record_size_limit: Option<u16>,
+    pub(super) inbound_record_size_limit: Option<crate::tls::RecordSizeLimit>,
 }
 
 impl Records12 {
@@ -237,7 +237,11 @@ impl Records12 {
         if self.sent_close_notify {
             return Err(Error::InappropriateState);
         }
-        let cap = record_fragment_cap(self.peer_record_size_limit);
+        let cap = self
+            .peer_record_size_limit
+            .map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
+                l.send_cap(crate::tls::ProtocolVersion::TLSv1_2)
+            });
         let count = data.len().div_ceil(cap).max(1);
         self.write
             .as_ref()
@@ -253,7 +257,11 @@ impl Records12 {
     /// `record_size_limit` we advertised is a fatal `record_overflow`.
     fn check_inbound_record_size_limit(&self, plaintext_len: usize) -> Result<(), Error> {
         match self.inbound_record_size_limit {
-            Some(limit) if plaintext_len > usize::from(limit) => Err(Error::RecordOverflow),
+            Some(limit)
+                if !limit.accepts_inbound(crate::tls::ProtocolVersion::TLSv1_2, plaintext_len) =>
+            {
+                Err(Error::RecordOverflow)
+            }
             _ => Ok(()),
         }
     }
@@ -371,17 +379,6 @@ impl Records12 {
     }
 }
 
-/// The largest plaintext fragment a TLS 1.2 record we send may carry: the
-/// protocol's 2¹⁴ (RFC 5246 §6.2.1), lowered to the peer's
-/// `record_size_limit` when it advertised one (RFC 8449 §4 - for TLS 1.2 the
-/// limit is the plaintext fragment length itself; a value above the protocol
-/// maximum, which a peer may legally send, is simply capped).
-pub(crate) fn record_fragment_cap(peer_limit: Option<u16>) -> usize {
-    peer_limit.map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
-        usize::from(l).min(MAX_PLAINTEXT_FRAGMENT)
-    })
-}
-
 /// What the two hellos settle, set together: a suite never exists without
 /// both randoms.
 #[derive(Clone, Copy)]
@@ -400,7 +397,7 @@ pub(crate) enum Session12 {
     #[default]
     Unnegotiated,
     Hello(Hello12),
-    Keyed(Hello12, [u8; 48]),
+    Keyed(Hello12, crate::tls::secret::MasterSecret),
 }
 
 impl Session12 {
@@ -416,40 +413,31 @@ impl Session12 {
         self.hello().ok_or(Error::InappropriateState)
     }
 
-    pub(crate) fn master(&self) -> Option<[u8; 48]> {
+    #[cfg(test)]
+    pub(crate) fn master(&self) -> Option<&crate::tls::secret::MasterSecret> {
         match self {
-            Session12::Keyed(_, m) => Some(*m),
+            Session12::Keyed(_, m) => Some(m),
             _ => None,
         }
     }
 
     /// The hello and the master secret, for a handler that runs after the
-    /// key exchange. The copy is the caller's to wipe.
-    pub(super) fn keyed(&self) -> Result<(Hello12, [u8; 48]), Error> {
+    /// key exchange.
+    pub(super) fn keyed(&self) -> Result<(Hello12, &crate::tls::secret::MasterSecret), Error> {
         match self {
-            Session12::Keyed(h, m) => Ok((*h, *m)),
+            Session12::Keyed(h, m) => Ok((*h, m)),
             _ => Err(Error::InappropriateState),
         }
     }
 
     /// Adds the master secret to the negotiated hello.
-    pub(super) fn derive(&mut self, master: [u8; 48]) -> Result<(), Error> {
+    pub(super) fn derive(&mut self, master: crate::tls::secret::MasterSecret) -> Result<(), Error> {
         let Session12::Hello(h) = self else {
             return Err(Error::InappropriateState);
         };
         let h = *h;
         *self = Session12::Keyed(h, master);
         Ok(())
-    }
-}
-
-// The TLS 1.2 master secret lives for the whole connection (resumption,
-// exporters, Finished); scrub it on drop.
-impl Drop for Session12 {
-    fn drop(&mut self) {
-        if let Session12::Keyed(_, m) = self {
-            super::wipe(m);
-        }
     }
 }
 

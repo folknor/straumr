@@ -7,7 +7,7 @@
 //! or ChaCha20-Poly1305. TLS 1.3 also supports X25519MLKEM768.
 
 pub(crate) mod codec;
-mod config;
+pub(crate) mod config;
 pub(crate) mod conn;
 mod connection;
 pub(crate) mod crypto;
@@ -17,24 +17,23 @@ mod handover;
 pub(crate) mod keylog;
 pub(crate) mod limits;
 pub(crate) mod opts;
+#[cfg(test)]
+#[path = "tests/pair.rs"]
+mod pair;
 pub(crate) mod peek;
 pub(crate) mod pki;
 pub(crate) mod psk;
 mod secret;
 mod signer;
-#[cfg(test)]
-mod tests_handover;
-#[cfg(test)]
-mod tests_options;
 mod version;
 
 pub use codec::{CertType, CertTypePreference};
 pub use config::{
     CertificateVerifier, ClientAuth, Clock, Config, ConfigBuilder, ConfigError, EntropySource,
-    Identity, PeerCertificates, SigningKey, SystemClock,
+    Identity, PeerCertificates, RecordSizeLimit, SigningKey, SystemClock, TicketLifetime,
 };
-#[cfg(test)]
-pub(crate) use conn::ClientCertConfig;
+// ReplayWindow and HashAlg are configuration inputs (shared replay state
+// and the external PSK hash). Expose the actual types the builders accept.
 pub use conn::ReplayWindow;
 pub use connection::{Connection, ResumptionSession, SignatureRequest, Step};
 pub use crypto::{HashAlg, SupportedCipherSuite};
@@ -43,7 +42,7 @@ pub use groups::NamedGroup;
 pub use handover::ExportedState;
 pub use keylog::KeyLog;
 pub use keylog::{WriterKeyLog, file_keylog};
-pub use peek::{ClientHelloInfo, peek_client_hello};
+pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
 pub use pki::{CrlStore, RootCertStore, StoreError, is_public_suffix};
 pub use psk::{ExternalPsk, PskKeyExchangeMode};
 pub use secret::Secret32;

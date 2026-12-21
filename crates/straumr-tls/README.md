@@ -25,13 +25,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Use `RootCertStore::add_der` or `add_pem` for a private CA. For a server,
 pass a leaf-first DER chain and a `tls::SigningKey` to `ConfigBuilder::try_identity`
 and call `Connection::server`. See `tests/support/mod.rs` for self-signing.
+For virtual hosting, call `tls::ClientHelloPeeker::default()` once per
+connection. Pass the entire growing buffer to `feed` until it returns
+`Some(info)`, then feed the original bytes to the selected server connection.
+Use `tls::RecordSizeLimit::new(bytes)` and `tls::TicketLifetime::new(seconds)`
+to validate limits before passing them to the configuration builder.
+
 The parser accepts PKCS#8 through `x509::AnyPrivateKey`.
 
 `Connection::drive` reports whether to feed or drain the wire buffers.
 After the handshake, call `send` and `recv` for plaintext. Drain `pop`
 after every `feed`, including post-handshake messages. Handle transport
 EOF without `received_close_notify()` as truncation. The blocking stream
-does this automatically and returns `UnexpectedEof`. Call `close()` explicitly
+does this automatically and returns `UnexpectedEof` with `tls::Error::Truncated`.
+Inspect TLS causes with `e.get_ref().and_then(|e| e.downcast_ref::<tls::Error>())`.
+The stream preserves the first TLS failure on subsequent operations.
+Call `close()` explicitly
 before dropping the stream to send the alert. A failed write invalidates
 the stream.
 

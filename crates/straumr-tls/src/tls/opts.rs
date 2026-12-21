@@ -1,131 +1,74 @@
-//! [`Config`] taken apart into the option groups the engine builders consume.
-//!
-//! `tls::Config` is one struct for both protocol versions (TLS 1.2 / 1.3)
-//! and both roles, but each engine has its own config type, so a
-//! hand-written builder per engine translates the shared `Config` into it.
-//! Those builders used to drift: an option added to `Config` and wired into
-//! one engine was silently ignored by the others. [`Config::parts`] is the
-//! compile-time guard against that. It destructures `Config` **without**
-//! `..`, and every builder destructures the groups it consumes the same way,
-//! so adding a field to `Config` fails to compile here and then in each
-//! builder, until that builder forwards the option, refuses the config (fail
-//! closed), or names it in a `let _ = field;` with a comment saying why it is
-//! inert for that engine.
-//!
-//! A field belongs to exactly one group:
-//!
-//! * [`CommonOpts`] - consumed by every (protocol, role) builder;
-//! * [`ClientOpts`] / [`ServerOpts`] - consumed by the builders of that role.
+//! Inputs shared by the four engines. Keep client and server trust separate.
+//! A missing client-auth policy differs from one with an empty trust store.
+//! Session evidence and the server name belong to individual connections.
 
-use crate::tls::SupportedCipherSuite;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-
+use super::ProtocolVersion;
+use super::SigningKey;
+use super::codec::SignatureScheme;
+use super::config::ChainStatus;
+use super::crypto::sign::LeafRsaForm;
+use super::{
+    CertTypePreference, CertificateVerifier, ClientAuth, Clock, Config, CrlStore, KeyLog,
+    RecordSizeLimit, RootCertStore, Secret32, SupportedCipherSuite, TicketLifetime,
+};
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::Time;
+#[cfg(test)]
+use crate::{
+    ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey},
+    rsa::BoxedRsaPrivateKey,
+};
+use alloc::{sync::Arc, vec::Vec};
 
-use super::config::{CertificateVerifier, ClientAuth, Clock, Config, EntropySource, Identity};
-use super::connection::resumption::ResumptionSession;
-use super::groups::NamedGroup;
-use super::keylog::KeyLog;
-use super::pki::{CrlStore, RootCertStore};
-use super::psk::{ExternalPsk, PskKeyExchangeMode};
-use super::secret::Secret32;
-use super::signer::HandshakeSigner;
-use super::version::ProtocolVersion;
-
-use super::conn::ReplayWindow;
-
-/// A [`Config`] borrowed as its option groups. See the [module docs](self).
-pub(crate) struct ConfigParts<'a> {
-    /// Options every builder consumes.
-    pub common: CommonOpts<'a>,
-    /// Options only client builders consume.
-    pub client: ClientOpts<'a>,
-    /// Options only server builders consume.
-    pub server: ServerOpts<'a>,
-}
-
-/// Options that concern both roles of every protocol.
-pub(crate) struct CommonOpts<'a> {
-    pub clock: &'a Arc<dyn Clock>,
-    pub min_version: ProtocolVersion,
-    pub max_version: ProtocolVersion,
-    pub identity: Option<&'a Identity>,
-    pub roots: &'a RootCertStore,
-    pub crls: &'a CrlStore,
-    pub signature_policy: &'a SignaturePolicy,
-    pub verification_time: Option<&'a Time>,
-    pub alpn_protocols: &'a [Vec<u8>],
-    pub record_size_limit: Option<u16>,
-    pub cipher_suites: Option<&'a [SupportedCipherSuite]>,
-    pub key_exchange_groups: Option<&'a [NamedGroup]>,
+#[derive(Clone)]
+pub(crate) struct EngineCommon {
+    pub clock: Arc<dyn Clock>,
+    pub roots: RootCertStore,
+    pub crls: CrlStore,
+    pub signature_policy: SignaturePolicy,
+    pub verification_time: Option<Time>,
+    pub alpn_protocols: Vec<Vec<u8>>,
+    pub record_size_limit: Option<RecordSizeLimit>,
+    pub cipher_suites: Option<Vec<SupportedCipherSuite>>,
+    pub server_cert_type_preference: CertTypePreference,
+    pub client_cert_type_preference: CertTypePreference,
+    pub raw_public_key_spki: Option<Vec<u8>>,
+    pub key_log: Option<Arc<dyn KeyLog>>,
+    pub certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
+    pub client_auth: Option<ClientAuth>,
+    pub stapled_ocsp_response: Option<Vec<u8>>,
+    pub ticket_lifetime: TicketLifetime,
+    pub expected_client_raw_public_keys: Vec<Vec<u8>>,
+    pub expected_raw_public_keys: Vec<Vec<u8>>,
     pub require_extended_master_secret: bool,
-    pub server_cert_type_preference: &'a super::CertTypePreference,
-    pub client_cert_type_preference: &'a super::CertTypePreference,
-    pub raw_public_key_spki: Option<&'a [u8]>,
-    pub key_log: &'a Option<Arc<dyn KeyLog>>,
-    pub rng: &'a Option<Arc<dyn EntropySource>>,
-    pub signer: &'a Option<Arc<dyn HandshakeSigner>>,
-    pub psk_modes: &'a [PskKeyExchangeMode],
-    pub external_psks: &'a [ExternalPsk],
-    pub certificate_verifier: &'a Option<Arc<dyn CertificateVerifier>>,
+
+    pub client_verifier: Option<Arc<dyn CertificateVerifier>>,
+    pub chain_status: ChainStatus,
+    pub identity: Option<Arc<EngineIdentity>>,
+    pub ticket_key: Option<Secret32>,
+    pub prefer_client_order: bool,
 }
 
-/// Options only a client consumes.
-pub(crate) struct ClientOpts<'a> {
-    pub server_name: Option<&'a str>,
-    pub verify_certificates: bool,
-    pub key_shares: Option<&'a [NamedGroup]>,
-    pub expected_raw_public_keys: &'a [Vec<u8>],
-    pub resumption: &'a Option<ResumptionSession>,
-}
-
-/// Options only a server consumes.
-pub(crate) struct ServerOpts<'a> {
-    pub client_auth: Option<&'a ClientAuth>,
-    pub prefer_server_cipher_order: bool,
-    pub stapled_crl: Option<&'a [u8]>,
-    pub stapled_ocsp_response: Option<&'a [u8]>,
-    /// Effective server key. Client authentication disables session tickets.
-    pub ticket_key: Option<&'a Secret32>,
-    pub ticket_lifetime: u32,
-    pub max_early_data_size: u32,
-    pub replay_window: Option<&'a ReplayWindow>,
-    pub expected_client_raw_public_keys: &'a [Vec<u8>],
-    pub preferred_key_exchange_group: Option<NamedGroup>,
-}
-
-impl Config {
-    /// Borrows this config as the option groups the engine builders consume.
-    ///
-    /// Adding a field to `Config` fails to compile here until the field is
-    /// placed in a group - and then in every builder that destructures that
-    /// group. Do not add `..` to the pattern below.
-    pub(crate) fn parts(&self) -> ConfigParts<'_> {
+impl EngineCommon {
+    pub(crate) fn new(
+        config: &Config,
+        client_verifier: Option<Arc<dyn CertificateVerifier>>,
+    ) -> Self {
         let Config {
             clock,
-            min_version,
-            max_version,
             identity,
             roots,
             crls,
             signature_policy,
-            server_name,
             server_auth,
             verification_time,
             client_auth,
-            stapled_crl,
             stapled_ocsp_response,
             ticket_key,
             ticket_lifetime,
-            max_early_data_size,
-            replay_window,
             alpn_protocols,
             cipher_suites,
             prefer_server_cipher_order,
-            key_shares,
-            key_exchange_groups,
             record_size_limit,
             require_extended_master_secret,
             server_cert_type_preference,
@@ -133,62 +76,128 @@ impl Config {
             raw_public_key_spki,
             expected_raw_public_keys,
             expected_client_raw_public_keys,
-            preferred_key_exchange_group,
             key_log,
-            rng,
-            signer,
-            resumption,
-            psk_modes,
-            external_psks,
             certificate_verifier,
+            // The facade, version planning and version-specific engines
+            // consume these fields directly. Keep the match exhaustive.
+            min_version: _,
+            max_version: _,
+            server_name: _,
+            stapled_crl: _,
+            max_early_data_size: _,
+            replay_window: _,
+            key_shares: _,
+            key_exchange_groups: _,
+            preferred_key_exchange_group: _,
+            rng: _,
+            signer: _,
+            resumption: _,
+            psk_modes: _,
+            external_psks: _,
             // Worked out from the options above, not one of them.
             engines: _,
-        } = self;
-        ConfigParts {
-            common: CommonOpts {
-                clock,
-                min_version: *min_version,
-                max_version: *max_version,
-                identity: identity.as_ref(),
-                roots,
-                crls,
-                signature_policy,
-                verification_time: verification_time.as_ref(),
-                alpn_protocols,
-                record_size_limit: *record_size_limit,
-                cipher_suites: cipher_suites.as_deref(),
-                key_exchange_groups: key_exchange_groups.as_deref(),
-                require_extended_master_secret: *require_extended_master_secret,
-                server_cert_type_preference,
-                client_cert_type_preference,
-                raw_public_key_spki: raw_public_key_spki.as_deref(),
+        } = config;
 
-                key_log,
-                rng,
-                signer,
-                psk_modes,
-                external_psks,
-                certificate_verifier,
-            },
-            client: ClientOpts {
-                server_name: server_name.as_deref(),
-                verify_certificates: matches!(server_auth, super::config::ServerAuth::Builtin),
-                key_shares: key_shares.as_deref(),
-                expected_raw_public_keys,
-                resumption,
-            },
-            server: ServerOpts {
-                client_auth: client_auth.as_ref(),
-                prefer_server_cipher_order: *prefer_server_cipher_order,
-                stapled_crl: stapled_crl.as_deref(),
-                stapled_ocsp_response: stapled_ocsp_response.as_deref(),
-                ticket_key: ticket_key.as_ref().filter(|_| client_auth.is_none()),
-                ticket_lifetime: *ticket_lifetime,
-                max_early_data_size: *max_early_data_size,
-                replay_window: replay_window.as_ref(),
-                expected_client_raw_public_keys,
-                preferred_key_exchange_group: *preferred_key_exchange_group,
-            },
+        Self {
+            clock: Arc::clone(clock),
+            roots: roots.clone(),
+            crls: crls.clone(),
+            signature_policy: signature_policy.clone(),
+            verification_time: verification_time.clone(),
+            alpn_protocols: alpn_protocols.clone(),
+            record_size_limit: *record_size_limit,
+            cipher_suites: cipher_suites.clone(),
+            server_cert_type_preference: server_cert_type_preference.clone(),
+            client_cert_type_preference: client_cert_type_preference.clone(),
+            raw_public_key_spki: raw_public_key_spki.clone(),
+            key_log: key_log.clone(),
+            certificate_verifier: certificate_verifier.clone(),
+            client_auth: client_auth.clone(),
+            stapled_ocsp_response: stapled_ocsp_response.clone(),
+            ticket_lifetime: *ticket_lifetime,
+            expected_client_raw_public_keys: expected_client_raw_public_keys.clone(),
+            expected_raw_public_keys: expected_raw_public_keys.clone(),
+            require_extended_master_secret: *require_extended_master_secret,
+
+            client_verifier,
+            chain_status: server_auth.chain_status(),
+            identity: identity.as_ref().map(|id| {
+                Arc::new(EngineIdentity::from_key(
+                    id.cert_chain.clone(),
+                    id.key.clone(),
+                ))
+            }),
+            ticket_key: ticket_key
+                .as_ref()
+                .filter(|_| client_auth.is_none())
+                .cloned(),
+            prefer_client_order: !prefer_server_cipher_order,
         }
+    }
+}
+
+#[cfg(test)]
+impl Default for EngineCommon {
+    fn default() -> Self {
+        Self::new(&Config::default(), None)
+    }
+}
+
+/// The configured identity and its signing form, shared across versions and roles.
+#[derive(Clone)]
+pub(crate) struct EngineIdentity {
+    /// Certificate chain (leaf first), DER-encoded.
+    pub(crate) chain: Vec<Vec<u8>>,
+    /// Signing key paired with the leaf certificate.
+    pub(crate) key: SigningKey,
+    pub(crate) form: LeafRsaForm,
+}
+
+impl EngineIdentity {
+    pub(crate) fn from_key(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
+        Self {
+            form: key.leaf_form(&chain),
+            chain,
+            key,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rsa(chain: Vec<Vec<u8>>, key: BoxedRsaPrivateKey) -> Self {
+        Self::from_key(chain, SigningKey::Rsa(key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ecdsa(chain: Vec<Vec<u8>>, key: BoxedEcdsaPrivateKey) -> Self {
+        Self::from_key(chain, SigningKey::Ecdsa(key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ed25519(chain: Vec<Vec<u8>>, key: Ed25519PrivateKey) -> Self {
+        Self::from_key(chain, SigningKey::Ed25519(key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_external(chain: Vec<Vec<u8>>, schemes: Vec<SignatureScheme>) -> Self {
+        Self::from_key(chain, SigningKey::External { schemes })
+    }
+
+    /// No overlap with the CertificateRequest means an empty Certificate.
+    pub(crate) fn scheme_for_request(
+        &self,
+        offered: &[SignatureScheme],
+    ) -> Option<SignatureScheme> {
+        self.key
+            .negotiate(ProtocolVersion::TLSv1_3, self.form, offered)
+    }
+
+    /// Access for the TLS 1.2 client (uses the same struct for mTLS).
+    pub(crate) fn chain(&self) -> &[Vec<u8>] {
+        &self.chain
+    }
+
+    /// Access for the TLS 1.2 client.
+    pub(crate) fn key(&self) -> &SigningKey {
+        &self.key
     }
 }

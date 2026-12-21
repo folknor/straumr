@@ -1,6 +1,6 @@
 //! Peer authentication for every engine: what makes a peer's certificate
 //! chain, raw public key or client chain trusted, and the caller's
-//! verifier hook. The record and handshake plumbing stays in `common`.
+//! verifier hook. The record layer and handshake drivers call these checks.
 //!
 //! The engines keep their own mode decisions (verification off, raw public
 //! keys, the TLS 1.2 key/suite and curve checks, which CRLs are in effect);
@@ -181,30 +181,53 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
 ///   exactly as an X.509 leaf is accepted in that mode.
 ///
 /// Errors with [`Error::BadCertificate`].
-pub(crate) fn check_raw_public_key(
-    verify_certificates: bool,
-    allowlist: &[Vec<u8>],
-    spki: &[u8],
-) -> Result<(), Error> {
-    use crate::ct::ConstantTimeEq;
-    if allowlist.is_empty() {
-        return if verify_certificates {
-            Err(Error::BadCertificate)
+pub(super) enum RawKeyTrust<'a> {
+    Pinned(&'a [Vec<u8>]),
+    RefuseAll,
+    AcceptUnverified,
+}
+impl<'a> RawKeyTrust<'a> {
+    pub(super) fn pins(keys: &'a [Vec<u8>]) -> Self {
+        if keys.is_empty() {
+            Self::RefuseAll
         } else {
-            Ok(())
-        };
-    }
-    let mut matched = crate::ct::Choice::from(0u8);
-    for accepted in allowlist {
-        if accepted.len() == spki.len() {
-            matched |= accepted.as_slice().ct_eq(spki);
+            Self::Pinned(keys)
         }
     }
-    if bool::from(matched) {
-        Ok(())
-    } else {
-        Err(Error::BadCertificate)
+
+    pub(super) fn client(status: crate::tls::config::ChainStatus, keys: &'a [Vec<u8>]) -> Self {
+        if keys.is_empty() && status == crate::tls::config::ChainStatus::Unchecked {
+            Self::AcceptUnverified
+        } else {
+            Self::pins(keys)
+        }
     }
+
+    pub(super) fn check(self, spki: &[u8]) -> Result<(), Error> {
+        use crate::ct::ConstantTimeEq;
+        let allowlist = match self {
+            Self::Pinned(keys) => keys,
+            Self::RefuseAll => return Err(Error::BadCertificate),
+            Self::AcceptUnverified => return Ok(()),
+        };
+        let mut matched = crate::ct::Choice::from(0u8);
+        for accepted in allowlist {
+            if accepted.len() == spki.len() {
+                matched |= accepted.as_slice().ct_eq(spki);
+            }
+        }
+        if bool::from(matched) {
+            Ok(())
+        } else {
+            Err(Error::BadCertificate)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PeerRole {
+    Client,
+    Server,
 }
 
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)
@@ -218,8 +241,8 @@ pub(crate) fn run_certificate_verifier(
     verifier: &Option<alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
     chain: &[Vec<u8>],
     server_name: Option<&str>,
-    verified: bool,
-    peer_is_server: bool,
+    status: crate::tls::config::ChainStatus,
+    role: PeerRole,
     ocsp_response: Option<&[u8]>,
     verification_time: Option<&crate::x509::Time>,
 ) -> Result<(), Error> {
@@ -229,8 +252,8 @@ pub(crate) fn run_certificate_verifier(
     verifier.check(&crate::tls::PeerCertificates {
         chain,
         server_name,
-        verified,
-        peer_is_server,
+        verified: status == crate::tls::config::ChainStatus::Verified,
+        peer_is_server: matches!(role, PeerRole::Server),
         ocsp_response,
         verification_time,
     })

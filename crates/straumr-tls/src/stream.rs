@@ -12,6 +12,10 @@ pub(crate) fn invalid(e: Error) -> io::Error {
 /// it counts bytes and how it relates to the engine's own counts.
 use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 
+/// TLS failures, including the first cause replayed on subsequent operations,
+/// can be inspected with
+/// `error.get_ref().and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())`.
+///
 /// TLS over blocking I/O or asynchronous I/O: tokio's `AsyncRead` and
 /// `AsyncWrite` with the `tokio` feature (`new_async`), the futures-io ones
 /// with the `futures-io` feature (`new_futures`). The stream implements the
@@ -42,17 +46,55 @@ pub struct TlsStream<S> {
 
 /// The first error that failed a stream. `io::Error` is not `Clone`, so
 /// every later operation reports a new error of the same kind and message.
-struct Failure {
-    kind: ErrorKind,
-    message: alloc::string::String,
+enum Failure {
+    Tls(ErrorKind, Error),
+    Transport(ErrorKind, alloc::string::String),
 }
 
 impl Failure {
+    fn capture(e: &io::Error) -> Self {
+        match e.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+            Some(tls) => Self::Tls(e.kind(), tls.clone()),
+            None => Self::Transport(e.kind(), alloc::string::ToString::to_string(e)),
+        }
+    }
+
     fn error(&self) -> io::Error {
-        io::Error::new(
-            self.kind,
-            alloc::format!("TLS stream failed earlier: {}", self.message),
-        )
+        match self {
+            Self::Tls(kind, e) => io::Error::new(*kind, e.clone()),
+            Self::Transport(kind, message) => io::Error::new(
+                *kind,
+                alloc::format!("TLS stream failed earlier: {message}"),
+            ),
+        }
+    }
+}
+
+#[test]
+fn latched_tls_causes_are_downcastable() {
+    for (kind, cause) in [
+        (ErrorKind::UnexpectedEof, Error::Truncated),
+        (ErrorKind::InvalidData, Error::QuietLimit),
+        (ErrorKind::InvalidData, Error::BadCertificate),
+    ] {
+        let cfg = crate::tls::Config::builder()
+            .server_name("tls.example")
+            .build()
+            .unwrap();
+        let mut stream = TlsStream::start((), Connection::client(&cfg).unwrap());
+        let first = match cause {
+            Error::Truncated => stream.feed(&[]),
+            Error::QuietLimit => stream.hear(MAX_QUIET + 1),
+            _ => stream.poisoning(|_| Err(invalid(cause.clone()))),
+        };
+        for e in [
+            first.unwrap_err(),
+            stream.check().unwrap_err(),
+            stream.fill().unwrap_err(),
+        ] {
+            assert_eq!(e.kind(), kind);
+            assert_eq!(e.get_ref().unwrap().downcast_ref::<Error>(), Some(&cause));
+        }
     }
 }
 
@@ -134,10 +176,7 @@ impl<S> TlsStream<S> {
         if let Err(e) = &result
             && self.failed.is_none()
         {
-            let failure = Failure {
-                kind: e.kind(),
-                message: alloc::string::ToString::to_string(e),
-            };
+            let failure = Failure::capture(e);
             self.failed = Some(failure); // stream-poison-site
         }
         result
@@ -147,10 +186,7 @@ impl<S> TlsStream<S> {
         self.poisoning(|s| {
             s.quiet += n;
             if s.quiet > MAX_QUIET {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "too much TLS traffic without data",
-                ));
+                return Err(io::Error::new(ErrorKind::InvalidData, Error::QuietLimit));
             }
             Ok(())
         })
@@ -158,10 +194,7 @@ impl<S> TlsStream<S> {
     fn feed(&mut self, input: &[u8]) -> io::Result<()> {
         self.poisoning(|s| {
             if input.is_empty() {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "TLS EOF without close_notify",
-                ));
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, Error::Truncated));
             }
             s.hear(input.len())?;
             s.conn.feed(input).map(drop).map_err(invalid)
@@ -191,7 +224,7 @@ impl<S> TlsStream<S> {
     pub fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
         self.check()?;
         if !self.wire.drained() || self.conn.pending_output() != 0 {
-            return Err(io::Error::other("TLS output is still queued"));
+            return Err(io::Error::other(Error::OutputQueued));
         }
         self.plain.drain(..self.offset);
         Ok((self.io, self.conn, self.plain))

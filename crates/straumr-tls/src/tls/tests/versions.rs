@@ -1,0 +1,234 @@
+use super::*;
+
+#[test]
+fn hybrid_only_groups_exclude_tls12_before_building_engines() {
+    use crate::tls::codec::{ClientHello, ExtensionType, extension as ext};
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    let client = || {
+        tls13_client_builder()
+            .versions(TLSv1_2, TLSv1_3)
+            .key_exchange_groups(&[NamedGroup::X25519MlKem768])
+    };
+    assert_eq!(
+        client().max_version(TLSv1_2).build().err(),
+        Some(ConfigError::NoUsableGroups)
+    );
+    assert_eq!(
+        client()
+            .cipher_suites(&[SupportedCipherSuite::EcdheRsaAes128GcmSha256])
+            .build()
+            .err(),
+        Some(ConfigError::NoUsableGroups)
+    );
+
+    let client_cfg = client().build().unwrap();
+    let server_cfg = tls13_server_builder()
+        .versions(TLSv1_2, TLSv1_3)
+        .key_exchange_groups(&[NamedGroup::X25519MlKem768])
+        .build()
+        .unwrap();
+    for cfg in [&client_cfg, &server_cfg] {
+        let plan = cfg.plan().unwrap();
+        assert_eq!(plan.admitted, Versions::Tls13);
+        assert_eq!(plan.usable, Versions::Tls13);
+    }
+    let mut client = Connection::client(&client_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg).unwrap();
+    let flight = client.pop().unwrap();
+    let hello = ClientHello::decode(&flight[9..]).unwrap();
+    assert_eq!(
+        ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS),
+        Some(&[2, 3, 4][..])
+    );
+    assert!(
+        hello
+            .cipher_suites
+            .iter()
+            .all(|s| crate::tls::crypto::lookup_suite(*s).is_some())
+    );
+    server.feed(&flight).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519MlKem768));
+    assert_eq!(client.negotiated_version(), Some(TLSv1_3));
+}
+
+/// A version-spanning (auto) server negotiates TLS 1.3 with a 1.3 client.
+#[test]
+fn auto_server_completes_with_tls13_client() {
+    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
+}
+
+/// The same auto server negotiates TLS 1.2 with a 1.2-only client - the
+/// case that previously failed with `handshake_failure`.
+#[test]
+fn auto_server_completes_with_tls12_client() {
+    let mut client = Connection::client(&tls12_client_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
+    assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
+    // The auto server reports the 1.2 ECDHE-ECDSA suite it negotiated.
+    assert_eq!(
+        server.negotiated_cipher_suite(),
+        client.negotiated_cipher_suite()
+    );
+}
+
+/// A server pinned to TLS 1.3 (`min == max == 1.3`) still refuses a
+/// 1.2-only client - the auto path must not weaken the 1.3-only opt-out.
+#[test]
+fn pinned_tls13_server_rejects_tls12_client() {
+    let mut client = Connection::client(&tls12_client_cfg()).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+    drop(client.drive());
+    let ch = client.pop().unwrap();
+    assert!(!ch.is_empty());
+    // The pinned 1.3 engine cannot negotiate the 1.2-only ClientHello: it
+    // rejects with handshake_failure (and emits a fatal alert) rather than
+    // silently downgrading.
+    assert!(matches!(server.feed(&ch), Err(Error::HandshakeFailure)));
+}
+
+/// The auto detector must not resolve on a partial ClientHello: feeding the
+/// 1.2 client's opening flight one byte at a time stays unresolved (no
+/// version, still handshaking) until the full ClientHello arrives, then the
+/// handshake completes normally.
+#[test]
+fn auto_server_resolves_on_fragmented_client_hello() {
+    let mut client = Connection::client(&tls12_client_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    drop(client.drive());
+    let ch = client.pop().unwrap();
+    assert!(ch.len() > 8);
+    // Feed all but the last byte one at a time: must never resolve early.
+    for b in &ch[..ch.len() - 1] {
+        server.feed(core::slice::from_ref(b)).unwrap();
+        assert!(!server.is_handshake_complete());
+        assert_eq!(server.negotiated_version(), None);
+        assert!(server.pop().unwrap().is_empty());
+    }
+    // The final byte completes the ClientHello and resolves to TLS 1.2.
+    server.feed(&ch[ch.len() - 1..]).unwrap();
+    assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
+    drive_pair(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+}
+
+/// TLS-CORE-5 - RFC 8446 §5.1: a zero-length handshake fragment is a
+/// protocol violation; the deferred server refuses it instead of
+/// spending parse budget on records that never advance the message.
+#[test]
+fn auto_server_rejects_zero_length_handshake_fragment() {
+    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    drop(client.drive());
+    let ch = client.pop().unwrap();
+    let mut wire = alloc::vec![22u8, 0x03, 0x01, 0x00, 0x00];
+    wire.extend_from_slice(&ch);
+    assert!(matches!(server.feed(&wire), Err(Error::UnexpectedMessage)));
+    assert_eq!(server.negotiated_version(), None);
+}
+
+/// A version-spanning (auto) client negotiates TLS 1.3 with a 1.3 server.
+#[test]
+fn auto_client_completes_with_tls13_server() {
+    let mut client = Connection::client(&auto_client_cfg()).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
+}
+
+/// The same auto client completes with a TLS 1.2-only server by downgrading
+/// the engine (adopting the already-sent ClientHello) - the gap this fixes.
+#[test]
+fn auto_client_completes_with_tls12_server() {
+    let mut client = Connection::client(&auto_client_cfg()).unwrap();
+    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
+    assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
+    assert_eq!(
+        client.negotiated_cipher_suite(),
+        server.negotiated_cipher_suite()
+    );
+}
+
+/// Auto client ↔ auto server: both default configs interoperate, and 1.3 is
+/// preferred (the server picks the 1.3 engine for the hybrid ClientHello).
+#[test]
+fn auto_client_auto_server_prefers_tls13() {
+    let mut client = Connection::client(&auto_client_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
+}
+
+/// A client pinned to TLS 1.3 (`min == max == 1.3`) cannot complete with a
+/// 1.2-only server - it offers no 1.2 suites, so there's no overlap.
+#[test]
+fn pinned_tls13_client_rejects_tls12_server() {
+    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    // The pure-1.3 ClientHello offers no 1.2 suite, so the 1.2-only server
+    // (or the client, on the server's alert) MUST error out - they cannot
+    // negotiate. Drive a bounded loop and require that a feed fails.
+    let mut errored = false;
+    for _ in 0..16 {
+        drop(client.drive());
+        let c = client.pop().unwrap_or_default();
+        if !c.is_empty() && server.feed(&c).is_err() {
+            errored = true;
+            break;
+        }
+        let s = server.pop().unwrap_or_default();
+        if !s.is_empty() && client.feed(&s).is_err() {
+            errored = true;
+            break;
+        }
+        if c.is_empty() && s.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        errored,
+        "a pinned TLS 1.3 client and a 1.2-only server must fail to negotiate"
+    );
+}
+
+/// RFC 8446 §4.1.3 downgrade-attack guard: an auto client that offered 1.3
+/// MUST abort if it receives a TLS 1.2 ServerHello bearing the `DOWNGRD`
+/// sentinel. We obtain such a ServerHello from the (1.3-capable) auto server
+/// when it is fed a stripped, 1.2-only ClientHello - exactly what an in-path
+/// downgrade attacker would produce.
+#[test]
+fn auto_client_aborts_on_downgrade_sentinel() {
+    // 1.3-capable server forced to 1.2 by a stripped (pure-1.2) ClientHello:
+    // it negotiates 1.2 and sets the sentinel.
+    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    let mut stripped = Connection::client(&tls12_client_cfg()).unwrap();
+    drop(stripped.drive());
+    let ch12 = stripped.pop().unwrap();
+    server.feed(&ch12).unwrap();
+    let sh_flight = server.pop().unwrap();
+    assert!(!sh_flight.is_empty());
+
+    // A real auto client (which offered 1.3) must treat the sentinel-bearing
+    // 1.2 ServerHello as a downgrade attack and abort.
+    let mut client = Connection::client(&auto_client_cfg()).unwrap();
+    drop(client.pop()); // drain our ClientHello
+    assert!(matches!(
+        client.feed(&sh_flight),
+        Err(Error::IllegalParameter)
+    ));
+}

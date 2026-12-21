@@ -14,8 +14,8 @@
 //! 8-byte nonce per record) are different enough that sharing a single type
 //! would obscure both paths.
 //!
-//! Supports mTLS via [`ClientConfig12::with_client_cert`] (sharing the same
-//! [`ClientCertConfig`] type as the TLS 1.3 client), RFC 5077 session
+//! Supports mTLS via [`crate::tls::ConfigBuilder::identity`] (sharing the same
+//! [`crate::tls::opts::EngineIdentity`] type as the TLS 1.3 client), RFC 5077 session
 //! tickets via [`ClientConfig12::with_session`], and RFC 7250 raw public
 //! keys in both directions (the `server_certificate_type` /
 //! `client_certificate_type` extensions, negotiated in the ServerHello; a
@@ -32,23 +32,21 @@
 //! # Record layer
 //!
 //! Records go through [`Records12`], shared with the TLS 1.2 server, over the
-//! same [`super::common::RecordBuffers`] the TLS 1.3 core uses; the alert and
+//! same [`super::records::RecordBuffers`] the TLS 1.3 core uses; the alert and
 //! close rules run in [`record12::drive`].
 
 use super::StoredSession12;
-use super::client::ClientCertConfig;
-#[cfg(test)]
-use super::common::MAX_HANDSHAKE_REASSEMBLY;
 use super::common::{CloseReason, Closed};
 use super::resume::client::{SessionScope, SessionVersion};
-use crate::tls::{CertType, CertTypePreference, SupportedCipherSuite};
+#[cfg(test)]
+use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
+use crate::tls::{CertType, SupportedCipherSuite};
 
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
 use crate::tls::SigningKey;
 
 use crate::rng::RngCore;
-use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
 
 use crate::tls::codec::handshake12::{
@@ -72,10 +70,12 @@ use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, Ve
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
 use crate::tls::crypto::{Transcript, verify_signature_tls12};
-use crate::tls::keylog::KeyLog;
-use crate::tls::pki::{CrlStore, RootCertStore};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
-use crate::x509::{AnyPublicKey, Time};
+#[cfg(test)]
+use crate::tls::{CertTypePreference, RootCertStore};
+use crate::x509::AnyPublicKey;
+#[cfg(test)]
+use crate::x509::Time;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -83,45 +83,12 @@ use alloc::vec::Vec;
 /// Configuration for a TLS 1.2 client connection.
 ///
 /// Parallels [`super::client::ClientConfig`], including mTLS
-/// ([`ClientCertConfig`], shared with the TLS 1.3 path) and RFC 5077
+/// ([`crate::tls::opts::EngineIdentity`], shared with the TLS 1.3 path) and RFC 5077
 /// session-ticket resumption ([`StoredSession12`]).
 #[derive(Clone)]
 pub(crate) struct ClientConfig12 {
-    /// Trust anchors used to authenticate the server certificate chain.
-    pub roots: RootCertStore,
-    /// Caller check of the server's chain. See
-    /// [`crate::tls::Config::certificate_verifier`].
-    pub(crate) certificate_verifier: Option<Arc<dyn crate::tls::CertificateVerifier>>,
-    /// When `false`, the certificate chain, validity period, and host name are
-    /// not checked (the SKE signature is still verified against the presented
-    /// leaf key, and a malformed leaf is still rejected). Intended for tests
-    /// and pinned-key scenarios.
-    pub verify_certificates: bool,
-    /// The time used for validity-period checks. Defaults (`None`) to the
-    /// configured clock; when that has no wall time, certificate
-    /// verification fails closed. Set it for reproducible verification.
-    pub verification_time: Option<Time>,
-    pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
-    /// ALPN protocols to offer (RFC 7301), in preference order. Empty
-    /// suppresses the extension.
-    pub alpn_protocols: Vec<Vec<u8>>,
-    /// Optional restriction on the offered TLS 1.2 cipher suites (in
-    /// preference order). `None` offers the full supported set. See
-    /// [`crate::tls::Config::cipher_suites`].
-    pub cipher_suites: Option<Vec<SupportedCipherSuite>>,
+    pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
     pub(crate) groups: Vec<NamedGroup>,
-    /// `record_size_limit` (RFC 8449) we advertise - the largest plaintext
-    /// fragment the server may send us.
-    pub record_size_limit: Option<u16>,
-    /// Whitelist of signature algorithms the client accepts in chain
-    /// signatures and in the server's `ServerKeyExchange` signature. Defaults
-    /// to [`SignaturePolicy::modern`].
-    pub signature_policy: SignaturePolicy,
-    /// mTLS: client certificate + signing key, used to satisfy a server's
-    /// `CertificateRequest` (RFC 5246 §7.4.4). `None` means we send an empty
-    /// `Certificate` and skip `CertificateVerify`; the server then decides
-    /// per its `with_client_auth(required)` policy whether to accept us.
-    pub client_cert: Option<ClientCertConfig>,
     /// RFC 5077: a previously stored session to attempt resuming via the
     /// `session_ticket` extension. `None` advertises ticket support but
     /// presents no ticket (fresh full handshake).
@@ -142,41 +109,6 @@ pub(crate) struct ClientConfig12 {
     /// also probes TLS 1.3, in which case a sentinel here would indicate a
     /// downgrade past the 1.3 attempt.
     pub accept_downgrade_sentinel: bool,
-    /// CRLs consulted during chain validation. Empty by default - opt in via
-    /// [`ClientConfig12::with_crls`].
-    pub crls: CrlStore,
-    /// Optional [`KeyLog`] sink (NSS `SSLKEYLOGFILE` format). When `Some`,
-    /// the engine logs the derived `master_secret` keyed by the
-    /// `client_random` (TLS 1.2 emits a single `CLIENT_RANDOM` line).
-    pub key_log: Option<Arc<dyn KeyLog>>,
-    /// RFC 7627 §5.3 - when `true` (the default), the client requires
-    /// the server to echo `extended_master_secret`. A server that omits
-    /// the echo will cause the handshake to abort with
-    /// `handshake_failure`, preventing the triple-handshake family of
-    /// cross-protocol attacks. Set to `false` only to interoperate with
-    /// servers that predate RFC 7627.
-    pub require_ems: bool,
-
-    /// RFC 7250 §3 `server_certificate_type` preference list offered in the
-    /// ClientHello (`0 = X509`, `2 = RawPublicKey`), most preferred first.
-    /// The default `[0]` keeps the extension off the wire. Mirrors
-    /// [`super::client::ClientConfig::server_cert_type_preference`].
-    pub server_cert_type_preference: CertTypePreference,
-    /// RFC 7250 §3 `client_certificate_type` preference list for the mTLS
-    /// direction; same encoding and default as `server_cert_type_preference`.
-    pub client_cert_type_preference: CertTypePreference,
-    /// Allowlist of bare `SubjectPublicKeyInfo` DER blobs accepted as the
-    /// server's raw public key once `RawPublicKey` is negotiated. There is
-    /// no chain behind a raw key, so this list is the entire trust root; see
-    /// [`super::peer::check_raw_public_key`] for how it combines with
-    /// `verify_certificates`.
-    pub expected_raw_public_keys: Vec<Vec<u8>>,
-    /// The bare `SubjectPublicKeyInfo` DER this client sends as its
-    /// `Certificate` when `RawPublicKey` is the negotiated
-    /// `client_certificate_type` (mTLS, RFC 7250 §4.4). Must correspond to
-    /// the `client_cert` signing key; without it a raw-key `Certificate` is
-    /// sent empty ("no certificate").
-    pub raw_public_key_spki: Option<Vec<u8>>,
     /// Test-only: the `signature_algorithms` the ClientHello carries in
     /// place of `offered_signature_schemes_tls12()`, to model a peer whose
     /// 1.2 offer differs from ours (Mbed TLS lists no RSA-PSS scheme).
@@ -185,32 +117,21 @@ pub(crate) struct ClientConfig12 {
 }
 
 impl ClientConfig12 {
-    /// A configuration trusting the given roots, with certificate verification
-    /// enabled.
+    #[cfg(test)]
     pub fn new(roots: RootCertStore) -> Self {
-        ClientConfig12 {
+        Self::from_common(Arc::new(crate::tls::opts::EngineCommon {
             roots,
-            certificate_verifier: None,
-            verify_certificates: true,
-            verification_time: None,
-            clock: alloc::sync::Arc::new(crate::tls::SystemClock),
-            alpn_protocols: Vec::new(),
-            cipher_suites: None,
+            ..Default::default()
+        }))
+    }
+    pub(crate) fn from_common(common: Arc<crate::tls::opts::EngineCommon>) -> Self {
+        ClientConfig12 {
+            common,
             groups: NamedGroup::TLS12.to_vec(),
-            record_size_limit: None,
-            signature_policy: SignaturePolicy::modern(),
-            client_cert: None,
             session: None,
             send_fallback_scsv: false,
             accept_downgrade_sentinel: true,
-            crls: CrlStore::new(),
-            key_log: None,
-            require_ems: true,
 
-            server_cert_type_preference: CertTypePreference::default(),
-            client_cert_type_preference: CertTypePreference::default(),
-            expected_raw_public_keys: Vec::new(),
-            raw_public_key_spki: None,
             #[cfg(test)]
             test_signature_algorithms: None,
         }
@@ -223,93 +144,7 @@ impl ClientConfig12 {
         if let Some(list) = &self.test_signature_algorithms {
             return list.clone();
         }
-        ext::handshake_schemes(&self.signature_policy, true)
-    }
-
-    /// Sets the RFC 7250 `server_certificate_type` preference list offered
-    /// in the ClientHello (`0 = X509`, `2 = RawPublicKey`; most preferred
-    /// first). An empty list is coerced to `[0]`. A list without `X509`
-    /// makes the handshake fail closed against a server that does not
-    /// negotiate raw public keys - the client never falls back to an X.509
-    /// chain it did not offer to accept.
-    pub fn with_server_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
-        self.server_cert_type_preference = prefs;
-        self
-    }
-
-    /// Sets the RFC 7250 `client_certificate_type` preference list (mTLS).
-    /// Same semantics as [`with_server_cert_type_preference`](Self::with_server_cert_type_preference);
-    /// combine with [`with_client_raw_public_key_spki`](Self::with_client_raw_public_key_spki)
-    /// and a [`with_client_cert`](Self::with_client_cert) whose key matches.
-    pub fn with_client_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
-        self.client_cert_type_preference = prefs;
-        self
-    }
-
-    /// Sets the bare `SubjectPublicKeyInfo` DER sent as this client's
-    /// `Certificate` when `RawPublicKey` is the negotiated
-    /// `client_certificate_type` (RFC 7250 §4.4). Must match the
-    /// `client_cert` signing key.
-    pub fn with_client_raw_public_key_spki(mut self, spki_der: Vec<u8>) -> Self {
-        self.raw_public_key_spki = Some(spki_der);
-        self
-    }
-
-    /// Appends an accepted server raw public key (bare `SubjectPublicKeyInfo`
-    /// DER) to the allowlist consulted when `RawPublicKey` is negotiated
-    /// (RFC 7250 §4.2).
-    pub fn add_expected_raw_public_key(mut self, spki_der: Vec<u8>) -> Self {
-        self.expected_raw_public_keys.push(spki_der);
-        self
-    }
-
-    /// RFC 7627 §5.3 - require the server to negotiate Extended Master
-    /// Secret. Default is `true`. Disable only for legacy interop with
-    /// servers that predate RFC 7627.
-    pub fn with_require_ems(mut self, required: bool) -> Self {
-        self.require_ems = required;
-        self
-    }
-
-    /// Installs a [`CrlStore`] consulted during chain validation. The
-    /// store is advisory: a covering CRL signed by an issuer in the chain
-    /// rejects the cert; anything else is silently ignored.
-    pub fn with_crls(mut self, crls: CrlStore) -> Self {
-        self.crls = crls;
-        self
-    }
-
-    /// Offers the given ALPN protocols (preference order).
-    pub fn with_alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
-        self.alpn_protocols = protocols;
-        self
-    }
-
-    /// Advertises `record_size_limit = limit` (RFC 8449).
-    pub fn with_record_size_limit(mut self, limit: u16) -> Self {
-        self.record_size_limit = Some(limit);
-        self
-    }
-
-    /// Replaces the signature-algorithm whitelist.
-    pub fn with_signature_policy(mut self, policy: SignaturePolicy) -> Self {
-        self.signature_policy = policy;
-        self
-    }
-
-    /// Sets the verification clock (use this on `no_std` targets where the
-    /// system clock is unavailable).
-    pub fn with_verification_time(mut self, t: Time) -> Self {
-        self.verification_time = Some(t);
-        self
-    }
-
-    /// Sets the client certificate + signing key used to satisfy a server's
-    /// `CertificateRequest` (mTLS, RFC 5246 §7.4.4). The same
-    /// [`ClientCertConfig`] type is shared with the TLS 1.3 client.
-    pub fn with_client_cert(mut self, cert: ClientCertConfig) -> Self {
-        self.client_cert = Some(cert);
-        self
+        ext::handshake_schemes(&self.common.signature_policy, true)
     }
 
     /// Primes the next handshake to attempt RFC 5077 session resumption
@@ -372,11 +207,11 @@ pub(crate) const TLS_FALLBACK_SCSV: u16 = 0x5600;
 
 /// Drop an ineligible session before constructing the ClientHello.
 fn drop_unusable_session(config: &mut ClientConfig12, server_name: &str) {
-    let now = config.clock.unix_seconds();
+    let now = config.common.clock.unix_seconds();
     if config
         .session
         .as_ref()
-        .is_some_and(|s| !s.offerable(server_name, config.verify_certificates, now))
+        .is_some_and(|s| !s.offerable(server_name, config.common.chain_status, now))
     {
         config.session = None;
     }
@@ -603,7 +438,7 @@ impl ClientConnection12 {
             .map(|p| p.suite)
             .collect();
         // Apply the optional caller cipher-suite restriction (curl --ciphers).
-        let suites = super::select_offered_suites(&config.cipher_suites, &suites)?;
+        let suites = super::select_offered_suites(&config.common.cipher_suites, &suites)?;
         let groups = config.groups.clone();
         Self::try_new_with_offer(config, server_name, rng, &suites, &groups)
     }
@@ -665,7 +500,7 @@ impl ClientConnection12 {
         let offered_sig_schemes = config.tls12_signature_schemes();
         let mut conn = ClientConnection12 {
             signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
-                config.client_cert.as_ref(),
+                config.common.identity.as_deref(),
                 rng,
             )?,
             config,
@@ -860,7 +695,9 @@ impl ClientConnection12 {
             extensions.push(ext::signature_algorithms_list(
                 &self.config.tls12_signature_schemes(),
             ));
-            extensions.push(ext::certificate_schemes(&self.config.signature_policy));
+            extensions.push(ext::certificate_schemes(
+                &self.config.common.signature_policy,
+            ));
         }
         // RFC 4492 §5.1.2: TLS 1.0+ ECDHE peers REQUIRE ec_point_formats.
         extensions.push(ext::ec_point_formats());
@@ -874,17 +711,18 @@ impl ClientConnection12 {
         if let Some(host) = super::common::sni_host_name(&self.server_name) {
             extensions.insert(0, ext::try_server_name(host)?);
         }
-        if !self.config.alpn_protocols.is_empty() {
+        if !self.config.common.alpn_protocols.is_empty() {
             let protos: Vec<&[u8]> = self
                 .config
+                .common
                 .alpn_protocols
                 .iter()
                 .map(alloc::vec::Vec::as_slice)
                 .collect();
             extensions.push(ext::try_alpn_protocols(&protos)?);
         }
-        if let Some(limit) = self.config.record_size_limit {
-            extensions.push(ext::record_size_limit(limit));
+        if let Some(limit) = self.config.common.record_size_limit {
+            extensions.push(ext::record_size_limit(limit.bytes()));
         }
         // RFC 6066 §8: advertise OCSP stapling. The server echoes an empty
         // `status_request` in ServerHello and then sends a
@@ -904,13 +742,13 @@ impl ClientConnection12 {
         if self.offers_server_cert_type() {
             extensions.push(ext::cert_type_list(
                 ExtensionType::SERVER_CERTIFICATE_TYPE,
-                &self.config.server_cert_type_preference,
+                &self.config.common.server_cert_type_preference,
             ));
         }
         if self.offers_client_cert_type() {
             extensions.push(ext::cert_type_list(
                 ExtensionType::CLIENT_CERTIFICATE_TYPE,
-                &self.config.client_cert_type_preference,
+                &self.config.common.client_cert_type_preference,
             ));
         }
 
@@ -997,21 +835,9 @@ impl ClientConnection12 {
         self.client_random
     }
 
-    /// The TLS 1.2 master secret derived during the handshake. Returns `None`
-    /// until the master secret has been computed (i.e. after the
-    /// `ServerHelloDone`/`ClientKeyExchange` exchange or after a resumed
-    /// session is accepted). Useful for writing the NSS `SSLKEYLOGFILE`
-    /// `CLIENT_RANDOM <client_random_hex> <master_secret_hex>` line.
-    /// The connection's own copy is scrubbed on drop; the returned copy
-    /// is the caller's to wipe.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "engine knobs and accessors the public Connection does not surface; tests use them"
-        )
-    )]
-    pub fn master_secret(&self) -> Option<[u8; 48]> {
+    /// Borrow the live secret for cross-peer agreement tests.
+    #[cfg(test)]
+    pub fn master_secret(&self) -> Option<&crate::tls::secret::MasterSecret> {
         self.session.master()
     }
 
@@ -1022,7 +848,7 @@ impl ClientConnection12 {
         let (hello, master) = self.session.keyed().ok()?;
         Some(StoredSession12 {
             scope: self.received_ticket.take()?,
-            master_secret: master,
+            master_secret: master.clone(),
             cipher_suite: Some(hello.suite.id),
             alpn: self.alpn_negotiated.clone(),
             ems_used: self.ems_negotiated,
@@ -1037,7 +863,7 @@ impl ClientConnection12 {
     /// DER bytes of the OCSP response stapled by the peer (RFC 6066 §8),
     /// when the server emitted a `CertificateStatus` handshake message. The
     /// response has already been validated against the certificate chain
-    /// when `verify_certificates` was enabled - `None` here means the server
+    /// when `chain_status` was enabled - `None` here means the server
     /// did not staple.
     pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
         self.peer_ocsp_response.as_deref()
@@ -1077,17 +903,16 @@ impl ClientConnection12 {
         if !self.is_handshake_complete() || !self.ems_negotiated {
             return Err(Error::InappropriateState);
         }
-        let (h, mut master) = self.session.keyed()?;
+        let (h, master) = self.session.keyed()?;
         tls12_exporter(
             h.suite.hash,
-            &master,
+            master.bytes(),
             label,
             &h.client_random,
             &h.server_random,
             context,
             out,
         );
-        super::wipe(&mut master);
         Ok(())
     }
 
@@ -1307,12 +1132,20 @@ impl ClientConnection12 {
     /// Whether the ClientHello carries `server_certificate_type` (RFC 7250
     /// §3): only when the preference list names something other than X.509.
     fn offers_server_cert_type(&self) -> bool {
-        !self.config.server_cert_type_preference.is_x509_only()
+        !self
+            .config
+            .common
+            .server_cert_type_preference
+            .is_x509_only()
     }
 
     /// Whether the ClientHello carries `client_certificate_type`.
     fn offers_client_cert_type(&self) -> bool {
-        !self.config.client_cert_type_preference.is_x509_only()
+        !self
+            .config
+            .common
+            .client_cert_type_preference
+            .is_x509_only()
     }
 
     /// RFC 7250 §4.2: settles both certificate types from the ServerHello
@@ -1340,13 +1173,16 @@ impl ClientConnection12 {
         }
         match sct {
             Some(body) => {
-                self.negotiated_server_cert_type =
-                    ext::parse_cert_type_selection(body, &self.config.server_cert_type_preference)?;
+                self.negotiated_server_cert_type = ext::parse_cert_type_selection(
+                    body,
+                    &self.config.common.server_cert_type_preference,
+                )?;
             }
             None => {
                 if self.offers_server_cert_type()
                     && !self
                         .config
+                        .common
                         .server_cert_type_preference
                         .as_slice()
                         .contains(&CertType::X509)
@@ -1358,8 +1194,10 @@ impl ClientConnection12 {
         }
         match cct {
             Some(body) => {
-                self.negotiated_client_cert_type =
-                    ext::parse_cert_type_selection(body, &self.config.client_cert_type_preference)?;
+                self.negotiated_client_cert_type = ext::parse_cert_type_selection(
+                    body,
+                    &self.config.common.client_cert_type_preference,
+                )?;
             }
             None => self.negotiated_client_cert_type = CertType::X509,
         }
@@ -1452,7 +1290,13 @@ impl ClientConnection12 {
             if names.len() != 1 {
                 return Err(Error::IllegalParameter);
             }
-            if !self.config.alpn_protocols.iter().any(|p| p == &names[0]) {
+            if !self
+                .config
+                .common
+                .alpn_protocols
+                .iter()
+                .any(|p| p == &names[0])
+            {
                 return Err(Error::IllegalParameter);
             }
             self.alpn_negotiated = Some(names.into_iter().next().unwrap());
@@ -1465,6 +1309,7 @@ impl ClientConnection12 {
             let limit = ext::parse_record_size_limit(rsl)?;
             let ours = self
                 .config
+                .common
                 .record_size_limit
                 .ok_or(Error::UnsupportedExtension)?;
             self.rec.peer_record_size_limit = Some(limit);
@@ -1516,7 +1361,7 @@ impl ClientConnection12 {
             // default). Without EMS the master secret is not bound to
             // the handshake transcript, opening the triple-handshake
             // family of cross-protocol attacks (TLS-3 audit finding).
-            if self.config.require_ems && self.ems_offered {
+            if self.config.common.require_extended_master_secret && self.ems_offered {
                 return Err(Error::ExtendedMasterSecretRequired);
             }
         }
@@ -1558,11 +1403,11 @@ impl ClientConnection12 {
             // SKE, no CKE.
             let cr = self.client_random;
             let sr = sh.random;
-            self.session.derive(stored.master_secret)?;
+            self.session.derive(stored.master_secret.clone())?;
             self.resumed = true;
 
-            if let Some(kl) = self.config.key_log.as_ref() {
-                kl.log("CLIENT_RANDOM", &cr, &stored.master_secret);
+            if let Some(kl) = self.config.common.key_log.as_ref() {
+                kl.log("CLIENT_RANDOM", &cr, stored.master_secret.bytes());
             }
 
             // Only the server (read) crypter is kept up-front; the client
@@ -1571,7 +1416,7 @@ impl ClientConnection12 {
             let (_client_crypter, server_crypter) = RecordCrypter12::derive_pair(
                 suite.hash,
                 suite.aead,
-                &stored.master_secret,
+                stored.master_secret.bytes(),
                 &sr,
                 &cr,
             );
@@ -1598,12 +1443,12 @@ impl ClientConnection12 {
             if spki.is_empty() {
                 return Err(Error::BadCertificate);
             }
-            let key = super::peer::peer_key(&spki, &self.config.signature_policy)?;
-            super::peer::check_raw_public_key(
-                self.config.verify_certificates,
-                &self.config.expected_raw_public_keys,
-                &spki,
-            )?;
+            let key = super::peer::peer_key(&spki, &self.config.common.signature_policy)?;
+            super::peer::RawKeyTrust::client(
+                self.config.common.chain_status,
+                &self.config.common.expected_raw_public_keys,
+            )
+            .check(&spki)?;
             (alloc::vec![spki], key)
         } else {
             let chain = CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain();
@@ -1614,25 +1459,26 @@ impl ClientConnection12 {
             // Reject malformed leaves regardless of policy.
             let leaf = super::peer::parse_leaf(&chain)?;
 
-            let key = if self.config.verify_certificates {
-                let now = crate::tls::pki::verification_time(
-                    self.config.verification_time.as_ref(),
-                    &*self.config.clock,
-                )?;
-                let trust = super::peer::Trust {
-                    roots: &self.config.roots,
-                    crls: &self.config.crls,
-                    policy: &self.config.signature_policy,
+            let key =
+                if self.config.common.chain_status == crate::tls::config::ChainStatus::Verified {
+                    let now = crate::tls::pki::verification_time(
+                        self.config.common.verification_time.as_ref(),
+                        &*self.config.common.clock,
+                    )?;
+                    let trust = super::peer::Trust {
+                        roots: &self.config.common.roots,
+                        crls: &self.config.common.crls,
+                        policy: &self.config.common.signature_policy,
+                    };
+                    let verified =
+                        super::peer::verify_server(&trust, &chain, leaf, &self.server_name, &now)?;
+                    let key = verified.key.clone();
+                    self.verified_server = Some(verified);
+                    key
+                } else {
+                    let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
+                    super::peer::peer_key(spki, &self.config.common.signature_policy)?
                 };
-                let verified =
-                    super::peer::verify_server(&trust, &chain, leaf, &self.server_name, &now)?;
-                let key = verified.key.clone();
-                self.verified_server = Some(verified);
-                key
-            } else {
-                let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
-                super::peer::peer_key(spki, &self.config.signature_policy)?
-            };
             (chain, key)
         };
 
@@ -1668,15 +1514,15 @@ impl ClientConnection12 {
     /// so that it sees the staple.
     fn run_verifier(&self) -> Result<(), Error> {
         let now = crate::tls::pki::verification_time(
-            self.config.verification_time.as_ref(),
-            &*self.config.clock,
+            self.config.common.verification_time.as_ref(),
+            &*self.config.common.clock,
         );
         super::peer::run_certificate_verifier(
-            &self.config.certificate_verifier,
+            &self.config.common.client_verifier,
             &self.cert_chain,
             Some(&self.server_name),
-            self.config.verify_certificates,
-            true,
+            self.config.common.chain_status,
+            super::peer::PeerRole::Server,
             self.peer_ocsp_response.as_deref(),
             now.as_ref().ok(),
         )
@@ -1718,7 +1564,7 @@ impl ClientConnection12 {
         // validated path (the matched trust anchor when the leaf anchors
         // directly, else the in-chain signer), never `cert_chain[1]`, which
         // is peer-chosen and unvalidated when the path closed at the leaf.
-        // With `verify_certificates` off (pinned-key flows), skip the check
+        // With `chain_status` off (pinned-key flows), skip the check
         // entirely - the caller has opted out of PKI altogether. A raw
         // public key (RFC 7250) has no issuer to bind a staple to: the
         // response is not authoritative for anything and is not retained.
@@ -1728,16 +1574,16 @@ impl ClientConnection12 {
             self.state = self.state_after_certificate_status();
             return Ok(());
         }
-        if self.config.verify_certificates {
+        if self.config.common.chain_status == crate::tls::config::ChainStatus::Verified {
             // The staple is judged when it arrives, not when the chain did.
             let now = crate::tls::pki::verification_time(
-                self.config.verification_time.as_ref(),
-                &*self.config.clock,
+                self.config.common.verification_time.as_ref(),
+                &*self.config.common.clock,
             )?;
             let trust = super::peer::Trust {
-                roots: &self.config.roots,
-                crls: &self.config.crls,
-                policy: &self.config.signature_policy,
+                roots: &self.config.common.roots,
+                crls: &self.config.common.crls,
+                policy: &self.config.common.signature_policy,
             };
             self.verified_server
                 .take()
@@ -1805,7 +1651,7 @@ impl ClientConnection12 {
             &leaf_key,
             &msg,
             &ske.signature,
-            &self.config.signature_policy,
+            &self.config.common.signature_policy,
         )?;
         self.peer_signature_scheme = Some(ske.scheme);
 
@@ -1878,24 +1724,24 @@ impl ClientConnection12 {
         let cr = hello.client_random;
         let sr = hello.server_random;
         let mut premaster = premaster;
-        let mut master = match &session_hash {
+        let master = crate::tls::secret::MasterSecret::from(match &session_hash {
             Some(session_hash) => extended_master_secret(suite.hash, &premaster, session_hash),
             None => master_secret(suite.hash, &premaster, &cr, &sr),
-        };
+        });
         self.ems_session_hash = session_hash;
         // The raw ECDHE premaster is no longer needed once the master secret is
         // derived; scrub it so it does not linger in freed memory.
         super::wipe(&mut premaster);
 
-        if let Some(kl) = self.config.key_log.as_ref() {
-            kl.log("CLIENT_RANDOM", &cr, &master);
+        if let Some(kl) = self.config.common.key_log.as_ref() {
+            kl.log("CLIENT_RANDOM", &cr, master.bytes());
         }
 
         // key_block (RFC 5246 §6.3): the two write keys and the two write
         // IVs, laid out per the suite's AEAD (RFC 5288 §3 / RFC 7905 §2) by
         // `derive_pair`, which also scrubs the expansion buffer.
         let (client_crypter, server_crypter) =
-            RecordCrypter12::derive_pair(suite.hash, suite.aead, &master, &sr, &cr);
+            RecordCrypter12::derive_pair(suite.hash, suite.aead, master.bytes(), &sr, &cr);
 
         // The client Certificate (under mTLS) and ClientKeyExchange were
         // emitted ABOVE so the EMS session_hash snapshot covers them
@@ -1913,17 +1759,20 @@ impl ClientConnection12 {
         // plaintext handshake message, so we must not pre-install the
         // inbound crypter or NST decoding would corrupt it.
         self.rec.stage_read(server_crypter.into());
-        self.session.derive(master)?;
 
         // Compute and emit our Finished.
         let th = self.transcript.current_hash();
-        let verify_data =
-            finished_verify_data(suite.hash, &master, b"client finished", th.as_slice());
+        let verify_data = finished_verify_data(
+            suite.hash,
+            master.bytes(),
+            b"client finished",
+            th.as_slice(),
+        );
         let finished = build_finished(&verify_data);
+        self.session.derive(master)?;
         // Transcript update BEFORE encrypting - the server's Finished
         // verify_data is over `Hash(CH..client_Finished)`.
         self.transcript.update(&finished);
-        super::wipe(&mut master);
         self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
 
         self.state = State::WaitServerFinished;
@@ -1944,7 +1793,7 @@ impl ClientConnection12 {
         &self,
         cr: &CertificateRequest12,
     ) -> Result<Option<SignatureScheme>, Error> {
-        let Some(cc) = self.config.client_cert.as_ref() else {
+        let Some(cc) = self.config.common.identity.as_deref() else {
             return Ok(None);
         };
         let cert_type = match cc.key() {
@@ -1972,16 +1821,17 @@ impl ClientConnection12 {
         let rpk = self.negotiated_client_cert_type == CertType::RawPublicKey;
         // Nothing to present unless the request admits our key (see
         // `suitable_client_cert_scheme`).
-        let client_cert = self.config.client_cert.as_ref().filter(|_| {
+        let client_cert = self.config.common.identity.as_deref().filter(|_| {
             self.client_cert_scheme.is_some()
                 && self
                     .config
+                    .common
                     .client_cert_type_preference
                     .as_slice()
                     .contains(&self.negotiated_client_cert_type)
         });
         let (msg, presented) = if rpk {
-            let spki = client_cert.and(self.config.raw_public_key_spki.as_deref());
+            let spki = client_cert.and(self.config.common.raw_public_key_spki.as_deref());
             (encode_raw_public_key_certificate(spki), spki.is_some())
         } else {
             let mut msg = alloc::vec![hs_type::CERTIFICATE];
@@ -2008,8 +1858,9 @@ impl ClientConnection12 {
     fn send_client_certificate_verify(&mut self) -> Result<(), Error> {
         let cc = self
             .config
-            .client_cert
-            .as_ref()
+            .common
+            .identity
+            .as_deref()
             .ok_or(Error::InappropriateState)?;
         // The signer takes the un-hashed transcript bytes; PSS / ECDSA
         // impls each apply their own hash internally, and EdDSA signs them
@@ -2058,8 +1909,8 @@ impl ClientConnection12 {
             self.received_ticket = SessionScope::capture(
                 version,
                 &self.server_name,
-                self.config.verify_certificates,
-                self.config.clock.as_ref(),
+                self.config.common.chain_status,
+                self.config.common.clock.as_ref(),
                 nst.ticket,
                 nst.lifetime,
             );
@@ -2083,7 +1934,7 @@ impl ClientConnection12 {
         let th = self.transcript.current_hash();
         crate::tls::crypto::prf::verify_finished(
             suite.hash,
-            &master,
+            master.bytes(),
             b"server finished",
             th.as_slice(),
             body,
@@ -2100,7 +1951,7 @@ impl ClientConnection12 {
             let (client_crypter, _server_crypter) = RecordCrypter12::derive_pair(
                 suite.hash,
                 suite.aead,
-                &master,
+                master.bytes(),
                 &hello.server_random,
                 &hello.client_random,
             );
@@ -2108,17 +1959,16 @@ impl ClientConnection12 {
 
             // Our Finished, signed over Hash(CH..server_Finished).
             let th_cf = self.transcript.current_hash();
-            let verify_data =
-                finished_verify_data(suite.hash, &master, b"client finished", th_cf.as_slice());
+            let verify_data = finished_verify_data(
+                suite.hash,
+                master.bytes(),
+                b"client finished",
+                th_cf.as_slice(),
+            );
             let finished = build_finished(&verify_data);
             self.transcript.update(&finished);
             self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
         }
-
-        // The local copy of the master secret derived above is no longer
-        // needed; the canonical copy in `self.session` is scrubbed on drop.
-        let mut master = master;
-        super::wipe(&mut master);
 
         // No more ChangeCipherSpec allowed.
         self.rec.close_ccs_window();
@@ -2426,7 +2276,8 @@ mod tests {
     fn client12_accepts_no_ems_when_requirement_disabled() {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-noems-opt", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()).with_require_ems(false),
+            ClientConfig12::new(RootCertStore::new())
+                .configure(|opts| opts.require_extended_master_secret = false),
             "example.com",
             &mut rng,
         )
@@ -2488,8 +2339,8 @@ mod tests {
         )]
         fn offered(prefs: crate::tls::CertTypePreference) -> Option<Vec<u8>> {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-rpk-offer", b"nonce", &[]);
-            let cfg =
-                ClientConfig12::new(RootCertStore::new()).with_server_cert_type_preference(prefs);
+            let cfg = ClientConfig12::new(RootCertStore::new())
+                .configure(|opts| opts.server_cert_type_preference = prefs);
             let mut c = ClientConnection12::new(cfg, "example.com", &mut rng).unwrap();
             let out = c.write_tls();
             let rec = read_record(&out).unwrap().unwrap();
@@ -2522,8 +2373,8 @@ mod tests {
     ) -> Result<(), Error> {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-rpk-sh", b"nonce", &[]);
         let cfg = ClientConfig12::new(RootCertStore::new())
-            .with_server_cert_type_preference(prefs)
-            .add_expected_raw_public_key(alloc::vec![0x30, 0x00]);
+            .configure(|opts| opts.server_cert_type_preference = prefs)
+            .configure(|opts| opts.expected_raw_public_keys.push(alloc::vec![0x30, 0x00]));
         let mut c = ClientConnection12::new(cfg, "example.com", &mut rng).unwrap();
         let _ = c.write_tls();
         let mut exts = alloc::vec![
@@ -2714,7 +2565,7 @@ mod tests {
         c.state = State::WaitServerFinished;
         c.ems_negotiated = true;
         let suite = test_hello(&mut c);
-        c.session.derive([0u8; 48]).unwrap();
+        c.session.derive([0u8; 48].into()).unwrap();
         c.transcript.set_alg(suite.hash);
         assert!(!c.rec.peer_keys_active());
 
@@ -2755,7 +2606,7 @@ mod tests {
         c.state = State::WaitServerFinished;
         c.ems_negotiated = true;
         let suite = test_hello(&mut c);
-        c.session.derive([0u8; 48]).unwrap();
+        c.session.derive([0u8; 48].into()).unwrap();
         c.transcript.set_alg(suite.hash);
 
         // NewSessionTicket { lifetime_hint = 3600, ticket = 0xEE * 16 }.
@@ -2828,9 +2679,9 @@ mod tests {
         };
         let verify_with = |time: Option<crate::x509::Time>, clock: bool| {
             let mut config = ClientConfig12::new(roots());
-            config.verification_time = time;
+            config.options().verification_time = time;
             if !clock {
-                config.clock = alloc::sync::Arc::new(Stopped);
+                config.options().clock = alloc::sync::Arc::new(Stopped);
             }
             let mut rng = HmacDrbg::<Sha256>::new(b"no-clock-12", b"nonce", &[]);
             let mut c = ClientConnection12::new(config, "loopback.example", &mut rng).unwrap();
@@ -2864,10 +2715,10 @@ mod tests {
                 ticket: alloc::vec![0xab; 40],
                 received_at: crate::tls::connection::clock().unwrap(),
                 server_name: String::from("example.com"),
-                verify_certificates: true,
+                chain_status: crate::tls::config::ChainStatus::Verified,
                 lifetime_seconds: 0,
             },
-            master_secret: [0x42; 48],
+            master_secret: [0x42; 48].into(),
             cipher_suite: SupportedCipherSuite::from_codepoint(suite.0),
             alpn: None,
             ems_used: true,
@@ -2925,9 +2776,17 @@ mod tests {
         // At the bound it is still usable.
         let mut s = stored_session(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
         s.scope.ticket = alloc::vec![0x41; crate::tls::limits::MAX_SESSION_TICKET_LEN];
-        assert!(s.offerable("example.com", true, crate::tls::connection::clock()));
+        assert!(s.offerable(
+            "example.com",
+            crate::tls::config::ChainStatus::Verified,
+            crate::tls::connection::clock()
+        ));
         s.scope.ticket.push(0x41);
-        assert!(!s.offerable("example.com", true, crate::tls::connection::clock()));
+        assert!(!s.offerable(
+            "example.com",
+            crate::tls::config::ChainStatus::Verified,
+            crate::tls::connection::clock()
+        ));
     }
 
     /// A NewSessionTicket larger than the client will ever re-present is
@@ -2947,7 +2806,7 @@ mod tests {
         c.state = State::WaitServerFinished;
         c.ems_negotiated = true;
         let suite = test_hello(&mut c);
-        c.session.derive([0u8; 48]).unwrap();
+        c.session.derive([0u8; 48].into()).unwrap();
         c.transcript.set_alg(suite.hash);
 
         let ticket_len = 65535usize;
@@ -3012,7 +2871,7 @@ mod tests {
         let offered = |session: StoredSession12, name: &str, now: Time| {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-scope", b"nonce", &[]);
             let cfg = ClientConfig12::new(RootCertStore::new())
-                .with_verification_time(now)
+                .configure(|opts| opts.verification_time = Some(now))
                 .with_session(session);
             let mut c = ClientConnection12::new(cfg, name, &mut rng).unwrap();
             !client_hello_session_id(&c.write_tls()).is_empty()
@@ -3020,7 +2879,11 @@ mod tests {
         let session = |verified: bool, lifetime: u32| {
             let mut s = stored_session(suite);
             s.scope.received_at = issued.to_unix();
-            s.scope.verify_certificates = verified;
+            s.scope.chain_status = if verified {
+                crate::tls::config::ChainStatus::Verified
+            } else {
+                crate::tls::config::ChainStatus::Unchecked
+            };
             s.scope.lifetime_seconds = lifetime;
             s
         };
@@ -3039,9 +2902,17 @@ mod tests {
         // A zero hint still has the local one-day ceiling.
         let no_hint = session(true, 0);
         for time in [issued.to_unix() - 1, issued.to_unix() + 86400] {
-            assert!(!no_hint.offerable("example.com", true, Some(time)));
+            assert!(!no_hint.offerable(
+                "example.com",
+                crate::tls::config::ChainStatus::Verified,
+                Some(time)
+            ));
         }
-        assert!(!no_hint.offerable("example.com", true, None));
+        assert!(!no_hint.offerable(
+            "example.com",
+            crate::tls::config::ChainStatus::Verified,
+            None
+        ));
         assert!(offered(session(true, 0), "example.com", hour_later.clone()));
         assert!(!offered(
             session(true, 7200),

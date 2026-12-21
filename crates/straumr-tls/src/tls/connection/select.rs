@@ -67,7 +67,7 @@ impl ServerSelector {
     /// The engine is installed even when the replay fails: it owns the
     /// alert it queued.
     fn try_resolve(&mut self) -> Result<(), Error> {
-        let offers13 = match self.peeker.feed(&self.buffered)? {
+        let offers13 = match self.peeker.decode(&self.buffered)? {
             None => return Ok(()), // need more bytes; nothing to emit yet
             Some(ch) => super::super::peek::client_hello_offers_tls13(&ch)?,
         };
@@ -77,10 +77,7 @@ impl ServerSelector {
         let mut engine: Box<dyn SessionEngine> = if offers13 {
             Box::new(ServerConnection::new(tls13?, rng))
         } else {
-            // Client offered no TLS 1.3: build the 1.2 engine. A key that
-            // cannot sign TLS 1.2 suites makes the build fail; surface that
-            // as `handshake_failure`.
-            let config = tls12.map_err(|_| Error::HandshakeFailure)?;
+            let config = tls12?;
             Box::new(ServerConnection12::new(config, rng))
         };
         let r = engine.feed(&buffered);

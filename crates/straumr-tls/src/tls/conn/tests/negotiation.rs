@@ -1,0 +1,495 @@
+use super::*;
+
+#[test]
+fn both_offered_negotiates() {
+    run(
+        &[
+            CipherSuite::AES_128_GCM_SHA256,
+            CipherSuite::AES_256_GCM_SHA384,
+        ],
+        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+    );
+}
+
+#[test]
+fn alpn_negotiates_h2() {
+    let (server_config, cert_der) = rsa_server();
+    let server_config = server_config
+        .configure(|opts| opts.alpn_protocols = alloc::vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"alpn-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"alpn-server", b"nonce", &[]);
+    let mut client = ClientConnection::new(
+        client_config(roots).configure(|opts| {
+            opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+        }),
+        "loopback.example",
+        &mut crng,
+    )
+    .unwrap();
+    let mut server = ServerConnection::new(server_config, srng);
+
+    drive_pair(&mut client, &mut server);
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+    assert_eq!(client.alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(server.alpn_protocol(), Some(&b"h2"[..]));
+}
+
+/// ALPN: no overlap → server aborts with `no_application_protocol`.
+#[test]
+fn alpn_no_overlap_rejected() {
+    let (server_config, cert_der) = rsa_server();
+    let server_config =
+        server_config.configure(|opts| opts.alpn_protocols = alloc::vec![b"h3".to_vec()]);
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"alpn-bad-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"alpn-bad-server", b"nonce", &[]);
+    let mut client = ClientConnection::new(
+        client_config(roots)
+            .configure(|opts| opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec()]),
+        "loopback.example",
+        &mut crng,
+    )
+    .unwrap();
+    let mut server = ServerConnection::new(server_config, srng);
+
+    for _ in 0..16 {
+        let c = client.write_tls();
+        if !c.is_empty() {
+            server.read_tls(&c);
+            let r = server.process_new_packets();
+            if let Err(e) = r {
+                assert!(matches!(e, crate::tls::Error::NoApplicationProtocol));
+                return;
+            }
+        }
+        let s = server.write_tls();
+        if !s.is_empty() {
+            client.read_tls(&s);
+            client.process_new_packets().unwrap();
+        }
+        if c.is_empty() && s.is_empty() {
+            break;
+        }
+    }
+    panic!("server should have rejected with NoApplicationProtocol");
+}
+
+/// Duplicate extensions in a ServerHello are rejected per RFC 8446 §4.2.
+/// Inject a hand-crafted ServerHello with two `supported_versions` blocks
+/// and verify the client rejects with `illegal_parameter`.
+#[test]
+fn rejects_duplicate_extensions_in_server_hello() {
+    use crate::tls::codec::{ExtensionType, ServerHello, put_u16, write_record};
+
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"dup-ext-client", b"nonce", &[]);
+    let mut client = ClientConnection::new_with_offer(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let _ch1 = client.write_tls();
+
+    // Build a ServerHello with two supported_versions extensions.
+    let sv_body = alloc::vec![0x03, 0x04];
+    let mut ks_body = Vec::new();
+    put_u16(&mut ks_body, NamedGroup::X25519.0);
+    let key_body: Vec<u8> = alloc::vec![0u8; 32];
+    crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
+    let sh = ServerHello {
+        random: [0x77; 32],
+        session_id: Vec::new(),
+        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+        extensions: alloc::vec![
+            (ExtensionType::SUPPORTED_VERSIONS, sv_body.clone()),
+            (ExtensionType::SUPPORTED_VERSIONS, sv_body),
+            (ExtensionType::KEY_SHARE, ks_body),
+        ],
+    };
+    let mut out = Vec::new();
+    write_record(
+        &mut out,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &sh.encode(),
+    )
+    .unwrap();
+    client.read_tls(&out);
+    let err = client.process_new_packets().unwrap_err();
+    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+}
+
+/// RFC 8446 §4.1.3: a ServerHello selecting a cipher_suite the client did
+/// NOT offer MUST be aborted with `illegal_parameter`. Offer only
+/// AES_128_GCM_SHA256 but have the server pick AES_256_GCM_SHA384. The
+/// key_share names the offered group, so the cipher_suite is the only
+/// un-offered parameter.
+#[test]
+fn rejects_unoffered_cipher_suite_in_server_hello() {
+    use crate::tls::codec::{ExtensionType, ServerHello, put_u16, write_record};
+
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"unoffered-suite-client", b"nonce", &[]);
+    let mut client = ClientConnection::new_with_offer(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let _ch1 = client.write_tls();
+
+    let sv_body = alloc::vec![0x03, 0x04];
+    let mut ks_body = Vec::new();
+    put_u16(&mut ks_body, NamedGroup::X25519.0);
+    let key_body: Vec<u8> = alloc::vec![0u8; 32];
+    crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
+    let sh = ServerHello {
+        random: [0x22; 32],
+        session_id: Vec::new(),
+        // AES_256_GCM_SHA384 is supported by the library but was NOT offered.
+        cipher_suite: CipherSuite::AES_256_GCM_SHA384,
+        extensions: alloc::vec![
+            (ExtensionType::SUPPORTED_VERSIONS, sv_body),
+            (ExtensionType::KEY_SHARE, ks_body),
+        ],
+    };
+    let mut out = Vec::new();
+    write_record(
+        &mut out,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &sh.encode(),
+    )
+    .unwrap();
+    client.read_tls(&out);
+    let err = client.process_new_packets().unwrap_err();
+    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+}
+
+/// RFC 8446 §4.1.3: a ServerHello whose key_share names a group the client
+/// did NOT offer MUST be aborted with `illegal_parameter`. Offer only
+/// X25519 but have the server's key_share name SECP256R1. The cipher_suite
+/// is offered, so the key_share group is the only un-offered parameter.
+#[test]
+fn rejects_unoffered_key_share_group_in_server_hello() {
+    use crate::tls::codec::{ExtensionType, ServerHello, put_u16, write_record};
+
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"unoffered-group-client", b"nonce", &[]);
+    let mut client = ClientConnection::new_with_offer(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let _ch1 = client.write_tls();
+
+    let sv_body = alloc::vec![0x03, 0x04];
+    // key_share for SECP256R1 (un-offered). The group is rejected before
+    // the public key is ever used, so a placeholder body suffices.
+    let mut ks_body = Vec::new();
+    put_u16(&mut ks_body, NamedGroup::SECP256R1.0);
+    let key_body: Vec<u8> = alloc::vec![0u8; 65];
+    crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
+    let sh = ServerHello {
+        random: [0x33; 32],
+        session_id: Vec::new(),
+        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+        extensions: alloc::vec![
+            (ExtensionType::SUPPORTED_VERSIONS, sv_body),
+            (ExtensionType::KEY_SHARE, ks_body),
+        ],
+    };
+    let mut out = Vec::new();
+    write_record(
+        &mut out,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &sh.encode(),
+    )
+    .unwrap();
+    client.read_tls(&out);
+    let err = client.process_new_packets().unwrap_err();
+    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+}
+
+/// RFC 8446 §4.2.8: without a HelloRetryRequest the server must select
+/// one of the `KeyShareEntry` values the client actually sent. The
+/// default client lists secp521r1 in `supported_groups` but ships no
+/// share for it (`DEFAULT_SHARE_GROUPS`); a ServerHello answering with a
+/// secp521r1 share is `illegal_parameter`, not a key agreement against a
+/// share we never offered. (The same group reached through an HRR is
+/// fine - see `hello_retry_request_preferred_group_loopback`.)
+#[test]
+fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
+    let (_server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"no-share-group-client", b"nonce", &[]);
+    let mut client =
+        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let _ch1 = client.write_tls();
+
+    client.read_tls(&synthetic_tls13_server_hello(NamedGroup::SECP384R1, 97));
+    let err = client.process_new_packets().unwrap_err();
+    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+}
+
+/// RFC 10024 §4.2 / RFC 8446 §4.2.8.2: a hostile `key_share` for one of
+/// the RFC 10024 hybrids or secp521r1 aborts the handshake with
+/// `illegal_parameter` on whichever side receives it - the server on a
+/// tampered ClientHello share, the client on a tampered ServerHello
+/// share - never with a panic or a `decode_error`. The tampering
+/// flips one byte of the ECDH point (off the curve), truncates the
+/// share, or zeroes it (no `0x04` tag, all-zero encapsulation key).
+#[test]
+fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
+    use crate::tls::codec::extension as ext;
+    use crate::tls::codec::{
+        ClientHello, ExtensionType, ServerHello, hs_type, put_u16, read_record, write_record,
+    };
+    use crate::tls::{ContentType, Error, ProtocolVersion};
+
+    let tamperings: [fn(&mut Vec<u8>); 3] = [
+        |share| share[40] ^= 1,
+        |share| share.truncate(share.len() - 1),
+        |share| share.fill(0),
+    ];
+    for group in [NamedGroup::SECP256R1, NamedGroup::SECP384R1] {
+        for tamper in tamperings {
+            let (server_config, cert_der) = rsa_server();
+            let mut roots = RootCertStore::new();
+            roots.add_der(cert_der).unwrap();
+            let mut crng = HmacDrbg::<Sha256>::new(b"hostile-share-c", b"nonce", &[]);
+            let srng = HmacDrbg::<Sha256>::new(b"hostile-share-s", b"nonce", &[]);
+            let mut client = ClientConnection::new_with_offer(
+                client_config(roots),
+                "loopback.example",
+                &mut crng,
+                &[CipherSuite::AES_128_GCM_SHA256],
+                &[group],
+            );
+            let mut server = ServerConnection::new(server_config, srng);
+
+            // Server side: rewrite the client's share in place.
+            let ch_rec = client.write_tls();
+            let rec = read_record(&ch_rec).unwrap().unwrap();
+            assert_eq!(rec.fragment[0], hs_type::CLIENT_HELLO);
+            let mut ch = ClientHello::decode(&rec.fragment[4..]).unwrap();
+            let ks = ext::find(&ch.extensions, ExtensionType::KEY_SHARE).unwrap();
+            let mut shares = ext::parse_client_key_shares(ks).unwrap();
+            assert_eq!(shares.len(), 1);
+            assert_eq!(shares[0].0, group);
+            let original = shares[0].1.clone();
+            tamper(&mut shares[0].1);
+            let hostile = ext::client_key_shares(&shares);
+            ch.extensions
+                .retain(|(t, _)| *t != ExtensionType::KEY_SHARE);
+            ch.extensions.push(hostile);
+            let mut out = Vec::new();
+            write_record(
+                &mut out,
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                &ch.encode(),
+            )
+            .unwrap();
+            server.read_tls(&out);
+            let r = server.process_new_packets();
+            assert!(
+                matches!(r, Err(Error::IllegalParameter)),
+                "{group:?}: server: {r:?}"
+            );
+
+            // Client side: a ServerHello whose share is a tampered copy
+            // of the client's own (right group, wrong contents). An
+            // untampered copy would pass the client's checks for
+            // SecP384r1MLKEM1024, whose shares are the same size both
+            // ways - a ciphertext cannot be validated, only decapsulated
+            // (RFC 10024 §4.2) - so the tampering is what fails it.
+            let mut share = original;
+            tamper(&mut share);
+            let mut ks_body = Vec::new();
+            put_u16(&mut ks_body, group.0);
+            crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&share));
+            let sh = ServerHello {
+                random: [0x33; 32],
+                session_id: Vec::new(),
+                cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+                extensions: alloc::vec![
+                    (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+                    (ExtensionType::KEY_SHARE, ks_body),
+                ],
+            };
+            let mut out = Vec::new();
+            write_record(
+                &mut out,
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                &sh.encode(),
+            )
+            .unwrap();
+            client.read_tls(&out);
+            let r = client.process_new_packets();
+            assert!(
+                matches!(r, Err(Error::IllegalParameter)),
+                "{group:?}: client: {r:?}"
+            );
+        }
+    }
+}
+
+/// Issue #23: a `ClientConfig12::cipher_suites` restriction is honoured -
+/// the client offers only the listed suite, so the server negotiates it
+/// instead of its top default. Driven through `new()` (not `new_with_offer`)
+/// so the config-level filter is exercised.
+#[test]
+fn tls12_cipher_suite_restriction_is_honoured() {
+    let (server_config, cert_der) = rsa_server12();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"suite-restrict-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"suite-restrict-s", b"nonce", &[]);
+
+    // Restrict to AES-256-GCM only; the server's default top pick would be
+    // AES-128-GCM, so seeing 0xC030 proves the restriction took effect.
+    let mut cfg = client_config12(roots);
+    cfg.options().cipher_suites = Some(alloc::vec![
+        crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384
+    ]);
+    let mut client = ClientConnection12::new(cfg, "loopback.example", &mut crng).unwrap();
+    let mut server = ServerConnection12::new(server_config, srng);
+
+    drive_pair(&mut client, &mut server);
+    assert!(!client.is_handshaking());
+    assert_eq!(
+        client.negotiated_cipher_suite(),
+        Some(crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384),
+    );
+}
+
+/// A client offering only an unknown cipher suite is rejected with
+/// `HandshakeFailure`.
+#[test]
+fn tls12_rejects_client_with_no_overlap_suite() {
+    let (server_config, _cert_der) = rsa_server12();
+    let mut crng = HmacDrbg::<Sha256>::new(b"loopback12-bad-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"loopback12-bad-s", b"nonce", &[]);
+
+    // The client offers TLS 1.2 suites, but they're all in the ECDSA half
+    // (no RSA match for an RSA-keyed server). The server picks none →
+    // HandshakeFailure.
+    let mut client = ClientConnection12::new_with_offer(
+        client_config12(RootCertStore::new()),
+        "loopback.example",
+        &mut crng,
+        &[
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        ],
+        &[NamedGroup::X25519],
+    );
+    let mut server = ServerConnection12::new(server_config, srng);
+
+    let c = client.write_tls();
+    server.read_tls(&c);
+    assert!(matches!(
+        server.process_new_packets(),
+        Err(crate::tls::Error::HandshakeFailure)
+    ));
+}
+
+/// TLS-CORE-7(a) - RFC 8446 §4.1.2: a TLS 1.3 ClientHello's
+/// `legacy_compression_methods` MUST be exactly `[0]`; the server MUST
+/// abort with `illegal_parameter` otherwise. The list was decoded and
+/// discarded.
+#[test]
+fn tls13_server_rejects_non_null_compression_methods() {
+    use crate::tls::codec::{read_record, write_record};
+    use crate::tls::{ContentType, ProtocolVersion};
+
+    let (server_config, _cert_der) = rsa_server();
+    let mut client = x25519_client(b"compress-c");
+    let ch_rec = client.write_tls();
+    let rec = read_record(&ch_rec).unwrap().unwrap();
+    let mut msg = rec.fragment.to_vec();
+    // msg = type(1) ‖ len(3) ‖ version(2) ‖ random(32) ‖ sid_len(1)=0 ‖
+    //       cs_len(2) ‖ suites ‖ comp_len(1) ‖ comp ‖ ...
+    assert_eq!(msg[38], 0, "this client offers an empty session id");
+    let cs_len = u16::from_be_bytes([msg[39], msg[40]]) as usize;
+    let comp_off = 41 + cs_len;
+    assert_eq!(&msg[comp_off..comp_off + 2], &[1, 0]);
+    // Offer null AND deflate: [0, 1].
+    msg[comp_off] = 2;
+    msg.insert(comp_off + 2, 1);
+    let body_len = msg.len() - 4;
+    msg[1..4].copy_from_slice(&[
+        body_len.to_le_bytes()[2],
+        body_len.to_le_bytes()[1],
+        body_len.to_le_bytes()[0],
+    ]);
+    let mut wire = Vec::new();
+    write_record(
+        &mut wire,
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        &msg,
+    )
+    .unwrap();
+
+    let srng = HmacDrbg::<Sha256>::new(b"compress-s", b"nonce", &[]);
+    let mut server = ServerConnection::new(server_config, srng);
+    server.read_tls(&wire);
+    assert!(matches!(
+        server.process_new_packets(),
+        Err(Error::IllegalParameter)
+    ));
+}
+
+/// A plaintext ServerHello record selecting TLS 1.3 with a `key_share`
+/// for `group` (placeholder public key of `key_len` bytes).
+fn synthetic_tls13_server_hello(group: NamedGroup, key_len: usize) -> Vec<u8> {
+    use crate::tls::codec::{ExtensionType, ServerHello, put_u16, write_record};
+    let mut ks_body = Vec::new();
+    put_u16(&mut ks_body, group.0);
+    crate::tls::codec::with_len_u16(&mut ks_body, |b| {
+        b.extend_from_slice(&alloc::vec![0u8; key_len]);
+    });
+    let sh = ServerHello {
+        random: [0x44; 32],
+        session_id: Vec::new(),
+        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+        extensions: alloc::vec![
+            (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+            (ExtensionType::KEY_SHARE, ks_body),
+        ],
+    };
+    let mut out = Vec::new();
+    write_record(
+        &mut out,
+        crate::tls::ContentType::Handshake,
+        crate::tls::ProtocolVersion::TLSv1_2,
+        &sh.encode(),
+    )
+    .unwrap();
+    out
+}

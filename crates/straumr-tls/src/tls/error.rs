@@ -185,7 +185,15 @@ pub enum Error {
     BadCertificate,
     /// The bounded certificate path search exhausted its work allowance.
     PathLimit,
-    /// A signature (CertificateVerify or chain) failed to verify.
+    /// The stream received too many bytes without application data.
+    QuietLimit,
+    /// The transport ended before the peer sent close_notify.
+    Truncated,
+    /// A stream handoff would lose queued ciphertext.
+    OutputQueued,
+    /// The peer exceeded a control, empty-record or KeyUpdate budget.
+    PeerFlood,
+    /// Invalid peer key material, signature parameters or record contents.
     PeerMisbehaved,
     /// A fatal alert was received from the peer.
     AlertReceived(AlertDescription),
@@ -320,7 +328,11 @@ impl core::fmt::Display for Error {
             Error::UnsupportedVersion => f.write_str("unsupported TLS version"),
             Error::PathLimit => f.write_str("certificate path work limit exceeded"),
             Error::BadCertificate => f.write_str("invalid certificate"),
-            Error::PeerMisbehaved => f.write_str("peer misbehaved (bad signature)"),
+            Error::QuietLimit => f.write_str("too much TLS traffic without data"),
+            Error::Truncated => f.write_str("TLS EOF without close_notify"),
+            Error::OutputQueued => f.write_str("TLS output is still queued"),
+            Error::PeerFlood => f.write_str("TLS peer exceeded receive budget"),
+            Error::PeerMisbehaved => f.write_str("invalid TLS peer parameters or record contents"),
             Error::AlertReceived(a) => write!(f, "received fatal alert: {a:?}"),
             Error::InappropriateState => f.write_str("operation not valid in this state"),
             Error::IllegalParameter => f.write_str("TLS illegal parameter"),
@@ -433,7 +445,7 @@ impl Error {
             Self::CertificateExpired => A::CertificateExpired,
             Self::CertificateRevoked => A::CertificateRevoked,
             Self::CertificateRejected(alert) => alert.for_abort(),
-            Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
+            Self::PeerFlood | Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
             Self::RecordOverflow => A::RecordOverflow,
             Self::InappropriateFallback => A::InappropriateFallback,
             Self::NoApplicationProtocol => A::NoApplicationProtocol,
@@ -441,7 +453,10 @@ impl Error {
             Self::MissingExtension => A::MissingExtension,
             Self::DecryptError => A::DecryptError,
             Self::CertificateRequired => A::CertificateRequired,
-            Self::AlertReceived(_)
+            Self::QuietLimit
+            | Self::Truncated
+            | Self::OutputQueued
+            | Self::AlertReceived(_)
             | Self::InappropriateState
             | Self::TooManyRecords
             | Self::NoVerificationTime

@@ -288,12 +288,9 @@ const _: () = assert!(RECORD_SIZE_LIMIT_MAX as usize == super::record::MAX_PLAIN
 /// RFC 8449 §4: a value below 64 is `illegal_parameter`. A value above the
 /// protocol maximum is one the server is forbidden from sending, and a
 /// client MAY abort on it - this parser does.
-pub(crate) fn parse_record_size_limit(body: &[u8]) -> Result<u16, Error> {
-    let v = parse_record_size_limit_raw(body)?;
-    if v > RECORD_SIZE_LIMIT_MAX {
-        return Err(Error::IllegalParameter);
-    }
-    Ok(v)
+pub(crate) fn parse_record_size_limit(body: &[u8]) -> Result<crate::tls::RecordSizeLimit, Error> {
+    crate::tls::RecordSizeLimit::new(parse_record_size_limit_raw(body)?)
+        .map_err(|_| Error::IllegalParameter)
 }
 
 /// Parses a `record_size_limit` extension body as received by a **server**.
@@ -303,8 +300,11 @@ pub(crate) fn parse_record_size_limit(body: &[u8]) -> Result<u16, Error> {
 /// server does not understand." So a value above the protocol maximum is
 /// clamped to it rather than rejected; a value below 64 is still
 /// `illegal_parameter`.
-pub(crate) fn parse_record_size_limit_server(body: &[u8]) -> Result<u16, Error> {
-    Ok(parse_record_size_limit_raw(body)?.min(RECORD_SIZE_LIMIT_MAX))
+pub(crate) fn parse_record_size_limit_server(
+    body: &[u8],
+) -> Result<crate::tls::RecordSizeLimit, Error> {
+    crate::tls::RecordSizeLimit::new(parse_record_size_limit_raw(body)?.min(RECORD_SIZE_LIMIT_MAX))
+        .map_err(|_| Error::IllegalParameter)
 }
 
 fn parse_record_size_limit_raw(body: &[u8]) -> Result<u16, Error> {
@@ -825,9 +825,11 @@ mod tests {
             parse_record_size_limit_server(&body(63)),
             Err(Error::IllegalParameter)
         ));
-        assert_eq!(parse_record_size_limit(&body(64)).unwrap(), 64);
+        assert_eq!(parse_record_size_limit(&body(64)).unwrap().bytes(), 64);
         assert_eq!(
-            parse_record_size_limit(&body(RECORD_SIZE_LIMIT_MAX)).unwrap(),
+            parse_record_size_limit(&body(RECORD_SIZE_LIMIT_MAX))
+                .unwrap()
+                .bytes(),
             RECORD_SIZE_LIMIT_MAX
         );
         assert!(matches!(
@@ -835,11 +837,15 @@ mod tests {
             Err(Error::IllegalParameter)
         ));
         assert_eq!(
-            parse_record_size_limit_server(&body(RECORD_SIZE_LIMIT_MAX + 1)).unwrap(),
+            parse_record_size_limit_server(&body(RECORD_SIZE_LIMIT_MAX + 1))
+                .unwrap()
+                .bytes(),
             RECORD_SIZE_LIMIT_MAX
         );
         assert_eq!(
-            parse_record_size_limit_server(&body(0xFFFF)).unwrap(),
+            parse_record_size_limit_server(&body(0xFFFF))
+                .unwrap()
+                .bytes(),
             RECORD_SIZE_LIMIT_MAX
         );
         // Trailing bytes are a malformed extension either way.

@@ -119,7 +119,22 @@ pub struct ExternalPsk {
     hash: HashAlg,
     /// Produced by [`import`](Self::import): the binder is keyed under the
     /// `"imp binder"` label (RFC 9258 §5.2) rather than `"ext binder"`.
-    imported: bool,
+    pub(crate) label: ExternalLabel,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExternalLabel {
+    Provisioned,
+    Imported,
+}
+
+impl ExternalLabel {
+    pub(crate) fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Provisioned => b"ext binder",
+            Self::Imported => b"imp binder",
+        }
+    }
 }
 
 impl ExternalPsk {
@@ -144,7 +159,7 @@ impl ExternalPsk {
             identity,
             secret,
             hash: HashAlg::Sha256,
-            imported: false,
+            label: ExternalLabel::Provisioned,
         })
     }
 
@@ -224,7 +239,7 @@ impl ExternalPsk {
             identity: imported,
             secret: ipskx,
             hash,
-            imported: true,
+            label: ExternalLabel::Imported,
         })
     }
 
@@ -248,11 +263,7 @@ impl ExternalPsk {
     /// `"imp binder"` for one that went through the importer - so a key
     /// provisioned one way never validates a binder made the other way.
     pub(crate) fn binder_label(&self) -> &'static [u8] {
-        if self.imported {
-            b"imp binder"
-        } else {
-            b"ext binder"
-        }
+        self.label.bytes()
     }
 }
 

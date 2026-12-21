@@ -1,0 +1,421 @@
+use super::*;
+
+/// Issue #30 - `received_close_notify()` distinguishes a graceful TLS
+/// shutdown from an abrupt transport close. Before the peer's
+/// close_notify is processed the flag is false (so transport EOF at
+/// that point means truncation); after processing it flips to true.
+#[test]
+fn close_notify_sets_received_flag() {
+    let (server_config, cert_der) = ed25519_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"loopback-cn-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"loopback-cn-server", b"nonce", &[]);
+    let mut client = ClientConnection::new_with_offer(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let mut server = ServerConnection::new(server_config, srng);
+    drive_pair(&mut client, &mut server);
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+
+    // An EOF here would be a truncation: no close_notify seen yet.
+    assert!(!client.received_close_notify());
+    assert!(!server.received_close_notify());
+
+    // Server initiates a graceful shutdown.
+    server.send_close_notify();
+    let s = server.write_tls();
+    assert!(!s.is_empty());
+    client.read_tls(&s);
+    client.process_new_packets().unwrap();
+    assert!(client.received_close_notify());
+    assert!(!server.received_close_notify());
+
+    // Client responds in kind.
+    client.send_close_notify();
+    let c = client.write_tls();
+    server.read_tls(&c);
+    server.process_new_packets().unwrap();
+    assert!(server.received_close_notify());
+}
+
+/// Issue #30 - `received_close_notify()` on the TLS 1.2 engines:
+/// false until the peer's close_notify is processed (transport EOF
+/// there means truncation), true after.
+#[test]
+fn close_notify_sets_received_flag_12() {
+    let (server_config, cert_der) = ecdsa_server12();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"loopback12-cn-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"loopback12-cn-server", b"nonce", &[]);
+    let mut client = ClientConnection12::new_with_offer(
+        client_config12(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
+        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+    );
+    let mut server = ServerConnection12::new(server_config, srng);
+    drive_pair(&mut client, &mut server);
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+
+    assert!(!client.received_close_notify());
+    assert!(!server.received_close_notify());
+
+    server.send_close_notify();
+    let s = server.write_tls();
+    assert!(!s.is_empty());
+    client.read_tls(&s);
+    client.process_new_packets().unwrap();
+    assert!(client.received_close_notify());
+    assert!(!server.received_close_notify());
+
+    client.send_close_notify();
+    let c = client.write_tls();
+    server.read_tls(&c);
+    server.process_new_packets().unwrap();
+    assert!(server.received_close_notify());
+}
+
+/// RFC 5246 §7.2.1: after sending `close_notify` the sender MUST NOT
+/// send any more data. Both TLS 1.2 engines refuse
+/// `send_application_data` with `InappropriateState` once their own
+/// `close_notify` is queued, keep reading (half-close), and treat a
+/// second `send_close_notify` as a no-op.
+#[test]
+fn tls12_send_after_own_close_notify_is_refused() {
+    let (server_config, cert_der) = rsa_server12();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"close12-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"close12-s", b"nonce", &[]);
+    let mut client = ClientConnection12::new_with_offer(
+        client_config12(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let mut server = ServerConnection12::new(server_config, srng);
+    drive_pair(&mut client, &mut server);
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+
+    client.send_close_notify();
+    assert!(matches!(
+        client.send_application_data(b"too late"),
+        Err(Error::InappropriateState)
+    ));
+    let flight = client.write_tls();
+    let rec = crate::tls::codec::read_record(&flight).unwrap().unwrap();
+    assert_eq!(rec.content_type, ContentType::Alert);
+    assert_eq!(
+        rec.len,
+        flight.len(),
+        "exactly one record: the close_notify"
+    );
+    // Half-close: the client still reads what the server sends first.
+    server.send_application_data(b"last words").unwrap();
+    client.read_tls(&server.write_tls());
+    client.process_new_packets().unwrap();
+    assert_eq!(client.take_received_plaintext(), b"last words");
+    server.read_tls(&flight);
+    server.process_new_packets().unwrap();
+    assert!(server.received_close_notify());
+
+    server.send_close_notify();
+    assert!(matches!(
+        server.send_application_data(b"too late"),
+        Err(Error::InappropriateState)
+    ));
+    let _ = server.write_tls();
+    server.send_close_notify();
+    assert!(
+        server.write_tls().is_empty(),
+        "second close_notify is a no-op"
+    );
+}
+
+/// RFC 5246 §7.2.1: nothing follows our own close_notify, not even a
+/// refusal to renegotiate or the alert for a record we cannot accept.
+#[test]
+fn no_alert_follows_our_close_notify() {
+    use crate::tls::codec::hs_type;
+    let junk: &[u8] = &[23, 3, 3, 0, 5, 1, 2, 3, 4, 5];
+    for closed in [false, true] {
+        let (mut client, mut server) = drive_ems_handshake();
+        // Seal the prompts first so they cross the closing alerts.
+        server
+            .test_emit_encrypted(ContentType::Handshake, &[hs_type::HELLO_REQUEST, 0, 0, 0])
+            .unwrap();
+        client
+            .test_emit_encrypted(ContentType::Handshake, &[hs_type::CLIENT_HELLO, 0, 0, 0])
+            .unwrap();
+        let (to_client, to_server) = (server.write_tls(), client.write_tls());
+        if closed {
+            client.send_close_notify();
+            server.send_close_notify();
+            client.write_tls();
+            server.write_tls();
+        }
+        client.read_tls(&to_client);
+        client.process_new_packets().unwrap();
+        server.read_tls(&to_server);
+        server.process_new_packets().unwrap();
+        assert_eq!(client.write_tls().is_empty(), closed);
+        assert_eq!(server.write_tls().is_empty(), closed);
+
+        client.read_tls(junk);
+        assert!(client.process_new_packets().is_err());
+        server.read_tls(junk);
+        assert!(server.process_new_packets().is_err());
+        assert_eq!(client.write_tls().is_empty(), closed);
+        assert_eq!(server.write_tls().is_empty(), closed);
+    }
+}
+
+#[test]
+fn input_after_close_notify_is_ignored() {
+    // An application_data record no key could open.
+    let junk: &[u8] = &[23, 3, 3, 0, 5, 1, 2, 3, 4, 5];
+
+    let (mut client, mut server) = drive_ems_handshake();
+    client.send_close_notify();
+    let mut wire = client.write_tls();
+    wire.extend_from_slice(junk);
+    server.read_tls(&wire);
+    server.process_new_packets().unwrap();
+    assert!(server.received_close_notify());
+    server.process_new_packets().unwrap();
+    server.read_tls(junk);
+    server.process_new_packets().unwrap();
+    assert!(
+        server.write_tls().is_empty(),
+        "no fatal alert after a clean close"
+    );
+    // Our own close_notify still goes out.
+    server.send_close_notify();
+    assert!(!server.write_tls().is_empty());
+
+    let (mut client, mut server) = drive_ems_handshake();
+    server.send_close_notify();
+    let mut wire = server.write_tls();
+    wire.extend_from_slice(junk);
+    client.read_tls(&wire);
+    client.process_new_packets().unwrap();
+    assert!(client.received_close_notify());
+    client.read_tls(junk);
+    client.process_new_packets().unwrap();
+    assert!(
+        client.write_tls().is_empty(),
+        "no fatal alert after a clean close"
+    );
+}
+
+/// RFC 8446 §6.1: "Any data received after a closure alert has been
+/// received MUST be ignored." Records coalesced behind the peer's
+/// `close_notify` - or fed after it - used to be decrypted and handed to
+/// the application, and a handshake message there even produced an
+/// alert.
+#[test]
+fn data_after_close_notify_is_ignored() {
+    let (server_config, cert_der) = rsa_server();
+    let (mut client, mut server) =
+        connected_pair_with_identity(server_config, cert_der, b"after-close");
+
+    // Server: close_notify, then (illegally) more application data and
+    // a KeyUpdate, all in one flight. `send_application_data` itself
+    // refuses after close_notify (RFC 8446 §6.1), so the illegal record
+    // is forced out through the raw test hook.
+    server.send_close_notify();
+    server.emit_unfragmented_application_data_for_test(b"after close");
+    assert_eq!(server.request_key_update(), Err(Error::InappropriateState));
+    server.emit_key_update_for_test().unwrap();
+    let flight = server.write_tls();
+    client.read_tls(&flight);
+    client.process_new_packets().unwrap();
+    assert!(client.received_close_notify());
+    assert!(
+        client.take_received_plaintext().is_empty(),
+        "data behind close_notify must not reach the application"
+    );
+    assert!(
+        client.write_tls().is_empty(),
+        "nothing behind close_notify may be answered (no KeyUpdate reply, no alert)"
+    );
+
+    // Later bytes are ignored just the same.
+    server.emit_unfragmented_application_data_for_test(b"still after close");
+    client.read_tls(&server.write_tls());
+    client.process_new_packets().unwrap();
+    assert!(client.take_received_plaintext().is_empty());
+    assert!(client.write_tls().is_empty());
+
+    // And symmetrically on the server.
+    let (server_config, cert_der) = rsa_server();
+    let (mut client, mut server) =
+        connected_pair_with_identity(server_config, cert_der, b"after-close-s");
+    client.send_close_notify();
+    client.emit_unfragmented_application_data_for_test(b"after close");
+    client.read_tls(&[]);
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    assert!(server.received_close_notify());
+    assert!(server.take_received_plaintext().is_empty());
+    assert!(server.write_tls().is_empty());
+}
+
+/// RFC 8446 §6.1 / RFC 5246 §7.2.1: after sending `close_notify` the
+/// sender MUST NOT send any more data. `send_application_data` refuses
+/// with `InappropriateState` on every engine once our own `close_notify`
+/// is queued, while the read side stays open (half-close): data the peer
+/// sends before its own `close_notify` is still delivered.
+#[test]
+fn send_after_own_close_notify_is_refused() {
+    // ---- TLS 1.3, both roles ----
+    let (server_config, cert_der) = rsa_server();
+    let (mut client, mut server) =
+        connected_pair_with_identity(server_config, cert_der, b"close-then-send");
+    client.send_close_notify();
+    assert!(matches!(
+        client.send_application_data(b"too late"),
+        Err(Error::InappropriateState)
+    ));
+    assert_eq!(client.request_key_update(), Err(Error::InappropriateState));
+    // Only the close_notify went out.
+    let flight = client.write_tls();
+    let rec = crate::tls::codec::read_record(&flight).unwrap().unwrap();
+    assert_eq!(
+        rec.len,
+        flight.len(),
+        "exactly one record: the close_notify"
+    );
+    // Half-close: the client still reads what the server sends.
+    server.request_key_update().unwrap();
+    server.send_application_data(b"last words").unwrap();
+    client.read_tls(&server.write_tls());
+    client.process_new_packets().unwrap();
+    assert_eq!(client.take_received_plaintext(), b"last words");
+    assert!(client.write_tls().is_empty());
+    server.read_tls(&flight);
+    server.process_new_packets().unwrap();
+    assert!(server.received_close_notify());
+    server.send_close_notify();
+    assert!(matches!(
+        server.send_application_data(b"too late"),
+        Err(Error::InappropriateState)
+    ));
+    assert_eq!(server.request_key_update(), Err(Error::InappropriateState));
+    // Idempotent: a second close_notify queues nothing further.
+    let _ = server.write_tls();
+    server.send_close_notify();
+    assert!(server.write_tls().is_empty());
+}
+
+/// TLS-CORE-3 - a received fatal alert returned `AlertReceived` from the
+/// TLS 1.2 engines without parking them in `Closed`, so they kept
+/// processing records and reporting `is_handshaking()`. The 1.3 core
+/// closes; the 1.2 client must too.
+#[test]
+fn tls12_client_closes_on_fatal_alert() {
+    use crate::tls::codec::write_record;
+    use crate::tls::conn::ClientConnection12;
+    use crate::tls::{AlertDescription, ContentType, ProtocolVersion};
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"alert12-c", b"nonce", &[]);
+    let mut client = ClientConnection12::new(
+        client_config12(RootCertStore::new()),
+        "loopback.example",
+        &mut crng,
+    )
+    .unwrap();
+    let _ch = client.write_tls();
+
+    let mut rec = Vec::new();
+    write_record(
+        &mut rec,
+        ContentType::Alert,
+        ProtocolVersion::TLSv1_2,
+        &[2, AlertDescription::HandshakeFailure.as_u8()],
+    )
+    .unwrap();
+    client.read_tls(&rec);
+    assert!(matches!(
+        client.process_new_packets(),
+        Err(Error::AlertReceived(AlertDescription::HandshakeFailure))
+    ));
+    assert!(!client.is_handshaking(), "a fatal alert ends the handshake");
+    assert!(matches!(
+        client.send_application_data(b"x"),
+        Err(Error::InappropriateState)
+    ));
+
+    // Nothing further is processed: even a well-formed handshake record
+    // is refused now that the engine is closed.
+    let mut hs = Vec::new();
+    write_record(
+        &mut hs,
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        &[0u8, 0, 0, 0], // HelloRequest
+    )
+    .unwrap();
+    client.read_tls(&hs);
+    assert!(client.process_new_packets().is_err());
+}
+
+/// TLS-CORE-3 - server-side twin of `tls12_client_closes_on_fatal_alert`.
+#[test]
+fn tls12_server_closes_on_fatal_alert() {
+    use crate::tls::codec::write_record;
+    use crate::tls::conn::{ServerConfig12, ServerConnection12};
+    use crate::tls::{AlertDescription, ContentType, ProtocolVersion};
+
+    let key = rsa_test_key_a();
+    let name = DistinguishedName::common_name("loopback.example");
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    );
+    let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
+    let der = cert.to_der().to_vec();
+    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let server_config = ServerConfig12::with_rsa(alloc::vec![der], boxed);
+    let srng = HmacDrbg::<Sha256>::new(b"alert12-s", b"nonce", &[]);
+    let mut server = ServerConnection12::new(server_config, srng);
+
+    let mut rec = Vec::new();
+    write_record(
+        &mut rec,
+        ContentType::Alert,
+        ProtocolVersion::TLSv1_2,
+        &[2, AlertDescription::InternalError.as_u8()],
+    )
+    .unwrap();
+    server.read_tls(&rec);
+    assert!(matches!(
+        server.process_new_packets(),
+        Err(Error::AlertReceived(AlertDescription::InternalError))
+    ));
+    assert!(!server.is_handshaking());
+    assert!(matches!(
+        server.send_application_data(b"x"),
+        Err(Error::InappropriateState)
+    ));
+
+    // A ClientHello arriving afterwards must not start a handshake.
+    let mut crng = HmacDrbg::<Sha256>::new(b"alert12-c2", b"nonce", &[]);
+    let mut client = crate::tls::conn::ClientConnection12::new(
+        crate::tls::conn::ClientConfig12::new(RootCertStore::new()),
+        "loopback.example",
+        &mut crng,
+    )
+    .unwrap();
+    server.read_tls(&client.write_tls());
+    assert!(server.process_new_packets().is_err());
+    assert!(server.write_tls().is_empty() || !server.is_handshaking());
+}

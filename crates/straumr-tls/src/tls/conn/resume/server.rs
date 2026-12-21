@@ -4,19 +4,16 @@
 use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
 use crate::hash::{Hmac, Sha256};
 use crate::rng::RngCore;
+use crate::tls::Clock;
+#[cfg(test)]
+use crate::tls::RootCertStore;
 use crate::tls::pki::CrlStore;
-use crate::tls::{Clock, RootCertStore};
 use crate::x509::{Certificate, Time};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
 /// Maximum clock skew between ticket issuer and redeemer, in seconds.
 pub(in crate::tls::conn) const SKEW_SECS: u64 = 60;
-
-pub(crate) struct ClientAuthPolicy {
-    pub roots: RootCertStore,
-    pub required: bool,
-}
 
 /// TLS 1.2 binds SNI in the HMAC. TLS 1.3 binds it in the ticket AAD.
 pub(crate) enum TicketDomain<'a> {
@@ -27,7 +24,7 @@ pub(crate) enum TicketDomain<'a> {
 pub(crate) struct TicketPolicy<'a> {
     pub domain: TicketDomain<'a>,
     pub key: Option<&'a [u8; 32]>,
-    pub client_auth: Option<&'a ClientAuthPolicy>,
+    pub client_auth: Option<&'a crate::tls::ClientAuth>,
     pub crls: &'a CrlStore,
     pub raw_keys: &'a [Vec<u8>],
     pub verification_time: Option<&'a Time>,
@@ -42,8 +39,11 @@ pub(crate) struct TicketClock {
 }
 
 impl TicketClock {
-    pub fn allows_early_data(&self, max_size: u32) -> bool {
-        !self.pinned && max_size > 0
+    pub fn early_data_limit(
+        &self,
+        max_size: Option<core::num::NonZeroU32>,
+    ) -> Option<core::num::NonZeroU32> {
+        max_size.filter(|_| !self.pinned)
     }
 }
 
@@ -122,7 +122,9 @@ impl TicketPolicy<'_> {
                 self.verification_time
                     .unwrap_or(&Time::from_unix(clock.now)),
             ),
-            None => crate::tls::conn::peer::check_raw_public_key(true, self.raw_keys, leaf).is_ok(),
+            None => crate::tls::conn::peer::RawKeyTrust::pins(self.raw_keys)
+                .check(leaf)
+                .is_ok(),
         }
     }
 }
@@ -173,17 +175,17 @@ mod tests {
 
     #[test]
     fn ticket_domains_bind_required_and_distrust_and_recheck_identity() {
-        let required = ClientAuthPolicy {
+        let required = crate::tls::ClientAuth {
             roots: RootCertStore::new(),
             required: true,
         };
-        let optional = ClientAuthPolicy {
+        let optional = crate::tls::ClientAuth {
             roots: RootCertStore::new(),
             required: false,
         };
         let mut distrusted = RootCertStore::new();
         distrusted.distrust_cert_sha256([3; 32]);
-        let changed = ClientAuthPolicy {
+        let changed = crate::tls::ClientAuth {
             roots: distrusted,
             required: true,
         };
@@ -218,13 +220,29 @@ mod tests {
             policy.client_auth = Some(&changed);
             assert_ne!(*required_key, *policy.seal_key().unwrap());
         }
-        assert!(policy.clock().unwrap().allows_early_data(1));
-        assert!(!policy.clock().unwrap().allows_early_data(0));
+        assert!(
+            policy
+                .clock()
+                .unwrap()
+                .early_data_limit(core::num::NonZeroU32::new(1))
+                .is_some()
+        );
+        assert!(
+            policy
+                .clock()
+                .unwrap()
+                .early_data_limit(core::num::NonZeroU32::new(0))
+                .is_none()
+        );
         let pinned = Time::from_unix(100);
         policy.verification_time = Some(&pinned);
         let clock = policy.clock().unwrap();
         assert_eq!(clock.now, 42);
-        assert!(!clock.allows_early_data(1));
+        assert!(
+            clock
+                .early_data_limit(core::num::NonZeroU32::new(1))
+                .is_none()
+        );
         policy.key = None;
         assert!(policy.clock().is_none());
     }

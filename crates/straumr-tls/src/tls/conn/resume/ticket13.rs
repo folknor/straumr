@@ -90,7 +90,7 @@ pub(crate) struct TicketPlaintext {
     /// engine records one (see [`TICKET13_FORMAT_ADDR`]).
     pub(crate) peer_addr: Option<Vec<u8>>,
     /// Server receive limit for records under this ticket's early key.
-    pub(crate) record_limit: Option<u16>,
+    pub(crate) record_limit: Option<crate::tls::RecordSizeLimit>,
 }
 
 impl TicketPlaintext {
@@ -172,7 +172,7 @@ impl TicketPlaintext {
             plain.push(0);
         }
         if let Some(limit) = self.record_limit {
-            plain.extend_from_slice(&limit.to_be_bytes());
+            plain.extend_from_slice(&limit.bytes().to_be_bytes());
         }
         plain
     }
@@ -209,9 +209,7 @@ pub(crate) fn seal_ticket13<R: RngCore>(
 /// the same way: a ticket whose `client_auth_time` is more than
 /// `ticket_lifetime_secs + 60` in the past is rejected however fresh the
 /// ticket itself is, so re-issuing tickets across resumed handshakes cannot
-/// extend an identity indefinitely. Only `ticket_lifetime_secs == 0`
-/// (lifetime enforcement explicitly disabled) skips both comparisons; the
-/// caller is responsible for supplying a real `now_secs`.
+/// extend an identity indefinitely. The caller supplies a real `now_secs`.
 ///
 /// `sni` is the server name of the resuming ClientHello: the ticket only
 /// opens when it matches the one it was issued under (see
@@ -221,7 +219,7 @@ pub(crate) fn decrypt_ticket(
     sni: Option<&str>,
     ticket: &[u8],
     now_secs: u64,
-    ticket_lifetime_secs: u32,
+    lifetime: crate::tls::TicketLifetime,
 ) -> Option<TicketPlaintext> {
     let buf = super::server::open(key, &ticket13_aad(sni), ticket)?;
     // Parse the plaintext (layout on `TicketPlaintext`).
@@ -249,20 +247,12 @@ pub(crate) fn decrypt_ticket(
     if creation_secs == 0 {
         return None;
     }
-    // RFC 8446 §4.6.1 + §8.1: enforce ticket age. The caller always supplies
-    // a real clock (`try_accept_psk` bails out without one); the check is
-    // skipped only when the lifetime is explicitly zeroed.
-    if ticket_lifetime_secs != 0 {
-        // Past: now - creation must not exceed lifetime + skew.
-        if now_secs.saturating_sub(creation_secs) > ticket_lifetime_secs as u64 + SKEW_SECS {
-            return None;
-        }
-        // Future: a ticket minted more than `SKEW_SECS` ahead of our clock
-        // is implausible (clock smear or attacker-forged plaintext under a
-        // compromised ticket key).
-        if creation_secs > now_secs.saturating_add(SKEW_SECS) {
-            return None;
-        }
+    // Both the ticket and any restored client identity expire on this clock.
+    let max_age = u64::from(lifetime.seconds()) + SKEW_SECS;
+    if now_secs.saturating_sub(creation_secs) > max_age
+        || creation_secs > now_secs.saturating_add(SKEW_SECS)
+    {
+        return None;
     }
     let psk = crate::zeroize::Zeroizing::new(c.vec_u8().ok()?.to_vec());
     let alpn = c.vec_u8().ok()?.to_vec();
@@ -303,9 +293,7 @@ pub(crate) fn decrypt_ticket(
         if client_auth_secs == 0 || client_auth_secs > creation_secs {
             return None;
         }
-        if ticket_lifetime_secs != 0
-            && now_secs.saturating_sub(client_auth_secs) > ticket_lifetime_secs as u64 + SKEW_SECS
-        {
+        if now_secs.saturating_sub(client_auth_secs) > max_age {
             return None;
         }
     }

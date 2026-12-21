@@ -171,9 +171,9 @@ pub(crate) struct Established {
     pub(crate) peer_certificates: Vec<Vec<u8>>,
     pub(crate) peer_signature_scheme: Option<SignatureScheme>,
     /// The peer's `record_size_limit`, bounding what we send.
-    pub(crate) peer_record_size_limit: Option<u16>,
+    pub(crate) peer_record_size_limit: Option<crate::tls::RecordSizeLimit>,
     /// Our `record_size_limit` in force on inbound records.
-    pub(crate) inbound_record_size_limit: Option<u16>,
+    pub(crate) inbound_record_size_limit: Option<crate::tls::RecordSizeLimit>,
     /// The client offered `record_size_limit` (drives the
     /// `record_size_limit_negotiated` accessor).
     pub(crate) record_size_limit_negotiated: bool,
@@ -207,7 +207,7 @@ pub(crate) struct Tls13Detail {
 
 pub(crate) struct Tls12Detail {
     pub(crate) resumed: bool,
-    pub(crate) master: Zeroizing<[u8; 48]>,
+    pub(crate) master: crate::tls::secret::MasterSecret,
     pub(crate) client_random: [u8; 32],
     pub(crate) server_random: [u8; 32],
     pub(crate) ems: bool,
@@ -261,10 +261,10 @@ impl Established {
             f(T_PEER_SIG_SCHEME, &s.0.to_be_bytes());
         }
         if let Some(l) = self.peer_record_size_limit {
-            f(T_PEER_RECORD_LIMIT, &l.to_be_bytes());
+            f(T_PEER_RECORD_LIMIT, &l.bytes().to_be_bytes());
         }
         if let Some(l) = self.inbound_record_size_limit {
-            f(T_INBOUND_RECORD_LIMIT, &l.to_be_bytes());
+            f(T_INBOUND_RECORD_LIMIT, &l.bytes().to_be_bytes());
         }
         f(
             T_CERT_TYPES,
@@ -294,7 +294,7 @@ impl Established {
                 }
             }
             VersionDetail::Tls12(d) => {
-                f(T12_MASTER, &d.master[..]);
+                f(T12_MASTER, d.master.bytes());
                 f(T12_CLIENT_RANDOM, &d.client_random);
                 f(T12_SERVER_RANDOM, &d.server_random);
             }
@@ -565,7 +565,7 @@ impl<'a> RawFields<'a> {
                         .map_err(|_| Error::Decode)
                 };
                 VersionDetail::Tls12(Tls12Detail {
-                    master: Zeroizing::new(master),
+                    master: master.into(),
                     client_random: random(self.t12_client_random)?,
                     server_random: random(self.t12_server_random)?,
                     resumed: flag(F_RESUMED),
@@ -585,8 +585,14 @@ impl<'a> RawFields<'a> {
             group: opt_u16(self.group)?,
             peer_certificates: self.peer_certs.iter().map(|c| c.to_vec()).collect(),
             peer_signature_scheme: opt_u16(self.peer_sig_scheme)?.map(SignatureScheme),
-            peer_record_size_limit: opt_u16(self.peer_record_limit)?,
-            inbound_record_size_limit: opt_u16(self.inbound_record_limit)?,
+            peer_record_size_limit: opt_u16(self.peer_record_limit)?
+                .map(crate::tls::RecordSizeLimit::new)
+                .transpose()
+                .map_err(|_| Error::Decode)?,
+            inbound_record_size_limit: opt_u16(self.inbound_record_limit)?
+                .map(crate::tls::RecordSizeLimit::new)
+                .transpose()
+                .map_err(|_| Error::Decode)?,
             record_size_limit_negotiated: flag(F_RECORD_LIMIT_NEGOTIATED),
             server_cert_type: super::CertType::from_codepoint(cert_types[0])
                 .ok_or(Error::Decode)?,

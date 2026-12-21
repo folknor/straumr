@@ -154,7 +154,7 @@ pub(crate) struct SigningSeed(Zeroizing<[u8; 32]>);
 
 impl SigningSeed {
     pub(crate) fn reserve(
-        cert: Option<&crate::tls::conn::ClientCertConfig>,
+        cert: Option<&crate::tls::opts::EngineIdentity>,
         rng: &mut impl RngCore,
     ) -> Result<Option<Self>, Error> {
         if !cert.is_some_and(|cert| matches!(cert.key, SigningKey::Rsa(_))) {

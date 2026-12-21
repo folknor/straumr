@@ -1,0 +1,402 @@
+use super::*;
+
+#[test]
+fn x25519_aes128_sha256() {
+    run(&[CipherSuite::AES_128_GCM_SHA256], &[NamedGroup::X25519]);
+}
+
+#[test]
+fn secp256r1_aes256_sha384() {
+    run(&[CipherSuite::AES_256_GCM_SHA384], &[NamedGroup::SECP256R1]);
+}
+
+#[test]
+fn secp384r1_aes128_sha256() {
+    // Pin SECP384R1 so the server is forced down the P-384 ECDHE arm
+    // and the client's `key_agreement` resolves the P-384 share.
+    run(&[CipherSuite::AES_128_GCM_SHA256], &[NamedGroup::SECP384R1]);
+}
+
+#[test]
+fn x25519_chacha20poly1305_sha256() {
+    run(
+        &[CipherSuite::CHACHA20_POLY1305_SHA256],
+        &[NamedGroup::X25519],
+    );
+}
+
+#[test]
+fn x25519mlkem768_hybrid_kex() {
+    // The post-quantum hybrid group completes a full handshake and agrees on
+    // application data both ways.
+    run(
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519MLKEM768],
+    );
+}
+
+/// The client drops its ephemeral key-exchange secrets (EC keys,
+/// ML-KEM keys and their seeds) once the ServerHello's key
+/// agreement is done, rather than holding them for the connection's
+/// lifetime.
+#[test]
+fn client_discards_ephemeral_keys_after_server_hello() {
+    let (server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"eph-drop-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"eph-drop-s", b"nonce", &[]);
+    let mut cfg = client_config(roots);
+    cfg.groups = alloc::vec![
+        NamedGroup::X25519MLKEM768,
+        NamedGroup::X25519,
+        NamedGroup::SECP384R1
+    ];
+    let mut client = ClientConnection::new(cfg, "loopback.example", &mut crng).unwrap();
+    let mut server = ServerConnection::new(server_config, srng);
+    assert!(client.holds_ephemeral_keys());
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    client.read_tls(&server.write_tls());
+    client.process_new_packets().unwrap();
+    assert!(client.is_handshake_complete());
+    assert!(!client.holds_ephemeral_keys());
+}
+
+#[test]
+fn tls12_ecdhe_rsa_aes128gcm_x25519() {
+    run_with12(
+        rsa_server12(),
+        &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+}
+
+#[test]
+fn tls12_ecdhe_rsa_aes256gcm_x25519() {
+    run_with12(
+        rsa_server12(),
+        &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384],
+        &[NamedGroup::X25519],
+    );
+}
+
+#[test]
+fn tls12_ecdhe_rsa_chacha20_x25519() {
+    run_with12(
+        rsa_server12(),
+        &[CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256],
+        &[NamedGroup::X25519],
+    );
+}
+
+#[test]
+fn tls12_ecdhe_ecdsa_aes128gcm_secp256r1() {
+    run_with12(
+        ecdsa_server12(),
+        &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
+        &[NamedGroup::SECP256R1],
+    );
+}
+
+#[test]
+fn tls12_ecdhe_ecdsa_chacha20_x25519() {
+    run_with12(
+        ecdsa_server12(),
+        &[CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256],
+        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+    );
+}
+
+#[test]
+fn tls12_secp256r1_with_rsa_cert() {
+    run_with12(
+        rsa_server12(),
+        &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+        &[NamedGroup::SECP256R1],
+    );
+}
+
+#[test]
+fn tls12_secp384r1_with_rsa_cert() {
+    // Pin SECP384R1: both sides resolve to the P-384 arm of `ecdhe`
+    // and `send_server_key_exchange` end-to-end.
+    run_with12(
+        rsa_server12(),
+        &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+        &[NamedGroup::SECP384R1],
+    );
+}
+
+/// Larger payload to exercise both record fragmentation (write side) and
+/// reassembly (read side) of application data.
+#[test]
+fn tls12_application_data_both_directions() {
+    let (server_config, cert_der) = rsa_server12();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"loopback12-app-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"loopback12-app-s", b"nonce", &[]);
+    let mut client = ClientConnection12::new_with_offer(
+        client_config12(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let mut server = ServerConnection12::new(server_config, srng);
+
+    drive_pair(&mut client, &mut server);
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+
+    // Send two messages each way to exercise sequence-number progression.
+    for msg in [b"hello-1".as_ref(), b"hello-2".as_ref()] {
+        client.send_application_data(msg).unwrap();
+        let c = client.write_tls();
+        server.read_tls(&c);
+        server.process_new_packets().unwrap();
+        assert_eq!(server.take_received_plaintext(), msg);
+    }
+    for msg in [b"world-1".as_ref(), b"world-2".as_ref()] {
+        server.send_application_data(msg).unwrap();
+        let s = server.write_tls();
+        client.read_tls(&s);
+        client.process_new_packets().unwrap();
+        assert_eq!(client.take_received_plaintext(), msg);
+    }
+}
+
+/// The client holds the server to RFC 5246 §7.4.3 and RFC 8422 §5.9:
+/// a `ServerKeyExchange` signed under a scheme the ClientHello did not
+/// offer (`rsa_pkcs1_sha512`; ML-DSA-65 and the RFC 8734 Brainpool code
+/// points, which the 1.2 list leaves out as TLS 1.2 does not define
+/// them) or one that does not fit the key (an ECDSA pair over an
+/// Ed25519 key; `ed25519` over a P-256 key) is refused with
+/// `illegal_parameter`, and a signature that does not verify with
+/// `decrypt_error` - before any key exchange is done.
+#[test]
+fn tls12_client_polices_the_server_key_exchange_scheme() {
+    use crate::tls::Error;
+
+    let cases: [(bool, u16, bool, Error); 7] = [
+        // (server is Ed25519, scheme, tamper signature, expected)
+        // rsa_pkcs1_sha512: a TLS 1.2 pair, but not one we offer.
+        (true, 0x0601, false, Error::IllegalParameter),
+        (true, 0x0905, false, Error::IllegalParameter),
+        (true, 0x081a, false, Error::IllegalParameter),
+        (true, 0x0403, false, Error::PeerMisbehaved),
+        (false, 0x0807, false, Error::PeerMisbehaved),
+        (true, 0x0807, true, Error::DecryptError),
+        (false, 0x0403, true, Error::DecryptError),
+    ];
+    for (eddsa, scheme, tamper, expected) in cases {
+        let (server_config, server_cert_der) = if eddsa {
+            eddsa_server12()
+        } else {
+            ecdsa_server12()
+        };
+        let mut roots = RootCertStore::new();
+        roots.add_der(server_cert_der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(b"ske-scheme-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"ske-scheme-s", b"nonce", &[]);
+        let mut client =
+            ClientConnection12::new(client_config12(roots), "loopback.example", &mut crng).unwrap();
+        let mut server = ServerConnection12::new(server_config, srng);
+        let mut patched = false;
+        let r = pump12_with(&mut client, &mut server, |from_server, flight| {
+            if from_server && !patched {
+                patched = patch_signature(flight, 12, scheme, tamper);
+            }
+        });
+        assert!(patched);
+        match r {
+            Err((true, e)) => assert_eq!(e, expected, "scheme {scheme:#06x}"),
+            other => panic!("scheme {scheme:#06x}: {other:?}"),
+        }
+        assert!(!client.is_handshake_complete());
+    }
+}
+
+/// A client identity the server's `CertificateRequest` does not admit -
+/// here an Ed25519 key while the server's policy permits no EdDSA, so
+/// its list carries neither `ed25519` nor `ed448` - is not "suitable"
+/// (RFC 5246 §7.4.6): the client sends an empty `Certificate`, which the
+/// server refuses with `certificate_required` when it requires one and
+/// accepts otherwise.
+#[test]
+fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
+    use crate::ec::Ed25519PrivateKey;
+    use crate::signature_registry::SignaturePolicy;
+    use crate::tls::Error;
+    use crate::tls::opts::EngineIdentity;
+
+    let no_eddsa = || {
+        SignaturePolicy::empty()
+            .permit("ecdsa-with-sha256")
+            .permit("ecdsa-secp256r1-sha256")
+            .permit("rsa-pss-rsae-sha256")
+    };
+    let mut crng_seed = HmacDrbg::<Sha256>::new(b"unsuitable-client-key", b"nonce", &[]);
+    let client_key = Ed25519PrivateKey::generate(&mut crng_seed);
+    let client_cert_der = Certificate::self_signed_general(
+        &CertSigner::Ed25519(&client_key),
+        &DistinguishedName::common_name("unsuitable-client"),
+        &Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        ),
+        1,
+        false,
+        &["unsuitable-client"],
+    )
+    .unwrap()
+    .to_der()
+    .to_vec();
+
+    for required in [true, false] {
+        let (server_config, server_cert_der) = ecdsa_server12();
+        let mut roots = RootCertStore::new();
+        roots.add_der(server_cert_der).unwrap();
+        let mut server_roots = RootCertStore::new();
+        server_roots.add_der(client_cert_der.clone()).unwrap();
+        let server_config = server_config
+            .configure(|opts| {
+                opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, required));
+            })
+            .configure(|opts| opts.signature_policy = no_eddsa())
+            .configure(|opts| opts.verification_time = Some(fixture_time()));
+        let cc =
+            EngineIdentity::with_ed25519(alloc::vec![client_cert_der.clone()], client_key.clone());
+        let client_cfg = client_config12(roots)
+            .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
+        let mut crng = HmacDrbg::<Sha256>::new(b"unsuitable-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"unsuitable-s", b"nonce", &[]);
+        let mut client =
+            ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut server = ServerConnection12::new(server_config, srng);
+        let r = pump12_with(&mut client, &mut server, |_, _| {});
+        if required {
+            assert!(
+                matches!(r, Err((false, Error::CertificateRequired))),
+                "{r:?}"
+            );
+        } else {
+            r.unwrap();
+            assert!(!client.is_handshaking() && !server.is_handshaking());
+            assert!(server.peer_certificates().is_empty());
+            assert_eq!(server.peer_signature_scheme(), None);
+        }
+    }
+}
+
+/// RFC 8446 §4.4.4: "Recipients of Finished messages MUST verify that
+/// the contents are correct and if incorrect MUST terminate the
+/// connection with a decrypt_error alert." The engines answered a bad
+/// `verify_data` with `handshake_failure`.
+#[test]
+fn finished_mismatch_is_decrypt_error() {
+    let (server_config, cert_der) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"fin-mismatch-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"fin-mismatch-s", b"nonce", &[]);
+    let mut client = ClientConnection::new_with_offer(
+        client_config(roots),
+        "loopback.example",
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let mut server = ServerConnection::new(server_config, srng);
+    let ch = client.write_tls();
+    server.read_tls(&ch);
+    server.process_new_packets().unwrap();
+    let _flight = server.write_tls();
+
+    // The server now awaits the client Finished: hand it one whose
+    // verify_data is garbage (well-formed, wrong MAC).
+    let mut forged = alloc::vec![crate::tls::codec::hs_type::FINISHED, 0, 0, 32];
+    forged.extend_from_slice(&[0u8; 32]);
+    let err = server.handle_handshake_for_test(&forged).unwrap_err();
+    assert!(
+        matches!(err, Error::DecryptError),
+        "a bad Finished must be decrypt_error, got {err:?}"
+    );
+}
+
+/// LOW 6 - RFC 5246 §7.4.4 permits exactly one `CertificateRequest`. The
+/// TLS 1.2 client used to accept repeats without a state transition,
+/// appending each to a transcript that buffers forever with no total cap:
+/// a server could grow the client's heap 1:1 with what it sent,
+/// indefinitely.
+#[test]
+fn tls12_client_refuses_a_second_certificate_request() {
+    use crate::tls::codec::{CertificateRequest12, SignatureScheme, write_record};
+    use crate::tls::conn::{ClientConnection12, ServerConfig12, ServerConnection12};
+    use crate::tls::{ContentType, ProtocolVersion};
+
+    let key = rsa_test_key_a();
+    let name = DistinguishedName::common_name("loopback.example");
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    );
+    let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
+    let der = cert.to_der().to_vec();
+    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
+    let mut roots = RootCertStore::new();
+    roots.add_der(der).unwrap();
+
+    let mut crng = HmacDrbg::<Sha256>::new(b"cr12-dup-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"cr12-dup-s", b"nonce", &[]);
+    let mut client =
+        ClientConnection12::new(client_config12(roots), "loopback.example", &mut crng).unwrap();
+    let mut server = ServerConnection12::new(server_config, srng);
+
+    // Server flight: SH, Certificate, ServerKeyExchange, ServerHelloDone,
+    // all in plaintext handshake records.
+    let ch = client.write_tls();
+    server.read_tls(&ch);
+    server.process_new_packets().unwrap();
+    let flight = server.write_tls();
+
+    // Split off the trailing ServerHelloDone record so the client stops
+    // in `WaitServerHelloDone`.
+    let mut boundaries = alloc::vec![0usize];
+    let mut off = 0usize;
+    while let Some(rec) = crate::tls::codec::read_record(&flight[off..]).unwrap() {
+        off += rec.len;
+        boundaries.push(off);
+    }
+    assert_eq!(off, flight.len());
+    let cut = boundaries[boundaries.len() - 2];
+    client.read_tls(&flight[..cut]);
+    client.process_new_packets().unwrap();
+
+    // One CertificateRequest is legal.
+    let cr = CertificateRequest12 {
+        cert_types: alloc::vec![1u8], // rsa_sign
+        sig_schemes: alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256],
+        cas: Vec::new(),
+    }
+    .encode();
+    let mut rec = Vec::new();
+    write_record(
+        &mut rec,
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        &cr,
+    )
+    .unwrap();
+    client.read_tls(&rec);
+    client.process_new_packets().unwrap();
+
+    // A second one must be refused, not appended to the transcript.
+    client.read_tls(&rec);
+    assert!(
+        matches!(client.process_new_packets(), Err(Error::UnexpectedMessage)),
+        "a repeated CertificateRequest must be rejected"
+    );
+}

@@ -36,7 +36,7 @@ pub struct ClientHelloInfo {
 /// ClientHello, **without consuming `buf`**.
 ///
 /// - `Ok(None)` - the ClientHello isn't fully buffered yet; read more bytes and
-///   call again with the longer buffer.
+///   use [ClientHelloPeeker] for repeated calls to avoid rescanning records.
 /// - `Ok(Some(info))` - the ClientHello is complete; `info` carries its SNI and
 ///   ALPN. `buf` is untouched, so the caller now feeds the same bytes to
 ///   [`Connection::server`](crate::tls::Connection::server) of the chosen
@@ -51,15 +51,7 @@ pub struct ClientHelloInfo {
 /// from one or more plaintext handshake records - the client's first flight is
 /// never encrypted - so no keys are involved.
 pub fn peek_client_hello(buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
-    if let Some(first) = buf.first()
-        && !could_start_tls(*first)
-    {
-        return Err(Error::NotTls);
-    }
-    let Some(ch) = peek_decode_client_hello(buf)? else {
-        return Ok(None);
-    };
-    Ok(Some(extract_client_hello_info(&ch)?))
+    ClientHelloPeeker::default().feed(buf)
 }
 
 /// Pulls the SNI host name and offered ALPN list out of a decoded ClientHello.
@@ -89,21 +81,6 @@ pub(crate) fn client_hello_offers_tls13(ch: &ClientHello) -> Result<bool, Error>
     }
 }
 
-/// Reassembles the first handshake message from the leading handshake records of
-/// `buf` and decodes it as a [`ClientHello`], **without consuming `buf`**. A
-/// ClientHello may legally span several records (RFC 8446 §5.1). `Ok(None)` =
-/// the message isn't fully buffered yet; `Err` = the first record isn't a
-/// handshake record or the first message isn't a ClientHello. The client's
-/// first flight is never encrypted, so no keys are involved.
-///
-/// One-shot form of [`ClientHelloPeeker`]: every call starts from offset 0, so
-/// a caller that re-invokes it on a growing buffer pays for the whole prefix
-/// each time. A front end that feeds bytes incrementally should hold a
-/// `ClientHelloPeeker` instead so each byte is scanned exactly once.
-fn peek_decode_client_hello(buf: &[u8]) -> Result<Option<ClientHello>, Error> {
-    ClientHelloPeeker::default().feed(buf)
-}
-
 /// Incremental, non-consuming reassembly of the first ClientHello out of a
 /// buffer of TLS records that grows between calls.
 ///
@@ -120,7 +97,7 @@ fn peek_decode_client_hello(buf: &[u8]) -> Result<Option<ClientHello>, Error> {
 /// The caller's buffer must only ever grow by appending; the cursor indexes
 /// into it.
 #[derive(Default)]
-pub(crate) struct ClientHelloPeeker {
+pub struct ClientHelloPeeker {
     /// Bytes of the caller's buffer already parsed into complete records.
     scanned: usize,
     /// Handshake bytes gathered so far (never more than `needed`).
@@ -134,13 +111,26 @@ pub(crate) struct ClientHelloPeeker {
 }
 
 impl ClientHelloPeeker {
+    /// Inspect a growing buffer with the same outcomes as [peek_client_hello].
+    /// Append to the same prefix after each incomplete result. Discard this
+    /// peeker after a complete hello or an error.
+    pub fn feed(&mut self, buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
+        if buf.first().is_some_and(|b| !could_start_tls(*b)) {
+            return Err(Error::NotTls);
+        }
+        self.decode(buf)?
+            .as_ref()
+            .map(extract_client_hello_info)
+            .transpose()
+    }
+
     /// Continues scanning `buf` from where the previous call stopped. Returns
     /// `Ok(None)` while the first handshake message is incomplete,
     /// `Ok(Some(ch))` once it decodes, and `Err` if the leading bytes are not
     /// a well-formed client first flight (a non-handshake record, a
     /// zero-length handshake fragment - RFC 8446 §5.1 - or a first message
     /// that isn't a ClientHello).
-    pub(crate) fn feed(&mut self, buf: &[u8]) -> Result<Option<ClientHello>, Error> {
+    pub(crate) fn decode(&mut self, buf: &[u8]) -> Result<Option<ClientHello>, Error> {
         loop {
             if let Some(n) = self.needed
                 && self.handshake.len() >= n
@@ -150,7 +140,8 @@ impl ClientHelloPeeker {
             // Not enough bytes for another full record - need more from the
             // wire. `read_record` only looks at the (at most) 5-byte header
             // in this case, so an incomplete tail costs O(1) per call.
-            let Some(rec) = read_record(&buf[self.scanned..])? else {
+            let Some(rec) = read_record(buf.get(self.scanned..).ok_or(Error::InappropriateState)?)?
+            else {
                 return Ok(None);
             };
             // The client's first flight is handshake records only.
@@ -337,7 +328,7 @@ mod tests {
             cipher_suites: alloc::vec![CipherSuite(0x1301)],
             extensions: alloc::vec![
                 ext::server_name("example.com"),
-                (ExtensionType(0x0015), alloc::vec![0u8; 3000]),
+                (ExtensionType::PADDING, alloc::vec![0u8; 3000]),
             ],
         }
         .encode();
@@ -355,7 +346,7 @@ mod tests {
             }
         }
         let ch = resolved.expect("the ClientHello must resolve");
-        assert_eq!(ch.extensions.len(), 2);
+        assert_eq!(ch, peek_client_hello(&full).unwrap().unwrap());
         assert_eq!(
             peeker.records_parsed, record_count,
             "every record is parsed exactly once"

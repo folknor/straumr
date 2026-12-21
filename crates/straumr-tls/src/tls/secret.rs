@@ -115,6 +115,28 @@ impl core::fmt::Debug for Secret32 {
     }
 }
 
+/// TLS 1.2 master material. Only durable holders (a session, ticket or
+/// handover) need an owned copy. Finished, exporters and key setup borrow.
+#[derive(Clone, Debug)]
+pub(crate) struct MasterSecret(crate::zeroize::Zeroizing<[u8; 48]>);
+
+impl From<[u8; 48]> for MasterSecret {
+    fn from(bytes: [u8; 48]) -> Self {
+        Self(bytes.into())
+    }
+}
+impl MasterSecret {
+    pub(crate) fn bytes(&self) -> &[u8; 48] {
+        &self.0
+    }
+}
+#[cfg(test)]
+impl PartialEq for MasterSecret {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.bytes().ct_eq(other.bytes()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

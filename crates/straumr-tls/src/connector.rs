@@ -1,4 +1,5 @@
 //! ureq 3 transport for use after TCP, a proxy tunnel or a custom transport.
+use crate::tls::config::ServerAuth;
 use crate::{
     TlsStream,
     stream::invalid,
@@ -31,17 +32,17 @@ pub struct TlsConnector {
 }
 
 #[derive(Clone, Default)]
-enum Trust {
-    #[default]
-    Mozilla,
-    Roots(RootCertStore),
-    Platform(Arc<dyn CertificateVerifier>),
-    Dangerous,
+struct Trust {
+    auth: ServerAuth,
+    roots: Option<RootCertStore>,
 }
 impl fmt::Debug for TlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsConnector")
-            .field("insecure", &matches!(self.trust, Trust::Dangerous))
+            .field(
+                "insecure",
+                &matches!(self.trust.auth, ServerAuth::Dangerous),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -68,21 +69,30 @@ impl TlsConnector {
     }
     pub fn with_roots(roots: RootCertStore) -> Self {
         Self {
-            trust: Trust::Roots(roots),
+            trust: Trust {
+                roots: Some(roots),
+                ..Trust::default()
+            },
             ..Self::default()
         }
     }
     /// Delegate trust to the platform as in ConfigBuilder::platform_verifier.
     pub fn with_platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
         Self {
-            trust: Trust::Platform(verifier),
+            trust: Trust {
+                auth: ServerAuth::Platform(verifier),
+                roots: None,
+            },
             ..Self::default()
         }
     }
     /// Disables server authentication, allowing active interception.
     pub fn dangerously_accept_invalid_certificates(self) -> Self {
         Self {
-            trust: Trust::Dangerous,
+            trust: Trust {
+                auth: ServerAuth::Dangerous,
+                roots: None,
+            },
             allow_legacy_ems: self.allow_legacy_ems,
             base: Arc::default(),
         }
@@ -96,19 +106,21 @@ impl TlsConnector {
             .os_rng()
             .require_extended_master_secret(!self.allow_legacy_ems)
             .alpn(vec![crate::ALPN_HTTP_11.to_vec()]);
-        let cfg = match &self.trust {
-            Trust::Roots(r) => cfg.roots(r.clone()),
-            Trust::Dangerous => cfg.dangerously_accept_invalid_certificates(),
-            Trust::Platform(v) => cfg.platform_verifier(std::sync::Arc::<_>::clone(v)),
-            #[cfg(feature = "webpki-roots")]
-            Trust::Mozilla => cfg.roots(RootCertStore::mozilla()),
-            #[cfg(not(feature = "webpki-roots"))]
-            Trust::Mozilla => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "enable webpki-roots or provide explicit trust",
-                ));
-            }
+        let cfg = match &self.trust.auth {
+            ServerAuth::Dangerous => cfg.dangerously_accept_invalid_certificates(),
+            ServerAuth::Platform(v) => cfg.platform_verifier(Arc::clone(v)),
+            ServerAuth::Builtin => match &self.trust.roots {
+                Some(r) => cfg.roots(r.clone()),
+                #[cfg(feature = "webpki-roots")]
+                None => cfg.roots(RootCertStore::mozilla()),
+                #[cfg(not(feature = "webpki-roots"))]
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        crate::tls::ConfigError::MissingTrust,
+                    ));
+                }
+            },
         };
         let built = cfg
             .build()

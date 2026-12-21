@@ -65,7 +65,7 @@ pub(crate) struct Ticket12Plaintext {
     pub(crate) cipher_suite: SupportedCipherSuite,
     /// The 48-byte master secret that the resumed handshake's PRF will
     /// expand into a fresh key block.
-    pub(crate) master_secret: [u8; 48],
+    pub(crate) master_secret: crate::tls::secret::MasterSecret,
     /// Unix-seconds wall-clock time at issuance (server clock). Compared
     /// against the server's `now` and the configured lifetime to detect
     /// expired tickets.
@@ -101,15 +101,6 @@ impl core::fmt::Debug for Ticket12Plaintext {
     }
 }
 
-// The decoded ticket payload carries the 48-byte master secret; scrub it
-// when the payload is dropped so the secret does not linger on the heap /
-// stack frame (the same volatile-store wipe as `X25519PrivateKey`).
-impl Drop for Ticket12Plaintext {
-    fn drop(&mut self) {
-        crate::tls::conn::wipe(&mut self.master_secret);
-    }
-}
-
 impl Ticket12Plaintext {
     /// Largest client leaf the `leaf_len: u16` field can carry. An issuer
     /// whose authenticated client leaf is longer must not mint a ticket at
@@ -141,7 +132,7 @@ impl Ticket12Plaintext {
             Vec::with_capacity(PLAIN_FIXED_LEN + alpn.len() + 2 + leaf.map_or(0, <[u8]>::len));
         out.push(TICKET12_FORMAT);
         out.extend_from_slice(&self.cipher_suite.codepoint().to_be_bytes());
-        out.extend_from_slice(&self.master_secret);
+        out.extend_from_slice(self.master_secret.bytes());
         out.extend_from_slice(&self.creation_time.to_be_bytes());
         out.push(if self.ems_used { 1 } else { 0 });
         out.push(u8::try_from(alpn.len()).expect("negotiated ALPN is at most 255 bytes"));
@@ -174,8 +165,8 @@ impl Ticket12Plaintext {
         }
         let cipher_suite =
             crate::tls::crypto::lookup_tls12(crate::tls::codec::CipherSuite(c.u16().ok()?))?.id;
-        let mut master_secret = [0u8; 48];
-        master_secret.copy_from_slice(c.take(48).ok()?);
+        let master_secret =
+            crate::tls::secret::MasterSecret::from(<[u8; 48]>::try_from(c.take(48).ok()?).ok()?);
         let creation_time = c.u64().ok()?;
         let ems_used = match c.u8().ok()? {
             0 => false,
@@ -235,7 +226,7 @@ mod tests {
     fn plaintext_roundtrip_no_alpn() {
         let p = Ticket12Plaintext {
             cipher_suite: SupportedCipherSuite::EcdheRsaAes128GcmSha256,
-            master_secret: [0xa5; 48],
+            master_secret: [0xa5; 48].into(),
             creation_time: 0x1122334455667788,
             ems_used: true,
             alpn: None,
@@ -254,7 +245,7 @@ mod tests {
     fn plaintext_roundtrip_with_alpn() {
         let p = Ticket12Plaintext {
             cipher_suite: SupportedCipherSuite::EcdheEcdsaChaCha20Poly1305Sha256,
-            master_secret: [0x3c; 48],
+            master_secret: [0x3c; 48].into(),
             creation_time: 1_700_000_000,
             ems_used: false,
             alpn: Some(b"h2".to_vec()),
@@ -277,7 +268,7 @@ mod tests {
     fn plaintext_client_leaf_bound() {
         let at_max = Ticket12Plaintext {
             cipher_suite: SupportedCipherSuite::EcdheRsaAes128GcmSha256,
-            master_secret: [0x3c; 48],
+            master_secret: [0x3c; 48].into(),
             creation_time: 1,
             ems_used: true,
             alpn: None,
@@ -291,7 +282,7 @@ mod tests {
 
         let over = Ticket12Plaintext {
             cipher_suite: SupportedCipherSuite::EcdheRsaAes128GcmSha256,
-            master_secret: [0x3c; 48],
+            master_secret: [0x3c; 48].into(),
             creation_time: 1,
             ems_used: true,
             alpn: None,
@@ -311,7 +302,7 @@ mod tests {
     fn plaintext_rejects_unknown_or_wrong_version_suite() {
         let mut bytes = Ticket12Plaintext {
             cipher_suite: SupportedCipherSuite::EcdheRsaAes128GcmSha256,
-            master_secret: [0x11; 48],
+            master_secret: [0x11; 48].into(),
             creation_time: 1,
             ems_used: true,
             alpn: None,
@@ -336,7 +327,7 @@ mod tests {
         // Hand-craft a buffer where the ems_used byte is neither 0 nor 1.
         let p = Ticket12Plaintext {
             cipher_suite: SupportedCipherSuite::EcdheRsaAes128GcmSha256,
-            master_secret: [0x11; 48],
+            master_secret: [0x11; 48].into(),
             creation_time: 1,
             ems_used: false,
             alpn: None,
@@ -354,7 +345,7 @@ mod tests {
     fn decode_rejects_bad_format_flag_and_trailing_bytes() {
         let p = Ticket12Plaintext {
             cipher_suite: SupportedCipherSuite::EcdheRsaAes128GcmSha256,
-            master_secret: [0x11; 48],
+            master_secret: [0x11; 48].into(),
             creation_time: 1,
             ems_used: false,
             alpn: None,

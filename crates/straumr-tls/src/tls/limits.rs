@@ -79,7 +79,7 @@ pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 /// processed - this also covers several `KeyUpdate`s coalesced into one
 /// record) extends the run; any other record under that key - application
 /// data, a ticket, an alert - resets it to zero. Once a run exceeds this
-/// constant the connection is failed as `PeerMisbehaved`. A peer that
+/// constant the connection is failed as `PeerFlood`. A peer that
 /// rekeys on a timer over live traffic is therefore never limited, however
 /// long the connection lives; only a peer sending nothing but `KeyUpdate`s,
 /// sixty-five in a row, is cut off. (A legitimate peer that rekeys
