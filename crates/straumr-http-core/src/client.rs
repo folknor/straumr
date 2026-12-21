@@ -103,7 +103,7 @@ pub enum ClientEvent<'a> {
     /// [`set_report_informational`](ClientConn::set_report_informational)
     /// asked for them; either way they count against
     /// [`Limits::max_interim`](crate::Limits::max_interim) and, together,
-    /// [`Limits::max_header_bytes`](crate::Limits::max_header_bytes).
+    /// [`Limits::max_interim_bytes`](crate::Limits::max_interim_bytes).
     Response(ResponseHead<'a>),
     /// An interim response other than `101` (for example `103 Early Hints`,
     /// or `102 Processing`), only with
@@ -1166,7 +1166,7 @@ impl ClientConn {
                     return Err(self.fail(HttpError::TooManyInterim));
                 }
                 self.interim_bytes = self.interim_bytes.saturating_add(len);
-                if self.interim_bytes > self.limits.max_header_bytes() {
+                if self.interim_bytes > self.limits.max_interim_bytes() {
                     return Err(self.fail(HttpError::HeadersTooLarge));
                 }
                 if status == 100 && self.waiting_continue {

@@ -54,7 +54,7 @@ impl Limits {
         let total = NonZeroUsize::new(total_bytes).ok_or(Error::Invalid("proxy total limit"))?;
         let legs = NonZeroUsize::new(login_requests).ok_or(Error::Invalid("proxy login limit"))?;
         // The wire-byte cap already bounds how many fields fit in a head.
-        // Keep the parser’s independent field-count ceiling.
+        // Keep the independent field-count ceiling.
         let response = HttpLimits::new()
             .try_with_max_start_line(head_bytes)
             .and_then(|limits| limits.try_with_max_header_bytes(head_bytes))

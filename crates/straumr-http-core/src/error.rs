@@ -66,7 +66,8 @@ pub enum HttpError {
     /// [`Limits::max_header_bytes`](crate::Limits::max_header_bytes), or a
     /// trailer section exceeds
     /// [`Limits::max_trailer_bytes`](crate::Limits::max_trailer_bytes); on the
-    /// client also interim heads that together exceed `max_header_bytes`.
+    /// client also interim heads that together exceed
+    /// [`Limits::max_interim_bytes`](crate::Limits::max_interim_bytes).
     /// Answer 431.
     HeadersTooLarge,
     /// More header fields than
@@ -141,10 +142,10 @@ pub enum HttpError {
     /// Chunk data is not followed by CRLF.
     InvalidChunkTerminator,
     /// A chunk-size line is longer than
-    /// [`Limits::max_start_line`](crate::Limits::max_start_line).
+    /// [`Limits::max_chunk_line`](crate::Limits::max_chunk_line).
     ChunkLineTooLong,
     /// The chunk extensions of one message add up to more than
-    /// [`Limits::max_header_bytes`](crate::Limits::max_header_bytes). Each
+    /// [`Limits::max_chunk_extension_bytes`](crate::Limits::max_chunk_extension_bytes). Each
     /// line is short, but without a total a peer could make a small body
     /// cost an unbounded amount of input (the CVE-2024-22019 pattern).
     ChunkExtensionsTooLarge,

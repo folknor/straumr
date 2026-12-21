@@ -212,7 +212,7 @@ impl Decoder {
                     // digits, a line begun on earlier input) takes the
                     // general path, which decides exactly as before.
                     let fast = if self.scan == 0 {
-                        fast_chunk_size(input).filter(|&(_, len)| len <= limits.max_start_line())
+                        fast_chunk_size(input).filter(|&(_, len)| len <= limits.max_chunk_line())
                     } else {
                         None
                     };
@@ -224,7 +224,7 @@ impl Decoder {
                             input,
                             0,
                             &mut self.scan,
-                            limits.max_start_line(),
+                            limits.max_chunk_line(),
                             HttpError::ChunkLineTooLong,
                         )?
                         else {
@@ -236,7 +236,7 @@ impl Decoder {
                         };
                         let (size, ext_len) = parse_chunk_line(&input[..end])?;
                         self.ext_bytes += ext_len;
-                        if self.ext_bytes > limits.max_header_bytes() {
+                        if self.ext_bytes > limits.max_chunk_extension_bytes() {
                             return Err(HttpError::ChunkExtensionsTooLarge);
                         }
                         *consume += self.scan;

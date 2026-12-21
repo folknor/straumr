@@ -14,7 +14,7 @@ const BODY_WINDOW: usize = 16 * 1024;
 /// is refused on the header line, a chunk size is checked against the
 /// remaining body budget before its data is read, and the connection's input
 /// buffer can never grow past [`buffer_capacity`](Limits::buffer_capacity):
-/// `head + max(head, max_trailer_bytes) + 16 KiB` (64 KiB with the defaults), where
+/// `head + max(head, max_trailer_bytes, max_chunk_line) + 16 KiB` (64 KiB with the defaults), where
 /// `head = max_start_line + max_header_bytes`:
 /// room for a pinned head plus one partial chunk line or trailer section.
 ///
@@ -25,12 +25,15 @@ const BODY_WINDOW: usize = 16 * 1024;
 ///
 /// | Budget | Default |
 /// |---|---|
-/// | request line / status line / chunk-size line | 8 KiB |
+/// | request line / status line | 8 KiB |
 /// | header section (all field lines) | 16 KiB |
 /// | one field line (headers and trailers) | 8 KiB |
 /// | header fields | 100 |
 /// | trailer section, trailer fields | the header budgets |
 /// | interim (1xx) responses per request (client) | 16 |
+/// | chunk-size line | the start-line budget |
+/// | cumulative chunk extensions | the header byte budget |
+/// | cumulative interim response heads | the header byte budget |
 /// | body | 1 MiB |
 /// | requests outstanding at once (client pipelining) | 1, supported range `1..=32` |
 ///
@@ -55,6 +58,9 @@ pub struct Limits {
     trailer_bytes: Option<usize>,
     /// `None`: the same as the header count.
     trailer_fields: Option<usize>,
+    chunk_line: Option<usize>,
+    chunk_extension_bytes: Option<usize>,
+    interim_bytes: Option<usize>,
     interim: u16,
     pipeline_depth: u8,
     body: u64,
@@ -108,6 +114,9 @@ impl Limits {
             field_line: 8 * 1024,
             trailer_bytes: None,
             trailer_fields: None,
+            chunk_line: None,
+            chunk_extension_bytes: None,
+            interim_bytes: None,
             interim: 16,
             pipeline_depth: 1,
             body: 1024 * 1024,
@@ -138,8 +147,9 @@ impl Limits {
         }
     }
 
-    /// Sets the longest accepted request line, status line, or chunk-size
-    /// line, in bytes including the CRLF. Supported range `16..=16 MiB`.
+    /// Sets the longest accepted request or status line in bytes including
+    /// the CRLF. Supported range `16..=16 MiB`. Also supplies the default
+    /// for [`max_chunk_line`](Self::max_chunk_line).
     ///
     /// # Examples
     ///
@@ -267,11 +277,77 @@ impl Limits {
         }
     }
 
+    /// Sets the byte budget for one chunk-size line, including the CRLF.
+    /// Returns an error outside `3..=16 MiB`.
+    pub const fn try_with_max_chunk_line(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
+        match validate("max_chunk_line", bytes, 3, HARD_CAP) {
+            Ok(()) => {
+                self.chunk_line = Some(bytes);
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Effective byte budget. Defaults to [`max_start_line`](Self::max_start_line).
+    #[must_use]
+    pub const fn max_chunk_line(&self) -> usize {
+        match self.chunk_line {
+            Some(bytes) => bytes,
+            None => self.start_line,
+        }
+    }
+
+    /// Sets the byte budget for all chunk extensions in one message.
+    /// Returns an error outside `0..=16 MiB`.
+    pub const fn try_with_max_chunk_extension_bytes(
+        mut self,
+        bytes: usize,
+    ) -> Result<Self, InvalidLimit> {
+        match validate("max_chunk_extension_bytes", bytes, 0, HARD_CAP) {
+            Ok(()) => {
+                self.chunk_extension_bytes = Some(bytes);
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Effective byte budget. Defaults to [`max_header_bytes`](Self::max_header_bytes).
+    #[must_use]
+    pub const fn max_chunk_extension_bytes(&self) -> usize {
+        match self.chunk_extension_bytes {
+            Some(bytes) => bytes,
+            None => self.header_bytes,
+        }
+    }
+
+    /// Sets the byte budget for all interim response heads for one request, including status lines and CRLFs.
+    /// Returns an error outside `0..=16 MiB`.
+    pub const fn try_with_max_interim_bytes(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
+        match validate("max_interim_bytes", bytes, 0, HARD_CAP) {
+            Ok(()) => {
+                self.interim_bytes = Some(bytes);
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Effective byte budget. Defaults to [`max_header_bytes`](Self::max_header_bytes).
+    #[must_use]
+    pub const fn max_interim_bytes(&self) -> usize {
+        match self.interim_bytes {
+            Some(bytes) => bytes,
+            None => self.header_bytes,
+        }
+    }
+
     /// Sets the most interim (1xx) responses a client accepts before the
     /// final response to one request; one more is
     /// [`HttpError::TooManyInterim`](crate::HttpError::TooManyInterim). The
     /// interim heads together also count against
-    /// [`max_header_bytes`](Self::max_header_bytes).
+    /// [`max_interim_bytes`](Self::max_interim_bytes).
     ///
     /// # Examples
     ///
@@ -299,7 +375,7 @@ impl Limits {
         self
     }
 
-    /// The longest accepted start line or chunk-size line, CRLF included.
+    /// The longest accepted request or status line, CRLF included.
     ///
     /// # Examples
     ///
@@ -445,7 +521,7 @@ impl Limits {
     }
 
     /// The input buffer's hard capacity, `head + max(head,
-    /// max_trailer_bytes) + 16 KiB` where `head = max_start_line +
+    /// max_trailer_bytes, max_chunk_line) + 16 KiB` where `head = max_start_line +
     /// max_header_bytes` (64 KiB with the defaults), so a driver can plan
     /// memory per connection.
     ///
@@ -470,6 +546,8 @@ impl Limits {
         let head = self.start_line + self.header_bytes;
         let trailers = self.max_trailer_bytes();
         let tail = if trailers > head { trailers } else { head };
+        let chunk_line = self.max_chunk_line();
+        let tail = if chunk_line > tail { chunk_line } else { tail };
         // The separate budgets, not `max_head_bytes`: that one bounds
         // request heads only, and a client retains a response head as long
         // as the separate budgets allow.
@@ -580,6 +658,25 @@ mod tests {
                 .pipeline_depth(),
             MAX_PIPELINE_DEPTH
         );
+    }
+
+    #[test]
+    fn explicit_body_and_interim_budgets_survive_head_limit_changes() {
+        let limits = Limits::new()
+            .try_with_max_chunk_line(64 * 1024)
+            .unwrap()
+            .try_with_max_chunk_extension_bytes(0)
+            .unwrap()
+            .try_with_max_interim_bytes(32)
+            .unwrap()
+            .try_with_max_start_line(1024)
+            .unwrap()
+            .try_with_max_header_bytes(4096)
+            .unwrap();
+        assert_eq!(limits.max_chunk_line(), 64 * 1024);
+        assert_eq!(limits.max_chunk_extension_bytes(), 0);
+        assert_eq!(limits.max_interim_bytes(), 32);
+        assert_eq!(limits.buffer_capacity(), 5120 + 64 * 1024 + 16 * 1024);
     }
 
     #[test]
