@@ -192,7 +192,7 @@ fn absurd_host_function_arguments_are_survivable() {
 #[test]
 fn a_pathological_glob_cannot_wedge_the_worker() {
     let s = split_brain(
-        "var t = 'a'.repeat(2000000), p = '*' + 'a'.repeat(500000) + 'b';
+        "var t = 'a'.repeat(2000000), p = '*' + 'a'.repeat(500000) + '?b*';
          shExpMatch(t, p); return 'PROXY a:1';",
     );
     let start = Instant::now();

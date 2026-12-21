@@ -5,7 +5,7 @@ use super::wpad;
 use super::{Pac, Source, parse_pac_result};
 use crate::{
     Error, Result, Target,
-    bypass::{contains, glob_within},
+    bypass::{Meter, contains, glob_within},
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
@@ -342,7 +342,7 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
     // client can pick its own URL into a rule. See research/ledger.md.
     ("shExpMatch", 2, |_, a, c| {
         let (text, pattern) = (arg(a, 0, c)?, arg(a, 1, c)?);
-        Ok(spend(|b| glob_within(&pattern, &text, &mut b.steps))?.into())
+        Ok(spend(|b| glob_within(&pattern, &text, &mut b.meter()))?.into())
     }),
     ("isPlainHostName", 1, |_, a, c| {
         // As Chromium: an address literal is not plain, but `[::1]` is.
@@ -385,8 +385,8 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
 /// false would let a client pad its own URL until a rule stops matching.
 /// Adapted from rama-pac's per-evaluation budget under MIT. See NOTICE.
 struct WorkBudget {
-    /// Glob comparisons, across every `shExpMatch` of the call. Far above
-    /// what a real rule set spends, which is thousands.
+    /// Glob work, bytes scanned and characters compared, across every
+    /// `shExpMatch` of the call. Far above what a real rule set spends.
     steps: u64,
     /// Names sent to the resolver. Repeats are answered from `NAMES`.
     lookups: u32,
@@ -398,6 +398,17 @@ thread_local! {
     static NAMES: RefCell<HashMap<String, (Instant, Vec<IpAddr>)>> = RefCell::default();
     static RUNTIME: RefCell<Runtime> = RefCell::default();
     static BUDGET: RefCell<Option<WorkBudget>> = const { RefCell::new(None) };
+}
+impl WorkBudget {
+    /// The glob meter: its steps, and the deadline, which it also checks
+    /// while a match runs.
+    fn meter(&mut self) -> Meter<'_, impl Fn() -> bool + '_> {
+        let Self {
+            steps, deadline, ..
+        } = self;
+        let deadline: &Budget = deadline;
+        Meter::new(steps, move || deadline.remaining().is_zero())
+    }
 }
 /// A fresh budget for the call about to run.
 fn arm(deadline: Budget) {
@@ -961,12 +972,12 @@ mod tests {
             Arc::new(straumr_http::SystemClock),
             Duration::from_secs(5),
         ));
-        let ok = spend(|b| glob_within("*", &"a".repeat(1000), &mut b.steps)).unwrap();
+        let ok = spend(|b| glob_within("*", &"a".repeat(1000), &mut b.meter())).unwrap();
         assert!(ok);
-        // One step for the star and one per character it swallows.
+        // The pattern's one byte: a lone star scans nothing.
         assert_eq!(
             BUDGET.with_borrow(|b| b.as_ref().unwrap().steps),
-            limits::GLOB_STEPS - 1001
+            limits::GLOB_STEPS - 1
         );
         // Past the deadline no host function works.
         arm(Budget::new(
@@ -977,11 +988,15 @@ mod tests {
     }
     #[test]
     fn a_pathological_glob_throws_promptly() {
-        // Hours of native work unbounded. Running out is an error, never
-        // false, so padding a URL cannot turn a rule off.
-        let body = "var t = 'a'.repeat(7000000), p = '*' + 'a'.repeat(900000) + 'b';
+        // A literal segment is a linear search: the exact answer, at once.
+        let body = "var t = 'a'.repeat(7000000), p = '*' + 'a'.repeat(900000) + 'b*';
             return shExpMatch(t, p) ? 'PROXY a:1' : 'DIRECT';";
         let start = crate::tuning::monotonic_now();
+        assert_eq!(run(body, "http://a.x/").unwrap(), "DIRECT");
+        // One with `?` is hours of work unbounded. Running out is an error,
+        // never false, so padding a URL cannot turn a rule off.
+        let body = "var t = 'a'.repeat(7000000), p = '*' + 'a'.repeat(900000) + '?b*';
+            return shExpMatch(t, p) ? 'PROXY a:1' : 'DIRECT';";
         assert!(run(body, "http://a.x/").is_err());
         assert!(start.elapsed() < Duration::from_secs(4));
     }

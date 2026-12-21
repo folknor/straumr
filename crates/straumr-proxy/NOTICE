@@ -14,8 +14,10 @@ rama | https://github.com/plabayo/rama
 Commit 37cda2388c71e8a69851e84309f453f3c923f37e
 License: MIT (LICENSES/rama-MIT)
 MIT: Copyright (c) 2022-2026 Glen Henri J. De Cauwsemaecker
-rama-pac/src/env/predicate.rs glob_match, convert_addr and localHostOrDomainIs,
-adapted in src/bypass.rs and src/pac/script.rs; the per-evaluation budget idea of
+rama-pac/src/env/predicate.rs glob_match, adapted as the test oracle of the glob
+matcher in src/bypass.rs (the matcher itself is not derived from it), and
+convert_addr and localHostOrDomainIs, adapted in src/pac/script.rs; the
+per-evaluation budget idea of
 rama-pac/src/env/budget.rs, rewritten for one Boa thread. tests/pac.rs ports cases
 from rama-pac/tests/suites/hostile.rs and env.rs, and tests/support/representative.pac
 is rama-pac/tests/fixtures/representative.pac unchanged.
