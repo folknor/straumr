@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 
-use crate::keepalive::{Millis, UNSET};
+use crate::keepalive::{Millis, Timeout};
 
 /// What one read counts for at least, whatever it brought, so that a stream
 /// that gives a byte at a time, or none, ends the search as well.
@@ -18,40 +18,40 @@ const SEARCH_READ: usize = 1024;
 /// Times are since the driver's own start.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ending {
-    /// The close timeout in milliseconds, `UNSET` when there is none.
-    timeout: u64,
-    /// The deadline in milliseconds, `UNSET` before it started.
-    at: u64,
+    /// The configured close timeout.
+    timeout: Timeout,
+    /// The deadline once it starts.
+    at: Option<Millis>,
     left: usize,
 }
 
 impl Ending {
     /// `timeout` in milliseconds, as
     /// [`Connection::take_close_timeout`](crate::Connection) gives it.
-    pub(crate) const fn new(timeout: u64, allowance: usize) -> Self {
+    pub(crate) const fn new(timeout: Timeout, allowance: usize) -> Self {
         Self {
             timeout,
-            at: UNSET,
+            at: None,
             left: allowance,
         }
     }
 
     /// Starts the deadline, the first time only.
     pub(crate) fn start(&mut self, now: Duration) {
-        if self.at == UNSET && self.timeout != UNSET {
+        if self.at.is_none() {
             // Rounded up: never shorter than the caller asked for.
-            let now = u64::try_from(now.as_nanos().div_ceil(1_000_000)).unwrap_or(UNSET);
-            self.at = now.saturating_add(self.timeout);
+            let now = u64::try_from(now.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+            self.at = self.timeout.deadline(Millis(now));
         }
     }
 
     /// Changes the timeout. A deadline that runs already stays.
-    pub(crate) fn set_timeout(&mut self, timeout: u64) {
+    pub(crate) fn set_timeout(&mut self, timeout: Timeout) {
         self.timeout = timeout;
     }
 
     pub(crate) fn at(&self) -> Option<Millis> {
-        (self.at != UNSET).then_some(Millis(self.at))
+        self.at
     }
 
     pub(crate) fn expired(&self, now: Duration) -> bool {
@@ -77,10 +77,11 @@ impl Ending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keepalive::ClockMillis;
 
     #[test]
     fn test_ending_starts_once_and_rounds_up() {
-        let mut e = Ending::new(100, 1024 * 1024);
+        let mut e = Ending::new(Timeout::After(ClockMillis::new(Millis(100))), 1024 * 1024);
         assert_eq!(e.at(), None);
         assert!(!e.expired(Duration::MAX));
         e.start(Duration::from_micros(1_500));
@@ -92,16 +93,25 @@ mod tests {
 
     #[test]
     fn test_ending_without_a_timeout_never_expires() {
-        let mut e = Ending::new(UNSET, 1024 * 1024);
+        let mut e = Ending::new(Timeout::Off, 1024 * 1024);
         e.start(Duration::ZERO);
         assert_eq!(e.at(), None);
         assert!(!e.expired(Duration::MAX));
     }
 
     #[test]
+    fn test_ending_retains_a_saturated_deadline() {
+        let mut e = Ending::new(Timeout::After(ClockMillis::new(Millis(1))), 0);
+        e.start(Duration::from_millis(u64::MAX));
+        e.start(Duration::ZERO);
+        assert_eq!(e.at(), Some(Millis(u64::MAX)));
+        assert!(e.expired(Duration::from_millis(u64::MAX)));
+    }
+
+    #[test]
     fn test_ending_search_is_bounded_in_bytes_and_reads() {
         for (n, reads) in [(0, 1024), (1, 1024), (64 * 1024, 16)] {
-            let mut e = Ending::new(0, 1024 * 1024);
+            let mut e = Ending::new(Timeout::After(ClockMillis::new(Millis(0))), 1024 * 1024);
             for _ in 0..reads {
                 assert!(!e.exhausted());
                 e.searched(n);

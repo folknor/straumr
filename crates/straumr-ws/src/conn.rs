@@ -7,7 +7,7 @@ use crate::{
     close::{CloseCode, CloseFrame},
     error::WsError,
     frame::{FrameHeader, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Opcode, apply_mask},
-    keepalive::{Clock, Keepalive, Millis, Tick, UNSET, due},
+    keepalive::{Clock, ClockMillis, Keepalive, Millis, Tick, Timeout, due},
     keys::MaskGen,
     limits::Limits,
     message::{Message, MessageKind, Received, Stats},
@@ -1912,8 +1912,7 @@ impl Connection {
         let clock = &mut self.clock;
         let reader = &mut self.reader;
         let writer = &mut self.writer;
-        // `UNSET` marks a timer that is off; the latest time is one before.
-        let now = now.as_u64().min(UNSET - 1).max(clock.now);
+        let now = now.max(clock.now);
         clock.now = now;
         if writer.failed || reader.received_close {
             // Closed, but the transport may still wait on a peer that is
@@ -1922,9 +1921,9 @@ impl Connection {
             // it already; any other starts it now.
             let waiting = writer.pending() > 0 || (writer.role == Role::Client && !reader.eof);
             if waiting && !writer.timed_out {
-                if clock.close_sent == UNSET {
-                    clock.close_sent = now;
-                }
+                clock
+                    .close_sent
+                    .get_or_insert_with(|| ClockMillis::new(now));
                 if due(clock.close_sent, clock.close).is_some_and(|d| d <= now) {
                     writer.timed_out = true;
                     straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
@@ -1932,16 +1931,16 @@ impl Connection {
             }
             return Ok(Tick::Nothing);
         }
-        if reader.arrived || clock.last_rx == UNSET {
+        if reader.arrived || clock.last_rx.is_none() {
             reader.arrived = false;
-            clock.last_rx = now;
-            clock.ping_sent = UNSET;
+            clock.last_rx = Some(ClockMillis::new(now));
+            clock.ping_sent = false;
         }
-        let is_due = |at: u64, after: u64| due(at, after).is_some_and(|d| d <= now);
+        let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
         if writer.sent_close {
-            if clock.close_sent == UNSET {
-                clock.close_sent = now;
-            }
+            clock
+                .close_sent
+                .get_or_insert_with(|| ClockMillis::new(now));
             if is_due(clock.close_sent, clock.close) {
                 writer.timed_out = true;
                 straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
@@ -1949,23 +1948,23 @@ impl Connection {
             }
         }
         if is_due(clock.last_rx, clock.idle) {
-            if clock.close_sent == UNSET {
-                clock.close_sent = now; // the queued 1001
-            }
+            clock
+                .close_sent
+                .get_or_insert_with(|| ClockMillis::new(now)); // the queued 1001
             straumr_diagnostics::report!(straumr_diagnostics::Event::WsIdleTimeout);
             return Err(writer.fail(WsError::IdleTimeout));
         }
         if progress_overdue(clock, reader, now) {
-            if clock.close_sent == UNSET {
-                clock.close_sent = now; // the queued 1008
-            }
+            clock
+                .close_sent
+                .get_or_insert_with(|| ClockMillis::new(now)); // the queued 1008
             return Err(writer.fail(WsError::MessageTimeout));
         }
-        if clock.ping_sent == UNSET && !writer.sent_close && is_due(clock.last_rx, clock.ping) {
+        if !clock.ping_sent && !writer.sent_close && is_due(clock.last_rx, clock.ping) {
             // Marked as sent even when the output is full, so the deadline
             // moves on instead of firing on every tick.
-            clock.ping_sent = now;
-            if writer.queue_ping(&now.to_be_bytes()) {
+            clock.ping_sent = true;
+            if writer.queue_ping(&now.as_u64().to_be_bytes()) {
                 return Ok(Tick::PingQueued);
             }
         }
@@ -1981,7 +1980,7 @@ impl Connection {
         if self.writer.failed || self.reader.received_close {
             return Ok(());
         }
-        let now = now.as_u64().min(UNSET - 1).max(self.clock.now);
+        let now = now.max(self.clock.now);
         self.clock.now = now;
         if progress_overdue(&mut self.clock, &self.reader, now) {
             return Err(self.writer.fail(WsError::MessageTimeout));
@@ -1996,13 +1995,10 @@ impl Connection {
         self.reader.in_message() || !self.reader.input.is_empty()
     }
 
-    /// Hands the close timeout to a driver, in milliseconds, `UNSET` when it
-    /// is off: the driver bounds the end of the connection, with its stream,
-    /// and this clock must not run beside it.
-    pub(crate) fn take_close_timeout(&mut self) -> u64 {
-        let close = core::mem::replace(&mut self.clock.close, UNSET);
-        // `UNSET - 1` is `Duration::MAX`.
-        if close == UNSET - 1 { UNSET } else { close }
+    /// Hands the close timeout to a driver, which bounds the end of the
+    /// connection with its stream.
+    pub(crate) fn take_close_timeout(&mut self) -> Timeout {
+        core::mem::replace(&mut self.clock.close, Timeout::Off)
     }
 
     /// The earliest time at which [`on_time`](Self::on_time) has work, or
@@ -2022,37 +2018,29 @@ impl Connection {
             if !waiting || w.timed_out {
                 return None;
             }
-            let since = if c.close_sent == UNSET {
-                c.now
-            } else {
-                c.close_sent
-            };
-            return due(since, c.close).map(Millis);
+            let since = c.close_sent.map_or(c.now, ClockMillis::millis);
+            return c.close.deadline(since);
         }
-        let ping = if c.ping_sent == UNSET && !self.writer.sent_close {
+        let ping = if !c.ping_sent && !self.writer.sent_close {
             due(c.last_rx, c.ping)
         } else {
             None
         };
         let idle = due(c.last_rx, c.idle);
         let close = if self.writer.sent_close {
-            let since = if c.close_sent == UNSET {
-                c.now
-            } else {
-                c.close_sent
-            };
-            due(since, c.close)
+            let since = c.close_sent.map_or(c.now, ClockMillis::millis);
+            c.close.deadline(since)
         } else {
             None
         };
         let r = &self.reader;
-        let progress = |active: bool, started: u64, same: bool| {
-            let since = if started == UNSET || !same {
-                c.now
+        let progress = |active: bool, started: Option<ClockMillis>, same: bool| {
+            let since = if same {
+                started.map_or(c.now, ClockMillis::millis)
             } else {
-                started
+                c.now
             };
-            active.then(|| due(since, c.message)).flatten()
+            active.then(|| c.message.deadline(since)).flatten()
         };
         let message = progress(
             r.in_message(),
@@ -2068,7 +2056,6 @@ impl Connection {
             .into_iter()
             .flatten()
             .min()
-            .map(Millis)
     }
 
     /// Whether the transport should be closed now: the connection is
@@ -2576,15 +2563,15 @@ impl Sender<'_> {
 /// clock runs from its first frame to its last, whatever comes between. The
 /// other starts over with every frame completed, so it catches a peer that
 /// trickles one frame and not one that keeps sending whole ones.
-fn progress_overdue(clock: &mut Clock, reader: &Reader, now: u64) -> bool {
+fn progress_overdue(clock: &mut Clock, reader: &Reader, now: Millis) -> bool {
     let limit = clock.message;
-    let overdue = |active: bool, started: &mut u64, seq: &mut u64, current: u64| {
+    let overdue = |active: bool, started: &mut Option<ClockMillis>, seq: &mut u64, current: u64| {
         if !active {
-            *started = UNSET;
+            *started = None;
             return false;
         }
-        if *started == UNSET || *seq != current {
-            *started = now;
+        if started.is_none() || *seq != current {
+            *started = Some(ClockMillis::new(now));
             *seq = current;
         }
         due(*started, limit).is_some_and(|d| d <= now)

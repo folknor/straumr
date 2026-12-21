@@ -3,7 +3,7 @@
 //! and asks [`Connection::next_deadline`](crate::Connection::next_deadline)
 //! when to call again, so an idle connection costs no CPU.
 
-use core::{ops::Add, time::Duration};
+use core::{num::NonZeroU64, ops::Add, time::Duration};
 
 /// A point on the caller's monotonic clock, in milliseconds. Only
 /// differences matter; the origin is the caller's. Arithmetic saturates.
@@ -64,6 +64,8 @@ impl Add<Duration> for Millis {
 /// | [`idle_timeout`](Self::with_idle_timeout) | off | no byte arrived for this long: fail with [`IdleTimeout`](crate::WsError::IdleTimeout), Close 1001 queued |
 /// | [`close_timeout`](Self::with_close_timeout) | 5 s | this end sent Close and the peer did not answer: fail with [`CloseTimeout`](crate::WsError::CloseTimeout), nothing more sent |
 /// | [`message_timeout`](Self::with_message_timeout) | 60 s | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), Close 1008 queued |
+///
+/// Pass [`Duration::MAX`] to turn a timer off.
 ///
 /// Times are measured between calls to
 /// [`on_time`](crate::Connection::on_time), so precision is the spacing of
@@ -246,37 +248,70 @@ pub enum Tick {
     PingQueued,
 }
 
-/// "Not set" for the clock's millisecond fields.
-pub(crate) const UNSET: u64 = u64::MAX;
+/// Milliseconds stored offset by one so optional clock values fit in a
+/// word. Values above the representable range saturate at its endpoint.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClockMillis(NonZeroU64);
+
+impl ClockMillis {
+    pub(crate) fn new(time: Millis) -> Self {
+        Self(NonZeroU64::new(time.0.saturating_add(1)).expect("offset is nonzero"))
+    }
+
+    pub(crate) fn millis(self) -> Millis {
+        Millis(self.0.get() - 1)
+    }
+}
+
+/// A configured delay in milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Timeout {
+    Off,
+    After(ClockMillis),
+}
+
+impl Timeout {
+    fn from_duration(duration: Option<Duration>) -> Self {
+        match duration {
+            None | Some(Duration::MAX) => Self::Off,
+            Some(duration) => Self::After(ClockMillis::new(Millis::from_duration(duration))),
+        }
+    }
+
+    pub(crate) fn deadline(self, start: Millis) -> Option<Millis> {
+        match self {
+            Self::Off => None,
+            Self::After(delay) => Some(Millis(start.0.saturating_add(delay.millis().0))),
+        }
+    }
+}
 
 /// The connection's clock state: when things last happened, in the
-/// caller's milliseconds (`UNSET` when they have not). Times are taken at
-/// the first `on_time` after the event, never from a clock of our own.
-/// Plain `u64` fields keep the connection small.
+/// caller's milliseconds. Times are taken at the first `on_time` after
+/// the event, never from a clock of our own.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Clock {
-    /// The settings in milliseconds, `UNSET` when off.
-    pub(crate) ping: u64,
-    pub(crate) idle: u64,
-    pub(crate) close: u64,
-    pub(crate) message: u64,
+    pub(crate) ping: Timeout,
+    pub(crate) idle: Timeout,
+    pub(crate) close: Timeout,
+    pub(crate) message: Timeout,
     /// The last tick that saw new input bytes (or the first tick).
-    pub(crate) last_rx: u64,
-    /// When the keepalive Ping went out, until input arrives.
-    pub(crate) ping_sent: u64,
+    pub(crate) last_rx: Option<ClockMillis>,
+    /// Whether a keepalive Ping went out since the last input.
+    pub(crate) ping_sent: bool,
     /// When this end's Close was first seen by a tick.
-    pub(crate) close_sent: u64,
+    pub(crate) close_sent: Option<ClockMillis>,
     /// When the message in progress was first seen, and its sequence
     /// number (messages received before it).
-    pub(crate) message_started: u64,
+    pub(crate) message_started: Option<ClockMillis>,
     pub(crate) message_seq: u64,
     /// The same for an incomplete frame header or control frame, with the
     /// number of frames received before it.
-    pub(crate) partial_started: u64,
+    pub(crate) partial_started: Option<ClockMillis>,
     pub(crate) partial_seq: u64,
     /// The latest time seen; a clock that goes backwards is treated as no
     /// time passing.
-    pub(crate) now: u64,
+    pub(crate) now: Millis,
 }
 
 /// A connection's timers start as [`Keepalive::new`]'s: no Ping, no idle
@@ -286,36 +321,32 @@ pub(crate) struct Clock {
 impl Default for Clock {
     fn default() -> Self {
         Self {
-            ping: UNSET,
-            idle: UNSET,
-            close: ms(Keepalive::new().close),
-            message: ms(Keepalive::new().message),
-            last_rx: UNSET,
-            ping_sent: UNSET,
-            close_sent: UNSET,
-            message_started: UNSET,
+            ping: Timeout::Off,
+            idle: Timeout::Off,
+            close: Timeout::from_duration(Keepalive::new().close),
+            message: Timeout::from_duration(Keepalive::new().message),
+            last_rx: None,
+            ping_sent: false,
+            close_sent: None,
+            message_started: None,
             message_seq: 0,
-            partial_started: UNSET,
+            partial_started: None,
             partial_seq: 0,
-            now: 0,
+            now: Millis(0),
         }
     }
 }
 
-fn ms(d: Option<Duration>) -> u64 {
-    d.map_or(UNSET, |d| u64::try_from(d.as_millis()).unwrap_or(UNSET - 1))
-}
-
 impl Clock {
     pub(crate) fn set(&mut self, k: Keepalive) {
-        self.ping = ms(k.ping);
-        self.idle = ms(k.idle);
-        self.close = ms(k.close);
-        self.message = ms(k.message);
+        self.ping = Timeout::from_duration(k.ping);
+        self.idle = Timeout::from_duration(k.idle);
+        self.close = Timeout::from_duration(k.close);
+        self.message = Timeout::from_duration(k.message);
     }
 }
 
-/// `at + after`, or `None` when either is unset; saturating.
-pub(crate) fn due(at: u64, after: u64) -> Option<u64> {
-    (at != UNSET && after != UNSET).then(|| at.saturating_add(after))
+/// The deadline of an armed timer.
+pub(crate) fn due(at: Option<ClockMillis>, timeout: Timeout) -> Option<Millis> {
+    timeout.deadline(at?.millis())
 }
