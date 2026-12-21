@@ -1540,7 +1540,7 @@ mod tests {
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
         let identity_for = |curve: CurveId, rng: &mut HmacDrbg<crate::hash::Sha256>| {
-            let key = BoxedEcdsaPrivateKey::generate(curve, rng);
+            let key = BoxedEcdsaPrivateKey::try_generate(curve, rng).unwrap();
             let cert = Certificate::self_signed_general(
                 &CertSigner::Ecdsa(&key),
                 &DistinguishedName::common_name("id.example"),

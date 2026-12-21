@@ -29,7 +29,7 @@ const TLS12_SUITES: [u16; 3] = [0xC02B, 0xC02C, 0xCCA9];
 
 fn key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
     let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
-    BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng)
+    BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap()
 }
 
 fn leaf(key: &BoxedEcdsaPrivateKey) -> Vec<u8> {

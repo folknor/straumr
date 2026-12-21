@@ -622,7 +622,7 @@ mod tests {
             (CurveId::P521, oid::ECDSA_WITH_SHA512),
         ] {
             let mut rng = HmacDrbg::<Sha256>::new(b"spki-ec", b"n", &[]);
-            let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
+            let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let any = AnyPublicKey::Ecdsa(sk.public_key());
 
             let der = any.to_spki_der();

@@ -311,7 +311,7 @@ mod loopback_tests {
     /// the server signs `CertificateVerify` with the matching IANA scheme.
     fn ecdsa_server(curve: crate::ec::CurveId) -> (ServerConfig, Vec<u8>) {
         let mut rng = HmacDrbg::<Sha256>::new(b"loopback-ecdsa-key", b"nonce", &[]);
-        let key = crate::ec::BoxedEcdsaPrivateKey::generate(curve, &mut rng);
+        let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         let name = DistinguishedName::common_name("loopback.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -4711,7 +4711,7 @@ mod tls12_loopback_tests {
     /// A P-256 ECDSA self-signed server config plus its certificate DER.
     fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
         let mut rng = HmacDrbg::<Sha256>::new(b"loopback-ec12-key", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let name = DistinguishedName::common_name("loopback.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -4915,7 +4915,7 @@ mod tls12_loopback_tests {
     /// presents as a raw public key.
     fn rpk_server12(prefs: Vec<u8>) -> (ServerConfig12, Vec<u8>) {
         let mut rng = HmacDrbg::<Sha256>::new(b"loopback-rpk12-key", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let spki = crate::x509::AnyPublicKey::Ecdsa(key.public_key()).to_spki_der();
         let name = DistinguishedName::common_name("loopback.example");
         let validity = Validity::new(
@@ -5046,7 +5046,8 @@ mod tls12_loopback_tests {
         fn attempt(allow: Allow) -> Result<Vec<Vec<u8>>, Error> {
             let (server_config, server_der) = ecdsa_server12();
             let mut ckeygen = HmacDrbg::<Sha256>::new(b"crpk12-key", b"nonce", &[]);
-            let client_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut ckeygen);
+            let client_key =
+                BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut ckeygen).unwrap();
             let client_spki =
                 crate::x509::AnyPublicKey::Ecdsa(client_key.public_key()).to_spki_der();
             let mut server_config = server_config
@@ -5062,7 +5063,8 @@ mod tls12_loopback_tests {
                 }
                 Allow::Other => {
                     let mut okeygen = HmacDrbg::<Sha256>::new(b"crpk12-other", b"nonce", &[]);
-                    let other = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut okeygen);
+                    let other =
+                        BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut okeygen).unwrap();
                     server_config = server_config.add_expected_client_raw_public_key(
                         crate::x509::AnyPublicKey::Ecdsa(other.public_key()).to_spki_der(),
                     );
@@ -5092,7 +5094,7 @@ mod tls12_loopback_tests {
             Ok(server.peer_certificates().to_vec())
         }
         let mut ckeygen = HmacDrbg::<Sha256>::new(b"crpk12-key", b"nonce", &[]);
-        let client_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut ckeygen);
+        let client_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut ckeygen).unwrap();
         let client_spki = crate::x509::AnyPublicKey::Ecdsa(client_key.public_key()).to_spki_der();
         assert_eq!(attempt(Allow::Client).unwrap(), alloc::vec![client_spki]);
         assert!(matches!(attempt(Allow::Other), Err(Error::BadCertificate)));
@@ -7732,7 +7734,7 @@ mod tls12_loopback_tests {
         let root = Certificate::self_signed(&ca_key, &ca_name, &validity, 1, true).unwrap();
 
         let mut rng = HmacDrbg::<Sha256>::new(b"stapling12-leaf", b"nonce", &[]);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf = Certificate::issue_general(
             &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
             &ca_name,
@@ -8012,7 +8014,9 @@ mod keylog_loopback_tests {
 
         // Generate an ECDSA P-256 server cert.
         let mut keyrng = HmacDrbg::<Sha256>::new(b"kl12-key", b"nonce", &[]);
-        let key = crate::ec::BoxedEcdsaPrivateKey::generate(crate::ec::CurveId::P256, &mut keyrng);
+        let key =
+            crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut keyrng)
+                .unwrap();
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),

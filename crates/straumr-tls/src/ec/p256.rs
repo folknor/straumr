@@ -1636,7 +1636,7 @@ mod tests {
         });
 
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-microbench-keys", b"nonce", &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(crate::ec::CurveId::P256, &mut rng);
+        let sk = BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap();
         let pk = sk.public_key();
         let msg = b"hello world, this is a benchmark message of modest length";
         let sig = sk.sign::<Sha256>(msg).unwrap();
@@ -1647,8 +1647,10 @@ mod tests {
             pk.verify::<Sha256>(black_box(msg), black_box(&sig))
                 .unwrap();
         });
-        let e1 = BoxedEcdhPrivateKey::generate(crate::ec::CurveId::P256, &mut rng);
-        let p2 = BoxedEcdhPrivateKey::generate(crate::ec::CurveId::P256, &mut rng).public_key();
+        let e1 = BoxedEcdhPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap();
+        let p2 = BoxedEcdhPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
+            .unwrap()
+            .public_key();
         time("ECDH public_key", 5_000, || {
             black_box(e1.public_key());
         });

@@ -559,7 +559,7 @@ mod tests {
         let ec: alloc::vec::Vec<BoxedEcdsaPrivateKey> =
             [CurveId::P256, CurveId::P384, CurveId::P521]
                 .into_iter()
-                .map(|c| BoxedEcdsaPrivateKey::generate(c, &mut rng))
+                .map(|c| BoxedEcdsaPrivateKey::try_generate(c, &mut rng).unwrap())
                 .collect();
         let ed25519 = Ed25519PrivateKey::generate(&mut rng);
 

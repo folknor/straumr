@@ -14,7 +14,7 @@ use crate::{
 use alloc::{vec, vec::Vec};
 
 fn key() -> BoxedEcdsaPrivateKey {
-    BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng)
+    BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
 }
 fn years(from: u64, to: u64) -> Validity {
     Validity::new(Time::utc(from, 1, 1, 0, 0, 0), Time::utc(to, 1, 1, 0, 0, 0))

@@ -2348,7 +2348,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         use crate::rng::HmacDrbg;
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ec-ca", b"n", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ec self-signed");
 
@@ -2832,7 +2832,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ext-test", b"n", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ext-cert");
 
@@ -2879,7 +2879,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"two-phase", b"n", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("two-phase-ca");
         let subject_key = signer.public_key();
@@ -2931,7 +2931,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::x509::extension::Extension;
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-bad", b"n", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-bad");
 
@@ -2960,7 +2960,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::x509::extension::Extension;
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-trailing", b"n", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-trailing");
 
@@ -4023,7 +4023,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::x509::extension::Extension;
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"bc-false", b"n", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("bc-false");
         let ext = Extension {
@@ -4084,7 +4084,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::x509::extension::Extension;
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-minimal", b"n", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-minimal");
         let with = |content: &[u8]| {

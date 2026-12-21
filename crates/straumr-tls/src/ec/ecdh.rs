@@ -40,8 +40,8 @@ mod tests {
     #[test]
     fn alice_bob_agree() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ecdh-agree", b"nonce", &[]);
-        let alice = crate::ec::BoxedEcdhPrivateKey::generate(CurveId::P256, &mut rng);
-        let bob = crate::ec::BoxedEcdhPrivateKey::generate(CurveId::P256, &mut rng);
+        let alice = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let bob = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
 
         let a_shared = alice.diffie_hellman(&bob.public_key()).unwrap();
         let b_shared = bob.diffie_hellman(&alice.public_key()).unwrap();
@@ -63,7 +63,7 @@ mod tests {
             *k.to_bytes()
         );
         let mut rng = HmacDrbg::<Sha256>::new(b"ecdh-to-bytes", b"n", &[]);
-        let k = crate::ec::BoxedEcdhPrivateKey::generate(CurveId::P256, &mut rng);
+        let k = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let back =
             crate::ec::BoxedEcdhPrivateKey::from_bytes(CurveId::P256, &k.to_bytes()).unwrap();
         assert_eq!(back.public_key().to_sec1(), k.public_key().to_sec1());

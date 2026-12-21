@@ -12,15 +12,18 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
                 .unwrap(),
         ),
         "ed" => SigningKey::Ed25519(Ed25519PrivateKey::generate(&mut OsRng)),
-        curve => SigningKey::Ecdsa(BoxedEcdsaPrivateKey::generate(
-            match curve {
-                "p256" => CurveId::P256,
-                "p384" => CurveId::P384,
-                "p521" => CurveId::P521,
-                _ => panic!(),
-            },
-            &mut OsRng,
-        )),
+        curve => SigningKey::Ecdsa(
+            BoxedEcdsaPrivateKey::try_generate(
+                match curve {
+                    "p256" => CurveId::P256,
+                    "p384" => CurveId::P384,
+                    "p521" => CurveId::P521,
+                    _ => panic!(),
+                },
+                &mut OsRng,
+            )
+            .unwrap(),
+        ),
     };
     let (signer, pem) = match &key {
         SigningKey::Rsa(k) if kind.starts_with("pss") => {

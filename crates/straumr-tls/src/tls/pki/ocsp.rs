@@ -395,7 +395,7 @@ mod tests {
         let p = pki();
         let policy = SignaturePolicy::modern();
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ocsp-responder", b"n", &[]);
-        let responder_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let responder_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let responder = Certificate::issue_with_extensions(
             &CertSigner::Rsa(&p.root_key),
             &DistinguishedName::common_name("Stapling Root"),
@@ -456,7 +456,7 @@ mod tests {
         let p = pki();
         let policy = SignaturePolicy::modern();
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ocsp-nocheck", b"n", &[]);
-        let responder_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let responder_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_name = DistinguishedName::common_name("Stapling Root");
         let responder = |serial: u64, nocheck: bool| {
             let mut exts = vec![

@@ -73,7 +73,7 @@ mod tests {
         // Validate before generating anything: a hostile share costs a curve
         // check, not a key generation.
         let peer = peer_point(curve, client_share)?;
-        let sk = BoxedEcdhPrivateKey::generate(curve, rng);
+        let sk = BoxedEcdhPrivateKey::try_generate(curve, rng).map_err(Error::Entropy)?;
         let mut shared = ecdh(&sk, &peer)?;
         let secret = Secret::new(&shared);
         wipe(&mut shared);
@@ -83,7 +83,7 @@ mod tests {
     #[test]
     fn p521_ecdhe_agrees() {
         let mut r = rng(b"p521");
-        let ec = BoxedEcdhPrivateKey::generate(CurveId::P521, &mut r);
+        let ec = BoxedEcdhPrivateKey::try_generate(CurveId::P521, &mut r).unwrap();
         let cshare = ec.public_key().to_sec1();
         assert_eq!(cshare.len(), 133);
         let (sshare, s_secret) = ecdhe_server(CurveId::P521, &mut r, &cshare).unwrap();
@@ -100,7 +100,7 @@ mod tests {
     fn rejects_bad_points() {
         let mut r = rng(b"bad-points");
         for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
-            let ec = BoxedEcdhPrivateKey::generate(curve, &mut r);
+            let ec = BoxedEcdhPrivateKey::try_generate(curve, &mut r).unwrap();
             let good = ec.public_key().to_sec1();
             let flen = curve.field_len();
 

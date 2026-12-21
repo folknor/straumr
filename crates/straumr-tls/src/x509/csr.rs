@@ -297,7 +297,7 @@ mod tests {
 
     fn ec_signer_key() -> BoxedEcdsaPrivateKey {
         let mut rng = HmacDrbg::<Sha256>::new(b"csr-test", b"nonce", &[]);
-        BoxedEcdsaPrivateKey::generate(crate::ec::CurveId::P256, &mut rng)
+        BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap()
     }
 
     #[test]
@@ -614,7 +614,8 @@ mod tests {
         .unwrap();
 
         let mut rng = HmacDrbg::<Sha256>::new(b"ca-key", b"nonce", &[]);
-        let ca_key = BoxedEcdsaPrivateKey::generate(crate::ec::CurveId::P384, &mut rng);
+        let ca_key =
+            BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P384, &mut rng).unwrap();
         let ca_signer = CertSigner::Ecdsa(&ca_key);
         let ca_name = DistinguishedName::common_name("Issuing CA");
         let validity = Validity::new(

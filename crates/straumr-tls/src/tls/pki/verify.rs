@@ -2571,9 +2571,9 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"crlsign-ku", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let int_signer = CertSigner::Ecdsa(&int_key);
 
@@ -2661,9 +2661,9 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"crlsign-ok", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let int_signer = CertSigner::Ecdsa(&int_key);
 
@@ -2744,9 +2744,9 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"crl-budget", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let junk_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let junk_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let junk_signer = CertSigner::Ecdsa(&junk_key);
 
@@ -3050,9 +3050,9 @@ mod tests {
         // root -> intermediate -> leaf, plus a leaf issued directly by the root.
         let build = |root_exts: &[Extension]| {
             let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"anchor-constraints", b"n", &[]);
-            let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-            let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-            let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+            let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+            let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+            let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
             let root_signer = CertSigner::Ecdsa(&root_key);
             let int_signer = CertSigner::Ecdsa(&int_key);
             let root_name = DistinguishedName::common_name("anchor-root");
@@ -3190,8 +3190,8 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"non-ca-anchor", b"n", &[]);
-        let pinned_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let other_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let pinned_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let other_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pinned_signer = CertSigner::Ecdsa(&pinned_key);
         let pinned_name = DistinguishedName::common_name("pinned.example");
         let pinned_pub = crate::x509::AnyPublicKey::Ecdsa(pinned_key.public_key());
@@ -3567,8 +3567,8 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"v3-no-bc-anchor", b"n", &[]);
-        let pinned_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let other_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let pinned_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let other_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pinned_signer = CertSigner::Ecdsa(&pinned_key);
         let pinned_name = DistinguishedName::common_name("pinned.example");
         let other_pub = crate::x509::AnyPublicKey::Ecdsa(other_key.public_key());
@@ -3745,9 +3745,9 @@ mod tests {
 
         let _ = GeneralName::Dns; // silence unused-import warning if no DNS SAN
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"nc-chain", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let int_signer = CertSigner::Ecdsa(&int_key);
 
@@ -4094,10 +4094,10 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"nc-propagate", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let sub1_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let sub2_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let sub1_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let sub2_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let sub1_signer = CertSigner::Ecdsa(&sub1_key);
         let sub2_signer = CertSigner::Ecdsa(&sub2_key);
@@ -4264,9 +4264,9 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"anchor-nc", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let int_signer = CertSigner::Ecdsa(&int_key);
 
@@ -4499,9 +4499,9 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"eku-chain", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let int_signer = CertSigner::Ecdsa(&int_key);
 
@@ -4649,9 +4649,9 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"distrust-root", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let int_signer = CertSigner::Ecdsa(&int_key);
         let root_name = DistinguishedName::common_name("distrust-root");
@@ -4797,7 +4797,8 @@ mod tests {
         let mut rng =
             crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"pss-rsae-chain", b"n", &[]);
         let leaf_key =
-            crate::ec::BoxedEcdsaPrivateKey::generate(crate::ec::CurveId::P256, &mut rng);
+            crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
+                .unwrap();
         let ca_name = DistinguishedName::common_name("rsae-root");
         let int_name = DistinguishedName::common_name("rsae-int");
         let leaf_name = DistinguishedName::common_name("rsae-leaf");
@@ -4875,7 +4876,8 @@ mod tests {
         let int_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
         let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"pss-ca-chain", b"n", &[]);
         let leaf_key =
-            crate::ec::BoxedEcdsaPrivateKey::generate(crate::ec::CurveId::P256, &mut rng);
+            crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
+                .unwrap();
         let ca_signer = CertSigner::RsaPss(&ca_key, PssHash::Sha256);
         let int_signer = CertSigner::RsaPss(&int_key, PssHash::Sha256);
         let ca_name = DistinguishedName::common_name("pss-root");
@@ -5041,9 +5043,9 @@ mod tests {
         };
 
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"nc-forms", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let int_signer = CertSigner::Ecdsa(&int_key);
         let root_name = DistinguishedName::common_name("nc-forms-root");
@@ -6013,10 +6015,10 @@ mod tests {
             },
         };
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"nc-self-issued", b"n", &[]);
-        let root_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let int2_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let leaf_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let int2_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_signer = CertSigner::Ecdsa(&root_key);
         let int_signer = CertSigner::Ecdsa(&int_key);
         let int2_signer = CertSigner::Ecdsa(&int2_key);

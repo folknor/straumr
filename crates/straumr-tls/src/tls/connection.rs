@@ -2702,7 +2702,7 @@ mod tests {
     /// server issues `NewSessionTicket` (enabling resumption).
     fn tls13_server_cfg(with_tickets: bool) -> Config {
         let mut rng = HmacDrbg::<Sha256>::new(b"tls13-conn-test", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let name = DistinguishedName::common_name("tls.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -3036,7 +3036,7 @@ mod tests {
     /// that add options of their own.
     fn tls13_server_builder() -> super::super::ConfigBuilder {
         let mut rng = HmacDrbg::<Sha256>::new(b"tls13-conn-test", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let name = DistinguishedName::common_name("tls.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -3139,7 +3139,7 @@ mod tests {
     /// `ServerTlsAuto` engine. P-256 ECDSA self-signed leaf for `tls.example`.
     fn auto_server_cfg() -> Config {
         let mut rng = HmacDrbg::<Sha256>::new(b"tls-auto-test", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let name = DistinguishedName::common_name("tls.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -4002,7 +4002,7 @@ mod tests {
     /// an RFC 7250 raw public key, plus the bare SPKI clients pin.
     fn rpk_auto_server_cfg() -> (Config, Vec<u8>) {
         let mut rng = HmacDrbg::<Sha256>::new(b"tls-auto-rpk", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let spki = crate::x509::AnyPublicKey::Ecdsa(key.public_key()).to_spki_der();
         let name = DistinguishedName::common_name("tls.example");
         let validity = Validity::new(
@@ -4288,7 +4288,7 @@ mod tests {
     /// A pinned TLS 1.2-only server `Config` (ECDSA P-256 leaf for `tls.example`).
     fn tls12_server_cfg() -> Config {
         let mut rng = HmacDrbg::<Sha256>::new(b"tls12-server-test", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let name = DistinguishedName::common_name("tls.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -4722,7 +4722,7 @@ mod tests {
     #[test]
     fn negotiated_cipher_suite_is_none_before_handshake() {
         let mut rng = HmacDrbg::<Sha256>::new(b"suite-none", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
@@ -4801,7 +4801,7 @@ mod tests {
         }
 
         let mut kg = HmacDrbg::<Sha256>::new(b"rng-inject-leaf", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut kg);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
         let name = DistinguishedName::common_name("rng.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -4873,7 +4873,7 @@ mod tests {
     /// single DNS SAN.
     fn ecdsa_identity(seed: &[u8], cn: &str) -> (BoxedEcdsaPrivateKey, Vec<u8>) {
         let mut kg = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut kg);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
         let name = DistinguishedName::common_name(cn);
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),

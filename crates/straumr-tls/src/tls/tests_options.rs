@@ -35,7 +35,7 @@ fn validity() -> Validity {
 /// A deterministic P-256 key.
 fn ecdsa_key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
     let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
-    BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng)
+    BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap()
 }
 
 /// A deterministic RSA key of `bits`.

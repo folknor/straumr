@@ -5527,7 +5527,8 @@ mod tests {
             let mut server =
                 ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"cmp-s", b"nonce", &[]));
             let mut crng = HmacDrbg::<Sha256>::new(b"cmp-c", b"nonce", &[]);
-            let full = BoxedEcdhPrivateKey::generate(curve, &mut crng)
+            let full = BoxedEcdhPrivateKey::try_generate(curve, &mut crng)
+                .unwrap()
                 .public_key()
                 .to_sec1();
             let flen = (full.len() - 1) / 2;

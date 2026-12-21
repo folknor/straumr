@@ -610,7 +610,7 @@ mod tests {
 
     fn make_test_log(seed: &[u8]) -> TestLog {
         let mut rng = HmacDrbg::<Sha256>::new(b"ct-log", seed, &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
         let log = CtLog::from_spki_der(&spki);
         TestLog { sk, log }

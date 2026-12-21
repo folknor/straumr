@@ -346,7 +346,7 @@ fn interop_node_https() {
     if !straumr_test_support::has_peer("node") {
         return;
     }
-    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),

@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn generated_key_roundtrip() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ecdsa-keygen", b"nonce", &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(CURVE, &mut rng);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CURVE, &mut rng).unwrap();
         let pk = sk.public_key();
 
         // SEC1 public-key round-trip (validates on-curve check too).
@@ -321,7 +321,7 @@ mod tests {
         use crate::hash::Digest;
         let mut rng = HmacDrbg::<Sha256>::new(b"ecdsa-vartime-diff", b"nonce", &[]);
         for i in 0..48u32 {
-            let sk = BoxedEcdsaPrivateKey::generate(CURVE, &mut rng);
+            let sk = BoxedEcdsaPrivateKey::try_generate(CURVE, &mut rng).unwrap();
             let pk = sk.public_key();
             let msg = [i as u8, (i >> 8) as u8, 0xA5, 0x5A];
             let digest = Sha256::digest(&msg);
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn signature_r_s_accessors_roundtrip() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ecdsa-rs", b"nonce", &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(CURVE, &mut rng);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CURVE, &mut rng).unwrap();
         let sig = sk.sign::<Sha256>(b"hello").unwrap();
 
         let r = sig.r_bytes();

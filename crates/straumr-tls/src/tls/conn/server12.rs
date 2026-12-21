@@ -3342,7 +3342,7 @@ mod tests {
         use crate::ec::BoxedEcdhPrivateKey;
         let mut rng = HmacDrbg::<Sha256>::new(b"s12-compressed", b"nonce", &[]);
         for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
-            let sk = BoxedEcdhPrivateKey::generate(curve, &mut rng);
+            let sk = BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
             let unc = sk.public_key().to_sec1();
             assert!(peer_uncompressed_point(curve, &unc).is_ok());
             let flen = curve.field_len();

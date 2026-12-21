@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn ecdsa_p256_sha256_verify_via_registry() {
         let mut rng = HmacDrbg::<Sha256>::new(b"reg-ec-p256", b"n", &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let spki = pk.to_spki_der();
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
@@ -469,15 +469,21 @@ mod tests {
     fn ec_curve_bits_reports_spki_curve() {
         let mut rng = HmacDrbg::<Sha256>::new(b"reg-ec-bits", b"n", &[]);
         let p256 = AnyPublicKey::Ecdsa(
-            BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng).public_key(),
+            BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng)
+                .unwrap()
+                .public_key(),
         )
         .to_spki_der();
         let p384 = AnyPublicKey::Ecdsa(
-            BoxedEcdsaPrivateKey::generate(CurveId::P384, &mut rng).public_key(),
+            BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut rng)
+                .unwrap()
+                .public_key(),
         )
         .to_spki_der();
         let p521 = AnyPublicKey::Ecdsa(
-            BoxedEcdsaPrivateKey::generate(CurveId::P521, &mut rng).public_key(),
+            BoxedEcdsaPrivateKey::try_generate(CurveId::P521, &mut rng)
+                .unwrap()
+                .public_key(),
         )
         .to_spki_der();
         let ed =
@@ -514,9 +520,12 @@ mod tests {
         let modern = SignaturePolicy::modern();
         let algo = find_by_id("ecdsa-with-sha256").unwrap();
         for &curve in CurveId::ALL {
-            let spki =
-                AnyPublicKey::Ecdsa(BoxedEcdsaPrivateKey::generate(curve, &mut rng).public_key())
-                    .to_spki_der();
+            let spki = AnyPublicKey::Ecdsa(
+                BoxedEcdsaPrivateKey::try_generate(curve, &mut rng)
+                    .unwrap()
+                    .public_key(),
+            )
+            .to_spki_der();
             let expected = curve_order_bits(curve) >= 256;
             assert_eq!(modern.permits(algo, &spki), expected, "{curve:?}");
             // The floor is the only thing standing in the way.
@@ -546,7 +555,7 @@ mod tests {
     #[test]
     fn ecdsa_p384_curve_mismatch_rejected() {
         let mut rng = HmacDrbg::<Sha256>::new(b"reg-ec-p256-2", b"n", &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let spki = pk.to_spki_der();
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
@@ -592,7 +601,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"reg-spki-junk", b"n", &[]);
         let null = [0x05u8, 0x00];
 
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
         for id in ["ecdsa-secp256r1-sha256", "ecdsa-with-sha256"] {
@@ -636,7 +645,7 @@ mod tests {
             assert!(algo.verify(&trailing, b"hi", sig).is_err(), "{id}");
         };
 
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
         check("ecdsa-secp256r1-sha256", &spki, &sig);

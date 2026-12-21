@@ -22,7 +22,7 @@ pub const LIMIT: Duration = Duration::from_secs(20);
 
 /// A server certificate for localhost and the policy that trusts only it.
 pub fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
-    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),

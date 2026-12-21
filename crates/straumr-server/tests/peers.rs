@@ -145,7 +145,7 @@ impl Stream for Tls {
 }
 #[test]
 fn tls_callback() {
-    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),

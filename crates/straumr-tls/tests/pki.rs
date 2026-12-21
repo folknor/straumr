@@ -19,7 +19,7 @@ fn now() -> Time {
     Time::utc(2027, 1, 1, 0, 0, 0)
 }
 fn key() -> BoxedEcdsaPrivateKey {
-    BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng)
+    BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
 }
 
 #[test]

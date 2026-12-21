@@ -159,14 +159,14 @@ fn drivers_tell_certificate_failures_apart() {
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2045, 1, 1, 0, 0, 0),
     );
-    let ca_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let ca_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let ca_name = DistinguishedName::common_name("test CA");
     let ca_signer = CertSigner::Ecdsa(&ca_key);
     let ca =
         Certificate::self_signed_general(&ca_signer, &ca_name, &validity, 1, true, &[]).unwrap();
     let mut ca_roots = RootCertStore::new();
     ca_roots.add_der(ca.to_der().to_vec()).unwrap();
-    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let signer = CertSigner::Ecdsa(&key);
     let localhost = DistinguishedName::common_name("localhost");
     let issued = Certificate::issue_general(

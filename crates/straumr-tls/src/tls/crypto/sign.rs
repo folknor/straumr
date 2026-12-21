@@ -584,9 +584,9 @@ mod tests {
 
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
-        let p256 = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        let p384 = BoxedEcdsaPrivateKey::generate(CurveId::P384, &mut rng);
-        let p521 = BoxedEcdsaPrivateKey::generate(CurveId::P521, &mut rng);
+        let p256 = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let p384 = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
+        let p521 = BoxedEcdsaPrivateKey::try_generate(CurveId::P521, &mut rng).unwrap();
         // TLS 1.2: `(sha256, ecdsa)` is a hash/signature pair, valid
         // under any curve the policy admits; TLS 1.3 pins the curve.
         {
@@ -896,7 +896,7 @@ mod tests {
         .to_der()
         .to_vec();
         let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"leaf-form-ec", b"nonce", &[]);
-        let ec = crate::ec::BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let ec = crate::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let ec_leaf = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&ec),
             &name,
@@ -1276,7 +1276,7 @@ mod tests {
         let policy = SignaturePolicy::modern();
         let msg = b"client_random || server_random || ServerECDHParams";
         let ed25519 = Ed25519PrivateKey::generate(&mut rng);
-        let p256 = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let p256 = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let k25519 = AnyPublicKey::Ed25519(ed25519.public_key());
         let kp256 = AnyPublicKey::Ecdsa(p256.public_key());
         let s25519 = ed25519.sign(msg).to_bytes().to_vec();

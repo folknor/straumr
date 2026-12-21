@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn dispatch_ecdsa() {
         let mut r = rng(b"any-ec");
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut r);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
         let der = sk.to_pkcs8_der();
         match AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new()).unwrap() {
             AnyPrivateKey::Ecdsa(k) => {
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn encrypted_roundtrip_and_password_errors() {
         let mut r = rng(b"any-enc");
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut r);
+        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
         let params = crate::kdf::pbes2::Pbes2Params {
             kdf: crate::kdf::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
             cipher: crate::kdf::pbes2::CipherChoice::Aes256Gcm,
