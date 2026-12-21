@@ -8,9 +8,9 @@ mod common;
 
 use common::{Ev, drive_server};
 use straumr_http_core::{
-    BodyPlan, ClientConn, ClientEvent, DateCache, HttpDate, HttpError, Limits, Method,
-    OutgoingBody, Progress, Request, Response, ResponseHeadRef, ServerConn, ServerEvent,
-    status_allows_body,
+    BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, HttpError,
+    Limits, Method, OutgoingBody, Persistence, Progress, Request, Response, ResponseHeadRef,
+    ServerConn, ServerEvent, status_allows_body,
 };
 
 fn at_request_end(conn: &mut ServerConn) {
@@ -30,9 +30,12 @@ fn test_server_set_keep_alive_false_before_respond_closes_after_it() {
     let _feed_result =
         conn.feed(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
-    assert!(conn.keep_alive());
+    assert!(conn.persistence().is_keep_alive());
     conn.set_keep_alive(false);
-    assert!(!conn.keep_alive());
+    assert_eq!(
+        conn.persistence(),
+        Persistence::CloseAfter(CloseReason::Disabled)
+    );
     let mut out = Vec::new();
     conn.respond(&Response::new(204), &mut out).unwrap();
     assert!(closes(&out));
@@ -77,7 +80,10 @@ fn test_server_set_keep_alive_applies_early_and_cannot_force_open() {
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     at_request_end(&mut conn);
     conn.set_keep_alive(true);
-    assert!(!conn.keep_alive());
+    assert_eq!(
+        conn.persistence(),
+        Persistence::CloseAfter(CloseReason::Connection)
+    );
     let mut out = Vec::new();
     conn.respond(&Response::new(204), &mut out).unwrap();
     assert!(closes(&out));
@@ -526,5 +532,50 @@ fn test_status_allows_body_table() {
             allows,
             "{status} {method:?}"
         );
+    }
+}
+
+#[test]
+fn both_engines_agree_on_handoff_and_leave_the_new_protocol_untouched() {
+    for (request, response, expected) in [
+        (
+            Request::get("/").upgrade("chat"),
+            Response::switching_protocols("chat"),
+            HandOff::Upgrade,
+        ),
+        (
+            Request::new("CONNECT", "a:443"),
+            Response::new(204),
+            HandOff::Tunnel,
+        ),
+        (
+            Request::new("CONNECT", "a:443"),
+            Response::new(299),
+            HandOff::Tunnel,
+        ),
+    ] {
+        let mut client = ClientConn::new();
+        let mut server = ServerConn::new();
+        let mut wire = Vec::new();
+        client
+            .send_request(&request.header("host", "a:443"), &mut wire)
+            .unwrap();
+        assert_eq!(server.feed(&wire), wire.len());
+        at_request_end(&mut server);
+        server.set_keep_alive(false);
+        wire.clear();
+        server.respond(&response, &mut wire).unwrap();
+        assert!(!closes(&wire));
+        assert_eq!(server.persistence(), Persistence::HandOff(expected));
+        assert!(matches!(server.poll(), Ok(ServerEvent::Upgraded)));
+        wire.extend_from_slice(b"next");
+        assert_eq!(client.feed(&wire), wire.len());
+        let ClientEvent::Response(head) = client.poll().unwrap() else {
+            panic!()
+        };
+        assert_eq!(head.persistence(), server.persistence());
+        assert!(!client.is_reusable());
+        assert!(matches!(client.poll(), Ok(ClientEvent::Upgraded)));
+        assert_eq!(client.remaining_input(), b"next");
     }
 }

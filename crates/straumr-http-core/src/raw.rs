@@ -726,7 +726,7 @@ mod tests {
         assert_eq!(view.host(), req.host());
         assert_eq!(view.version(), req.version());
         assert_eq!(view.framing(), req.framing());
-        assert_eq!(view.keep_alive(), req.keep_alive());
+        assert_eq!(view.persistence(), req.persistence());
         assert!(view.headers().eq(req.headers()));
         assert!(view.header_all("via").eq(req.header_all("via")));
         assert_eq!(alloc::format!("{owned:?}"), alloc::format!("{req:?}"));

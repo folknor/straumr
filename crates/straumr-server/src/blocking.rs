@@ -752,7 +752,7 @@ impl<'a> Driver<'a> {
             }
             self.remaining()?;
             self.send(stream, &mut conn, response)?;
-            if !conn.keep_alive()
+            if !conn.persistence().is_keep_alive()
                 || conn.is_upgraded()
                 || self.slot().is_some_and(|s| !s.transition(true))
             {

@@ -3,6 +3,7 @@
 use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
+    CloseReason, HandOff, Persistence, TargetForm,
     body::{Decoder, Encoder, Step, push_framing},
     buffer::Buffer,
     error::HttpError,
@@ -13,7 +14,7 @@ use crate::{
     message::{OutBody, check_trailers, push_last_chunk_with_trailers},
     method::Method,
     request::Request,
-    response::{Asked, ResponseHead, ResponseInfo, interpret_response},
+    response::{ResponseHead, ResponseInfo, interpret_response},
     scan::{find_byte, list_elements},
     server::Progress,
 };
@@ -340,6 +341,11 @@ enum ReqWrite {
 /// tunnel, and a response with neither `Content-Length` nor
 /// `Transfer-Encoding` runs until the server closes.
 ///
+/// Absolute-form targets and CONNECT identify a proxy hop. Only their
+/// responses honor the legacy Proxy-Connection close and keep-alive
+/// options. The high-level forward-proxy driver also requests close and
+/// retires the connection independently of these response fields.
+///
 /// # Examples
 ///
 /// ```
@@ -361,11 +367,10 @@ pub struct ClientConn {
     trailers: HeadScanner,
     decoder: Decoder,
     info: ResponseInfo,
-    asked: Asked,
+    current: Outstanding,
     upgrade_offer: UpgradeOffer,
     state: State,
     req: ReqWrite,
-    keep_alive: bool,
     /// Bytes of interim (1xx) heads seen for the current request. They
     /// count against the header budget so that a server cannot keep the
     /// client parsing forever without answering.
@@ -382,12 +387,9 @@ pub struct ClientConn {
     body_refused: bool,
     /// The request body was declared chunked (trailers allowed).
     req_chunked: bool,
-    /// The request being answered is idempotent (it may share the
-    /// connection with pipelined requests).
-    idempotent: bool,
     /// Requests sent after the one being answered, in order: a fixed ring,
     /// so pipelining allocates nothing after construction.
-    queue: [Queued; MAX_PIPELINE_DEPTH as usize],
+    queue: [Outstanding; MAX_PIPELINE_DEPTH as usize],
     queue_start: usize,
     queued: usize,
     /// The connection failed while a response was being read, so that
@@ -398,12 +400,33 @@ pub struct ClientConn {
     unfold: Unfold,
 }
 
-/// A pipelined request waiting for its response: what framing its response
-/// needs and whether it asked to close.
+/// Request facts kept until the corresponding response completes.
 #[derive(Clone, Copy, Debug)]
-struct Queued {
-    asked: Asked,
-    close: bool,
+struct Outstanding {
+    method: Method,
+    proxy: bool,
+    persistence: Persistence,
+}
+
+impl Outstanding {
+    const EMPTY: Self = Self {
+        method: Method::Get,
+        proxy: false,
+        persistence: Persistence::KeepAlive,
+    };
+
+    fn new(request: &Request) -> Self {
+        let form = TargetForm::validated(request.method_kind, request.target().as_bytes());
+        Self {
+            method: request.method_kind,
+            proxy: matches!(form, TargetForm::Absolute | TargetForm::Authority),
+            persistence: if request.close {
+                Persistence::CloseAfter(CloseReason::Connection)
+            } else {
+                Persistence::KeepAlive
+            },
+        }
+    }
 }
 
 /// Writes the request line, fields, framing, and (for a full body) the body;
@@ -440,14 +463,6 @@ fn write_request(request: &Request, out: &mut Vec<u8>) -> Result<ReqWrite, HttpE
         _ => Ok(ReqWrite::Streaming(encoder)),
     }
 }
-
-const NO_QUEUED: Queued = Queued {
-    asked: Asked {
-        head: false,
-        connect: false,
-    },
-    close: false,
-};
 
 impl Default for ClientConn {
     fn default() -> Self {
@@ -520,14 +535,10 @@ impl ClientConn {
             trailers: HeadScanner::new(),
             decoder: Decoder::new(),
             info: ResponseInfo::EMPTY,
-            asked: Asked {
-                head: false,
-                connect: false,
-            },
+            current: Outstanding::EMPTY,
             upgrade_offer: UpgradeOffer::default(),
             state: State::Idle,
             req: ReqWrite::Sent,
-            keep_alive: true,
             interim_bytes: 0,
             interim_count: 0,
             report_interim: false,
@@ -535,8 +546,7 @@ impl ClientConn {
             waiting_continue: false,
             body_refused: false,
             req_chunked: false,
-            idempotent: true,
-            queue: [NO_QUEUED; MAX_PIPELINE_DEPTH as usize],
+            queue: [Outstanding::EMPTY; MAX_PIPELINE_DEPTH as usize],
             queue_start: 0,
             queued: 0,
             response_failed: false,
@@ -694,15 +704,9 @@ impl ClientConn {
                  sent after ClientEvent::Continue",
             ));
         }
-        let method = request.method_kind;
         self.req = write_request(request, out)?;
-        self.asked = Asked {
-            head: method == Method::Head,
-            connect: method == Method::Connect,
-        };
+        self.current = Outstanding::new(request);
         self.upgrade_offer.set_from(request);
-        self.keep_alive = !request.close;
-        self.idempotent = method.is_idempotent();
         self.req_chunked = matches!(request.body, OutBody::Chunked);
         self.waiting_continue = request.expect_continue;
         self.body_refused = false;
@@ -746,13 +750,7 @@ impl ClientConn {
         let req = write_request(request, out)?;
         debug_assert_eq!(req, ReqWrite::Sent);
         let slot = (self.queue_start + self.queued) % self.queue.len();
-        self.queue[slot] = Queued {
-            asked: Asked {
-                head: method == Method::Head,
-                connect: false,
-            },
-            close: request.close,
-        };
+        self.queue[slot] = Outstanding::new(request);
         self.queued += 1;
         Ok(())
     }
@@ -762,10 +760,8 @@ impl ClientConn {
         let next = self.queue[self.queue_start];
         self.queue_start = (self.queue_start + 1) % self.queue.len();
         self.queued -= 1;
-        self.asked = next.asked;
-        self.keep_alive = !next.close;
+        self.current = next;
         self.upgrade_offer.clear();
-        self.idempotent = true;
         self.req_chunked = false;
         self.waiting_continue = false;
         self.body_refused = false;
@@ -778,10 +774,14 @@ impl ClientConn {
         self.state = State::Head;
     }
 
-    /// Whether any outstanding request asked to close the connection.
+    /// Whether this exchange or a queued request requires closure.
     fn closing(&self) -> bool {
-        !self.keep_alive
-            || (0..self.queued).any(|i| self.queue[(self.queue_start + i) % self.queue.len()].close)
+        !self.current.persistence.is_keep_alive()
+            || (0..self.queued).any(|i| {
+                !self.queue[(self.queue_start + i) % self.queue.len()]
+                    .persistence
+                    .is_keep_alive()
+            })
     }
 
     /// The number of requests sent whose response has not completed:
@@ -844,15 +844,13 @@ impl ClientConn {
             State::Closed | State::Upgraded => false,
             State::Head | State::Interim | State::Body | State::Complete => {
                 self.outstanding() < usize::from(self.limits.pipeline_depth())
-                    && self.idempotent
+                    && self.current.method.is_idempotent()
                     && self.req == ReqWrite::Sent
                     && !self.closing()
                     && self.upgrade_offer.is_empty()
-                    && !self.asked.connect
                     && !self.waiting_continue
                     && !self.body_refused
                     && !self.buf.is_eof()
-                    && (matches!(self.state, State::Head | State::Interim) || self.info.keep_alive)
             }
         }
     }
@@ -879,17 +877,15 @@ impl ClientConn {
         self.trailers.reset();
         self.decoder = Decoder::new();
         self.info = ResponseInfo::EMPTY;
-        self.asked = NO_QUEUED.asked;
+        self.current = Outstanding::EMPTY;
         self.upgrade_offer.clear();
         self.state = State::Idle;
         self.req = ReqWrite::Sent;
-        self.keep_alive = true;
         self.interim_bytes = 0;
         self.interim_count = 0;
         self.waiting_continue = false;
         self.body_refused = false;
         self.req_chunked = false;
-        self.idempotent = true;
         self.queue_start = 0;
         self.queued = 0;
         self.response_failed = false;
@@ -1133,28 +1129,24 @@ impl ClientConn {
                 self.scanner.start_line(),
                 &self.scanner.fields,
                 &self.limits,
-                self.asked,
+                self.current.method,
+                self.current.proxy,
             )
             .map_err(|e| self.fail(e))?;
             self.buf.consume(len);
             self.buf.extend_pin_to_pos();
             self.info = info;
             let status = info.status;
-            let switched = if status == 101 {
-                // RFC 9110 section 7.8: a 101 names the protocols it switches
-                // to, and only to ones the request offered.
-                let offered = info.upgrade_field
-                    && self
+            if let Persistence::HandOff(kind) = info.persistence {
+                // An upgrade must name at least one protocol, and every
+                // selected protocol must have been offered (RFC 9110 7.8).
+                if kind == HandOff::Upgrade
+                    && !self
                         .upgrade_offer
-                        .switches_to_offered(self.buf.from(start), &self.scanner.fields);
-                if !offered {
+                        .switches_to_offered(self.buf.from(start), &self.scanner.fields)
+                {
                     return Err(self.fail(HttpError::UnexpectedUpgrade));
                 }
-                true
-            } else {
-                self.asked.connect && (200..300).contains(&status)
-            };
-            if switched {
                 self.waiting_continue = false;
                 self.state = State::Upgraded;
             } else if (100..200).contains(&status) {
@@ -1181,6 +1173,11 @@ impl ClientConn {
                 self.next_head();
                 continue;
             } else {
+                // Apply the final head once. Neither peer can undo the
+                // other's close, even while the body is still arriving.
+                if self.current.persistence.is_keep_alive() {
+                    self.current.persistence = info.persistence;
+                }
                 if self.waiting_continue {
                     // RFC 9110 section 10.1.1: a final status instead of 100
                     // means the server does not want the body. A promised
@@ -1212,7 +1209,7 @@ impl ClientConn {
     }
 
     fn reusable(&self) -> bool {
-        self.keep_alive && self.info.keep_alive && self.req == ReqWrite::Sent && !self.body_refused
+        self.current.persistence.is_keep_alive() && self.req == ReqWrite::Sent && !self.body_refused
     }
 
     /// The response ended, the connection stays open, and nothing else is

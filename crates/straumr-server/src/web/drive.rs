@@ -810,7 +810,7 @@ pub(crate) async fn drive(
         if let Some(state) = state {
             return Ok(Some((c.remaining_input().to_vec(), state)));
         }
-        if !c.keep_alive() || w.stopping() {
+        if !c.persistence().is_keep_alive() || w.stopping() {
             w.close(unread).await?;
             return Ok(None);
         }

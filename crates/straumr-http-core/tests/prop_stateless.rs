@@ -131,7 +131,7 @@ fn small_limits() -> impl Strategy<Value = Limits> {
 fn request_facts(r: &RequestHead<'_>) -> String {
     let raw = r.raw();
     format!(
-        "{} {} {:?} {:?} {:?} {:?} {:?} {} {} {} {} {:?} {:?} {:?} {:?}",
+        "{} {} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?}",
         r.method_str(),
         r.target(),
         r.target_form(),
@@ -139,7 +139,7 @@ fn request_facts(r: &RequestHead<'_>) -> String {
         r.framing(),
         r.content_length(),
         r.host(),
-        r.keep_alive(),
+        r.persistence(),
         r.is_upgrade(),
         r.expects_continue(),
         r.has_unknown_expectation(),
@@ -153,13 +153,13 @@ fn request_facts(r: &RequestHead<'_>) -> String {
 fn response_facts(r: &ResponseHead<'_>) -> String {
     let raw = r.raw();
     format!(
-        "{} {} {:?} {:?} {:?} {} {:?} {:?} {:?} {:?}",
+        "{} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         r.status(),
         r.reason(),
         r.version(),
         r.framing(),
         r.content_length(),
-        r.keep_alive(),
+        r.persistence(),
         r.headers().collect::<Vec<_>>(),
         raw.bytes(),
         raw.fields(),

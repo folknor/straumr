@@ -5,8 +5,8 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, HttpError, Limits, Progress, Request, Response,
-    ServerConn, ServerEvent,
+    BodyFraming, ClientConn, ClientEvent, CloseReason, HttpError, Limits, Persistence, Progress,
+    Request, Response, ServerConn, ServerEvent,
 };
 
 fn get(path: &str) -> Request {
@@ -241,7 +241,7 @@ fn test_server_reset_reuses_the_object_for_a_new_socket() {
     conn.set_keep_alive(false);
     conn.reset();
     assert_eq!(conn.progress(), Progress::Idle);
-    assert!(conn.keep_alive());
+    assert!(conn.persistence().is_keep_alive());
     assert_eq!(conn.requests_served(), 0);
     let _feed_result = conn.feed(b"GET /fresh HTTP/1.1\r\nHost: a\r\n\r\n");
     let ServerEvent::Request(r) = conn.poll().unwrap() else {
@@ -456,7 +456,9 @@ fn test_no_pipelining_after_a_response_that_closes() {
         // Before the head arrives, pipelining is allowed.
         assert!(conn.can_send());
         let _feed_result = conn.feed(response);
-        assert!(matches!(conn.poll(), Ok(ClientEvent::Response(r)) if !r.keep_alive()));
+        assert!(
+            matches!(conn.poll(), Ok(ClientEvent::Response(r)) if !r.persistence().is_keep_alive())
+        );
         assert!(matches!(conn.poll(), Ok(ClientEvent::Body(_))));
         assert!(!conn.can_send(), "{response:?}");
         let before = out.len();
@@ -585,4 +587,67 @@ fn test_reuse_queries_agree_with_send_request_at_response_end() {
         conn.send_request(&get("/"), &mut Vec::new()),
         Err(HttpError::UnexpectedData)
     );
+}
+
+#[test]
+fn proxy_connection_is_scoped_to_the_request_being_answered() {
+    let mut conn = ClientConn::with_limits(Limits::new().try_with_pipeline_depth(3).unwrap());
+    let mut out = Vec::new();
+    conn.send_request(&get("/direct"), &mut out).unwrap();
+    conn.send_request(&get("http://a/proxy"), &mut out).unwrap();
+    let response = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nProxy-Connection: keep-alive\r\nProxy-Connection: other, ClOsE\r\nContent-Length: 0\r\n\r\n";
+    for expected in [
+        Persistence::KeepAlive,
+        Persistence::CloseAfter(CloseReason::ProxyConnection),
+    ] {
+        assert_eq!(conn.feed(response), response.len());
+        let ClientEvent::Response(head) = conn.poll().unwrap() else {
+            panic!()
+        };
+        assert_eq!(head.persistence(), expected);
+        assert_eq!(conn.can_send(), expected.is_keep_alive());
+        assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+    }
+    assert!(!conn.is_reusable());
+    assert!(!conn.can_send());
+    let before = out.len();
+    assert!(conn.send_request(&get("/later"), &mut out).is_err());
+    assert_eq!(out.len(), before);
+    assert!(matches!(conn.poll(), Ok(ClientEvent::Closed)));
+}
+
+#[test]
+fn proxy_keep_alive_cannot_override_close_or_a_close_delimited_body() {
+    for (target, fields, expected) in [
+        (
+            "/",
+            "Content-Length: 0\r\n",
+            Persistence::CloseAfter(CloseReason::Http10),
+        ),
+        ("http://a/", "Content-Length: 0\r\n", Persistence::KeepAlive),
+        (
+            "http://a/",
+            "Connection: close\r\nContent-Length: 0\r\n",
+            Persistence::CloseAfter(CloseReason::Connection),
+        ),
+        (
+            "http://a/",
+            "",
+            Persistence::CloseAfter(CloseReason::UntilClose),
+        ),
+    ] {
+        let mut conn = ClientConn::new();
+        conn.send_request(&get(target), &mut Vec::new()).unwrap();
+        let wire = format!("HTTP/1.0 200 OK\r\nProxy-Connection: Keep-Alive\r\n{fields}\r\n");
+        assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+        let ClientEvent::Response(head) = conn.poll().unwrap() else {
+            panic!()
+        };
+        assert_eq!(head.persistence(), expected);
+        if head.framing() == BodyFraming::UntilClose {
+            conn.feed_eof();
+        }
+        assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+        assert_eq!(conn.is_reusable(), expected.is_keep_alive());
+    }
 }

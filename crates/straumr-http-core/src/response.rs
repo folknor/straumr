@@ -4,6 +4,7 @@
 use core::fmt;
 
 use crate::{
+    Persistence,
     error::HttpError,
     forward::{HopByHop, end_to_end},
     head::{
@@ -15,6 +16,7 @@ use crate::{
     method::Method,
     raw::{Parsed, RawHead, head_len},
     scan::is_reason,
+    status::{HandOff, ResponseKind, response_kind},
 };
 
 /// Everything learned from a response head.
@@ -26,8 +28,7 @@ pub(crate) struct ResponseInfo {
     pub(crate) version: Version,
     pub(crate) framing: BodyFraming,
     content_length: Option<u64>,
-    pub(crate) keep_alive: bool,
-    pub(crate) upgrade_field: bool,
+    pub(crate) persistence: Persistence,
 }
 
 impl ResponseInfo {
@@ -38,30 +39,8 @@ impl ResponseInfo {
         version: Version::Http11,
         framing: BodyFraming::None,
         content_length: None,
-        keep_alive: false,
-        upgrade_field: false,
+        persistence: Persistence::KeepAlive,
     };
-}
-
-/// What the request asked for, which decides how its response is framed
-/// (RFC 9112 section 6.3): a response to `HEAD` has no body whatever its
-/// fields say, and a 2xx to `CONNECT` turns the connection into a tunnel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct Asked {
-    /// The request was `HEAD`.
-    pub(crate) head: bool,
-    /// The request was `CONNECT`.
-    pub(crate) connect: bool,
-}
-
-impl Asked {
-    /// The facts of a request with `method`.
-    pub(crate) fn from_method(method: Method) -> Self {
-        Self {
-            head: method == Method::Head,
-            connect: method == Method::Connect,
-        }
-    }
 }
 
 pub(crate) fn interpret_response(
@@ -69,7 +48,8 @@ pub(crate) fn interpret_response(
     start: Span,
     fields: &[Field],
     limits: &Limits,
-    asked: Asked,
+    method: Method,
+    proxy_connection: bool,
 ) -> Result<ResponseInfo, HttpError> {
     let line = start.get(head);
     let base = start.start as usize;
@@ -97,7 +77,7 @@ pub(crate) fn interpret_response(
         return Err(HttpError::InvalidStartLine);
     }
 
-    let tunnel = asked.connect && (200..300).contains(&status);
+    let kind = response_kind(method, status);
     // RFC 9110 section 9.3.6 ignores both framing fields on a successful CONNECT.
     // RFC 9110 section 5.6.1.2 permits a bounded number of empty list elements.
     let facts = scan_fields(
@@ -105,12 +85,11 @@ pub(crate) fn interpret_response(
         fields,
         FieldScanPolicy {
             max_empty_transfer_codings: 16,
-            ignore_framing: tunnel,
+            ignore_framing: kind == ResponseKind::HandOff(HandOff::Tunnel),
+            proxy_connection,
         },
     )?;
-    let bodiless =
-        asked.head || (100..200).contains(&status) || status == 204 || status == 304 || tunnel;
-    let framing = if bodiless {
+    let framing = if kind != ResponseKind::Body {
         BodyFraming::None
     } else {
         match transfer_framing(&facts, version)? {
@@ -123,11 +102,10 @@ pub(crate) fn interpret_response(
             },
         }
     };
-    let keep_alive = framing != BodyFraming::UntilClose
-        && match version {
-            Version::Http11 => !facts.close,
-            Version::Http10 => facts.keep_alive && !facts.close,
-        };
+    let persistence = match kind {
+        ResponseKind::HandOff(kind) => Persistence::HandOff(kind),
+        _ => facts.persistence(version, framing),
+    };
     Ok(ResponseInfo {
         status,
         start_line: start,
@@ -135,8 +113,7 @@ pub(crate) fn interpret_response(
         version,
         framing,
         content_length: facts.content_length,
-        keep_alive,
-        upgrade_field: facts.upgrade_field,
+        persistence,
     })
 }
 /// A parsed response head, borrowed from the client connection's buffer.
@@ -372,7 +349,10 @@ impl<'a> ResponseHead<'a> {
         self.info.framing
     }
 
-    /// Whether the connection can carry another request after this response.
+    /// What this response permits after its body. The request and the
+    /// connection state can still prevent reuse. For a 101, read the
+    /// selected protocols with `header_list("upgrade")`. The stateless
+    /// parser cannot check them against the offer.
     ///
     /// # Examples
     ///
@@ -382,11 +362,11 @@ impl<'a> ResponseHead<'a> {
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert!(resp.keep_alive());
+    /// assert!(resp.persistence().is_keep_alive());
     /// ```
     #[must_use]
-    pub fn keep_alive(&self) -> bool {
-        self.info.keep_alive
+    pub fn persistence(&self) -> Persistence {
+        self.info.persistence
     }
 }
 
@@ -491,8 +471,9 @@ impl fmt::Debug for ParsedResponse<'_> {
 /// Parses one response head from the start of `input` with the rules of
 /// [`ClientConn`](crate::ClientConn), framed by the method of the request
 /// it answers (a response to `HEAD` has no body; a 2xx to `CONNECT` is a
-/// tunnel; any other method frames by the fields). Interim (1xx) heads are returned like any other; check
-/// [`ResponseHead::is_informational`] and parse the next head after `len`.
+/// tunnel). For an informational head parse the next head after `len`,
+/// except when [`ResponseHead::persistence`] indicates a protocol switch.
+/// Only CONNECT implies a proxy here, since no target is provided.
 /// No [`ClientLeniency`](crate::ClientLeniency) applies, so obsolete line
 /// folding is always [`HttpError::ObsFold`]. Allocates nothing.
 ///
@@ -533,8 +514,14 @@ pub fn parse_response_head<'a>(
     let slots: &'a [FieldSpan] = slots;
     let fields = slots.get(..count).unwrap_or(&[]);
     let bytes = input.get(..len).unwrap_or(input);
-    let asked = Asked::from_method(request_method);
-    let info = interpret_response(bytes, lines.start_line(), fields, limits, asked)?;
+    let info = interpret_response(
+        bytes,
+        lines.start_line(),
+        fields,
+        limits,
+        request_method,
+        request_method == Method::Connect,
+    )?;
     Ok(Parsed::Complete {
         head: ParsedResponse {
             bytes,
@@ -565,10 +552,8 @@ mod tests {
             lines.start_line(),
             &fields,
             &Limits::new(),
-            Asked {
-                head: false,
-                connect: false,
-            },
+            Method::Get,
+            false,
         )
     }
 

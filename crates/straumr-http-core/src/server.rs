@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::{
+    CloseReason, Persistence,
     body::{Decoder, Encoder, Step, push_framing},
     buffer::Buffer,
     date::HttpDate,
@@ -18,7 +19,7 @@ use crate::{
     },
     method::Method,
     preface::is_h2_preface,
-    status::write_status_line,
+    status::{HandOff, ResponseKind, response_kind, write_status_line},
     write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef},
 };
 
@@ -250,7 +251,7 @@ pub struct ServerConn {
     info: RequestInfo,
     state: ReqState,
     resp: RespState,
-    keep_alive: bool,
+    persistence: Persistence,
     /// Cleared by `set_keep_alive(false)`: every later response closes.
     allow_keep_alive: bool,
     continue_sent: bool,
@@ -278,23 +279,6 @@ impl core::fmt::Debug for ServerConn {
             .field("limits", &self.limits)
             .finish()
     }
-}
-
-/// Whether a response with `status` to a request with `method` hands the
-/// connection to another protocol: a `101`, or a 2xx to `CONNECT`.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::{Method, is_tunnel};
-///
-/// assert!(is_tunnel(Method::Get, 101));
-/// assert!(is_tunnel(Method::Connect, 200));
-/// assert!(!is_tunnel(Method::Get, 200));
-/// ```
-#[must_use]
-pub fn is_tunnel(method: Method, status: u16) -> bool {
-    status == 101 || (method == Method::Connect && (200..300).contains(&status))
 }
 
 impl ServerConn {
@@ -374,7 +358,7 @@ impl ServerConn {
             info: RequestInfo::EMPTY,
             state: ReqState::Head,
             resp: RespState::Idle,
-            keep_alive: false,
+            persistence: Persistence::KeepAlive,
             allow_keep_alive: true,
             continue_sent: false,
             body_seen: false,
@@ -510,7 +494,7 @@ impl ServerConn {
                     if self.resp != RespState::Sent {
                         return Ok(ServerEvent::AwaitingResponse);
                     }
-                    if !self.keep_alive {
+                    if !self.persistence().is_keep_alive() {
                         self.state = ReqState::Closed;
                         return Ok(ServerEvent::Closed);
                     }
@@ -555,6 +539,7 @@ impl ServerConn {
             Scan::Partial if self.buf.is_eof() => {
                 if self.buf.from(start).is_empty() {
                     self.state = ReqState::Closed;
+                    self.persistence = Persistence::CloseAfter(CloseReason::Eof);
                     return Ok(ServerEvent::Closed);
                 }
                 return Err(self.fail(HttpError::UnexpectedEof));
@@ -572,7 +557,7 @@ impl ServerConn {
         self.buf.consume(len);
         self.buf.extend_pin_to_pos();
         self.info = info;
-        self.keep_alive = info.keep_alive;
+        self.persistence = info.persistence;
         self.decoder.start(info.framing);
         self.state = ReqState::Body;
         Ok(ServerEvent::Request(self.view()))
@@ -620,7 +605,7 @@ impl ServerConn {
 
     fn fail(&mut self, e: HttpError) -> HttpError {
         self.state = ReqState::Failed;
-        self.keep_alive = false;
+        self.persistence = Persistence::CloseAfter(CloseReason::Failed);
         e
     }
 
@@ -936,14 +921,13 @@ impl ServerConn {
     pub fn set_keep_alive(&mut self, keep: bool) {
         self.allow_keep_alive = keep;
         if !keep && self.resp != RespState::Idle {
-            self.keep_alive = false;
+            self.persistence = self.persistence.restrict(CloseReason::Disabled);
         }
     }
 
-    /// Whether the connection can stay open after the current exchange, as
-    /// far as is known now: keep-alive is allowed (see
-    /// [`set_keep_alive`](Self::set_keep_alive)) and neither the request,
-    /// the response, nor an error requires a close.
+    /// The current exchange's disposition, including local restrictions
+    /// from [`set_keep_alive`](Self::set_keep_alive). The request sets the
+    /// initial policy. An error or the response may still change it.
     ///
     /// # Examples
     ///
@@ -951,19 +935,18 @@ impl ServerConn {
     /// use straumr_http_core::{ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
-    /// assert!(conn.keep_alive());
+    /// assert!(conn.persistence().is_keep_alive());
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     /// assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
-    /// assert!(!conn.keep_alive());
+    /// assert!(!conn.persistence().is_keep_alive());
     /// ```
     #[must_use]
-    pub fn keep_alive(&self) -> bool {
-        self.allow_keep_alive
-            && match self.state {
-                ReqState::Head => true,
-                ReqState::Body | ReqState::Complete => self.keep_alive,
-                ReqState::Upgraded | ReqState::Failed | ReqState::Closed => false,
-            }
+    pub fn persistence(&self) -> Persistence {
+        if self.allow_keep_alive {
+            self.persistence
+        } else {
+            self.persistence.restrict(CloseReason::Disabled)
+        }
     }
 
     /// The number of responses completed on this connection (when the head
@@ -1024,7 +1007,7 @@ impl ServerConn {
             // the connection (`poll`); a read one (or none) is the same as
             // `Complete`.
             ReqState::Body if self.resp == RespState::Sent => {
-                if self.decoder.is_read() && self.keep_alive {
+                if self.decoder.is_read() && self.persistence().is_keep_alive() {
                     Progress::Idle
                 } else {
                     Progress::Closed
@@ -1033,7 +1016,7 @@ impl ServerConn {
             ReqState::Body if !self.decoder.is_read() => Progress::Body,
             ReqState::Body => Progress::AwaitingResponse,
             ReqState::Complete if self.resp != RespState::Sent => Progress::AwaitingResponse,
-            ReqState::Complete if self.keep_alive => Progress::Idle,
+            ReqState::Complete if self.persistence().is_keep_alive() => Progress::Idle,
             ReqState::Complete => Progress::Closed,
             // One error response is still expected.
             ReqState::Failed if self.resp == RespState::Idle => Progress::AwaitingResponse,
@@ -1100,7 +1083,7 @@ impl ServerConn {
         self.info = RequestInfo::EMPTY;
         self.state = ReqState::Head;
         self.resp = RespState::Idle;
-        self.keep_alive = false;
+        self.persistence = Persistence::KeepAlive;
         self.allow_keep_alive = true;
         self.continue_sent = false;
         self.body_seen = false;
@@ -1282,15 +1265,16 @@ impl ServerConn {
         } else {
             self.info.version
         };
-        let bodiless = (100..200).contains(&status) || status == 204 || status == 304;
-        let tunnel = is_tunnel(method, status);
-        if (bodiless || tunnel) && !matches!(body, OutgoingBody::Empty | OutgoingBody::Full(0)) {
+        let kind = response_kind(method, status);
+        let send_framing = matches!(kind, ResponseKind::Body | ResponseKind::Head);
+        if !send_framing && !matches!(body, OutgoingBody::Empty | OutgoingBody::Full(0)) {
             return Err(HttpError::BodyNotAllowed);
         }
-        if tunnel {
+        let mut persistence = if let ResponseKind::HandOff(transition) = kind {
             let complete_upgrade =
                 self.body_read() && (self.info.upgrade || method == Method::Connect);
-            if !complete_upgrade || (status == 101 && upgrade.is_none()) || failed {
+            if !complete_upgrade || (transition == HandOff::Upgrade && upgrade.is_none()) || failed
+            {
                 return Err(HttpError::InvalidState(
                     "101 (or 2xx to CONNECT) must answer a complete upgrade request; \
                      build it with Response::switching_protocols",
@@ -1298,24 +1282,24 @@ impl ServerConn {
             }
             // RFC 9110 section 7.8: never switch to a protocol the client
             // did not offer.
-            if status == 101 && !upgrade.is_some_and(|p| self.view().offers(p)) {
+            if transition == HandOff::Upgrade && !upgrade.is_some_and(|p| self.view().offers(p)) {
                 return Err(HttpError::UpgradeNotOffered);
             }
-        }
-
-        let mut close = failed
-            || spec.close()
-            || !self.keep_alive
-            || !self.allow_keep_alive
-            || !self.body_read();
-        let head_only = !crate::status_allows_body(status, method);
+            Persistence::HandOff(transition)
+        } else if spec.close() {
+            self.persistence().restrict(CloseReason::Connection)
+        } else if !self.body_read() {
+            self.persistence().restrict(CloseReason::UnreadBody)
+        } else {
+            self.persistence()
+        };
         let (encoder, declared) = match body {
             OutgoingBody::Empty => (Encoder::Length { remaining: 0 }, Some(0)),
             OutgoingBody::Full(n) | OutgoingBody::Length(n) => {
                 (Encoder::Length { remaining: n }, Some(n))
             }
             OutgoingBody::Chunked if version == Version::Http10 => {
-                close = true;
+                persistence = persistence.restrict(CloseReason::UntilClose);
                 (Encoder::CloseDelimited, None)
             }
             OutgoingBody::Chunked => (Encoder::Chunked, None),
@@ -1327,7 +1311,7 @@ impl ServerConn {
         // a body producer for it, and body calls after it are refused like
         // after any finished response.
         let plan = match body {
-            _ if head_only => BodyPlan::None,
+            _ if kind != ResponseKind::Body => BodyPlan::None,
             OutgoingBody::Empty | OutgoingBody::Full(0) => BodyPlan::None,
             OutgoingBody::Full(_) => BodyPlan::Raw,
             OutgoingBody::Length(_) | OutgoingBody::Chunked => {
@@ -1336,15 +1320,15 @@ impl ServerConn {
         };
 
         write_status_line(out, status);
-        if !(bodiless || tunnel) {
+        if send_framing {
             push_framing(out, encoder, declared);
         }
-        if tunnel {
-            close = false;
-        } else if close {
-            out.put(b"connection: close\r\n");
-        } else if version == Version::Http10 {
-            out.put(b"connection: keep-alive\r\n");
+        match persistence {
+            Persistence::CloseAfter(_) => out.put(b"connection: close\r\n"),
+            Persistence::KeepAlive if version == Version::Http10 => {
+                out.put(b"connection: keep-alive\r\n");
+            }
+            _ => {}
         }
         if let Some(date) = date.filter(|_| !has_date) {
             out.put(b"date: ");
@@ -1354,14 +1338,14 @@ impl ServerConn {
         spec.write_fields(out);
         out.put(b"\r\n");
 
-        self.keep_alive = !close;
+        self.persistence = persistence;
         if let BodyPlan::Stream(token) = plan {
             self.resp = RespState::Streaming(token, encoder);
         } else {
             self.resp = RespState::Sent;
             self.requests_served += 1;
         }
-        if tunnel {
+        if persistence.hand_off().is_some() {
             self.state = ReqState::Upgraded;
         } else if failed {
             self.state = ReqState::Closed;
@@ -1563,9 +1547,6 @@ impl ServerConn {
                 check_trailers(trailers)?;
                 encoder.finish(out)?;
             }
-        }
-        if *encoder == Encoder::CloseDelimited {
-            self.keep_alive = false;
         }
         self.resp = RespState::Sent;
         self.requests_served += 1;

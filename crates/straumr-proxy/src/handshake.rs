@@ -16,7 +16,7 @@ use std::{
 };
 use straumr_http::h1::{
     BodyFraming, ChunkStep, ChunkedDecoder, FieldSpan, Limits as HttpLimits, Method, Parsed,
-    ResponseHead, Version, parse_response_head,
+    ResponseHead, parse_response_head, status::HandOff,
 };
 use url::Host;
 
@@ -392,13 +392,13 @@ impl Handshake {
         let response = head.view();
         let fields = Fields(response);
         let status = response.status();
-        match status {
-            101 => Err(Error::Protocol(crate::ProxyViolation::Http(
+        match (response.persistence().hand_off(), status) {
+            (Some(HandOff::Upgrade), _) => Err(Error::Protocol(crate::ProxyViolation::Http(
                 crate::HttpViolation::UnaskedUpgrade,
             ))),
             // Interim. The total bounds how many there can be.
-            100..=199 => Ok(()),
-            200..=299 => {
+            (None, 100..=199) => Ok(()),
+            (Some(HandOff::Tunnel), _) => {
                 if let Some((scheme, mut exchange)) = self.exchange.take()
                     && let Some(Some(token)) = challenge(&fields, scheme)
                 {
@@ -411,8 +411,8 @@ impl Handshake {
                 self.state = State::Open;
                 Ok(())
             }
-            407 => self.challenged(&fields),
-            status => Err(Error::Refused { status }),
+            (None, 407) => self.challenged(&fields),
+            (None, status) => Err(Error::Refused { status }),
         }
     }
 
@@ -754,19 +754,9 @@ impl<'a> Fields<'a> {
                 })
         })
     }
-    /// How to read past a 407 while honoring the legacy Proxy-Connection field.
+    /// How to read past a 407 when the proxy permits another request.
     fn framing(&self) -> Option<State> {
-        let has = |name, token: &[u8]| {
-            self.all(name).any(|v| {
-                v.split(|b| *b == b',')
-                    .any(|t| straumr_http::h1::grammar::trim_ows(t).eq_ignore_ascii_case(token))
-            })
-        };
-        let kept = has("connection", b"keep-alive") || has("proxy-connection", b"keep-alive");
-        if has("connection", b"close")
-            || has("proxy-connection", b"close")
-            || self.0.version() == Version::Http10 && !kept
-        {
+        if !self.0.persistence().is_keep_alive() {
             return None;
         }
         match self.0.framing() {

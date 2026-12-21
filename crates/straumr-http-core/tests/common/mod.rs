@@ -121,7 +121,7 @@ pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev
                         .map(|(n, v)| (n.to_string(), v.to_vec()))
                         .collect(),
                     framing: r.framing(),
-                    keep_alive: r.keep_alive(),
+                    keep_alive: r.persistence().is_keep_alive(),
                     upgrade: r.is_upgrade(),
                 });
             }

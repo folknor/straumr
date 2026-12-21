@@ -413,8 +413,26 @@ fn a_login_over_one_connection() {
     assert!(!sent.contains("Basic"), "the password was sent for nothing");
 }
 #[test]
+fn proxy_login_reuses_only_for_real_connection_options() {
+    for fields in [
+        "HTTP/1.0 407 No\r\nProxy-Connection: x, Keep-Alive",
+        "HTTP/1.1 407 No\r\nProxy-Connection: \"x, close, y\"",
+        "HTTP/1.1 407 No\r\nConnection: \"x, close, y\"",
+    ] {
+        let (mut handshake, _) = ntlm("http://p");
+        let mut io = Script::new(format!(
+            "{fields}\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n{CHALLENGE}HTTP/1.1 299 OK\r\nProxy-Connection: close\r\n\r\ntunnel"
+        ));
+        assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+        assert_eq!(io.rest(), b"tunnel");
+    }
+}
+
+#[test]
 fn a_first_challenge_may_close_the_connection() {
     for head in [
+        "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nConnection: keep-alive\r\nProxy-Connection: x, CLOSE\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.0 407 No\r\nProxy-Authenticate: NTLM\r\nProxy-Connection: \"x, keep-alive, y\"\r\nContent-Length: 0\r\n\r\n",
         "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nConnection: close\r\nContent-Length: 9\r\n\r\n",
         "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\n\r\n",
         "HTTP/1.0 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n",

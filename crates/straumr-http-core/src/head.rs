@@ -20,6 +20,7 @@ use crate::{
         ListSplit, check_field_value, find_byte, is_host_value, is_ows, is_target_chars, is_tchar,
         is_token, list_elements, parse_decimal, printable_run, transfer_codings, trim_ows,
     },
+    status::HandOff,
 };
 
 /// A byte range of a message head: `start..end`, as offsets into
@@ -721,6 +722,18 @@ pub enum TargetForm {
     Asterisk,
 }
 
+impl TargetForm {
+    /// Classifies a target that has already passed `check_target`.
+    pub(crate) fn validated(method: Method, target: &[u8]) -> Self {
+        match target.first() {
+            Some(b'/') => Self::Origin,
+            Some(b'*') => Self::Asterisk,
+            _ if method == Method::Connect => Self::Authority,
+            _ => Self::Absolute,
+        }
+    }
+}
+
 /// The `h2c` upgrade token, which is never treated as an upgrade offer
 /// (RFC 9113 section 3.1 deprecates it; forwarded blindly by a proxy, it is
 /// the h2c smuggling attack).
@@ -764,6 +777,65 @@ pub(crate) fn parse_version(v: &[u8]) -> Result<Version, HttpError> {
     }
 }
 
+/// What happens to the connection once the message is complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Persistence {
+    /// Another HTTP request may follow.
+    KeepAlive,
+    /// Close after the message.
+    CloseAfter(CloseReason),
+    /// The next bytes belong to a different protocol.
+    HandOff(HandOff),
+}
+
+/// Why another HTTP request cannot follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloseReason {
+    /// A Connection field explicitly requested closure.
+    Connection,
+    /// A legacy Proxy-Connection field requested closure.
+    ProxyConnection,
+    /// HTTP/1.0 without an explicit keep-alive.
+    Http10,
+    /// The end of the connection delimits the body.
+    UntilClose,
+    /// The local driver disabled reuse.
+    Disabled,
+    /// The server answered before reading the entire request.
+    UnreadBody,
+    /// The connection failed parsing a message.
+    Failed,
+    /// The peer closed the connection between requests.
+    Eof,
+}
+
+impl Persistence {
+    /// Whether this message allows another HTTP exchange.
+    #[must_use]
+    pub const fn is_keep_alive(self) -> bool {
+        matches!(self, Self::KeepAlive)
+    }
+
+    /// The protocol transition, if this response leaves HTTP/1.
+    #[must_use]
+    pub const fn hand_off(self) -> Option<HandOff> {
+        match self {
+            Self::HandOff(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// A local restriction can prevent reuse, never restore it or undo
+    /// a protocol switch.
+    pub(crate) fn restrict(self, reason: CloseReason) -> Self {
+        if self.is_keep_alive() {
+            Self::CloseAfter(reason)
+        } else {
+            self
+        }
+    }
+}
+
 /// What the framing-relevant fields of a message say.
 #[derive(Default)]
 pub(crate) struct FieldFacts {
@@ -772,10 +844,10 @@ pub(crate) struct FieldFacts {
     te_chunked: usize,
     te_last_chunked: bool,
     te_other: bool,
-    pub(crate) close: bool,
-    pub(crate) keep_alive: bool,
+    close: bool,
+    proxy_close: bool,
+    keep_alive: bool,
     upgrade_token: bool,
-    pub(crate) upgrade_field: bool,
     /// An `Upgrade` element other than `h2c`.
     upgrade_offer: bool,
     expect_continue: bool,
@@ -785,11 +857,29 @@ pub(crate) struct FieldFacts {
     host: Option<Span>,
 }
 
+impl FieldFacts {
+    pub(crate) fn persistence(&self, version: Version, framing: BodyFraming) -> Persistence {
+        Persistence::CloseAfter(if self.close {
+            CloseReason::Connection
+        } else if self.proxy_close {
+            CloseReason::ProxyConnection
+        } else if framing == BodyFraming::UntilClose {
+            CloseReason::UntilClose
+        } else if version == Version::Http10 && !self.keep_alive {
+            CloseReason::Http10
+        } else {
+            return Persistence::KeepAlive;
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct FieldScanPolicy {
     /// Total allowance across all Transfer-Encoding fields in this head.
     pub(crate) max_empty_transfer_codings: usize,
     pub(crate) ignore_framing: bool,
+    /// Accept legacy connection options only on the proxy hop.
+    pub(crate) proxy_connection: bool,
 }
 
 pub(crate) fn scan_fields(
@@ -799,9 +889,10 @@ pub(crate) fn scan_fields(
 ) -> Result<FieldFacts, HttpError> {
     let mut facts = FieldFacts::default();
     let mut empty_codings = policy.max_empty_transfer_codings;
-    // The lengths of the six names below: most fields are ruled out before
+    // The lengths of the seven names below: most fields are ruled out before
     // any compare.
-    const LENGTHS: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
+    const LENGTHS: u32 =
+        (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 16) | (1 << 17);
     for field in fields {
         let name = field.name.get(head);
         if name.len() > 17 || LENGTHS & (1 << name.len()) == 0 {
@@ -829,18 +920,21 @@ pub(crate) fn scan_fields(
             if !on_grammar || chunked_params {
                 return Err(HttpError::InvalidTransferEncoding);
             }
-        } else if name.eq_ignore_ascii_case(b"connection") {
+        } else if name.eq_ignore_ascii_case(b"connection")
+            || (policy.proxy_connection && name.eq_ignore_ascii_case(b"proxy-connection"))
+        {
+            let proxy = name.len() == b"proxy-connection".len();
             for token in list_elements(value) {
                 if token.eq_ignore_ascii_case(b"close") {
-                    facts.close = true;
+                    facts.close |= !proxy;
+                    facts.proxy_close |= proxy;
                 } else if token.eq_ignore_ascii_case(b"keep-alive") {
                     facts.keep_alive = true;
-                } else if token.eq_ignore_ascii_case(b"upgrade") {
+                } else if !proxy && token.eq_ignore_ascii_case(b"upgrade") {
                     facts.upgrade_token = true;
                 }
             }
         } else if name.eq_ignore_ascii_case(b"upgrade") {
-            facts.upgrade_field |= !value.is_empty();
             facts.upgrade_offer |= list_elements(value).any(|e| !is_h2c(e));
         } else if name.eq_ignore_ascii_case(b"host") {
             facts.hosts += 1;
@@ -896,7 +990,7 @@ pub(crate) struct RequestInfo {
     pub(crate) version: Version,
     pub(crate) framing: BodyFraming,
     content_length: Option<u64>,
-    pub(crate) keep_alive: bool,
+    pub(crate) persistence: Persistence,
     pub(crate) upgrade: bool,
     pub(crate) expect_continue: bool,
     unknown_expectation: bool,
@@ -918,7 +1012,7 @@ impl RequestInfo {
         version: Version::Http11,
         framing: BodyFraming::None,
         content_length: None,
-        keep_alive: false,
+        persistence: Persistence::KeepAlive,
         upgrade: false,
         expect_continue: false,
         unknown_expectation: false,
@@ -1013,18 +1107,15 @@ pub(crate) fn interpret_request(
     check_target(method, target)?;
     let target_start = base + sp1 + 1;
     let target_span = Span::new(target_start, base + sp2);
-    let (target_form, authority, origin) = match target.first() {
-        Some(b'/') => (TargetForm::Origin, None, target_span),
-        Some(b'*') => (TargetForm::Asterisk, None, target_span),
-        _ if method == Method::Connect => (TargetForm::Authority, None, target_span),
-        _ => match split_absolute_form(target) {
-            Some((a, b)) => (
-                TargetForm::Absolute,
-                Some(Span::new(target_start + a, target_start + b)),
-                Span::new(target_start + b, base + sp2),
-            ),
-            None => return Err(HttpError::InvalidTarget),
-        },
+    let target_form = TargetForm::validated(method, target);
+    let (authority, origin) = if target_form == TargetForm::Absolute {
+        let (a, b) = split_absolute_form(target).ok_or(HttpError::InvalidTarget)?;
+        (
+            Some(Span::new(target_start + a, target_start + b)),
+            Span::new(target_start + b, base + sp2),
+        )
+    } else {
+        (None, target_span)
     };
 
     let facts = scan_fields(
@@ -1033,6 +1124,7 @@ pub(crate) fn interpret_request(
         FieldScanPolicy {
             max_empty_transfer_codings: 0,
             ignore_framing: false,
+            proxy_connection: false,
         },
     )?;
     let framing = match transfer_framing(&facts, version)? {
@@ -1053,10 +1145,6 @@ pub(crate) fn interpret_request(
     } else if version == Version::Http11 {
         return Err(HttpError::MissingHost);
     }
-    let keep_alive = match version {
-        Version::Http11 => !facts.close,
-        Version::Http10 => facts.keep_alive && !facts.close,
-    };
     Ok(RequestInfo {
         method,
         start_line: start,
@@ -1066,7 +1154,7 @@ pub(crate) fn interpret_request(
         version,
         framing,
         content_length: facts.content_length,
-        keep_alive,
+        persistence: facts.persistence(version, framing),
         // RFC 9110 section 7.8: Upgrade in an HTTP/1.0 request is ignored.
         // An offer of only `h2c` is no offer: the request is served as
         // HTTP/1.1 (RFC 9113 section 3.1).
@@ -1318,7 +1406,7 @@ pub(crate) fn header_values<'a, 'n>(
 /// assert_eq!(req.query(), Some("q=rust"));
 /// assert_eq!(req.version(), Version::Http11);
 /// assert_eq!(req.host(), Some("example.com"));
-/// assert!(req.keep_alive());
+/// assert!(req.persistence().is_keep_alive());
 /// ```
 #[derive(Clone, Copy)]
 pub struct RequestHead<'a> {
@@ -1658,11 +1746,11 @@ impl<'a> RequestHead<'a> {
     /// # let mut conn = ServerConn::new();
     /// # let _ = conn.feed(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     /// # let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-    /// assert!(!req.keep_alive());
+    /// assert!(!req.persistence().is_keep_alive());
     /// ```
     #[must_use]
-    pub fn keep_alive(&self) -> bool {
-        self.info.keep_alive
+    pub fn persistence(&self) -> Persistence {
+        self.info.persistence
     }
 
     /// Whether this is an HTTP/1.1 request to switch protocols: `Connection`

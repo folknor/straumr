@@ -196,6 +196,52 @@ pub const fn has_complete_representation(status: u16) -> bool {
     status_allows_body(status, crate::Method::Get) && status != 206
 }
 
+/// How a response transfers the connection out of HTTP/1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandOff {
+    /// A successful CONNECT.
+    Tunnel,
+    /// A 101. The selected protocols are in the response's Upgrade fields.
+    Upgrade,
+}
+
+/// HEAD can describe the representation that GET would send. A status
+/// that itself excludes content suppresses even that framing on output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResponseKind {
+    Body,
+    Head,
+    NoBody,
+    HandOff(HandOff),
+}
+
+pub(crate) const fn response_kind(method: crate::Method, status: u16) -> ResponseKind {
+    match (method, status) {
+        (_, SWITCHING_PROTOCOLS) => ResponseKind::HandOff(HandOff::Upgrade),
+        (crate::Method::Connect, 200..=299) => ResponseKind::HandOff(HandOff::Tunnel),
+        (_, 100..=199 | NO_CONTENT | NOT_MODIFIED) => ResponseKind::NoBody,
+        (crate::Method::Head, _) => ResponseKind::Head,
+        _ => ResponseKind::Body,
+    }
+}
+
+/// Whether a response with `status` to a request with `method` hands the
+/// connection to another protocol: a `101`, or a 2xx to `CONNECT`.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_http_core::{Method, is_tunnel};
+///
+/// assert!(is_tunnel(Method::Get, 101));
+/// assert!(is_tunnel(Method::Connect, 200));
+/// assert!(!is_tunnel(Method::Get, 200));
+/// ```
+#[must_use]
+pub const fn is_tunnel(method: crate::Method, status: u16) -> bool {
+    matches!(response_kind(method, status), ResponseKind::HandOff(_))
+}
+
 /// Whether a response with `status` to a request with `request` method can
 /// carry a body (RFC 9112 section 6.3, rules 1 and 2): false for 1xx, 204,
 /// 304, any response to `HEAD`, and a 2xx to `CONNECT` (which turns the
@@ -215,11 +261,7 @@ pub const fn has_complete_representation(status: u16) -> bool {
 /// ```
 #[must_use]
 pub const fn status_allows_body(status: u16, request: crate::Method) -> bool {
-    !(matches!(request, crate::Method::Head)
-        || (status >= 100 && status < 200)
-        || status == 204
-        || status == 304
-        || (matches!(request, crate::Method::Connect) && status >= 200 && status < 300))
+    matches!(response_kind(request, status), ResponseKind::Body)
 }
 
 /// Writes `HTTP/1.1 <code> <phrase>` CRLF: one copy from the compile-time

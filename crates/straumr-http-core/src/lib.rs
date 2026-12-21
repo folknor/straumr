@@ -67,8 +67,8 @@ pub use date::{DateCache, HttpDate};
 pub use error::HttpError;
 pub use forward::is_hop_by_hop;
 pub use head::{
-    BodyFraming, FieldSpan, HeaderValues, Headers, ListElements, RequestHead, Span, TargetForm,
-    UpgradeHeadScan, Version, parse_field_line,
+    BodyFraming, CloseReason, FieldSpan, HeaderValues, Headers, ListElements, Persistence,
+    RequestHead, Span, TargetForm, UpgradeHeadScan, Version, parse_field_line,
 };
 pub use limits::{InvalidLimit, Limits};
 pub use message::Response;
@@ -79,8 +79,10 @@ pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse
 pub use request::Request;
 #[cfg(feature = "client")]
 pub use response::{ParsedResponse, ResponseHead, parse_response_head};
-pub use server::{BodyToken, Progress, ServerConn, ServerEvent, is_tunnel};
-pub use status::{StatusClass, reason_phrase, status_allows_body, status_class};
+pub use server::{BodyToken, Progress, ServerConn, ServerEvent};
+pub use status::{
+    HandOff, StatusClass, is_tunnel, reason_phrase, status_allows_body, status_class,
+};
 pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
 
 /// Drivers move these between threads.

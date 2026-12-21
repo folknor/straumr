@@ -22,8 +22,8 @@ fn ready(request: &[u8]) -> ServerConn {
 
 /// What the next poll says after the response (the follow-up state).
 fn after(conn: &mut ServerConn) -> String {
-    let keep_alive = conn.keep_alive();
-    format!("{:?} {keep_alive}", conn.poll())
+    let persistence = conn.persistence();
+    format!("{:?} {persistence:?}", conn.poll())
 }
 
 fn response(status: u16, body: &[u8], kind: u8) -> Response {
