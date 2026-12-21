@@ -351,7 +351,10 @@ fn test_bad_switch_and_broken_streams() {
     let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
     let url = format!("ws://{}/", gone.unwrap());
     fails(&url, &request(), &Dialer::new(), |e| {
-        assert!(matches!(e, DialError::Connect(_)), "{e:?}");
+        assert!(
+            matches!(e, DialError::Connect(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tcp)),
+            "{e:?}"
+        );
     });
 }
 
@@ -369,7 +372,7 @@ fn test_untrusted_certificates_are_refused() {
     ] {
         let dialer = Dialer::new().with_tls(policy);
         fails(url, &request(), &dialer, |e| {
-            let untrusted = matches!(e, DialError::Certificate(_));
+            let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
             assert!(untrusted, "{url} {e:?}");
         });
     }
@@ -396,7 +399,7 @@ fn test_system_trust_refuses_a_private_server() {
     let dialer = Dialer::new().with_tls(TlsPolicy::with_system_trust(trust));
     let url = format!("wss://localhost:{}/", addr.port());
     fails(&url, &request(), &dialer, |e| {
-        let untrusted = matches!(e, DialError::Certificate(_));
+        let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
         assert!(untrusted, "{e:?}");
     });
 }

@@ -76,29 +76,39 @@ Holding an unread response also holds a reservation. The pool opens another
 connection on saturation until the per-origin or client-wide cap. At the
 origin limit the pool evicts the least recently used eligible origin.
 Active connections and pending acquisitions protect an origin from eviction.
-Set `Config::idle_pool` to `None` to disable reuse. The body limit counts bytes
-delivered after decoding. The `bytes`, `text` and `json` helpers also enforce
-`ClientLimits::buffered_body`, which defaults to 32 MiB. Streaming callers can
-reuse a buffer with `chunk_into`.
+Set `Config::idle_pool` to `None` to disable reuse. Each forward-proxy
+connection serves one exchange. The `HttpConnectionRetired` diagnostic
+records why a connection stopped accepting requests.
+
+`Config::wire_limit` takes `WireBytes` and caps encoded input. The default
+decoded ceiling is `Config::body_limit` bytes. Set `Request::decoded_limit`
+to `Some(DecodedBytes(n))` to override it across redirects. The `bytes`,
+`text` and `json` helpers also enforce `ClientLimits::buffered_body`
+(`BufferedBytes`, default 32 MiB) on the bytes they collect. Streaming
+callers can reuse a buffer with `chunk_into`.
 
 `Config::limits` sets request, response and connection limits.
 `BlockingClient::try_new` and `Client::try_tokio` report invalid settings at
 construction. The convenience constructors panic on invalid settings.
 `Config::resolver` supplies DNS for built-in direct connections with no
 pinned address. Routed connectors can supply their own DNS policy.
+Direct connections use `ClientLimits::attempt_delay` (250 ms by default)
+between address attempts. OS lookups share 16 permits by default. Assign
+a `socket::DnsPool` to `ClientLimits::dns` to give clients a separate budget.
 
 The connect timeout includes pool admission, DNS, route setup and TLS.
 The absolute head timer starts at dispatch. Set `Request::head_timeout` for
 long uploads. Idle time counts during upload and response body transfer,
 pausing while the application has buffered bytes. The total deadline covers
 the redirect chain and reads. The continue timer permits upload when a peer
-ignores the expectation. Set `wire_limit` for a separate pre-decoding cap.
+ignores the expectation.
 The HTTP/2 control budget counts window updates and limits accumulated credit.
 Very long quiet sessions with frequent peer pings can reach the limit.
-HTTP/2 receive windows start at 64 KiB per stream and grow toward the measured
-bandwidth-delay product, up to 16 MiB, so a single download over a long link
-is not capped at 64 KiB per round trip. An unread response can then hold up
-to its grown window in memory.
+The default HTTP/2 stream cap is 32. Set `ClientLimits::h2_streams` to raise
+or lower it, subject to the peer's limit. The initial `h2_stream_window`
+and `h2_connection_window` default to 65,535 bytes and 8 MiB. Adaptive
+growth targets the measured bandwidth-delay product up to 16 MiB. An
+unread response can hold up to its grown window in memory.
 
 A server can finish its response before the upload. Check
 `Response::upload_complete()` to see whether the transport accepted the body.
@@ -132,10 +142,17 @@ Classify failures with `Error::kind()`. For a failed request, `origin()`
 identifies the failing hop without credentials, path or query. On HTTP/2,
 `stream()` identifies the stream once assigned, including on body errors.
 `NotSent` indicates failed admission before encoding. `Refused` reports
-an HTTP/2 refusal before any response.
+an HTTP/2 refusal before any response. `Error::dispatch()` records the
+transport progress independently. `Dispatch::NotSent` rules out request
+writes. `MaybeSent` covers partial writes and uncertainty, including queued
+HTTP/2 headers that can still be written. `Sent` means the transport
+accepted the whole request, including framing. A peer may still refuse
+that stream. Check `redirected()` before considering any retry. Progress
+on one hop cannot establish retry safety for the chain.
 
 When a later hop fails before dispatch or is refused before processing,
-`RedirectAfterDispatch` carries that hop's error as its source. This includes
+`RedirectAfterDispatch` reports `MaybeSent` for the chain and carries the
+failing hop's error and progress as its source. This includes
 proxy login during CONNECT and credential preparation before the first
 forwarded byte. A forward proxy's 407 follows dispatch and reports the
 authentication error directly. Treat ambiguous failures as potentially processed.
@@ -156,5 +173,7 @@ for Graph. Never advance on the basis of local read progress.
 `h1::ClientConn` and `h2::conn::ClientConn` are the sans-IO protocol engines.
 A custom `Connector` establishes the route and returns a `Transport` with an
 origin stream implementing futures-io and the negotiated protocol.
+HTTP and WebSocket drivers call `Connector::connect_until` with an absolute
+deadline. `Error::connect_stage()` identifies where setup failed when known.
 Use separate clients for different trust or proxy policies. Address
 overrides affect dialing only. The URL retains the logical authority.

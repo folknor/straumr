@@ -1,7 +1,8 @@
 //! Route and negotiation boundary. A connector is fixed for a pool's lifetime.
 use super::*;
+use crate::clock::Deadline;
 use futures_lite::{AsyncRead, AsyncWrite};
-use std::{net::SocketAddr, pin::Pin, sync::Arc};
+use std::{net::SocketAddr, pin::Pin};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Protocol {
@@ -60,6 +61,7 @@ pub trait Resolver: Send + Sync {
 }
 
 pub type Connect = Pin<Box<dyn Future<Output = Result<Transport>> + Send>>;
+pub type ConnectUntil<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Send + 'a>>;
 /// Establish a ready origin stream. A TLS connector authenticates the URL
 /// host even if the physical address is overridden. Proxy setup, including
 /// any CONNECT negotiation, finishes before returning.
@@ -70,14 +72,23 @@ pub trait Connector: Send + Sync {
     }
     fn connect(&self, target: Target) -> Connect;
 
-    /// Apply a client resolver when this connector delegates origin DNS to
-    /// the client. Routed connectors can retain their own DNS policy.
-    fn connect_with_resolver(
-        &self,
+    /// Enforce the target deadline. Custom connectors own their DNS policy.
+    fn connect_until<'a>(
+        &'a self,
         target: Target,
-        _resolver: Option<Arc<dyn Resolver>>,
-    ) -> Connect {
-        self.connect(target)
+        clock: &'a dyn Clock,
+        _resolver: Option<&'a dyn Resolver>,
+        _limits: &'a ClientLimits,
+    ) -> ConnectUntil<'a> {
+        Box::pin(async move {
+            Deadline::new(target.deadline, clock, target.driver)
+                .race(
+                    async { self.connect(target).await },
+                    Error::timeout(ConnectStage::Connector),
+                )
+                .await
+                .map_err(Error::connector_failure)
+        })
     }
 }
 
@@ -85,19 +96,24 @@ pub trait Connector: Send + Sync {
 pub struct Tcp;
 impl Connector for Tcp {
     fn connect(&self, target: Target) -> Connect {
-        self.connect_with_resolver(target, None)
+        Box::pin(async move {
+            Tcp.connect_until(target, &SystemClock, None, &ClientLimits::default())
+                .await
+        })
     }
 
-    fn connect_with_resolver(
-        &self,
+    fn connect_until<'a>(
+        &'a self,
         target: Target,
-        resolver: Option<Arc<dyn Resolver>>,
-    ) -> Connect {
+        clock: &'a dyn Clock,
+        resolver: Option<&'a dyn Resolver>,
+        limits: &'a ClientLimits,
+    ) -> ConnectUntil<'a> {
         Box::pin(async move {
             if target.url.scheme() != "http" {
                 return Err(Error::new(ErrorKind::Connect));
             }
-            let io = target.dial(resolver.as_deref()).await?;
+            let io = target.dial(clock, resolver, limits).await?;
             Ok(Transport::origin(io, target.protocol))
         })
     }
@@ -108,24 +124,32 @@ impl Connector for Tcp {
 pub struct Direct(pub TlsPolicy);
 impl Connector for Direct {
     fn connect(&self, target: Target) -> Connect {
-        self.connect_with_resolver(target, None)
+        let direct = self.clone();
+        Box::pin(async move {
+            direct
+                .connect_until(target, &SystemClock, None, &ClientLimits::default())
+                .await
+        })
     }
 
-    fn connect_with_resolver(
-        &self,
+    fn connect_until<'a>(
+        &'a self,
         target: Target,
-        resolver: Option<Arc<dyn Resolver>>,
-    ) -> Connect {
-        let tls = self.0.clone();
+        clock: &'a dyn Clock,
+        resolver: Option<&'a dyn Resolver>,
+        limits: &'a ClientLimits,
+    ) -> ConnectUntil<'a> {
         Box::pin(async move {
             target
                 .validate_origin_scheme()
                 .map_err(|e| Error::with_source(ErrorKind::Invalid, e))?;
-            let io = target.dial(resolver.as_deref()).await?;
+            let io = target.dial(clock, resolver, limits).await?;
+            if target.url.scheme() == "http" {
+                return Ok(Transport::origin(io, target.protocol));
+            }
             target
-                .origin(io, &tls)
+                .phase(clock, ConnectStage::Tls, target.origin(io, &self.0))
                 .await
-                .map_err(|e| Error::with_connect_source(ErrorKind::OriginTls, ConnectStage::Tls, e))
         })
     }
 }
@@ -200,9 +224,10 @@ impl Target {
             .unwrap_or_default()
             .trim_matches(['[', ']'])
     }
-    pub(crate) async fn resolve(
+    async fn resolve(
         &self,
         resolver: Option<&dyn Resolver>,
+        dns: &socket::DnsPool,
     ) -> io::Result<Vec<SocketAddr>> {
         let host = self.host();
         let port = self
@@ -212,27 +237,63 @@ impl Target {
         if let Some(resolver) = resolver {
             resolver.resolve(host, port).await
         } else {
-            socket::resolve(host, port).await
+            dns.resolve(host, port).await
         }
     }
 
-    async fn dial(&self, resolver: Option<&dyn Resolver>) -> Result<socket::Socket> {
+    async fn dial(
+        &self,
+        clock: &dyn Clock,
+        resolver: Option<&dyn Resolver>,
+        limits: &ClientLimits,
+    ) -> Result<socket::Socket> {
         let list = match self.address {
             Some(addr) => vec![addr],
             None => {
-                self.url
-                    .port_or_known_default()
-                    .ok_or(Error::new(ErrorKind::Invalid))?;
-                self.resolve(resolver).await.map_err(|e| {
-                    Error::with_connect_source(ErrorKind::Connect, ConnectStage::Resolve, e)
-                })?
+                self.phase(
+                    clock,
+                    ConnectStage::Resolve,
+                    self.resolve(resolver, &limits.dns),
+                )
+                .await?
             }
         };
-        socket::dial(list, self.driver, self.keepalive)
-            .await
-            .map_err(|e| Error::with_connect_source(ErrorKind::Connect, ConnectStage::Tcp, e))
+        self.phase(
+            clock,
+            ConnectStage::Tcp,
+            socket::dial_with_delay(
+                list,
+                self.driver,
+                self.keepalive,
+                limits.attempt_delay,
+                clock,
+            ),
+        )
+        .await
     }
-    pub(crate) fn validate_origin_scheme(&self) -> io::Result<()> {
+
+    async fn phase<T>(
+        &self,
+        clock: &dyn Clock,
+        stage: ConnectStage,
+        work: impl Future<Output = io::Result<T>>,
+    ) -> Result<T> {
+        let kind = match stage {
+            ConnectStage::Tls => ErrorKind::OriginTls,
+            _ => ErrorKind::Connect,
+        };
+        Deadline::new(self.deadline, clock, self.driver)
+            .race(
+                async {
+                    work.await
+                        .map_err(|e| Error::with_connect_source(kind, stage, e))
+                },
+                Error::timeout(stage),
+            )
+            .await
+    }
+
+    fn validate_origin_scheme(&self) -> io::Result<()> {
         match self.url.scheme() {
             "http" | "https" => Ok(()),
             _ => Err(io::ErrorKind::InvalidInput.into()),
@@ -260,5 +321,80 @@ impl Target {
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
         Ok(Transport::origin(tls, protocol))
+    }
+}
+
+#[cfg(all(test, feature = "blocking"))]
+mod tests {
+    use crate::*;
+    use futures_lite::future;
+    fn run(connector: &dyn Connector, target: Target) -> Result<Transport> {
+        future::block_on(connector.connect_until(
+            target,
+            &SystemClock,
+            None,
+            &ClientLimits::default(),
+        ))
+    }
+
+    struct FailingConnector(Error);
+
+    impl Connector for FailingConnector {
+        fn connect(&self, _: Target) -> Connect {
+            let error = self.0.clone();
+            Box::pin(async move { Err(error) })
+        }
+    }
+
+    fn target(url: &str) -> Target {
+        Target {
+            url: Url::parse(url).unwrap(),
+            address: Some("127.0.0.1:1".parse().unwrap()),
+            protocol: Protocol::Http1,
+            keepalive: None,
+            driver: Driver::Blocking,
+            deadline: Instant::now() + Duration::from_secs(1),
+            tunnel: false,
+        }
+    }
+
+    #[test]
+    fn connector_timeout_uses_kind_and_stage_even_with_a_source() {
+        let source = || io::Error::from(io::ErrorKind::TimedOut);
+        for (error, stage) in [
+            (
+                Error::with_source(ErrorKind::ConnectTimeout, source()),
+                ConnectStage::Connector,
+            ),
+            (
+                Error::with_connect_source(ErrorKind::ConnectTimeout, ConnectStage::Tls, source()),
+                ConnectStage::Tls,
+            ),
+        ] {
+            let route = FailingConnector(error);
+            assert!(matches!(
+                run(&route, target("https://example.test")),
+                Err(error) if error.kind() == ErrorKind::ConnectTimeout && error.connect_stage() == Some(stage)
+            ));
+        }
+        let error = Error::with_source(ErrorKind::Connect, source());
+        let route = FailingConnector(error);
+        assert!(matches!(
+            run(&route, target("https://example.test")),
+            Err(error) if error.kind() == ErrorKind::Connect
+        ));
+    }
+
+    #[test]
+    fn unsupported_direct_scheme_is_invalid_before_dial() {
+        let target = target("ftp://example.test");
+        assert!(matches!(
+            future::block_on(Direct::default().connect(target.clone())),
+            Err(error) if error.kind() == ErrorKind::Invalid
+        ));
+        assert!(matches!(
+            run(&Direct::default(), target),
+            Err(error) if error.kind() == ErrorKind::Invalid && std::error::Error::source(&error).and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput)
+        ));
     }
 }

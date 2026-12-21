@@ -1,8 +1,21 @@
 use crate::{
-    ConnectStage, StatusCode,
+    StatusCode,
     h2::{self, frame::StreamId},
 };
 use std::{io, sync::Arc};
+
+/// The phase in which a connection attempt failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectStage {
+    /// Resolving the origin address.
+    Resolve,
+    /// Opening a TCP connection.
+    Tcp,
+    /// Negotiating TLS and authenticating the origin.
+    Tls,
+    /// Establishing a custom route.
+    Connector,
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ErrorKind {
@@ -79,6 +92,17 @@ impl From<u8> for SocksReply {
     }
 }
 
+/// Progress at the request transport boundary, independent of peer processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    /// No request bytes were written or can still be written.
+    NotSent,
+    /// A partial write, a possible pending write, or uncertain progress.
+    MaybeSent,
+    /// The transport accepted the complete request, including its framing.
+    Sent,
+}
+
 /// A client failure. Compare [Self::kind] for classification. The same
 /// kind can describe failures on different hops, streams or dispatch paths.
 #[derive(Debug, Clone)]
@@ -88,9 +112,8 @@ pub struct Error {
     origin: Option<Arc<url::Origin>>,
     stream: Option<StreamId>,
     connect_stage: Option<ConnectStage>,
-    // Includes a peer refusal before processing even if bytes went out.
-    // False also covers ambiguous failures once the session owns a job.
-    unprocessed: bool,
+    dispatch: Dispatch,
+    redirected: bool,
 }
 impl Error {
     pub fn new(kind: ErrorKind) -> Self {
@@ -100,7 +123,8 @@ impl Error {
             origin: None,
             stream: None,
             connect_stage: None,
-            unprocessed: false,
+            dispatch: Dispatch::NotSent,
+            redirected: false,
         }
     }
 
@@ -122,8 +146,22 @@ impl Error {
     ) -> Self {
         Self {
             connect_stage: Some(stage),
-            ..Self::with_source(kind, source).unprocessed()
+            ..Self::with_source(kind, source)
         }
+    }
+
+    pub(crate) fn timeout(stage: ConnectStage) -> Self {
+        Self {
+            connect_stage: Some(stage),
+            ..Self::new(ErrorKind::ConnectTimeout)
+        }
+    }
+
+    pub(crate) fn connector_failure(mut self) -> Self {
+        if self.kind == ErrorKind::ConnectTimeout {
+            self.connect_stage.get_or_insert(ConnectStage::Connector);
+        }
+        self
     }
 
     pub fn kind(&self) -> ErrorKind {
@@ -151,18 +189,35 @@ impl Error {
         self
     }
 
-    pub(crate) fn unprocessed(mut self) -> Self {
-        self.unprocessed = true;
+    /// Transport progress on the failing hop. A refused stream can be
+    /// fully sent. Never infer retry safety for earlier hops from this.
+    /// For RedirectAfterDispatch inspect the source for that hop's progress.
+    pub fn dispatch(&self) -> Dispatch {
+        self.dispatch
+    }
+
+    /// Whether an earlier hop already returned a redirect.
+    pub fn redirected(&self) -> bool {
+        self.redirected
+    }
+
+    pub(crate) fn progress(mut self, dispatch: Dispatch, redirected: bool) -> Self {
+        self.dispatch = dispatch;
+        self.redirected = redirected;
         self
     }
 
     pub(crate) fn after_redirect(self) -> Self {
-        if !self.unprocessed {
+        if !self.redirected
+            || (self.dispatch != Dispatch::NotSent && self.kind != ErrorKind::Refused)
+        {
             return self;
         }
         Self {
             origin: self.origin.clone(),
             stream: self.stream,
+            redirected: true,
+            dispatch: Dispatch::MaybeSent,
             ..Self::with_source(ErrorKind::RedirectAfterDispatch, self)
         }
     }

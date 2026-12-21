@@ -45,11 +45,6 @@ pub mod resume;
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
-mod route;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
 mod session;
 #[cfg(all(
     feature = "high-level-client",
@@ -83,11 +78,6 @@ pub use client::{
 pub use http::{self, HeaderMap, Method, StatusCode};
 #[cfg(all(
     feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-pub use route::{ConnectRoute, ConnectStage, RouteError};
-#[cfg(all(
-    feature = "high-level-client",
     any(feature = "blocking", feature = "tokio"),
     unix
 ))]
@@ -97,8 +87,8 @@ pub use transport::Unix;
     any(feature = "blocking", feature = "tokio")
 ))]
 pub use transport::{
-    Connect, Connector, Direct, Duplex, ForwardProxy, Protocol, Resolve, Resolver, Target, Tcp,
-    Transport,
+    Connect, ConnectUntil, Connector, Direct, Duplex, ForwardProxy, Protocol, Resolve, Resolver,
+    Target, Tcp, Transport,
 };
 #[cfg(all(
     feature = "high-level-client",
@@ -114,7 +104,7 @@ mod error;
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
-pub use error::{Error, ErrorKind, Result, SocksReply};
+pub use error::{ConnectStage, Dispatch, Error, ErrorKind, Result, SocksReply};
 #[cfg(all(
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
@@ -152,4 +142,4 @@ pub use clock::{Clock, Sleep, SystemClock};
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
-pub use limits::ClientLimits;
+pub use limits::{BufferedBytes, ClientLimits, DecodedBytes, WireBytes};

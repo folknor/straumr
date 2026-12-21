@@ -51,7 +51,7 @@ pub(super) enum Route {
 pub(super) struct Admitted {
     pub request: Request,
     pub route: Route,
-    limit: u64,
+    decoded_limit: DecodedBytes,
     decode: bool,
 }
 
@@ -132,7 +132,9 @@ impl RequestPolicy {
             pin.validate(&request)?;
         }
         Ok(Admitted {
-            limit: request.limit.unwrap_or(cfg.body_limit),
+            decoded_limit: request
+                .decoded_limit
+                .unwrap_or(DecodedBytes(cfg.body_limit)),
             request,
             route,
             decode,
@@ -144,7 +146,7 @@ impl RequestPolicy {
 // Capture after the driver's EOF probe turns a zero-length stream into bytes.
 pub(super) struct Sent {
     pub url: Url,
-    pub limit: u64,
+    pub decoded_limit: DecodedBytes,
     method: Method,
     retry: Option<Body>,
     expect_continue: bool,
@@ -158,7 +160,7 @@ impl Admitted {
         let req = &self.request;
         Sent {
             url: req.url.clone(),
-            limit: self.limit,
+            decoded_limit: self.decoded_limit,
             method: req.method.clone(),
             retry: req.body.replay(),
             expect_continue: req.expect_continue,
@@ -303,7 +305,7 @@ impl RedirectPolicy {
             head_timeout: sent.head_timeout,
             resume: None,
             redirects: None,
-            limit: Some(sent.limit),
+            decoded_limit: Some(sent.decoded_limit),
         };
         Ok(RedirectStep::Follow {
             request,
@@ -490,7 +492,7 @@ mod tests {
         let admitted = RequestPolicy::admit(request, &Config::default(), policy.left_origin)?;
         let sent = admitted.sent();
         let mut head = session::Head {
-            upload_complete: Arc::default(),
+            progress: Arc::default(),
             status: StatusCode::from_u16(status).map_err(|_| Error::new(ErrorKind::Invalid))?,
             headers: HeaderMap::new(),
             request_headers: admitted.request.headers,
@@ -524,7 +526,7 @@ mod tests {
                 .unwrap()
                 .body(Body::bytes(b"data"));
             req.expect_continue = true;
-            req.limit = Some(7);
+            req.decoded_limit = Some(DecodedBytes(7));
             req.head_timeout = Some(Duration::from_secs(2));
             let fields = [
                 CONTENT_TYPE,
@@ -545,7 +547,7 @@ mod tests {
             assert_eq!(request.method, if rewrite { Method::GET } else { method });
             assert_eq!(request.expect_continue, !rewrite);
             assert_eq!(request.body.is_empty(), rewrite);
-            assert_eq!(request.limit, Some(7));
+            assert_eq!(request.decoded_limit, Some(DecodedBytes(7)));
             assert_eq!(request.head_timeout, Some(Duration::from_secs(2)));
             for k in fields {
                 assert_eq!(request.headers.contains_key(k), !rewrite);

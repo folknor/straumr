@@ -14,8 +14,8 @@ use std::{
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
-    Clock, ConnectRoute, ConnectStage, Connector, Driver, Duplex, Error as HttpError, Protocol,
-    RouteError, SystemClock, Target, TlsPolicy, Transport, Url, tls,
+    ClientLimits, Clock, ConnectStage, Connector, Direct, Driver, Duplex, Error as HttpError,
+    ErrorKind, Protocol, SystemClock, Target, TlsPolicy, Transport, Url, tls,
 };
 
 use crate::{
@@ -53,7 +53,7 @@ use crate::{
 /// ```
 #[derive(Clone)]
 pub struct Dialer {
-    route: ConnectRoute,
+    connector: Arc<dyn Connector>,
     clock: Option<Arc<dyn Clock>>,
     entropy: Option<Arc<Entropy>>,
     timeout: Duration,
@@ -89,7 +89,7 @@ impl Dialer {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            route: ConnectRoute::Direct(TlsPolicy::default()),
+            connector: Arc::new(Direct::default()),
             clock: None,
             entropy: None,
             timeout: Self::DEFAULT_TIMEOUT,
@@ -142,7 +142,7 @@ impl Dialer {
     /// ```
     #[must_use]
     pub fn with_tls(mut self, policy: TlsPolicy) -> Self {
-        self.route = ConnectRoute::Direct(policy);
+        self.connector = Arc::new(Direct(policy));
         self
     }
 
@@ -165,7 +165,7 @@ impl Dialer {
     /// ```
     #[must_use]
     pub fn with_connector(mut self, connector: Arc<dyn Connector>) -> Self {
-        self.route = ConnectRoute::Custom(connector);
+        self.connector = connector;
         self
     }
 
@@ -253,18 +253,24 @@ impl Dialer {
 
     fn open_blocking(&self, url: &str, handshake: &ClientHandshake) -> Result<Opened, DialError> {
         let opening = self.prepare(url, handshake, Driver::Blocking)?;
-        let transport = self
-            .route
-            .connect_blocking(opening.target.clone(), self.clock())?;
-        future::block_on(opening.upgrade(transport, self.clock()))
+        future::block_on(self.establish(opening))
     }
 
     #[cfg(feature = "tokio")]
     async fn open(&self, url: &str, handshake: &ClientHandshake) -> Result<Opened, DialError> {
         let opening = self.prepare(url, handshake, Driver::Tokio)?;
+        self.establish(opening).await
+    }
+
+    async fn establish(&self, opening: Opening) -> Result<Opened, DialError> {
         let transport = self
-            .route
-            .connect(opening.target.clone(), self.clock())
+            .connector
+            .connect_until(
+                opening.target.clone(),
+                self.clock(),
+                None,
+                &ClientLimits::default(),
+            )
             .await?;
         opening.upgrade(transport, self.clock()).await
     }
@@ -311,26 +317,28 @@ impl Opening {
     }
 }
 
-impl From<RouteError> for DialError {
-    fn from(error: RouteError) -> Self {
-        match error {
-            RouteError::Timeout(stage) => Self::Timeout(match stage {
+impl From<HttpError> for DialError {
+    fn from(error: HttpError) -> Self {
+        let stage = error.connect_stage().unwrap_or(ConnectStage::Connector);
+        if error.kind() == ErrorKind::ConnectTimeout {
+            return Self::Timeout(match stage {
                 ConnectStage::Resolve => Stage::Resolve,
                 ConnectStage::Tcp => Stage::Connect,
                 ConnectStage::Tls => Stage::Tls,
                 ConnectStage::Connector => Stage::Connector,
-            }),
-            RouteError::Connect(source) => Self::Connect(source),
-            RouteError::Tls(source) if tls::is_certificate_error(&source) => {
-                Self::Certificate(source)
-            }
-            RouteError::Tls(source) => Self::Tls(source),
-            RouteError::Connector(error)
-                if error.kind() == straumr_http::ErrorKind::ConnectTimeout =>
+            });
+        }
+        match stage {
+            ConnectStage::Resolve | ConnectStage::Tcp => Self::Connect(error),
+            ConnectStage::Tls
+                if std::error::Error::source(&error)
+                    .and_then(|e| e.downcast_ref::<io::Error>())
+                    .is_some_and(tls::is_certificate_error) =>
             {
-                Self::Timeout(Stage::Connector)
+                Self::Certificate(error)
             }
-            RouteError::Connector(error) => Self::Connector(error),
+            ConnectStage::Tls => Self::Tls(error),
+            ConnectStage::Connector => Self::Connector(error),
         }
     }
 }
@@ -438,11 +446,11 @@ pub enum DialError {
     /// The WebSocket connection could not be initialized.
     ConnectionSetup(crate::WsError),
     /// The name lookup or the TCP connection failed.
-    Connect(io::Error),
+    Connect(HttpError),
     /// The server certificate could not be authenticated.
-    Certificate(io::Error),
+    Certificate(HttpError),
     /// TLS with the server failed for another reason.
-    Tls(io::Error),
+    Tls(HttpError),
     /// The connector failed, in its own words. `ProxyConnector::on_failure`
     /// hears more than fits here.
     Connector(straumr_http::Error),
@@ -490,8 +498,8 @@ impl std::error::Error for DialError {
             Self::Url(e) => Some(e),
             Self::Config(e) => Some(e),
             Self::Response(e) => Some(e),
-            Self::Connect(e) | Self::Io(e) | Self::Tls(e) | Self::Certificate(e) => Some(e),
-            Self::Connector(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Connect(e) | Self::Tls(e) | Self::Certificate(e) | Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
             Self::Refused(_) | Self::Timeout(_) | Self::DeadlineOverflow => None,
         }

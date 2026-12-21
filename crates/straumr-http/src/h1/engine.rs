@@ -29,8 +29,6 @@ pub(super) struct H1Engine {
     out: Output,
     forward: Option<Box<dyn ForwardProxy>>,
     forward_head: usize,
-    wrote_head: bool,
-    retired: bool,
     read_ahead: usize,
 }
 
@@ -51,8 +49,6 @@ impl H1Engine {
             forward,
             out: Output::default(),
             forward_head: 0,
-            wrote_head: false,
-            retired: false,
             read_ahead: cfg.limits.h1_read_ahead,
         })
     }
@@ -68,12 +64,6 @@ impl Engine for H1Engine {
     }
     fn exclusive(&self) -> Option<((), usize)> {
         Some(((), self.read_ahead))
-    }
-    fn retired(&self) -> bool {
-        self.retired
-    }
-    fn reusable(&self) -> bool {
-        self.forward.is_none()
     }
 
     fn feed(&mut self, bytes: &[u8], idle: bool, _: Instant) -> Result<usize> {
@@ -99,27 +89,20 @@ impl Engine for H1Engine {
         if self.forward_head > 0
             && let Some(proxy) = &mut self.forward
         {
-            proxy.before_write().map_err(|e| {
-                if self.wrote_head {
-                    Error::with_source(ErrorKind::Transport, e)
-                } else {
-                    e.unprocessed()
-                }
-            })?;
+            proxy.before_write()?;
         }
 
         Ok(())
     }
 
     fn consume(&mut self, n: usize, _: Instant) {
-        self.wrote_head = true;
         self.forward_head = self.forward_head.saturating_sub(n);
         self.out.consume(n);
     }
 
-    fn reset(&mut self, (): ()) {
-        self.retired = true;
+    fn reset(&mut self, (): ()) -> Option<Retirement> {
         self.out.clear();
+        Some(Retirement::Http1Reset)
     }
     fn stop_upload(&mut self) {
         self.out.clear();
@@ -127,7 +110,6 @@ impl Engine for H1Engine {
 
     fn begin(&mut self, r: &Request) -> Result<((), Option<h1::BodyToken>)> {
         if self.forward.is_some() && r.url.scheme() != "http" {
-            self.retired = true;
             return Err(Error::new(ErrorKind::Invalid));
         }
         let host = crate::transport::authority(&r.url);
@@ -196,7 +178,6 @@ impl Engine for H1Engine {
             h1::ClientEvent::Informational(r) => ExchangeEvent::Interim(r.status()),
             h1::ClientEvent::Response(r) => {
                 if let Some(mut proxy) = self.forward.take() {
-                    self.retired = true;
                     let challenges: Vec<&[u8]> = r
                         .headers()
                         .filter(|(k, _)| k.eq_ignore_ascii_case("proxy-authenticate"))
@@ -222,14 +203,12 @@ impl Engine for H1Engine {
         Ok(Step::Exchange((), event))
     }
 
-    fn response_end(&mut self) -> Result<()> {
+    fn response_end(&mut self) -> Result<Option<Retirement>> {
         if !self.conn.remaining_input().is_empty() {
             return Err(Error::new(ErrorKind::Protocol));
         }
-        if !self.conn.is_reusable() || !self.output().is_empty() {
-            self.retired = true;
-        }
-        Ok(())
+        Ok((!self.conn.is_reusable() || !self.output().is_empty())
+            .then_some(Retirement::Http1NonPersistent))
     }
 }
 #[cfg(test)]

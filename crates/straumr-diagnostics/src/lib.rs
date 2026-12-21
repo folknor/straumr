@@ -13,7 +13,9 @@
 pub enum Event {
     EntropyUnavailable,
     HttpAlternateAddress,
-    HttpConnectionRetired,
+    HttpConnectionRetired {
+        reason: HttpRetirement,
+    },
     HttpDecodeRejected,
     HttpDialFailed,
     HttpDialFailureReused,
@@ -163,6 +165,20 @@ pub enum Event {
     WsRefusalWriteFailed {
         kind: std::io::ErrorKind,
     },
+}
+
+/// First reason a client connection stopped accepting reservations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpRetirement {
+    ForwardProxy,
+    ReuseDisabled,
+    Http1Reset,
+    Http1NonPersistent,
+    GoAway,
+    IdleTimeout,
+    PoolDropped,
+    PeerClosed,
+    Failure,
 }
 
 /// The stage of a server connection when its diagnostic occurred.

@@ -153,7 +153,7 @@ impl AsyncRead for Zstd {
 
 /// Count encoded input independently of the expansion limit. Periodically
 /// yield even when a decoder consumes input without emitting a single byte.
-pub(super) fn bounded(source: Reader, left: u64) -> Reader {
+pub(super) fn bounded(source: Reader, WireBytes(left): WireBytes) -> Reader {
     Box::new(Bounded {
         source,
         left,
@@ -254,7 +254,7 @@ mod tests {
             for coding in ["gzip","br","zstd"] {
                 let mut h = HeaderMap::new();
                 h.insert(CONTENT_ENCODING,HeaderValue::from_static(coding));
-                let source = bounded(Box::new(Cursor::new(bytes.clone())),split as u64);
+                let source = bounded(Box::new(Cursor::new(bytes.clone())),WireBytes(split as u64));
                 let mut stream = reader(&mut h,source).unwrap().take(4096);
                 let mut output = Vec::new();
                 drop(block_on(stream.read_to_end(&mut output)));

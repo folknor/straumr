@@ -9,7 +9,6 @@ use crate::h2::{
 pub(super) struct H2Engine {
     conn: conn::ClientConn,
     limit: usize,
-    retired: bool,
     quiet: Instant,
     ping_timeout: Duration,
     ping_interval: Option<NonZeroDuration>,
@@ -23,14 +22,13 @@ impl H2Engine {
         Self {
             conn: conn::ClientConn::new(
                 conn::Config::new()
-                    .stream_window(65535)
-                    .connection_window(1 << 23)
+                    .stream_window(cfg.limits.h2_stream_window)
+                    .connection_window(cfg.limits.h2_connection_window)
                     .adaptive_window(true)
                     .max_interim(cfg.limits.interim)
                     .max_header_list_size(cfg.limits.h2_response_header_list_size),
             ),
             limit: cfg.limits.h2_streams,
-            retired: false,
             quiet: now,
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
@@ -48,9 +46,6 @@ impl Engine for H2Engine {
 
     fn limit(&self) -> usize {
         self.limit.min(self.conn.stream_limit() as usize)
-    }
-    fn retired(&self) -> bool {
-        self.retired
     }
     fn feed(&mut self, bytes: &[u8], _: bool, now: Instant) -> Result<usize> {
         if bytes.is_empty() {
@@ -72,8 +67,9 @@ impl Engine for H2Engine {
         }
         self.conn.consume_output(n);
     }
-    fn reset(&mut self, key: StreamId) {
+    fn reset(&mut self, key: StreamId) -> Option<Retirement> {
         self.conn.reset(key, ErrorCode::CANCEL);
+        None
     }
     fn release(&mut self, key: StreamId, n: usize) {
         self.conn.release(key, n);
@@ -195,15 +191,14 @@ impl Engine for H2Engine {
                 origin,
             } => {
                 let error = match origin {
-                    ResetOrigin::Refused => Error::new(ErrorKind::Refused).unprocessed(),
+                    ResetOrigin::Refused => Error::new(ErrorKind::Refused),
                     ResetOrigin::Remote | ResetOrigin::Local => Error::new(ErrorKind::Reset(code)),
                 };
                 Step::Exchange(stream, ExchangeEvent::Failed(error))
             }
             Event::GoAway { .. } => {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway);
-                self.retired = true;
-                Step::Control
+                Step::Retire(Retirement::GoAway)
             }
             _ => Step::Control,
         })
@@ -242,6 +237,35 @@ mod tests {
         frame::{self, Decoded, Frame},
         hpack::{Decoder, HeaderList},
     };
+
+    #[test]
+    fn client_window_limits_drive_the_initial_frames() {
+        let mut cfg = Config::default();
+        cfg.limits.h2_stream_window = 65_534;
+        assert!(cfg.validate().is_err());
+        cfg.limits.h2_stream_window = 123_456;
+        cfg.limits.h2_connection_window = frame::MAX_WINDOW + 1;
+        assert!(cfg.validate().is_err());
+        cfg.limits.h2_connection_window = 654_321;
+        cfg.validate().unwrap();
+        let engine = H2Engine::new(&cfg, Instant::now());
+        let output = &engine.output()[frame::PREFACE.len()..];
+        let Decoded::Frame {
+            frame: Frame::Settings(settings),
+            len,
+        } = frame::decode(output, 16384).unwrap()
+        else {
+            panic!("missing initial settings")
+        };
+        assert!(
+            settings
+                .iter()
+                .any(|pair| pair == (frame::SettingId::INITIAL_WINDOW_SIZE, 123_456))
+        );
+        assert!(matches!(frame::decode(&output[len..], 16384).unwrap(),
+            Decoded::Frame {frame: Frame::WindowUpdate { stream: StreamId::ZERO, increment }, ..}
+                if increment == 654_321 - 65_535));
+    }
 
     #[test]
     fn sensitivity_follows_each_value_past_generated_fields() {

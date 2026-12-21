@@ -3,7 +3,7 @@ mod pool;
 
 use super::*;
 use crate::clock::Deadline;
-use crate::limits::{BODY_BLOCK, DEFAULT_REPRESENTATION_LIMIT, STREAMS};
+use crate::limits::{BODY_BLOCK, BodyBudget, BodyFailure, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
     session::{self, Entry, Reservation},
@@ -101,8 +101,9 @@ pub struct Config {
     pub redirects: Redirect,
     pub scheme_policy: SchemePolicy,
     /// Limit representation bytes before content decoding.
-    pub wire_limit: u64,
+    pub wire_limit: WireBytes,
     pub decode: bool,
+    /// Default decoded byte ceiling, overridden by Request::decoded_limit.
     pub body_limit: u64,
     pub user_agent: Option<HeaderValue>,
 }
@@ -134,7 +135,14 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if self.limits.origins == 0
             || self.limits.connections == 0
-            || !(1..=STREAMS).contains(&self.limits.h2_streams)
+            || self.limits.h2_streams == 0
+            || u32::try_from(self.limits.h2_streams).is_err()
+            || ![
+                self.limits.h2_stream_window,
+                self.limits.h2_connection_window,
+            ]
+            .into_iter()
+            .all(|n| (65_535..=h2::frame::MAX_WINDOW).contains(&n))
             || self.limits.h1_read_ahead == 0
             || self.max_connections_per_host == 0
             || (self.protocol == Protocol::Http2
@@ -172,7 +180,7 @@ impl Default for Config {
             resolver: None,
             redirects: Redirect::Manual,
             scheme_policy: SchemePolicy::Any,
-            wire_limit: DEFAULT_REPRESENTATION_LIMIT,
+            wire_limit: WireBytes(DEFAULT_REPRESENTATION_LIMIT),
             decode: true,
             body_limit: DEFAULT_REPRESENTATION_LIMIT,
             user_agent: None,
@@ -193,17 +201,14 @@ impl Hop {
     }
 
     fn failure(&self, error: Error) -> Error {
-        let mut error = error.at(&self.origin, self.stream());
-        // Until handoff, even a custom connector's failure is known to
-        // precede dispatch. After handoff only the session can say so.
-        if self.pipe.is_none() {
-            error = error.unprocessed();
-        }
-        if self.redirects.followed > 0 {
-            error.after_redirect()
-        } else {
-            error
-        }
+        let dispatch = self
+            .pipe
+            .as_ref()
+            .map_or(Dispatch::NotSent, |p| p.dispatch.failure());
+        error
+            .at(&self.origin, self.stream())
+            .progress(dispatch, self.redirects.followed > 0)
+            .after_redirect()
     }
 }
 
@@ -273,19 +278,12 @@ impl Client {
             driver: self.driver,
             tunnel: false,
         };
-        let transport = deadline
-            .race(
-                async {
-                    if matches!(route, Route::Loopback(_)) {
-                        Tcp.connect(target).await
-                    } else {
-                        cfg.connector
-                            .connect_with_resolver(target, cfg.resolver.clone())
-                            .await
-                    }
-                },
-                Error::new(ErrorKind::ConnectTimeout),
-            )
+        let (connector, resolver): (&dyn Connector, _) = match route {
+            Route::Loopback(_) => (&Tcp, None),
+            Route::Configured(_) => (cfg.connector.as_ref(), cfg.resolver.as_deref()),
+        };
+        let transport = connector
+            .connect_until(target, cfg.clock.as_ref(), resolver, &cfg.limits)
             .await;
         if Deadline::new(total, cfg.clock.as_ref(), self.driver).expired() {
             return Err(Error::new(ErrorKind::TotalTimeout));
@@ -376,18 +374,17 @@ impl Client {
             return Ok(Response {
                 origin: Arc::clone(&hop.origin),
                 stream: hop.stream(),
+                redirected: hop.redirects.followed > 0,
                 status: head.status,
                 url: sent.url,
                 protocol: head.protocol,
                 headers: head.headers,
                 redirect_refused,
-                upload_complete: head.upload_complete,
+                progress: head.progress,
                 reader: Some(reader),
                 timer: deadline.timer(),
                 deadline: Deadline::new(end, Arc::clone(&cfg.clock), self.driver),
-                left: sent.limit,
-                expected,
-                buffered_body: cfg.limits.buffered_body,
+                budget: BodyBudget::new(sent.decoded_limit, expected, cfg.limits.buffered_body),
             });
         }
     }
@@ -396,19 +393,18 @@ impl Client {
 pub struct Response {
     origin: Arc<url::Origin>,
     stream: Option<h2::frame::StreamId>,
+    redirected: bool,
     pub status: StatusCode,
     pub url: Url,
     pub protocol: Protocol,
     pub headers: HeaderMap,
     /// The reason automatic redirect handling stopped at this response, if refused.
     pub redirect_refused: Option<RedirectRefusal>,
-    upload_complete: Arc<std::sync::atomic::AtomicBool>,
+    progress: Arc<session::Progress>,
     reader: Option<Reader>,
     deadline: Deadline<Arc<dyn Clock>>,
     timer: crate::clock::Sleep,
-    left: u64,
-    expected: Option<u64>,
-    buffered_body: u64,
+    budget: BodyBudget,
 }
 impl std::fmt::Debug for Response {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -421,10 +417,17 @@ impl std::fmt::Debug for Response {
     }
 }
 impl Response {
+    fn failure(&self, error: Error) -> Error {
+        error
+            .at(&self.origin, self.stream)
+            .progress(self.progress.failure(), self.redirected)
+    }
+
     /// Whether the transport has accepted the request body. A successful
     /// response can arrive earlier. This does not prove remote persistence.
     pub fn upload_complete(&self) -> bool {
-        self.upload_complete
+        self.progress
+            .upload_complete
             .load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Read the next portion into a caller-owned buffer, resizing it as needed.
@@ -451,18 +454,18 @@ impl Response {
         self.buffer().await
     }
     async fn buffer(&mut self) -> Result<Vec<u8>> {
-        self.left = self.left.min(self.buffered_body);
+        self.budget.collecting();
         let mut data = Vec::new();
         self.read_to_end(&mut data).await?;
         Ok(data)
     }
     pub async fn text(mut self) -> Result<String> {
         String::from_utf8(self.buffer().await?)
-            .map_err(|_| Error::new(ErrorKind::Decode).at(&self.origin, self.stream))
+            .map_err(|_| self.failure(Error::new(ErrorKind::Decode)))
     }
     pub async fn json<T: serde::de::DeserializeOwned>(mut self) -> Result<T> {
         serde_json::from_slice(&self.buffer().await?)
-            .map_err(|_| Error::new(ErrorKind::Json).at(&self.origin, self.stream))
+            .map_err(|_| self.failure(Error::new(ErrorKind::Json)))
     }
 }
 impl AsyncRead for Response {
@@ -473,7 +476,7 @@ impl AsyncRead for Response {
     ) -> Poll<io::Result<usize>> {
         let s = self.get_mut();
         s.poll_body(cx, out)
-            .map_err(|error| io::Error::other(error.at(&s.origin, s.stream)))
+            .map_err(|error| io::Error::other(s.failure(error)))
     }
 }
 
@@ -487,14 +490,7 @@ impl Response {
             return Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
         }
         let reader = self.reader.as_mut().unwrap();
-        let remaining = self
-            .left
-            .min(self.expected.unwrap_or(u64::MAX))
-            .saturating_add(1);
-        let max = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(BODY_BLOCK)
-            .min(out.len());
+        let max = self.budget.probe().min(out.len());
         let n = match Pin::new(reader).poll_read(cx, &mut out[..max]) {
             Poll::Ready(Ok(n)) => n,
             Poll::Pending if self.timer.as_mut().poll(cx).is_ready() => {
@@ -510,17 +506,12 @@ impl Response {
         if n == 0 {
             self.reader = None;
         }
-        if n as u64 > self.left {
+        if let Err(failure) = self.budget.accept(n) {
             self.reader = None;
-            return Poll::Ready(Err(Error::new(ErrorKind::Limit)));
-        }
-        self.left -= n as u64;
-        if let Some(left) = &mut self.expected {
-            if n == 0 && *left != 0 || n as u64 > *left {
-                self.reader = None;
-                return Poll::Ready(Err(Error::new(ErrorKind::Resume)));
-            }
-            *left -= n as u64;
+            return Poll::Ready(Err(Error::new(match failure {
+                BodyFailure::Limit => ErrorKind::Limit,
+                BodyFailure::Short | BodyFailure::Over => ErrorKind::Resume,
+            })));
         }
         Poll::Ready(Ok(n))
     }

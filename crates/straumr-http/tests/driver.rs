@@ -363,6 +363,8 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     .and_then(BlockingResponse::bytes);
     t.join().unwrap();
     if let Err(e) = &result {
+        assert_eq!(e.dispatch(), Dispatch::Sent);
+        assert!(!e.redirected());
         assert_eq!(e.origin(), Some(&Url::parse(&url).unwrap().origin()));
         assert_eq!(e.stream(), h2::frame::StreamId::new(1));
     }
@@ -445,6 +447,9 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
                 .and_then(|e| e.downcast_ref::<Error>())
                 .unwrap();
             assert_eq!(cause.kind(), ErrorKind::Refused);
+            assert_eq!(cause.dispatch(), Dispatch::Sent);
+            assert!(error.redirected());
+            assert_eq!(error.dispatch(), Dispatch::MaybeSent);
             assert_eq!(cause.stream(), error.stream());
         } else {
             assert_eq!(error.kind(), ErrorKind::Limit);
@@ -473,6 +478,7 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
         assert_eq!(result.is_ok(), answered);
         let error = result.and_then(BlockingResponse::bytes).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+        assert_eq!(error.dispatch(), Dispatch::Sent);
         assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
         assert_eq!(error.stream(), h2::frame::StreamId::new(1));
         assert!(!format!("{error:?}").contains("secret"));
@@ -842,6 +848,9 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
             .and_then(|e| e.downcast_ref::<Error>())
             .unwrap();
         assert_eq!(cause.kind(), kind);
+        assert_eq!(cause.dispatch(), Dispatch::NotSent);
+        assert!(error.redirected());
+        assert_eq!(error.dispatch(), Dispatch::MaybeSent);
         assert_eq!(
             cause.connect_stage(),
             staged.then_some(ConnectStage::Connector)
@@ -870,6 +879,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         Authorization,
         FirstWrite,
         AfterOneByte,
+        DuringWrite,
     }
     impl ForwardProxy for Fail {
         fn authorization(&self, _: &str, _: &str) -> Option<http::HeaderValue> {
@@ -882,6 +892,9 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             Ok(None)
         }
         fn before_write(&mut self) -> Result<()> {
+            if matches!(self, Self::DuringWrite) {
+                return Ok(());
+            }
             if matches!(self, Self::AfterOneByte) {
                 *self = Self::FirstWrite;
                 return Ok(());
@@ -892,7 +905,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             unreachable!()
         }
     }
-    struct OneByte;
+    struct OneByte(Fail);
     impl futures_lite::AsyncRead for OneByte {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -908,6 +921,9 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             _: &mut Context<'_>,
             data: &[u8],
         ) -> Poll<io::Result<usize>> {
+            if matches!(self.0, Fail::DuringWrite) {
+                return Poll::Ready(Err(io::Error::other("flush failed")));
+            }
             Poll::Ready(Ok(data.len().min(1)))
         }
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -922,12 +938,17 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             if target.url.host_str() != Some("other.invalid") {
                 return Tcp.connect(target);
             }
-            let mut transport = Transport::origin(OneByte, Protocol::Http1);
+            let mut transport = Transport::origin(OneByte(*self), Protocol::Http1);
             transport.forward = Some(Box::new(*self));
             Box::pin(async move { Ok(transport) })
         }
     }
-    for fail in [Fail::Authorization, Fail::FirstWrite, Fail::AfterOneByte] {
+    for fail in [
+        Fail::Authorization,
+        Fail::FirstWrite,
+        Fail::AfterOneByte,
+        Fail::DuringWrite,
+    ] {
         let (url, peer) = server(|mut s| {
             head(&mut s);
             s.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
@@ -938,10 +959,22 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             ..setup()
         });
         let error = client.send(Request::get(&url).unwrap()).err().unwrap();
+        if matches!(fail, Fail::DuringWrite) {
+            assert_eq!(error.kind(), ErrorKind::Transport);
+            assert_eq!(error.dispatch(), Dispatch::MaybeSent);
+            assert!(error.redirected());
+            peer.join().unwrap();
+            continue;
+        }
         let cause = std::error::Error::source(&error)
             .and_then(|e| e.downcast_ref::<Error>())
             .unwrap();
         assert_eq!(cause.connect_stage(), None);
+        assert!(error.redirected());
+        assert_eq!(error.dispatch(), Dispatch::MaybeSent);
+        if !matches!(fail, Fail::AfterOneByte) {
+            assert_eq!(cause.dispatch(), Dispatch::NotSent);
+        }
         assert_eq!(
             cause.kind(),
             match fail {
@@ -1043,7 +1076,7 @@ fn driver_wire_limit_and_no_content_framing() {
     assert_eq!(
         exchange(
             Config {
-                wire_limit: 2,
+                wire_limit: WireBytes(2),
                 ..setup()
             },
             |s| s
@@ -1405,7 +1438,7 @@ fn unix_socket_on_tokio() {
 fn buffered_helpers_have_a_separate_limit() {
     let cfg = Config {
         limits: ClientLimits {
-            buffered_body: 2,
+            buffered_body: BufferedBytes(2),
             ..ClientLimits::default()
         },
         ..setup()
@@ -1458,6 +1491,8 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), ErrorKind::Connect);
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
+    assert_eq!(error.dispatch(), Dispatch::NotSent);
     assert_eq!(
         error.origin(),
         Some(&Url::parse("http://example.invalid").unwrap().origin())

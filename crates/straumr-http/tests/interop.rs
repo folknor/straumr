@@ -145,7 +145,7 @@ fn interop_compression() {
                 "accepted trailing junk after {encoding}"
             );
             let mut req = p.get(&format!("/{encoding}"));
-            req.limit = Some(1024);
+            req.decoded_limit = Some(DecodedBytes(1024));
             assert_eq!(
                 c.send(req).unwrap().bytes().unwrap_err().kind(),
                 ErrorKind::Limit
@@ -156,7 +156,7 @@ fn interop_compression() {
             200000
         );
         let mut req = p.get("/br");
-        req.limit = Some(1024);
+        req.decoded_limit = Some(DecodedBytes(1024));
         assert_eq!(
             c.send(req).unwrap().bytes().unwrap_err().kind(),
             ErrorKind::Limit

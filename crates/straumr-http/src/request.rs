@@ -12,7 +12,8 @@ pub struct Request {
     pub(crate) resume: Option<resume::Download>,
     pub expect_continue: bool,
     pub redirects: Option<Redirect>,
-    pub limit: Option<u64>,
+    /// Override the default decoded response size for this redirect chain.
+    pub decoded_limit: Option<DecodedBytes>,
 }
 pub(crate) struct DebugHeaders<'a>(pub(crate) &'a HeaderMap);
 
@@ -54,7 +55,7 @@ impl Request {
             resume: None,
             expect_continue: false,
             redirects: None,
-            limit: None,
+            decoded_limit: None,
         })
     }
     pub fn get(url: &str) -> Result<Self> {

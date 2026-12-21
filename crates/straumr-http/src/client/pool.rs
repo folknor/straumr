@@ -225,12 +225,11 @@ impl Pool {
             let mut origins = self.lock()?;
             let origin = origins.get_mut(key).ok_or(Error::new(ErrorKind::NotSent))?;
             retired |= origin.prune(self.max_idle);
-            if self.max_idle > 0
-                && let Some(reservation) = origin
-                    .connections
-                    .iter()
-                    .filter(|c| c.partition == partition)
-                    .find_map(|c| c.entry.reserve())
+            if let Some(reservation) = origin
+                .connections
+                .iter()
+                .filter(|c| c.partition == partition)
+                .find_map(|c| c.entry.reserve())
             {
                 return Ok(Checkout::Reused(reservation));
             }

@@ -1,12 +1,9 @@
 //! Dialling, and the one socket type over both reactors.
 use crate::Clock;
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
-/// Default budget for establishing an HTTP connection.
-pub const DEFAULT_CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
-
+mod tuning;
 pub use straumr_http_core::DEFAULT_TCP_KEEPALIVE;
-
-const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DnsPool};
 
 use std::io::Result;
 use std::{
@@ -132,33 +129,38 @@ pub(crate) fn loopback_name(host: &str) -> bool {
 }
 
 pub async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    let list = match host.parse::<IpAddr>() {
-        Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) if loopback_name(host) => vec![
-            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
-            SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
-        ],
-        Err(_) => {
-            // The OS resolver is synchronous. Keep the permit in the work
-            // item so cancelling its waiter cannot admit another lookup
-            // until the OS call has actually returned.
-            static DNS: async_lock::Semaphore = async_lock::Semaphore::new(16);
-            let permit = DNS.acquire().await;
-            let host = host.to_owned();
-            crate::offload::run(move || {
-                use std::net::ToSocketAddrs;
-                let _permit = permit;
-                (host.as_str(), port)
-                    .to_socket_addrs()
-                    .map(Iterator::collect)
-            })
-            .await?
+    DnsPool::default().resolve(host, port).await
+}
+
+impl DnsPool {
+    pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        let list = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) if loopback_name(host) => vec![
+                SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
+                SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+            ],
+            Err(_) => {
+                // The OS resolver is synchronous. Keep the permit in the work
+                // item so cancelling its waiter cannot admit another lookup
+                // until the OS call has actually returned.
+                let permit = self.0.acquire_arc().await;
+                let host = host.to_owned();
+                crate::offload::run(move || {
+                    use std::net::ToSocketAddrs;
+                    let _permit = permit;
+                    (host.as_str(), port)
+                        .to_socket_addrs()
+                        .map(Iterator::collect)
+                })
+                .await?
+            }
+        };
+        if list.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
         }
-    };
-    if list.is_empty() {
-        return Err(io::ErrorKind::NotFound.into());
+        Ok(list)
     }
-    Ok(list)
 }
 /// Alternate the address families, starting with that of the first.
 fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -181,6 +183,23 @@ pub async fn dial(
     list: Vec<SocketAddr>,
     reactor: Driver,
     keepalive: Option<Duration>,
+) -> Result<Socket> {
+    dial_with_delay(
+        list,
+        reactor,
+        keepalive,
+        DEFAULT_ATTEMPT_DELAY,
+        &crate::SystemClock,
+    )
+    .await
+}
+
+pub(crate) async fn dial_with_delay(
+    list: Vec<SocketAddr>,
+    reactor: Driver,
+    keepalive: Option<Duration>,
+    delay: Duration,
+    clock: &dyn Clock,
 ) -> Result<Socket> {
     type Attempt = Pin<Box<dyn Future<Output = io::Result<Socket>> + Send>>;
     let mut waiting = interleave(list).into_iter();
@@ -217,8 +236,8 @@ pub async fn dial(
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpAlternateAddress);
                 }
                 running.push(Box::pin(connect(addr, reactor, keepalive)));
-                let deadline = crate::SystemClock.now_on(reactor) + CONNECTION_ATTEMPT_DELAY;
-                timer = Some(crate::SystemClock::timer(deadline, reactor));
+                let deadline = crate::clock::after(clock.now_on(reactor), delay);
+                timer = Some(clock.sleep_on(deadline, reactor));
             } else if running.is_empty() {
                 let e = std::mem::replace(&mut last, io::ErrorKind::NotFound.into());
                 return Poll::Ready(Err(e));
@@ -273,5 +292,15 @@ mod tests {
         for name in ["localhost.example", "notlocalhost", "localhostx"] {
             assert!(!loopback_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn lookup_budget_is_shared_and_bypassed_for_loopback() {
+        use futures_lite::future::{block_on, poll_once};
+        let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
+        let clone = pool.clone();
+        let _guard = pool.0.try_acquire().unwrap();
+        assert!(block_on(poll_once(clone.resolve("example.invalid", 80))).is_none());
+        assert_eq!(block_on(clone.resolve("localhost", 80)).unwrap().len(), 2);
     }
 }

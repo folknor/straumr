@@ -1,4 +1,3 @@
-#[cfg(feature = "high-level-client")]
 use std::time::Duration;
 use std::{future::Future, pin::Pin, time::Instant};
 
@@ -111,7 +110,6 @@ impl<C: std::ops::Deref<Target: Clock>> Deadline<C> {
     }
 }
 
-#[cfg(feature = "high-level-client")]
 pub(crate) fn after(now: Instant, duration: Duration) -> Instant {
     // Very large caller budgets saturate to the last instant this clock can
     // represent. Ordinary budgets take only the first checked addition.

@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     body::Reader,
     h2::frame::StreamId,
-    limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL, STREAMS},
+    limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL},
 };
 use async_channel::Receiver;
 use futures_lite::{AsyncRead, AsyncWrite, Stream};
@@ -16,6 +16,7 @@ use std::{
     },
     task::{Context, Poll},
 };
+use straumr_diagnostics::HttpRetirement as Retirement;
 
 #[path = "h1/engine.rs"]
 mod http1;
@@ -23,7 +24,7 @@ mod http1;
 mod http2;
 
 use pipe::{Capacity, Job};
-pub(crate) use pipe::{Entry, Head, Pipe, Reservation};
+pub(crate) use pipe::{Entry, Head, Pipe, Progress, Reservation};
 
 mod pipe {
     //! Admission permits and a single-producer, single-reader response pipe.
@@ -35,16 +36,73 @@ mod pipe {
         sync::{Mutex, atomic::AtomicUsize},
     };
 
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    enum ConnState {
+        #[default]
+        Open,
+        // The initial reservation is the only job that may be admitted.
+        SingleUse(Retirement),
+        Draining(Retirement),
+        Closed(Retirement),
+    }
+
     #[derive(Default)]
     pub(super) struct Capacity {
-        pub(super) used: AtomicUsize,
+        used: AtomicUsize,
         pub(super) max: AtomicUsize,
-        pub(super) retired: AtomicBool,
+        state: Mutex<ConnState>,
+        pub(super) wake: AtomicWaker,
+    }
+    impl Capacity {
+        fn state(&self) -> std::sync::MutexGuard<'_, ConnState> {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        pub(super) fn admit(&self) -> bool {
+            let mut state = self.state();
+            match *state {
+                ConnState::Open => true,
+                ConnState::SingleUse(reason) => {
+                    *state = ConnState::Draining(reason);
+                    true
+                }
+                ConnState::Draining(_) | ConnState::Closed(_) => false,
+            }
+        }
+        pub(super) fn drain(&self, reason: Retirement) {
+            let mut state = self.state();
+            match *state {
+                ConnState::Open => *state = ConnState::Draining(reason),
+                ConnState::SingleUse(first) => *state = ConnState::Draining(first),
+                ConnState::Draining(_) | ConnState::Closed(_) => {}
+            }
+        }
+        pub(super) fn drained(&self) -> bool {
+            match *self.state() {
+                ConnState::Open => false,
+                ConnState::SingleUse(_) => self.used.load(SeqCst) == 0,
+                ConnState::Draining(_) | ConnState::Closed(_) => true,
+            }
+        }
+        pub(super) fn close(&self, fallback: Retirement) -> Retirement {
+            let mut state = self.state();
+            let reason = match *state {
+                ConnState::Open => fallback,
+                ConnState::SingleUse(reason)
+                | ConnState::Draining(reason)
+                | ConnState::Closed(reason) => reason,
+            };
+            *state = ConnState::Closed(reason);
+            reason
+        }
     }
     struct Permit(Arc<Capacity>);
     impl Drop for Permit {
         fn drop(&mut self) {
-            self.0.used.fetch_sub(1, SeqCst);
+            if self.0.used.fetch_sub(1, SeqCst) == 1 {
+                self.0.wake.wake();
+            }
         }
     }
 
@@ -52,20 +110,22 @@ mod pipe {
     pub(crate) struct Entry {
         tx: Sender<Job>,
         cap: Arc<Capacity>,
-        reusable: bool,
     }
     impl Entry {
         pub(super) fn open(
             limit: usize,
-            reusable: bool,
+            single: Option<Retirement>,
         ) -> Result<(Self, Reservation, Receiver<Job>)> {
-            let (tx, rx) = async_channel::bounded(limit);
+            // Every queued job already holds a permit. Avoid allocating the
+            // configured stream ceiling up front for each new connection.
+            let (tx, rx) = async_channel::unbounded();
             let cap = Arc::new(Capacity::default());
             cap.max.store(limit, SeqCst);
-            let entry = Entry { tx, cap, reusable };
-            let reservation = entry
-                .reserve_initial()
-                .ok_or(Error::new(ErrorKind::NotSent))?;
+            let entry = Entry { tx, cap };
+            let reservation = entry.reserve().ok_or(Error::new(ErrorKind::NotSent))?;
+            if let Some(reason) = single {
+                *entry.cap.state() = ConnState::SingleUse(reason);
+            }
             Ok((entry, reservation, rx))
         }
         pub(super) fn capacity(&self) -> Arc<Capacity> {
@@ -75,20 +135,12 @@ mod pipe {
         pub fn closed(&self) -> bool {
             self.tx.is_closed()
         }
-        fn available(&self) -> bool {
-            !self.tx.is_closed() && !self.cap.retired.load(SeqCst)
-        }
         pub fn idle(&self) -> bool {
             self.cap.used.load(SeqCst) == 0
         }
         pub fn reserve(&self) -> Option<Reservation> {
-            if !self.reusable {
-                return None;
-            }
-            self.reserve_initial()
-        }
-        fn reserve_initial(&self) -> Option<Reservation> {
-            if !self.available() {
+            let state = self.cap.state();
+            if self.tx.is_closed() || *state != ConnState::Open {
                 return None;
             }
             let mut n = self.cap.used.load(SeqCst);
@@ -113,7 +165,7 @@ mod pipe {
     }
     pub(crate) struct Reservation(Entry, Arc<Permit>);
     pub(crate) struct Head {
-        pub upload_complete: Arc<AtomicBool>,
+        pub progress: Arc<Progress>,
         pub status: StatusCode,
         pub headers: HeaderMap,
         pub request_headers: HeaderMap,
@@ -140,7 +192,7 @@ mod pipe {
                     pipe,
                     _permit: self.1,
                 })
-                .map_err(|_| Error::new(ErrorKind::NotSent).unprocessed())?;
+                .map_err(|_| Error::new(ErrorKind::NotSent))?;
             let head = rx
                 .recv()
                 .await
@@ -150,7 +202,8 @@ mod pipe {
     }
     impl Job {
         pub(super) fn reject(self, error: Error) {
-            drop(self.tx.try_send(Err(error.unprocessed())));
+            self.pipe.dispatch.finish(Dispatch::NotSent);
+            drop(self.tx.try_send(Err(error)));
         }
     }
     impl Drop for Job {
@@ -179,8 +232,32 @@ mod pipe {
         bytes: VecDeque<u8>,
         done: Option<Result<()>>,
     }
+    // Claim admission before encoding. A caller timing out while still
+    // waiting can claim it instead, preventing a later request write.
+    #[derive(Default)]
+    pub(crate) struct Progress {
+        pub(crate) upload_complete: AtomicBool,
+        claimed: AtomicBool,
+        outcome: std::sync::OnceLock<Dispatch>,
+    }
+    impl Progress {
+        pub(super) fn claim(&self) -> bool {
+            !self.claimed.swap(true, SeqCst)
+        }
+        pub(super) fn finish(&self, dispatch: Dispatch) {
+            self.outcome.get_or_init(|| dispatch);
+        }
+        pub(crate) fn failure(&self) -> Dispatch {
+            if self.claim() {
+                self.finish(Dispatch::NotSent);
+            }
+            self.outcome.get().copied().unwrap_or(Dispatch::MaybeSent)
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct Pipe {
+        pub(crate) dispatch: Arc<Progress>,
         // Publish the stream to the caller as soon as it is assigned. The
         // caller's total deadline can win before the response head arrives.
         pub(crate) stream: std::sync::OnceLock<StreamId>,
@@ -265,13 +342,36 @@ mod pipe {
     }
 }
 
+// Byte positions relative to the shared output queue. Bytes preceding
+// this request (including HTTP/2 control frames) never count for it.
+struct WriteSpan {
+    ahead: usize,
+    end: Option<usize>,
+    started: bool,
+}
+
+impl WriteSpan {
+    fn advance(&mut self, n: usize) -> bool {
+        self.started |= n > self.ahead;
+        self.ahead = self.ahead.saturating_sub(n);
+        if let Some(end) = &mut self.end {
+            *end = end.saturating_sub(n);
+            if *end == 0 {
+                self.end = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 struct Exchange<Upload> {
+    span: WriteSpan,
     job: Job,
     upload: Option<(Upload, Reader)>,
     left: Option<u64>,
     // Bytes ahead of the end of this body in the shared output queue.
     queued: Option<usize>,
-    complete: Arc<AtomicBool>,
     success: bool,
     chunk: Vec<u8>,
     pos: usize,
@@ -282,7 +382,17 @@ struct Exchange<Upload> {
     stopped: bool,
 }
 impl<Upload: Copy> Exchange<Upload> {
-    fn new(mut job: Job, upload: Option<Upload>, now: Instant, cfg: &Config) -> Self {
+    fn new(
+        mut job: Job,
+        upload: Option<Upload>,
+        now: Instant,
+        cfg: &Config,
+        span: WriteSpan,
+    ) -> Self {
+        job.pipe
+            .dispatch
+            .upload_complete
+            .store(upload.is_none(), SeqCst);
         let left = job.req.body.length;
         let upload = upload.map(|id| {
             (
@@ -295,10 +405,10 @@ impl<Upload: Copy> Exchange<Upload> {
         let head_end = after(now, job.req.head_timeout.unwrap_or(cfg.head_timeout));
         Self {
             job,
+            span,
             left,
             queued: None,
             success: false,
-            complete: Arc::new(AtomicBool::new(upload.is_none())),
             upload,
             chunk: Vec::new(),
             pos: 0,
@@ -311,10 +421,10 @@ impl<Upload: Copy> Exchange<Upload> {
     }
 
     // Ready(Ok(0)) means the upload finished. A blocked window is Pending.
-    fn poll_upload(
+    fn poll_upload<E: Engine<Upload = Upload>>(
         &mut self,
         cx: &mut Context<'_>,
-        wire: &mut impl Engine<Upload = Upload>,
+        wire: &mut E,
     ) -> Poll<Result<usize>> {
         let Some((upload, reader)) = &mut self.upload else {
             return Poll::Pending;
@@ -344,21 +454,32 @@ impl<Upload: Copy> Exchange<Upload> {
         }
         if (self.left == Some(0) || self.chunk.is_empty())
             && self.queued.is_none()
-            && !self.complete.load(SeqCst)
+            && !self.job.pipe.dispatch.upload_complete.load(SeqCst)
         {
             self.queued = Some(wire.output().len());
+            // A fixed-length HTTP/1 request ends at its last body byte.
+            // HTTP/2 still owes the END_STREAM frame.
+            if E::PROTOCOL == Protocol::Http1 {
+                self.span.end = self.queued;
+            }
         }
         if self.chunk.is_empty() {
             self.upload = None;
+            if E::PROTOCOL == Protocol::Http2 {
+                self.span.end = Some(wire.output().len());
+            }
         }
         Poll::Ready(Ok(n))
     }
 
     fn written(&mut self, n: usize) {
+        if self.span.advance(n) {
+            self.job.pipe.dispatch.finish(Dispatch::Sent);
+        }
         if let Some(queued) = &mut self.queued {
             *queued = queued.saturating_sub(n);
             if *queued == 0 {
-                self.complete.store(true, SeqCst);
+                self.job.pipe.dispatch.upload_complete.store(true, SeqCst);
                 self.queued = None;
             }
         }
@@ -381,7 +502,7 @@ impl<Upload: Copy> Exchange<Upload> {
             self.waiting = None;
         }
         let sent = self.job.tx.try_send(Ok(Head {
-            upload_complete: Arc::clone(&self.complete),
+            progress: Arc::clone(&self.job.pipe.dispatch),
             status,
             headers,
             protocol,
@@ -427,6 +548,7 @@ enum ExchangeEvent<'a> {
 enum Step<'a, K> {
     NeedInput,
     Control,
+    Retire(Retirement),
     Exchange(K, ExchangeEvent<'a>),
 }
 
@@ -435,10 +557,6 @@ trait Engine: Send + 'static {
     type Upload: Copy + Send;
     const PROTOCOL: Protocol;
     fn limit(&self) -> usize;
-    fn retired(&self) -> bool;
-    fn reusable(&self) -> bool {
-        true
-    }
     // On an exclusive wire every read or write advances the same exchange.
     // Its unread pipe also bounds how far the pump may read ahead.
     fn exclusive(&self) -> Option<(Self::Key, usize)> {
@@ -449,13 +567,13 @@ trait Engine: Send + 'static {
     }
     fn begin(&mut self, request: &Request) -> Result<(Self::Key, Option<Self::Upload>)>;
     fn send(&mut self, upload: Self::Upload, bytes: &[u8]) -> Result<usize>;
-    fn reset(&mut self, key: Self::Key);
+    fn reset(&mut self, key: Self::Key) -> Option<Retirement>;
     fn stop_upload(&mut self) {}
     fn release(&mut self, _key: Self::Key, _n: usize) {}
     fn feed(&mut self, bytes: &[u8], idle: bool, now: Instant) -> Result<usize>;
     fn poll(&mut self, idle: bool) -> Result<Step<'_, Self::Key>>;
-    fn response_end(&mut self) -> Result<()> {
-        Ok(())
+    fn response_end(&mut self) -> Result<Option<Retirement>> {
+        Ok(None)
     }
     fn tick(&mut self, _now: Instant) -> Result<Option<Instant>> {
         Ok(None)
@@ -499,19 +617,17 @@ struct Session<E: Engine> {
 
 impl<E: Engine> Session<E> {
     fn update_capacity(&self) {
-        if self.wire.retired() {
-            self.cap.retired.store(true, SeqCst);
-        }
         self.cap.max.store(self.wire.limit(), SeqCst);
     }
     fn admit(&mut self, job: Job, now: Instant) {
-        if job.tx.is_closed() {
+        let admitted = self.cap.admit();
+        if job.tx.is_closed() || !job.pipe.dispatch.claim() {
             if self.active.is_empty() {
                 self.empty_since = Some(now);
             }
             return;
         }
-        if now >= job.end || self.cap.retired.load(SeqCst) {
+        if now >= job.end || !admitted {
             if self.active.is_empty() {
                 self.empty_since = Some(now);
             }
@@ -523,6 +639,7 @@ impl<E: Engine> Session<E> {
             job.reject(error);
             return;
         }
+        let ahead = self.wire.output().len();
         let (key, upload) = match self.wire.begin(&job.req) {
             Ok(k) => k,
             Err(e) => {
@@ -537,26 +654,37 @@ impl<E: Engine> Session<E> {
         if let Some(stream) = E::stream(key) {
             job.pipe.stream.get_or_init(|| stream);
         }
+        let span = WriteSpan {
+            ahead,
+            end: upload.is_none().then(|| self.wire.output().len()),
+            started: false,
+        };
         self.active
-            .insert(key, Exchange::new(job, upload, now, &self.cfg));
+            .insert(key, Exchange::new(job, upload, now, &self.cfg, span));
     }
     fn end(&mut self, key: E::Key, result: Result<()>, now: Instant) {
         if let Some(x) = self.active.remove(&key) {
-            let result = if result.is_ok() && x.success && !x.complete.load(SeqCst) {
-                Err(Error::new(ErrorKind::Upload))
-            } else {
-                result
-            };
-            if result.is_err() || x.stopped || x.upload.is_some() {
-                self.wire.reset(key);
+            let result =
+                if result.is_ok() && x.success && !x.job.pipe.dispatch.upload_complete.load(SeqCst)
+                {
+                    Err(Error::new(ErrorKind::Upload))
+                } else {
+                    result
+                };
+            if (result.is_err() || x.stopped || x.upload.is_some())
+                && let Some(reason) = self.wire.reset(key)
+            {
+                self.cap.drain(reason);
             }
             if self.active.is_empty() {
                 self.empty_since = Some(now);
-                if self.cfg.idle_pool.is_none() {
-                    self.cap.retired.store(true, SeqCst);
-                }
             }
             self.update_capacity();
+            // A local HTTP/2 reset appends to the queue. Its HEADERS can
+            // still go out, even when no byte of this stream has gone yet.
+            if !x.span.started && self.wire.output().is_empty() {
+                x.job.pipe.dispatch.finish(Dispatch::NotSent);
+            }
             x.job.finish(x.answered, result);
         }
     }
@@ -579,6 +707,10 @@ impl<E: Engine> Session<E> {
         loop {
             let (key, event) = match self.wire.poll(self.active.is_empty())? {
                 Step::NeedInput => break,
+                Step::Retire(reason) => {
+                    self.cap.drain(reason);
+                    continue;
+                }
                 Step::Control => {
                     self.update_capacity();
                     continue;
@@ -618,7 +750,9 @@ impl<E: Engine> Session<E> {
                 }
             };
             if end {
-                self.wire.response_end()?;
+                if let Some(reason) = self.wire.response_end()? {
+                    self.cap.drain(reason);
+                }
                 self.end(key, Ok(()), now);
             }
         }
@@ -656,14 +790,13 @@ impl<E: Engine> Session<E> {
             self.end(k, Err(e), now);
         }
         if self.active.is_empty() {
-            if self.cap.retired.load(SeqCst)
-                || !self.wire.reusable() && self.cap.used.load(SeqCst) == 0
-            {
+            if self.cap.drained() {
                 return Ok(None);
             }
             if let (Some(start), Some(pool)) = (self.empty_since, self.cfg.idle_pool) {
                 let expiry = after(start, pool.timeout.get());
                 if now >= expiry {
+                    self.cap.drain(Retirement::IdleTimeout);
                     return Ok(None);
                 }
                 next = next.min(expiry);
@@ -677,28 +810,13 @@ impl<E: Engine> Session<E> {
         let mut failed = Vec::new();
         // Start after the last writer. A continuously ready first stream
         // must not monopolize the connection window or output budget.
-        // Each active exchange owns a permit, and the permit cap is at most
-        // STREAMS. Keep the snapshot on the stack for the upload hot path.
-        let Some(&start) = self.active.keys().next() else {
-            return false;
-        };
-        let mut order = [start; STREAMS];
-        let mut count = 0;
-        for &key in self.active.keys() {
-            order[count] = key;
-            count += 1;
-        }
-        let keys = &mut order[..count];
-        if let Some(turn) = self.turn {
-            let first = keys.partition_point(|k| *k <= turn);
-            keys.rotate_left(first);
-        }
-        for &key in keys.iter() {
-            let x = self.active.get_mut(&key).unwrap();
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = self.turn;
+        let mut visit = |(&key, x): (&E::Key, &mut Exchange<E::Upload>)| {
             x.job.pipe.pump.register(cx.waker());
             if x.job.pipe.cancel.load(SeqCst) {
                 changed = true;
-                continue;
+                return;
             }
             match x.poll_upload(cx, &mut *self.wire) {
                 Poll::Ready(Ok(n)) => {
@@ -711,6 +829,14 @@ impl<E: Engine> Session<E> {
                 Poll::Ready(Err(e)) => failed.push((key, e)),
                 Poll::Pending => {}
             }
+        };
+        if let Some(turn) = start {
+            self.active
+                .range_mut((Excluded(turn), Unbounded))
+                .for_each(&mut visit);
+            self.active.range_mut(..=turn).for_each(visit);
+        } else {
+            self.active.iter_mut().for_each(visit);
         }
         for (key, error) in failed {
             self.end(key, Err(error), now);
@@ -742,15 +868,22 @@ pub(super) fn spawn(
     driver: Driver,
     admission: async_lock::SemaphoreGuardArc,
 ) -> Result<(Entry, Reservation)> {
+    let single = if transport.forward.is_some() {
+        Some(Retirement::ForwardProxy)
+    } else if cfg.idle_pool.is_none() {
+        Some(Retirement::ReuseDisabled)
+    } else {
+        None
+    };
     match transport.protocol {
         Protocol::Http1 => {
             let wire = http1::H1Engine::new(&cfg, transport.forward)?;
-            launch(wire, transport.io, cfg, driver, admission)
+            launch(wire, transport.io, cfg, driver, admission, single)
         }
         Protocol::Http2 if transport.forward.is_some() => Err(Error::new(ErrorKind::Invalid)),
         Protocol::Http2 => {
             let wire = http2::H2Engine::new(&cfg, cfg.clock.now_on(driver));
-            launch(wire, transport.io, cfg, driver, admission)
+            launch(wire, transport.io, cfg, driver, admission, single)
         }
     }
 }
@@ -761,8 +894,9 @@ fn launch<E: Engine>(
     cfg: Arc<Config>,
     driver: Driver,
     admission: async_lock::SemaphoreGuardArc,
+    single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
-    let (entry, reservation, rx) = Entry::open(wire.limit(), wire.reusable())?;
+    let (entry, reservation, rx) = Entry::open(wire.limit(), single)?;
     let session = Session {
         wire: Box::new(wire),
         active: BTreeMap::new(),
@@ -802,6 +936,7 @@ async fn pump<E: Engine>(
     let mut buf = vec![0; BODY_BLOCK];
     let mut flush = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
+        s.cap.wake.register(cx.waker());
         // Limit work per wake even when both ends are continuously ready.
         for _ in 0..PUMP_STEPS_PER_POLL {
             let now = s.cfg.clock.now_on(driver);
@@ -814,6 +949,7 @@ async fn pump<E: Engine>(
                     Poll::Ready(Ok(n)) => {
                         s.received(&buf[..n], now)?;
                         if n == 0 {
+                            s.cap.drain(Retirement::PeerClosed);
                             // An idle close or the end of a close-delimited body.
                             return Poll::Ready(if s.active.is_empty() {
                                 Ok(())
@@ -844,12 +980,30 @@ async fn pump<E: Engine>(
             }
             progress |= s.uploads(cx, now);
             if !s.wire.output().is_empty() {
-                s.wire.before_write()?;
+                s.wire.before_write().map_err(|e| {
+                    if s.wire
+                        .exclusive()
+                        .and_then(|(key, _)| s.active.get(&key))
+                        .is_some_and(|x| x.span.started)
+                    {
+                        Error::with_source(ErrorKind::Transport, e)
+                    } else {
+                        e
+                    }
+                })?;
                 match Pin::new(&mut io).poll_write(cx, s.wire.output()) {
                     Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()));
                     }
                     Poll::Ready(Err(e)) => {
+                        // A layered transport can accept plaintext and then
+                        // fail flushing the record within this same call.
+                        let offered = s.wire.output().len();
+                        for x in s.active.values() {
+                            if x.span.ahead < offered {
+                                x.job.pipe.dispatch.finish(Dispatch::MaybeSent);
+                            }
+                        }
                         return Poll::Ready(Err(Error::with_source(
                             crate::ErrorKind::Transport,
                             e,
@@ -896,13 +1050,118 @@ async fn pump<E: Engine>(
         Poll::Pending
     })
     .await;
-    s.cap.retired.store(true, SeqCst);
-    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired);
+    let reason = s.cap.close(if result.is_err() {
+        Retirement::Failure
+    } else {
+        Retirement::PoolDropped
+    });
+    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired { reason });
     rx.close();
     while let Ok(job) = rx.try_recv() {
         job.reject(Error::new(ErrorKind::NotSent));
     }
     for x in s.active.into_values() {
+        if !x.span.started {
+            x.job.pipe.dispatch.finish(Dispatch::NotSent);
+        }
         x.job.finish(x.answered, result.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_blocks_reservations_and_preserves_the_first_reason() {
+        for reason in [Retirement::ForwardProxy, Retirement::ReuseDisabled] {
+            let (entry, reservation, _rx) = Entry::open(3, Some(reason)).unwrap();
+            let cap = entry.capacity();
+            assert!(entry.reserve().is_none());
+            assert!(!cap.drained());
+            assert!(cap.admit());
+            assert!(!cap.admit());
+            drop(reservation);
+            assert!(cap.drained());
+            assert!(entry.reserve().is_none());
+            cap.drain(Retirement::Http1NonPersistent);
+            assert_eq!(cap.close(Retirement::Failure), reason);
+        }
+        let (entry, reservation, _rx) = Entry::open(2, None).unwrap();
+        let cap = entry.capacity();
+        assert!(entry.reserve().is_some());
+        cap.drain(Retirement::GoAway);
+        assert!(entry.reserve().is_none());
+        assert!(!cap.admit());
+        drop(reservation);
+        assert_eq!(cap.close(Retirement::PeerClosed), Retirement::GoAway);
+    }
+
+    #[test]
+    fn cancelled_before_admission_prevents_writes() {
+        let progress = Progress::default();
+        assert_eq!(progress.failure(), Dispatch::NotSent);
+        assert!(!progress.claim());
+        let admitted = Progress::default();
+        assert!(admitted.claim());
+        assert_eq!(admitted.failure(), Dispatch::MaybeSent);
+    }
+
+    #[test]
+    fn multiplexed_uploads_track_each_request_past_the_preface() {
+        let now = Instant::now();
+        let mut cfg = Config::default();
+        cfg.limits.h2_streams = 40;
+        cfg.validate().unwrap();
+        let wire = Box::new(http2::H2Engine::new(&cfg, now));
+        let prefix = wire.output().len();
+        let (entry, first, rx) = Entry::open(wire.limit(), None).unwrap();
+        let mut pump = Session {
+            wire,
+            cfg: Arc::new(cfg),
+            cap: entry.capacity(),
+            active: BTreeMap::new(),
+            turn: None,
+            empty_since: None,
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut readers = Vec::new();
+        let reservations = std::iter::once(first).chain((1..40).map(|_| entry.reserve().unwrap()));
+        for r in reservations {
+            let request = Request::new(Method::POST, "http://example.test/")
+                .unwrap()
+                .body(Body::bytes(b"x"));
+            let mut receive =
+                Box::pin(r.start(request, now + Duration::from_secs(1), Arc::default()));
+            assert!(receive.as_mut().poll(&mut cx).is_pending());
+            readers.push(receive);
+            pump.admit(rx.try_recv().unwrap(), now);
+        }
+        assert_eq!(pump.active.len(), 40);
+        assert!(entry.reserve().is_none());
+        assert!(pump.uploads(&mut cx, now));
+        assert!(pump.uploads(&mut cx, now));
+        assert!(pump.active.values().all(|x| x.upload.is_none()));
+        for x in pump.active.values_mut() {
+            x.written(prefix);
+            assert!(!x.span.started);
+            x.written(1);
+        }
+        assert_eq!(pump.active.values().filter(|x| x.span.started).count(), 1);
+        let first_end = pump.active.values().next().unwrap().span.end.unwrap();
+        for x in pump.active.values_mut() {
+            x.written(first_end);
+        }
+        assert_eq!(
+            pump.active
+                .values()
+                .filter(|x| x.job.pipe.dispatch.failure() == Dispatch::Sent)
+                .count(),
+            1
+        );
+        for x in pump.active.values_mut() {
+            x.written(pump.wire.output().len() - prefix - 1 - first_end);
+            assert_eq!(x.job.pipe.dispatch.failure(), Dispatch::Sent);
+        }
     }
 }
