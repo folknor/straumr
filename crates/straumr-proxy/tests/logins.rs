@@ -246,6 +246,38 @@ fn digest_on_forwarded_requests() {
     assert_eq!(proxy.heads().len(), 2);
 }
 
+#[cfg(feature = "http-connector")]
+#[test]
+fn forwarding_reports_a_login_basic_cannot_encode() {
+    use std::error::Error as _;
+    use straumr_http::{BlockingClient, Config, Request};
+    use straumr_proxy::{HttpConnector, InvalidInput};
+
+    let addr = serve(|mut s| {
+        let request = String::from_utf8(head(&mut s)).unwrap();
+        assert!(request.starts_with("GET http://example.invalid/ "));
+        assert!(field(&request, "Proxy-Authorization").is_none());
+        s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=proxy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let routes = through(&format!("http://u%3Av:pw@{addr}"));
+    let client = BlockingClient::new(Config {
+        connector: Arc::new(HttpConnector::new(routes).forward_http()),
+        ..Config::default()
+    });
+    for _ in 0..2 {
+        let err = client
+            .send(Request::get("http://example.invalid/").unwrap())
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err.source()
+                .and_then(|source| source.downcast_ref::<Error>()),
+            Some(Error::Invalid(InvalidInput::BasicCredentials))
+        ));
+    }
+}
+
 /// MS-NLMP section 4.2.4's CHALLENGE_MESSAGE.
 fn challenge() -> String {
     let hex = "4e544c4d53535000020000000c000c003800000033828ae20123456789abcdef\

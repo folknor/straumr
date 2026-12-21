@@ -124,7 +124,7 @@ impl ForwardProxy for Exchange {
         challenges: &[&[u8]],
     ) -> straumr_http::Result<()> {
         let sent = self.sends_credentials();
-        let refused = if let Some(mut permit) = self.login.permit.take() {
+        let (refused, digest_retry) = if let Some(mut permit) = self.login.permit.take() {
             permit.answered();
             let verdict = LoginVerdict::judge(
                 status.as_u16(),
@@ -136,14 +136,22 @@ impl ForwardProxy for Exchange {
                 || challenges.iter().copied(),
             );
             permit.record(&verdict);
-            matches!(verdict, LoginVerdict::Refused)
+            (
+                matches!(verdict, LoginVerdict::Refused),
+                matches!(verdict, LoginVerdict::Retry(_)),
+            )
         } else {
             // Application-supplied authorization has no cached login.
-            sent
+            (sent, false)
         };
         if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
             let reason = if refused {
                 Error::AuthenticationRejected
+            } else if !digest_retry
+                && challenges.iter().copied().any(crate::digest::offers_basic)
+                && let Some(error) = self.login.basic_error.take()
+            {
+                error
             } else {
                 Error::AuthenticationRequired
             };

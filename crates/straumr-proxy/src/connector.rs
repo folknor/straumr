@@ -89,6 +89,7 @@ pub(crate) struct Forward {
     /// Sent with the request, unless a Digest nonce answers it instead.
     pub auth: Option<http::HeaderValue>,
     pub permit: Option<Permit>,
+    pub basic_error: Option<Error>,
     pub digest: Option<(Arc<crate::digest::Session>, crate::Credentials)>,
 }
 type Opened = (Tunnel, Option<Forward>);
@@ -361,6 +362,7 @@ impl ProxyConnector {
                                 ));
                             }
                             let mut digest = None;
+                            let mut basic_error = None;
                             let (auth, permit) = match proxy.headers.first() {
                                 Some((_, header)) => (Some(header.clone()), None),
                                 None => {
@@ -377,7 +379,13 @@ impl ProxyConnector {
                                         .zip(proxy.credentials.clone());
                                     let basic = match digest {
                                         Some(_) => None,
-                                        None => proxy.preemptive_basic(),
+                                        None => match proxy.basic_authorization() {
+                                            Ok(value) => value,
+                                            Err(error) => {
+                                                basic_error = Some(error);
+                                                None
+                                            }
+                                        },
                                     };
                                     (basic, permit)
                                 }
@@ -390,6 +398,7 @@ impl ProxyConnector {
                                 Some(Forward {
                                     auth,
                                     permit,
+                                    basic_error,
                                     digest,
                                 }),
                             ))

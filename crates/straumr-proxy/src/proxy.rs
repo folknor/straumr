@@ -282,6 +282,13 @@ impl Proxy {
     pub fn port(&self) -> u16 {
         self.port
     }
+    pub(crate) fn has_custom_authorization(&self) -> bool {
+        !self.scheme.is_socks()
+            && self
+                .headers
+                .iter()
+                .any(|(name, _)| *name == http::header::PROXY_AUTHORIZATION)
+    }
     pub fn has_credentials(&self) -> bool {
         self.credentials.is_some()
     }

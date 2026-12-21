@@ -2,10 +2,10 @@
 //!
 //! A session is one nonce from the proxy. It is kept with the login so that
 //! later requests and tunnels answer without a 407 first, counting up `nc`.
-use crate::{Credentials, Error, Result, md::Md5};
+use crate::{Credentials, Error, Result};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use straumr_tls::{
-    hash::{Digest, Sha256},
+    hash::{Digest, Sha256, legacy::Md5},
     tls::EntropySource,
 };
 

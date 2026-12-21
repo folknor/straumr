@@ -56,6 +56,40 @@ fn run(proxy: &str, reply: impl Into<Vec<u8>>) -> (Result<Progress>, Script) {
     (result, io)
 }
 
+#[test]
+fn caller_authorization_cannot_settle_the_stored_login() {
+    let stored = Proxy::parse("http://u:p@proxy").unwrap();
+    let custom = stored
+        .clone()
+        .with_header("Proxy-Authorization", "Basic YTp6")
+        .unwrap();
+    let target = Target::parse("https://origin.example/").unwrap();
+    for (reply, accepted) in [
+        ("HTTP/1.1 200 OK\r\n\r\n", true),
+        (
+            "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=proxy\r\nContent-Length: 0\r\n\r\n",
+            false,
+        ),
+    ] {
+        let mut handshake = Handshake::new(&custom, &target).unwrap();
+        let mut io = Script::new(reply);
+        let result = drive(&mut io, &mut handshake);
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(Error::AuthenticationRejected)));
+        }
+        assert!(!handshake.accepted());
+        assert!(io.sent().contains("Basic YTp6"));
+        assert!(!io.sent().contains("Basic dTpw"));
+    }
+    let mut handshake = Handshake::new(&stored, &target).unwrap();
+    let mut io = Script::new("HTTP/1.1 200 OK\r\n\r\n");
+    drive(&mut io, &mut handshake).unwrap();
+    assert!(io.sent().contains("Basic dTpw"));
+    assert!(handshake.accepted());
+}
+
 const SOCKS5_LOGIN: &[u8] = &[5, 2, 1, 0, 5, 0, 0, 4];
 fn openings() -> Vec<(&'static str, Vec<u8>)> {
     vec![

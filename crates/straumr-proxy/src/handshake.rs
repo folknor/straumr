@@ -176,12 +176,12 @@ impl Handshake {
                 // With a login provider Basic waits until the proxy offers
                 // nothing better, so the password is not sent for nothing.
                 // A login Basic cannot carry waits for the challenge too.
-                let basic = if this.provider.is_none() && !this.own_authorization() {
+                let basic = if this.provider.is_none() && !proxy.has_custom_authorization() {
                     proxy.preemptive_basic()
                 } else {
                     None
                 };
-                this.secret = basic.is_some() || this.own_authorization();
+                this.secret = basic.is_some() || proxy.has_custom_authorization();
                 this.out = this.request(basic.as_ref().map(http::HeaderValue::as_bytes));
             }
             Scheme::Socks4 | Scheme::Socks4a => {
@@ -250,7 +250,9 @@ impl Handshake {
     /// An error is final.
     pub fn received(&mut self, bytes: &[u8]) -> Result<()> {
         let result = self.accept(bytes);
-        if matches!(result, Err(Error::AuthenticationRejected)) {
+        if matches!(result, Err(Error::AuthenticationRejected))
+            && !self.proxy.has_custom_authorization()
+        {
             self.verdict = LoginVerdict::Refused;
         }
         if result.is_err() {
@@ -354,12 +356,6 @@ impl Handshake {
         Ok(())
     }
 
-    fn own_authorization(&self) -> bool {
-        self.proxy
-            .headers
-            .iter()
-            .any(|(name, _)| *name == http::header::PROXY_AUTHORIZATION)
-    }
     fn request(&self, authorization: Option<&[u8]>) -> Vec<u8> {
         let authority = self.authority();
         let mut out = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
@@ -368,7 +364,7 @@ impl Handshake {
                 out.extend_from_slice(part);
             }
         };
-        if let Some(value) = authorization.filter(|_| !self.own_authorization()) {
+        if let Some(value) = authorization.filter(|_| !self.proxy.has_custom_authorization()) {
             field(b"Proxy-Authorization", value);
         }
         for (name, value) in &self.proxy.headers {
@@ -418,6 +414,9 @@ impl Handshake {
     }
 
     fn judge(&self, status: u16, fields: &Fields<'_>) -> LoginVerdict {
+        if self.proxy.has_custom_authorization() {
+            return LoginVerdict::Unknown;
+        }
         LoginVerdict::judge(status, self.disclosed, self.digest.as_deref(), || {
             fields.all("proxy-authenticate")
         })
@@ -495,7 +494,7 @@ impl Handshake {
     }
     /// A Digest answer to this 407, or None to go on to Basic.
     fn digest(&mut self, fields: &Fields<'_>) -> Result<Option<Vec<u8>>> {
-        if self.proxy.credentials.is_none() || self.own_authorization() {
+        if self.proxy.credentials.is_none() || self.proxy.has_custom_authorization() {
             return Ok(None);
         }
         let session = match self.judge(407, fields) {
@@ -519,7 +518,7 @@ impl Handshake {
             return Ok(());
         };
         if self.proxy.scheme.is_socks()
-            || self.own_authorization()
+            || self.proxy.has_custom_authorization()
             || self.provider.is_some()
             || self.sent > 0
             || self.state != State::Head

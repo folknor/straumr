@@ -11,7 +11,6 @@ mod host;
 #[cfg(feature = "http-connector")]
 mod http;
 mod logins;
-mod md;
 mod ntlm;
 mod pac;
 mod proxy;

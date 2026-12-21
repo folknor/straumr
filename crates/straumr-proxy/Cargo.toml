@@ -23,7 +23,7 @@ system-trust = ["straumr-http/system-trust"]
 
 [dependencies]
 straumr-diagnostics.workspace = true
-straumr-tls = { workspace = true }
+straumr-tls = { workspace = true, features = ["legacy-digests"] }
 straumr-http = { workspace = true, features = ["blocking"] }
 async-io.workspace = true
 async-lock.workspace = true

@@ -42,6 +42,9 @@ impl Entry {
 pub(crate) struct Logins(Mutex<Vec<(Key, Arc<Entry>)>>);
 impl Logins {
     fn entry(&self, proxy: &Proxy, now: Instant) -> Result<Option<Arc<Entry>>> {
+        if proxy.has_custom_authorization() {
+            return Ok(None);
+        }
         let Some(login) = &proxy.credentials else {
             return Ok(None);
         };
@@ -79,6 +82,9 @@ impl Logins {
         Ok(Some(entry))
     }
     pub fn refused(&self, proxy: &Proxy) -> bool {
+        if proxy.has_custom_authorization() {
+            return false;
+        }
         let Some(credentials) = &proxy.credentials else {
             return false;
         };
@@ -234,6 +240,28 @@ mod tests {
     use super::*;
     use crate::tuning::{LOGIN_CAPACITY, LOGIN_SWEEP};
     use futures_lite::future::{block_on, poll_once};
+
+    #[test]
+    fn caller_authorization_bypasses_stored_password_admission_and_refusal() {
+        let logins = Logins::default();
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        let custom = proxy
+            .clone()
+            .with_header("Proxy-Authorization", "Basic YTp6")
+            .unwrap();
+        block_on(async {
+            let held = logins.admit(&proxy).await.unwrap().unwrap();
+            assert!(matches!(
+                poll_once(logins.admit(&custom)).await,
+                Some(Ok(None))
+            ));
+            held.refused();
+            drop(held);
+            assert!(logins.refused(&proxy));
+            assert!(!logins.refused(&custom));
+            assert!(logins.admit(&custom).await.unwrap().is_none());
+        });
+    }
 
     #[test]
     fn one_unknown_password_at_a_time() {

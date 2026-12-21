@@ -3,9 +3,24 @@
 use crate::{
     Credentials, Error, Proxy, Result,
     auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme},
-    md::{Md4, hmac_md5},
 };
-use straumr_tls::{Zeroizing, hash::Digest, rng::OsRng, tls::EntropySource};
+use straumr_tls::{
+    Zeroizing,
+    hash::{
+        Digest, Hmac,
+        legacy::{Md4, Md5},
+    },
+    rng::OsRng,
+    tls::EntropySource,
+};
+
+fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+    let mut mac = Hmac::<Md5>::new(key);
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize()
+}
 
 /// Logs in with NTLMv2 to the proxies its policy names, as the user in the
 /// proxy's credentials: `DOMAIN\user` or `user@domain`. Negotiate is left to
