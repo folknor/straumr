@@ -1,7 +1,9 @@
 use super::*;
+use crate::h2::frame::StreamId;
 
 use std::{
     io,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -16,9 +18,10 @@ pub enum ErrorKind {
     ProxyTls,
     ProxyAuthenticationRequired,
     ProxyAuthenticationRejected,
-    ProxyRefused(u16),
-    Socks(u8),
-    /// A previous request ran. A later redirect hop failed before its response.
+    ProxyRefused(StatusCode),
+    Socks(SocksReply),
+    /// A previous hop ran. The next was never dispatched or the peer
+    /// refused it before processing. The source is that hop's [Error].
     RedirectAfterDispatch,
     ConnectTimeout,
     IdleTimeout,
@@ -39,68 +42,78 @@ pub enum ErrorKind {
     Decode,
     Resume,
     Json,
-    Reset(u32),
+    Reset(h2::ErrorCode),
 }
-#[derive(Debug, Clone)]
-pub enum Error {
-    Invalid,
-    RandomUnavailable,
-    Connect,
-    Spawn,
-    OriginTls,
-    Proxy,
-    ProxyTls,
-    ProxyAuthenticationRequired,
-    ProxyAuthenticationRejected,
-    ProxyRefused(u16),
-    Socks(u8),
-    /// A previous request ran. A later redirect hop failed before its response.
-    RedirectAfterDispatch,
-    ConnectTimeout,
-    IdleTimeout,
-    TotalTimeout,
-    HeadTimeout,
-    PingTimeout,
-    /// Admission failed before request encoding.
-    NotSent,
-    /// Peer REFUSED_STREAM or GOAWAY before any response on this stream.
-    Refused,
-    Transport,
-    Protocol,
-    Truncated,
-    Upload,
-    Redirect,
-    Limit,
-    OriginLimit,
-    Decode,
-    Resume,
-    Json,
-    Reset(u32),
-    WithSource {
-        kind: ErrorKind,
-        source: std::sync::Arc<dyn std::error::Error + Send + Sync>,
-        origin: Option<String>,
-        stream: Option<u32>,
-        connect_stage: Option<ConnectStage>,
-    },
+
+/// A SOCKS refusal code. The proxy adapter receives the reply byte from
+/// either SOCKS version, including unrecognised values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SocksReply {
+    GeneralFailure,
+    NotAllowed,
+    NetworkUnreachable,
+    HostUnreachable,
+    ConnectionRefused,
+    TtlExpired,
+    CommandUnsupported,
+    AddressTypeUnsupported,
+    RequestRejected,
+    IdentUnavailable,
+    IdentMismatch,
+    Other(u8),
 }
-impl PartialEq for Error {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind() == other.kind()
+
+impl From<u8> for SocksReply {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => Self::GeneralFailure,
+            2 => Self::NotAllowed,
+            3 => Self::NetworkUnreachable,
+            4 => Self::HostUnreachable,
+            5 => Self::ConnectionRefused,
+            6 => Self::TtlExpired,
+            7 => Self::CommandUnsupported,
+            8 => Self::AddressTypeUnsupported,
+            91 => Self::RequestRejected,
+            92 => Self::IdentUnavailable,
+            93 => Self::IdentMismatch,
+            other => Self::Other(other),
+        }
     }
 }
-impl Eq for Error {}
+
+/// A client failure. Compare [Self::kind] for classification. The same
+/// kind can describe failures on different hops, streams or dispatch paths.
+#[derive(Debug, Clone)]
+pub struct Error {
+    kind: ErrorKind,
+    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    origin: Option<Arc<url::Origin>>,
+    stream: Option<StreamId>,
+    connect_stage: Option<ConnectStage>,
+    // Includes a peer refusal before processing even if bytes went out.
+    // False also covers ambiguous failures once the session owns a job.
+    unprocessed: bool,
+}
 impl Error {
+    pub fn new(kind: ErrorKind) -> Self {
+        Self {
+            kind,
+            source: None,
+            origin: None,
+            stream: None,
+            connect_stage: None,
+            unprocessed: false,
+        }
+    }
+
     pub fn with_source(
         kind: ErrorKind,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
-        Self::WithSource {
-            kind,
-            source: std::sync::Arc::new(source),
-            origin: None,
-            stream: None,
-            connect_stage: None,
+        Self {
+            source: Some(Arc::new(source)),
+            ..Self::new(kind)
         }
     }
 
@@ -110,123 +123,50 @@ impl Error {
         stage: ConnectStage,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
-        Self::WithSource {
-            kind,
-            source: std::sync::Arc::new(source),
-            origin: None,
-            stream: None,
+        Self {
             connect_stage: Some(stage),
+            ..Self::with_source(kind, source).unprocessed()
         }
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
     }
 
     /// The connection phase, when the producer recorded one.
     pub fn connect_stage(&self) -> Option<ConnectStage> {
-        match self {
-            Self::WithSource { connect_stage, .. } => *connect_stage,
-            _ => None,
-        }
+        self.connect_stage
     }
 
-    /// Origin associated with a causal error. Excludes credentials, path and query.
-    pub fn origin(&self) -> Option<&str> {
-        match self {
-            Self::WithSource { origin, .. } => origin.as_deref(),
-            _ => None,
-        }
+    /// The failing hop's origin, excluding credentials, path and query.
+    pub fn origin(&self) -> Option<&url::Origin> {
+        self.origin.as_deref()
     }
 
-    pub(crate) fn at_origin(mut self, url: &Url) -> Self {
-        if let Self::WithSource { origin, .. } = &mut self
-            && origin.is_none()
-        {
-            *origin = Some(url.origin().ascii_serialization());
-        }
+    /// The HTTP/2 stream, once assigned. HTTP/1 has no stream identifier.
+    pub fn stream(&self) -> Option<StreamId> {
+        self.stream
+    }
+
+    pub(crate) fn at(mut self, origin: &Arc<url::Origin>, stream: Option<StreamId>) -> Self {
+        self.origin = Some(Arc::clone(origin));
+        self.stream = stream;
         self
     }
 
-    /// HTTP/2 stream associated with a causal error.
-    pub fn stream(&self) -> Option<u32> {
-        match self {
-            Self::WithSource { stream, .. } => *stream,
-            _ => None,
-        }
-    }
-
-    pub(crate) fn on_stream(mut self, id: u32) -> Self {
-        if let Self::WithSource { stream, .. } = &mut self {
-            *stream = Some(id);
-        }
+    pub(crate) fn unprocessed(mut self) -> Self {
+        self.unprocessed = true;
         self
     }
 
-    pub fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Invalid => ErrorKind::Invalid,
-            Self::RandomUnavailable => ErrorKind::RandomUnavailable,
-            Self::Connect => ErrorKind::Connect,
-            Self::Spawn => ErrorKind::Spawn,
-            Self::OriginTls => ErrorKind::OriginTls,
-            Self::Proxy => ErrorKind::Proxy,
-            Self::ProxyTls => ErrorKind::ProxyTls,
-            Self::ProxyAuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
-            Self::ProxyAuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
-            Self::ProxyRefused(n) => ErrorKind::ProxyRefused(*n),
-            Self::Socks(n) => ErrorKind::Socks(*n),
-            Self::RedirectAfterDispatch => ErrorKind::RedirectAfterDispatch,
-            Self::ConnectTimeout => ErrorKind::ConnectTimeout,
-            Self::IdleTimeout => ErrorKind::IdleTimeout,
-            Self::TotalTimeout => ErrorKind::TotalTimeout,
-            Self::HeadTimeout => ErrorKind::HeadTimeout,
-            Self::PingTimeout => ErrorKind::PingTimeout,
-            Self::NotSent => ErrorKind::NotSent,
-            Self::Refused => ErrorKind::Refused,
-            Self::Transport => ErrorKind::Transport,
-            Self::Protocol => ErrorKind::Protocol,
-            Self::Truncated => ErrorKind::Truncated,
-            Self::Upload => ErrorKind::Upload,
-            Self::Redirect => ErrorKind::Redirect,
-            Self::Limit => ErrorKind::Limit,
-            Self::OriginLimit => ErrorKind::OriginLimit,
-            Self::Decode => ErrorKind::Decode,
-            Self::Resume => ErrorKind::Resume,
-            Self::Json => ErrorKind::Json,
-            Self::Reset(n) => ErrorKind::Reset(*n),
-            Self::WithSource { kind, .. } => *kind,
+    pub(crate) fn after_redirect(self) -> Self {
+        if !self.unprocessed {
+            return self;
         }
-    }
-
-    pub(crate) fn before_dispatch(&self) -> bool {
-        match self.kind() {
-            ErrorKind::Invalid
-            | ErrorKind::Connect
-            | ErrorKind::Spawn
-            | ErrorKind::OriginTls
-            | ErrorKind::Proxy
-            | ErrorKind::ProxyTls
-            | ErrorKind::ProxyRefused(_)
-            | ErrorKind::Socks(_)
-            | ErrorKind::ConnectTimeout
-            | ErrorKind::NotSent
-            | ErrorKind::Refused
-            | ErrorKind::Limit
-            | ErrorKind::OriginLimit => true,
-            ErrorKind::RandomUnavailable
-            | ErrorKind::ProxyAuthenticationRequired
-            | ErrorKind::ProxyAuthenticationRejected
-            | ErrorKind::RedirectAfterDispatch
-            | ErrorKind::IdleTimeout
-            | ErrorKind::TotalTimeout
-            | ErrorKind::HeadTimeout
-            | ErrorKind::PingTimeout
-            | ErrorKind::Transport
-            | ErrorKind::Protocol
-            | ErrorKind::Truncated
-            | ErrorKind::Upload
-            | ErrorKind::Redirect
-            | ErrorKind::Decode
-            | ErrorKind::Resume
-            | ErrorKind::Json
-            | ErrorKind::Reset(_) => false,
+        Self {
+            origin: self.origin.clone(),
+            stream: self.stream,
+            ..Self::with_source(ErrorKind::RedirectAfterDispatch, self)
         }
     }
 }
@@ -237,10 +177,7 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::WithSource { source, .. } => Some(source.as_ref()),
-            _ => None,
-        }
+        self.source.as_deref().map(|cause| cause as _)
     }
 }
 impl From<io::Error> for Error {
@@ -295,7 +232,7 @@ impl std::fmt::Debug for Request {
 
 impl Request {
     pub fn new(method: Method, url: &str) -> Result<Self> {
-        let url = Url::parse(url).map_err(|_| Error::Invalid)?;
+        let url = Url::parse(url).map_err(|_| Error::new(ErrorKind::Invalid))?;
         Ok(Self {
             method,
             url,
@@ -313,14 +250,16 @@ impl Request {
         Self::new(Method::GET, url)
     }
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::Invalid)?;
-        let mut value = HeaderValue::from_bytes(value.as_ref()).map_err(|_| Error::Invalid)?;
+        let name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::new(ErrorKind::Invalid))?;
+        let mut value =
+            HeaderValue::from_bytes(value.as_ref()).map_err(|_| Error::new(ErrorKind::Invalid))?;
         value.set_sensitive(straumr_http_core::fields::is_credential(
             name.as_str().as_bytes(),
         ));
         self.headers
             .try_insert(name, value)
-            .map_err(|_| Error::Limit)?;
+            .map_err(|_| Error::new(ErrorKind::Limit))?;
         Ok(self)
     }
     pub fn bearer(self, token: &str) -> Result<Self> {
@@ -333,7 +272,7 @@ impl Request {
                 .chain(password.bytes())
                 .any(|b| b.is_ascii_control())
         {
-            return Err(Error::Invalid);
+            return Err(Error::new(ErrorKind::Invalid));
         }
         use base64::{Engine, engine::general_purpose::STANDARD};
         self.header(
@@ -342,7 +281,7 @@ impl Request {
         )
     }
     pub fn query(mut self, fields: &impl Serialize) -> Result<Self> {
-        let q = serde_urlencoded::to_string(fields).map_err(|_| Error::Invalid)?;
+        let q = serde_urlencoded::to_string(fields).map_err(|_| Error::new(ErrorKind::Invalid))?;
         if !q.is_empty() {
             let q = self
                 .url
@@ -358,13 +297,13 @@ impl Request {
     }
     pub fn json(self, value: &impl Serialize) -> Result<Self> {
         self.body(Body::bytes(
-            serde_json::to_vec(value).map_err(|_| Error::Json)?,
+            serde_json::to_vec(value).map_err(|_| Error::new(ErrorKind::Json))?,
         ))
         .header("content-type", "application/json")
     }
     pub fn form(self, value: &impl Serialize) -> Result<Self> {
         self.body(Body::bytes(
-            serde_urlencoded::to_string(value).map_err(|_| Error::Invalid)?,
+            serde_urlencoded::to_string(value).map_err(|_| Error::new(ErrorKind::Invalid))?,
         ))
         .header("content-type", "application/x-www-form-urlencoded")
     }
@@ -374,7 +313,7 @@ impl Request {
     }
     pub fn range(self, start: u64, end: Option<u64>) -> Result<Self> {
         if end.is_some_and(|n| n < start) {
-            return Err(Error::Invalid);
+            return Err(Error::new(ErrorKind::Invalid));
         }
         self.header(
             "range",

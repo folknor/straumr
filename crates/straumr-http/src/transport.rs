@@ -95,7 +95,7 @@ impl Connector for Tcp {
     ) -> Connect {
         Box::pin(async move {
             if target.url.scheme() != "http" {
-                return Err(Error::Connect);
+                return Err(Error::new(ErrorKind::Connect));
             }
             let io = target.dial(resolver.as_deref()).await?;
             Ok(Transport::origin(io, target.protocol))
@@ -220,7 +220,9 @@ impl Target {
         let list = match self.address {
             Some(addr) => vec![addr],
             None => {
-                self.url.port_or_known_default().ok_or(Error::Invalid)?;
+                self.url
+                    .port_or_known_default()
+                    .ok_or(Error::new(ErrorKind::Invalid))?;
                 self.resolve(resolver).await.map_err(|e| {
                     Error::with_connect_source(ErrorKind::Connect, ConnectStage::Resolve, e)
                 })?

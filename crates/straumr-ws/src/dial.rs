@@ -281,7 +281,9 @@ struct Opening {
 impl Opening {
     async fn upgrade(self, transport: Transport, clock: &dyn Clock) -> Result<Opened, DialError> {
         if transport.forward.is_some() || transport.protocol != Protocol::Http1 {
-            return Err(DialError::Connector(HttpError::Protocol));
+            return Err(DialError::Connector(HttpError::new(
+                straumr_http::ErrorKind::Protocol,
+            )));
         }
         let mut io = transport.io;
         let driver = self.target.driver;

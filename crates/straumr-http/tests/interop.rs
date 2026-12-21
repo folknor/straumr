@@ -90,7 +90,7 @@ fn interop_streams() {
         assert!(r["headers"]["content-type"].is_null());
         let r = c.send(p.get("/progress")).unwrap();
         assert_eq!(r.status, 308);
-        assert_eq!(resume::acknowledged(&r.headers, 100), Ok(43));
+        assert_eq!(resume::acknowledged(&r.headers, 100).unwrap(), 43);
         let r = c
             .send(resume::download(&(p.base.clone() + "/range"), 3, "\"v1\"").unwrap())
             .unwrap();
@@ -146,7 +146,10 @@ fn interop_compression() {
             );
             let mut req = p.get(&format!("/{encoding}"));
             req.limit = Some(1024);
-            assert_eq!(c.send(req).unwrap().bytes().unwrap_err(), Error::Limit);
+            assert_eq!(
+                c.send(req).unwrap().bytes().unwrap_err().kind(),
+                ErrorKind::Limit
+            );
         }
         assert_eq!(
             c.send(p.get("/gzip/multi")).unwrap().bytes().unwrap().len(),
@@ -154,7 +157,10 @@ fn interop_compression() {
         );
         let mut req = p.get("/br");
         req.limit = Some(1024);
-        assert_eq!(c.send(req).unwrap().bytes().unwrap_err(), Error::Limit);
+        assert_eq!(
+            c.send(req).unwrap().bytes().unwrap_err().kind(),
+            ErrorKind::Limit
+        );
     });
 }
 #[test]
@@ -403,13 +409,13 @@ lines.on("close",()=>process.exit(0))
         };
         assert!(matches!(
             BlockingClient::new(cfg.clone()).send(peer.get("/")),
-            Err(e) if e == Error::OriginTls
+            Err(e) if e.kind() == ErrorKind::OriginTls
         ));
         cfg.connector = Arc::new(Direct(TlsPolicy::with_roots(roots.clone())));
         let c = BlockingClient::new(cfg.clone());
         assert!(matches!(
             c.send(Request::get("https://wrong.invalid/").unwrap()),
-            Err(e) if e == Error::OriginTls
+            Err(e) if e.kind() == ErrorKind::OriginTls
         ));
         let r = c.send(peer.get("/")).unwrap();
         assert_eq!(r.protocol, protocol);

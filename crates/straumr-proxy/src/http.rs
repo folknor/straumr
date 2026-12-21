@@ -195,8 +195,10 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::ProxyTls { .. } => ErrorKind::ProxyTls,
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
         Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
-        Error::Refused { status } => ErrorKind::ProxyRefused(*status),
-        Error::Socks(code) => ErrorKind::Socks(*code),
+        Error::Refused { status } => {
+            http::StatusCode::from_u16(*status).map_or(ErrorKind::Proxy, ErrorKind::ProxyRefused)
+        }
+        Error::Socks(code) => ErrorKind::Socks((*code).into()),
         Error::OriginDial(_) | Error::ProxyDial(_) => ErrorKind::Connect,
         // The proxy broke, went over a limit, or its settings or script
         // failed: all before the request, all the proxy's business.
@@ -213,5 +215,28 @@ fn http_kind(error: &Error) -> ErrorKind {
         | Error::NativePac(_)
         | Error::PacLookup { .. }
         | Error::MissingEngine => ErrorKind::Proxy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use straumr_http::SocksReply;
+
+    #[test]
+    fn socks_refusals_keep_the_reply_and_proxy_cause() {
+        for (byte, reply) in [
+            (5, SocksReply::ConnectionRefused),
+            (91, SocksReply::RequestRejected),
+            (254, SocksReply::Other(254)),
+        ] {
+            let error = connector_error(Error::Socks(byte));
+            assert_eq!(error.kind(), ErrorKind::Socks(reply));
+            assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
+            assert!(matches!(
+                std::error::Error::source(&error).and_then(|e| e.downcast_ref::<Error>()),
+                Some(Error::Socks(code)) if *code == byte
+            ));
+        }
     }
 }

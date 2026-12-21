@@ -102,7 +102,7 @@ fn errors_hold_no_secrets() {
     let e = client(connector).send(Request::get("https://o.x/secret?token").unwrap());
     assert!(matches!(
         e.err(),
-        Some(e) if e == straumr_http::Error::ProxyAuthenticationRejected
+        Some(e) if e.kind() == straumr_http::ErrorKind::ProxyAuthenticationRejected
     ));
     let seen = seen.lock().unwrap();
     assert!(seen.len() >= 3 && seen[0].contains("refused the credentials"));
@@ -154,7 +154,7 @@ fn system_trust_refuses_a_private_origin() {
     let Err(e) = c.send(Request::get(&url).unwrap()) else {
         panic!("the private origin was accepted");
     };
-    assert_eq!(e, straumr_http::Error::OriginTls);
+    assert_eq!(e.kind(), straumr_http::ErrorKind::OriginTls);
     assert!(log.lock().unwrap().is_empty());
 }
 #[test]
@@ -412,12 +412,61 @@ fn forward_health_tracks_establishing_the_proxy_connection() {
 }
 
 #[test]
+fn redirect_distinguishes_connect_and_forward_challenges() {
+    use std::{error::Error as _, io::Write};
+    use straumr_http::{ConnectStage, ErrorKind, Redirect};
+
+    for scheme in ["http", "https"] {
+        let proxy = serve(move |mut s| {
+            let request = head(&mut s);
+            if request.starts_with(b"GET http://first.invalid/ ") {
+                write!(s, "HTTP/1.1 303 See Other\r\nLocation: {scheme}://second.invalid/private?token\r\nContent-Length: 0\r\n\r\n").unwrap();
+            } else {
+                s.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let client = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
+        let mut request = Request::get("http://first.invalid/").unwrap();
+        request.redirects = Some(Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()));
+        let error = client.send(request).err().unwrap();
+        let origin = url::Url::parse(&format!("{scheme}://second.invalid"))
+            .unwrap()
+            .origin();
+        assert_eq!(error.origin(), Some(&origin));
+        assert_eq!(error.stream(), None);
+        let challenge = if scheme == "https" {
+            assert_eq!(error.kind(), ErrorKind::RedirectAfterDispatch);
+            let cause = error
+                .source()
+                .unwrap()
+                .downcast_ref::<straumr_http::Error>()
+                .unwrap();
+            assert_eq!(cause.connect_stage(), Some(ConnectStage::Connector));
+            cause
+        } else {
+            assert_eq!(error.connect_stage(), None);
+            &error
+        };
+        assert_eq!(challenge.kind(), ErrorKind::ProxyAuthenticationRequired);
+        assert_eq!(challenge.origin(), Some(&origin));
+        assert!(matches!(
+            challenge
+                .source()
+                .unwrap()
+                .downcast_ref::<straumr_proxy::Error>(),
+            Some(straumr_proxy::Error::AuthenticationRequired)
+        ));
+    }
+}
+
+#[test]
 fn forward_407_is_terminal_and_remembered() {
     use std::io::Write;
-    use straumr_http::Error;
+    use straumr_http::ErrorKind;
     for (login, error) in [
-        ("", Error::ProxyAuthenticationRequired),
-        ("u:p@", Error::ProxyAuthenticationRejected),
+        ("", ErrorKind::ProxyAuthenticationRequired),
+        ("u:p@", ErrorKind::ProxyAuthenticationRejected),
     ] {
         let log = Log::default();
         let requests = std::sync::Arc::<_>::clone(&log);
@@ -433,7 +482,8 @@ fn forward_407_is_terminal_and_remembered() {
                 .err()
         };
         let challenged = send().unwrap();
-        assert_eq!(challenged, error);
+        assert_eq!(challenged.kind(), error);
+        assert_eq!(challenged.connect_stage(), None);
         let cause = std::error::Error::source(&challenged)
             .and_then(|e| e.downcast_ref::<straumr_proxy::Error>());
         assert!(match login {
@@ -441,10 +491,10 @@ fn forward_407_is_terminal_and_remembered() {
             _ => matches!(cause, Some(straumr_proxy::Error::AuthenticationRejected)),
         });
         if !login.is_empty() {
-            assert_eq!(send().as_ref(), Some(&error));
+            assert_eq!(send().unwrap().kind(), error);
             assert_eq!(log.lock().unwrap().len(), 1);
             route.clear_refusals();
-            assert_eq!(send().as_ref(), Some(&error));
+            assert_eq!(send().unwrap().kind(), error);
             assert_eq!(log.lock().unwrap().len(), 2);
         } else {
             assert!(!contains(&log, "proxy-authorization"));
@@ -456,7 +506,7 @@ fn forward_407_is_terminal_and_remembered() {
 #[test]
 fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
     use std::io::Write;
-    use straumr_http::Error;
+    use straumr_http::ErrorKind;
     let proxy = serve(|mut s| {
         head(&mut s);
         s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
@@ -466,8 +516,14 @@ fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
         .send(Request::get("https://example.invalid/").unwrap())
         .err()
         .unwrap();
-    assert_eq!(error, Error::ProxyRefused(403));
-    assert_eq!(error.origin(), Some("https://example.invalid"));
+    assert_eq!(
+        error.kind(),
+        ErrorKind::ProxyRefused(straumr_http::StatusCode::FORBIDDEN)
+    );
+    assert_eq!(
+        error.origin(),
+        Some(&url::Url::parse("https://example.invalid").unwrap().origin())
+    );
     assert!(matches!(
         std::error::Error::source(&error).and_then(|e| e.downcast_ref::<straumr_proxy::Error>()),
         Some(straumr_proxy::Error::Refused { status: 403 })

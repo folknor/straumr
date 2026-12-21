@@ -53,7 +53,7 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
         "zstd" => {
             let limits = DecodeLimits::default()
                 .with_max_window_log(24)
-                .map_err(|_| Error::Decode)?;
+                .map_err(|_| Error::new(ErrorKind::Decode))?;
             Box::new(Zstd {
                 input,
                 session: Decompressor::new(DecoderConfig::default().with_limits(limits))
@@ -83,7 +83,7 @@ impl AsyncRead for Decoded {
             ) {
                 e
             } else {
-                io::Error::other(Error::Decode)
+                io::Error::other(Error::new(ErrorKind::Decode))
             }
         })
     }
@@ -99,7 +99,7 @@ impl AsyncRead for Brotli {
         // Decoder EOF cannot hide a missing HTTP terminator or trailing data.
         if n == 0 && !ready!(Pin::new(self.0.get_mut()).poll_fill_buf(cx))?.is_empty() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
-            return Poll::Ready(Err(io::Error::other(Error::Decode)));
+            return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Decode))));
         }
         Poll::Ready(Ok(n))
     }
@@ -121,7 +121,7 @@ impl AsyncRead for Zstd {
             if s.finished {
                 if !ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?.is_empty() {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
-                    return Poll::Ready(Err(io::Error::other(Error::Decode)));
+                    return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Decode))));
                 }
                 return Poll::Ready(Ok(0));
             }
@@ -136,13 +136,13 @@ impl AsyncRead for Zstd {
                     s.session.process(bytes, out, DecodeOperation::Process)
                 }
             }
-            .map_err(|_| io::Error::other(Error::Decode))?;
+            .map_err(|_| io::Error::other(Error::new(ErrorKind::Decode)))?;
             Pin::new(&mut s.input).consume(p.consumed);
             s.flush = p.status == DecoderStatus::NeedsOutput;
             s.finished = p.status == DecoderStatus::Finished;
             if p.consumed == 0 && p.produced == 0 && !s.finished && flushing == s.flush {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
-                return Poll::Ready(Err(io::Error::other(Error::Decode)));
+                return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Decode))));
             }
             if p.produced > 0 {
                 return Poll::Ready(Ok(p.produced));
@@ -185,7 +185,7 @@ impl AsyncRead for Bounded {
         s.left = s
             .left
             .checked_sub(n as u64)
-            .ok_or_else(|| io::Error::other(Error::Limit))?;
+            .ok_or_else(|| io::Error::other(Error::new(ErrorKind::Limit)))?;
         Poll::Ready(Ok(n))
     }
 }

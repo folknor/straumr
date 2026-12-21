@@ -146,7 +146,7 @@ fn driver_deadlines() {
                 gate.wait();
                 assert!(matches!(
                     c.send(Request::get("http://dummy/").unwrap()),
-                    Err(Error::ConnectTimeout)
+                    Err(e) if e.kind() == ErrorKind::ConnectTimeout
                 ));
             });
         }
@@ -163,8 +163,10 @@ fn driver_deadlines() {
                     .unwrap();
                 thread::sleep(T * 3);
             }
-        ),
-        Err(Error::IdleTimeout)
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::IdleTimeout
     );
     assert_eq!(
         exchange(
@@ -173,8 +175,10 @@ fn driver_deadlines() {
                 ..setup()
             },
             |_| thread::sleep(T * 3)
-        ),
-        Err(Error::HeadTimeout)
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::HeadTimeout
     );
     assert_eq!(
         exchange(
@@ -193,8 +197,10 @@ fn driver_deadlines() {
                     }
                 }
             }
-        ),
-        Err(Error::TotalTimeout)
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::TotalTimeout
     );
 }
 #[test]
@@ -208,7 +214,7 @@ fn driver_bad_upload() {
             .body(Body::reader(io::Cursor::new(*b"abcd"), Some(length)));
         assert!(matches!(
             BlockingClient::new(setup()).send(r),
-            Err(Error::Upload)
+            Err(e) if e.kind() == ErrorKind::Upload
         ));
         t.join().unwrap();
     }
@@ -278,8 +284,9 @@ fn driver_policy() {
         Some(Duration::from_secs(123))
     );
     assert_eq!(
-        resume::next_expected(&serde_json::json!({"nextExpectedRanges":["10-","2-5"]}), 15),
-        Ok(2)
+        resume::next_expected(&serde_json::json!({"nextExpectedRanges":["10-","2-5"]}), 15)
+            .unwrap(),
+        2
     );
     assert!(resume::download("http://localhost", 3, "W/\"x\"").is_err());
     assert!(resume::upload("http://localhost", u64::MAX, 10, Body::bytes(b"a")).is_err());
@@ -290,7 +297,7 @@ fn driver_policy() {
     );
     assert!(matches!(
         BlockingClient::default().send(Request::get("https://localhost").unwrap()),
-        Err(e) if e == Error::Connect
+        Err(e) if e.kind() == ErrorKind::Connect
     ));
     for name in [
         "content-length",
@@ -305,7 +312,7 @@ fn driver_policy() {
                     .header(name, "a")
                     .unwrap()
             ),
-            Err(Error::Invalid)
+            Err(e) if e.kind() == ErrorKind::Invalid
         ));
     }
 }
@@ -354,26 +361,48 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     .send(Request::get(&url).unwrap())
     .and_then(BlockingResponse::bytes);
     t.join().unwrap();
+    if let Err(e) = &result {
+        assert_eq!(e.origin(), Some(&Url::parse(&url).unwrap().origin()));
+        assert_eq!(e.stream(), h2::frame::StreamId::new(1));
+    }
     result
 }
 #[test]
 fn driver_h2_framing_floods_and_refusal() {
     assert_eq!(
-        h2_result(frame(3, 0, 1, &7u32.to_be_bytes())),
-        Err(Error::Refused)
+        h2_result(frame(3, 0, 1, &7u32.to_be_bytes()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Refused
     );
-    assert_eq!(h2_result(frame(7, 0, 0, &[0; 8])), Err(Error::Refused));
     assert_eq!(
-        h2_result(frame(3, 0, 1, &8u32.to_be_bytes())),
-        Err(Error::Reset(8))
+        h2_result(frame(7, 0, 0, &[0; 8])).unwrap_err().kind(),
+        ErrorKind::Refused
     );
+    assert_eq!(
+        h2_result(frame(3, 0, 1, &8u32.to_be_bytes()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Reset(h2::ErrorCode::CANCEL)
+    );
+    let hints = frame(1, 4, 1, b"\x48\x03\x31\x30\x33");
+    assert_eq!(
+        h2_result(hints.repeat(20)).unwrap_err().kind(),
+        ErrorKind::Limit
+    );
+    for head in [hints, frame(1, 4, 1, b"\x88")] {
+        let refused = frame(3, 0, 1, &7u32.to_be_bytes());
+        assert_eq!(
+            h2_result([head, refused].concat()).unwrap_err().kind(),
+            ErrorKind::Reset(h2::ErrorCode::REFUSED_STREAM)
+        );
+    }
     let mut oversized = vec![0x88];
     oversized.extend_from_slice(&[0x90; 3000]);
     for bytes in [
         frame(1, 5, 1, &oversized),
         frame(1, 5, 1, b"\x88\x0f\x0d\x01\x33"),
         frame(1, 4, 1, b"\x88"),
-        frame(1, 4, 1, b"\x48\x03\x31\x30\x33").repeat(20),
         frame(0, 1, 1, b"no head"),
         frame(6, 0, 0, &[0; 8]).repeat(1100),
         [frame(1, 1, 1, &[0x88]), frame(9, 0, 1, &[]).repeat(40)].concat(),
@@ -381,6 +410,72 @@ fn driver_h2_framing_floods_and_refusal() {
         assert!(h2_result(bytes).is_err());
     }
 }
+#[test]
+fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
+    for refused in [true, false] {
+        let (url, peer) = h2_peer(move |s| {
+            // 303 with Location: / on stream 1.
+            s.write_all(&frame(1, 5, 1, b"\x08\x03303\x6e\x01/"))
+                .unwrap();
+            while read_frame(s).0 != 1 {}
+            let reply = if refused {
+                frame(3, 0, 3, &7u32.to_be_bytes())
+            } else {
+                frame(1, 4, 3, b"\x48\x03103").repeat(20)
+            };
+            s.write_all(&reply).unwrap();
+            drop(s.shutdown(std::net::Shutdown::Write));
+            drop(io::copy(s, &mut io::sink()));
+        });
+        let client = BlockingClient::new(Config {
+            protocol: Protocol::Http2,
+            redirects: Redirect::SameOrigin(std::num::NonZeroUsize::new(1).unwrap()),
+            ..setup()
+        });
+        let error = client.send(Request::get(&url).unwrap()).err().unwrap();
+        assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
+        assert_eq!(error.stream(), h2::frame::StreamId::new(3));
+        if refused {
+            assert_eq!(error.kind(), ErrorKind::RedirectAfterDispatch);
+            let cause = std::error::Error::source(&error)
+                .and_then(|e| e.downcast_ref::<Error>())
+                .unwrap();
+            assert_eq!(cause.kind(), ErrorKind::Refused);
+            assert_eq!(cause.stream(), error.stream());
+        } else {
+            assert_eq!(error.kind(), ErrorKind::Limit);
+        }
+        drop(client);
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn driver_h2_total_deadline_keeps_the_assigned_stream() {
+    for answered in [false, true] {
+        let (url, peer) = h2_peer(move |s| {
+            if answered {
+                s.write_all(&frame(1, 4, 1, b"\x88")).unwrap();
+            }
+            thread::sleep(T * 3);
+        });
+        let client = BlockingClient::new(Config {
+            protocol: Protocol::Http2,
+            total_timeout: T * 2,
+            ..setup()
+        });
+        let req = Request::get(&format!("{url}private?secret")).unwrap();
+        let result = client.send(req);
+        assert_eq!(result.is_ok(), answered);
+        let error = result.and_then(BlockingResponse::bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+        assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
+        assert_eq!(error.stream(), h2::frame::StreamId::new(1));
+        assert!(!format!("{error:?}").contains("secret"));
+        peer.join().unwrap();
+    }
+}
+
 #[test]
 fn driver_h2_ping_timeout() {
     let (url, t) = h2_peer(|s| {
@@ -400,10 +495,10 @@ fn driver_h2_ping_timeout() {
         ping_interval: straumr_http::NonZeroDuration::new(T),
         ..setup()
     });
-    assert!(matches!(
-        c.send(Request::get(&url).unwrap()),
-        Err(Error::PingTimeout)
-    ));
+    let error = c.send(Request::get(&url).unwrap()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::PingTimeout);
+    assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
+    assert_eq!(error.stream(), h2::frame::StreamId::new(1));
     t.join().unwrap();
 }
 #[test]
@@ -490,7 +585,7 @@ fn driver_resume_rejects_unverified_responses() {
         let result = BlockingClient::new(setup())
             .send(resume::download(&url, 3, "\"one\"").unwrap())
             .and_then(BlockingResponse::bytes);
-        assert_eq!(result, Err(Error::Resume));
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Resume);
         t.join().unwrap();
     }
 }
@@ -569,7 +664,7 @@ fn driver_continue_exact_length_and_late_excess() {
             .unwrap()
             .body(Body::stream(reader, Some(4))),
     );
-    assert!(matches!(result, Err(Error::Upload)));
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::Upload));
     t.join().unwrap();
 }
 
@@ -585,14 +680,17 @@ fn driver_trust_boundary_and_deadline_after_headers() {
     let response = BlockingClient::new(setup()).send(request).unwrap();
     t.join().unwrap();
     thread::sleep(T * 3);
-    assert_eq!(response.bytes(), Err(Error::TotalTimeout));
+    assert_eq!(
+        response.bytes().unwrap_err().kind(),
+        ErrorKind::TotalTimeout
+    );
     let secure = BlockingClient::new(Config {
         scheme_policy: straumr_http::SchemePolicy::HttpsOnly,
         ..setup()
     });
     assert!(matches!(
         secure.send(Request::get(&url).unwrap()),
-        Err(Error::Invalid)
+        Err(e) if e.kind() == ErrorKind::Invalid
     ));
 }
 
@@ -660,7 +758,7 @@ fn driver_duplicate_locations_are_refused_only_for_followed_statuses() {
         let result = client.send(Request::get(&url).unwrap());
         peer.join().unwrap();
         if refused {
-            assert_eq!(result.err(), Some(Error::Redirect));
+            assert_eq!(result.err().map(|e| e.kind()), Some(ErrorKind::Redirect));
         } else {
             assert_eq!(result.unwrap().status, status);
         }
@@ -679,8 +777,10 @@ fn driver_redirect_errors_are_not_first_hop_refusals() {
         ..setup()
     });
     assert_eq!(
-        c.send(Request::new(Method::POST, &url).unwrap()).err(),
-        Some(Error::RedirectAfterDispatch)
+        c.send(Request::new(Method::POST, &url).unwrap())
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::RedirectAfterDispatch)
     );
     t.join().unwrap();
 }
@@ -700,22 +800,32 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         }
     }
 
-    for (failure, expected) in [
-        (Error::Proxy, Error::RedirectAfterDispatch),
-        (Error::ProxyTls, Error::RedirectAfterDispatch),
-        (Error::ProxyRefused(502), Error::RedirectAfterDispatch),
-        (Error::Socks(1), Error::RedirectAfterDispatch),
-        (
-            Error::ProxyAuthenticationRequired,
-            Error::ProxyAuthenticationRequired,
-        ),
+    for kind in [
+        ErrorKind::Proxy,
+        ErrorKind::ProxyTls,
+        ErrorKind::ProxyRefused(StatusCode::BAD_GATEWAY),
+        ErrorKind::Socks(SocksReply::GeneralFailure),
+        ErrorKind::ProxyAuthenticationRequired,
+        ErrorKind::ProxyAuthenticationRejected,
+        ErrorKind::RandomUnavailable,
     ] {
+        let staged = matches!(
+            kind,
+            ErrorKind::ProxyAuthenticationRequired
+                | ErrorKind::ProxyAuthenticationRejected
+                | ErrorKind::RandomUnavailable
+        );
+        let failure = if staged {
+            Error::with_connect_source(kind, ConnectStage::Connector, io::Error::other("setup"))
+        } else {
+            Error::new(kind)
+        };
         let (url, peer) = server(|mut stream| {
             head(&mut stream);
             stream.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
         let client = BlockingClient::new(Config {
-            connector: Arc::new(Route(failure.clone())),
+            connector: Arc::new(Route(failure)),
             redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
             ..setup()
         });
@@ -723,13 +833,125 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
             .send(Request::new(Method::GET, &url).unwrap())
             .err()
             .unwrap();
-        assert_eq!(error, expected);
-        if expected == Error::RedirectAfterDispatch {
-            assert_eq!(
-                std::error::Error::source(&error).and_then(|e| e.downcast_ref::<Error>()),
-                Some(&failure)
-            );
+        assert_eq!(error.kind(), ErrorKind::RedirectAfterDispatch);
+        let cause = std::error::Error::source(&error)
+            .and_then(|e| e.downcast_ref::<Error>())
+            .unwrap();
+        assert_eq!(cause.kind(), kind);
+        assert_eq!(
+            cause.connect_stage(),
+            staged.then_some(ConnectStage::Connector)
+        );
+        assert_eq!(
+            cause.origin(),
+            Some(&Url::parse("http://other.invalid").unwrap().origin())
+        );
+        assert_eq!(error.origin(), cause.origin());
+        if staged {
+            assert!(std::error::Error::source(cause).unwrap().is::<io::Error>());
         }
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn driver_redirect_forward_failure_depends_on_bytes_written() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    #[derive(Clone, Copy)]
+    enum Fail {
+        Authorization,
+        FirstWrite,
+        AfterOneByte,
+    }
+    impl ForwardProxy for Fail {
+        fn authorization(&self, _: &str, _: &str) -> Option<http::HeaderValue> {
+            None
+        }
+        fn try_authorization(&self, _: &str, _: &str) -> Result<Option<http::HeaderValue>> {
+            if matches!(self, Self::Authorization) {
+                return Err(Error::new(ErrorKind::RandomUnavailable));
+            }
+            Ok(None)
+        }
+        fn before_write(&mut self) -> Result<()> {
+            if matches!(self, Self::AfterOneByte) {
+                *self = Self::FirstWrite;
+                return Ok(());
+            }
+            Err(Error::new(ErrorKind::ProxyAuthenticationRejected))
+        }
+        fn response(&mut self, _: StatusCode, _: &[&[u8]]) -> Result<()> {
+            unreachable!()
+        }
+    }
+    struct OneByte;
+    impl futures_lite::AsyncRead for OneByte {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+    impl futures_lite::AsyncWrite for OneByte {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len().min(1)))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl Connector for Fail {
+        fn connect(&self, target: Target) -> Connect {
+            if target.url.host_str() != Some("other.invalid") {
+                return Tcp.connect(target);
+            }
+            let mut transport = Transport::origin(OneByte, Protocol::Http1);
+            transport.forward = Some(Box::new(*self));
+            Box::pin(async move { Ok(transport) })
+        }
+    }
+    for fail in [Fail::Authorization, Fail::FirstWrite, Fail::AfterOneByte] {
+        let (url, peer) = server(|mut s| {
+            head(&mut s);
+            s.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let client = BlockingClient::new(Config {
+            connector: Arc::new(fail),
+            redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
+            ..setup()
+        });
+        let error = client.send(Request::get(&url).unwrap()).err().unwrap();
+        let cause = std::error::Error::source(&error)
+            .and_then(|e| e.downcast_ref::<Error>())
+            .unwrap();
+        assert_eq!(cause.connect_stage(), None);
+        assert_eq!(
+            cause.kind(),
+            match fail {
+                Fail::Authorization => ErrorKind::RandomUnavailable,
+                _ => ErrorKind::ProxyAuthenticationRejected,
+            }
+        );
+        assert_eq!(
+            error.kind(),
+            match fail {
+                Fail::AfterOneByte => ErrorKind::Transport,
+                _ => ErrorKind::RedirectAfterDispatch,
+            }
+        );
         peer.join().unwrap();
     }
 }
@@ -745,8 +967,8 @@ fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
     });
     for url in ["http://localhost/", "http://a.test/"] {
         assert_eq!(
-            c.send(Request::get(url).unwrap()).err(),
-            Some(Error::Invalid)
+            c.send(Request::get(url).unwrap()).err().map(|e| e.kind()),
+            Some(ErrorKind::Invalid)
         );
     }
     let (url, t) = server(|mut s| {
@@ -781,8 +1003,11 @@ fn driver_head_and_idle_are_separate() {
     let mut req = Request::get(&url).unwrap();
     req.head_timeout = Some(T);
     assert_eq!(
-        BlockingClient::new(setup()).send(req).err(),
-        Some(Error::HeadTimeout)
+        BlockingClient::new(setup())
+            .send(req)
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::HeadTimeout)
     );
     t.join().unwrap();
 }
@@ -799,8 +1024,11 @@ fn driver_resume_pins_size_and_representation() {
         });
         let request = resume::download_sized(&url, 3, "\"a\"", size).unwrap();
         assert_eq!(
-            BlockingClient::new(setup()).send(request).err(),
-            Some(Error::Resume)
+            BlockingClient::new(setup())
+                .send(request)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::Resume)
         );
         t.join().unwrap();
     }
@@ -817,14 +1045,18 @@ fn driver_wire_limit_and_no_content_framing() {
             |s| s
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
                 .unwrap()
-        ),
-        Err(Error::Limit)
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Limit
     );
     assert_eq!(
         exchange(setup(), |s| s
             .write_all(b"HTTP/1.1 204 Empty\r\nContent-Length: 0\r\n\r\n")
-            .unwrap()),
-        Err(Error::Protocol)
+            .unwrap())
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Protocol
     );
     assert!(
         Request::get("http://a/")
@@ -874,8 +1106,10 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
         ..setup()
     });
     assert_eq!(
-        c.send(Request::get("http://a/").unwrap()).err(),
-        Some(Error::ConnectTimeout)
+        c.send(Request::get("http://a/").unwrap())
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::ConnectTimeout)
     );
 }
 
@@ -914,8 +1148,10 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
         .unwrap();
     drop(runtime);
     assert_eq!(
-        futures_lite::future::block_on(response.bytes()),
-        Err(Error::Transport)
+        futures_lite::future::block_on(response.bytes())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Transport
     );
     t.join().unwrap();
 }
@@ -944,7 +1180,7 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
         .unwrap();
         assert_eq!(response.status, 204);
         assert!(!response.upload_complete());
-        assert_eq!(response.bytes(), Err(Error::Upload));
+        assert_eq!(response.bytes().unwrap_err().kind(), ErrorKind::Upload);
         t.join().unwrap();
     }
 }
@@ -959,7 +1195,10 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
     let request = Request::new(Method::POST, "http://a/")
         .unwrap()
         .body(Body::reader(io::Cursor::new(b"extra"), Some(0)));
-    assert_eq!(c.send(request).err(), Some(Error::Upload));
+    assert_eq!(
+        c.send(request).err().map(|e| e.kind()),
+        Some(ErrorKind::Upload)
+    );
     for i in 0..5 {
         let mut request = resume::download("http://a/a#fragment", 123, "\"tag\"").unwrap();
         match i {
@@ -971,7 +1210,10 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
             }
             _ => request = request.header("accept-encoding", "gzip").unwrap(),
         }
-        assert_eq!(c.send(request).err(), Some(Error::Resume));
+        assert_eq!(
+            c.send(request).err().map(|e| e.kind()),
+            Some(ErrorKind::Resume)
+        );
     }
     assert_eq!(never.0.load(Ordering::SeqCst), 0);
 }
@@ -985,7 +1227,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
         }
         fn before_write(&mut self) -> Result<()> {
             if self.0.load(Ordering::SeqCst) {
-                Err(Error::ProxyAuthenticationRejected)
+                Err(Error::new(ErrorKind::ProxyAuthenticationRejected))
             } else {
                 Ok(())
             }
@@ -1073,7 +1315,10 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     let mut quiet = Request::get(url).unwrap();
     quiet.head_timeout = Some(T);
     let started = std::time::Instant::now();
-    assert_eq!(c.send(quiet).err(), Some(Error::HeadTimeout));
+    assert_eq!(
+        c.send(quiet).err().map(|e| e.kind()),
+        Some(ErrorKind::HeadTimeout)
+    );
     assert!(started.elapsed() < Duration::from_secs(2));
     drop(c);
     let heads = serve.join().unwrap();
@@ -1094,8 +1339,8 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         ..setup()
     });
     assert_eq!(
-        c.send(Request::get(url).unwrap()).err(),
-        Some(Error::Connect)
+        c.send(Request::get(url).unwrap()).err().map(|e| e.kind()),
+        Some(ErrorKind::Connect)
     );
 }
 
@@ -1147,7 +1392,10 @@ fn buffered_helpers_have_a_separate_limit() {
         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
             .unwrap();
     };
-    assert_eq!(exchange(cfg.clone(), reply), Err(Error::Limit));
+    assert_eq!(
+        exchange(cfg.clone(), reply).unwrap_err().kind(),
+        ErrorKind::Limit
+    );
 
     let (url, peer) = server(move |mut s| {
         head(&mut s);
@@ -1188,7 +1436,10 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), ErrorKind::Connect);
-    assert_eq!(error.origin(), Some("http://example.invalid"));
+    assert_eq!(
+        error.origin(),
+        Some(&Url::parse("http://example.invalid").unwrap().origin())
+    );
     let cause = std::error::Error::source(&error)
         .and_then(|source| source.downcast_ref::<io::Error>())
         .unwrap();

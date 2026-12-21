@@ -198,7 +198,7 @@ fn a_refused_digest_password_is_not_sent_again() {
 #[cfg(feature = "http-connector")]
 #[test]
 fn digest_on_forwarded_requests() {
-    use straumr_http::{BlockingClient, Config, Error as HttpError, Request};
+    use straumr_http::{BlockingClient, Config, ErrorKind, Request};
     use straumr_proxy::HttpConnector;
     let client = |c: ProxyConnector| {
         BlockingClient::new(Config {
@@ -210,7 +210,10 @@ fn digest_on_forwarded_requests() {
     let c = client(through(&format!("http://u:pw@{addr}")));
     let get = || c.send(Request::get("http://example.invalid/x?y").unwrap());
     // The first request learns the nonce. Retries are the caller's.
-    assert_eq!(get().err(), Some(HttpError::ProxyAuthenticationRequired));
+    assert_eq!(
+        get().err().map(|e| e.kind()),
+        Some(ErrorKind::ProxyAuthenticationRequired)
+    );
     assert_eq!(get().unwrap().text().unwrap(), "origin");
     assert_eq!(get().unwrap().text().unwrap(), "origin");
     let heads = proxy.heads();
@@ -228,9 +231,18 @@ fn digest_on_forwarded_requests() {
         c.send(Request::get("http://example.invalid/").unwrap())
             .err()
     };
-    assert_eq!(get(), Some(HttpError::ProxyAuthenticationRequired));
-    assert_eq!(get(), Some(HttpError::ProxyAuthenticationRejected));
-    assert_eq!(get(), Some(HttpError::ProxyAuthenticationRejected));
+    assert_eq!(
+        get().map(|e| e.kind()),
+        Some(ErrorKind::ProxyAuthenticationRequired)
+    );
+    assert_eq!(
+        get().map(|e| e.kind()),
+        Some(ErrorKind::ProxyAuthenticationRejected)
+    );
+    assert_eq!(
+        get().map(|e| e.kind()),
+        Some(ErrorKind::ProxyAuthenticationRejected)
+    );
     assert_eq!(proxy.heads().len(), 2);
 }
 

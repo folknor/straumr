@@ -99,13 +99,13 @@ impl AsyncRead for Checked {
             return Poll::Ready(if n == 0 {
                 Ok(0)
             } else {
-                Err(io::Error::other(Error::Upload))
+                Err(io::Error::other(Error::new(ErrorKind::Upload)))
             });
         }
         if self.last.is_none() {
             let n = std::task::ready!(Pin::new(&mut self.source).poll_read(cx, buf))?;
             if n == 0 || n as u64 > left {
-                return Poll::Ready(Err(io::Error::other(Error::Upload)));
+                return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Upload))));
             }
             self.left = Some(left - n as u64);
             if (n as u64) < left {
@@ -118,7 +118,7 @@ impl AsyncRead for Checked {
         }
         let n = std::task::ready!(Pin::new(&mut self.source).poll_read(cx, &mut [0]))?;
         if n != 0 {
-            return Poll::Ready(Err(io::Error::other(Error::Upload)));
+            return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Upload))));
         }
         buf[0] = self.last.take().unwrap();
         self.source = Box::new(futures_lite::io::empty());
@@ -154,11 +154,11 @@ impl Multipart {
     ) -> Result<Self> {
         fn quote(s: &str) -> Result<String> {
             if s.chars().any(char::is_control) {
-                return Err(Error::Invalid);
+                return Err(Error::new(ErrorKind::Invalid));
             }
             Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
         }
-        HeaderValue::from_str(mime).map_err(|_| Error::Invalid)?;
+        HeaderValue::from_str(mime).map_err(|_| Error::new(ErrorKind::Invalid))?;
         let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(name)?);
         if let Some(file) = filename {
             head.push_str(&format!("; filename=\"{}\"", quote(file)?));
@@ -178,7 +178,7 @@ impl Multipart {
                             straumr_diagnostics::Event::EntropyUnavailable
                         );
                     })
-                    .map_err(|_| Error::RandomUnavailable)?;
+                    .map_err(|_| Error::new(ErrorKind::RandomUnavailable))?;
                 salt
             }
         };

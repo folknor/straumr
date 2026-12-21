@@ -114,11 +114,19 @@ Redirects default to manual. Follow mode refuses HTTPS downgrades, strips
 credentials and custom headers across origins, and returns the original
 response when following would require replaying a stream or sending a body
 to another origin. A 308 without Location remains a response.
-`retry_after` takes the caller's clock. `NotSent` indicates failed admission
-before encoding. `Refused` reports an HTTP/2 refusal before a response.
-A later redirect hop that fails admission or connection setup yields
-`RedirectAfterDispatch`. Treat ambiguous failures as potentially processed.
-A proxy authentication error can follow dispatch, including on a redirect.
+`retry_after` takes the caller's clock.
+
+Classify failures with `Error::kind()`. For a failed request, `origin()`
+identifies the failing hop without credentials, path or query. On HTTP/2,
+`stream()` identifies the stream once assigned, including on body errors.
+`NotSent` indicates failed admission before encoding. `Refused` reports
+an HTTP/2 refusal before any response.
+
+When a later hop fails before dispatch or is refused before processing,
+`RedirectAfterDispatch` carries that hop's error as its source. This includes
+proxy login during CONNECT and credential preparation before the first
+forwarded byte. A forward proxy's 407 follows dispatch and reports the
+authentication error directly. Treat ambiguous failures as potentially processed.
 
 `resume::download` sends an identity range with a strong validator and
 requires a matching 206, ETag, Content-Range and byte count.

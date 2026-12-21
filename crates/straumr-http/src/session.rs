@@ -93,9 +93,13 @@ pub(super) struct Head {
     pub protocol: Protocol,
 }
 impl Reservation {
-    pub async fn start(self, req: Request, end: Instant) -> Result<(Head, Reader)> {
+    pub async fn start(
+        self,
+        req: Request,
+        end: Instant,
+        pipe: Arc<Pipe>,
+    ) -> Result<(Head, Reader)> {
         let (tx, rx) = async_channel::bounded(1);
-        let pipe = Arc::new(Pipe::default());
         let body = Incoming {
             pipe: std::sync::Arc::<_>::clone(&pipe),
             _permit: std::sync::Arc::<_>::clone(&self.1),
@@ -110,9 +114,17 @@ impl Reservation {
                 _permit: self.1,
                 protocol: self.0.protocol,
             })
-            .map_err(|_| Error::NotSent)?;
-        let head = rx.recv().await.map_err(|_| Error::Transport)??;
+            .map_err(|_| Error::new(ErrorKind::NotSent).unprocessed())?;
+        let head = rx
+            .recv()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Transport))??;
         Ok((head, Box::new(body)))
+    }
+}
+impl Job {
+    fn reject(self, error: Error) {
+        drop(self.tx.try_send(Err(error.unprocessed())));
     }
 }
 impl Drop for Job {
@@ -123,7 +135,7 @@ impl Drop for Job {
             return;
         };
         if data.done.is_none() {
-            data.done = Some(Err(Error::Transport));
+            data.done = Some(Err(Error::new(ErrorKind::Transport)));
             drop(data);
             self.pipe.reader.wake();
         }
@@ -143,7 +155,10 @@ struct Buffer {
     done: Option<Result<()>>,
 }
 #[derive(Default)]
-struct Pipe {
+pub(super) struct Pipe {
+    // Publish the stream to the caller as soon as it is assigned. The
+    // caller's total deadline can win before the response head arrives.
+    pub(super) stream: std::sync::OnceLock<StreamId>,
     // Updated under data's lock. The pump only reads this as a snapshot.
     buffered: std::sync::atomic::AtomicUsize,
     released: std::sync::atomic::AtomicUsize,
@@ -177,7 +192,7 @@ impl AsyncRead for Incoming {
         let mut b = p
             .data
             .lock()
-            .map_err(|_| io::Error::other(Error::Transport))?;
+            .map_err(|_| io::Error::other(Error::new(ErrorKind::Transport)))?;
         if b.bytes.is_empty() {
             return match b.done.clone() {
                 Some(r) => Poll::Ready(r.map(|_| 0).map_err(io::Error::other)),
@@ -211,20 +226,15 @@ struct Exchange {
     stopped: bool,
 }
 impl Exchange {
-    fn finish(self, key: StreamId, result: Result<()>) {
-        let result = result.map_err(|error| {
-            let error = error.at_origin(&self.job.req.url);
-            if self.job.protocol == Protocol::Http2 {
-                error.on_stream(key.value())
-            } else {
-                error
-            }
-        });
+    fn finish(self, result: Result<()>) {
         let pipe = std::sync::Arc::<_>::clone(&self.job.pipe);
         if !self.answered {
-            drop(self.job.tx.try_send(Err(
-                result.as_ref().err().cloned().unwrap_or(Error::Protocol),
-            )));
+            let error = result
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or_else(|| Error::new(ErrorKind::Protocol));
+            drop(self.job.tx.try_send(Err(error)));
         }
         if let Ok(mut data) = pipe.data.lock() {
             data.done = Some(result);
@@ -233,7 +243,7 @@ impl Exchange {
         pipe.reader.wake();
     }
     fn head(&mut self, status: u16, headers: HeaderMap) -> Result<()> {
-        let status = StatusCode::from_u16(status).map_err(|_| Error::Protocol)?;
+        let status = StatusCode::from_u16(status).map_err(|_| Error::new(ErrorKind::Protocol))?;
         if matches!(
             h1::status_class(status.as_u16()),
             None | Some(h1::StatusClass::Informational)
@@ -242,7 +252,7 @@ impl Exchange {
             || status == StatusCode::NO_CONTENT
                 && (headers.contains_key(TRANSFER_ENCODING) || headers.contains_key(CONTENT_LENGTH))
         {
-            return Err(Error::Protocol);
+            return Err(Error::new(ErrorKind::Protocol));
         }
         self.answered = true;
         self.success = status.is_success();
@@ -259,29 +269,32 @@ impl Exchange {
             request_headers: std::mem::take(&mut self.job.req.headers),
         }));
         if matches!(sent, Err(async_channel::TrySendError::Full(_))) {
-            return Err(Error::Protocol);
+            return Err(Error::new(ErrorKind::Protocol));
         }
         Ok(())
     }
     fn data(&mut self, bytes: &[u8]) -> Result<()> {
         let pipe = &self.job.pipe;
-        let mut data = pipe.data.lock().map_err(|_| Error::Transport)?;
+        let mut data = pipe
+            .data
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Transport))?;
         data.bytes.extend(bytes);
         pipe.buffered.store(data.bytes.len(), SeqCst);
         drop(data);
         pipe.reader.wake();
         Ok(())
     }
-    fn deadline(&self) -> (Instant, Error) {
-        let mut t = (self.job.end, Error::TotalTimeout);
+    fn deadline(&self) -> (Instant, ErrorKind) {
+        let mut t = (self.job.end, ErrorKind::TotalTimeout);
         if !self.answered && self.head_end < t.0 {
-            t = (self.head_end, Error::HeadTimeout);
+            t = (self.head_end, ErrorKind::HeadTimeout);
         }
         if (self.answered || self.upload.is_some())
             && self.idle_end < t.0
             && self.job.pipe.buffered.load(SeqCst) == 0
         {
-            t = (self.idle_end, Error::IdleTimeout);
+            t = (self.idle_end, ErrorKind::IdleTimeout);
         }
         t
     }
@@ -296,7 +309,7 @@ impl Wire {
         match self {
             // The peer may close a keep-alive connection between requests.
             // Any actual response bytes still require an active exchange.
-            Self::One(..) if idle && !bytes.is_empty() => Err(Error::Protocol),
+            Self::One(..) if idle && !bytes.is_empty() => Err(Error::new(ErrorKind::Protocol)),
             Self::One(c, _, _) if bytes.is_empty() => {
                 if !idle {
                     c.feed_eof();
@@ -304,7 +317,7 @@ impl Wire {
                 Ok(0)
             }
             Self::One(c, _, _) => Ok(c.feed(bytes)),
-            Self::Two(_) if bytes.is_empty() => Err(Error::Truncated),
+            Self::Two(_) if bytes.is_empty() => Err(Error::new(ErrorKind::Truncated)),
             Self::Two(c) => {
                 c.set_time(now);
                 Ok(c.feed(bytes))
@@ -426,12 +439,12 @@ impl Wire {
                 } else {
                     c.send_body(bytes, out)
                 }
-                .map_err(|_| Error::Upload)?;
+                .map_err(|_| Error::new(ErrorKind::Upload))?;
                 Ok(bytes.len())
             }
             Self::Two(c) => c
                 .send_data(key, bytes, bytes.is_empty())
-                .map_err(|_| Error::Upload),
+                .map_err(|_| Error::new(ErrorKind::Upload)),
         }
     }
 }
@@ -463,7 +476,7 @@ fn headers<'a>(items: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<Head
             HeaderValue::from_bytes(v)
                 .map_err(|e| Error::with_source(crate::ErrorKind::Protocol, e))?,
         )
-        .map_err(|_| Error::Limit)?;
+        .map_err(|_| Error::new(ErrorKind::Limit))?;
     }
     Ok(h)
 }
@@ -480,15 +493,15 @@ impl Session {
                 self.empty_since = Some(now);
             }
             let error = if now >= job.end {
-                Error::TotalTimeout
+                Error::new(ErrorKind::TotalTimeout)
             } else {
-                Error::NotSent
+                Error::new(ErrorKind::NotSent)
             };
-            drop(job.tx.try_send(Err(error)));
+            job.reject(error);
             return;
         }
         if self.forward.is_some() && job.req.url.scheme() != "http" {
-            drop(job.tx.try_send(Err(Error::Invalid)));
+            job.reject(Error::new(ErrorKind::Invalid));
             self.cap.retired.store(true, SeqCst);
             return;
         }
@@ -498,10 +511,13 @@ impl Session {
                 if self.active.is_empty() {
                     self.empty_since = Some(now);
                 }
-                drop(job.tx.try_send(Err(e)));
+                job.reject(e);
                 return;
             }
         };
+        if job.protocol == Protocol::Http2 {
+            job.pipe.stream.get_or_init(|| key);
+        }
         if self.forward.is_some() {
             self.forward_head = self.wire.output().len();
         }
@@ -534,7 +550,7 @@ impl Session {
     fn end(&mut self, key: StreamId, result: Result<()>, now: Instant) {
         if let Some(x) = self.active.remove(&key) {
             let result = if result.is_ok() && x.success && !x.complete.load(SeqCst) {
-                Err(Error::Upload)
+                Err(Error::new(ErrorKind::Upload))
             } else {
                 result
             };
@@ -550,7 +566,7 @@ impl Session {
                     self.cap.retired.store(true, SeqCst);
                 }
             }
-            x.finish(key, result);
+            x.finish(result);
         }
     }
     fn received(&mut self, mut bytes: &[u8], now: Instant) -> Result<()> {
@@ -562,7 +578,7 @@ impl Session {
                 return Ok(());
             }
             if n == 0 {
-                return Err(Error::Protocol);
+                return Err(Error::new(ErrorKind::Protocol));
             }
             bytes = &bytes[n..];
         }
@@ -597,7 +613,7 @@ impl Session {
                                     .collect();
                                 proxy.response(
                                     StatusCode::from_u16(r.status())
-                                        .map_err(|_| Error::Protocol)?,
+                                        .map_err(|_| Error::new(ErrorKind::Protocol))?,
                                     &challenges,
                                 )?;
                             }
@@ -613,14 +629,14 @@ impl Session {
                         h1::ClientEvent::Body(b) => x.data(b)?,
                         h1::ClientEvent::ResponseEnd => {
                             if !c.remaining_input().is_empty() {
-                                return Err(Error::Protocol);
+                                return Err(Error::new(ErrorKind::Protocol));
                             }
                             if !c.is_reusable() || !out.is_empty() {
                                 self.cap.retired.store(true, SeqCst);
                             }
                             done = Some(H1);
                         }
-                        _ => return Err(Error::Protocol),
+                        _ => return Err(Error::new(ErrorKind::Protocol)),
                     }
                 }
                 Wire::Two(c) => {
@@ -695,9 +711,9 @@ impl Session {
                                     && !x.saw_informational
                                     && code == ErrorCode::REFUSED_STREAM
                                 {
-                                    Error::Refused
+                                    Error::new(ErrorKind::Refused).unprocessed()
                                 } else {
-                                    Error::Reset(code.value())
+                                    Error::new(ErrorKind::Reset(code))
                                 },
                             ));
                         }
@@ -737,7 +753,7 @@ impl Session {
             }
             if self.ping_end.is_some_and(|t| now >= t) {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout);
-                return Err(Error::PingTimeout);
+                return Err(Error::new(ErrorKind::PingTimeout));
             }
             next = next.min(
                 self.ping_end
@@ -756,7 +772,7 @@ impl Session {
             }
             let (deadline, error) = x.deadline();
             if pipe.cancel.load(SeqCst) || now >= deadline {
-                failed.push((key, error));
+                failed.push((key, Error::new(error)));
                 continue;
             }
             next = next.min(deadline);
@@ -861,7 +877,7 @@ impl Session {
             }
         }
         for key in failed {
-            self.end(key, Err(Error::Upload), now);
+            self.end(key, Err(Error::new(ErrorKind::Upload)), now);
             changed = true;
         }
         changed
@@ -880,7 +896,7 @@ pub(super) fn spawn(
     admission: async_lock::SemaphoreGuardArc,
 ) -> Result<(Entry, Reservation)> {
     if transport.forward.is_some() && transport.protocol != Protocol::Http1 {
-        return Err(Error::Invalid);
+        return Err(Error::new(ErrorKind::Invalid));
     }
     let protocol = transport.protocol;
     let (tx, rx) = async_channel::bounded(cfg.limits.h2_streams);
@@ -899,9 +915,9 @@ pub(super) fn spawn(
                 h1::Limits::new()
                     .with_max_body(u64::MAX)
                     .try_with_max_header_bytes(cfg.limits.h1_response_head_bytes)
-                    .map_err(|_| Error::Invalid)?
+                    .map_err(|_| Error::new(ErrorKind::Invalid))?
                     .try_with_max_headers(cfg.limits.h1_response_fields)
-                    .map_err(|_| Error::Invalid)?
+                    .map_err(|_| Error::new(ErrorKind::Invalid))?
                     .with_max_interim(cfg.limits.interim),
             )),
             Vec::new(),
@@ -923,7 +939,9 @@ pub(super) fn spawn(
         protocol,
         reusable: transport.forward.is_none(),
     };
-    let reservation = entry.reserve_initial().ok_or(Error::NotSent)?;
+    let reservation = entry
+        .reserve_initial()
+        .ok_or(Error::new(ErrorKind::NotSent))?;
     let session = Session {
         forward: transport.forward,
         forward_head: 0,
@@ -981,7 +999,7 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>, driver
                             return Poll::Ready(if s.active.is_empty() {
                                 Ok(())
                             } else {
-                                Err(Error::Truncated)
+                                Err(Error::new(ErrorKind::Truncated))
                             });
                         }
                         progress = true;
@@ -1014,7 +1032,7 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>, driver
                         if s.wrote_head {
                             Error::with_source(ErrorKind::Transport, e)
                         } else {
-                            e
+                            e.unprocessed()
                         }
                     })?;
                 }
@@ -1089,10 +1107,10 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>, driver
     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired);
     rx.close();
     while let Ok(job) = rx.try_recv() {
-        drop(job.tx.try_send(Err(Error::NotSent)));
+        job.reject(Error::new(ErrorKind::NotSent));
     }
-    for (key, x) in s.active {
-        x.finish(key, result.clone());
+    for x in s.active.into_values() {
+        x.finish(result.clone());
     }
 }
 

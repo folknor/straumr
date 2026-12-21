@@ -259,9 +259,9 @@ fn test_ws_and_wss_through_a_connect_proxy() {
     let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
     let url = format!("ws://{}/", gone.unwrap());
     fails(&url, &request(), &dialer, |e| {
-        let refused = straumr_http::Error::ProxyRefused(502);
+        let refused = straumr_http::ErrorKind::ProxyRefused(straumr_http::StatusCode::BAD_GATEWAY);
         assert!(
-            matches!(e, DialError::Connector(e) if *e == refused),
+            matches!(e, DialError::Connector(e) if e.kind() == refused),
             "{e:?}"
         );
     });
@@ -374,8 +374,11 @@ fn test_untrusted_certificates_are_refused() {
     }
     let (proxy, _) = proxy();
     fails(&named, &request(), &through(proxy, other), |e| {
-        let tls = straumr_http::Error::OriginTls;
-        assert!(matches!(e, DialError::Connector(e) if *e == tls), "{e:?}");
+        let tls = straumr_http::ErrorKind::OriginTls;
+        assert!(
+            matches!(e, DialError::Connector(e) if e.kind() == tls),
+            "{e:?}"
+        );
     });
     let anyone = TlsPolicy::dangerously_accept_invalid_certificates();
     let dialer = Dialer::new().with_tls(anyone);
@@ -492,9 +495,9 @@ fn test_connector_contract() {
     let asked = std::sync::Arc::<_>::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
     fails(&format!("ws://{addr}/a?b"), &request(), &dialer, |e| {
-        let protocol = straumr_http::Error::Protocol;
+        let protocol = straumr_http::ErrorKind::Protocol;
         assert!(
-            matches!(e, DialError::Connector(e) if *e == protocol),
+            matches!(e, DialError::Connector(e) if e.kind() == protocol),
             "{e:?}"
         );
     });

@@ -1108,7 +1108,7 @@ fn to_client(s: &mut ServerConn, c: &mut ClientConn) -> usize {
 
 /// A `RST_STREAM(NO_ERROR)` before `END_STREAM` ends the body with a reset,
 /// never with a clean end, so a truncated download cannot look complete
-/// (rama #1402). The session turns the reset into `Error::Reset`.
+/// (rama #1402). The session turns the reset into `ErrorKind::Reset`.
 #[test]
 fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
     let (mut c, mut s) = pair(Config::new());
