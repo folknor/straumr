@@ -659,12 +659,13 @@ impl OcspResponse {
             let (responder, responder_key) =
                 Certificate::decode_checked(responder.to_der().to_vec())?;
             // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
-            use super::KeyUsageBits as Ku;
-            let signing = Ku::DIGITAL_SIGNATURE | Ku::NON_REPUDIATION;
-            if responder.issuer_der()? != issuer_name_der
-                || responder
-                    .key_usage()?
-                    .is_some_and(|ku| ku & signing.0 == 0 || ku & Ku::KEY_CERT_SIGN.0 != 0)
+            use super::KeyUsageBit as Ku;
+            if responder.issuer_der()? != issuer_name_der {
+                return Err(Error::Verification);
+            }
+            let usage = responder.key_usage()?;
+            if !(usage.permits(Ku::DigitalSignature) || usage.permits(Ku::NonRepudiation))
+                || usage.is_set(Ku::KeyCertSign)
             {
                 return Err(Error::Verification);
             }

@@ -25,7 +25,7 @@ mod time;
 pub use cert::{Certificate, NameConstraints, NameSubtrees, PreparedCertificate, SanIp};
 pub use crl::{CertificateRevocationList, CrlBuilder, CrlReason, PreparedCrl, RevokedCertificate};
 pub use csr::CertificationRequest;
-pub use extension::{Extension, GeneralName, KeyUsageBits};
+pub use extension::{Extension, GeneralName, KeyUsage, KeyUsageBit, KeyUsageBits};
 pub use name::DistinguishedName;
 pub(crate) use name::decode_directory_string;
 pub(crate) use name::email_addresses_in_name;

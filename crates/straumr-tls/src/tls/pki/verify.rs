@@ -29,7 +29,7 @@ use super::store::{RootCertStore, TrustAnchor};
 use crate::rsa::RsaPolicy;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
-use crate::x509::{AnyPublicKey, Certificate, KeyUsageBits, Time, Validity, oid};
+use crate::x509::{AnyPublicKey, Certificate, KeyUsage, KeyUsageBit, Time, Validity, oid};
 use alloc::vec::Vec;
 
 /// The identity of the certificate that issued the end-entity certificate of
@@ -51,9 +51,9 @@ pub(crate) struct LeafIssuer {
     /// encoded in the issuing certificate (its `subjectPublicKey` BIT STRING
     /// content is what `issuerKeyHash` is computed over).
     pub(crate) spki_der: Vec<u8>,
-    /// The issuer's keyUsage mask, which decides whether a CRL it signed
+    /// The issuer's keyUsage, which decides whether a CRL it signed
     /// can speak for a delegated OCSP responder it certified.
-    pub(crate) key_usage: Option<u16>,
+    pub(crate) key_usage: KeyUsage,
 }
 
 impl LeafIssuer {
@@ -402,13 +402,13 @@ fn verify_chain_inner(
 /// issuingDistributionPoint is refused when it is added, so "names the
 /// issuer" means "claims to cover every certificate the issuer signed".
 ///
-/// `issuer_key_usage` is the issuer's keyUsage mask, whether it is an
+/// `issuer_key_usage` is the issuer's keyUsage, whether it is an
 /// intermediate or the trust anchor. CRL signatures consume the same shared
 /// work allowance as path signatures.
 pub(super) fn check_revocation(
     cert: &Certificate,
     issuer_key: &AnyPublicKey,
-    issuer_key_usage: Option<u16>,
+    issuer_key_usage: KeyUsage,
     crls: &CrlStore,
     now: Option<&Time>,
     policy: &SignaturePolicy,
@@ -420,7 +420,7 @@ pub(super) fn check_revocation(
     if candidates.peek().is_none() {
         return Ok(());
     }
-    if issuer_key_usage.is_some_and(|mask| mask & KeyUsageBits::CRL_SIGN.0 == 0) {
+    if !issuer_key_usage.permits(KeyUsageBit::CrlSign) {
         return Err(Error::BadCertificate);
     }
     let issuer_spki = issuer_key.to_spki_der();
@@ -563,8 +563,10 @@ pub(super) fn enforce_constraints(
         }
         // If a `keyUsage` extension is present, `keyCertSign` (bit 5) MUST
         // be set for this CA to sign certificates (RFC 5280 §4.2.1.3).
-        if let Some(mask) = cert.key_usage().map_err(|_| Error::BadCertificate)?
-            && (mask & KeyUsageBits::KEY_CERT_SIGN.0) == 0
+        if !cert
+            .key_usage()
+            .map_err(|_| Error::BadCertificate)?
+            .permits(KeyUsageBit::KeyCertSign)
         {
             return Err(Error::BadCertificate);
         }
@@ -598,8 +600,10 @@ pub(super) fn enforce_constraints(
     // Leaf: keyUsage (if present) must include digitalSignature; EKU (if
     // present) must include the required purpose.
     let leaf = &certs[0];
-    if let Some(mask) = leaf.key_usage().map_err(|_| Error::BadCertificate)?
-        && (mask & KeyUsageBits::DIGITAL_SIGNATURE.0) == 0
+    if !leaf
+        .key_usage()
+        .map_err(|_| Error::BadCertificate)?
+        .permits(KeyUsageBit::DigitalSignature)
     {
         return Err(Error::BadCertificate);
     }
@@ -1348,7 +1352,7 @@ pub(super) fn check_leaf_profile(
             && cert
                 .key_usage()
                 .map_err(bad)?
-                .is_some_and(|m| m & KeyUsageBits::KEY_CERT_SIGN.0 != 0))
+                .is_set(KeyUsageBit::KeyCertSign))
     {
         return Err(Error::BadCertificate);
     }

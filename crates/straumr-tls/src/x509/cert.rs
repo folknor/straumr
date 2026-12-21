@@ -6,7 +6,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::extension::{self, Extension, GeneralName};
+use super::extension::{self, Extension, GeneralName, KeyUsage, KeyUsageBits};
 use super::{
     AnyPrivateKey, AnyPublicKey, CertSigner, CertificationRequest, DistinguishedName, Error,
     SignatureAlgId, Validity, algorithm_identifier, oid,
@@ -1285,12 +1285,9 @@ impl Certificate {
         Ok(self.parts()?.tbs)
     }
 
-    /// Returns the `keyUsage` bit-mask, or `None` if the certificate has no
-    /// such extension. The mask is read MSB-first per BIT STRING wire order:
-    /// `keyUsage` bit 0 (`digitalSignature`) appears in `mask & 0x80`,
-    /// bit 5 (`keyCertSign`) in `mask & 0x04`, etc.
-    pub fn key_usage(&self) -> Result<Option<u16>, Error> {
-        let mut out = None;
+    /// Returns the certificate's declared key usages, if the extension is present.
+    pub fn key_usage(&self) -> Result<KeyUsage, Error> {
+        let mut out = KeyUsage::Absent;
         self.walk_extensions(|id, _critical, value| {
             if id == oid::KEY_USAGE {
                 // Parse the BIT STRING manually so we accept non-zero unused-
@@ -1346,7 +1343,7 @@ impl Certificate {
                 }
                 // No trailing bytes after the BIT STRING inside extnValue.
                 r.finish()?;
-                out = Some(mask);
+                out = KeyUsage::Present(KeyUsageBits(mask));
             }
             Ok(())
         })?;
@@ -2804,8 +2801,11 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let bc = cert.basic_constraints().unwrap().unwrap();
         assert_eq!(bc, (true, Some(0)));
         // key_usage accessor sees the same wire mask.
-        let ku = cert.key_usage().unwrap().unwrap();
-        assert_eq!(ku, (KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).0);
+        let ku = cert.key_usage().unwrap();
+        assert_eq!(
+            ku,
+            KeyUsage::Present(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN)
+        );
         // EKU survives.
         let eku = cert.extended_key_usages().unwrap();
         assert_eq!(eku, vec![oid::ID_KP_SERVER_AUTH.to_vec()]);
@@ -2934,7 +2934,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
         let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
             .unwrap();
-        assert_eq!(cert.key_usage().unwrap(), Some(0x80));
+        assert_eq!(
+            cert.key_usage().unwrap(),
+            KeyUsage::Present(KeyUsageBits::DIGITAL_SIGNATURE)
+        );
     }
 
     #[test]
@@ -4026,8 +4029,14 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             Err(Error::Malformed)
         ));
         // Minimal encodings of the same usages parse.
-        assert_eq!(with(&[0x07, 0x80]).unwrap(), Some(0x0080));
-        assert_eq!(with(&[0x07, 0x80, 0x80]).unwrap(), Some(0x8080));
+        assert_eq!(
+            with(&[0x07, 0x80]).unwrap(),
+            KeyUsage::Present(KeyUsageBits(0x0080))
+        );
+        assert_eq!(
+            with(&[0x07, 0x80, 0x80]).unwrap(),
+            KeyUsage::Present(KeyUsageBits(0x8080))
+        );
         // RFC 5280 requires at least one asserted bit. Named bit lists
         // must also encode the exact number of unused bits.
         assert!(with(&[0x00]).is_err());

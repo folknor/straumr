@@ -371,7 +371,7 @@ mod tests {
             LeafIssuer {
                 name_der: intermediate.subject_der().unwrap().to_vec(),
                 spki_der: intermediate.spki_der().unwrap().to_vec(),
-                key_usage: None,
+                key_usage: crate::x509::KeyUsage::Absent,
             }
         );
 

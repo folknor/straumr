@@ -304,7 +304,7 @@ impl Extra {
             ca && cert
                 .key_usage()
                 .map_err(bad)?
-                .is_none_or(|usage| usage & crate::x509::KeyUsageBits::KEY_CERT_SIGN.0 != 0)
+                .permits(crate::x509::KeyUsageBit::KeyCertSign)
         };
         Ok(Self {
             der,

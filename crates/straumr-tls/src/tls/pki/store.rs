@@ -1,7 +1,7 @@
 //! A store of trusted root certificates (trust anchors).
 
 use crate::tls::Error;
-use crate::x509::{AnyPublicKey, Certificate, NameConstraints};
+use crate::x509::{AnyPublicKey, Certificate, KeyUsage, KeyUsageBit, NameConstraints};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -42,13 +42,13 @@ pub(crate) struct TrustAnchor {
     pub(crate) path_len_constraint: Option<u32>,
     /// Only legacy pre-v3 anchors may issue without basicConstraints.
     pub(crate) is_ca: Option<bool>,
-    /// The anchor's own `keyUsage` bit mask (wire order, bit 0 = MSB), `None`
+    /// The anchor's own `keyUsage`, `Absent`
     /// when the extension is absent. Like `is_ca`, consulted only when the
     /// anchor issues a certificate other than itself: an anchor that carries
     /// `keyUsage` without `keyCertSign` - again the pinned end-entity case,
     /// typically `digitalSignature` only - may not issue certificates (RFC
     /// 5280 §4.2.1.3; OpenSSL: `X509_V_ERR_KEYUSAGE_NO_CERTSIGN`).
-    pub(crate) key_usage: Option<u16>,
+    pub(crate) key_usage: KeyUsage,
     /// The anchor's own `extKeyUsage` OIDs, empty when it declared none. Like
     /// `path_len_constraint`, enforced only when non-empty (RFC 5937): an
     /// EKU-scoped root must permit the purpose the chain is being validated
@@ -315,7 +315,6 @@ pub(crate) fn anchor_ca(
     })
 }
 
-pub(crate) fn anchor_may_issue(is_ca: Option<bool>, key_usage: Option<u16>) -> bool {
-    is_ca != Some(false)
-        && key_usage.is_none_or(|usage| usage & crate::x509::KeyUsageBits::KEY_CERT_SIGN.0 != 0)
+pub(crate) fn anchor_may_issue(is_ca: Option<bool>, key_usage: KeyUsage) -> bool {
+    is_ca != Some(false) && key_usage.permits(KeyUsageBit::KeyCertSign)
 }

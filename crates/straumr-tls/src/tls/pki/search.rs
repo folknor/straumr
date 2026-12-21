@@ -5,7 +5,7 @@ use super::{CrlStore, PathBudget, PolicyOptions, RootCertStore, store::TrustAnch
 use crate::{
     signature_registry::SignaturePolicy,
     tls::Error,
-    x509::{AnyPublicKey, Certificate, KeyUsageBits, Time},
+    x509::{AnyPublicKey, Certificate, KeyUsageBit, Time},
 };
 use alloc::vec::Vec;
 use straumr_diagnostics::{CertificateRejection, Event, report};
@@ -124,7 +124,7 @@ impl Search<'_> {
                 .map_err(bad)?
                 .is_some_and(|(ca, _)| ca);
             let ku = cert.key_usage().map_err(bad)?;
-            if !ca || ku.is_some_and(|m| m & KeyUsageBits::KEY_CERT_SIGN.0 == 0) {
+            if !ca || !ku.permits(KeyUsageBit::KeyCertSign) {
                 return Err(Error::BadCertificate);
             }
         }

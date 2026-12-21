@@ -85,34 +85,80 @@ impl GeneralName {
     }
 }
 
-/// A `keyUsage` bit-mask (RFC 5280 §4.2.1.3). The low 9 usage bits are stored
-/// in the low 9 bits of the `u16`, using the same wire layout the parser at
-/// [`Certificate::key_usage`](super::Certificate::key_usage) produces:
-/// `digitalSignature` in `0x80`, `keyCertSign` in `0x04`, `decipherOnly`
-/// in `0x8000`.
+/// A named X.509 key usage, in BIT STRING order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyUsageBit {
+    /// BIT STRING bit 0.
+    DigitalSignature = 0,
+    /// BIT STRING bit 1.
+    NonRepudiation = 1,
+    /// BIT STRING bit 2.
+    KeyEncipherment = 2,
+    /// BIT STRING bit 3.
+    DataEncipherment = 3,
+    /// BIT STRING bit 4.
+    KeyAgreement = 4,
+    /// BIT STRING bit 5.
+    KeyCertSign = 5,
+    /// BIT STRING bit 6.
+    CrlSign = 6,
+    /// BIT STRING bit 7.
+    EncipherOnly = 7,
+    /// BIT STRING bit 8.
+    DecipherOnly = 8,
+}
+
+/// The presence and contents of an X.509 keyUsage extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyUsage {
+    /// The certificate carries no keyUsage restriction.
+    Absent,
+    /// The certificate declares these usages.
+    Present(KeyUsageBits),
+}
+
+impl KeyUsage {
+    /// Whether the extension allows this usage.
+    pub fn permits(self, bit: KeyUsageBit) -> bool {
+        matches!(self, Self::Absent) || self.is_set(bit)
+    }
+
+    /// Whether the certificate explicitly asserts this usage.
+    pub fn is_set(self, bit: KeyUsageBit) -> bool {
+        matches!(self, Self::Present(bits) if bits.contains(KeyUsageBits::from_bit(bit)))
+    }
+}
+
+/// A set of X.509 key usages. The first BIT STRING octet occupies the
+/// low byte of the mask, and the second octet occupies the high byte.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KeyUsageBits(pub u16);
+pub struct KeyUsageBits(pub(super) u16);
 
 impl KeyUsageBits {
     /// `digitalSignature` (BIT STRING bit 0).
-    pub const DIGITAL_SIGNATURE: Self = Self(0x80);
+    pub const DIGITAL_SIGNATURE: Self = Self::from_bit(KeyUsageBit::DigitalSignature);
     /// `nonRepudiation` (BIT STRING bit 1) - sometimes called
     /// `contentCommitment` in newer profiles.
-    pub const NON_REPUDIATION: Self = Self(0x40);
+    pub const NON_REPUDIATION: Self = Self::from_bit(KeyUsageBit::NonRepudiation);
     /// `keyEncipherment` (BIT STRING bit 2).
-    pub const KEY_ENCIPHERMENT: Self = Self(0x20);
+    pub const KEY_ENCIPHERMENT: Self = Self::from_bit(KeyUsageBit::KeyEncipherment);
     /// `dataEncipherment` (BIT STRING bit 3).
-    pub const DATA_ENCIPHERMENT: Self = Self(0x10);
+    pub const DATA_ENCIPHERMENT: Self = Self::from_bit(KeyUsageBit::DataEncipherment);
     /// `keyAgreement` (BIT STRING bit 4).
-    pub const KEY_AGREEMENT: Self = Self(0x08);
+    pub const KEY_AGREEMENT: Self = Self::from_bit(KeyUsageBit::KeyAgreement);
     /// `keyCertSign` (BIT STRING bit 5).
-    pub const KEY_CERT_SIGN: Self = Self(0x04);
+    pub const KEY_CERT_SIGN: Self = Self::from_bit(KeyUsageBit::KeyCertSign);
     /// `cRLSign` (BIT STRING bit 6).
-    pub const CRL_SIGN: Self = Self(0x02);
+    pub const CRL_SIGN: Self = Self::from_bit(KeyUsageBit::CrlSign);
     /// `encipherOnly` (BIT STRING bit 7).
-    pub const ENCIPHER_ONLY: Self = Self(0x01);
+    pub const ENCIPHER_ONLY: Self = Self::from_bit(KeyUsageBit::EncipherOnly);
     /// `decipherOnly` (BIT STRING bit 8, second byte).
-    pub const DECIPHER_ONLY: Self = Self(0x80_00);
+    pub const DECIPHER_ONLY: Self = Self::from_bit(KeyUsageBit::DecipherOnly);
+
+    const fn from_bit(bit: KeyUsageBit) -> Self {
+        let index = bit as u16;
+        Self(0x80 >> (index % 8) << (8 * (index / 8)))
+    }
 
     /// An empty bit-mask.
     pub fn empty() -> Self {
@@ -466,6 +512,17 @@ mod tests {
     use super::*;
     use crate::der::{Reader, parse_oid};
     use alloc::vec;
+
+    #[test]
+    fn absent_empty_and_asserted_key_usage() {
+        let empty = KeyUsage::Present(KeyUsageBits::empty());
+        let asserted = KeyUsage::Present(KeyUsageBits::DECIPHER_ONLY);
+        assert!(KeyUsage::Absent.permits(KeyUsageBit::DecipherOnly));
+        assert!(!KeyUsage::Absent.is_set(KeyUsageBit::DecipherOnly));
+        assert!(!empty.permits(KeyUsageBit::DecipherOnly));
+        assert!(asserted.permits(KeyUsageBit::DecipherOnly));
+        assert!(!asserted.permits(KeyUsageBit::DigitalSignature));
+    }
 
     #[test]
     fn basic_constraints_ca_false() {
