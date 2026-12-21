@@ -32,15 +32,18 @@ use super::{
     App, Config, ContextInfo, Peer, Source, Upgraded,
     drive::{self, Wire},
 };
-use crate::blocking::Deadline;
+use crate::{
+    admission::{AdmissionQueue, idle_victims},
+    blocking::Deadline,
+};
 use futures_lite::FutureExt as _;
 use std::{
-    collections::VecDeque,
+    collections::HashMap,
     future::Future,
     io,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -54,28 +57,112 @@ use tokio::{
 
 #[derive(Default)]
 struct Pressure {
-    full: AtomicBool,
-    idle: Notify,
+    entries: Mutex<HashMap<u64, IdleEntry>>,
+    changed: Notify,
 }
+
+struct IdleEntry {
+    since: Instant,
+    evicted: bool,
+    wake: Arc<Notify>,
+}
+
 impl Pressure {
-    async fn evicted(&self) {
-        loop {
-            self.idle.notified().await;
-            if self.full.load(Ordering::Acquire) {
-                return;
-            }
+    fn evict(&self, wanted: usize) {
+        if wanted == 0 {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let victims = idle_victims(
+            entries
+                .iter()
+                .map(|(&id, e)| (id, Some(e.since), e.evicted)),
+            wanted,
+        );
+        for id in victims {
+            let entry = entries.get_mut(&id).expect("selected under registry lock");
+            entry.evicted = true;
+            entry.wake.notify_one();
         }
     }
 }
-struct Socket<S> {
+
+struct IdleRegistration {
+    pressure: Arc<Pressure>,
+    id: u64,
+    wake: Arc<Notify>,
+}
+
+impl IdleRegistration {
+    fn new(pressure: Arc<Pressure>, id: u64) -> Self {
+        Self {
+            pressure,
+            id,
+            wake: Arc::default(),
+        }
+    }
+
+    fn enter(&self, now: Instant) {
+        self.pressure
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                self.id,
+                IdleEntry {
+                    since: now,
+                    evicted: false,
+                    wake: Arc::<_>::clone(&self.wake),
+                },
+            );
+        self.pressure.changed.notify_one();
+    }
+
+    /// Arbitrate a completed read against an eviction under the same lock.
+    fn leave(&self) -> bool {
+        let mut entries = self
+            .pressure
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if entries.get(&self.id).is_some_and(|entry| entry.evicted) {
+            return true;
+        }
+        entries.remove(&self.id);
+        false
+    }
+}
+
+impl Drop for IdleRegistration {
+    fn drop(&mut self) {
+        self.pressure
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+struct Socket<'a, S> {
     stream: S,
     cfg: Config,
     stop: watch::Receiver<bool>,
-    evict: Arc<Pressure>,
+    idle_registration: &'a IdleRegistration,
     idle: bool,
     head: bool,
     id: u64,
     listener: usize,
+}
+impl<S> Socket<'_, S> {
+    fn finish_read(&mut self, result: io::Result<usize>) -> io::Result<usize> {
+        if self.idle && self.idle_registration.leave() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted {
+                count: 1
+            });
+            return Ok(0);
+        }
+        result
+    }
 }
 async fn timed<T>(
     clock: fn() -> Instant,
@@ -91,17 +178,15 @@ async fn timed<T>(
 async fn stopped(stop: &mut watch::Receiver<bool>) {
     drop(stop.wait_for(|v| *v).await);
 }
-impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
-            r = timed(self.cfg.clock, d,self.stream.read(b)) => r,
-            _ = self.evict.evicted(), if self.idle => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted { count: 1 });
-                Ok(0)
-            },
-        }
+            _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
+            r = timed(self.cfg.clock, d, self.stream.read(b)) => r,
+        };
+        self.finish_read(result)
     }
     async fn idle_read(
         &mut self,
@@ -109,20 +194,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
         d: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
-        // Each branch but the timer is cancel-safe: a read dropped by it
-        // has taken no bytes.
-        tokio::select! {
+        // Preserve the idle registration across the buffer shrink timer.
+        let result = tokio::select! {
             biased;
-            _ = stopped(&mut self.stop), if self.head => return Ok(0),
-            r = timed(self.cfg.clock, d, self.stream.read(b)) => return r,
-            _ = self.evict.evicted(), if self.idle => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted { count: 1 });
-                return Ok(0);
-            },
-            () = tokio::time::sleep(self.cfg.idle_buffer_timeout) => {}
-        }
-        shrink();
-        self.read(b, d).await
+            _ = stopped(&mut self.stop), if self.head => Ok(0),
+            _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
+            r = timed(self.cfg.clock, d, self.stream.read(b)) => r,
+            () = tokio::time::sleep(self.cfg.idle_buffer_timeout) => {
+                shrink();
+                return self.read(b, d).await;
+            }
+        };
+        self.finish_read(result)
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
         timed(self.cfg.clock, d, async {
@@ -193,6 +276,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
         *self.stop.borrow()
     }
     fn idle(&mut self, idle: bool) {
+        if idle {
+            self.idle_registration.enter((self.cfg.clock)());
+        }
         self.idle = idle;
     }
     fn head(&mut self, head: bool) -> bool {
@@ -205,7 +291,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     app: &App,
     cfg: Config,
     mut info: ContextInfo,
-    evict: Arc<Pressure>,
+    idle_registration: &IdleRegistration,
     upgrade: bool,
 ) -> io::Result<Option<Upgraded<S>>> {
     info.clock = Some(cfg.clock);
@@ -214,7 +300,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         stream,
         cfg,
         stop: info.shutdown.clone().unwrap_or(rx),
-        evict,
+        idle_registration,
         idle: false,
         head: true,
         id: info.id,
@@ -234,7 +320,8 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: Config,
     info: ContextInfo,
 ) -> io::Result<Option<Upgraded<S>>> {
-    connection(stream, app, cfg, info, Arc::default(), true).await
+    let idle = IdleRegistration::new(Arc::default(), info.id);
+    connection(stream, app, cfg, info, &idle, true).await
 }
 
 impl App {
@@ -452,25 +539,15 @@ impl Server {
         let hooks = Arc::new((accept, upgrade));
         let mut id = 0u64;
         tokio::pin!(shutdown);
-        let mut pending: VecDeque<(T, Peer, Instant, u64)> = VecDeque::new();
+        let mut pending = AdmissionQueue::new(self.admission);
         let mut retry = crate::clock::AcceptBackoff::default();
         let result = loop {
-            // Arrival order is also expiry order. Keep accepting under pressure
-            // so waiters share elapsed time instead of waiting one budget each.
-            while pending.front().is_some_and(|(_, _, start, _)| {
-                (self.config.clock)().saturating_duration_since(*start)
-                    >= self.admission.admission_timeout
-            }) {
-                if let Some((_, _, _, id)) = pending.pop_front() {
-                    self.admission_stats.reject(id);
-                }
+            let now = (self.config.clock)();
+            for (_, _, id) in pending.expire(now) {
+                self.admission_stats.reject(id);
             }
-            evict.full.store(!pending.is_empty(), Ordering::Release);
-            let wait = pending.front().map(|(_, _, start, _)| {
-                self.admission
-                    .admission_timeout
-                    .saturating_sub((self.config.clock)().saturating_duration_since(*start))
-            });
+            let wait = pending.next_deadline(now);
+            evict.evict(pending.evict_wanted(slots.available_permits()));
             let backoff = retry.remaining((self.config.clock)());
             let (stream, peer, connection_id, permit) = tokio::select! {
                 biased;
@@ -483,17 +560,15 @@ impl Server {
                 },
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
                 _ = std::future::ready(()), if !pending.is_empty() && slots.available_permits() != 0 => {
-                    let (stream, peer, start, id) = pending.pop_front().unwrap();
-                    if (self.config.clock)().saturating_duration_since(start) >= self.admission.admission_timeout {
+                    for (_, _, id) in pending.expire((self.config.clock)()) {
                         self.admission_stats.reject(id);
+                    }
+                    let Some((stream, peer, id)) = pending.admit(slots.available_permits()) else {
                         continue;
-                    }
-                    evict.full.store(!pending.is_empty(), Ordering::Release);
-                    if !pending.is_empty() {
-                        evict.idle.notify_one();
-                    }
+                    };
                     (stream, peer, id, Arc::clone(&slots).try_acquire_owned().expect("sole admission loop"))
                 }
+                _ = evict.changed.notified() => continue,
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => continue,
                 next = listen(), if backoff.is_none() => match next {
                     Ok((stream, peer)) => {
@@ -502,11 +577,7 @@ impl Server {
                         if pending.is_empty() && let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
                             (stream, peer, id, permit)
                         } else {
-                            if self.admission.max_connections != 0 && pending.len() < self.admission.max_pending && !self.admission.admission_timeout.is_zero() {
-                                pending.push_back((stream, peer, (self.config.clock)(), id));
-                                evict.full.store(true, Ordering::Release);
-                                evict.idle.notify_one();
-                            } else {
+                            if pending.push((self.config.clock)(), (stream, peer, id)).is_err() {
                                 self.admission_stats.reject(id);
                             }
                             continue;
@@ -542,6 +613,7 @@ impl Server {
             let listener = self.listener;
             let tcp = self.tcp;
             tasks.spawn(async move {
+                let idle = IdleRegistration::new(evict, id);
                 let _permit = permit;
                 let mut phase = ServerPhase::Setup;
                 let result = std::panic::AssertUnwindSafe(async {
@@ -558,7 +630,7 @@ impl Server {
                     };
                     phase = ServerPhase::Connection;
                     if let Some(up) =
-                        connection(ready.stream, &app, cfg, info, evict, hooks.1.is_some()).await?
+                        connection(ready.stream, &app, cfg, info, &idle, hooks.1.is_some()).await?
                     {
                         phase = ServerPhase::Upgrade;
                         let callback = hooks.1.as_ref().ok_or(io::ErrorKind::Unsupported)?;
@@ -584,10 +656,9 @@ impl Server {
                 }
             });
         };
-        for (_, _, _, id) in pending {
+        for (_, _, id) in pending.drain() {
             self.admission_stats.reject(id);
         }
-        evict.full.store(false, Ordering::Release);
         stop.send_replace(true);
         report!(Diagnostic::ServerStopping { forced: false });
         if timeout(self.admission.drain_timeout, async {

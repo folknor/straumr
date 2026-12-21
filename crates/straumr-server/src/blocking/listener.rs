@@ -3,7 +3,8 @@
 
 use super::endpoint::{Endpoint, Source};
 use super::*;
-use std::collections::{HashMap, VecDeque};
+use crate::admission::{AdmissionQueue, idle_victims};
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -217,22 +218,20 @@ impl ShutdownHandle {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
-    /// Make sure that `wanted` connections between requests are closing.
-    fn evict(&self, wanted: usize) -> usize {
-        let mut evicted = Vec::new();
+    fn evict(&self, waiting: &AdmissionQueue<Waiting>, limit: usize) -> usize {
         let mut state = self.lock();
-        let leaving = state.active.values().filter(|e| e.evicted).count();
-        for _ in leaving..wanted {
-            let idle = state.active.iter_mut().filter(|(_, e)| !e.evicted);
-            let Some((&id, entry)) = idle
-                .filter(|(_, e)| e.idle.is_some())
-                .min_by_key(|(_, entry)| entry.idle)
-            else {
-                break;
-            };
+        let wanted = waiting.evict_wanted(limit.saturating_sub(state.active.len()));
+        let evicted = idle_victims(
+            state.active.iter().map(|(&id, e)| (id, e.idle, e.evicted)),
+            wanted,
+        );
+        for id in &evicted {
+            let entry = state
+                .active
+                .get_mut(id)
+                .expect("selected under registry lock");
             entry.evicted = true;
             entry.wake(false);
-            evicted.push(id);
         }
         drop(state);
         #[cfg(feature = "web")]
@@ -437,6 +436,11 @@ impl Slot {
         let mut state = self.stop().lock();
         if let Some(entry) = state.active.get_mut(&self.id) {
             entry.idle = idle.then(|| self.stop().now());
+        }
+        drop(state);
+        #[cfg(any(unix, windows))]
+        if idle {
+            self.stop().wake_accept();
         }
     }
 
@@ -667,9 +671,9 @@ impl Listen {
     }
 
     fn accept(&self, run: impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static) -> io::Result<()> {
-        let mut waiting = VecDeque::new();
+        let mut waiting = AdmissionQueue::new(self.admission);
         let result = self.accept_loop(&Arc::new(run), &mut waiting);
-        for peer in waiting {
+        for peer in waiting.drain() {
             self.reject(peer.id, peer.origin.peer);
         }
         result
@@ -678,7 +682,7 @@ impl Listen {
     fn accept_loop(
         &self,
         run: &Arc<impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static>,
-        waiting: &mut VecDeque<Waiting>,
+        waiting: &mut AdmissionQueue<Waiting>,
     ) -> io::Result<()> {
         for bound in &self.sources {
             bound.source.prepare()?;
@@ -702,18 +706,19 @@ impl Listen {
             (wake, Vec::with_capacity(self.sources.len() + 1))
         };
         while stop.lock().stopped.is_none() {
-            // Arrival order is also expiry order.
-            while let Some(peer) = waiting.pop_front() {
-                if stop.now().saturating_duration_since(peer.origin.start)
-                    >= self.admission.admission_timeout
-                {
+            loop {
+                for peer in waiting.expire(stop.now()) {
                     self.reject(peer.id, peer.origin.peer);
-                } else if let Some(peer) = self.admit(peer, run) {
-                    waiting.push_front(peer);
-                    break;
                 }
+                let free = self.admission.max_connections.saturating_sub(stop.active());
+                let Some(peer) = waiting.admit(free) else {
+                    break;
+                };
+                // Only this loop adds slots. Workers can only release them.
+                let blocked = self.admit(peer, run);
+                debug_assert!(blocked.is_none());
             }
-            let count = stop.evict(waiting.len());
+            let count = stop.evict(waiting, self.admission.max_connections);
             if count != 0 {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted {
                     count
@@ -744,19 +749,15 @@ impl Listen {
                     peer,
                     start: stop.now(),
                 };
+                let origin_start = origin.start;
                 let mut next = Some(Waiting { id, socket, origin });
                 if waiting.is_empty() {
                     next = next.and_then(|peer| self.admit(peer, run));
                 }
-                if let Some(next) = next {
-                    if self.admission.max_connections != 0
-                        && waiting.len() < self.admission.max_pending
-                        && !self.admission.admission_timeout.is_zero()
-                    {
-                        waiting.push_back(next);
-                    } else {
-                        self.reject(id, peer);
-                    }
+                if let Some(next) = next
+                    && waiting.push(origin_start, next).is_err()
+                {
+                    self.reject(id, peer);
                 }
             }
             if quiet {
@@ -767,11 +768,7 @@ impl Listen {
                 #[cfg(any(unix, windows))]
                 {
                     let now = stop.now();
-                    let wait = waiting.front().map(|peer| {
-                        self.admission
-                            .admission_timeout
-                            .saturating_sub(now.saturating_duration_since(peer.origin.start))
-                    });
+                    let wait = waiting.next_deadline(now);
                     let backoff = retries
                         .iter()
                         .filter_map(|retry| retry.remaining(now))
