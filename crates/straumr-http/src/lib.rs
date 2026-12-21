@@ -73,7 +73,8 @@ pub use client::{BlockingClient, BlockingResponse};
     any(feature = "blocking", feature = "tokio")
 ))]
 pub use client::{
-    Client, Config, IdlePool, NonZeroDuration, Redirect, RedirectRefusal, Response, SchemePolicy,
+    Client, Config, IdlePool, NonZeroDuration, Redirect, RedirectRefusal, ReservedHeader, Response,
+    SchemePolicy,
 };
 #[cfg(all(
     feature = "high-level-client",

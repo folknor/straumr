@@ -126,7 +126,7 @@ async fn connect(
 /// (RFC 6761 section 6.3), so a resolver or a network cannot point them
 /// elsewhere. Version 4 first: a local server bound only to 127.0.0.1 is
 /// the common case.
-fn loopback_name(host: &str) -> bool {
+pub(crate) fn loopback_name(host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     host == "localhost" || host.ends_with(".localhost")
 }

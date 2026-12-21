@@ -1,0 +1,656 @@
+//! Socket-free decisions for one request and the redirect chain it belongs to.
+use super::*;
+use straumr_http_core::status;
+
+fn can_forward_cross_origin(value: &HeaderValue) -> bool {
+    !value.is_sensitive()
+}
+
+/// The reason a caller-supplied request header is reserved. Available as
+/// the source of an [ErrorKind::Invalid] error during request admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReservedHeader {
+    Framing,
+    HopByHop,
+    Routing,
+    Expectation,
+    ProxyCredential,
+}
+
+impl ReservedHeader {
+    fn classify(name: &HeaderName) -> Option<Self> {
+        match *name {
+            HOST => Some(Self::Routing),
+            EXPECT => Some(Self::Expectation),
+            PROXY_AUTHORIZATION => Some(Self::ProxyCredential),
+            CONTENT_LENGTH | TRANSFER_ENCODING => Some(Self::Framing),
+            _ if straumr_http_core::fields::is_h1_managed_field(name.as_str()) => {
+                Some(Self::HopByHop)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ReservedHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reserved HTTP request header ({self:?})")
+    }
+}
+
+impl std::error::Error for ReservedHeader {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Route {
+    Configured(Option<SocketAddr>),
+    // With no override, only a localhost name can take this path. Tcp
+    // resolves it locally to both loopback addresses without a DNS lookup.
+    Loopback(Option<SocketAddr>),
+}
+
+pub(super) struct Admitted {
+    pub request: Request,
+    pub route: Route,
+    limit: u64,
+    decode: bool,
+}
+
+pub(super) struct RequestPolicy;
+
+impl RequestPolicy {
+    fn route(url: &Url, cfg: &Config) -> Result<Route> {
+        let invalid = Error::new(ErrorKind::Invalid);
+        let host = url.host_str().ok_or_else(|| invalid.clone())?;
+        let pin = cfg.addresses.get(host).copied();
+        match (url.scheme(), cfg.scheme_policy) {
+            ("https", _) | ("http", SchemePolicy::Any) => Ok(Route::Configured(pin)),
+            ("http", SchemePolicy::HttpsOrLoopback) => {
+                let literal = match url.host() {
+                    Some(url::Host::Domain(name)) if socket::loopback_name(name) => None,
+                    Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+                    Some(url::Host::Ipv6(ip)) => Some(ip.to_canonical()),
+                    _ => return Err(invalid),
+                };
+                if literal.is_some_and(|ip| !ip.is_loopback())
+                    || pin.is_some_and(|addr| !addr.ip().to_canonical().is_loopback())
+                {
+                    return Err(invalid);
+                }
+                let port = url.port_or_known_default().ok_or(invalid)?;
+                Ok(Route::Loopback(
+                    pin.or_else(|| literal.map(|ip| SocketAddr::new(ip, port))),
+                ))
+            }
+            _ => Err(invalid),
+        }
+    }
+
+    pub fn admit(mut request: Request, cfg: &Config, left_origin: bool) -> Result<Admitted> {
+        request.url.set_fragment(None);
+        if !request.url.username().is_empty()
+            || request.url.password().is_some()
+            || request.method == Method::CONNECT
+        {
+            return Err(Error::new(ErrorKind::Invalid));
+        }
+        if let Some(reason) = request.headers.keys().find_map(ReservedHeader::classify) {
+            return Err(Error::with_source(ErrorKind::Invalid, reason));
+        }
+        let route = Self::route(&request.url, cfg)?;
+        let headers = &mut request.headers;
+        if let Some(agent) = &cfg.user_agent
+            && (!left_origin || can_forward_cross_origin(agent))
+            && !headers.contains_key(USER_AGENT)
+        {
+            headers
+                .try_insert(USER_AGENT, agent.clone())
+                .map_err(|_| Error::new(ErrorKind::Limit))?;
+        }
+        let decode = cfg.decode && !headers.contains_key(RANGE);
+        if decode && !headers.contains_key(ACCEPT_ENCODING) {
+            headers
+                .try_insert(
+                    ACCEPT_ENCODING,
+                    HeaderValue::from_static(decode::ACCEPTED_CODINGS),
+                )
+                .map_err(|_| Error::new(ErrorKind::Limit))?;
+        }
+        if headers.len() > cfg.limits.request_fields
+            || request.url.as_str().len() > cfg.limits.url_bytes
+            || headers
+                .iter()
+                .try_fold(cfg.limits.request_field_bytes, |left, (k, v)| {
+                    left.checked_sub(k.as_str().len())?
+                        .checked_sub(v.len())?
+                        .checked_sub(32)
+                })
+                .is_none()
+        {
+            return Err(Error::new(ErrorKind::Limit));
+        }
+        if let Some(pin) = &request.resume {
+            pin.validate(&request)?;
+        }
+        Ok(Admitted {
+            limit: request.limit.unwrap_or(cfg.body_limit),
+            request,
+            route,
+            decode,
+        })
+    }
+}
+
+// Only the fields the policy needs after the session takes the request.
+// Capture after the driver's EOF probe turns a zero-length stream into bytes.
+pub(super) struct Sent {
+    pub url: Url,
+    pub limit: u64,
+    method: Method,
+    retry: Option<Body>,
+    expect_continue: bool,
+    head_timeout: Option<Duration>,
+    resume: Option<resume::Download>,
+    decode: bool,
+}
+
+impl Admitted {
+    pub fn sent(&self) -> Sent {
+        let req = &self.request;
+        Sent {
+            url: req.url.clone(),
+            limit: self.limit,
+            method: req.method.clone(),
+            retry: req.body.replay(),
+            expect_continue: req.expect_continue,
+            head_timeout: req.head_timeout,
+            resume: req.resume.clone(),
+            decode: self.decode,
+        }
+    }
+}
+
+impl Sent {
+    pub fn expected(&self, head: &session::Head) -> Result<Option<u64>> {
+        resume::check(
+            self.resume.as_ref(),
+            &head.request_headers,
+            head.status.as_u16(),
+            &head.headers,
+        )
+    }
+
+    pub fn decode(&self, status: StatusCode) -> bool {
+        self.decode
+            && self.method != Method::HEAD
+            && status::has_complete_representation(status.as_u16())
+    }
+}
+
+pub(super) struct RedirectPolicy {
+    mode: Redirect,
+    pub followed: usize,
+    pub left_origin: bool,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the driver consumes this step immediately, before any await, without boxing each redirected request"
+)]
+pub(super) enum RedirectStep {
+    Final,
+    Refused(RedirectRefusal),
+    Follow {
+        request: Request,
+        origin: url::Origin,
+        cross_origin: bool,
+    },
+}
+
+impl RedirectPolicy {
+    pub fn new(mode: Redirect) -> Self {
+        Self {
+            mode,
+            followed: 0,
+            left_origin: false,
+        }
+    }
+
+    pub fn next(
+        &mut self,
+        sent: &Sent,
+        from: &url::Origin,
+        head: &mut session::Head,
+    ) -> Result<RedirectStep> {
+        let cap = match self.mode {
+            Redirect::Manual => return Ok(RedirectStep::Final),
+            Redirect::SameOrigin(n) | Redirect::Follow(n) => n.get(),
+        };
+        let status = head.status.as_u16();
+        if !status::is_redirect(status) {
+            return Ok(RedirectStep::Final);
+        }
+        let mut locations = head.headers.get_all(LOCATION).iter();
+        let Some(location) = locations.next() else {
+            return Ok(RedirectStep::Final);
+        };
+        if locations.next().is_some() {
+            return Err(Error::new(ErrorKind::Redirect));
+        }
+        let url = sent
+            .url
+            .join(
+                location
+                    .to_str()
+                    .map_err(|_| Error::new(ErrorKind::Redirect))?,
+            )
+            .map_err(|_| Error::new(ErrorKind::Redirect))?;
+        let origin = url.origin();
+        let cross_origin = origin != *from;
+        let rewrite = status == 303 && sent.method != Method::HEAD
+            || matches!(status, 301 | 302) && sent.method == Method::POST;
+        if cross_origin && matches!(self.mode, Redirect::SameOrigin(_)) {
+            return Ok(RedirectStep::Refused(RedirectRefusal::CrossOrigin));
+        }
+        if cross_origin && !rewrite && !sent.retry.as_ref().is_some_and(Body::is_empty) {
+            return Ok(RedirectStep::Refused(RedirectRefusal::CrossOriginBody));
+        }
+        let body = if rewrite {
+            Body::empty()
+        } else if let Some(body) = sent.retry.as_ref().and_then(Body::replay) {
+            body
+        } else {
+            return Ok(RedirectStep::Refused(RedirectRefusal::UnreplayableBody));
+        };
+        if self.followed >= cap || sent.url.scheme() == "https" && url.scheme() != "https" {
+            return Err(Error::new(ErrorKind::Redirect));
+        }
+        let mut headers = std::mem::take(&mut head.request_headers);
+        if cross_origin {
+            let mut clean = HeaderMap::new();
+            for k in [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT] {
+                if let Some(v) = headers.get(&k)
+                    && can_forward_cross_origin(v)
+                {
+                    clean.insert(k, v.clone());
+                }
+            }
+            headers = clean;
+        }
+        if rewrite {
+            for name in [
+                CONTENT_TYPE,
+                CONTENT_ENCODING,
+                CONTENT_RANGE,
+                CONTENT_LANGUAGE,
+                CONTENT_LOCATION,
+            ] {
+                headers.remove(name);
+            }
+        }
+        self.followed += 1;
+        self.left_origin |= cross_origin;
+        let request = Request {
+            url,
+            method: if rewrite {
+                Method::GET
+            } else {
+                sent.method.clone()
+            },
+            headers,
+            body,
+            expect_continue: !rewrite && sent.expect_continue,
+            timeout: None,
+            head_timeout: sent.head_timeout,
+            resume: None,
+            redirects: None,
+            limit: Some(sent.limit),
+        };
+        Ok(RedirectStep::Follow {
+            request,
+            origin,
+            cross_origin,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    const URL: &str = "https://example.test/a";
+
+    fn get() -> Request {
+        Request::get(URL).unwrap()
+    }
+
+    fn reject(request: Request, cfg: &Config) -> Error {
+        RequestPolicy::admit(request, cfg, false).err().unwrap()
+    }
+
+    #[test]
+    fn admission_rejects_credentials_connect_and_managed_fields() {
+        let cfg = Config::default();
+        for request in [
+            Request::get("ftp://example.test").unwrap(),
+            Request::get("https://user@example.test").unwrap(),
+            Request::get("https://:pass@example.test").unwrap(),
+            Request::new(Method::CONNECT, URL).unwrap(),
+        ] {
+            assert_eq!(reject(request, &cfg).kind(), ErrorKind::Invalid);
+        }
+        use ReservedHeader::*;
+        for (name, reason) in [
+            ("Host", Routing),
+            ("Expect", Expectation),
+            ("Proxy-Authorization", ProxyCredential),
+            ("Content-Length", Framing),
+            ("Transfer-Encoding", Framing),
+            ("TE", HopByHop),
+            ("Connection", HopByHop),
+            ("Upgrade", HopByHop),
+            ("Keep-Alive", HopByHop),
+            ("Proxy-Connection", HopByHop),
+            ("Trailer", HopByHop),
+        ] {
+            let err = reject(get().header(name, "x").unwrap(), &cfg);
+            assert_eq!(err.kind(), ErrorKind::Invalid);
+            assert_eq!(
+                err.source().unwrap().downcast_ref::<ReservedHeader>(),
+                Some(&reason)
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_requires_both_local_host_and_local_pin() {
+        let mut cfg = Config {
+            scheme_policy: SchemePolicy::HttpsOrLoopback,
+            ..Config::default()
+        };
+        let route = |host: &str, cfg: &Config| {
+            let req = Request::get(&format!("http://{host}:88")).unwrap();
+            RequestPolicy::admit(req, cfg, false).map(|a| a.route)
+        };
+        for name in ["localhost", "LOCALHOST.", "app.localhost", "a.b.localhost."] {
+            assert_eq!(route(name, &cfg).unwrap(), Route::Loopback(None));
+        }
+        for (name, ip) in [
+            ("127.0.0.2", "127.0.0.2:88"),
+            ("[::1]", "[::1]:88"),
+            ("[::ffff:127.0.0.1]", "127.0.0.1:88"),
+        ] {
+            assert_eq!(
+                route(name, &cfg).unwrap(),
+                Route::Loopback(Some(ip.parse().unwrap()))
+            );
+        }
+        for name in [
+            "notlocalhost",
+            "localhost.example",
+            "localhost..",
+            "192.0.2.1",
+            "[::ffff:192.0.2.1]",
+        ] {
+            assert_eq!(route(name, &cfg).unwrap_err().kind(), ErrorKind::Invalid);
+        }
+        let pin = "[::1]:8080".parse().unwrap();
+        cfg.addresses.insert("app.localhost".into(), pin);
+        cfg.addresses.insert("example.test".into(), pin);
+        assert_eq!(
+            route("app.localhost", &cfg).unwrap(),
+            Route::Loopback(Some(pin))
+        );
+        assert_eq!(
+            route("example.test", &cfg).unwrap_err().kind(),
+            ErrorKind::Invalid
+        );
+        cfg.addresses
+            .insert("app.localhost".into(), "192.0.2.1:80".parse().unwrap());
+        assert_eq!(
+            route("app.localhost", &cfg).unwrap_err().kind(),
+            ErrorKind::Invalid
+        );
+        cfg.scheme_policy = SchemePolicy::HttpsOnly;
+        assert_eq!(
+            route("localhost", &cfg).unwrap_err().kind(),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            RequestPolicy::admit(get(), &cfg, false).unwrap().route,
+            Route::Configured(Some(pin))
+        );
+    }
+
+    #[test]
+    fn admission_counts_defaults_and_checks_resume_before_dispatch() {
+        let mut cfg = Config {
+            user_agent: Some(HeaderValue::from_static("agent")),
+            ..Config::default()
+        };
+        cfg.limits.url_bytes = URL.len();
+        cfg.limits.request_fields = 2;
+        cfg.limits.request_field_bytes = 64
+            + "user-agent".len()
+            + "agent".len()
+            + "accept-encoding".len()
+            + decode::ACCEPTED_CODINGS.len();
+        let admitted = RequestPolicy::admit(
+            Request::get(&format!("{URL}#fragment")).unwrap(),
+            &cfg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(admitted.request.url.as_str(), URL);
+        assert_eq!(admitted.request.headers[USER_AGENT], "agent");
+        cfg.limits.request_field_bytes -= 1;
+        assert_eq!(reject(get(), &cfg).kind(), ErrorKind::Limit);
+        cfg.limits.request_field_bytes += 1;
+        cfg.limits.request_fields -= 1;
+        assert_eq!(reject(get(), &cfg).kind(), ErrorKind::Limit);
+        cfg.limits.request_fields += 1;
+        cfg.limits.url_bytes -= 1;
+        assert_eq!(reject(get(), &cfg).kind(), ErrorKind::Limit);
+
+        let mut download = resume::download(URL, 4, "\"tag\"").unwrap();
+        download.headers.remove(IF_RANGE);
+        assert_eq!(
+            reject(download, &Config::default()).kind(),
+            ErrorKind::Resume
+        );
+    }
+
+    #[test]
+    fn decode_requires_a_complete_representation() {
+        for (req, decode) in [
+            (get(), true),
+            (get().range(1, None).unwrap(), false),
+            (Request::new(Method::HEAD, URL).unwrap(), false),
+        ] {
+            let sent = RequestPolicy::admit(req, &Config::default(), false)
+                .unwrap()
+                .sent();
+            assert_eq!(sent.decode(StatusCode::OK), decode);
+            for status in [
+                StatusCode::PARTIAL_CONTENT,
+                StatusCode::NO_CONTENT,
+                StatusCode::NOT_MODIFIED,
+            ] {
+                assert!(!sent.decode(status));
+            }
+        }
+    }
+
+    fn step(
+        policy: &mut RedirectPolicy,
+        request: Request,
+        status: u16,
+        locations: &[&str],
+    ) -> Result<RedirectStep> {
+        let admitted = RequestPolicy::admit(request, &Config::default(), policy.left_origin)?;
+        let sent = admitted.sent();
+        let mut head = session::Head {
+            upload_complete: Arc::default(),
+            status: StatusCode::from_u16(status).map_err(|_| Error::new(ErrorKind::Invalid))?,
+            headers: HeaderMap::new(),
+            request_headers: admitted.request.headers,
+            protocol: Protocol::Http1,
+        };
+        for value in locations {
+            head.headers.append(
+                LOCATION,
+                HeaderValue::from_str(value).map_err(|_| Error::new(ErrorKind::Invalid))?,
+            );
+        }
+        policy.next(&sent, &sent.url.origin(), &mut head)
+    }
+
+    fn follow() -> RedirectPolicy {
+        RedirectPolicy::new(Redirect::Follow(NonZeroUsize::MIN))
+    }
+
+    #[test]
+    fn redirect_rewrites_only_selected_methods_and_strips_content_on_rewrite() {
+        for (code, method, rewrite) in [
+            (301, Method::POST, true),
+            (302, Method::POST, true),
+            (302, Method::PUT, false),
+            (303, Method::PUT, true),
+            (303, Method::HEAD, false),
+            (307, Method::POST, false),
+            (308, Method::POST, false),
+        ] {
+            let mut req = Request::new(method.clone(), URL)
+                .unwrap()
+                .body(Body::bytes(b"data"));
+            req.expect_continue = true;
+            req.limit = Some(7);
+            req.head_timeout = Some(Duration::from_secs(2));
+            let fields = [
+                CONTENT_TYPE,
+                CONTENT_LANGUAGE,
+                CONTENT_ENCODING,
+                CONTENT_RANGE,
+                CONTENT_LOCATION,
+            ];
+            for k in &fields {
+                req.headers.insert(k, HeaderValue::from_static("x"));
+            }
+            let RedirectStep::Follow { request, .. } =
+                step(&mut follow(), req, code, &["b"]).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(request.url.as_str(), "https://example.test/b");
+            assert_eq!(request.method, if rewrite { Method::GET } else { method });
+            assert_eq!(request.expect_continue, !rewrite);
+            assert_eq!(request.body.is_empty(), rewrite);
+            assert_eq!(request.limit, Some(7));
+            assert_eq!(request.head_timeout, Some(Duration::from_secs(2)));
+            for k in fields {
+                assert_eq!(request.headers.contains_key(k), !rewrite);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_origin_scrubs_sensitive_defaults_on_later_hops_too() {
+        let mut agent = HeaderValue::from_static("private");
+        agent.set_sensitive(true);
+        let mut req = get()
+            .bearer("secret")
+            .unwrap()
+            .header("x-extra", "x")
+            .unwrap()
+            .header("accept-language", "en")
+            .unwrap();
+        req.headers.insert(ACCEPT, agent.clone());
+        let cfg = Config {
+            user_agent: Some(agent),
+            ..Config::default()
+        };
+        let mut policy = RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(2).unwrap()));
+        for location in ["https://other.test", "/next"] {
+            let admitted = RequestPolicy::admit(req, &cfg, policy.left_origin).unwrap();
+            assert_eq!(
+                admitted.request.headers.contains_key(USER_AGENT),
+                !policy.left_origin
+            );
+            let RedirectStep::Follow { request, .. } =
+                step(&mut policy, admitted.request, 302, &[location]).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(request.headers.len(), 2);
+            assert_eq!(request.headers[ACCEPT_LANGUAGE], "en");
+            assert!(request.headers.contains_key(ACCEPT_ENCODING));
+            req = request;
+        }
+        assert!(policy.left_origin);
+    }
+
+    #[test]
+    fn refusal_precedence_and_stream_rewrite() {
+        let upload = || {
+            Request::new(Method::POST, URL)
+                .unwrap()
+                .body(Body::stream(futures_lite::io::empty(), None))
+        };
+        let other = &["https://other.test"];
+        let mut same = RedirectPolicy::new(Redirect::SameOrigin(NonZeroUsize::MIN));
+        assert!(matches!(
+            step(&mut same, upload(), 307, other),
+            Ok(RedirectStep::Refused(RedirectRefusal::CrossOrigin))
+        ));
+        let mut policy = follow();
+        assert!(matches!(
+            step(&mut policy, upload(), 307, other),
+            Ok(RedirectStep::Refused(RedirectRefusal::CrossOriginBody))
+        ));
+        assert!(matches!(
+            step(&mut policy, upload(), 307, &["/b"]),
+            Ok(RedirectStep::Refused(RedirectRefusal::UnreplayableBody))
+        ));
+        assert_eq!(policy.followed, 0);
+        assert!(matches!(
+            step(&mut policy, upload(), 303, other),
+            Ok(RedirectStep::Follow { .. })
+        ));
+    }
+
+    #[test]
+    fn final_responses_location_checks_and_hop_budget() {
+        let mut manual = RedirectPolicy::new(Redirect::Manual);
+        let mut policy = follow();
+        let duplicate = &["/a", "/b"];
+        assert!(matches!(
+            step(&mut manual, get(), 302, duplicate),
+            Ok(RedirectStep::Final)
+        ));
+        assert!(matches!(
+            step(&mut policy, get(), 304, duplicate),
+            Ok(RedirectStep::Final)
+        ));
+        assert!(matches!(
+            step(&mut policy, get(), 308, &[]),
+            Ok(RedirectStep::Final)
+        ));
+        for locations in [&duplicate[..], &["http://localhost"], &["https://["]] {
+            assert_eq!(
+                step(&mut policy, get(), 302, locations)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::Redirect
+            );
+        }
+        assert!(matches!(
+            step(&mut policy, get(), 302, &["/b"]),
+            Ok(RedirectStep::Follow { .. })
+        ));
+        assert_eq!(
+            step(&mut policy, get(), 302, &["/c"]).err().unwrap().kind(),
+            ErrorKind::Redirect
+        );
+    }
+}

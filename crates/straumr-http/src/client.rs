@@ -1,3 +1,6 @@
+mod policy;
+mod pool;
+
 use super::*;
 use crate::clock::Deadline;
 use crate::limits::{BODY_BLOCK, DEFAULT_REPRESENTATION_LIMIT, STREAMS};
@@ -8,12 +11,15 @@ use crate::{
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
 use futures_lite::{AsyncRead, AsyncReadExt, future::or};
+pub use policy::ReservedHeader;
+use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route};
+use pool::{Checkout, Pool, RoutePartition};
 use std::{
     collections::HashMap,
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -33,10 +39,6 @@ pub enum RedirectRefusal {
     CrossOriginBody,
     /// Following requires replaying a body that can only be sent once.
     UnreplayableBody,
-}
-
-fn can_forward_cross_origin(value: &HeaderValue) -> bool {
-    !value.is_sensitive()
 }
 
 /// Allowed URL schemes for requests and redirect destinations.
@@ -128,13 +130,6 @@ impl std::fmt::Debug for Config {
     }
 }
 impl Config {
-    fn address_for(&self, url: &Url) -> Result<Option<SocketAddr>> {
-        Ok(self
-            .addresses
-            .get(url.host_str().ok_or(Error::new(ErrorKind::Invalid))?)
-            .copied())
-    }
-
     /// Check client settings before constructing a client.
     pub fn validate(&self) -> Result<()> {
         if self.limits.origins == 0
@@ -189,7 +184,7 @@ impl Default for Config {
 struct Hop {
     origin: Arc<url::Origin>,
     pipe: Option<Arc<session::Pipe>>,
-    redirects: usize,
+    redirects: RedirectPolicy,
 }
 
 impl Hop {
@@ -204,7 +199,7 @@ impl Hop {
         if self.pipe.is_none() {
             error = error.unprocessed();
         }
-        if self.redirects > 0 {
+        if self.redirects.followed > 0 {
             error.after_redirect()
         } else {
             error
@@ -212,37 +207,11 @@ impl Hop {
     }
 }
 
-#[derive(Default)]
-struct Origin {
-    connections: Vec<(Option<String>, Entry)>,
-    negotiated_h1: bool,
-    dialing: usize,
-    gate: Arc<async_lock::Mutex<()>>,
-    failure: Option<(Instant, Option<String>, Error)>,
-}
-// A poisoned pool rejects future admissions. Its topology and admission
-// counts must remain consistent with the independently running pumps.
-type Pool = Arc<Mutex<HashMap<String, Origin>>>;
-struct Dial(Pool, String);
-impl Drop for Dial {
-    fn drop(&mut self) {
-        // A poisoned pool may be the reason we are already unwinding. Cleanup
-        // still releases this dial's admission slot without a second panic.
-        let mut pool = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(p) = pool.get_mut(&self.1) {
-            p.dialing -= 1;
-        }
-    }
-}
 #[derive(Clone)]
 pub struct Client {
     cfg: Arc<Config>,
-    pool: Pool,
+    pool: Arc<Pool>,
     driver: Driver,
-    admission: Arc<async_lock::Semaphore>,
 }
 #[cfg(feature = "blocking")]
 #[derive(Clone)]
@@ -262,9 +231,8 @@ impl Client {
     fn new(cfg: Config, driver: Driver) -> Result<Self> {
         cfg.validate()?;
         Ok(Self {
-            admission: Arc::new(async_lock::Semaphore::new(cfg.limits.connections)),
+            pool: Arc::new(Pool::new(&cfg)),
             cfg: Arc::new(cfg),
-            pool: Pool::default(),
             driver,
         })
     }
@@ -273,144 +241,33 @@ impl Client {
         &self,
         url: &Url,
         total: Instant,
-        local: Option<SocketAddr>,
-        origin: &url::Origin,
+        route: Route,
+        origin: &Arc<url::Origin>,
     ) -> Result<Reservation> {
         let cfg = &self.cfg;
-        let key = origin.ascii_serialization();
-        let started = self.cfg.clock.now_on(self.driver);
+        let started = cfg.clock.now_on(self.driver);
         let end = after(started, cfg.connect_timeout).min(total);
         let deadline = Deadline::new(end, cfg.clock.as_ref(), self.driver);
         let partition =
-            (local.is_none() && cfg.connector.path_dependent(url)).then(|| url.path().to_owned());
-        let (gate, serialize, evicted) = {
-            let mut pool = self
-                .pool
-                .lock()
-                .map_err(|_| Error::new(ErrorKind::Transport))?;
-            let before = pool.len();
-            if pool.len() >= cfg.limits.origins && !pool.contains_key(&key) {
-                // Each in-flight acquisition holds a gate clone until it
-                // leaves acquire, keeping its origin alive across awaits.
-                pool.retain(|_, p| {
-                    p.dialing != 0
-                        || Arc::strong_count(&p.gate) > 1
-                        || p.connections.iter().any(|(_, c)| !c.closed() && !c.idle())
-                });
-                if pool.len() >= cfg.limits.origins {
-                    return Err(Error::new(ErrorKind::OriginLimit));
-                }
-            }
-            let evicted = before - pool.len();
-            let p = pool.entry(key.clone()).or_default();
-            (
-                std::sync::Arc::<_>::clone(&p.gate),
-                !p.negotiated_h1,
-                evicted,
-            )
-        };
-        if evicted > 0 {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginsEvicted {
-                count: evicted
-            });
-        }
-        let _lock = if cfg.protocol == Protocol::Http2 && serialize {
-            Some(
-                deadline
-                    .race(
-                        async { Ok(gate.lock().await) },
-                        Error::new(ErrorKind::ConnectTimeout),
-                    )
-                    .await?,
-            )
-        } else {
-            None
-        };
+            if matches!(route, Route::Configured(_)) && cfg.connector.path_dependent(url) {
+                RoutePartition::Path(url.path().to_owned())
+            } else {
+                RoutePartition::Shared
+            };
+        let (ticket, admission) = match self
+            .pool
+            .checkout(origin, partition, started, &deadline)
+            .await?
         {
-            let mut pool = self
-                .pool
-                .lock()
-                .map_err(|_| Error::new(ErrorKind::Transport))?;
-            let p = pool.get_mut(&key).ok_or(Error::new(ErrorKind::NotSent))?;
-            // Reusing pooled entries and removing idle entries both require this
-            // lock. A newly dialed entry takes its first permit before insertion.
-            // The session can release permits while we hold the lock.
-            let max_idle = cfg.idle_pool.map_or(0, |pool| pool.max_per_host.get());
-            let mut idle = 0;
-            p.connections.retain(|(_, c)| {
-                if c.closed() {
-                    return false;
-                }
-                if c.idle() {
-                    idle += 1;
-                    idle <= max_idle
-                } else {
-                    true
-                }
-            });
-            if cfg.idle_pool.is_some()
-                && let Some(r) = p
-                    .connections
-                    .iter()
-                    .filter(|(k, _)| *k == partition)
-                    .find_map(|(_, c)| c.reserve())
-            {
-                return Ok(r);
-            }
-            if p.failure
-                .as_ref()
-                .is_some_and(|(when, _, _)| *when < started)
-            {
-                p.failure = None;
-            }
-            if let Some((when, k, e)) = &p.failure
-                && *when >= started
-                && *k == partition
-            {
-                let e = e.clone();
-                drop(pool);
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
-                return Err(e);
-            }
-            if p.connections.len() + p.dialing >= cfg.max_connections_per_host
-                && let Some(i) = p.connections.iter().position(|(_, c)| c.idle())
-            {
-                p.connections.swap_remove(i);
-            }
-            if p.connections.len() + p.dialing >= cfg.max_connections_per_host {
-                return Err(Error::new(ErrorKind::NotSent));
-            }
-            p.dialing += 1;
-        }
-        let _dial = Dial(std::sync::Arc::<_>::clone(&self.pool), key.clone());
-        let admission = if let Some(permit) = self.admission.try_acquire_arc() {
-            permit
-        } else {
-            {
-                let mut pool = self
-                    .pool
-                    .lock()
-                    .map_err(|_| Error::new(ErrorKind::Transport))?;
-                let victim = pool.values_mut().find_map(|origin| {
-                    let index = origin
-                        .connections
-                        .iter()
-                        .position(|(_, entry)| entry.idle())?;
-                    Some(origin.connections.swap_remove(index))
-                });
-                victim.ok_or(Error::new(ErrorKind::NotSent))?;
-            }
-            deadline
-                .race(
-                    async { Ok(self.admission.acquire_arc().await) },
-                    Error::new(ErrorKind::ConnectTimeout),
-                )
-                .await?
+            Checkout::Reused(r) => return Ok(r),
+            Checkout::Dial(ticket, permit) => (ticket, permit),
         };
         let target = Target {
             url: url.clone(),
             deadline: end,
-            address: local.or(cfg.address_for(url)?),
+            address: match route {
+                Route::Configured(addr) | Route::Loopback(addr) => addr,
+            },
             protocol: cfg.protocol,
             keepalive: cfg.tcp_keepalive,
             driver: self.driver,
@@ -419,7 +276,7 @@ impl Client {
         let transport = deadline
             .race(
                 async {
-                    if local.is_some() {
+                    if matches!(route, Route::Loopback(_)) {
                         Tcp.connect(target).await
                     } else {
                         cfg.connector
@@ -437,27 +294,13 @@ impl Client {
             Ok(t) if !deadline.expired() => t,
             Ok(_) => return Err(Error::new(ErrorKind::ConnectTimeout)),
             Err(e) => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailed);
-                if let Some(p) = self
-                    .pool
-                    .lock()
-                    .map_err(|_| Error::new(ErrorKind::Transport))?
-                    .get_mut(&key)
-                {
-                    p.failure = Some((self.cfg.clock.now_on(self.driver), partition, e.clone()));
-                }
+                ticket.failed(cfg.clock.now_on(self.driver), e.clone())?;
                 return Err(e);
             }
         };
-        let is_h1 = stream.protocol == Protocol::Http1;
+        let protocol = stream.protocol;
         let (entry, r) = session::spawn(stream, Arc::clone(cfg), self.driver, admission)?;
-        let mut pool = self
-            .pool
-            .lock()
-            .map_err(|_| Error::new(ErrorKind::Transport))?;
-        let p = pool.get_mut(&key).ok_or(Error::new(ErrorKind::NotSent))?;
-        p.negotiated_h1 = is_h1;
-        p.connections.push((partition, entry));
+        ticket.checkin(entry, protocol)?;
         Ok(r)
     }
 
@@ -470,7 +313,7 @@ impl Client {
         let mut hop = Hop {
             origin: Arc::new(req.url.origin()),
             pipe: None,
-            redirects: 0,
+            redirects: RedirectPolicy::new(req.redirects.unwrap_or(self.cfg.redirects)),
         };
         let result = or(self.follow(req, end, &mut hop), async {
             deadline.timer().await;
@@ -481,200 +324,51 @@ impl Client {
     }
     async fn follow(&self, mut req: Request, end: Instant, hop: &mut Hop) -> Result<Response> {
         let cfg = &self.cfg;
-        let redirects = req.redirects.unwrap_or(cfg.redirects);
-        let mut left_origin = false;
         let deadline = Deadline::new(end, cfg.clock.as_ref(), self.driver);
         loop {
-            req.url.set_fragment(None);
-            if !matches!(req.url.scheme(), "http" | "https")
-                || !req.url.username().is_empty()
-                || req.url.password().is_some()
-                || cfg.scheme_policy == SchemePolicy::HttpsOnly && req.url.scheme() != "https"
-                || req.method == Method::CONNECT
-            {
-                return Err(Error::new(ErrorKind::Invalid));
-            }
-            if req.headers.keys().any(|n| {
-                let name = n.as_str();
-                straumr_http_core::fields::is_h1_managed_field(name)
-                    || matches!(name, "host" | "expect" | "proxy-authorization")
-            }) {
-                return Err(Error::new(ErrorKind::Invalid));
-            }
-            let local = if cfg.scheme_policy == SchemePolicy::HttpsOrLoopback
-                && req.url.scheme() == "http"
-            {
-                let ip = match req.url.host() {
-                    Some(url::Host::Domain("localhost")) => std::net::Ipv4Addr::LOCALHOST.into(),
-                    Some(url::Host::Ipv4(ip)) if ip.is_loopback() => ip.into(),
-                    Some(url::Host::Ipv6(ip)) if ip.is_loopback() => ip.into(),
-                    _ => return Err(Error::new(ErrorKind::Invalid)),
-                };
-                let addr = cfg.address_for(&req.url)?.unwrap_or(SocketAddr::new(
-                    ip,
-                    req.url
-                        .port_or_known_default()
-                        .ok_or(Error::new(ErrorKind::Invalid))?,
-                ));
-                if !addr.ip().is_loopback() {
-                    return Err(Error::new(ErrorKind::Invalid));
-                }
-                Some(addr)
-            } else {
-                None
-            };
-            if let Some(agent) = &cfg.user_agent
-                && (!left_origin || can_forward_cross_origin(agent))
-            {
-                req.headers.entry(USER_AGENT).or_insert(agent.clone());
-            }
-            let range = req.headers.contains_key(RANGE);
-            if cfg.decode && !range {
-                req.headers
-                    .entry(ACCEPT_ENCODING)
-                    .or_insert(HeaderValue::from_static(decode::ACCEPTED_CODINGS));
-            }
-            if req.headers.len() > cfg.limits.request_fields
-                || req.url.as_str().len() > cfg.limits.url_bytes
-                || req
-                    .headers
-                    .iter()
-                    .map(|(k, v)| k.as_str().len() + v.len() + 32)
-                    .sum::<usize>()
-                    > cfg.limits.request_field_bytes
-            {
-                return Err(Error::new(ErrorKind::Limit));
-            }
-            if let Some(pin) = &req.resume {
-                pin.validate(&req)?;
-            }
+            let mut admitted = RequestPolicy::admit(req, cfg, hop.redirects.left_origin)?;
+            let request = &mut admitted.request;
             // A declared zero is already a complete body on the wire. Prove
             // EOF before acquiring a connection, even with Expect enabled.
-            if req.body.length == Some(0) && !req.body.is_empty() {
-                let mut reader = std::mem::replace(&mut req.body, Body::empty()).open();
+            if request.body.length == Some(0) && !request.body.is_empty() {
+                let mut reader = std::mem::replace(&mut request.body, Body::empty()).open();
                 reader
                     .read(&mut [0])
                     .await
                     .map_err(|_| Error::new(ErrorKind::Upload))?;
-                req.expect_continue = false;
+                request.expect_continue = false;
             }
-            let limit = req.limit.unwrap_or(cfg.body_limit);
-            let method = req.method.clone();
-            let url = req.url.clone();
-            let retry = req.body.replay();
-            let empty = req.body.is_empty();
-
-            let expect_continue = req.expect_continue;
-            let pin = req.resume.clone();
-            let head_timeout = req.head_timeout;
             if deadline.expired() {
                 return Err(Error::new(ErrorKind::TotalTimeout));
             }
-            let reserve = self.acquire(&url, end, local, &hop.origin).await?;
+            let sent = admitted.sent();
+            let reserve = self
+                .acquire(&sent.url, end, admitted.route, &hop.origin)
+                .await?;
             let pipe = Arc::new(session::Pipe::default());
             hop.pipe = Some(Arc::clone(&pipe));
-            let (mut head, reader) = reserve.start(req, end, pipe).await?;
-            let mut headers = std::mem::take(&mut head.request_headers);
-            let expected =
-                resume::check(pin.as_ref(), &headers, head.status.as_u16(), &head.headers)?;
-            let status = head.status.as_u16();
-            let target = if !matches!(redirects, Redirect::Manual)
-                && straumr_http_core::status::is_redirect(status)
-            {
-                let locations = head.headers.get_all(LOCATION);
-                let mut locations = locations.iter();
-                let target = locations.next();
-                if locations.next().is_some() {
-                    return Err(Error::new(ErrorKind::Redirect));
-                }
-                target
-            } else {
-                None
-            };
-            let mut redirect_refused = None;
-            if let Some(location) = target {
-                let new = url
-                    .join(
-                        location
-                            .to_str()
-                            .map_err(|_| Error::new(ErrorKind::Redirect))?,
-                    )
-                    .map_err(|_| Error::new(ErrorKind::Redirect))?;
-                let origin = new.origin();
-                let cross = origin != *hop.origin;
-                let rewrite = status == 303 && method != Method::HEAD
-                    || matches!(status, 301 | 302) && method == Method::POST;
-                if cross && matches!(redirects, Redirect::SameOrigin(_)) {
-                    redirect_refused = Some(RedirectRefusal::CrossOrigin);
-                } else if cross && !empty && !rewrite {
-                    redirect_refused = Some(RedirectRefusal::CrossOriginBody);
-                } else if !rewrite && retry.is_none() {
-                    redirect_refused = Some(RedirectRefusal::UnreplayableBody);
-                } else {
-                    let cap = match redirects {
-                        Redirect::Follow(n) | Redirect::SameOrigin(n) => n.get(),
-                        Redirect::Manual => 0,
-                    };
-                    if hop.redirects >= cap || url.scheme() == "https" && new.scheme() != "https" {
-                        return Err(Error::new(ErrorKind::Redirect));
-                    }
+            let (mut head, reader) = reserve.start(admitted.request, end, pipe).await?;
+            let expected = sent.expected(&head)?;
+            let redirect_refused = match hop.redirects.next(&sent, &hop.origin, &mut head)? {
+                RedirectStep::Final => None,
+                RedirectStep::Refused(reason) => Some(reason),
+                RedirectStep::Follow {
+                    request,
+                    origin,
+                    cross_origin,
+                } => {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpRedirect {
-                        cross_origin: cross
+                        cross_origin
                     });
-                    if cross {
-                        left_origin = true;
-                        let mut clean = HeaderMap::new();
-                        for k in [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT] {
-                            if let Some(v) = headers.get(&k)
-                                && can_forward_cross_origin(v)
-                            {
-                                clean.insert(k, v.clone());
-                            }
-                        }
-                        headers = clean;
-                    }
-                    if rewrite {
-                        for name in [
-                            CONTENT_TYPE,
-                            CONTENT_ENCODING,
-                            CONTENT_RANGE,
-                            CONTENT_LANGUAGE,
-                            CONTENT_LOCATION,
-                        ] {
-                            headers.remove(name);
-                        }
-                    }
-                    req = Request {
-                        url: new,
-                        method: if rewrite { Method::GET } else { method },
-                        headers,
-                        body: if rewrite {
-                            Body::empty()
-                        } else {
-                            retry.ok_or(Error::new(ErrorKind::Redirect))?
-                        },
-                        expect_continue: !rewrite && expect_continue,
-                        timeout: None,
-                        head_timeout,
-                        resume: None,
-                        redirects: None,
-                        limit: Some(limit),
-                    };
-                    *hop = Hop {
-                        origin: Arc::new(origin),
-                        pipe: None,
-                        redirects: hop.redirects + 1,
-                    };
+                    req = request;
+                    hop.origin = Arc::new(origin);
+                    hop.pipe = None;
                     drop(reader);
                     continue;
                 }
-            }
+            };
             let reader = decode::bounded(reader, cfg.wire_limit);
-            let reader = if cfg.decode
-                && !range
-                && method != Method::HEAD
-                && straumr_http_core::status::has_complete_representation(status)
-            {
+            let reader = if sent.decode(head.status) {
                 decode::reader(&mut head.headers, reader)?
             } else {
                 reader
@@ -683,7 +377,7 @@ impl Client {
                 origin: Arc::clone(&hop.origin),
                 stream: hop.stream(),
                 status: head.status,
-                url,
+                url: sent.url,
                 protocol: head.protocol,
                 headers: head.headers,
                 redirect_refused,
@@ -691,7 +385,7 @@ impl Client {
                 reader: Some(reader),
                 timer: deadline.timer(),
                 deadline: Deadline::new(end, Arc::clone(&cfg.clock), self.driver),
-                left: limit,
+                left: sent.limit,
                 expected,
                 buffered_body: cfg.limits.buffered_body,
             });
@@ -913,6 +607,7 @@ impl tokio::io::AsyncRead for Response {
 #[cfg(all(test, feature = "blocking"))]
 mod clock_tests {
     use super::*;
+    use std::sync::Mutex;
 
     struct TestClock {
         time: Arc<Mutex<Instant>>,

@@ -73,8 +73,10 @@ A response implements streaming reads. Keep reading through EOF to observe
 framing and decoder errors. Drop it to abandon the exchange. An unfinished
 HTTP/1.1 response retires its connection. HTTP/2 cancels the stream.
 Holding an unread response also holds a reservation. The pool opens another
-connection on saturation until the per-origin or client-wide cap. Set
-`Config::idle_pool` to `None` to disable reuse. The body limit counts bytes
+connection on saturation until the per-origin or client-wide cap. At the
+origin limit the pool evicts the least recently used eligible origin.
+Active connections and pending acquisitions protect an origin from eviction.
+Set `Config::idle_pool` to `None` to disable reuse. The body limit counts bytes
 delivered after decoding. The `bytes`, `text` and `json` helpers also enforce
 `ClientLimits::buffered_body`, which defaults to 32 MiB. Streaming callers can
 reuse a buffer with `chunk_into`.
@@ -109,8 +111,16 @@ conflicting framing fields are rejected by the protocol engines.
 ## Policy
 
 Use `SchemePolicy::HttpsOnly` to prohibit cleartext. With `SchemePolicy::HttpsOrLoopback`, cleartext
-is limited to direct loopback addresses or localhost pinned to loopback.
-That exception bypasses custom connectors and rejects nonlocal overrides.
+is limited to direct loopback IPs (including IPv4-mapped loopback),
+`localhost` and names below it, with an optional trailing dot. Localhost
+names use IPv4 and IPv6 loopback without DNS unless pinned.
+That exception bypasses custom connectors and resolvers and rejects nonlocal
+overrides.
+
+The client owns framing, hop-by-hop fields, Host, Expect and
+Proxy-Authorization. Supplying one of these headers fails admission with
+`ErrorKind::Invalid`. Its error source is a `ReservedHeader` describing the
+field's role.
 
 Redirects default to manual. Follow mode refuses HTTPS downgrades, strips
 credentials and custom headers across origins, and returns the original
