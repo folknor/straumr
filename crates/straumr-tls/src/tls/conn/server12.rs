@@ -33,6 +33,7 @@
 use super::client12::{GROUPS_12, SUITES_12, SigKind, SuiteParams12, lookup_suite_12};
 #[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
+use super::common::{CloseReason, Closed};
 #[cfg(test)]
 use super::resume::FixedClock;
 use super::resume::server::{ClientAuthPolicy, TicketDomain, TicketPolicy};
@@ -497,7 +498,7 @@ enum State {
     /// client's encrypted Finished.
     WaitResumedClientFinished,
     Connected,
-    Closed,
+    Closed(Closed),
 }
 
 /// A TLS 1.2 server connection.
@@ -506,13 +507,8 @@ pub struct ServerConnection12<R: RngCore> {
     rng: R,
     state: State,
     /// The record layer: buffers, both directions' keys, the CCS window and
-    /// both close_notify flags.
+    /// our close_notify flag.
     rec: Records12,
-    /// True once the handshake has actually completed (the client's Finished
-    /// verified and the engine entered [`State::Connected`]). Sticky: it stays
-    /// set after a later transition to [`State::Closed`], and - unlike
-    /// `!is_handshaking()` - is never set by a pre-completion failure or alert.
-    handshake_completed: bool,
     declined_hello: bool,
 
     /// Buffered handshake transcript hash (RFC 5246 §7.4.9).
@@ -619,7 +615,6 @@ impl<R: RngCore> ServerConnection12<R> {
             rng,
             state: State::WaitClientHello,
             rec: Records12::new(),
-            handshake_completed: false,
             declined_hello: false,
             transcript: Transcript::new(),
 
@@ -744,7 +739,7 @@ impl<R: RngCore> ServerConnection12<R> {
         if context.is_some_and(|c| c.len() > u16::MAX as usize) {
             return Err(Error::IllegalParameter);
         }
-        if !self.handshake_completed || !self.ems_negotiated {
+        if !self.is_handshake_complete() || !self.ems_negotiated {
             return Err(Error::InappropriateState);
         }
         let (h, mut master) = self.session.keyed()?;
@@ -789,7 +784,7 @@ impl<R: RngCore> ServerConnection12<R> {
 
     /// Whether the handshake is still in progress.
     pub fn is_handshaking(&self) -> bool {
-        !matches!(self.state, State::Connected | State::Closed)
+        !matches!(self.state, State::Connected | State::Closed(_))
     }
 
     /// True once the handshake has actually completed: the client's Finished
@@ -797,7 +792,14 @@ impl<R: RngCore> ServerConnection12<R> {
     /// connection was closed (by an error or a peer alert) before completion,
     /// so it is the signal to base "peer authenticated" decisions on.
     pub fn is_handshake_complete(&self) -> bool {
-        self.handshake_completed
+        matches!(
+            self.state,
+            State::Connected
+                | State::Closed(Closed {
+                    completed: true,
+                    ..
+                })
+        )
     }
 
     /// True once the peer's close_notify alert has been processed.
@@ -806,7 +808,13 @@ impl<R: RngCore> ServerConnection12<R> {
     /// without a graceful shutdown - for EOF-delimited application
     /// protocols that is a truncation attack indicator (RFC 5246 §7.2.1).
     pub fn received_close_notify(&self) -> bool {
-        self.rec.received_close_notify()
+        matches!(
+            self.state,
+            State::Closed(Closed {
+                reason: CloseReason::Graceful,
+                ..
+            })
+        )
     }
 
     /// Queues application data, refused before the handshake completes and
@@ -861,11 +869,16 @@ impl<R: RngCore> ServerConnection12<R> {
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
         drop(self.rec.emit_alert(Alert::fatal(description)));
-        self.close();
+        self.close(CloseReason::Failed);
     }
 
-    fn close(&mut self) {
-        self.state = State::Closed;
+    fn close(&mut self, reason: CloseReason) {
+        if !matches!(self.state, State::Closed(_)) {
+            self.state = State::Closed(Closed {
+                reason,
+                completed: self.is_handshake_complete(),
+            });
+        }
     }
 
     /// Processes all buffered records, advancing the handshake; see
@@ -911,7 +924,7 @@ impl<R: RngCore> ServerConnection12<R> {
                 }
                 Ok(())
             }
-            State::Connected | State::Closed => Err(Error::UnexpectedMessage),
+            State::Connected | State::Closed(_) => Err(Error::UnexpectedMessage),
         }
     }
 
@@ -1294,6 +1307,7 @@ impl<R: RngCore> ServerConnection12<R> {
         // engine issues carries a real timestamp (we refuse to issue without
         // a clock), so a zero `creation_time` is itself a reason to refuse.
         if parsed.creation_time == 0
+            || parsed.creation_time.saturating_sub(now) > super::resume::server::SKEW_SECS
             || now.saturating_sub(parsed.creation_time) > self.config.ticket_lifetime as u64
         {
             return None;
@@ -1870,7 +1884,6 @@ impl<R: RngCore> ServerConnection12<R> {
 
         self.rec.close_ccs_window();
         self.state = State::Connected;
-        self.handshake_completed = true;
         Ok(())
     }
 
@@ -1904,7 +1917,6 @@ impl<R: RngCore> ServerConnection12<R> {
         self.transcript.update(raw);
         self.rec.close_ccs_window();
         self.state = State::Connected;
-        self.handshake_completed = true;
         Ok(())
     }
 
@@ -2041,16 +2053,20 @@ impl<R: RngCore> Engine12 for ServerConnection12<R> {
         }
     }
 
+    fn received_close_notify(&self) -> bool {
+        self.received_close_notify()
+    }
+
     fn handshake_completed(&self) -> bool {
-        self.handshake_completed
+        self.is_handshake_complete()
     }
 
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
         ServerConnection12::handle_handshake(self, msg)
     }
 
-    fn close(&mut self) {
-        ServerConnection12::close(self);
+    fn close(&mut self, reason: CloseReason) {
+        ServerConnection12::close(self, reason);
     }
 }
 
@@ -2088,7 +2104,7 @@ impl<R: RngCore> ServerConnection12<R> {
     pub(crate) fn export_established(&self) -> Result<crate::tls::handover::Established, Error> {
         use crate::tls::handover::{Established, Tls12Detail, VersionDetail};
         use crate::zeroize::Zeroizing;
-        if self.state != State::Connected || !self.handshake_completed {
+        if self.state != State::Connected {
             return Err(Error::InappropriateState);
         }
         let (read_seq, write_seq) = self.rec.quiescent_seqs().ok_or(Error::InappropriateState)?;
@@ -2110,13 +2126,13 @@ impl<R: RngCore> ServerConnection12<R> {
             peer_record_size_limit: self.rec.peer_record_size_limit,
             inbound_record_size_limit: self.rec.inbound_record_size_limit,
             record_size_limit_negotiated: self.peer_offered_record_size_limit,
-            resumed: self.resumed,
             server_cert_type: self.negotiated_server_cert_type,
             client_cert_type: self.negotiated_client_cert_type,
             detail: VersionDetail::Tls12(Tls12Detail {
                 master,
                 client_random: hello.client_random,
                 server_random: hello.server_random,
+                resumed: self.resumed,
                 ems: self.ems_negotiated,
             }),
         })
@@ -2162,10 +2178,9 @@ impl<R: RngCore> ServerConnection12<R> {
         c.rec.inbound_record_size_limit = st.inbound_record_size_limit;
         c.negotiated_server_cert_type = st.server_cert_type;
         c.negotiated_client_cert_type = st.client_cert_type;
-        c.resumed = st.resumed;
+        c.resumed = d.resumed;
         c.ems_negotiated = d.ems;
         c.state = State::Connected;
-        c.handshake_completed = true;
         Ok(c)
     }
 }

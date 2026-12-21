@@ -85,6 +85,15 @@ impl AlertDescription {
     /// trusted CA issued it (OpenSSL reports it as `tlsv1 alert unknown ca`).
     pub const UNKNOWN_CA: AlertDescription = AlertDescription::Unknown(48);
 
+    /// RFC 8446 section 6.1 gives closure codes their meaning even at
+    /// fatal level. Check the wire value so Unknown cannot alias one.
+    pub(crate) fn for_abort(self) -> Self {
+        match self.as_u8() {
+            0 | 90 => Self::InternalError,
+            _ => self,
+        }
+    }
+
     /// The 8-bit wire encoding.
     pub fn as_u8(self) -> u8 {
         match self {
@@ -241,7 +250,8 @@ pub enum Error {
     NoVerificationTime,
     /// The handshake was refused with this alert: a
     /// [`CertificateVerifier`](crate::tls::CertificateVerifier) rejected the
-    /// peer's certificate. The alert is sent to the peer as is.
+    /// peer's certificate. Closure codes (0 and 90) are invalid here and
+    /// become internal_error on the wire.
     CertificateRejected(AlertDescription),
     /// The peer's certificate (or one in its chain) is revoked: a stapled
     /// OCSP response (RFC 6066 + RFC 6960) reports it `revoked`, or a CRL in
@@ -421,7 +431,7 @@ impl Error {
             Self::UnknownIssuer | Self::SelfSignedCertificate => A::UNKNOWN_CA,
             Self::CertificateExpired => A::CertificateExpired,
             Self::CertificateRevoked => A::CERTIFICATE_REVOKED,
-            Self::CertificateRejected(alert) => *alert,
+            Self::CertificateRejected(alert) => alert.for_abort(),
             Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
             Self::RecordOverflow => A::RecordOverflow,
             Self::InappropriateFallback => A::InappropriateFallback,

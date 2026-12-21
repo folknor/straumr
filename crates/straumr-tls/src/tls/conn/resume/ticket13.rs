@@ -1,5 +1,6 @@
 //! TLS 1.3 ticket encoding, sealing and expiry.
 
+use super::server::SKEW_SECS;
 use crate::rng::RngCore;
 use crate::tls::Error;
 use crate::tls::codec::CipherSuite;
@@ -22,7 +23,7 @@ pub(crate) const TICKET13_AAD: &[u8] = b"purecrypto tls13 ticket v1";
 pub(crate) const TICKET13_FORMAT: u8 = 0x13;
 /// Like [`TICKET13_FORMAT`] plus `cipher_suite u16`.
 pub(crate) const TICKET13_FORMAT_SUITE: u8 = 0x14;
-/// Current ticket format: like [`TICKET13_FORMAT_SUITE`] plus, after the
+/// Like [`TICKET13_FORMAT_SUITE`] plus, after the
 /// client leaf, the time that leaf was actually authenticated
 /// (`client_auth_time u64`). A ticket issued after a PSK-resumed handshake
 /// re-embeds the leaf the *previous* ticket carried; without this field the
@@ -33,6 +34,9 @@ pub(crate) const TICKET13_FORMAT_AUTH: u8 = 0x15;
 /// address the ticket was issued to (`peer_addr_len u8 ‖ peer_addr`). The
 /// TLS engines record no address; the codec keeps the layout readable.
 pub(crate) const TICKET13_FORMAT_ADDR: u8 = 0x16;
+/// Issuing handshake negotiated a record size limit. The address vector
+/// is empty when no transport address was recorded.
+const TICKET13_FORMAT_LIMIT: u8 = 0x17;
 
 /// Decoded ticket payload: the original PSK plus the ALPN protocol that was
 /// negotiated on the connection that issued the ticket (empty when none was),
@@ -44,8 +48,7 @@ pub(crate) const TICKET13_FORMAT_ADDR: u8 = 0x16;
 /// Plaintext layout (v1):
 ///
 /// ```text
-/// format          u8      // TICKET13_FORMAT_AUTH (0x13 / 0x14 = the older
-///                         // layouts, see the constants)
+/// format          u8      // see the TICKET13_FORMAT constants
 /// creation_time   u64     // unix seconds (server clock at issuance)
 /// ticket_age_add  u32
 /// cipher_suite    u16     // present iff format >= TICKET13_FORMAT_SUITE
@@ -59,8 +62,9 @@ pub(crate) const TICKET13_FORMAT_ADDR: u8 = 0x16;
 /// client_auth_time u64    // present iff client_auth == 1 and
 ///                         // format >= TICKET13_FORMAT_AUTH; unix seconds of
 ///                         // the full handshake that verified `leaf`
-/// peer_addr_len   u8      // present iff format == TICKET13_FORMAT_ADDR
+/// peer_addr_len   u8      // present iff format >= TICKET13_FORMAT_ADDR
 /// peer_addr       peer_addr_len bytes (the client's transport address)
+/// record_limit    u16     // present iff format == TICKET13_FORMAT_LIMIT
 /// ```
 pub(crate) struct TicketPlaintext {
     /// The resumption PSK the ticket carries, wiped on drop.
@@ -84,12 +88,13 @@ pub(crate) struct TicketPlaintext {
     /// The transport address the ticket was issued to, when the issuing
     /// engine records one (see [`TICKET13_FORMAT_ADDR`]).
     pub(crate) peer_addr: Option<Vec<u8>>,
+    /// Server receive limit for records under this ticket's early key.
+    pub(crate) record_limit: Option<u16>,
 }
 
 impl TicketPlaintext {
     /// Serialises the layout documented on the type, in the newest format
-    /// the fields call for: [`TICKET13_FORMAT_ADDR`] when an address is
-    /// recorded, [`TICKET13_FORMAT_AUTH`] otherwise. A leaf, an ALPN name
+    /// the fields call for (limit, address, or authentication). A leaf, an ALPN name
     /// or an address too long for its length field is left out (the ticket
     /// then records no identity / protocol / address, which only ever
     /// narrows what it can be used for). The returned buffer holds the PSK
@@ -123,9 +128,12 @@ impl TicketPlaintext {
                 + leaf.map_or(0, <[u8]>::len)
                 + 8
                 + 1
-                + addr.map_or(0, <[u8]>::len),
+                + addr.map_or(0, <[u8]>::len)
+                + 2,
         ));
-        plain.push(if addr.is_some() {
+        plain.push(if self.record_limit.is_some() {
+            TICKET13_FORMAT_LIMIT
+        } else if addr.is_some() {
             TICKET13_FORMAT_ADDR
         } else {
             TICKET13_FORMAT_AUTH
@@ -153,6 +161,11 @@ impl TicketPlaintext {
         if let Some(addr) = addr {
             plain.push(u8::try_from(addr.len()).expect("oversized address contexts are omitted"));
             plain.extend_from_slice(addr);
+        } else if self.record_limit.is_some() {
+            plain.push(0);
+        }
+        if let Some(limit) = self.record_limit {
+            plain.extend_from_slice(&limit.to_be_bytes());
         }
         plain
     }
@@ -211,6 +224,7 @@ pub(crate) fn decrypt_ticket(
         && format != TICKET13_FORMAT_SUITE
         && format != TICKET13_FORMAT_AUTH
         && format != TICKET13_FORMAT_ADDR
+        && format != TICKET13_FORMAT_LIMIT
     {
         return None;
     }
@@ -231,7 +245,6 @@ pub(crate) fn decrypt_ticket(
     // RFC 8446 §4.6.1 + §8.1: enforce ticket age. The caller always supplies
     // a real clock (`try_accept_psk` bails out without one); the check is
     // skipped only when the lifetime is explicitly zeroed.
-    const SKEW_SECS: u64 = 60;
     if ticket_lifetime_secs != 0 {
         // Past: now - creation must not exceed lifetime + skew.
         if now_secs.saturating_sub(creation_secs) > ticket_lifetime_secs as u64 + SKEW_SECS {
@@ -252,13 +265,22 @@ pub(crate) fn decrypt_ticket(
         _ => return None,
     };
     let client_auth_secs = match (&client_leaf, format) {
-        (Some(_), TICKET13_FORMAT_AUTH | TICKET13_FORMAT_ADDR) => c.u64().ok()?,
+        (Some(_), TICKET13_FORMAT_AUTH | TICKET13_FORMAT_ADDR | TICKET13_FORMAT_LIMIT) => {
+            c.u64().ok()?
+        }
         // Older formats stamped no authentication time: they were only
         // ever issued by a full handshake at `creation_secs`.
         _ => creation_secs,
     };
-    let peer_addr = if format == TICKET13_FORMAT_ADDR {
-        Some(c.vec_u8().ok()?.to_vec())
+    let peer_addr = if format >= TICKET13_FORMAT_ADDR {
+        let addr = c.vec_u8().ok()?;
+        (!addr.is_empty()).then(|| addr.to_vec())
+    } else {
+        None
+    };
+    let record_limit = if format == TICKET13_FORMAT_LIMIT {
+        let bytes = c.u16().ok()?.to_be_bytes();
+        Some(crate::tls::codec::extension::parse_record_size_limit(&bytes).ok()?)
     } else {
         None
     };
@@ -289,6 +311,7 @@ pub(crate) fn decrypt_ticket(
         client_leaf,
         client_auth_secs,
         peer_addr,
+        record_limit,
     })
 }
 

@@ -176,7 +176,6 @@ pub(crate) struct Established {
     /// The client offered `record_size_limit` (drives the
     /// `record_size_limit_negotiated` accessor).
     pub(crate) record_size_limit_negotiated: bool,
-    pub(crate) resumed: bool,
     pub(crate) server_cert_type: u8,
     pub(crate) client_cert_type: u8,
     pub(crate) detail: VersionDetail,
@@ -199,16 +198,14 @@ pub(crate) struct Tls13Detail {
     pub(crate) peer_key_updates: u32,
     pub(crate) sent_key_updates: u32,
     pub(crate) consecutive_key_updates: u32,
-    /// Ticket or external-PSK handshake.
-    pub(crate) psk_used: bool,
-    pub(crate) psk_mode: Option<u8>,
-    pub(crate) external_psk_identity: Option<Vec<u8>>,
+    pub(crate) psk: super::conn::PskOutcome,
     pub(crate) hello_retry: bool,
     pub(crate) early_data_offered: bool,
     pub(crate) early_data_accepted: bool,
 }
 
 pub(crate) struct Tls12Detail {
+    pub(crate) resumed: bool,
     pub(crate) master: Zeroizing<[u8; 48]>,
     pub(crate) client_random: [u8; 32],
     pub(crate) server_random: [u8; 32],
@@ -285,10 +282,10 @@ impl Established {
                 ku[4..8].copy_from_slice(&d.sent_key_updates.to_be_bytes());
                 ku[8..].copy_from_slice(&d.consecutive_key_updates.to_be_bytes());
                 f(T13_KEY_UPDATES, &ku);
-                if let Some(m) = d.psk_mode {
-                    f(T13_PSK_MODE, &[m]);
+                if let Some(m) = d.psk.mode() {
+                    f(T13_PSK_MODE, &[m.wire()]);
                 }
-                if let Some(id) = &d.external_psk_identity {
+                if let Some(id) = d.psk.identity() {
                     f(T13_EXTERNAL_PSK_ID, id);
                 }
             }
@@ -307,16 +304,17 @@ impl Established {
                 fl |= bit;
             }
         };
-        set(self.resumed, F_RESUMED);
         set(self.record_size_limit_negotiated, F_RECORD_LIMIT_NEGOTIATED);
         match &self.detail {
             VersionDetail::Tls13(d) => {
                 set(d.hello_retry, F_HRR);
                 set(d.early_data_offered, F_EARLY_DATA_OFFERED);
                 set(d.early_data_accepted, F_EARLY_DATA_ACCEPTED);
-                set(d.psk_used, F_PSK_USED);
+                set(d.psk.mode().is_some(), F_PSK_USED);
+                set(d.psk.resumed(), F_RESUMED);
             }
             VersionDetail::Tls12(d) => {
+                set(d.resumed, F_RESUMED);
                 set(d.ems, F_EMS);
             }
         }
@@ -508,11 +506,29 @@ impl<'a> RawFields<'a> {
                 if ku.len() != 12 {
                     return Err(Error::Decode);
                 }
-                let psk_mode = match self.t13_psk_mode {
-                    Some([m @ (0 | 1)]) => Some(*m),
-                    Some(_) => return Err(Error::Decode),
-                    None => None,
+                use super::{conn::PskOutcome, psk::PskKeyExchangeMode};
+                let psk = match (
+                    flag(F_PSK_USED),
+                    self.t13_psk_mode,
+                    self.t13_external_psk_id,
+                ) {
+                    (false, None, None) => PskOutcome::None,
+                    (true, Some([m]), identity) => {
+                        let mode = match m {
+                            0 => PskKeyExchangeMode::PskKe,
+                            1 => PskKeyExchangeMode::PskDheKe,
+                            _ => return Err(Error::Decode),
+                        };
+                        if identity.is_some_and(<[u8]>::is_empty) {
+                            return Err(Error::Decode);
+                        }
+                        PskOutcome::selected(mode, identity.map(<[u8]>::to_vec))
+                    }
+                    _ => return Err(Error::Decode),
                 };
+                if psk.resumed() != flag(F_RESUMED) {
+                    return Err(Error::Decode);
+                }
                 VersionDetail::Tls13(Tls13Detail {
                     client_secret: secret(self.t13_client)?,
                     server_secret: secret(self.t13_server)?,
@@ -521,9 +537,7 @@ impl<'a> RawFields<'a> {
                     peer_key_updates: be_u32(&ku[..4])?,
                     sent_key_updates: be_u32(&ku[4..8])?,
                     consecutive_key_updates: be_u32(&ku[8..])?,
-                    psk_used: flag(F_PSK_USED),
-                    psk_mode,
-                    external_psk_identity: self.t13_external_psk_id.map(<[u8]>::to_vec),
+                    psk,
                     hello_retry: flag(F_HRR),
                     early_data_offered: flag(F_EARLY_DATA_OFFERED),
                     early_data_accepted: flag(F_EARLY_DATA_ACCEPTED),
@@ -552,6 +566,7 @@ impl<'a> RawFields<'a> {
                     master: Zeroizing::new(master),
                     client_random: random(self.t12_client_random)?,
                     server_random: random(self.t12_server_random)?,
+                    resumed: flag(F_RESUMED),
                     ems: flag(F_EMS),
                 })
             }
@@ -571,7 +586,6 @@ impl<'a> RawFields<'a> {
             peer_record_size_limit: opt_u16(self.peer_record_limit)?,
             inbound_record_size_limit: opt_u16(self.inbound_record_limit)?,
             record_size_limit_negotiated: flag(F_RECORD_LIMIT_NEGOTIATED),
-            resumed: flag(F_RESUMED),
             server_cert_type: cert_types[0],
             client_cert_type: cert_types[1],
             detail,

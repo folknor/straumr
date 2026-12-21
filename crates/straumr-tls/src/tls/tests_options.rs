@@ -832,6 +832,37 @@ fn server_certificate_verifier_chooses_the_alert() {
     }
 }
 
+#[test]
+fn closure_codes_cannot_turn_an_abort_into_eof_or_continuation() {
+    use AlertDescription::{CloseNotify, InternalError, Unknown, UserCanceled};
+    let v = ProtocolVersion::TLSv1_3;
+    let (chain, key) = ecdsa_identity();
+    let server_cfg = server_builder(v, v, chain, key).build().unwrap();
+    for code in [CloseNotify, Unknown(0), UserCanceled, Unknown(90)] {
+        let client_cfg = unverifying_client(v, v).build().unwrap();
+        let mut client = Connection::client(&client_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg).unwrap();
+        let out = run(&mut client, &mut server);
+        assert_eq!(out.client, Ok(()));
+        assert_eq!(out.server, Ok(()));
+        client.abort_with_alert(code).unwrap();
+        assert_eq!(
+            server.feed(&client.pop().unwrap()),
+            Err(Error::AlertReceived(InternalError))
+        );
+
+        let client_cfg = unverifying_client(v, v)
+            .certificate_verifier(Recorder::new(Err(code)))
+            .build()
+            .unwrap();
+        let mut client = Connection::client(&client_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg).unwrap();
+        let out = run(&mut client, &mut server);
+        assert_eq!(out.client, Err(Error::CertificateRejected(code)));
+        assert_eq!(out.server, Err(Error::AlertReceived(InternalError)));
+    }
+}
+
 /// `abort_with_alert` after the handshake: the caller checked the peer
 /// certificate itself and refuses it. The alert is queued behind the
 /// client's final flight, protected, and the server reports it.

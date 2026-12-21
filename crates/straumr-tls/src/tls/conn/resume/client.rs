@@ -169,6 +169,8 @@ pub(crate) struct StoredSession {
     /// `max_early_data_size` from the ticket, when the server advertised
     /// 0-RTT capability.
     pub max_early_data_size: Option<u32>,
+    /// Server limit negotiated under the ticket's original keys (RFC 8449).
+    pub early_record_limit: Option<u16>,
     /// ALPN protocol negotiated on the originating connection, if any.
     pub negotiated_alpn: Option<Vec<u8>>,
     /// Hash function of the original cipher suite (PSK binders and key

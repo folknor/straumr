@@ -10,6 +10,9 @@ use crate::x509::{Certificate, Time};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
+/// Maximum clock skew between ticket issuer and redeemer, in seconds.
+pub(in crate::tls::conn) const SKEW_SECS: u64 = 60;
+
 pub(crate) struct ClientAuthPolicy {
     pub roots: RootCertStore,
     pub required: bool,

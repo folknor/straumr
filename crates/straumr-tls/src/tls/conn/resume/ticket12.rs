@@ -30,7 +30,7 @@
 //!
 //! Tickets have a server-configured lifetime; on decrypt we reject any whose
 //! `(now - creation_time) > lifetime` (server-side, with the server's
-//! current clock). This keeps the format simple - the client never needs to
+//! current clock), or issued more than 60 seconds in the future. This keeps the format simple - the client never needs to
 //! understand the plaintext layout.
 //!
 //! The `ems_used` byte (RFC 7627 §5.3) records whether the originating

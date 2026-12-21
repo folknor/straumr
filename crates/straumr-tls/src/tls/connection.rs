@@ -1577,6 +1577,9 @@ impl Connection {
     /// OpenSSL verify callback makes the peer see `tlsv1 alert unknown ca`
     /// instead of an unexpected EOF.
     ///
+    /// Closure codes (0 and 90, including their `Unknown` encodings)
+    /// cannot signal failure and are replaced with `internal_error`.
+    ///
     /// Works in either role, during the handshake or after it. The alert is
     /// queued in the outgoing buffer - protected under the current write key
     /// once one is installed, in a plaintext record before that - so the
@@ -1600,6 +1603,7 @@ impl Connection {
         if self.lifecycle != Lifecycle::Open {
             return Ok(());
         }
+        let description = description.for_abort();
         match &mut self.inner {
             Engine::ClientTls13(c) => c.abort(description),
             Engine::ClientTls12(c) => c.abort(description),

@@ -40,6 +40,7 @@ use super::client::ClientCertConfig;
 use super::client::ClientKey;
 #[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
+use super::common::{CloseReason, Closed};
 use super::resume::client::{SessionScope, SessionVersion};
 use crate::ct::ConstantTimeEq;
 use crate::ec::x25519::X25519PrivateKey;
@@ -541,7 +542,7 @@ enum State {
     /// server's [NewSessionTicket] / ChangeCipherSpec / Finished.
     WaitResumedServerFinished,
     Connected,
-    Closed,
+    Closed(Closed),
 }
 
 #[cfg(test)]
@@ -559,18 +560,13 @@ pub struct ClientConnection12 {
     server_name: String,
     state: State,
     /// The record layer: buffers, both directions' keys, the CCS window and
-    /// both close_notify flags.
+    /// our close_notify flag.
     rec: Records12,
     /// True once we have answered a post-handshake `HelloRequest` with a
     /// warning `no_renegotiation` alert. We reply once per connection and
     /// silently ignore any further prompts, so a server streaming them
     /// cannot make us queue an unbounded number of alerts.
     hello_request_warned: bool,
-    /// True once the handshake has actually completed (the server's Finished
-    /// verified and the engine entered [`State::Connected`]). Sticky: it stays
-    /// set after a later transition to [`State::Closed`], and - unlike
-    /// `!is_handshaking()` - is never set by a pre-completion failure or alert.
-    handshake_completed: bool,
 
     /// Buffered handshake transcript hash (RFC 5246 §7.4.9).
     transcript: Transcript,
@@ -762,7 +758,6 @@ impl ClientConnection12 {
             state: State::WaitServerHello,
             rec: Records12::new(),
             hello_request_warned: false,
-            handshake_completed: false,
             transcript: Transcript::new(),
             x25519,
             p256,
@@ -890,7 +885,6 @@ impl ClientConnection12 {
             // Nothing queued: the 1.3 engine already sent the ClientHello.
             rec: Records12::new(),
             hello_request_warned: false,
-            handshake_completed: false,
             transcript: Transcript::new(),
             x25519,
             p256,
@@ -1107,7 +1101,7 @@ impl ClientConnection12 {
     }
 
     pub fn take_session(&mut self) -> Option<StoredSession12> {
-        if !self.handshake_completed || !self.ems_negotiated {
+        if !self.is_handshake_complete() || !self.ems_negotiated {
             return None;
         }
         let (hello, master) = self.session.keyed().ok()?;
@@ -1165,7 +1159,7 @@ impl ClientConnection12 {
         if context.is_some_and(|c| c.len() > u16::MAX as usize) {
             return Err(Error::IllegalParameter);
         }
-        if !self.handshake_completed || !self.ems_negotiated {
+        if !self.is_handshake_complete() || !self.ems_negotiated {
             return Err(Error::InappropriateState);
         }
         let (h, mut master) = self.session.keyed()?;
@@ -1210,7 +1204,7 @@ impl ClientConnection12 {
 
     /// Whether the handshake is still in progress.
     pub fn is_handshaking(&self) -> bool {
-        !matches!(self.state, State::Connected | State::Closed)
+        !matches!(self.state, State::Connected | State::Closed(_))
     }
 
     /// True once the handshake has actually completed: the server's Finished
@@ -1218,7 +1212,14 @@ impl ClientConnection12 {
     /// connection was closed (by an error or a peer alert) before completion,
     /// so it is the signal to base "peer authenticated" decisions on.
     pub fn is_handshake_complete(&self) -> bool {
-        self.handshake_completed
+        matches!(
+            self.state,
+            State::Connected
+                | State::Closed(Closed {
+                    completed: true,
+                    ..
+                })
+        )
     }
 
     /// True once the peer's close_notify alert has been processed.
@@ -1227,7 +1228,13 @@ impl ClientConnection12 {
     /// without a graceful shutdown - for EOF-delimited application
     /// protocols that is a truncation attack indicator (RFC 5246 §7.2.1).
     pub fn received_close_notify(&self) -> bool {
-        self.rec.received_close_notify()
+        matches!(
+            self.state,
+            State::Closed(Closed {
+                reason: CloseReason::Graceful,
+                ..
+            })
+        )
     }
 
     /// Queues application data, refused before the handshake completes and
@@ -1282,11 +1289,16 @@ impl ClientConnection12 {
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
         drop(self.rec.emit_alert(Alert::fatal(description)));
-        self.close();
+        self.close(CloseReason::Failed);
     }
 
-    fn close(&mut self) {
-        self.state = State::Closed;
+    fn close(&mut self, reason: CloseReason) {
+        if !matches!(self.state, State::Closed(_)) {
+            self.state = State::Closed(Closed {
+                reason,
+                completed: self.is_handshake_complete(),
+            });
+        }
     }
 
     /// Processes all buffered records, advancing the handshake; see
@@ -1316,16 +1328,20 @@ impl Engine12 for ClientConnection12 {
         }
     }
 
+    fn received_close_notify(&self) -> bool {
+        self.received_close_notify()
+    }
+
     fn handshake_completed(&self) -> bool {
-        self.handshake_completed
+        self.is_handshake_complete()
     }
 
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
         ClientConnection12::handle_handshake(self, msg)
     }
 
-    fn close(&mut self) {
-        ClientConnection12::close(self);
+    fn close(&mut self, reason: CloseReason) {
+        ClientConnection12::close(self, reason);
     }
 }
 
@@ -1336,7 +1352,7 @@ impl ClientConnection12 {
         self.rec.io.budget.control()?;
 
         // RFC 5246 §7.4.1.1 excludes HelloRequest from the transcript.
-        if self.state == State::Closed {
+        if matches!(self.state, State::Closed(_)) {
             return Err(Error::UnexpectedMessage);
         }
         if msg_type == hs_type::HELLO_REQUEST {
@@ -1367,7 +1383,7 @@ impl ClientConnection12 {
                 self.on_server_finished(msg_type, body, msg)
             }
             State::Connected => Err(Error::UnexpectedMessage),
-            State::Closed => Err(Error::UnexpectedMessage),
+            State::Closed(_) => Err(Error::UnexpectedMessage),
         }
     }
 
@@ -2213,7 +2229,6 @@ impl ClientConnection12 {
         // No more ChangeCipherSpec allowed.
         self.rec.close_ccs_window();
         self.state = State::Connected;
-        self.handshake_completed = true;
         Ok(())
     }
 
@@ -2908,7 +2923,7 @@ mod tests {
         );
 
         // Once the server's Finished has verified, the ticket is released.
-        c.handshake_completed = true;
+        c.state = State::Connected;
         let s = c.take_session().expect("session after completion");
         assert_eq!(s.scope.ticket, alloc::vec![0xEE; 16]);
         assert_eq!(s.scope.lifetime_seconds, 3600);
@@ -3096,7 +3111,7 @@ mod tests {
         }
         c.read_tls(&rec);
         c.process_new_packets().unwrap();
-        c.handshake_completed = true;
+        c.state = State::Connected;
         assert!(
             c.take_session().is_none(),
             "an oversized ticket must not be cached"

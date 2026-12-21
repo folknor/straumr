@@ -11,6 +11,7 @@
 //! [`ConnectionCore`]: super::common::ConnectionCore
 
 use super::client12::SuiteParams12;
+use super::common::CloseReason;
 use super::common::RecordBuffers;
 use crate::tls::codec::{
     AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random,
@@ -78,9 +79,6 @@ pub(crate) struct Records12 {
     write_error: Option<Error>,
     /// We queued our `close_notify`; nothing but it follows (RFC 5246 §7.2.1).
     sent_close_notify: bool,
-    /// The peer's `close_notify` was processed. `state` alone cannot tell a
-    /// graceful shutdown from a failure, both end in `Closed`.
-    received_close_notify: bool,
     /// The peer's `record_size_limit` (RFC 8449), bounding the plaintext of
     /// every protected record we send.
     pub(super) peer_record_size_limit: Option<u16>,
@@ -103,7 +101,6 @@ impl Records12 {
             ccs_received: false,
             write_error: None,
             sent_close_notify: false,
-            received_close_notify: false,
             peer_record_size_limit: None,
             inbound_record_size_limit: None,
         }
@@ -118,10 +115,6 @@ impl Records12 {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }
-    }
-
-    pub(super) fn received_close_notify(&self) -> bool {
-        self.received_close_notify
     }
 
     /// Whether the peer's `ChangeCipherSpec` has installed its key, which is
@@ -179,7 +172,6 @@ impl Records12 {
             || self.pending_write.is_some()
             || self.write_error.is_some()
             || self.sent_close_notify
-            || self.received_close_notify
         {
             return None;
         }
@@ -470,13 +462,14 @@ pub(super) trait Engine12 {
     fn handshake_completed(&self) -> bool;
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error>;
     /// Parks the engine in its closed state.
-    fn close(&mut self);
+    fn close(&mut self, reason: CloseReason);
+    fn received_close_notify(&self) -> bool;
 }
 
 /// Queues the fatal alert for `error` and closes the engine.
 pub(super) fn fail<E: Engine12>(engine: &mut E, error: &Error) {
     drop(engine.records().emit_alert(Alert::fatal(error.alert())));
-    engine.close();
+    engine.close(CloseReason::Failed);
 }
 
 /// Processes every buffered record, advancing the handshake. On a protocol
@@ -489,19 +482,18 @@ pub(super) fn fail<E: Engine12>(engine: &mut E, error: &Error) {
 /// the cleanly closed connection with a fatal alert.
 pub(super) fn drive<E: Engine12>(engine: &mut E) -> Result<(), Error> {
     engine.records().check_write_error()?;
-    if engine.records().received_close_notify {
+    if engine.received_close_notify() {
         engine.records().io.discard_input();
         return Ok(());
     }
     let r = drain(engine);
-    let records = engine.records();
-    if records.received_close_notify {
-        records.io.discard_input();
+    if engine.received_close_notify() {
+        engine.records().io.discard_input();
         return r;
     }
     // One compaction per call, on the success and the error path alike,
     // rather than one memmove per record.
-    records.io.compact();
+    engine.records().io.compact();
     r
 }
 
@@ -536,12 +528,11 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
         match InboundAlertPolicy::Tls12.classify(alert, engine.handshake_completed()) {
             AlertAction::Continue => {}
             AlertAction::Close => {
-                engine.records().received_close_notify = true;
-                engine.close();
+                engine.close(CloseReason::Graceful);
                 return Ok(());
             }
             AlertAction::Fatal(description) => {
-                engine.close();
+                engine.close(CloseReason::PeerAlert(description));
                 engine.records().close_ccs_window();
                 return Err(Error::AlertReceived(description));
             }

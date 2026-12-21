@@ -533,17 +533,18 @@ pub(crate) struct Engines {
 /// [`ConfigBuilder::certificate_verifier`] (see
 /// [`Config::certificate_verifier`] for when it runs).
 ///
-/// Returning `Err(alert)` aborts the handshake: the engine queues a fatal
-/// alert with that description - so a peer that flushes its output before
-/// closing delivers e.g. `unknown_ca`, reported by OpenSSL as `tlsv1 alert
-/// unknown ca` - and the handshake fails locally with
+/// Returning `Err(alert)` aborts the handshake with
 /// [`Error::CertificateRejected(alert)`](super::Error::CertificateRejected).
+/// The peer receives that fatal alert once the caller flushes the output.
+/// Closure descriptions (wire codes 0 and 90, including `Unknown` aliases)
+/// cannot signal rejection. They produce `internal_error` on the wire while
+/// the local error retains the verifier's choice.
 ///
 /// The verifier can only reject: a chain the built-in verification refused
 /// fails before it is called (with that failure's own alert), so it cannot
 /// override a rejection. Use [`ConfigBuilder::platform_verifier`] to delegate server trust.
 pub trait CertificateVerifier: Send + Sync {
-    /// Checks `peer`; `Err(alert)` refuses it with that alert.
+    /// Checks `peer`. Return an error alert to refuse the certificate.
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), super::AlertDescription>;
 
     /// Whether `verify` can wait on disk or network. A connection using such

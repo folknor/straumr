@@ -14,7 +14,7 @@
 //! `Finished`). It then verifies the client's `Finished` and switches to the
 //! application traffic keys.
 
-use super::DEFAULT_GROUPS;
+use super::common::{CloseReason, Closed};
 use super::common::{ConnectionCore, Engine13, TrafficSecrets, drive13};
 #[cfg(test)]
 use super::resume::FixedClock;
@@ -24,6 +24,7 @@ use super::resume::ticket13::{
     TICKET13_AAD, TICKET13_FORMAT, TICKET13_FORMAT_AUTH, TICKET13_FORMAT_SUITE, ticket13_aad,
 };
 use super::resume::ticket13::{TicketPlaintext, decrypt_ticket, seal_ticket13};
+use super::{DEFAULT_GROUPS, PskOutcome};
 #[cfg(test)]
 use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
 use crate::ec::x25519::X25519PrivateKey;
@@ -743,7 +744,7 @@ enum State {
     /// After emitting HelloRetryRequest in response to CH1; expect CH2.
     /// On entry the transcript holds `message_hash(Hash(CH1)) || HRR`
     /// (RFC 8446 §4.4.1) and a snapshot of CH1's immutable fields is
-    /// stashed in `hrr_ch1_immutable` for the CH2 vs CH1 comparison
+    /// stashed in `Retry::Requested` for the CH2 vs CH1 comparison
     /// mandated by RFC 8446 §4.1.4.
     WaitClientHelloRetry,
     /// mTLS: after our Finished, expect the client's `Certificate` next.
@@ -759,7 +760,7 @@ enum State {
     /// (CertificateVerify + Finished) and the state advances.
     AwaitingCertVerifySignature,
     Connected,
-    Closed,
+    Closed(Closed),
 }
 
 /// RFC 8446 §4.1.4. Keep every invariant extension, including unknown
@@ -768,6 +769,16 @@ enum State {
 struct Ch1Immutable {
     hello: ClientHello,
     identities: Vec<(Vec<u8>, usize)>,
+}
+
+/// Only the second ClientHello needs the original hello and requested
+/// group. Handover restores the completed outcome directly.
+enum Retry {
+    Requested {
+        group: NamedGroup,
+        first: alloc::boxed::Box<Ch1Immutable>,
+    },
+    Completed,
 }
 
 impl Ch1Immutable {
@@ -900,10 +911,6 @@ pub struct ServerConnection<R: RngCore> {
     config: alloc::sync::Arc<ServerConfig>,
     rng: R,
     state: State,
-    /// True once the handshake actually completed (the engine reached
-    /// [`State::Connected`]). Sticky across a later close, and - unlike
-    /// `!is_handshaking()` - never set by a pre-completion failure or alert.
-    handshake_completed: bool,
 
     suite: Option<SuiteParams>,
     /// What checking the client's Finished needs, set together once our
@@ -918,19 +925,7 @@ pub struct ServerConnection<R: RngCore> {
     /// Surfaced via [`peer_server_name`](Self::peer_server_name) so the
     /// caller can route on the requested hostname.
     peer_server_name: Option<alloc::string::String>,
-    /// RFC 8449: the client sent `record_size_limit`. Gates our own echo in
-    /// EncryptedExtensions (RFC 8446 §4.2 forbids unsolicited responses)
-    /// and, once echoed, receive-side enforcement of the value we
-    /// advertised.
-    peer_offered_record_size_limit: bool,
-    /// `true` if the handshake was authenticated by a PSK - a resumption
-    /// ticket or an external PSK (see `external_psk_identity`).
-    psk_used: bool,
-    /// The key-exchange mode the accepted PSK is used in (RFC 8446 §4.2.9).
-    psk_mode: Option<PskKeyExchangeMode>,
-    /// The identity of the external PSK this handshake selected; `None` on
-    /// a full handshake and on a ticket resumption.
-    external_psk_identity: Option<Vec<u8>>,
+    psk: PskOutcome,
     /// The modes the client advertised in `psk_key_exchange_modes` (wire
     /// values; empty when it sent none). RFC 8446 §4.2.9: tickets are only
     /// issued to a client that can use them.
@@ -1000,13 +995,7 @@ pub struct ServerConnection<R: RngCore> {
     /// Default `X509`. Independent of the server-side type per RFC 7250 §3.
     negotiated_client_cert_type: u8,
 
-    /// HelloRetryRequest snapshot. `Some` after we emit HRR; consumed
-    /// in `on_client_hello_retry` to validate CH2 against CH1 per
-    /// RFC 8446 §4.1.4.
-    hrr_ch1_immutable: Option<Ch1Immutable>,
-    /// The (EC)DHE group asked for in the HRR `key_share` and required
-    /// in CH2. `Some` only between HRR emission and CH2 acceptance.
-    hrr_selected_group: Option<NamedGroup>,
+    hrr: Option<Retry>,
     /// The group of the key share the ServerHello answered, once fixed.
     negotiated_group: Option<NamedGroup>,
     /// The client offered 0-RTT (`early_data` in its ClientHello), whether
@@ -1028,7 +1017,6 @@ impl<R: RngCore> ServerConnection<R> {
             config: config.into(),
             rng,
             state: State::WaitClientHello,
-            handshake_completed: false,
             negotiated_sig_scheme: None,
             pending_flight: None,
             suite: None,
@@ -1036,10 +1024,7 @@ impl<R: RngCore> ServerConnection<R> {
             exporter_secret: None,
             alpn_negotiated: None,
             peer_server_name: None,
-            peer_offered_record_size_limit: false,
-            psk_used: false,
-            psk_mode: None,
-            external_psk_identity: None,
+            psk: PskOutcome::None,
             client_psk_modes: Vec::new(),
             pending_nst: false,
             rms: None,
@@ -1058,8 +1043,7 @@ impl<R: RngCore> ServerConnection<R> {
             negotiated_server_cert_type: crate::tls::codec::cert_type::X509,
             negotiated_client_cert_type: crate::tls::codec::cert_type::X509,
 
-            hrr_ch1_immutable: None,
-            hrr_selected_group: None,
+            hrr: None,
             negotiated_group: None,
             early_data_offered: false,
         }
@@ -1070,7 +1054,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// already contains CH1 (the caller appended it before invoking this
     /// helper); we rewrite that to `message_hash(Hash(CH1))` per §4.4.1 and
     /// then feed the HRR bytes. The connection is left in
-    /// `State::WaitClientHelloRetry` with `hrr_ch1_immutable` snapshotted for
+    /// `State::WaitClientHelloRetry` with `Retry::Requested` snapshotted for
     /// CH2 validation.
     ///
     /// When CH1 accepted ECH the HRR carries an `encrypted_client_hello`
@@ -1134,8 +1118,10 @@ impl<R: RngCore> ServerConnection<R> {
 
         // Stash CH1's binding so we can validate CH2 against it, the suite
         // we picked, and the group we asked for.
-        self.hrr_ch1_immutable = Some(Ch1Immutable::from_ch(ch)?);
-        self.hrr_selected_group = Some(selected_group);
+        self.hrr = Some(Retry::Requested {
+            group: selected_group,
+            first: alloc::boxed::Box::new(Ch1Immutable::from_ch(ch)?),
+        });
         self.suite = Some(suite);
         self.state = State::WaitClientHelloRetry;
         Ok(())
@@ -1164,18 +1150,18 @@ impl<R: RngCore> ServerConnection<R> {
     /// (RFC 8446 §2.2). Always `false` for fresh handshakes, and for a
     /// handshake under an external PSK, which resumes nothing.
     pub fn psk_used(&self) -> bool {
-        self.psk_used && self.external_psk_identity.is_none()
+        self.psk.resumed()
     }
 
     /// The key-exchange mode of the PSK this handshake selected (RFC 8446
     /// §4.2.9); `None` when it selected no PSK.
     pub fn psk_key_exchange_mode(&self) -> Option<PskKeyExchangeMode> {
-        self.psk_mode
+        self.psk.mode()
     }
 
     /// The identity of the external PSK this handshake selected, if any.
     pub fn external_psk_identity(&self) -> Option<&[u8]> {
-        self.external_psk_identity.as_deref()
+        self.psk.identity()
     }
 
     /// The key-exchange group the ServerHello's `key_share` answered, once
@@ -1192,7 +1178,7 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// `true` when this server sent a HelloRetryRequest (RFC 8446 §4.1.4).
     pub fn hello_retry_request_sent(&self) -> bool {
-        self.hrr_selected_group.is_some()
+        self.hrr.is_some()
     }
 
     /// Number of post-handshake `KeyUpdate` messages received from the client.
@@ -1221,7 +1207,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// RFC 8449: `true` when the client offered `record_size_limit` and this
     /// server echoed it.
     pub fn record_size_limit_negotiated(&self) -> bool {
-        self.peer_offered_record_size_limit
+        self.core.record_size_limits().1.is_some()
     }
 
     /// Feeds received TLS bytes.
@@ -1252,14 +1238,21 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// Whether the handshake is still in progress.
     pub fn is_handshaking(&self) -> bool {
-        !matches!(self.state, State::Connected | State::Closed)
+        !matches!(self.state, State::Connected | State::Closed(_))
     }
 
     /// True once the handshake has actually completed (peer authenticated).
     /// Unlike `!is_handshaking()`, this stays `false` when the connection was
     /// closed - by an error or a peer alert - before completion.
     pub fn is_handshake_complete(&self) -> bool {
-        self.handshake_completed
+        matches!(
+            self.state,
+            State::Connected
+                | State::Closed(Closed {
+                    completed: true,
+                    ..
+                })
+        )
     }
 
     /// True once the peer's close_notify alert has been processed.
@@ -1312,7 +1305,7 @@ impl<R: RngCore> ServerConnection<R> {
         // on the server, the client's Certificate/CertificateVerify) has
         // been verified; exporting then would hand out keying material
         // bound to a handshake that may still fail.
-        if !self.handshake_completed {
+        if !self.is_handshake_complete() {
             return Err(Error::InappropriateState);
         }
         let ems = self
@@ -1415,13 +1408,16 @@ impl<R: RngCore> ServerConnection<R> {
     /// Queues a `close_notify`.
     pub fn send_close_notify(&mut self) {
         self.core.send_close_notify();
+        if self.core.received_close_notify() {
+            self.close(CloseReason::Graceful);
+        }
     }
 
     /// Queues a fatal alert with `description` and closes the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
         self.core.send_alert(description);
-        self.close();
+        self.close(CloseReason::Failed);
     }
 
     /// Test/internal hook: emit an arbitrary post-handshake handshake message
@@ -1441,8 +1437,13 @@ impl<R: RngCore> ServerConnection<R> {
     /// with it - once the connection is dead, a late `provide_signature`
     /// must not be able to emit CertificateVerify + Finished and revive
     /// the state machine (see [`Self::provide_signature`]).
-    fn close(&mut self) {
-        self.state = State::Closed;
+    fn close(&mut self, reason: CloseReason) {
+        if !matches!(self.state, State::Closed(_)) {
+            self.state = State::Closed(Closed {
+                reason,
+                completed: self.is_handshake_complete(),
+            });
+        }
         self.pending_flight = None;
     }
 
@@ -1556,16 +1557,20 @@ impl<R: RngCore> ServerConnection<R> {
         // optional cookie/padding). Compare the snapshot we stashed at
         // HRR-emit time; any drift kills the handshake with
         // `illegal_parameter`.
-        if is_retry {
-            let snap = self
-                .hrr_ch1_immutable
-                .as_ref()
-                .ok_or(Error::HandshakeFailure)?;
-            snap.verify_ch2_matches(
+        let retry_group = if is_retry {
+            let Some(Retry::Requested { group, first }) = self.hrr.as_ref() else {
+                return Err(Error::HandshakeFailure);
+            };
+            first.verify_ch2_matches(
                 &ch,
                 self.suite.ok_or(Error::HandshakeFailure)?.hash.output_len(),
             )?;
-        }
+            let group = *group;
+            self.hrr = Some(Retry::Completed);
+            Some(group)
+        } else {
+            None
+        };
 
         // RFC 7507 §3: TLS_FALLBACK_SCSV (0x5600) in the offered suite list
         // means the client is intentionally downgrading. Since this is the
@@ -1852,7 +1857,6 @@ impl<R: RngCore> ServerConnection<R> {
         if let Some(rsl_body) = ext::find(&ch.extensions, ExtensionType::RECORD_SIZE_LIMIT) {
             let limit = ext::parse_record_size_limit_server(rsl_body)?;
             self.core.set_peer_record_size_limit(limit);
-            self.peer_offered_record_size_limit = true;
         }
 
         // RFC 6066 §8: detect OCSP-stapling opt-in. We accept the body
@@ -2029,7 +2033,7 @@ impl<R: RngCore> ServerConnection<R> {
         // install it as the read key so subsequent 0-RTT application data
         // records decrypt under the early key. This must happen before SH
         // is emitted so the early secret is bound to CH alone.
-        let cets_for_read: Option<Secret> = if let Some(s) = early_psk {
+        if let Some(s) = early_psk {
             let psk = &s.psk;
             let early_ks = KeySchedule::with_psk(suite.hash, psk);
             let th_ch = self.core.transcript.current_hash();
@@ -2042,27 +2046,25 @@ impl<R: RngCore> ServerConnection<R> {
             // 0-RTT data, quarantined from the buffer
             // `take_received_plaintext` drains, and debited from
             // `max_early_data_size` (RFC 8446 §4.2.10).
-            self.core
-                .accept_early_data(suite.crypter(&cets), self.config.max_early_data_size)?;
-            Some(cets)
-        } else {
-            if client_offered_early {
-                // RFC 8446 §4.2.10: the client is already sending 0-RTT
-                // records we have no key for. A server that rejects early
-                // data MUST skip past those records - attempt to deprotect
-                // with the handshake key and discard what fails - rather
-                // than treat the first `bad_record_mac` as fatal, which
-                // would turn every intended 1-RTT fallback (stale ticket,
-                // rotated ticket key, replay-window hit, load-balanced pool)
-                // into a hard connection failure.
-                let budget = (self.config.max_early_data_size as usize)
-                    .max(MIN_SKIP_EARLY_DATA_BUDGET)
-                    .saturating_add(SKIP_EARLY_DATA_OVERHEAD);
-                self.core.skip_rejected_early_data(budget);
-            }
-            None
-        };
-        let _ = cets_for_read;
+            self.core.accept_early_data(
+                suite.crypter(&cets),
+                self.config.max_early_data_size,
+                s.record_limit,
+            )?;
+        } else if client_offered_early {
+            // RFC 8446 §4.2.10: the client is already sending 0-RTT
+            // records we have no key for. A server that rejects early
+            // data MUST skip past those records - attempt to deprotect
+            // with the handshake key and discard what fails - rather
+            // than treat the first `bad_record_mac` as fatal, which
+            // would turn every intended 1-RTT fallback (stale ticket,
+            // rotated ticket key, replay-window hit, load-balanced pool)
+            // into a hard connection failure.
+            let budget = (self.config.max_early_data_size as usize)
+                .max(MIN_SKIP_EARLY_DATA_BUDGET)
+                .saturating_add(SKIP_EARLY_DATA_OVERHEAD);
+            self.core.skip_rejected_early_data(budget);
+        }
 
         // Pick a key-exchange group offered by the client. On retry CH2
         // MUST carry exactly one share, for the group we asked for in HRR
@@ -2077,8 +2079,7 @@ impl<R: RngCore> ServerConnection<R> {
         };
         let client_share: Option<(&NamedGroup, &[u8])> = if psk_ke {
             None
-        } else if is_retry {
-            let want = self.hrr_selected_group.ok_or(Error::HandshakeFailure)?;
+        } else if let Some(want) = retry_group {
             if shares.len() != 1 || shares[0].0 != want {
                 return Err(Error::IllegalParameter);
             }
@@ -2200,7 +2201,12 @@ impl<R: RngCore> ServerConnection<R> {
         // Under accepted 0-RTT the client handshake key waits in the core
         // for EndOfEarlyData; otherwise it opens the client's next record.
         self.core.set_write(suite.crypter(&shts));
-        self.core.install_handshake_read(suite.crypter(&chts))?;
+        let inbound_limit = self
+            .config
+            .record_size_limit
+            .filter(|_| self.core.record_size_limits().0.is_some());
+        self.core
+            .install_handshake_read(suite.crypter(&chts), inbound_limit)?;
         self.core.emit_ccs();
 
         // Encrypted server flight. Under PSK resumption we omit Certificate
@@ -2209,9 +2215,9 @@ impl<R: RngCore> ServerConnection<R> {
         // useful (resumption already authenticates the client), so the two
         // are mutually exclusive here.
         self.send_encrypted_extensions();
-        self.psk_used = psk_state.is_some();
-        self.psk_mode = psk_state.as_ref().map(|s| s.mode);
-        self.external_psk_identity = psk_state.as_ref().and_then(|s| s.external.clone());
+        self.psk = psk_state.as_ref().map_or(PskOutcome::None, |s| {
+            PskOutcome::selected(s.mode, s.external.clone())
+        });
         // Resumption carries the issuing handshake's client identity
         // forward: restore the leaf so `peer_certificates()` reflects it.
         if let Some(s) = psk_state.as_ref()
@@ -2331,7 +2337,7 @@ impl<R: RngCore> ServerConnection<R> {
             self.server_hs_secret = Some(shts);
         }
         // mTLS: expect Certificate next instead of Finished.
-        self.state = if self.config.client_auth.is_some() && !self.psk_used {
+        self.state = if self.config.client_auth.is_some() && self.psk.mode().is_none() {
             State::WaitClientCertificate
         } else {
             State::WaitClientFinished
@@ -2484,10 +2490,7 @@ impl<R: RngCore> ServerConnection<R> {
                 }
                 // record_size_limit, when configured and offered by the
                 // client (RFC 8446 §4.2: never an unsolicited response).
-                if let (Some(limit), true) = (
-                    self.config.record_size_limit,
-                    self.peer_offered_record_size_limit,
-                ) {
+                if let Some(limit) = self.core.record_size_limits().1 {
                     let (ty, body) = ext::record_size_limit(limit);
                     crate::tls::codec::put_u16(exts, ty.0);
                     crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
@@ -2802,16 +2805,8 @@ impl<R: RngCore> ServerConnection<R> {
         let th_rms = self.core.transcript.current_hash();
         self.rms = Some(keys.ks.resumption_master_secret(th_rms.as_slice()));
 
-        // The application epoch: the client is authenticated, so its
-        // plaintext reaches the application from here on (never the 0-RTT
-        // quarantine), no middlebox CCS may follow, and RFC 8449 §4 has the
-        // limit we echoed in EncryptedExtensions bind its records from the
-        // application-traffic keys onward. Our write key is the one our
-        // Finished installed.
-        let inbound_limit = self
-            .config
-            .record_size_limit
-            .filter(|_| self.peer_offered_record_size_limit);
+        // Carry the handshake's negotiated inbound limit across the key change.
+        let inbound_limit = self.core.record_size_limits().1;
         let read = suite.crypter(&keys.application_secret);
         self.core.install_application(
             read,
@@ -2828,7 +2823,6 @@ impl<R: RngCore> ServerConnection<R> {
         // the connection.
         self.core.transcript.seal();
         self.state = State::Connected;
-        self.handshake_completed = true;
 
         // Issue one NewSessionTicket if a ticket key is configured. We do
         // this immediately on transition to Connected so the ticket rides
@@ -2898,7 +2892,7 @@ impl<R: RngCore> ServerConnection<R> {
         // re-stamping the identity with this ticket's `creation`, so a chain
         // of resumptions expires `ticket_lifetime` after the one real
         // verification (enforced in `decrypt_ticket`).
-        let client_auth_secs = if self.psk_used {
+        let client_auth_secs = if self.psk.resumed() {
             self.resumed_client_auth_secs.unwrap_or(creation)
         } else {
             creation
@@ -2915,6 +2909,7 @@ impl<R: RngCore> ServerConnection<R> {
             client_leaf: client_leaf.cloned(),
             client_auth_secs,
             peer_addr: None,
+            record_limit: self.core.record_size_limits().1,
         };
         // Encrypt: 12-byte GCM nonce ‖ AES-256-GCM(plain) ‖ 16-byte tag,
         // bound to the TLS 1.3 ticket AAD. (`plain` and its PSK are wiped
@@ -2977,7 +2972,6 @@ impl<R: RngCore> ServerConnection<R> {
         use crate::tls::handover::{Established, Tls13Detail, VersionDetail};
         use crate::zeroize::Zeroizing;
         if self.state != State::Connected
-            || !self.handshake_completed
             || self.pending_flight.is_some()
             || self.pending_nst
             || !self.core.is_quiescent()
@@ -3004,8 +2998,7 @@ impl<R: RngCore> ServerConnection<R> {
             peer_signature_scheme: self.peer_signature_scheme.map(|s| s.0),
             peer_record_size_limit: peer_limit,
             inbound_record_size_limit: inbound_limit,
-            record_size_limit_negotiated: self.peer_offered_record_size_limit,
-            resumed: self.psk_used,
+            record_size_limit_negotiated: inbound_limit.is_some(),
             server_cert_type: self.negotiated_server_cert_type,
             client_cert_type: self.negotiated_client_cert_type,
             detail: VersionDetail::Tls13(Tls13Detail {
@@ -3019,12 +3012,8 @@ impl<R: RngCore> ServerConnection<R> {
                 peer_key_updates: traffic.received(),
                 sent_key_updates: traffic.sent(),
                 consecutive_key_updates: traffic.consecutive(),
-                psk_used: self.psk_used,
-                psk_mode: self
-                    .psk_mode
-                    .map(super::super::psk::PskKeyExchangeMode::wire),
-                external_psk_identity: self.external_psk_identity.clone(),
-                hello_retry: self.hrr_selected_group.is_some(),
+                psk: self.psk.clone(),
+                hello_retry: self.hello_retry_request_sent(),
                 early_data_offered: self.early_data_offered,
                 early_data_accepted: self.early_data_accepted,
             }),
@@ -3081,26 +3070,15 @@ impl<R: RngCore> ServerConnection<R> {
         c.negotiated_group = st.group.map(NamedGroup);
         c.client_cert_chain = st.peer_certificates.clone();
         c.peer_signature_scheme = st.peer_signature_scheme.map(SignatureScheme);
-        c.peer_offered_record_size_limit = st.record_size_limit_negotiated;
         c.negotiated_server_cert_type = st.server_cert_type;
         c.negotiated_client_cert_type = st.client_cert_type;
-        c.psk_used = d.psk_used;
-        c.psk_mode = match d.psk_mode {
-            Some(0) => Some(PskKeyExchangeMode::PskKe),
-            Some(1) => Some(PskKeyExchangeMode::PskDheKe),
-            Some(_) => return Err(Error::Decode),
-            None => None,
-        };
-        c.external_psk_identity = d.external_psk_identity.clone();
-        // `hello_retry_request_sent` reads this slot; the group itself is
-        // the one the ServerHello settled on.
+        c.psk = d.psk.clone();
         if d.hello_retry {
-            c.hrr_selected_group = c.negotiated_group.or(Some(NamedGroup(0)));
+            c.hrr = Some(Retry::Completed);
         }
         c.early_data_offered = d.early_data_offered;
         c.early_data_accepted = d.early_data_accepted;
         c.state = State::Connected;
-        c.handshake_completed = true;
         Ok(c)
     }
 }
@@ -3115,11 +3093,11 @@ impl<R: RngCore> Engine13 for ServerConnection<R> {
     }
 
     fn handshake_completed(&self) -> bool {
-        self.handshake_completed
+        self.is_handshake_complete()
     }
 
-    fn close(&mut self) {
-        ServerConnection::close(self);
+    fn close(&mut self, reason: CloseReason) {
+        ServerConnection::close(self, reason);
     }
 }
 
@@ -3136,6 +3114,7 @@ struct AcceptedPsk {
     /// The identity, when this is an external PSK (RFC 8446 §4.2.11) rather
     /// than a ticket. An external PSK never carries early data here.
     external: Option<Vec<u8>>,
+    record_limit: Option<u16>,
     /// ALPN protocol negotiated on the connection that issued the ticket
     /// (empty when none was). RFC 8446 §4.2.10: 0-RTT may only be accepted
     /// when the new connection selects the identical protocol.
@@ -3359,6 +3338,7 @@ impl<R: RngCore> ServerConnection<R> {
                     hash,
                     mode,
                     external: Some(ext_psk.identity().to_vec()),
+                    record_limit: None,
                     // No parameters were provisioned with the key for early
                     // data (RFC 8446 §4.2.10 wants the suite, the ALPN
                     // protocol, ... agreed out of band), and an external
@@ -3395,6 +3375,7 @@ impl<R: RngCore> ServerConnection<R> {
                 client_leaf,
                 client_auth_secs,
                 peer_addr: _,
+                record_limit,
             } = decrypted;
             let hash = match psk.len() {
                 32 => HashAlg::Sha256,
@@ -3429,6 +3410,7 @@ impl<R: RngCore> ServerConnection<R> {
                 hash,
                 mode,
                 external: None,
+                record_limit,
                 alpn,
                 age_fresh,
                 age_checked,
@@ -3596,7 +3578,13 @@ mod tests {
             server.process_new_packets(),
             Err(Error::UnexpectedMessage)
         ));
-        assert!(server.state == State::Closed);
+        assert!(matches!(
+            server.state,
+            State::Closed(Closed {
+                reason: CloseReason::Failed,
+                completed: false
+            })
+        ));
         assert!(server.pending_signature().is_none());
         let _ = server.write_tls();
 
@@ -3605,7 +3593,13 @@ mod tests {
             server.provide_signature(&[0u8; 256]),
             Err(Error::InappropriateState)
         ));
-        assert!(server.state == State::Closed);
+        assert!(matches!(
+            server.state,
+            State::Closed(Closed {
+                reason: CloseReason::Failed,
+                completed: false
+            })
+        ));
         assert!(!server.wants_write());
     }
 
@@ -3977,7 +3971,13 @@ mod tests {
         let (server, res) = default_server_after_ch(&[NamedGroup::SECP384R1], &[]);
         res.expect("an empty key_share must trigger a HelloRetryRequest");
         assert!(server.state == State::WaitClientHelloRetry);
-        assert_eq!(server.hrr_selected_group, Some(NamedGroup::SECP384R1));
+        assert!(matches!(
+            server.hrr,
+            Some(Retry::Requested {
+                group: NamedGroup::SECP384R1,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -4009,7 +4009,7 @@ mod tests {
             ],
         );
         assert_eq!(server.negotiated_group, Some(NamedGroup::X25519));
-        assert!(server.hrr_selected_group.is_none());
+        assert!(server.hrr.is_none());
     }
 
     /// A client advertising no implemented group cannot be served
@@ -4720,7 +4720,11 @@ mod tests {
             server.suite = crate::tls::crypto::lookup_suite(CipherSuite::AES_128_GCM_SHA256);
             server.rms = Some(Secret::new(&[0x11u8; 32]));
             server.client_cert_chain = alloc::vec![leaf.clone()];
-            server.psk_used = psk_used;
+            if psk_used {
+                server.psk = PskOutcome::Resumed {
+                    mode: PskKeyExchangeMode::PskDheKe,
+                };
+            }
             server.resumed_client_auth_secs = resumed_auth;
             server.pending_nst = true;
             server.emit_session_ticket().unwrap();
@@ -4891,7 +4895,7 @@ mod tests {
             .on_client_hello(hs_type::CLIENT_HELLO, &ch1[4..], &ch1)
             .expect("CH1 should be served without a retry");
         assert!(server.state != State::WaitClientHelloRetry);
-        assert_eq!(server.hrr_selected_group, None);
+        assert!(server.hrr.is_none());
         assert_eq!(server.negotiated_group, Some(NamedGroup::X25519));
     }
 }

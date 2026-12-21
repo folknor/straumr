@@ -7,9 +7,10 @@
 //! own `Finished`, after which application data flows under the application
 //! traffic keys.
 
-use super::StoredSession;
+use super::common::{CloseReason, Closed};
 use super::common::{ConnectionCore, Engine13, TrafficSecrets, drive13};
 use super::resume::client::{SessionScope, SessionVersion};
+use super::{PskOutcome, StoredSession};
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
 use crate::hash::{Hmac, Sha256, Sha384};
@@ -461,6 +462,34 @@ impl ClientConfig {
     }
 }
 
+/// The write key lives in the core. The handshake keys already hold
+/// the secret needed to replace it on rejection or after EndOfEarlyData.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EarlyData {
+    None,
+    Offered {
+        suite: CipherSuite,
+        limit: Option<u16>,
+    },
+    Withdrawn,
+    Rejected,
+    Accepted,
+    Ended,
+}
+
+impl EarlyData {
+    fn active(self) -> bool {
+        matches!(self, Self::Offered { .. })
+    }
+}
+
+/// RFC 8446 section 4.1.4 pins the suite even on a cookie-only retry.
+#[derive(Clone, Copy)]
+struct HrrSelection {
+    suite: CipherSuite,
+    group: Option<NamedGroup>,
+}
+
 /// The client handshake progress.
 #[derive(PartialEq, Eq)]
 enum State {
@@ -475,7 +504,7 @@ enum State {
     /// Finished + key install) runs.
     AwaitingCertVerifySignature,
     Connected,
-    Closed,
+    Closed(Closed),
 }
 
 /// State stashed while the client mTLS flight is suspended awaiting an external
@@ -565,10 +594,6 @@ pub struct ClientConnection {
     /// External mTLS signing continuation; `Some` while suspended awaiting the
     /// client `CertificateVerify` signature.
     pending_flight: Option<PendingClientFlight>,
-    /// True once the handshake actually completed (the engine reached
-    /// [`State::Connected`]). Sticky across a later close, and - unlike
-    /// `!is_handshaking()` - never set by a pre-completion failure or alert.
-    handshake_completed: bool,
 
     /// Ephemeral (EC)DHE private keys for the hello's key shares. Dropped
     /// (and zeroized) once the ServerHello's key agreement is done; `None`
@@ -601,23 +626,9 @@ pub struct ClientConnection {
     /// one of these is a protocol violation - the server already had a
     /// usable share - and the client MUST abort with `illegal_parameter`.
     ch1_share_groups: Vec<NamedGroup>,
-    /// Set to `true` after a single HelloRetryRequest has been processed; a
-    /// second one is rejected (RFC 8446 §4.1.4).
-    hrr_processed: bool,
+    hrr: Option<HrrSelection>,
     /// The group of the server's `key_share`, once the ServerHello fixed it.
     negotiated_group: Option<NamedGroup>,
-
-    /// The `key_share` group the server selected in a HelloRetryRequest, if the
-    /// HRR carried one. RFC 8446 §4.1.4: the real ServerHello that follows the
-    /// HRR MUST select this same group; any other group is a protocol
-    /// violation. `None` when no HRR (or an HRR without key_share) was seen.
-    hrr_selected_group: Option<NamedGroup>,
-    /// The cipher suite the server selected in a HelloRetryRequest. RFC 8446
-    /// §4.1.4: the ServerHello that follows MUST carry the same
-    /// `cipher_suite`; re-checking only "was it offered" would let the
-    /// server pick one suite's hash for the HRR transcript and then switch
-    /// suites in SH. `None` when no HRR was seen.
-    hrr_selected_suite: Option<CipherSuite>,
 
     /// What the ServerHello settles, set together: the suite, the key
     /// schedule and both handshake traffic secrets.
@@ -658,25 +669,13 @@ pub struct ClientConnection {
     /// The ALPN protocol the server picked from our advertised list, if any.
     /// Populated from the server's `EncryptedExtensions`.
     alpn_negotiated: Option<Vec<u8>>,
-    /// RFC 8449: the server answered our `record_size_limit` in
-    /// EncryptedExtensions, so the value we advertised is enforced on the
-    /// records the server sends under the application-traffic keys.
-    record_size_limit_negotiated: bool,
 
     /// The PSKs offered in the ClientHello, in identity order: the
     /// resumption ticket of `config.session` first (when one is offered),
     /// then the external PSKs. The server's `selected_identity` indexes
     /// this list; the key schedule is seeded from the selected entry.
     psk_offered: Vec<OfferedPsk>,
-    /// The key-exchange mode of the accepted PSK (RFC 8446 §4.2.9): with a
-    /// `key_share` in the ServerHello `psk_dhe_ke`, without one `psk_ke`.
-    psk_mode: Option<PskKeyExchangeMode>,
-    /// The identity of the accepted external PSK; `None` when the accepted
-    /// PSK was the resumption ticket, or none was accepted.
-    external_psk_identity: Option<Vec<u8>>,
-    /// Set to `true` if the server accepted our PSK offer. Drives the
-    /// resumption-specific code paths after SH.
-    psk_accepted: bool,
+    psk: PskOutcome,
     /// Unix seconds used for the offer and its obfuscated ticket age.
     handshake_start: Option<u64>,
     /// The most recent session built from a NewSessionTicket - ready to be
@@ -686,28 +685,7 @@ pub struct ClientConnection {
     /// NewSessionTicket messages derive their PSK from this.
     rms: Option<Secret>,
 
-    /// True if we offered 0-RTT (`early_data` extension in CH); set when the
-    /// session ticket carried a non-zero `max_early_data_size`. Cleared by
-    /// a HelloRetryRequest, which ends the offer (§4.2.10).
-    early_data_offered: bool,
-    /// Sticky record of `early_data_offered` for reporting: the offer was
-    /// made on CH1 even when an HRR later withdrew it.
-    early_data_was_offered: bool,
-    /// True if the server's EncryptedExtensions confirmed 0-RTT acceptance.
-    early_data_accepted: bool,
-    /// `client_early_traffic_secret`, computed at CH emission. The write
-    /// side is keyed from this for the early-data records and the trailing
-    /// `EndOfEarlyData` message.
-    cets: Option<Secret>,
-    /// The cipher suite the early-data keys were derived under (the stored
-    /// session's suite). RFC 8446 §4.6.1: a server that accepts early data
-    /// must be running that same suite, or our 0-RTT records are keyed
-    /// wrong. `None` when no 0-RTT was offered.
-    early_data_suite: Option<CipherSuite>,
-    /// Cached client-handshake-traffic-secret to install after we send EOED
-    /// (or right at EE time if 0-RTT was rejected). Otherwise we install it
-    /// at SH time.
-    deferred_client_hs_secret: Option<Secret>,
+    early: EarlyData,
     /// mTLS: set when the server sent a `CertificateRequest` between EE and
     /// its `Certificate`. Drives client-cert emission after server Finished.
     cert_request_received: bool,
@@ -879,24 +857,24 @@ impl ClientConnection {
     /// selected that PSK - an external PSK resumes nothing (see
     /// [`external_psk_identity`](Self::external_psk_identity)).
     pub fn psk_accepted(&self) -> bool {
-        self.psk_accepted && self.external_psk_identity.is_none()
+        self.psk.resumed()
     }
 
     /// The key-exchange mode of the PSK the server selected (RFC 8446
     /// §4.2.9); `None` when it selected none.
     pub fn psk_key_exchange_mode(&self) -> Option<PskKeyExchangeMode> {
-        self.psk_mode
+        self.psk.mode()
     }
 
     /// The identity of the external PSK the server selected, if any.
     pub fn external_psk_identity(&self) -> Option<&[u8]> {
-        self.external_psk_identity.as_deref()
+        self.psk.identity()
     }
 
     /// Whether the server accepted our 0-RTT offer (`early_data` extension
     /// in EncryptedExtensions). Always `false` before the handshake.
     pub fn early_data_accepted(&self) -> bool {
-        self.early_data_accepted
+        matches!(self.early, EarlyData::Accepted | EarlyData::Ended)
     }
 
     /// The key-exchange group of the server's `key_share`, once the
@@ -907,17 +885,13 @@ impl ClientConnection {
 
     /// Whether this client offered 0-RTT data in its first ClientHello
     /// (RFC 8446 §4.2.10), accepted or not.
-    // Deliberately not the `early_data_offered` field: that one is live
-    // state a HelloRetryRequest clears; the sticky record is what a caller
-    // asking after the handshake wants.
-    #[allow(clippy::misnamed_getters)]
     pub fn early_data_offered(&self) -> bool {
-        self.early_data_was_offered
+        self.early != EarlyData::None
     }
 
     /// `true` once a HelloRetryRequest has been processed (RFC 8446 §4.1.4).
     pub fn hello_retry_request_seen(&self) -> bool {
-        self.hrr_processed
+        self.hrr.is_some()
     }
 
     /// Number of post-handshake `KeyUpdate` messages received from the server.
@@ -947,7 +921,7 @@ impl ClientConnection {
     /// RFC 8449: `true` when the server echoed `record_size_limit`, so both
     /// sides are bound to the negotiated limits.
     pub fn record_size_limit_negotiated(&self) -> bool {
-        self.record_size_limit_negotiated
+        self.core.record_size_limits().1.is_some()
     }
 
     /// The ALPN protocol the server selected, if any (e.g. `b"h2"`).
@@ -1007,7 +981,7 @@ impl ClientConnection {
         // on the server, the client's Certificate/CertificateVerify) has
         // been verified; exporting then would hand out keying material
         // bound to a handshake that may still fail.
-        if !self.handshake_completed {
+        if !self.is_handshake_complete() {
             return Err(Error::InappropriateState);
         }
         let ems = self
@@ -1203,7 +1177,6 @@ impl ClientConnection {
             server_name: String::from(server_name),
             state: State::WaitServerHello,
             pending_flight: None,
-            handshake_completed: false,
             ec_eph: Some(EcEphemerals { x25519, p256, p384 }),
             mlkem: None,
             mlkem_seeds,
@@ -1217,11 +1190,9 @@ impl ClientConnection {
                 .filter(|g| share_groups.is_empty() || share_groups.contains(g))
                 .filter(|g| SUPPORTED_GROUPS.contains(g))
                 .collect(),
-            hrr_processed: false,
+            hrr: None,
             negotiated_group: None,
 
-            hrr_selected_group: None,
-            hrr_selected_suite: None,
             hs: None,
             exporter_secret: None,
             cert_chain: Vec::new(),
@@ -1233,20 +1204,12 @@ impl ClientConnection {
             peer_signature_scheme: None,
             last_ticket: None,
             alpn_negotiated: None,
-            record_size_limit_negotiated: false,
             psk_offered: Vec::new(),
-            psk_mode: None,
-            external_psk_identity: None,
-            psk_accepted: false,
+            psk: PskOutcome::None,
             handshake_start: now,
             stored_session: None,
             rms: None,
-            early_data_offered: false,
-            early_data_was_offered: false,
-            early_data_accepted: false,
-            cets: None,
-            early_data_suite: None,
-            deferred_client_hs_secret: None,
+            early: EarlyData::None,
             cert_request_received: false,
             cr_signature_algorithms: Vec::new(),
             offer_tls12,
@@ -1293,8 +1256,10 @@ impl ClientConnection {
             if matches!(session.max_early_data_size, Some(n) if n > 0)
                 && effective_suites.contains(&CipherSuite(session.cipher_suite))
             {
-                conn.early_data_offered = true;
-                conn.early_data_was_offered = true;
+                conn.early = EarlyData::Offered {
+                    suite: CipherSuite(session.cipher_suite),
+                    limit: session.early_record_limit,
+                };
             }
         }
         conn.prepare_key_shares(groups, share_groups);
@@ -1310,7 +1275,7 @@ impl ClientConnection {
 
         // Pre-set the transcript alg so the CH update settles the
         // ClientEarlyTrafficSecret derivation below at the right hash.
-        if conn.early_data_offered
+        if conn.early.active()
             && let Some(session) = conn.config.session.as_ref()
         {
             conn.core.transcript.set_alg(session.cipher_suite_hash);
@@ -1327,17 +1292,13 @@ impl ClientConnection {
         // `Hash(ClientHello)`. The cipher suite is the one we offered (a
         // single hash-matched suite is in effective_suites when the session
         // is set).
-        if conn.early_data_offered
-            && let (Some(psk_state), Some(session_suite)) = (
-                conn.psk_offered.first().filter(|p| !p.external),
-                conn.config.session.as_ref().map(|s| s.cipher_suite),
-            )
-            // RFC 8446 §4.6.1: the early-data keys come from the *stored
-            // session's* suite. Deriving them from whatever suite happens to
-            // lead our offer would key the 0-RTT records under a suite the
-            // server may never select.
-            && let Some(suite) = lookup_suite(CipherSuite(session_suite))
-        {
+        if let EarlyData::Offered { suite, .. } = conn.early {
+            let suite = lookup_suite(suite).ok_or(Error::HandshakeFailure)?;
+            let psk_state = conn
+                .psk_offered
+                .first()
+                .filter(|p| !p.external)
+                .ok_or(Error::InappropriateState)?;
             let ks = KeySchedule::with_psk(psk_state.hash, &psk_state.psk);
             let th = conn.core.transcript.current_hash();
             let cets = ks.client_early_traffic_secret(th.as_slice());
@@ -1348,11 +1309,7 @@ impl ClientConnection {
                     cets.as_slice(),
                 );
             }
-            {
-                conn.core.set_write(suite.crypter(&cets));
-            }
-            conn.cets = Some(cets);
-            conn.early_data_suite = Some(suite.suite);
+            conn.core.set_write(suite.crypter(&cets));
         }
         Ok(conn)
     }
@@ -1524,7 +1481,7 @@ impl ClientConnection {
             // return `early_data` in EncryptedExtensions, which this client
             // then rejected as illegal_parameter - aborting a resumption the
             // server had done nothing wrong in.
-            if hrr_transcript.is_none() && self.early_data_offered {
+            if hrr_transcript.is_none() && self.early.active() {
                 extensions.push(ext::early_data_empty());
             }
             // §4.2.11: `obfuscated_ticket_age` is the ticket's age for a
@@ -1616,14 +1573,21 @@ impl ClientConnection {
 
     /// Whether the handshake is still in progress.
     pub fn is_handshaking(&self) -> bool {
-        !matches!(self.state, State::Connected | State::Closed)
+        !matches!(self.state, State::Connected | State::Closed(_))
     }
 
     /// True once the handshake has actually completed (peer authenticated).
     /// Unlike `!is_handshaking()`, this stays `false` when the connection was
     /// closed - by an error or a peer alert - before completion.
     pub fn is_handshake_complete(&self) -> bool {
-        self.handshake_completed
+        matches!(
+            self.state,
+            State::Connected
+                | State::Closed(Closed {
+                    completed: true,
+                    ..
+                })
+        )
     }
 
     /// True once a ServerHello selecting TLS 1.2 has flagged a downgrade (only
@@ -1699,16 +1663,13 @@ impl ClientConnection {
     /// Application protocols that send 0-RTT data should treat it as
     /// idempotent (e.g. GET requests without side effects).
     pub fn write_early_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if !self.early_data_offered {
+        let EarlyData::Offered { limit, .. } = self.early else {
+            return Err(Error::InappropriateState);
+        };
+        if self.state != State::WaitServerHello || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
         }
-        if self.state != State::WaitServerHello
-            || self.cets.is_none()
-            || self.core.sent_close_notify()
-        {
-            return Err(Error::InappropriateState);
-        }
-        self.core.send_early_data(data);
+        self.core.send_early_data(data, limit);
         Ok(())
     }
 
@@ -1727,13 +1688,16 @@ impl ClientConnection {
     /// Queues a `close_notify`.
     pub fn send_close_notify(&mut self) {
         self.core.send_close_notify();
+        if self.core.received_close_notify() {
+            self.close(CloseReason::Graceful);
+        }
     }
 
     /// Queues a fatal alert with `description` and closes the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
         self.core.send_alert(description);
-        self.close();
+        self.close(CloseReason::Failed);
     }
 
     /// Processes all buffered records, advancing the handshake. On a protocol
@@ -1748,8 +1712,13 @@ impl ClientConnection {
     /// [`provide_signature`](Self::provide_signature) would emit
     /// CertificateVerify + Finished, install the application keys and mark
     /// the handshake complete on a connection that had already failed.
-    fn close(&mut self) {
-        self.state = State::Closed;
+    fn close(&mut self, reason: CloseReason) {
+        if !matches!(self.state, State::Closed(_)) {
+            self.state = State::Closed(Closed {
+                reason,
+                completed: self.is_handshake_complete(),
+            });
+        }
         self.pending_flight = None;
     }
 
@@ -1767,7 +1736,7 @@ impl ClientConnection {
             // must not be sending anything yet.
             State::AwaitingCertVerifySignature => Err(Error::UnexpectedMessage),
             State::Connected => self.on_post_handshake(msg_type, body),
-            State::Closed => Err(Error::UnexpectedMessage),
+            State::Closed(_) => Err(Error::UnexpectedMessage),
         }
     }
 
@@ -1814,6 +1783,7 @@ impl ClientConnection {
                         psk,
                         age_add: received.age_add,
                         max_early_data_size: received.max_early_data_size,
+                        early_record_limit: self.core.record_size_limits().0,
                         negotiated_alpn: self.alpn_negotiated.clone(),
                         cipher_suite_hash: suite.hash,
                         cipher_suite: suite.suite.0,
@@ -1897,13 +1867,13 @@ impl ClientConnection {
             // legitimate 1.2 selection. Refuse it here rather than letting
             // the version-spanning front-end hand the connection to the
             // 1.2 engine.
-            if self.hrr_processed {
+            if self.hrr.is_some() {
                 return Err(Error::IllegalParameter);
             }
             // RFC 8446 §4.2.10: "A client that attempts to send 0-RTT data
             // MUST fail a connection if it receives a ServerHello with TLS
             // 1.2 or older."
-            if self.offer_tls12 && !self.early_data_offered {
+            if self.offer_tls12 && !self.early.active() {
                 self.downgrade_to_tls12 = true;
                 return Ok(());
             }
@@ -1944,7 +1914,7 @@ impl ClientConnection {
         // carry the same cipher_suite the HRR selected - the HRR pinned the
         // transcript hash to that suite, so a switch here is a protocol
         // violation even if the new suite was offered.
-        if let Some(hrr_suite) = self.hrr_selected_suite
+        if let Some(hrr_suite) = self.hrr.map(|h| h.suite)
             && sh.cipher_suite != hrr_suite
         {
             return Err(Error::IllegalParameter);
@@ -2008,7 +1978,7 @@ impl ClientConnection {
         // exact group. Pin it - a mismatch is a protocol violation (the
         // server forcing us to a different group than the one it just
         // demanded), and so is doing without one after asking for it.
-        if self.hrr_selected_group.is_some() && ks_ext.is_none() {
+        if self.hrr.and_then(|h| h.group).is_some() && ks_ext.is_none() {
             return Err(Error::IllegalParameter);
         }
 
@@ -2023,7 +1993,7 @@ impl ClientConnection {
                 if !self.offered_groups.contains(&group) {
                     return Err(Error::IllegalParameter);
                 }
-                match self.hrr_selected_group {
+                match self.hrr.and_then(|h| h.group) {
                     Some(hrr_group) => {
                         if group != hrr_group {
                             return Err(Error::IllegalParameter);
@@ -2063,11 +2033,10 @@ impl ClientConnection {
 
         let mut ks = match selected_psk {
             Some(offered) => {
-                self.psk_accepted = true;
-                self.psk_mode = mode;
-                if offered.external {
-                    self.external_psk_identity = Some(offered.identity.clone());
-                }
+                self.psk = PskOutcome::selected(
+                    mode.ok_or(Error::IllegalParameter)?,
+                    offered.external.then(|| offered.identity.clone()),
+                );
                 KeySchedule::with_psk(suite.hash, &offered.psk)
             }
             None => KeySchedule::new(suite.hash),
@@ -2098,10 +2067,9 @@ impl ClientConnection {
         }
 
         {
-            self.core.install_handshake_read(suite.crypter(&shts))?;
-            if self.early_data_offered {
-                self.deferred_client_hs_secret = Some(chts.clone());
-            } else {
+            self.core
+                .install_handshake_read(suite.crypter(&shts), None)?;
+            if !self.early.active() {
                 self.core.set_write(suite.crypter(&chts));
             }
             self.core.emit_ccs(); // middlebox compatibility
@@ -2124,7 +2092,7 @@ impl ClientConnection {
     fn on_hello_retry_request(&mut self, hrr: &ServerHello, raw: &[u8]) -> Result<(), Error> {
         // Only one HRR per handshake (RFC §4.1.4: the client MUST abort with
         // unexpected_message if a second one arrives).
-        if self.hrr_processed {
+        if self.hrr.is_some() {
             return Err(Error::UnexpectedMessage);
         }
 
@@ -2234,12 +2202,9 @@ impl ClientConnection {
         // handshake keys must install at ServerHello like a non-0-RTT
         // handshake (no EndOfEarlyData is ever sent, §4.5). Any early-data
         // records already on the wire are skipped by the server.
-        if self.early_data_offered {
-            self.early_data_offered = false;
-            self.cets = None;
-            {
-                self.core.clear_write();
-            }
+        if self.early.active() {
+            self.early = EarlyData::Withdrawn;
+            self.core.clear_write();
         }
 
         // Build CH2: same client_random, same offered_suites/groups, narrow
@@ -2274,14 +2239,10 @@ impl ClientConnection {
             Some(self.core.transcript.buffered_bytes()),
         )?;
         self.core.emit_handshake(&ch2_wire);
-        self.hrr_processed = true;
-        // Remember the HRR-selected group so the real ServerHello's key_share
-        // can be pinned to it (RFC 8446 §4.1.4). `None` when the HRR carried
-        // only a cookie and no key_share.
-        self.hrr_selected_group = selected_group;
-        // Pin the HRR-selected cipher suite too: §4.1.4 requires the
-        // subsequent ServerHello to carry the same suite.
-        self.hrr_selected_suite = Some(hrr.cipher_suite);
+        self.hrr = Some(HrrSelection {
+            suite: hrr.cipher_suite,
+            group: selected_group,
+        });
         // Stay in WaitServerHello for the real ServerHello.
         Ok(())
     }
@@ -2525,17 +2486,20 @@ impl ClientConnection {
                 } else if ty == crate::tls::codec::ExtensionType::RECORD_SIZE_LIMIT.0 {
                     let limit = ext::parse_record_size_limit(ext_body)?;
                     self.core.set_peer_record_size_limit(limit);
-                    self.record_size_limit_negotiated = true;
+                    self.core.confirm_record_limit(
+                        self.config
+                            .record_size_limit
+                            .ok_or(Error::UnsupportedExtension)?,
+                    )?;
                 } else if ty == crate::tls::codec::ExtensionType::EARLY_DATA.0 {
                     // In EE, early_data is empty and signals acceptance of
                     // the client's 0-RTT offer.
                     if !ext_body.is_empty() {
                         return Err(Error::IllegalParameter);
                     }
-                    if !self.early_data_offered {
-                        // Server cannot accept what we didn't offer.
+                    let EarlyData::Offered { suite, .. } = self.early else {
                         return Err(Error::IllegalParameter);
-                    }
+                    };
                     // RFC 8446 §4.2.10: early data is only meaningful under
                     // the PSK it was offered with. A server that did not
                     // select our `pre_shared_key` in ServerHello but still
@@ -2546,14 +2510,14 @@ impl ClientConnection {
                     // Early data is keyed under the FIRST offered identity,
                     // the resumption ticket; a server that selected an
                     // external PSK instead cannot have read it either.
-                    if !self.psk_accepted || self.external_psk_identity.is_some() {
+                    if !self.psk.resumed() {
                         return Err(Error::IllegalParameter);
                     }
                     // RFC 8446 §4.6.1: our 0-RTT records were protected
                     // under the stored session's cipher suite. A server
                     // that accepts them while negotiating a different
                     // (even hash-compatible) suite cannot have read them.
-                    if self.suite().map(|s| s.suite) != self.early_data_suite {
+                    if self.suite().map(|s| s.suite) != Some(suite) {
                         return Err(Error::IllegalParameter);
                     }
                     early_data_in_ee = true;
@@ -2606,24 +2570,21 @@ impl ClientConnection {
         //     the server's Finished (because the server's Finished MAC is
         //     over CH..SH..EE, which does NOT include EOED yet). Then emit
         //     EOED under the early key and install the handshake write key.
-        if self.early_data_offered {
-            let suite = self.handshake_keys()?.suite;
+        if self.early.active() {
             if early_data_in_ee {
-                self.early_data_accepted = true;
-                // Defer EOED + handshake-key install until on_finished.
+                self.early = EarlyData::Accepted;
             } else {
-                let chts = self
-                    .deferred_client_hs_secret
-                    .take()
-                    .ok_or(Error::InappropriateState)?;
-                self.core.set_write(suite.crypter(&chts));
+                let hs = self.handshake_keys()?;
+                let write = hs.suite.crypter(&hs.client_secret);
+                self.core.set_write(write);
+                self.early = EarlyData::Rejected;
             }
         }
 
         // Under PSK resumption (RFC 8446 §4.6.1) the server skips
         // Certificate / CertificateVerify and the client jumps straight to
         // expecting Finished.
-        self.state = if self.psk_accepted {
+        self.state = if self.psk.mode().is_some() {
             State::WaitFinished
         } else {
             State::WaitCertificate
@@ -2909,15 +2870,11 @@ impl ClientConnection {
         }
         self.exporter_secret = Some(ems);
 
-        if self.early_data_accepted {
-            let mut eoed = alloc::vec![hs_type::END_OF_EARLY_DATA];
-            eoed.extend_from_slice(&[0u8, 0, 0]); // u24 length = 0
-            self.core.emit_handshake(&eoed);
-            let chts = self
-                .deferred_client_hs_secret
-                .take()
-                .ok_or(Error::InappropriateState)?;
-            self.core.set_write(suite.crypter(&chts));
+        if self.early == EarlyData::Accepted {
+            self.core
+                .emit_handshake(&[hs_type::END_OF_EARLY_DATA, 0, 0, 0]);
+            self.core.set_write(suite.crypter(&hs.client_secret));
+            self.early = EarlyData::Ended;
         }
 
         // mTLS: if the server sent CertificateRequest, emit Certificate +
@@ -2988,15 +2945,8 @@ impl ClientConnection {
         // the handshake may count as complete.
         self.core.check_write_error()?;
 
-        // The application epoch: the server is authenticated, so its
-        // plaintext reaches the application from here on, and RFC 8449 §4
-        // has our advertised limit bind its records from the
-        // application-traffic keys onward. Both directions' secrets stay
-        // with the core for KeyUpdate.
-        let inbound_limit = self
-            .config
-            .record_size_limit
-            .filter(|_| self.record_size_limit_negotiated);
+        // Carry the handshake's negotiated inbound limit across the key change.
+        let inbound_limit = self.core.record_size_limits().1;
         self.core.set_write(suite.crypter(&cats));
         let read = suite.crypter(&sats);
         self.core.install_application(
@@ -3010,7 +2960,6 @@ impl ClientConnection {
         // the connection.
         self.core.transcript.seal();
         self.state = State::Connected;
-        self.handshake_completed = true;
         Ok(())
     }
 
@@ -3148,11 +3097,11 @@ impl Engine13 for ClientConnection {
     }
 
     fn handshake_completed(&self) -> bool {
-        self.handshake_completed
+        self.is_handshake_complete()
     }
 
-    fn close(&mut self) {
-        ClientConnection::close(self);
+    fn close(&mut self, reason: CloseReason) {
+        ClientConnection::close(self, reason);
     }
 
     /// The ServerHello selected TLS 1.2: the rest of the server's flight
@@ -3507,6 +3456,7 @@ mod tests {
             psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
             age_add: 0,
             max_early_data_size: Some(1024),
+            early_record_limit: None,
             negotiated_alpn: None,
             cipher_suite_hash: HashAlg::Sha256,
             cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,
@@ -3514,11 +3464,11 @@ mod tests {
         let config = ClientConfig::new(RootCertStore::new()).with_session(session);
         let mut client = ClientConnection::new(config, "h", &mut rng).unwrap();
         assert!(
-            client.early_data_offered,
+            client.early_data_offered(),
             "the session must trigger a 0-RTT offer"
         );
         // No ServerHello was processed: the PSK was not selected.
-        assert!(!client.psk_accepted);
+        assert!(client.psk.mode().is_none());
 
         // EE = extensions_len(2) || early_data(type 0x002a, empty body).
         let mut exts = alloc::vec::Vec::new();
@@ -3558,6 +3508,7 @@ mod tests {
                 psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
                 age_add: 0,
                 max_early_data_size: Some(1024),
+                early_record_limit: None,
                 negotiated_alpn: None,
                 cipher_suite_hash: HashAlg::Sha256,
                 cipher_suite: suite,
@@ -3569,7 +3520,7 @@ mod tests {
             let out = client.write_tls();
             let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
             let ch = ClientHello::decode(&msg[4..]).unwrap();
-            (client.early_data_offered, ch)
+            (client.early_data_offered(), ch)
         };
         let has = |ch: &ClientHello, ty: ExtensionType| ext::find(&ch.extensions, ty).is_some();
 
@@ -4123,14 +4074,19 @@ mod tests {
             assert!(client.pending_signature().is_some());
             client
         };
-        let check_dead = |client: &mut ClientConnection| {
+        let check_dead = |client: &mut ClientConnection, expected| {
             assert!(client.pending_signature().is_none());
             assert!(matches!(
                 client.provide_signature(&[0x33; 64]),
                 Err(Error::InappropriateState)
             ));
             assert!(!client.is_handshake_complete());
-            assert!(client.state == State::Closed);
+            assert!(matches!(
+                client.state,
+                State::Closed(Closed {
+                    completed: false, reason
+                }) if reason == expected
+            ));
             assert!(client.send_application_data(b"x").is_err());
         };
 
@@ -4142,7 +4098,10 @@ mod tests {
             Err(Error::AlertReceived(AlertDescription::HandshakeFailure))
         ));
         let _ = client.write_tls();
-        check_dead(&mut client);
+        check_dead(
+            &mut client,
+            CloseReason::PeerAlert(AlertDescription::HandshakeFailure),
+        );
         assert!(client.write_tls().is_empty(), "nothing may be emitted");
 
         // Pre-completion close_notify.
@@ -4150,7 +4109,10 @@ mod tests {
         client.read_tls(&[21, 3, 3, 0, 2, 1, 0]);
         assert!(client.process_new_packets().is_err());
         let _ = client.write_tls();
-        check_dead(&mut client);
+        check_dead(
+            &mut client,
+            CloseReason::PeerAlert(AlertDescription::CloseNotify),
+        );
 
         // A local protocol error (`fail()`): the peer sends a handshake
         // message while our flight is suspended.
@@ -4161,7 +4123,7 @@ mod tests {
             Err(Error::UnexpectedMessage)
         ));
         let _ = client.write_tls(); // the fatal alert
-        check_dead(&mut client);
+        check_dead(&mut client, CloseReason::Failed);
         assert!(client.write_tls().is_empty(), "nothing may be emitted");
 
         // Control: while genuinely suspended, the signature is accepted.
@@ -4304,6 +4266,7 @@ mod tests {
                 psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
                 age_add: 0,
                 max_early_data_size: None,
+                early_record_limit: None,
                 negotiated_alpn: None,
                 cipher_suite_hash: HashAlg::Sha256,
                 cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,

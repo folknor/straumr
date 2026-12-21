@@ -206,6 +206,35 @@ fn round_trip_every_suite() {
     }
 }
 
+#[test]
+fn external_psk_and_retry_survive_handover() {
+    use crate::tls::{ExternalPsk, NamedGroup, PskKeyExchangeMode};
+    let (sb, der) = server();
+    let psk = ExternalPsk::new(b"device".to_vec(), vec![7; 32]).unwrap();
+    let server_cfg = sb
+        .versions(V13, V13)
+        .key_exchange_groups(&[NamedGroup::Secp256r1])
+        .external_psk(psk.clone())
+        .build()
+        .unwrap();
+    let client_cfg = client(V13, 0x1301, &der)
+        .key_shares(&[NamedGroup::X25519])
+        .external_psk(psk)
+        .build()
+        .unwrap();
+    let (mut c, s) = connect(&client_cfg, &server_cfg);
+    let mut s = hand_over(s, &server_cfg);
+    assert!(s.hello_retry_request_used());
+    assert_eq!(s.negotiated_group(), Some(NamedGroup::Secp256r1));
+    assert_eq!(s.external_psk_identity(), Some(b"device".as_slice()));
+    assert_eq!(
+        s.psk_key_exchange_mode(),
+        Some(PskKeyExchangeMode::PskDheKe)
+    );
+    assert!(!s.resumed());
+    assert_eq!(echo(&mut c, &mut s, b"after retry"), b"after retry");
+}
+
 /// TLS 1.3: KeyUpdates in both directions before the export are carried
 /// (current-generation secrets, not `*_traffic_secret_0`), and both sides
 /// can keep rotating afterwards.
@@ -434,6 +463,15 @@ fn import_rejects_bad_blobs() {
         let mut v = good.clone();
         v.extend_from_slice(&[3, 0, 0, 0, 2, 0x13, 0x01]);
         assert_eq!(import(&v), Some(Error::Decode));
+
+        // A PSK mode or identity cannot appear on a non-PSK handshake.
+        if version == V13 {
+            for tag in [37, 38] {
+                let mut v = good.clone();
+                v.extend_from_slice(&[tag, 0, 0, 0, 1, 1]);
+                assert_eq!(import(&v), Some(Error::Decode));
+            }
+        }
 
         // Flipping any single byte past the header never panics; most flips
         // are refused, and one that is accepted (e.g. inside a secret or a

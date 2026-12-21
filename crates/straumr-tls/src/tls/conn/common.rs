@@ -187,7 +187,7 @@ impl RecordBuffers {
 /// authenticated), whether it is replayable 0-RTT to quarantine, the RFC 8446
 /// §4.2.10 budget for skipping rejected early data, and the RFC 8449 limit we
 /// enforce on inbound records. The engines move it forward with the
-/// `ConnectionCore` transitions; none of these rules has a setter of its own.
+/// `ConnectionCore` transitions as the handshake selects keys and limits.
 enum ReadEpoch {
     /// A server before the first ClientHello: plaintext, and a
     /// `change_cipher_spec` "before the first ClientHello message" is an
@@ -202,11 +202,13 @@ enum ReadEpoch {
     /// The server accepted 0-RTT: records open under
     /// `client_early_traffic_secret`, their plaintext is quarantined from
     /// the 1-RTT stream and debited from `remaining` (`max_early_data_size`).
-    /// `next` is the client handshake key, which `EndOfEarlyData` installs.
+    /// `inbound_limit` belongs to the ticket. `EndOfEarlyData` installs
+    /// both the staged client handshake key and its new limit from `next`.
     EarlyData {
         crypter: RecordCrypter,
         remaining: u32,
-        next: Option<Box<RecordCrypter>>,
+        inbound_limit: Option<u16>,
+        next: Option<Box<(RecordCrypter, Option<u16>)>>,
     },
     /// The peer's handshake traffic key. Application data is refused: the
     /// peer is not authenticated. `peer_finished` is set once its Finished
@@ -215,6 +217,10 @@ enum ReadEpoch {
         crypter: RecordCrypter,
         skip: Option<usize>,
         peer_finished: bool,
+        inbound_limit: Option<u16>,
+        // The client learns the result only inside EncryptedExtensions.
+        // Cover every record used to reassemble it, including padding.
+        largest: usize,
     },
     /// The peer's application traffic key, stepped by each `KeyUpdate`.
     /// `inbound_limit` is the `record_size_limit` we advertised and the peer
@@ -227,6 +233,27 @@ enum ReadEpoch {
 }
 
 impl ReadEpoch {
+    fn check_record_size(&mut self, len: usize) -> Result<(), Error> {
+        let limit = match self {
+            Self::Handshake {
+                largest,
+                inbound_limit,
+                ..
+            } => {
+                *largest = (*largest).max(len);
+                *inbound_limit
+            }
+            Self::EarlyData { inbound_limit, .. } | Self::Application { inbound_limit, .. } => {
+                *inbound_limit
+            }
+            Self::AwaitingHello | Self::Plaintext { .. } => return Err(Error::InappropriateState),
+        };
+        if limit.is_some_and(|limit| len > usize::from(limit)) {
+            return Err(Error::RecordOverflow);
+        }
+        Ok(())
+    }
+
     fn crypter(&self) -> Option<&RecordCrypter> {
         match self {
             ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. } => None,
@@ -451,11 +478,13 @@ impl ConnectionCore {
         Some((self.read.crypter()?.seq(), self.write.as_ref()?.seq()))
     }
 
-    /// `(peer_record_size_limit, inbound_record_size_limit)` - the RFC 8449
-    /// limits in force on what we send and on what we accept.
+    /// The current handshake's RFC 8449 limits (peer, local). While
+    /// reading 0-RTT the local limit belongs to the staged handshake key.
     pub(crate) fn record_size_limits(&self) -> (Option<u16>, Option<u16>) {
-        let inbound = match self.read {
-            ReadEpoch::Application { inbound_limit, .. } => inbound_limit,
+        let inbound = match &self.read {
+            ReadEpoch::EarlyData { next, .. } => next.as_ref().and_then(|key| key.1),
+            ReadEpoch::Handshake { inbound_limit, .. }
+            | ReadEpoch::Application { inbound_limit, .. } => *inbound_limit,
             _ => None,
         };
         (self.peer_record_size_limit, inbound)
@@ -494,6 +523,7 @@ impl ConnectionCore {
         &mut self,
         crypter: RecordCrypter,
         max_early_data_size: u32,
+        inbound_limit: Option<u16>,
     ) -> Result<(), Error> {
         self.require_handshake_boundary()?;
         if !matches!(self.read, ReadEpoch::Plaintext { .. }) {
@@ -502,6 +532,7 @@ impl ConnectionCore {
         self.read = ReadEpoch::EarlyData {
             crypter,
             remaining: max_early_data_size,
+            inbound_limit,
             next: None,
         };
         Ok(())
@@ -515,12 +546,16 @@ impl ConnectionCore {
     /// implementation that receives a key change with an unfinished (or
     /// unconsumed) handshake fragment MUST abort with `unexpected_message`.
     /// See [`Self::require_handshake_boundary`].
-    pub(crate) fn install_handshake_read(&mut self, crypter: RecordCrypter) -> Result<(), Error> {
+    pub(crate) fn install_handshake_read(
+        &mut self,
+        crypter: RecordCrypter,
+        inbound_limit: Option<u16>,
+    ) -> Result<(), Error> {
         match &mut self.read {
             ReadEpoch::EarlyData {
                 next: next @ None, ..
             } => {
-                *next = Some(Box::new(crypter));
+                *next = Some(Box::new((crypter, inbound_limit)));
                 Ok(())
             }
             ReadEpoch::Plaintext { skip } => {
@@ -530,11 +565,31 @@ impl ConnectionCore {
                     crypter,
                     skip,
                     peer_finished: false,
+                    largest: 0,
+                    inbound_limit,
                 };
                 Ok(())
             }
             _ => Err(Error::InappropriateState),
         }
+    }
+
+    /// The server echoed our offer. RFC 8449 section 4 applies to the
+    /// complete protected flight, even records preceding this decision.
+    pub(super) fn confirm_record_limit(&mut self, limit: u16) -> Result<(), Error> {
+        let ReadEpoch::Handshake {
+            largest,
+            inbound_limit,
+            ..
+        } = &mut self.read
+        else {
+            return Err(Error::InappropriateState);
+        };
+        if *largest > usize::from(limit) {
+            return Err(Error::RecordOverflow);
+        }
+        *inbound_limit = Some(limit);
+        Ok(())
     }
 
     /// Whether the peer's records open under the 0-RTT key, so the next
@@ -558,8 +613,11 @@ impl ConnectionCore {
         else {
             unreachable!("checked above");
         };
+        let (crypter, inbound_limit) = *crypter;
         self.read = ReadEpoch::Handshake {
-            crypter: *crypter,
+            crypter,
+            largest: 0,
+            inbound_limit,
             skip: None,
             peer_finished: false,
         };
@@ -748,8 +806,10 @@ impl ConnectionCore {
 
     /// Sends 0-RTT application data under the early write key. Data longer
     /// than one record's plaintext cap spans several records.
-    pub(crate) fn send_early_data(&mut self, data: &[u8]) {
-        self.emit_record(ContentType::ApplicationData, data);
+    pub(crate) fn send_early_data(&mut self, data: &[u8], ticket_limit: Option<u16>) {
+        for fragment in fragments(data, Self::protected_cap(ticket_limit)) {
+            self.emit_one_record(ContentType::ApplicationData, fragment);
+        }
     }
 
     /// Sends application data under the application write key, one record
@@ -913,8 +973,12 @@ impl ConnectionCore {
     /// above the protocol maximum is clamped. The parser rejects limits
     /// below 64, so the cap is never zero.
     fn outbound_fragment_cap(&self) -> usize {
-        match (&self.write, self.peer_record_size_limit) {
-            (Some(_), Some(limit)) => usize::from(limit)
+        Self::protected_cap(self.peer_record_size_limit.filter(|_| self.write.is_some()))
+    }
+
+    fn protected_cap(limit: Option<u16>) -> usize {
+        match limit {
+            Some(limit) => usize::from(limit)
                 .saturating_sub(1)
                 .clamp(1, MAX_PLAINTEXT_FRAGMENT),
             _ => MAX_PLAINTEXT_FRAGMENT,
@@ -1170,14 +1234,8 @@ impl ConnectionCore {
                         // minus the AEAD tag. Receipt of a larger record
                         // "MUST be treated as a fatal error" with
                         // `record_overflow`.
-                        if let ReadEpoch::Application {
-                            inbound_limit: Some(limit),
-                            ..
-                        } = self.read
-                            && fragment.len().saturating_sub(AEAD_TAG_LEN) > usize::from(limit)
-                        {
-                            return Err(Error::RecordOverflow);
-                        }
+                        self.read
+                            .check_record_size(fragment.len().saturating_sub(AEAD_TAG_LEN))?;
                         if let Some(msg) = self.dispatch_inner(inner_ct, &fragment[..end])? {
                             return Ok(Some(msg));
                         }
@@ -1315,6 +1373,21 @@ impl ConnectionCore {
     }
 }
 
+/// Only a terminal state needs to remember whether authentication
+/// succeeded before the connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Closed {
+    pub(super) reason: CloseReason,
+    pub(super) completed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseReason {
+    Graceful,
+    Failed,
+    PeerAlert(AlertDescription),
+}
+
 /// What [`drive13`] needs from a TLS 1.3 engine: its core and its handshake
 /// state machine. Everything else - the record loop, the close and failure
 /// policy, `KeyUpdate` - is the same for both roles and lives here.
@@ -1326,7 +1399,7 @@ pub(super) trait Engine13 {
     fn handshake_completed(&self) -> bool;
     /// Parks the engine in its closed state for good, dropping any
     /// suspended flight.
-    fn close(&mut self);
+    fn close(&mut self, reason: CloseReason);
     /// Stop draining after the message just handled: the client's
     /// ServerHello selected TLS 1.2 and the rest of the flight belongs to a
     /// TLS 1.2 engine.
@@ -1338,7 +1411,7 @@ pub(super) trait Engine13 {
 /// Queues the fatal alert for `error` and closes the engine.
 fn fail13<E: Engine13>(engine: &mut E, error: &Error) {
     engine.core().send_alert(error.alert());
-    engine.close();
+    engine.close(CloseReason::Failed);
 }
 
 /// Processes every buffered record, advancing the handshake. On a protocol
@@ -1360,7 +1433,7 @@ pub(super) fn drive13<E: Engine13>(engine: &mut E) -> Result<(), Error> {
                 // message would call for can never be sent and the handshake
                 // can never complete.
                 if engine.core().sent_close_notify() && !engine.handshake_completed() {
-                    engine.close();
+                    engine.close(CloseReason::Failed);
                     return Err(Error::InappropriateState);
                 }
                 if let Err(e) = engine.handle_handshake(&msg) {
@@ -1394,9 +1467,17 @@ pub(super) fn drive13<E: Engine13>(engine: &mut E) -> Result<(), Error> {
         let completed = engine.handshake_completed();
         match engine.core().receive_alert(alert, completed) {
             Ok(false) => {}
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                if engine.core().sent_close_notify() {
+                    engine.close(CloseReason::Graceful);
+                }
+                return Ok(());
+            }
             Err(error) => {
-                engine.close();
+                engine.close(match error {
+                    Error::AlertReceived(description) => CloseReason::PeerAlert(description),
+                    _ => CloseReason::Failed,
+                });
                 return Err(error);
             }
         }
@@ -1535,7 +1616,8 @@ pub(crate) fn check_raw_public_key(
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)
 /// (when one is installed) on the peer's X.509 `chain`; a rejection becomes
 /// [`Error::CertificateRejected`], which the engines answer with the alert
-/// the verifier chose. `verified` says whether the built-in chain
+/// the verifier chose unless it is a closure code (see `Error::alert`).
+/// `verified` says whether the built-in chain
 /// verification ran (and passed) before this call. `verification_time` is
 /// the time the engine resolved with `pki::verification_time`.
 pub(crate) fn run_certificate_verifier(
@@ -1572,7 +1654,7 @@ mod tests {
     /// A client core whose read side is the handshake key under `secret`.
     fn handshake_reader(secret: &Secret) -> ConnectionCore {
         let mut core = ConnectionCore::new_client();
-        core.install_handshake_read(crypter(secret)).unwrap();
+        core.install_handshake_read(crypter(secret), None).unwrap();
         core
     }
 
@@ -1602,7 +1684,7 @@ mod tests {
             Ok(Some(Incoming::Handshake(_)))
         ));
         let secret = Secret::new(&[7; 32]);
-        core.install_handshake_read(crypter(&secret)).unwrap();
+        core.install_handshake_read(crypter(&secret), None).unwrap();
         let mut wire = crypter(&secret)
             .encrypt(ContentType::ApplicationData, b"test")
             .unwrap();
@@ -1795,12 +1877,12 @@ mod tests {
         c.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key() - 1);
         core.set_write(c);
 
-        core.send_early_data(b"last one through");
+        core.send_early_data(b"last one through", None);
         assert!(core.check_write_error().is_ok());
         let queued = core.write_tls().len();
         assert!(queued > 0, "the first record must reach the wire");
 
-        core.send_early_data(b"this one cannot be protected");
+        core.send_early_data(b"this one cannot be protected", None);
         assert!(
             matches!(core.check_write_error(), Err(Error::TooManyRecords)),
             "a dropped record must surface, not be swallowed"
@@ -1836,7 +1918,8 @@ mod tests {
         let mut core = ConnectionCore::new_server();
         core.hello_received();
         core.skip_rejected_early_data(64 * 1024);
-        core.install_handshake_read(crypter(&real_secret)).unwrap();
+        core.install_handshake_read(crypter(&real_secret), None)
+            .unwrap();
 
         // Three records the reader cannot decrypt (the "early data"), then a
         // genuine handshake record at read sequence number 0.
@@ -1883,7 +1966,7 @@ mod tests {
         let mut core = ConnectionCore::new_server();
         core.hello_received();
         core.skip_rejected_early_data(64);
-        core.install_handshake_read(crypter(&Secret::new(&[0x11u8; 32])))
+        core.install_handshake_read(crypter(&Secret::new(&[0x11u8; 32])), None)
             .unwrap();
         let mut stale = crypter(&Secret::new(&[0x22u8; 32]));
         let mut wire = Vec::new();
@@ -1928,7 +2011,7 @@ mod tests {
         let mut peer = crypter(&secret);
         let mut core = ConnectionCore::new_server();
         core.hello_received();
-        core.accept_early_data(crypter(&secret), 10).unwrap();
+        core.accept_early_data(crypter(&secret), 10, None).unwrap();
         core.read_tls(
             &peer
                 .encrypt(ContentType::ApplicationData, b"0123456")

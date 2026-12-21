@@ -37,6 +37,48 @@ pub(crate) use server12::ServerConnection12;
 use crate::tls::codec::CipherSuite;
 use alloc::vec::Vec;
 
+use crate::tls::psk::PskKeyExchangeMode;
+
+/// The selected identity and exchange mode always travel together.
+#[derive(Clone)]
+pub(crate) enum PskOutcome {
+    None,
+    Resumed {
+        mode: PskKeyExchangeMode,
+    },
+    External {
+        identity: Vec<u8>,
+        mode: PskKeyExchangeMode,
+    },
+}
+
+impl PskOutcome {
+    pub(crate) fn selected(mode: PskKeyExchangeMode, identity: Option<Vec<u8>>) -> Self {
+        match identity {
+            Some(identity) => Self::External { identity, mode },
+            None => Self::Resumed { mode },
+        }
+    }
+
+    pub(crate) fn mode(&self) -> Option<PskKeyExchangeMode> {
+        match self {
+            Self::None => None,
+            Self::Resumed { mode } | Self::External { mode, .. } => Some(*mode),
+        }
+    }
+
+    pub(crate) fn identity(&self) -> Option<&[u8]> {
+        match self {
+            Self::External { identity, .. } => Some(identity),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resumed(&self) -> bool {
+        matches!(self, Self::Resumed { .. })
+    }
+}
+
 /// Applies an optional client cipher-suite restriction to an engine's
 /// `supported` set (in that engine's preference order).
 ///
@@ -1769,6 +1811,62 @@ mod loopback_tests {
         (client, server)
     }
 
+    #[test]
+    fn both_roles_enforce_record_limits_under_handshake_keys() {
+        use crate::tls::{
+            ContentType, Error,
+            codec::read_record,
+            crypto::{Secret, lookup_suite},
+        };
+        // EE echoing record_size_limit = 64, followed by an incomplete
+        // Certificate. Check both a coalesced EE and a later record.
+        let ee = [8, 0, 0, 8, 0, 6, 0, 28, 0, 2, 0, 64];
+        for coalesced in [false, true] {
+            let (cfg, _) = rsa_server();
+            let mut crng = HmacDrbg::<Sha256>::new(b"limit-client", b"nonce", &[]);
+            let srng = HmacDrbg::<Sha256>::new(b"limit-server", b"nonce", &[]);
+            let mut client = ClientConnection::new(
+                client_config(RootCertStore::new()).with_record_size_limit(64),
+                "loopback.example",
+                &mut crng,
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(cfg.with_record_size_limit(64), srng);
+            server.read_tls(&client.write_tls());
+            server.process_new_packets().unwrap();
+            let flight = server.write_tls();
+            let hello = read_record(&flight).unwrap().unwrap();
+            client.read_tls(&flight[..hello.len]);
+            client.process_new_packets().unwrap();
+            let suite =
+                lookup_suite(CipherSuite(client.negotiated_cipher_suite().unwrap())).unwrap();
+            let mut sw = suite.crypter(&Secret::new(
+                &client.server_handshake_traffic_secret().unwrap(),
+            ));
+            let mut cw = suite.crypter(&Secret::new(
+                &client.client_handshake_traffic_secret().unwrap(),
+            ));
+            let mut fragment = Vec::new();
+            if coalesced {
+                fragment.extend_from_slice(&ee);
+            } else {
+                client.read_tls(&sw.encrypt(ContentType::Handshake, &ee).unwrap());
+                client.process_new_packets().unwrap();
+                assert!(client.record_size_limit_negotiated());
+            }
+            fragment.extend_from_slice(&[11, 0, 1, 0]);
+            fragment.resize(64, 0);
+            client.read_tls(&sw.encrypt(ContentType::Handshake, &fragment).unwrap());
+            assert_eq!(client.process_new_packets(), Err(Error::RecordOverflow));
+
+            let mut partial_cert = [0; 64];
+            partial_cert[..4].copy_from_slice(&[11, 0, 1, 0]);
+            server.read_tls(&cw.encrypt(ContentType::Handshake, &partial_cert).unwrap());
+            assert_eq!(server.process_new_packets(), Err(Error::RecordOverflow));
+            assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
+        }
+    }
+
     /// RFC 8449 §4: the client advertised `record_size_limit = 256`, so a
     /// server record whose TLSInnerPlaintext (content + type byte) exceeds
     /// 256 bytes MUST be rejected with `record_overflow`. 255 bytes of
@@ -1819,6 +1917,7 @@ mod loopback_tests {
     #[test]
     fn record_size_limit_not_enforced_unless_negotiated() {
         let (mut client, mut server) = rsl_loopback(Some(256), None, b"rsl-rx-unneg");
+        assert!(!server.record_size_limit_negotiated() && !client.record_size_limit_negotiated());
         let big = alloc::vec![0x33u8; 4000];
         server.emit_unfragmented_application_data_for_test(&big);
         client.read_tls(&server.write_tls());
@@ -2273,10 +2372,25 @@ mod loopback_tests {
     // `now()` is 0, no ticket is issued and the age check never runs.
     #[test]
     fn zero_rtt_echo() {
+        zero_rtt_with_limits(None, None, false);
+    }
+
+    #[test]
+    fn early_records_follow_the_issuing_handshake_limit() {
+        zero_rtt_with_limits(Some(128), Some(64), false);
+        zero_rtt_with_limits(Some(64), Some(128), false);
+        zero_rtt_with_limits(Some(64), Some(128), true);
+    }
+
+    fn zero_rtt_with_limits(original: Option<u16>, current: Option<u16>, oversized: bool) {
         let (server_config, cert_der) = rsa_server();
         let server_config = server_config
             .with_ticket_key([0x33u8; 32])
             .with_max_early_data(16384);
+        let server_config = match original {
+            Some(limit) => server_config.with_record_size_limit(limit),
+            None => server_config,
+        };
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
 
@@ -2284,7 +2398,7 @@ mod loopback_tests {
         let mut crng = HmacDrbg::<Sha256>::new(b"0rtt-client-1", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"0rtt-server-1", b"nonce", &[]);
         let mut client = ClientConnection::new_with_offer(
-            client_config(roots),
+            client_config(roots).with_record_size_limit(256),
             "loopback.example",
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
@@ -2309,19 +2423,27 @@ mod loopback_tests {
         assert!(!client.is_handshaking() && !server.is_handshaking());
         let session = client.take_session().expect("ticket");
         assert_eq!(session.max_early_data_size, Some(16384));
+        assert_eq!(session.early_record_limit, original);
 
         // Phase 2: send 0-RTT data right after CH.
         let (server_config2, cert_der2) = rsa_server();
         let server_config2 = server_config2
             .with_ticket_key([0x33u8; 32])
             .with_max_early_data(16384);
+        let server_config2 = match current {
+            Some(limit) => server_config2.with_record_size_limit(limit),
+            None => server_config2,
+        };
         let mut roots2 = RootCertStore::new();
         roots2.add_der(cert_der2).unwrap();
 
-        let mut crng2 = HmacDrbg::<Sha256>::new(b"0rtt-client-2", b"nonce", &[]);
+        // Each case needs a different binder in the shared replay window.
+        let mut crng2 = HmacDrbg::<Sha256>::new(b"0rtt-client-2", b"nonce", &[u8::from(oversized)]);
         let srng2 = HmacDrbg::<Sha256>::new(b"0rtt-server-2", b"nonce", &[]);
         let mut client2 = ClientConnection::new_with_offer(
-            client_config(roots2).with_session(session),
+            client_config(roots2)
+                .with_record_size_limit(256)
+                .with_session(session),
             "loopback.example",
             &mut crng2,
             &[CipherSuite::AES_128_GCM_SHA256],
@@ -2330,7 +2452,18 @@ mod loopback_tests {
         let mut server2 = ServerConnection::new(server_config2, srng2);
 
         // Write early data immediately.
-        client2.write_early_data(b"hello-0rtt").unwrap();
+        let data = [0x42; 100];
+        if oversized {
+            client2.emit_unfragmented_application_data_for_test(&data);
+            server2.read_tls(&client2.write_tls());
+            assert_eq!(
+                server2.process_new_packets(),
+                Err(crate::tls::Error::RecordOverflow)
+            );
+            assert!(server2.take_early_data().is_empty());
+            return;
+        }
+        client2.write_early_data(&data).unwrap();
 
         // Drive the handshake.
         for _ in 0..16 {
@@ -2350,6 +2483,7 @@ mod loopback_tests {
         }
         assert!(!client2.is_handshaking() && !server2.is_handshaking());
         assert!(server2.early_data_accepted(), "server accepted 0-RTT");
+        assert_eq!(server2.record_size_limit_negotiated(), current.is_some());
         assert!(client2.early_data_accepted(), "client saw 0-RTT acceptance");
 
         // Replayable 0-RTT bytes arrive ONLY via `take_early_data`; the
@@ -2360,7 +2494,7 @@ mod loopback_tests {
             "0-RTT bytes must not leak into take_received_plaintext"
         );
         let received = server2.take_early_data();
-        assert_eq!(received, b"hello-0rtt", "server received 0-RTT data");
+        assert_eq!(received, data, "server received 0-RTT data");
         // Drained once; a second take is empty.
         assert!(server2.take_early_data().is_empty());
 
@@ -6350,6 +6484,41 @@ mod tls12_loopback_tests {
         assert_eq!(server2.take_received_plaintext(), b"resumed-ping");
     }
 
+    #[test]
+    fn tls12_future_ticket_skew_and_full_handshake_fallback() {
+        let (config, cert) = rsa_server12();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert).unwrap();
+        let issue = 1_800_000_000;
+        let mut crng = HmacDrbg::<Sha256>::new(b"skew-client", b"nonce", &[]);
+        let mut connect =
+            |mut config: ServerConfig12, now, session: Option<super::StoredSession12>| {
+                config.clock = alloc::sync::Arc::new(super::resume::FixedClock(Some(now)));
+                let mut cfg = client_config12(roots.clone());
+                if let Some(session) = session {
+                    cfg = cfg.with_session(session);
+                }
+                let mut client = ClientConnection12::new_with_offer(
+                    cfg,
+                    "loopback.example",
+                    &mut crng,
+                    &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+                    &[NamedGroup::X25519],
+                );
+                let srng = HmacDrbg::<Sha256>::new(b"skew-server", &now.to_be_bytes(), &[]);
+                let mut server = ServerConnection12::new(config.with_ticket_key([0x45; 32]), srng);
+                drive12(&mut client, &mut server).unwrap();
+                assert!(client.is_handshake_complete() && server.is_handshake_complete());
+                assert_eq!(client.did_resume(), server.did_resume());
+                client
+            };
+        let session = connect(config, issue, None).take_session().unwrap();
+        for (ahead, resumed) in [(60, true), (61, false)] {
+            let client = connect(rsa_server12().0, issue - ahead, Some(session.clone()));
+            assert_eq!(client.did_resume(), resumed);
+        }
+    }
+
     /// A tampered ticket falls back to a fresh full handshake (the server's
     /// AEAD decrypt fails and it ignores the ticket).
     // Session tickets / PSK resumption need a wall clock: without `std`,
@@ -9512,6 +9681,7 @@ mod audit_regression_tests {
             psk: crate::zeroize::Zeroizing::new(alloc::vec![0xCD; 32]),
             age_add: 0,
             max_early_data_size: None,
+            early_record_limit: None,
             negotiated_alpn: None,
             cipher_suite_hash: HashAlg::Sha256,
             cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,
