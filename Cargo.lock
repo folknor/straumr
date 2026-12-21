@@ -1495,6 +1495,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "straumr-fuzz"
+version = "0.0.0"
+dependencies = [
+ "straumr-fuzz-engine",
+ "straumr-http-core",
+ "straumr-proxy",
+ "straumr-tls",
+]
+
+[[package]]
+name = "straumr-fuzz-engine"
+version = "0.0.0"
+
+[[package]]
 name = "straumr-http"
 version = "0.1.0"
 dependencies = [
@@ -1629,6 +1643,16 @@ dependencies = [
  "straumr-proxy",
  "straumr-tls",
  "tokio",
+]
+
+[[package]]
+name = "straumr-ws-fuzz"
+version = "0.0.0"
+dependencies = [
+ "straumr-fuzz-engine",
+ "straumr-ws",
+ "tokio",
+ "tungstenite",
 ]
 
 [[package]]
@@ -1834,6 +1858,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "log",
+ "rand",
+ "thiserror",
 ]
 
 [[package]]

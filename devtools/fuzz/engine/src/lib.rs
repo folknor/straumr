@@ -84,8 +84,11 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
         match (rng.below(9), here) {
             (0, Some(b)) => input[at] = b ^ (1 << rng.below(8)),
             (1, Some(_)) => input[at] = BYTES[rng.below(BYTES.len())],
-            (2, Some(_)) => input[at] = rng.next_word() as u8,
-            (3, Some(b)) => input[at] = b.wrapping_add(rng.below(9) as u8).wrapping_sub(4),
+            (2, Some(_)) => input[at] = rng.next_word().to_le_bytes()[0],
+            (3, Some(b)) => {
+                // `below(9)` is under 9, so the byte is the whole value.
+                input[at] = b.wrapping_add(rng.below(9).to_le_bytes()[0]).wrapping_sub(4);
+            }
             (4, Some(_)) => {
                 let n = 1 + rng.below((input.len() - at).min(64));
                 drop(input.drain(at..at + n));
@@ -106,7 +109,7 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
                 drop(input.splice(at..at, other[from..from + n].iter().copied()));
             }
             _ => {
-                let byte = rng.next_word() as u8;
+                let byte = rng.next_word().to_le_bytes()[0];
                 input.insert(at, byte);
             }
         }
@@ -136,9 +139,15 @@ fn fuzz(
     time: Duration,
     seed: u64,
 ) -> std::io::Result<bool> {
-    let modules = MODULES.lock().unwrap().clone();
+    let modules = MODULES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let edges: usize = modules.iter().map(|m| m.1).sum();
-    assert!(edges > 0, "built without coverage: run it from fuzz/");
+    assert!(
+        edges > 0,
+        "built without coverage: start the run from the fuzz package's own directory"
+    );
     let corpus_dir = root.join("corpus").join(name);
     let mut queue: Vec<Vec<u8>> = vec![Vec::new()];
     queue.extend(seeds.iter().cloned());

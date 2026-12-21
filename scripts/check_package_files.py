@@ -15,7 +15,7 @@ REQUIRED = {
     "straumr-tls": {"tests/limbo-policy.txt", "src/tls/pki/public_suffix_list.py"},
     "straumr-ws": {"tests/prop.proptest-regressions"},
 }
-WS_EXCLUDED = {"fuzz", "autobahn", "proptest-regressions"}
+WS_EXCLUDED = {"autobahn", "proptest-regressions"}
 
 
 def main():

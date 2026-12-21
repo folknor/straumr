@@ -19,6 +19,8 @@ name = "all"
 packages = [
     "straumr-diagnostics",
     "straumr-family-tests",
+    "straumr-fuzz",
+    "straumr-fuzz-engine",
     "straumr-http",
     "straumr-http-core",
     "straumr-proxy",
@@ -27,6 +29,7 @@ packages = [
     "straumr-test-support",
     "straumr-tls",
     "straumr-ws",
+    "straumr-ws-fuzz",
 ]
 features = [
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
@@ -65,6 +68,8 @@ doc_only = true
 packages = [
     "straumr-diagnostics",
     "straumr-family-tests",
+    "straumr-fuzz",
+    "straumr-fuzz-engine",
     "straumr-http",
     "straumr-http-core",
     "straumr-proxy",
@@ -73,6 +78,7 @@ packages = [
     "straumr-test-support",
     "straumr-tls",
     "straumr-ws",
+    "straumr-ws-fuzz",
 ]
 features = [
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
@@ -292,6 +298,8 @@ when = "off"
 packages = [
     "straumr-diagnostics",
     "straumr-family-tests",
+    "straumr-fuzz",
+    "straumr-fuzz-engine",
     "straumr-http",
     "straumr-http-core",
     "straumr-proxy",
@@ -300,6 +308,7 @@ packages = [
     "straumr-test-support",
     "straumr-tls",
     "straumr-ws",
+    "straumr-ws-fuzz",
 ]
 features = [
     "straumr-diagnostics/observer", "straumr-diagnostics/log",

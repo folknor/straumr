@@ -181,7 +181,7 @@ fn connection_api(data: &[u8]) {
                 if op & 0x80 != 0 {
                     conn.feed_all(arg);
                 } else {
-                    let _ = conn.feed(arg);
+                    let _outcome = conn.feed(arg);
                 }
                 conn.poll().map(drop)
             }

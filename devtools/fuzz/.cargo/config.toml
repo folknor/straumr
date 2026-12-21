@@ -1,9 +1,15 @@
-# This standalone fuzz workspace requires an x86_64 Linux GNU host.
+# Read only by a cargo started in this directory, as a fuzz run is: the gate,
+# started at the repository root, builds this package without any of it.
+# Fuzz runs require an x86_64 Linux GNU host.
+#
 # LLVM's coverage counters, which engine/src/lib.rs reads. Naming the target keeps
 # the flags away from build scripts. They stand under `target`, because flags
-# there (in a user's own configuration) hide those under `build`.
+# there (in a user's own configuration) hide those under `build`. The
+# instrumented build gets a target dir of its own, so it never invalidates the
+# workspace's plain builds.
 [build]
 target = "x86_64-unknown-linux-gnu"
+target-dir = "../../target/fuzz"
 
 [target.x86_64-unknown-linux-gnu]
 rustflags = [

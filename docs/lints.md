@@ -68,7 +68,7 @@ a bug, so each cast is a `try_from` or a sited `expect` with its proof.
 
 `deny.toml` is cargo-deny's file, and `scripts/check_deps.py` enforces the subset below in
 `brokkr check` (the `deps` script check) without cargo-deny or the network,
-against the workspace and standalone fuzz lockfiles:
+against every lockfile in the repository:
 
 - registries listed in `[sources] allow-registry` and repository path packages;
 - wildcard policy for repository dependency declarations and duplicate-version
@@ -135,5 +135,6 @@ Release tarballs for `straumr-tls` include its `testdata/` tree and
 `straumr-http-core/tests/prop_roundtrip.proptest-regressions`,
 and `straumr-ws/tests/prop.proptest-regressions`. Keep those files alongside
 their test sources in their respective packages. The WebSocket crate's
-manifest excludes the standalone fuzz workspace, the external Autobahn
-harness, and the generated root-level proptest regression directory.
+manifest excludes the external Autobahn harness and the generated root-level
+proptest regression directory. The fuzzers live outside every published crate,
+under `devtools/`.

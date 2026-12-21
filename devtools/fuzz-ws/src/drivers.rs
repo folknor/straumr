@@ -145,7 +145,7 @@ fn frames(mut bytes: &[u8]) -> Frames {
     let mut all = Vec::new();
     while !bytes.is_empty() {
         let (h, n) = FrameHeader::decode(bytes).unwrap().expect("whole frames");
-        let end = n + h.payload_len as usize;
+        let end = n + usize::try_from(h.payload_len).expect("a payload in memory fits usize");
         if h.opcode != Opcode::Pong {
             all.push((h.opcode, bytes[n..end].to_vec()));
         }
@@ -185,7 +185,7 @@ pub fn blocking(data: &[u8]) {
             Ok(m) => messages.push(m),
             Err(e) if e.is_timeout() => {}
             Err(Error::Closed) => {
-                let _ = ws.flush();
+                drop(ws.flush());
                 return check(&input, &messages, end, &ws.into_inner().output);
             }
             Err(Error::Protocol(e)) => assert_eq!(end.replace(e), None),

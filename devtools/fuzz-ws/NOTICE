@@ -1,0 +1,7 @@
+ws-net | https://github.com/jamesgober/ws-net
+Commit 0fa0c31867d0b3048cfd8e3df437ee89f118cf0f
+License: Apache-2.0 OR MIT (LICENSES/ws-net-APACHE, LICENSES/ws-net-MIT)
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright 2025 James Gober.
+Most of the fuzz targets in src/main.rs, moved here from straumr-ws. New:
+src/drivers.rs and the shared engine in devtools/fuzz/engine.

@@ -47,70 +47,73 @@ fn der_walk(data: &[u8]) {
     }
     walk(Reader::new(data), 0);
     let mut r = Reader::new(data);
-    let _ = r.read_sequence().map(|s| s.finish());
+    let _outcome = r.read_sequence().map(Reader::finish);
 }
 
 fn x509(data: &[u8]) {
     let Ok(c) = Certificate::parse_der(data) else {
         return;
     };
-    let _ = c.check_well_formed();
-    let _ = (c.issuer(), c.subject(), c.validity(), c.spki_der());
-    let _ = (
+    let _outcome = c.check_well_formed();
+    drop((c.issuer(), c.subject(), c.validity(), c.spki_der()));
+    drop((
         c.subject_alt_names(),
         c.subject_alt_ips(),
         c.subject_alt_emails(),
-    );
-    let _ = (c.subject_alt_uris(), c.subject_alt_directory_names());
-    let _ = (c.ca_status(), c.name_constraints(), c.key_usage());
-    let _ = (
+    ));
+    drop((c.subject_alt_uris(), c.subject_alt_directory_names()));
+    drop((c.ca_status(), c.name_constraints(), c.key_usage()));
+    drop((
         c.certificate_policies(),
         c.policy_mappings(),
         c.policy_constraints(),
-    );
-    let _ = (
+    ));
+    drop((
         c.inhibit_any_policy(),
         c.extended_key_usages(),
         c.extensions(),
-    );
-    let _ = (c.sct_list_extension(), c.signature_algorithm());
-    let _ = c.subject_public_key_with_rsa_policy(&straumr_tls::rsa::RsaPolicy::LEGACY);
+    ));
+    drop((c.sct_list_extension(), c.signature_algorithm()));
+    drop(c.subject_public_key_with_rsa_policy(&straumr_tls::rsa::RsaPolicy::LEGACY));
     // What parsed re-parses from its own encoding.
     assert!(Certificate::parse_der(c.to_der()).is_ok());
 }
 
 fn crl(data: &[u8]) {
     if let Ok(l) = CertificateRevocationList::from_der(data.to_vec()) {
-        let _ = (l.issuer(), l.this_update(), l.next_update(), l.crl_number());
-        let _ = (l.entries(), l.is_revoked(&[1]), l.signature_algorithm());
+        drop((l.issuer(), l.this_update(), l.next_update(), l.crl_number()));
+        drop((l.entries(), l.is_revoked(&[1]), l.signature_algorithm()));
     }
 }
 
 fn ocsp(data: &[u8]) {
     if let Ok(o) = OcspResponse::from_der(data.to_vec()) {
-        let _ = (
+        drop((
             o.response_status(),
             o.responses(),
             o.nonce(),
             o.produced_at(),
-        );
-        let _ = (o.delegated_responder_cert(), o.signature_algorithm());
+        ));
+        drop((o.delegated_responder_cert(), o.signature_algorithm()));
     }
 }
 
 /// Keys and the other DER objects a peer or a file hands over.
 fn keys(data: &[u8]) {
-    let _ = AnyPublicKey::from_spki_der_with_rsa_policy(data, &straumr_tls::rsa::RsaPolicy::LEGACY);
-    let _ = AnyPublicKey::from_spki_der(data);
-    let _ = AnyPrivateKey::from_pkcs8_der(data, Pkcs8ReadOptions::default());
-    let _ = SignatureAlgorithmIdentifier::from_der(data);
-    let _ = CertificationRequest::from_der(data.to_vec());
+    drop(AnyPublicKey::from_spki_der_with_rsa_policy(
+        data,
+        &straumr_tls::rsa::RsaPolicy::LEGACY,
+    ));
+    drop(AnyPublicKey::from_spki_der(data));
+    drop(AnyPrivateKey::from_pkcs8_der(data, Pkcs8ReadOptions::default()));
+    drop(SignatureAlgorithmIdentifier::from_der(data));
+    drop(CertificationRequest::from_der(data.to_vec()));
 }
 
 /// Base64 that decodes encodes back to something that decodes the same.
 fn pem(data: &[u8]) {
     let s = text(data);
-    let _ = der::pem_decode(s, "CERTIFICATE");
+    drop(der::pem_decode(s, "CERTIFICATE"));
     if let Ok(bytes) = der::base64_decode(s) {
         assert_eq!(
             der::base64_decode(&der::base64_encode(&bytes)).ok(),
@@ -193,8 +196,8 @@ fn h2_client(data: &[u8]) {
         path: straumr_http_core::OriginForm::parse("/"),
         fields: &[],
     };
-    let _ = c.send_request(&get, true);
-    let _ = c.send_request(&get, false);
+    let _outcome = c.send_request(&get, true);
+    let _outcome = c.send_request(&get, false);
     drive(&mut c, data);
 }
 
@@ -209,8 +212,8 @@ fn h2_server(data: &[u8]) {
         loop {
             match s.poll() {
                 Ok(Some(Event::Request { stream, .. })) => {
-                    let _ = s.send_headers(stream, straumr_http_core::status::OK, &[], false);
-                    let _ = s.send_data(stream, b"hello", true);
+                    let _outcome = s.send_headers(stream, straumr_http_core::status::OK, &[], false);
+                    let _outcome = s.send_data(stream, b"hello", true);
                 }
                 Ok(Some(Event::Data { stream, data, .. })) => {
                     let n = data.len();
@@ -281,7 +284,7 @@ fn proxy_url(data: &[u8]) {
         let again = Proxy::parse(&shown).expect("a printed proxy parses");
         assert_eq!(again.to_string(), shown);
     }
-    let _ = parse_pac_result(s);
+    drop(parse_pac_result(s));
 }
 
 /// Bypass lists from the environment and the OS settings, matched against a

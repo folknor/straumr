@@ -1,0 +1,6 @@
+project = "straumr-fuzz"
+
+# Release with assertions and overflow checks, so a fuzz input that breaks an
+# invariant fails instead of running on. The profile is the workspace's.
+[bin]
+profile = "fuzz"

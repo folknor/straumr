@@ -1,0 +1,22 @@
+# Coverage-guided fuzzing of the parsers straumr-ws-fuzz does not reach, in
+# Rust alone: engine/ does libFuzzer's part. A workspace member, so the gate
+# lints and builds it; the coverage instrumentation comes only from this
+# directory's .cargo/config.toml, which cargo reads when a fuzz run starts
+# here. No part of any published crate.
+#
+#     python3 run_all.py [SECONDS] [SEED] [TARGET...]   (from this directory)
+[package]
+name = "straumr-fuzz"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+license.workspace = true
+
+[dependencies]
+straumr-fuzz-engine.workspace = true
+straumr-tls.workspace = true
+straumr-http-core.workspace = true
+straumr-proxy.workspace = true
+
+[lints]
+workspace = true
