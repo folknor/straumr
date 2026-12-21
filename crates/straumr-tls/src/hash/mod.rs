@@ -28,13 +28,13 @@ pub use shake::{Shake128, Shake256, shake128, shake256};
 #[cfg(straumr_bench)]
 pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
     #[cfg(target_arch = "x86_64")]
-    let sha1 = if sha_hw::sha1_supported() {
+    let sha1 = if sha_hw::ShaIsa::get().is_some() {
         "sha-ni"
     } else {
         "scalar"
     };
     #[cfg(target_arch = "aarch64")]
-    let sha1 = if sha_hw::sha1_supported() {
+    let sha1 = if sha_hw::ShaIsa::get().is_some() {
         "armv8-sha1"
     } else {
         "scalar"
@@ -44,9 +44,9 @@ pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
     // The multi-lane sponges ML-KEM's matrix and noise sampling use: the
     // widest first, as `mlkem::indcpa` tries them.
     #[cfg(target_arch = "x86_64")]
-    let keccak = if keccak_x4::supported8() {
+    let keccak = if crate::cpu::Avx512f::get().is_some() {
         "avx512-8way"
-    } else if keccak_x4::supported() {
+    } else if crate::cpu::Avx2::get().is_some() {
         "avx2-4way"
     } else {
         "scalar"

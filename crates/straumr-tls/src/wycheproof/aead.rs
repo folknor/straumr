@@ -1,4 +1,4 @@
-use super::common::{Fields, Outcome, check, check_eq};
+use super::common::{Fields, Outcome, check_at_every_level, check_eq};
 use crate::cipher::{AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
 use std::prelude::rust_2021::*;
 /// Runs one `AeadTest` case through an AEAD given closures for encrypt /
@@ -94,12 +94,20 @@ fn gcm_case(group: &Fields, case: &Fields) -> Outcome {
 
 #[test]
 fn aes_gcm() {
-    check("aes_gcm", gcm_case);
+    let ran = check_at_every_level("aes_gcm", gcm_case);
+    #[cfg(target_arch = "x86_64")]
+    {
+        ran.expect("westmere", "fused_x86::xmm::gcm")
+            .expect("alderlake", "fused_x86::ymm::gcm")
+            .expect("icelake", "fused_x86::zmm::gcm");
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ran;
 }
 
 #[test]
 fn chacha20_poly1305() {
-    check("chacha20_poly1305", |_, case| {
+    check_at_every_level("chacha20_poly1305", |_, case| {
         let Some(key) = case.hex_array::<32>("key") else {
             return Outcome::Rejected;
         };

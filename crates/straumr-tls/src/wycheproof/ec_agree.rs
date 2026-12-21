@@ -6,7 +6,8 @@
 //! path is not pinned here (the crate's own RFC 8032 unit tests do that).
 
 use super::common::{
-    Expected, Fields, Outcome, TestFile, check, check_eq, load, outcome_of, run_with,
+    Expected, Fields, Outcome, TestFile, check, check_at_every_level, check_eq, load, outcome_of,
+    run_at_every_level, run_with,
 };
 use crate::bignum::BoxedUint;
 use crate::ec::{
@@ -244,13 +245,17 @@ fn xdh_case<const N: usize>(
 
 #[test]
 fn x25519() {
-    run_with(&load("x25519"), xdh_strict, |_, case| {
+    let ran = run_at_every_level("x25519", xdh_strict, |_, case| {
         xdh_case(case, case.hex_array("public"), |pk| {
             let sk = X25519PrivateKey::from_bytes(case.hex_array("private")?);
             sk.diffie_hellman(&crate::ec::x25519::X25519PublicKey::from_bytes(*pk))
                 .ok()
         })
     });
+    #[cfg(target_arch = "x86_64")]
+    ran.expect("icelake", "curve25519::ifma::ladder");
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ran;
 }
 
 /// SPKI public / PKCS#8 private keys. `InvalidPublic` is an SPKI for another
@@ -284,7 +289,7 @@ fn spki_matches(group: &Fields, raw: &[u8], want: fn(&AnyPublicKey) -> Option<Ve
 
 #[test]
 fn ed25519() {
-    check("ed25519", |group, case| {
+    let ran = check_at_every_level("ed25519", |group, case| {
         let raw: [u8; 32] = group.hex_array("publicKey.pk").expect("32-byte key");
         if !spki_matches(group, &raw, |k| match k {
             AnyPublicKey::Ed25519(k) => Some(k.to_bytes().to_vec()),
@@ -299,4 +304,8 @@ fn ed25519() {
         let pk = Ed25519PublicKey::from_bytes(raw);
         outcome_of(&pk.verify(&case.hex("msg"), &Ed25519Signature::from_bytes(sig)))
     });
+    #[cfg(target_arch = "x86_64")]
+    ran.expect("icelake", "edwards::double_scalar_mult_vartime");
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ran;
 }

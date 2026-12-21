@@ -1,4 +1,4 @@
-use super::common::{Fields, Outcome, check, check_eq, load, run};
+use super::common::{Fields, Outcome, check, check_at_every_level, check_eq, load, run};
 use crate::{
     cipher::{Aes128, Aes256, AesKey, Cbc},
     hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},
@@ -50,7 +50,7 @@ macro_rules! hmac_tests {
     ($($test:ident => $digest:ty),* $(,)?) => {$(
         #[test]
         fn $test() {
-            check(stringify!($test), |group, case| hmac_case::<$digest>(group, case));
+            check_at_every_level(stringify!($test), |group, case| hmac_case::<$digest>(group, case));
         }
     )*};
 }
@@ -82,7 +82,7 @@ macro_rules! hkdf_tests {
     ($($test:ident => $digest:ty),* $(,)?) => {$(
         #[test]
         fn $test() {
-            check(stringify!($test), |_, case| hkdf_case::<$digest>(case));
+            check_at_every_level(stringify!($test), |_, case| hkdf_case::<$digest>(case));
         }
     )*};
 }
@@ -323,7 +323,7 @@ fn cbc_case(cipher: AesKey, _: &Fields, case: &Fields) -> Outcome {
 
 #[test]
 fn aes_cbc_pkcs5() {
-    check("aes_cbc_pkcs5", |g, c| {
+    check_at_every_level("aes_cbc_pkcs5", |g, c| {
         let key = c.hex("key");
         match key.len() {
             16 => cbc_case(

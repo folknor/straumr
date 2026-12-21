@@ -6,113 +6,14 @@
 //! Each eight-vector chunk is aggregated (Karatsuba products summed
 //! unreduced) and reduced once.
 #![allow(unsafe_code)]
-#![allow(unused_unsafe)]
 #![allow(
     clippy::cast_possible_wrap,
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
 use crate::cipher::wide_x86::*;
-use core::arch::x86_64::*;
-
-/// Byte-reverses a 128-bit value. GCM blocks are big-endian; the reflected
-/// GHASH reduction works on the byte-swapped representation.
-#[inline]
-#[target_feature(enable = "sse2,ssse3")]
-unsafe fn bswap(v: __m128i) -> __m128i {
-    unsafe {
-        let mask = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        _mm_shuffle_epi8(v, mask)
-    }
-}
-
-/// Carryless 128×128 multiply on the byte-swapped representation, returning
-/// the UNREDUCED 256-bit product as `(lo, hi)` (Intel white-paper Figure 5).
-/// Separated from the reduction so several products can be XOR-accumulated
-/// and reduced once - the aggregated-reduction trick (the reduction is
-/// XOR-linear, so `reduce(Σ pᵢ) = Σ reduce(pᵢ)`).
-///
-/// Uses Karatsuba: 3 PCLMULQDQ instead of the 4 of the schoolbook form -
-/// the two cross terms `a₀b₁ ⊕ a₁b₀` are recovered from one multiply as
-/// `(a₀⊕a₁)(b₀⊕b₁) ⊕ a₀b₀ ⊕ a₁b₁` (carryless, so additions are XOR).
-#[inline]
-#[target_feature(enable = "pclmulqdq,sse2")]
-unsafe fn clmul_halves(a: __m128i, b: __m128i) -> (__m128i, __m128i) {
-    unsafe {
-        let t3 = _mm_clmulepi64_si128(a, b, 0x00); // a₀·b₀
-        let t6 = _mm_clmulepi64_si128(a, b, 0x11); // a₁·b₁
-        let ax = _mm_xor_si128(a, _mm_srli_si128(a, 8)); // low 64 = a₀⊕a₁
-        let bx = _mm_xor_si128(b, _mm_srli_si128(b, 8)); // low 64 = b₀⊕b₁
-        let mid = _mm_clmulepi64_si128(ax, bx, 0x00);
-        let mid = _mm_xor_si128(mid, _mm_xor_si128(t3, t6)); // a₀b₁ ⊕ a₁b₀
-        let t5 = _mm_slli_si128(mid, 8);
-        let t4 = _mm_srli_si128(mid, 8);
-        (_mm_xor_si128(t3, t5), _mm_xor_si128(t6, t4))
-    }
-}
-
-/// Two-phase reduction modulo x¹²⁸ + x⁷ + x² + x + 1 of an unreduced
-/// 256-bit product `(lo, hi)` into a 128-bit field element.
-#[inline]
-#[target_feature(enable = "pclmulqdq,sse2")]
-unsafe fn reduce(lo: __m128i, hi: __m128i) -> __m128i {
-    unsafe {
-        let mut t3 = lo;
-        let mut t6 = hi;
-        // First phase: <<1 across the 256-bit product (reflected rep).
-        let t7 = _mm_srli_epi32(t3, 31);
-        let t8 = _mm_srli_epi32(t6, 31);
-        t3 = _mm_slli_epi32(t3, 1);
-        t6 = _mm_slli_epi32(t6, 1);
-        let t9 = _mm_srli_si128(t7, 12);
-        let t8 = _mm_slli_si128(t8, 4);
-        let t7 = _mm_slli_si128(t7, 4);
-        t3 = _mm_or_si128(t3, t7);
-        t6 = _mm_or_si128(t6, t8);
-        t6 = _mm_or_si128(t6, t9);
-
-        // Second phase: reduce modulo x¹²⁸ + x⁷ + x² + x + 1.
-        let t7 = _mm_slli_epi32(t3, 31);
-        let t8 = _mm_slli_epi32(t3, 30);
-        let t9 = _mm_slli_epi32(t3, 25);
-        let t7 = _mm_xor_si128(t7, t8);
-        let t7 = _mm_xor_si128(t7, t9);
-        let t8 = _mm_srli_si128(t7, 4);
-        let t7 = _mm_slli_si128(t7, 12);
-        t3 = _mm_xor_si128(t3, t7);
-        let t2 = _mm_srli_epi32(t3, 1);
-        let t4 = _mm_srli_epi32(t3, 2);
-        let t5 = _mm_srli_epi32(t3, 7);
-        let t2 = _mm_xor_si128(t2, t4);
-        let t2 = _mm_xor_si128(t2, t5);
-        let t2 = _mm_xor_si128(t2, t8);
-        t3 = _mm_xor_si128(t3, t2);
-        _mm_xor_si128(t6, t3)
-    }
-}
-
-/// Carryless 128×128 → reduced 128-bit GCM product (multiply then reduce).
-#[inline]
-#[target_feature(enable = "pclmulqdq,sse2")]
-unsafe fn gfmul(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        let (lo, hi) = clmul_halves(a, b);
-        reduce(lo, hi)
-    }
-}
-
-/// GCM-convention GF(2¹²⁸) product matching `super::soft::gf_mul`.
-#[target_feature(enable = "pclmulqdq,sse2,ssse3")]
-pub(super) unsafe fn gf_mul(x: u128, y: u128) -> u128 {
-    unsafe {
-        let a = bswap(_mm_loadu_si128(x.to_be_bytes().as_ptr() as *const __m128i));
-        let b = bswap(_mm_loadu_si128(y.to_be_bytes().as_ptr() as *const __m128i));
-        let p = bswap(gfmul(a, b));
-        let mut out = [0u8; 16];
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, p);
-        u128::from_be_bytes(out)
-    }
-}
+use crate::cpu::{self, WideXmm};
+use core::arch::x86_64::__m128i;
 
 /// Number of entries of the GHASH key table: the powers for one full
 /// eight-vector chunk of the widest tier.
@@ -138,24 +39,22 @@ pub(in crate::cipher) struct Acc<V> {
 
 impl<V: Lanes> Acc<V> {
     #[inline(always)]
-    pub(in crate::cipher) unsafe fn new() -> Self {
-        unsafe {
-            Acc {
-                lo: V::zero(),
-                mid: V::zero(),
-                hi: V::zero(),
-            }
+    pub(in crate::cipher) fn new(isa: V::Cpu) -> Self {
+        Acc {
+            lo: V::zero(isa),
+            mid: V::zero(isa),
+            hi: V::zero(isa),
         }
     }
 
     /// `+= d · h`, with `hk = h ⊕ swap64(h)` (the Karatsuba middle operand).
     #[inline(always)]
-    pub(in crate::cipher) unsafe fn mul(&mut self, d: V, h: V, hk: V) {
-        unsafe {
-            self.lo = self.lo.xor(d.clmul00(h));
-            self.hi = self.hi.xor(d.clmul11(h));
-            self.mid = self.mid.xor(d.xor(d.swap64()).clmul00(hk));
-        }
+    pub(in crate::cipher) fn mul(&mut self, isa: V::Cpu, d: V, h: V, hk: V) {
+        self.lo = self.lo.xor(isa, d.clmul00(isa, h));
+        self.hi = self.hi.xor(isa, d.clmul11(isa, h));
+        self.mid = self
+            .mid
+            .xor(isa, d.xor(isa, d.swap64(isa)).clmul00(isa, hk));
     }
 
     /// Reduces the sum: `Σ · x⁻¹²⁸ mod (x¹²⁸ + x¹²⁷ + x¹²⁶ + x¹²¹ + 1)`, the
@@ -164,13 +63,19 @@ impl<V: Lanes> Acc<V> {
     /// steps, each cancelling the low 64 bits `v₀` by adding `v₀·P` and
     /// dividing by `x⁶⁴`: `v₀·P/x⁶⁴ = v₀·(x⁶³ + x⁶² + x⁵⁷) + v₀·x⁶⁴`.
     #[inline(always)]
-    pub(in crate::cipher) unsafe fn reduce(self) -> __m128i {
-        unsafe {
-            let poly = V::splat(_mm_set_epi64x(0, 0xc200_0000_0000_0000u64 as i64));
-            let mid = self.mid.xor(self.lo).xor(self.hi);
-            let w = mid.xor(self.lo.swap64()).xor(self.lo.clmul00(poly));
-            self.hi.xor(w.swap64()).xor(w.clmul00(poly)).fold()
-        }
+    pub(in crate::cipher) fn reduce(self, isa: V::Cpu) -> __m128i {
+        let poly = V::splat(
+            isa,
+            isa.xmm()._mm_set_epi64x(0, 0xc200_0000_0000_0000u64 as i64),
+        );
+        let mid = self.mid.xor(isa, self.lo).xor(isa, self.hi);
+        let w = mid
+            .xor(isa, self.lo.swap64(isa))
+            .xor(isa, self.lo.clmul00(isa, poly));
+        self.hi
+            .xor(isa, w.swap64(isa))
+            .xor(isa, w.clmul00(isa, poly))
+            .fold(isa)
     }
 }
 
@@ -178,6 +83,7 @@ impl<V: Lanes> Acc<V> {
 /// blocks: vector `j` holds `htab[HTAB_LEN − m + j·L ..]`.
 #[inline(always)]
 pub(in crate::cipher) unsafe fn load_powers<V: Lanes>(
+    isa: V::Cpu,
     htab: &HTable,
     m: usize,
     n: usize,
@@ -190,17 +96,17 @@ pub(in crate::cipher) unsafe fn load_powers<V: Lanes>(
         for j in 0..n {
             let h = V::load(base.add(16 * V::L * j));
             hp[j] = h;
-            hk[j] = h.xor(h.swap64());
+            hk[j] = h.xor(isa, h.swap64(isa));
         }
     }
 }
 
 /// Byte-reverse each GHASH block for the reflected representation.
 #[inline(always)]
-pub(in crate::cipher) unsafe fn load_data<V: Lanes>(p: *const u8) -> V {
+pub(in crate::cipher) unsafe fn load_data<V: Lanes>(isa: V::Cpu, p: *const u8) -> V {
     unsafe {
         let v = V::load(p);
-        v.bswap()
+        v.bswap(isa)
     }
 }
 
@@ -208,6 +114,7 @@ pub(in crate::cipher) unsafe fn load_data<V: Lanes>(p: *const u8) -> V {
 /// powers in `hp`/`hk` (from [`load_powers`] for exactly `n · L` blocks).
 #[inline(always)]
 pub(in crate::cipher) unsafe fn ghash_chunk<V: Lanes>(
+    isa: V::Cpu,
     a: __m128i,
     hp: &[V; G],
     hk: &[V; G],
@@ -215,15 +122,15 @@ pub(in crate::cipher) unsafe fn ghash_chunk<V: Lanes>(
     n: usize,
 ) -> __m128i {
     unsafe {
-        let mut acc = Acc::<V>::new();
+        let mut acc = Acc::<V>::new(isa);
         for j in 0..n {
-            let mut d = load_data::<V>(p.add(16 * V::L * j));
+            let mut d = load_data::<V>(isa, p.add(16 * V::L * j));
             if j == 0 {
-                d = d.xor(V::lane0(a));
+                d = d.xor(isa, V::lane0(isa, a));
             }
-            acc.mul(d, hp[j], hk[j]);
+            acc.mul(isa, d, hp[j], hk[j]);
         }
-        acc.reduce()
+        acc.reduce(isa)
     }
 }
 
@@ -232,6 +139,7 @@ pub(in crate::cipher) unsafe fn ghash_chunk<V: Lanes>(
 /// last `< L` blocks in 128-bit form.
 #[inline(always)]
 pub(in crate::cipher) unsafe fn ghash_run<V: Lanes>(
+    isa: V::Cpu,
     htab: &HTable,
     mut a: __m128i,
     mut p: *const u8,
@@ -239,59 +147,61 @@ pub(in crate::cipher) unsafe fn ghash_run<V: Lanes>(
 ) -> __m128i {
     unsafe {
         let l = V::L;
-        let mut hp = [V::zero(); G];
-        let mut hk = [V::zero(); G];
+        let mut hp = [V::zero(isa); G];
+        let mut hk = [V::zero(isa); G];
         if n >= G * l {
-            load_powers(htab, G * l, G, &mut hp, &mut hk);
+            load_powers(isa, htab, G * l, G, &mut hp, &mut hk);
             while n >= G * l {
-                a = ghash_chunk::<V>(a, &hp, &hk, p, G);
+                a = ghash_chunk::<V>(isa, a, &hp, &hk, p, G);
                 p = p.add(16 * G * l);
                 n -= G * l;
             }
         }
         let v = n / l;
         if v > 0 {
-            load_powers(htab, v * l, v, &mut hp, &mut hk);
-            a = ghash_chunk::<V>(a, &hp, &hk, p, v);
+            load_powers(isa, htab, v * l, v, &mut hp, &mut hk);
+            a = ghash_chunk::<V>(isa, a, &hp, &hk, p, v);
             p = p.add(16 * v * l);
             n -= v * l;
         }
-        wipe(&mut hp);
-        wipe(&mut hk);
+        cpu::wipe(&mut hp);
+        cpu::wipe(&mut hk);
         if n > 0 {
-            let mut hp = [Xmm::zero(); G];
-            let mut hk = [Xmm::zero(); G];
-            load_powers(htab, n, n, &mut hp, &mut hk);
-            a = ghash_chunk::<Xmm>(a, &hp, &hk, p, n);
-            wipe(&mut hp);
-            wipe(&mut hk);
+            let isa = isa.xmm();
+            let mut hp = [Xmm::zero(isa); G];
+            let mut hk = [Xmm::zero(isa); G];
+            load_powers(isa, htab, n, n, &mut hp, &mut hk);
+            a = ghash_chunk::<Xmm>(isa, a, &hp, &hk, p, n);
+            cpu::wipe(&mut hp);
+            cpu::wipe(&mut hk);
         }
         a
     }
 }
 
 #[inline(always)]
-unsafe fn ghash_kernel<V: Lanes>(htab: &HTable, x: u128, data: &[u8]) -> u128 {
-    debug_assert!(data.len().is_multiple_of(16));
+fn ghash_kernel<V: Lanes>(isa: V::Cpu, htab: &HTable, x: u128, data: &[u8]) -> u128 {
+    assert!(data.len().is_multiple_of(16), "whole blocks only");
+    // SAFETY: the pointer covers exactly the whole blocks of `data`.
     unsafe {
-        let a = _mm_loadu_si128(x.to_le_bytes().as_ptr() as *const __m128i);
-        let a = ghash_run::<V>(htab, a, data.as_ptr(), data.len() / 16);
+        let a = cpu::from_array(&x.to_le_bytes());
+        let a = ghash_run::<V>(isa, htab, a, data.as_ptr(), data.len() / 16);
         let mut out = [0u8; 16];
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, a);
+        cpu::to_array(&mut out, a);
         u128::from_le_bytes(out)
     }
 }
 
 /// The POLYVAL product `a · b · x⁻¹²⁸` of two reflected elements.
 #[inline(always)]
-unsafe fn dot(a: u128, b: u128) -> u128 {
-    unsafe {
-        let a = Xmm::load(a.to_le_bytes().as_ptr());
-        let b = Xmm::load(b.to_le_bytes().as_ptr());
-        let mut acc = Acc::<Xmm>::new();
-        acc.mul(a, b, b.xor(b.swap64()));
+fn dot(isa: WideXmm, a: u128, b: u128) -> u128 {
+    {
+        let a = Xmm::from(cpu::from_array::<__m128i, _, _>(&a.to_le_bytes()));
+        let b = Xmm::from(cpu::from_array::<__m128i, _, _>(&b.to_le_bytes()));
+        let mut acc = Acc::<Xmm>::new(isa);
+        acc.mul(isa, a, b, b.xor(isa, b.swap64(isa)));
         let mut out = [0u8; 16];
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, acc.reduce());
+        cpu::to_array(&mut out, acc.reduce(isa));
         u128::from_le_bytes(out)
     }
 }
@@ -299,13 +209,13 @@ unsafe fn dot(a: u128, b: u128) -> u128 {
 /// Builds the key table from the POLYVAL-form key `k1` (powers in the
 /// POLYVAL sense: `k_{i+1} = dot(k_i, k1)`).
 #[inline(always)]
-unsafe fn table_from(k1: u128) -> HTable {
-    unsafe {
+fn table_from(isa: WideXmm, k1: u128) -> HTable {
+    {
         let mut t = [0u128; HTAB_LEN];
         let mut k = k1;
         for i in (0..HTAB_LEN).rev() {
             t[i] = k;
-            k = dot(k, k1);
+            k = dot(isa, k, k1);
         }
         crate::zeroize::Zeroize::zeroize(&mut k);
         t
@@ -318,29 +228,29 @@ unsafe fn table_from(k1: u128) -> HTable {
 /// little-endian, which is the reflected polynomial; with `ψ(a) = rev(a)·x`
 /// the GCM product satisfies `ψ(a ⊗ b) = dot(ψ(a), ψ(b))`, so the table holds
 /// the POLYVAL powers of `ψ(H) = h·x` and `dot(rev(X), ψ(Hᵏ)) = rev(X ⊗ Hᵏ)`.
-///
-/// # Safety
-/// Requires PCLMULQDQ, SSSE3 and SSE2 (any [`Tier`]).
-#[target_feature(enable = "pclmulqdq,sse2,ssse3")]
-pub(in crate::cipher) unsafe fn ghash_table(h: u128) -> HTable {
+#[inline(always)]
+fn ghash_table_body(isa: WideXmm, h: u128) -> HTable {
     // mulX in POLYVAL's field: shift, and reduce by x¹²⁸ = x¹²⁷+x¹²⁶+x¹²¹+1.
     let hx = (h << 1) ^ (0u128.wrapping_sub(h >> 127) & 0xc200_0000_0000_0000_0000_0000_0000_0001);
-    unsafe { table_from(hx) }
+    table_from(isa, hx)
 }
 
 // --- Per-tier entry points ------------------------------------------------------
 
-/// Instantiates the generic kernels for one tier inside `#[target_feature]`
-/// functions, which is where the generic bodies inline and get their
-/// encoding.
+cpu::entry! { WideXmm =>
+    /// Builds the key table; any tier's kernels use it.
+    pub(in crate::cipher) fn ghash_table(h: u128) -> HTable => ghash_table_body;
+}
+
+/// The entry point of one tier, into which the generic body inlines.
 macro_rules! tier_entries {
-    ($m:ident, $V:ty, $feat:literal) => {
+    ($m:ident, $V:ident, $Token:ident) => {
         mod $m {
             use super::*;
 
-            #[target_feature(enable = $feat)]
-            pub(super) unsafe fn ghash(htab: &HTable, x: u128, data: &[u8]) -> u128 {
-                unsafe { super::ghash_kernel::<$V>(htab, x, data) }
+            cpu::entry! { $Token =>
+                pub(super) fn ghash(htab: &HTable, x: u128, data: &[u8]) -> u128
+                    => ghash_kernel::<$V>;
             }
         }
     };
@@ -348,15 +258,12 @@ macro_rules! tier_entries {
 
 for_each_tier!(tier_entries);
 
+/// GHASH of the whole blocks of `data` into the accumulator `x`.
 #[inline]
-pub(super) unsafe fn hash_blocks(t: Tier, htab: &HTable, x: u128, data: &[u8]) -> u128 {
-    assert!(data.len().is_multiple_of(16), "whole blocks only");
-    // SAFETY: `t` came from `tier()`; the length was checked.
-    unsafe {
-        match t {
-            Tier::Xmm => xmm::ghash(htab, x, data),
-            Tier::Ymm => ymm::ghash(htab, x, data),
-            Tier::Zmm => zmm::ghash(htab, x, data),
-        }
+pub(super) fn hash_blocks(t: Tier, htab: &HTable, x: u128, data: &[u8]) -> u128 {
+    match t {
+        Tier::Xmm(isa) => xmm::ghash(isa, htab, x, data),
+        Tier::Ymm(isa) => ymm::ghash(isa, htab, x, data),
+        Tier::Zmm(isa) => zmm::ghash(isa, htab, x, data),
     }
 }

@@ -10,8 +10,9 @@ or a slow test in a library's unit tests.
   the package and feature lists in the `all` sweep against the manifests.
   Separate clippy sweeps build defaults, no defaults, server web and stub,
   and the ureq connector without bundled roots. The gate checks the host target.
-  Two filtered TLS unit-test lanes exercise dispatch with the portable and
-  Sandy Bridge runtime masks.
+  The TLS unit tests run their known answers at every CPU capability level
+  themselves, once per distinct dispatch. Two filtered lanes check that the
+  process-wide mask reaches the detector.
 - **Local test defaults.** An unqualified `brokkr test` selects
   `straumr-server`. The dev profile optimizes dependencies at level 2 to
   reduce test execution time.

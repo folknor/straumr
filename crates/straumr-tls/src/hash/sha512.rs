@@ -214,44 +214,33 @@ pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 /// path. Taking all blocks at once keeps the state in registers across blocks
 /// and lets the 256-bit kernels schedule two blocks per pass.
 #[inline]
-#[cfg_attr(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    allow(unsafe_code)
-)]
 pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
     assert!(data.len().is_multiple_of(128));
     #[cfg(target_arch = "aarch64")]
-    if super::sha_hw::sha512_supported() {
-        for block in data.chunks_exact(128) {
-            // SAFETY: guarded by the `sha512_supported()` feature check.
-            unsafe { super::sha_hw::compress512(h, block.try_into().unwrap()) };
-        }
-        return;
+    if let Some(isa) = crate::cpu::ArmSha512::get() {
+        return super::sha_hw::compress512_blocks(isa, h, data);
     }
     #[cfg(target_arch = "x86_64")]
     match x86_backend(data.len() / 128) {
-        // SAFETY: `x86_backend()` checked AVX2, AVX-512F/VL, BMI1 and BMI2.
-        X86Backend::Avx512 => return unsafe { x86::compress_blocks_avx512(h, data) },
-        // SAFETY: `x86_backend()` checked AVX2, BMI1 and BMI2.
-        X86Backend::Avx2 => return unsafe { x86::compress_blocks_avx2(h, data) },
-        // SAFETY: `x86_backend()` checked AVX.
-        X86Backend::Avx => return unsafe { xmm::compress_blocks_avx(h, data) },
+        X86Backend::Avx512(isa) => return x86::compress_blocks_avx512(isa, h, data),
+        X86Backend::Avx2(isa) => return x86::compress_blocks_avx2(isa, h, data),
+        X86Backend::Avx(isa) => return xmm::compress_blocks_avx(isa, h, data),
         X86Backend::Portable => {}
     }
     compress512_soft_blocks(h, data);
 }
 
-/// The x86_64 SHA-512 backends.
+/// The x86_64 SHA-512 backends, each with the proof that it can run.
 #[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum X86Backend {
-    Avx512,
-    Avx2,
-    Avx,
+    Avx512(crate::cpu::Avx512VlBmi),
+    Avx2(crate::cpu::Avx2Bmi),
+    Avx(crate::cpu::Avx),
     Portable,
 }
 
-/// The best backend for `blocks` blocks under the active CPU profile. The
+/// The best backend for `blocks` blocks. The
 /// 256-bit kernels schedule two blocks per pass, so a one-block call gets
 /// nothing from the second lane. There the 128-bit kernel measured faster than
 /// the AVX2 one, and slower than the AVX-512VL one with its shorter rotations
@@ -259,14 +248,15 @@ enum X86Backend {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn x86_backend(blocks: usize) -> X86Backend {
-    use crate::cpu;
-    let bmi = cpu::bmi1() && cpu::bmi2();
-    if bmi && cpu::avx512vl() {
-        X86Backend::Avx512
-    } else if blocks > 1 && bmi && cpu::avx2() {
-        X86Backend::Avx2
-    } else if cpu::avx() {
-        X86Backend::Avx
+    use crate::cpu::{Avx, Avx2Bmi, Avx512VlBmi};
+    if let Some(isa) = Avx512VlBmi::get() {
+        X86Backend::Avx512(isa)
+    } else if blocks > 1
+        && let Some(isa) = Avx2Bmi::get()
+    {
+        X86Backend::Avx2(isa)
+    } else if let Some(isa) = Avx::get() {
+        X86Backend::Avx(isa)
     } else {
         X86Backend::Portable
     }
@@ -278,14 +268,14 @@ fn x86_backend(blocks: usize) -> X86Backend {
 pub(super) fn bench_kernel(blocks: usize) -> &'static str {
     let _ = blocks; // only x86_64 selects by it
     #[cfg(target_arch = "aarch64")]
-    if super::sha_hw::sha512_supported() {
+    if crate::cpu::ArmSha512::get().is_some() {
         return "armv8-sha512";
     }
     #[cfg(target_arch = "x86_64")]
     match x86_backend(blocks) {
-        X86Backend::Avx512 => return "avx512vl",
-        X86Backend::Avx2 => return "avx2-bmi2",
-        X86Backend::Avx => return "avx",
+        X86Backend::Avx512(_) => return "avx512vl",
+        X86Backend::Avx2(_) => return "avx2-bmi2",
+        X86Backend::Avx(_) => return "avx",
         X86Backend::Portable => {}
     }
     "scalar"
@@ -295,7 +285,7 @@ pub(super) fn bench_kernel(blocks: usize) -> &'static str {
 /// fallback).
 #[inline]
 #[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn compress512_soft(h: &mut [u64; 8], block: &[u8; 128]) {
+fn compress512_soft(h: &mut [u64; 8], block: &[u8; 128]) {
     compress512_soft_blocks(h, block);
 }
 
@@ -367,14 +357,19 @@ pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
 /// No data-dependent branches or memory indices: constant-time like the
 /// portable path, which it matches word for word (pinned by tests).
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
 mod x86 {
     use super::{K512, rotr, rounds8};
+    use crate::cpu;
     use core::arch::x86_64::*;
 
-    /// The `K + W` buffer: 40 vectors, 32-byte aligned.
-    #[repr(C, align(32))]
-    struct Wk([u64; 160]);
+    cpu::entry! { Avx2Bmi =>
+        /// The AVX2 build of the kernel, over whole 128-byte blocks.
+        pub(super) fn compress_blocks_avx2(state: &mut [u64; 8], data: &[u8]) = blocks_avx2;
+    }
+    cpu::entry! { Avx512VlBmi =>
+        /// The AVX-512VL build of the kernel, over whole 128-byte blocks.
+        pub(super) fn compress_blocks_avx512(state: &mut [u64; 8], data: &[u8]) = blocks_avx512;
+    }
 
     /// Index into the `K + W` buffer of round `t` of block `blk` (0 or 1):
     /// vector `t / 2`, lane `blk`, word `t % 2`.
@@ -388,8 +383,7 @@ mod x86 {
     #[target_feature(enable = "avx2")]
     fn k2(t: usize) -> __m256i {
         let k: &[u64; 2] = K512[t..t + 2].try_into().unwrap();
-        // SAFETY: `k` is 16 readable bytes (the load is unaligned).
-        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(k.as_ptr().cast()) })
+        _mm256_broadcastsi128_si256(cpu::from_array(k))
     }
 
     /// 64-bit right rotation in each lane (AVX2 has no `vprorq`).
@@ -454,7 +448,7 @@ mod x86 {
         ($(#[$doc:meta])* $name:ident, $features:literal, $schedule:ident) => {
             $(#[$doc])*
             #[target_feature(enable = $features)]
-            pub(super) unsafe fn $name(state: &mut [u64; 8], data: &[u8]) {
+            fn $name(state: &mut [u64; 8], data: &[u8]) {
                 assert!(data.len().is_multiple_of(128));
                 // Byte-reverse each 64-bit word (big-endian load).
                 let bswap = _mm256_setr_epi8(
@@ -462,40 +456,29 @@ mod x86 {
                     15, 14, 13, 12, 11, 10, 9, 8,
                 );
                 // K + W for rounds 0..80 of both blocks, laid out as `idx` says.
-                let mut wk = Wk([0; 160]);
-                // Every buffer access goes through this one pointer.
-                let wkw: *mut u64 = wk.0.as_mut_ptr();
-                let wkp = wkw.cast::<__m256i>();
-                // `K + W` of round `t < 80` of the first and second block.
-                // SAFETY: `idx(t, blk) < 160` for every `t < 80`, `blk < 2`.
-                let rd0 = |t: usize| unsafe { *wkw.add(idx(t, 0)) };
-                // SAFETY: as above.
-                let rd1 = |t: usize| unsafe { *wkw.add(idx(t, 1)) };
+                let mut wk = cpu::WordBuffer::<__m256i, 40>::zeroed();
                 let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
                 let mut rest = data;
                 while !rest.is_empty() {
                     let two = rest.len() >= 256;
                     let (first, second) = rest.split_at(128);
-                    let p = first.as_ptr();
-                    let q = if two { second.as_ptr() } else { p };
+                    let other = if two { second } else { first };
                     rest = if two { &second[128..] } else { second };
 
                     let mut x = [_mm256_setzero_si256(); 8];
-                    for (i, xi) in x.iter_mut().enumerate() {
-                        // SAFETY: `16 * i + 16 <= 128` stays within each block
-                        // (`q` is the second block only when there is one).
-                        let v = unsafe {
-                            _mm256_inserti128_si256::<1>(
-                                _mm256_castsi128_si256(_mm_loadu_si128(p.add(16 * i).cast())),
-                                _mm_loadu_si128(q.add(16 * i).cast()),
-                            )
-                        };
+                    let pairs = first
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .zip(other.as_chunks::<16>().0);
+                    for (i, (xi, (lo, hi))) in x.iter_mut().zip(pairs).enumerate() {
+                        let v = _mm256_inserti128_si256::<1>(
+                            _mm256_castsi128_si256(cpu::from_array(lo)),
+                            cpu::from_array(hi),
+                        );
                         *xi = _mm256_shuffle_epi8(v, bswap);
-                        // SAFETY: vector `i < 40` of the 160-word buffer.
-                        unsafe {
-                            _mm256_storeu_si256(wkp.add(i), _mm256_add_epi64(*xi, k2(2 * i)))
-                        };
+                        wk.put(i, _mm256_add_epi64(*xi, k2(2 * i)));
                     }
 
                     let (a0, b0, c0, d0, e0, f0, g0, h0) = (a, b, c, d, e, f, g, h);
@@ -512,28 +495,23 @@ mod x86 {
                                     x[($i + 5) % 8],
                                     x[($i + 7) % 8],
                                 );
-                                // SAFETY: `v < 40`, and `2 * v + 2 <= 80`.
-                                unsafe {
-                                    _mm256_storeu_si256(
-                                        wkp.add(v),
-                                        _mm256_add_epi64(x[$i], k2(2 * v)),
-                                    )
-                                };
+                                wk.put(v, _mm256_add_epi64(x[$i], k2(2 * v)));
+
                             }};
                         }
                         step!(0);
                         step!(1);
                         step!(2);
                         step!(3);
-                        rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd0, r);
+                        rounds8!(round_x86, [a, b, c, d, e, f, g, h], |t| wk.word::<u64>(idx(t, 0)), r);
                         step!(4);
                         step!(5);
                         step!(6);
                         step!(7);
-                        rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd0, r + 8);
+                        rounds8!(round_x86, [a, b, c, d, e, f, g, h], |t| wk.word::<u64>(idx(t, 0)), r + 8);
                     }
-                    rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd0, 64);
-                    rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd0, 72);
+                    rounds8!(round_x86, [a, b, c, d, e, f, g, h], |t| wk.word::<u64>(idx(t, 0)), 64);
+                    rounds8!(round_x86, [a, b, c, d, e, f, g, h], |t| wk.word::<u64>(idx(t, 0)), 72);
                     a = a.wrapping_add(a0);
                     b = b.wrapping_add(b0);
                     c = c.wrapping_add(c0);
@@ -546,7 +524,7 @@ mod x86 {
                     if two {
                         let (a0, b0, c0, d0, e0, f0, g0, h0) = (a, b, c, d, e, f, g, h);
                         for r in (0..80).step_by(8) {
-                            rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd1, r);
+                            rounds8!(round_x86, [a, b, c, d, e, f, g, h], |t| wk.word::<u64>(idx(t, 1)), r);
                         }
                         a = a.wrapping_add(a0);
                         b = b.wrapping_add(b0);
@@ -565,30 +543,21 @@ mod x86 {
                 // vectors in `x` count as register copies, which with
                 // compiler spills are not covered: wiping them would force
                 // them into memory.
-                for i in 0..40 {
-                    // SAFETY: vector `i < 40` of the buffer, which `Wk`
-                    // aligns to 32 bytes.
-                    unsafe { core::ptr::write_volatile(wkp.add(i), _mm256_setzero_si256()) };
-                }
+                wk.wipe();
+
             }
         };
     }
 
     kernel!(
         /// AVX2 build of the kernel.
-        ///
-        /// # Safety
-        /// The CPU must support AVX2, BMI1 and BMI2.
-        compress_blocks_avx2,
+        blocks_avx2,
         "avx2,bmi1,bmi2",
         schedule_avx2
     );
     kernel!(
         /// AVX-512VL build of the kernel.
-        ///
-        /// # Safety
-        /// The CPU must support AVX2, AVX-512F, AVX-512VL, BMI1 and BMI2.
-        compress_blocks_avx512,
+        blocks_avx512,
         "avx2,avx512f,avx512vl,bmi1,bmi2",
         schedule_avx512
     );
@@ -612,22 +581,22 @@ mod x86 {
 /// data-dependent branches or memory indices: constant-time like the portable
 /// path, which it matches word for word (pinned by tests).
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
 mod xmm {
     use super::{K512, rotr, rounds8};
+    use crate::cpu;
     use core::arch::x86_64::*;
 
-    /// The `K + W` buffer: 40 vectors, aligned for them.
-    #[repr(C, align(16))]
-    struct Wk([u64; 80]);
+    cpu::entry! { Avx =>
+        /// Compresses the whole 128-byte blocks of `data` into `state`.
+        pub(super) fn compress_blocks_avx(state: &mut [u64; 8], data: &[u8]) = compress;
+    }
 
     /// `(K[t], K[t + 1])`.
     #[inline]
     #[target_feature(enable = "avx")]
     fn k2(t: usize) -> __m128i {
         let k: &[u64; 2] = K512[t..t + 2].try_into().unwrap();
-        // SAFETY: `k` is 16 readable bytes (the load is unaligned).
-        unsafe { _mm_loadu_si128(k.as_ptr().cast()) }
+        cpu::from_array(k)
     }
 
     #[inline]
@@ -659,78 +628,82 @@ mod xmm {
         _mm_add_epi64(_mm_add_epi64(x0, w9), _mm_add_epi64(s0, s1))
     }
 
-    /// Compresses the whole 128-byte blocks of `data` into `state`.
-    ///
-    /// # Safety
-    /// The CPU must support AVX.
     #[target_feature(enable = "avx")]
-    pub(super) unsafe fn compress_blocks_avx(state: &mut [u64; 8], data: &[u8]) {
-        // SAFETY: every load stays inside one 128-byte block, and every
-        // access through `wkw`/`wkp` inside the 40-vector buffer, which `Wk`
-        // aligns to 16 bytes.
-        unsafe {
-            // Byte-reverse each 64-bit word (big-endian load).
-            let bswap = _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
-            let mut wk = Wk([0; 80]);
-            // Every buffer access goes through this one pointer.
-            let wkw: *mut u64 = wk.0.as_mut_ptr();
-            let wkp = wkw.cast::<__m128i>();
-            // `K + W` of round `t < 80`.
-            let rd = |t: usize| *wkw.add(t);
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    fn compress(state: &mut [u64; 8], data: &[u8]) {
+        // Byte-reverse each 64-bit word (big-endian load).
+        let bswap = _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+        let mut wk = cpu::WordBuffer::<__m128i, 40>::zeroed();
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
-            for block in data.as_chunks::<128>().0 {
-                let p = block.as_ptr().cast::<__m128i>();
-                let mut x = [_mm_setzero_si128(); 8];
-                for (i, xi) in x.iter_mut().enumerate() {
-                    *xi = _mm_shuffle_epi8(_mm_loadu_si128(p.add(i)), bswap);
-                    _mm_store_si128(wkp.add(i), _mm_add_epi64(*xi, k2(2 * i)));
-                }
-                let (a0, b0, c0, d0, e0, f0, g0, h0) = (a, b, c, d, e, f, g, h);
-                for r in (0..64).step_by(16) {
-                    macro_rules! step {
-                        ($i:literal) => {{
-                            let t = r + 16 + 2 * $i;
-                            x[$i] = schedule(
-                                x[$i],
-                                x[($i + 1) % 8],
-                                x[($i + 4) % 8],
-                                x[($i + 5) % 8],
-                                x[($i + 7) % 8],
-                            );
-                            _mm_store_si128(wkp.add(t / 2), _mm_add_epi64(x[$i], k2(t)));
-                        }};
-                    }
-                    step!(0);
-                    step!(1);
-                    step!(2);
-                    step!(3);
-                    rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd, r);
-                    step!(4);
-                    step!(5);
-                    step!(6);
-                    step!(7);
-                    rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd, r + 8);
-                }
-                rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd, 64);
-                rounds8!(round_x86, [a, b, c, d, e, f, g, h], rd, 72);
-                a = a.wrapping_add(a0);
-                b = b.wrapping_add(b0);
-                c = c.wrapping_add(c0);
-                d = d.wrapping_add(d0);
-                e = e.wrapping_add(e0);
-                f = f.wrapping_add(f0);
-                g = g.wrapping_add(g0);
-                h = h.wrapping_add(h0);
+        for block in data.as_chunks::<128>().0 {
+            let mut x = [_mm_setzero_si128(); 8];
+            let words: &[[u8; 16]; 8] = block.as_chunks().0.try_into().unwrap();
+            for (i, xi) in x.iter_mut().enumerate() {
+                *xi = _mm_shuffle_epi8(cpu::from_array(&words[i]), bswap);
+                wk.put(i, _mm_add_epi64(*xi, k2(2 * i)));
             }
-            *state = [a, b, c, d, e, f, g, h];
-            // The buffer holds message-derived words (key material under
-            // HMAC). As in the 256-bit kernels, the schedule vectors in `x`,
-            // register copies and compiler spills are not covered.
-            for i in 0..40 {
-                core::ptr::write_volatile(wkp.add(i), _mm_setzero_si128());
+            let (a0, b0, c0, d0, e0, f0, g0, h0) = (a, b, c, d, e, f, g, h);
+            for r in (0..64).step_by(16) {
+                macro_rules! step {
+                    ($i:literal) => {{
+                        let t = r + 16 + 2 * $i;
+                        x[$i] = schedule(
+                            x[$i],
+                            x[($i + 1) % 8],
+                            x[($i + 4) % 8],
+                            x[($i + 5) % 8],
+                            x[($i + 7) % 8],
+                        );
+                        wk.put(t / 2, _mm_add_epi64(x[$i], k2(t)));
+                    }};
+                }
+                step!(0);
+                step!(1);
+                step!(2);
+                step!(3);
+                rounds8!(
+                    round_x86,
+                    [a, b, c, d, e, f, g, h],
+                    |t| wk.word::<u64>(t),
+                    r
+                );
+                step!(4);
+                step!(5);
+                step!(6);
+                step!(7);
+                rounds8!(
+                    round_x86,
+                    [a, b, c, d, e, f, g, h],
+                    |t| wk.word::<u64>(t),
+                    r + 8
+                );
             }
+            rounds8!(
+                round_x86,
+                [a, b, c, d, e, f, g, h],
+                |t| wk.word::<u64>(t),
+                64
+            );
+            rounds8!(
+                round_x86,
+                [a, b, c, d, e, f, g, h],
+                |t| wk.word::<u64>(t),
+                72
+            );
+            a = a.wrapping_add(a0);
+            b = b.wrapping_add(b0);
+            c = c.wrapping_add(c0);
+            d = d.wrapping_add(d0);
+            e = e.wrapping_add(e0);
+            f = f.wrapping_add(f0);
+            g = g.wrapping_add(g0);
+            h = h.wrapping_add(h0);
         }
+        *state = [a, b, c, d, e, f, g, h];
+        // The buffer holds message-derived words (key material under
+        // HMAC). As in the 256-bit kernels, the schedule vectors in `x`,
+        // register copies and compiler spills are not covered.
+        wk.wipe();
     }
 }
 
@@ -947,6 +920,30 @@ mod tests {
         one::<Sha384>(H384, data);
     }
 
+    /// The known answers and the portable comparison at every capability
+    /// level. HMAC and short messages compress one block at a time, long ones
+    /// many, and the two can pick different kernels.
+    #[test]
+    fn dispatched_digest_at_every_level() {
+        let ran = crate::cpu::levels::at_every_level("sha512", || {
+            sha512_vectors();
+            sha384_vectors();
+            streaming_matches_oneshot();
+            let data = test_bytes(1300, 0x5eed);
+            for len in [0, 111, 112, 127, 128, 129, 255, 256, 257, 640, 1300] {
+                check_all_variants(&data[..len]);
+            }
+        });
+        #[cfg(target_arch = "x86_64")]
+        ran.expect("sandybridge", "sha512::xmm::compress_blocks_avx")
+            .expect("haswell", "sha512::x86::compress_blocks_avx2")
+            .expect("skylake-x", "sha512::x86::compress_blocks_avx512");
+        #[cfg(target_arch = "aarch64")]
+        ran.expect("armv8-sha512", "sha_hw::arm::compress512_blocks");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = ran;
+    }
+
     #[test]
     fn dispatched_matches_portable_short_lengths() {
         let data = test_bytes(600, 0x5eed);
@@ -969,23 +966,20 @@ mod tests {
     /// heap allocation.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    #[allow(unsafe_code)] // calls the `unsafe` kernels directly
     fn every_kernel_matches_the_textbook_loop() {
-        use crate::cpu;
-        type Kernel = unsafe fn(&mut [u64; 8], &[u8]);
+        use crate::cpu::{Avx, Avx2Bmi, Avx512VlBmi};
+        type Kernel = fn(&mut [u64; 8], &[u8]);
         let kernels: [(&str, bool, Kernel); 4] = [
             ("portable", true, compress512_soft_blocks),
-            (
-                "avx2",
-                cpu::avx2() && cpu::bmi1() && cpu::bmi2(),
-                x86::compress_blocks_avx2,
-            ),
-            (
-                "avx512",
-                cpu::avx2() && cpu::avx512vl() && cpu::bmi1() && cpu::bmi2(),
-                x86::compress_blocks_avx512,
-            ),
-            ("avx", cpu::avx(), xmm::compress_blocks_avx),
+            ("avx2", Avx2Bmi::get().is_some(), |h, data| {
+                x86::compress_blocks_avx2(Avx2Bmi::get().unwrap(), h, data);
+            }),
+            ("avx512", Avx512VlBmi::get().is_some(), |h, data| {
+                x86::compress_blocks_avx512(Avx512VlBmi::get().unwrap(), h, data);
+            }),
+            ("avx", Avx::get().is_some(), |h, data| {
+                xmm::compress_blocks_avx(Avx::get().unwrap(), h, data);
+            }),
         ];
         let mut s = 0x0123_4567_89ab_cdefu64;
         let mut next = || {
@@ -1010,8 +1004,7 @@ mod tests {
                 let mut want = iv;
                 textbook(&mut want, &data[offset..]);
                 let mut got = iv;
-                // SAFETY: the features were checked above.
-                unsafe { kernel(&mut got, &data[offset..]) };
+                kernel(&mut got, &data[offset..]);
                 assert_eq!(got, want, "sha512 {name}, {blocks} blocks at {offset}");
             }
         }
@@ -1021,18 +1014,13 @@ mod tests {
     /// for every block. Runs only where the extension exists.
     #[cfg(target_arch = "aarch64")]
     #[test]
-    #[allow(unsafe_code)] // calls the `unsafe` hardware backend directly
     fn sha512_hardware_matches_software() {
         // See the note in `sha1.rs`: report skip-vs-run so a green suite is not
         // mistaken for evidence that the hardware kernel ran. On x86 this is the
         // SHA512-extension path, which no CPU here can reach yet.
-        if !crate::cpu::report_kernel(
-            "sha512",
-            &"hardware kernel vs software",
-            super::super::sha_hw::sha512_supported(),
-        ) {
-            return;
-        }
+        let isa = crate::cpu::ArmSha512::get();
+        crate::cpu::report_kernel("sha512", &"hardware kernel vs software", isa.is_some());
+        let Some(isa) = isa else { return };
         let mut s = 0x0123_4567_89ab_cdefu64;
         let mut next = || {
             s ^= s << 13;
@@ -1055,8 +1043,7 @@ mod tests {
             let mut a = sw;
             let mut b = hw;
             compress512_soft(&mut a, &block);
-            // SAFETY: the `sha512_supported()` check above returned early.
-            unsafe { super::super::sha_hw::compress512(&mut b, &block) };
+            super::super::sha_hw::compress512_blocks(isa, &mut b, &block);
             assert_eq!(a, b, "sha512 HW/soft mismatch");
         }
         // Dispatched digest must equal a pure-software digest of the same data.

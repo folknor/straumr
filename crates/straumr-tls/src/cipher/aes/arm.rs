@@ -4,9 +4,7 @@
 //! intrinsics. The AESE/AESD instructions are data-independent (constant-time)
 //! in hardware, preserving the crate's constant-time guarantee.
 //!
-//! Every entry point is `#[target_feature(enable = "aes")]` (NEON is baseline on
-//! aarch64) and therefore `unsafe`: callers in [`super`] invoke them only after
-//! a runtime `crate::cpu::aes()` check. The round keys are
+//! The round keys are
 //! read straight from the software-expanded FIPS-197 `rk` byte array, one
 //! `vld1q` per round key per group of blocks - never copied into a stack
 //! array, so there is no schedule spill to wipe and no memcpy prologue.
@@ -25,20 +23,41 @@
 //! forward schedule taken in reverse (equivalent inverse cipher); the
 //! InvMixColumns of the middle round keys is applied on the fly, once per key
 //! per group, so no transformed schedule ever exists in memory.
-#![allow(unsafe_code)]
-// Compute-only NEON intrinsics are safe to call inside a `#[target_feature]` fn
-// (target_feature_11), so the uniform body-level `unsafe` is redundant in the
-// pointer-free helpers; keep it for consistency and silence the style lint.
-#![allow(unused_unsafe)]
-
 use super::Schedule;
+use crate::cpu;
 use core::arch::aarch64::*;
+
+cpu::entry! { ArmAes =>
+    /// SubWord for the key schedule.
+    pub(super) fn sub_word(w: [u8; 4]) -> [u8; 4] = sub_word_kernel;
+}
+cpu::entry! { ArmAes =>
+    /// Single forward block.
+    pub(super) fn encrypt_block{S: Schedule}[S](round_keys: &S, block: &mut [u8; 16]) = encrypt_one;
+}
+cpu::entry! { ArmAes =>
+    /// Single inverse block.
+    pub(super) fn decrypt_block{S: Schedule}[S](round_keys: &S, block: &mut [u8; 16]) = decrypt_one;
+}
+cpu::entry! { ArmAes =>
+    /// Forward permutation over the independent blocks of `blocks`.
+    pub(super) fn encrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = encrypt_many;
+}
+cpu::entry! { ArmAes =>
+    /// Inverse permutation over the independent blocks of `blocks`.
+    pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = decrypt_many;
+}
+#[cfg(test)]
+cpu::entry! { ArmAes =>
+    /// One bare AES round.
+    pub(super) fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] = aes_round_kernel;
+}
 
 /// Loads round key `i` as a complete block.
 #[inline]
 #[target_feature(enable = "aes")]
-pub(in crate::cipher) unsafe fn rk(rk: &impl Schedule, i: usize) -> uint8x16_t {
-    unsafe { vld1q_u8(rk.keys()[i].as_ptr()) }
+pub(in crate::cipher) fn rk(rk: &impl Schedule, i: usize) -> uint8x16_t {
+    cpu::from_array(&rk.keys()[i])
 }
 
 /// Forward cipher over `N` independent blocks held in registers, round-major:
@@ -47,19 +66,17 @@ pub(in crate::cipher) unsafe fn rk(rk: &impl Schedule, i: usize) -> uint8x16_t {
 /// holds `NR + 1` keys.
 #[inline]
 #[target_feature(enable = "aes")]
-unsafe fn enc_n<S: Schedule, const N: usize>(round_keys: &S, b: &mut [uint8x16_t; N]) {
-    unsafe {
-        for r in 0..S::NR - 1 {
-            let k = rk(round_keys, r);
-            for bj in b.iter_mut() {
-                *bj = vaesmcq_u8(vaeseq_u8(*bj, k));
-            }
-        }
-        let k = rk(round_keys, S::NR - 1);
-        let last = rk(round_keys, S::NR);
+fn enc_n<S: Schedule, const N: usize>(round_keys: &S, b: &mut [uint8x16_t; N]) {
+    for r in 0..S::NR - 1 {
+        let k = rk(round_keys, r);
         for bj in b.iter_mut() {
-            *bj = veorq_u8(vaeseq_u8(*bj, k), last);
+            *bj = vaesmcq_u8(vaeseq_u8(*bj, k));
         }
+    }
+    let k = rk(round_keys, S::NR - 1);
+    let last = rk(round_keys, S::NR);
+    for bj in b.iter_mut() {
+        *bj = veorq_u8(vaeseq_u8(*bj, k), last);
     }
 }
 
@@ -71,67 +88,41 @@ unsafe fn enc_n<S: Schedule, const N: usize>(round_keys: &S, b: &mut [uint8x16_t
 /// rounds. `AESD(x,k) = InvSubBytes(InvShiftRows(x XOR k))`.
 #[inline]
 #[target_feature(enable = "aes")]
-unsafe fn dec_n<S: Schedule, const N: usize>(round_keys: &S, b: &mut [uint8x16_t; N]) {
-    unsafe {
-        let k = rk(round_keys, S::NR);
+fn dec_n<S: Schedule, const N: usize>(round_keys: &S, b: &mut [uint8x16_t; N]) {
+    let k = rk(round_keys, S::NR);
+    for bj in b.iter_mut() {
+        *bj = vaesdq_u8(*bj, k);
+    }
+    for r in (1..S::NR).rev() {
+        let k = vaesimcq_u8(rk(round_keys, r));
         for bj in b.iter_mut() {
-            *bj = vaesdq_u8(*bj, k);
+            *bj = vaesdq_u8(vaesimcq_u8(*bj), k);
         }
-        for r in (1..S::NR).rev() {
-            let k = vaesimcq_u8(rk(round_keys, r));
-            for bj in b.iter_mut() {
-                *bj = vaesdq_u8(vaesimcq_u8(*bj), k);
-            }
-        }
-        let k = rk(round_keys, 0);
-        for bj in b.iter_mut() {
-            *bj = veorq_u8(*bj, k);
-        }
+    }
+    let k = rk(round_keys, 0);
+    for bj in b.iter_mut() {
+        *bj = veorq_u8(*bj, k);
     }
 }
 
-/// Loads `N` consecutive blocks from `p`.
+/// Loads `N` blocks.
 #[inline]
 #[target_feature(enable = "aes")]
-unsafe fn load_n<const N: usize>(p: *const u8) -> [uint8x16_t; N] {
-    unsafe {
-        let mut b = [vdupq_n_u8(0); N];
-        for (j, bj) in b.iter_mut().enumerate() {
-            *bj = vld1q_u8(p.add(j * 16));
-        }
-        b
+fn load_n<const N: usize>(blocks: &[[u8; 16]; N]) -> [uint8x16_t; N] {
+    let mut b = [vdupq_n_u8(0); N];
+    for (bj, block) in b.iter_mut().zip(blocks) {
+        *bj = cpu::from_array(block);
     }
+    b
 }
 
-/// Stores `N` consecutive blocks to `p`.
+/// Stores `N` blocks.
 #[inline]
 #[target_feature(enable = "aes")]
-unsafe fn store_n<const N: usize>(p: *mut u8, b: &[uint8x16_t; N]) {
-    unsafe {
-        for (j, bj) in b.iter().enumerate() {
-            vst1q_u8(p.add(j * 16), *bj);
-        }
+fn store_n<const N: usize>(blocks: &mut [[u8; 16]; N], b: &[uint8x16_t; N]) {
+    for (bj, block) in b.iter().zip(blocks) {
+        cpu::to_array(block, *bj);
     }
-}
-
-/// Best-effort wipe of a block group before the frame is released: a
-/// **volatile** zero store per lane followed by a compiler fence, the same
-/// contract as [`crate::zeroize::Zeroize`] (which cannot be used directly:
-/// `uint8x16_t` is a vendor vector type, not a `DefaultIsZeroes` scalar).
-/// The eight pipelined blocks normally live in registers, but if the
-/// allocator spills any, the slot would otherwise keep the last group's
-/// output (raw keystream when the caller is a CTR mode) on the stack.
-#[inline]
-#[target_feature(enable = "aes")]
-pub(in crate::cipher) unsafe fn wipe(v: &mut [uint8x16_t]) {
-    for x in v.iter_mut() {
-        // SAFETY: `x` is a live `&mut uint8x16_t`, hence non-null, properly
-        // aligned and exclusively held; a volatile store of a zero vector
-        // through it is what `*x = vdupq_n_u8(0)` does, minus the optimizer's
-        // licence to treat it as a dead store.
-        unsafe { core::ptr::write_volatile(x, vdupq_n_u8(0)) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// One bare AES round (AESENC semantics): `MixColumns(ShiftRows(SubBytes(state)))
@@ -139,109 +130,95 @@ pub(in crate::cipher) unsafe fn wipe(v: &mut [uint8x16_t]) {
 /// zero key is a no-op), `vaesmcq_u8` the MixColumns, then XOR the round key.
 #[target_feature(enable = "aes")]
 #[cfg(test)]
-pub(super) unsafe fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    unsafe {
-        let s = vld1q_u8(state.as_ptr());
-        let k = vld1q_u8(rk.as_ptr());
-        let r = veorq_u8(vaesmcq_u8(vaeseq_u8(s, vdupq_n_u8(0))), k);
-        let mut out = [0u8; 16];
-        vst1q_u8(out.as_mut_ptr(), r);
-        out
-    }
+fn aes_round_kernel(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
+    let s = cpu::from_array(&state);
+    let k = cpu::from_array(&rk);
+    let r = veorq_u8(vaesmcq_u8(vaeseq_u8(s, vdupq_n_u8(0))), k);
+    let mut out = [0u8; 16];
+    cpu::to_array(&mut out, r);
+    out
 }
 
 /// SubWord for the key schedule. With the word broadcast to all four columns,
 /// ShiftRows only moves bytes between identical columns, so lane 0 of
 /// `AESE(dup(w), 0)` is exactly `SubBytes(w)`.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn sub_word(w: [u8; 4]) -> [u8; 4] {
-    unsafe {
-        let v = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(w)));
-        let s = vaeseq_u8(v, vdupq_n_u8(0));
-        vgetq_lane_u32::<0>(vreinterpretq_u32_u8(s)).to_le_bytes()
-    }
+fn sub_word_kernel(w: [u8; 4]) -> [u8; 4] {
+    let v = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(w)));
+    let s = vaeseq_u8(v, vdupq_n_u8(0));
+    vgetq_lane_u32::<0>(vreinterpretq_u32_u8(s)).to_le_bytes()
 }
 
 /// Single forward block. The state stays in registers and the round keys are
 /// read from the schedule, so nothing secret touches this frame.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn encrypt_block<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
-    unsafe {
-        let mut b = [vld1q_u8(block.as_ptr())];
-        enc_n::<S, 1>(round_keys, &mut b);
-        vst1q_u8(block.as_mut_ptr(), b[0]);
-    }
+fn encrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
+    let mut b = [cpu::from_array(block)];
+    enc_n::<S, 1>(round_keys, &mut b);
+    cpu::to_array(block, b[0]);
 }
 
 /// Single inverse block.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn decrypt_block<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
-    unsafe {
-        let mut b = [vld1q_u8(block.as_ptr())];
-        dec_n::<S, 1>(round_keys, &mut b);
-        vst1q_u8(block.as_mut_ptr(), b[0]);
-    }
+fn decrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
+    let mut b = [cpu::from_array(block)];
+    dec_n::<S, 1>(round_keys, &mut b);
+    cpu::to_array(block, b[0]);
 }
 
 /// Forward permutation over independent 16-byte blocks, eight at a time
 /// round-major, then a four-block group and single blocks for the remainder.
 /// `blocks.len()` must be a multiple of 16.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn encrypt_blocks<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
-    unsafe {
-        let mut wide = blocks.chunks_exact_mut(16 * 8);
-        // Hoisted so the wipe below covers the last group's outputs (raw
-        // keystream when the caller is a CTR mode).
-        let mut b = [vdupq_n_u8(0); 8];
-        for c in &mut wide {
-            b = load_n::<8>(c.as_ptr());
-            enc_n::<S, 8>(round_keys, &mut b);
-            store_n::<8>(c.as_mut_ptr(), &b);
-        }
-        let mut rest = wide.into_remainder();
-        if rest.len() >= 64 {
-            let mut q = load_n::<4>(rest.as_ptr());
-            enc_n::<S, 4>(round_keys, &mut q);
-            store_n::<4>(rest.as_mut_ptr(), &q);
-            b[..4].copy_from_slice(&q);
-            rest = &mut rest[64..];
-        }
-        for block in rest.chunks_exact_mut(16) {
-            let mut s = [vld1q_u8(block.as_ptr())];
-            enc_n::<S, 1>(round_keys, &mut s);
-            vst1q_u8(block.as_mut_ptr(), s[0]);
-            b[0] = s[0];
-        }
-        wipe(&mut b);
+fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
+    let (groups, rest) = blocks.as_chunks_mut::<16>().0.as_chunks_mut::<8>();
+    // Hoisted so the wipe below covers the last group's outputs (raw
+    // keystream when the caller is a CTR mode).
+    let mut b = [vdupq_n_u8(0); 8];
+    for c in groups {
+        b = load_n::<8>(c);
+        enc_n::<S, 8>(round_keys, &mut b);
+        store_n::<8>(c, &b);
     }
+    let (fours, rest) = rest.as_chunks_mut::<4>();
+    for c in fours {
+        let mut q = load_n::<4>(c);
+        enc_n::<S, 4>(round_keys, &mut q);
+        store_n::<4>(c, &q);
+        b[..4].copy_from_slice(&q);
+    }
+    for block in rest {
+        let mut s = [cpu::from_array(block)];
+        enc_n::<S, 1>(round_keys, &mut s);
+        cpu::to_array(block, s[0]);
+        b[0] = s[0];
+    }
+    cpu::wipe(&mut b);
 }
 
 /// Inverse permutation over independent 16-byte blocks, eight at a time
 /// round-major. `blocks.len()` must be a multiple of 16.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn decrypt_blocks<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
-    unsafe {
-        let mut wide = blocks.chunks_exact_mut(16 * 8);
-        let mut b = [vdupq_n_u8(0); 8];
-        for c in &mut wide {
-            b = load_n::<8>(c.as_ptr());
-            dec_n::<S, 8>(round_keys, &mut b);
-            store_n::<8>(c.as_mut_ptr(), &b);
-        }
-        let mut rest = wide.into_remainder();
-        if rest.len() >= 64 {
-            let mut q = load_n::<4>(rest.as_ptr());
-            dec_n::<S, 4>(round_keys, &mut q);
-            store_n::<4>(rest.as_mut_ptr(), &q);
-            b[..4].copy_from_slice(&q);
-            rest = &mut rest[64..];
-        }
-        for block in rest.chunks_exact_mut(16) {
-            let mut s = [vld1q_u8(block.as_ptr())];
-            dec_n::<S, 1>(round_keys, &mut s);
-            vst1q_u8(block.as_mut_ptr(), s[0]);
-            b[0] = s[0];
-        }
-        wipe(&mut b);
+fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
+    let (groups, rest) = blocks.as_chunks_mut::<16>().0.as_chunks_mut::<8>();
+    let mut b = [vdupq_n_u8(0); 8];
+    for c in groups {
+        b = load_n::<8>(c);
+        dec_n::<S, 8>(round_keys, &mut b);
+        store_n::<8>(c, &b);
     }
+    let (fours, rest) = rest.as_chunks_mut::<4>();
+    for c in fours {
+        let mut q = load_n::<4>(c);
+        dec_n::<S, 4>(round_keys, &mut q);
+        store_n::<4>(c, &q);
+        b[..4].copy_from_slice(&q);
+    }
+    for block in rest {
+        let mut s = [cpu::from_array(block)];
+        dec_n::<S, 1>(round_keys, &mut s);
+        cpu::to_array(block, s[0]);
+        b[0] = s[0];
+    }
+    cpu::wipe(&mut b);
 }

@@ -10,7 +10,7 @@
 )]
 
 #[cfg(target_arch = "x86_64")]
-use super::aes::{with_schedule, x86};
+use super::aes::{with_schedule, x86_wide};
 use super::{InvalidLength, aes::AesKey};
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -43,12 +43,13 @@ impl Cbc {
             return Err(InvalidLength);
         }
         #[cfg(target_arch = "x86_64")]
-        #[allow(unsafe_code)]
-        if self.cipher.wide_tier().is_some() {
-            // SAFETY: the key captured a supported tier and data consists of whole blocks.
-            with_schedule!(&self.cipher, |s| unsafe {
-                x86::cbc_encrypt(s, &mut self.chain, data);
-            });
+        if let Some(t) = self.cipher.wide_tier() {
+            with_schedule!(&self.cipher, |s| x86_wide::cbc_encrypt(
+                t.xmm(),
+                s,
+                &mut self.chain,
+                data
+            ));
             return Ok(());
         }
         let (blocks, _) = data.as_chunks_mut::<16>();
@@ -73,12 +74,13 @@ impl Cbc {
             return Err(InvalidLength);
         }
         #[cfg(target_arch = "x86_64")]
-        #[allow(unsafe_code)]
         if let Some(t) = self.cipher.wide_tier() {
-            // SAFETY: the key captured a supported tier and data consists of whole blocks.
-            with_schedule!(&self.cipher, |s| unsafe {
-                x86::cbc_decrypt(t, s, &mut self.chain, data);
-            });
+            with_schedule!(&self.cipher, |s| x86_wide::cbc_decrypt(
+                t,
+                s,
+                &mut self.chain,
+                data
+            ));
             return Ok(());
         }
         // Unlike encryption, CBC decryption is parallel: every block's

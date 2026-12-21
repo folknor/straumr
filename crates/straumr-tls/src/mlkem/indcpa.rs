@@ -17,6 +17,10 @@
 
 use super::MlKem768;
 use super::poly::{self, N, Poly};
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::{Avx2, Avx512f};
+#[cfg(target_arch = "x86_64")]
+use crate::hash::keccak_x4::{KeccakXn, LANES, LANES8, MAX_RATE, Permute};
 use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
 use crate::zeroize::Zeroize;
 
@@ -42,16 +46,14 @@ fn gen_matrix_entry(seed: &[u8; 32], x: u8, y: u8, out: &mut Poly) {
 /// Fills `L` matrix entries at a time from the `L`-way Keccak kernel, starting
 /// at `done`, and returns the new `done`. Generic over the lane count so one
 /// body serves both the AVX2 (4) and AVX-512 (8) kernels.
-///
-/// Callers must have checked `supported_lanes::<L>()`.
 #[cfg(target_arch = "x86_64")]
-fn gen_matrix_batched<const K: usize, const L: usize>(
+fn gen_matrix_batched<P: Permute<L>, const K: usize, const L: usize>(
+    kernel: P,
     seed: &[u8; 32],
     transposed: bool,
     a: &mut [[Poly; K]; K],
     mut done: usize,
 ) -> usize {
-    use crate::hash::keccak_x4::{KeccakXn, MAX_RATE};
     while done + L <= K * K {
         let mut msgs = [[0u8; 34]; L];
         for (l, msg) in msgs.iter_mut().enumerate() {
@@ -66,7 +68,7 @@ fn gen_matrix_batched<const K: usize, const L: usize>(
             msg[33] = y;
         }
         let msgs_ref: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-        let mut xof = KeccakXn::<L>::new(XOF_BLOCK, msgs_ref, 0x1F);
+        let mut xof = KeccakXn::new(kernel, XOF_BLOCK, msgs_ref, 0x1F);
         let mut blocks = [[0u8; MAX_RATE]; L];
         let mut ctrs = [0usize; L];
         while ctrs.iter().any(|&c| c < N) {
@@ -97,14 +99,13 @@ fn gen_matrix<const K: usize>(seed: &[u8; 32], transposed: bool) -> [[Poly; K]; 
 
     #[cfg(target_arch = "x86_64")]
     {
-        use crate::hash::keccak_x4::{LANES, LANES8, supported, supported8};
         // Widest kernel first, then the narrower one mops up what is left; the
         // scalar loop below takes the final `K² mod L` entries.
-        if supported8() {
-            done = gen_matrix_batched::<K, LANES8>(seed, transposed, &mut a, done);
+        if let Some(kernel) = Avx512f::get() {
+            done = gen_matrix_batched::<_, K, LANES8>(kernel, seed, transposed, &mut a, done);
         }
-        if supported() {
-            done = gen_matrix_batched::<K, LANES>(seed, transposed, &mut a, done);
+        if let Some(kernel) = Avx2::get() {
+            done = gen_matrix_batched::<_, K, LANES>(kernel, seed, transposed, &mut a, done);
         }
     }
 
@@ -143,12 +144,15 @@ fn getnoise<const ETA: usize>(seed: &[u8; 32], nonce: u8) -> Poly {
 
 /// `L` [`getnoise`] PRF streams squeezed in parallel by the `L`-way Keccak
 /// kernel: `PRF_η(seed, nonces[l])` then `SamplePolyCBD_η` per lane.
-/// Byte-identical to four scalar calls. The kernel is branch-free in the
+/// Byte-identical to `L` scalar calls. The kernel is branch-free in the
 /// state, so the secret seed sees the same bitwise-only pipeline as the
 /// scalar sponge; all buffers holding key-derived bytes are wiped.
 #[cfg(target_arch = "x86_64")]
-fn getnoise_xn<const ETA: usize, const L: usize>(seed: &[u8; 32], nonces: [u8; L]) -> [Poly; L] {
-    use crate::hash::keccak_x4::{KeccakXn, MAX_RATE};
+fn getnoise_xn<P: Permute<L>, const ETA: usize, const L: usize>(
+    kernel: P,
+    seed: &[u8; 32],
+    nonces: [u8; L],
+) -> [Poly; L] {
     /// The SHAKE256 rate.
     const RATE: usize = 136;
     let need = 64 * ETA;
@@ -160,7 +164,7 @@ fn getnoise_xn<const ETA: usize, const L: usize>(seed: &[u8; 32], nonces: [u8; L
         msg[32] = nonces[l];
     }
     let msgs_ref: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-    let mut x4 = KeccakXn::<L>::new(RATE, msgs_ref, 0x1F);
+    let mut x4 = KeccakXn::new(kernel, RATE, msgs_ref, 0x1F);
 
     let mut bufs = [[0u8; 2 * RATE]; L];
     let mut blocks = [[0u8; MAX_RATE]; L];
@@ -193,19 +197,18 @@ fn fill_noise<const ETA: usize>(seed: &[u8; 32], base: u8, out: &mut [Poly]) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        use crate::hash::keccak_x4::{LANES, LANES8, supported, supported8};
-        if supported8() {
+        if let Some(kernel) = Avx512f::get() {
             while idx + LANES8 <= out.len() {
                 let nonces = core::array::from_fn(|l| base + (idx + l) as u8);
-                let polys = getnoise_xn::<ETA, LANES8>(seed, nonces);
+                let polys = getnoise_xn::<_, ETA, LANES8>(kernel, seed, nonces);
                 out[idx..idx + LANES8].copy_from_slice(&polys);
                 idx += LANES8;
             }
         }
-        if supported() {
+        if let Some(kernel) = Avx2::get() {
             while idx + LANES <= out.len() {
                 let nonces = core::array::from_fn(|l| base + (idx + l) as u8);
-                let polys = getnoise_xn::<ETA, LANES>(seed, nonces);
+                let polys = getnoise_xn::<_, ETA, LANES>(kernel, seed, nonces);
                 out[idx..idx + LANES].copy_from_slice(&polys);
                 idx += LANES;
             }

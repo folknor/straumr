@@ -1,35 +1,53 @@
 # CPU dispatch and memory audit
 
-The review covered every literal target-feature attribute and unsafe block
-in the source, including tests and non-host targets, before macro expansion
-(the wide AES entry attributes, for one, each generate several entry points).
+The review covered every accelerated kernel and unsafe block in the source,
+including tests and non-host targets.
 
 ## Dispatch
 
 Build distributable binaries with the baseline CPU. A global native target
 can generate unsupported instructions outside any guarded function and can
 make a standard feature probe a compile-time constant. The unit test
-`build_stays_within_sandy_bridge` fails a test build compiled with any
-feature beyond Sandy Bridge unless `STRAUMR_NATIVE_BUILD` declares it native
+`build_stays_within_sandy_bridge` fails a test build compiled with any of the
+later features it lists unless `STRAUMR_NATIVE_BUILD` declares it native
 (see `docs/test-environment.md`).
 
 `src/cpu.rs` uses Rust's OS-aware feature detection. On x86-64 this includes
 the XCR0 requirements for AVX (XMM and YMM) and AVX-512 (also opmask and
-both ZMM components). The old detector could accept AVX-512F without AVX2,
-FMA or F16C. Rust enables all three inside such a function. The cached
-feature set now checks the [Rust feature implications](https://doc.rust-lang.org/reference/attributes/codegen.html#x86-or-x86_64)
-after applying any test mask. This matters for guests with individual
-CPUID bits hidden. Unit tests remove prerequisites one at a time.
+both ZMM components).
+
+A kernel runs only on a token, a zero-sized proof that the CPU has the
+kernel's features. A token's features are listed once, in the table in
+`src/cpu.rs`. The run-time check and the `#[target_feature]` attribute of the
+kernel's entry point are both generated from that row, and the compiler checks
+the rest: a kernel does not compile if it enables a feature its token does not
+prove, or uses an intrinsic its features do not cover. `src/cpu.rs` describes
+the two forms a kernel can take. Keys, moduli and sponges carry the token of
+the kernel they were made for, so nothing is probed again.
+
+A token requires the whole of its row, and whatever
+[rustc implies](https://doc.rust-lang.org/reference/attributes/codegen.html#x86-or-x86_64)
+by it: AVX-512F also needs AVX2, FMA and F16C, which rustc enables inside such
+a function. This matters for guests with individual CPUID bits hidden. Unit
+tests remove each feature in turn, and compare the table of implied features
+with the installed compiler.
+
+Unit tests run the known answers of each primitive at every capability level
+the host can stand in for, from no features to all of them
+(`src/cpu/levels.rs`), and fail if a level the host covers is not routed to the kernel it
+should get. A newer CPU standing in for an older one tests the dispatch
+and the arithmetic. That no newer instruction runs there rests on the
+compiler's check, and on building for the baseline.
 
 | Source under src | Entry requirements and memory bounds |
 |---|---|
-| cipher/aes/{mod,soft,x86,arm} | The private backend comes from AES plus SSE2 on x86 or AES plus NEON on Arm. The sealed schedules store 11 or 15 round keys of 16 bytes each. The round count is fixed by the schedule type. Batch entry points check for whole blocks. Single blocks and round inputs have fixed array sizes. |
+| cipher/aes/{mod,soft,x86,x86_wide,arm} | The private backend comes from AES plus SSE2 on x86 or AES plus NEON on Arm. The sealed schedules store 11 or 15 round keys of 16 bytes each. The round count is fixed by the schedule type. Batch entry points check for whole blocks. Single blocks and round inputs have fixed array sizes. |
 | cipher/wide_x86 | XMM requires AES, PCLMULQDQ, SSE2 and SSSE3. YMM adds AVX2, VAES and VPCLMULQDQ. ZMM adds AVX-512F and BW. Key expansion captures the supported tier for ECB, CBC, GHASH and fused GCM. Loads and stores are unaligned, with 1, 2 or 4 blocks per vector. Groups shrink for the tail, down to one XMM block. The power table covers eight vectors at the widest width. |
-| cipher/{ghash,gcm} | A detected tier guards reflected key-table construction and GHASH. The Arm path needs AES including PMULL and NEON. Whole blocks go to bulk kernels. Tails use bounded local blocks. Fused GCM takes the same typed AES schedule as the block kernels. |
-| cipher/{chacha20,poly1305,chacha20poly1305} | ChaCha uses AVX-512F, AVX2 or NEON. Poly1305 requires IFMA or AVX2 and nonempty multiples of 128 bytes for vector batches. Stitching requires IFMA, an empty MAC buffer and complete 1024-byte groups. The remainder uses the ordinary streaming path. |
+| cipher/{ghash,gcm} | The key's tier builds the reflected key table and runs GHASH. The Arm path needs AES including PMULL and NEON. Whole blocks go to bulk kernels. Tails use bounded local blocks. Fused GCM takes the same typed AES schedule as the block kernels. |
+| cipher/{chacha20,poly1305,chacha20poly1305} | ChaCha uses AVX-512F, AVX2, a four-block XMM kernel that requires AVX or SSSE3, or NEON. Short buffers and short tails take the scalar loop. Poly1305 requires IFMA or AVX2 and nonempty multiples of 128 bytes for vector batches. Stitching requires IFMA, an empty MAC buffer and complete 1024-byte groups. The remainder uses the ordinary streaming path. |
 | hash/{sha1,sha256,sha512,sha_hw} | SHA-1/256 require SHA and SSE through SSE4.1, or Arm SHA2 and NEON; without SHA, SHA-256 schedules in XMM and requires AVX or SSSE3. SHA-512 requires AVX2 and both BMI features, plus F and VL for the wider schedule, or Arm SHA3 including SHA2; its XMM schedule requires AVX. Whole 64/128-byte blocks, fixed state arrays and a separate final single block bound the loads. |
 | hash/keccak_x4 | AVX2 or AVX-512F. The interleaved permutation borrows exactly 25 × 4 or 25 × 8 words. Absorption checks the rate and leaves room for padding. |
-| bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers use unaligned intrinsics over eight or four u64 lanes respectively. |
+| bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers copy fixed arrays of eight or four u64 lanes respectively. |
 | bignum/safegcd, ec/p256_field | Empty assembly barriers constrain register optimization. They access no memory and issue no optional instructions. |
 | zeroize | Exclusive slices provide the extent. Volatile byte stores reach word alignment, whole words stay within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
 | rng/{mod,linux_getrandom,wasm} | Writable slices supply the pointer and byte count to the platform RNG or host import. Linux handles short reads and EINTR and rejects zero or oversized progress. The syscall assembly declares register inputs, outputs and clobbers. The test writer uses the supplied remaining buffer. |
@@ -38,7 +56,8 @@ CPUID bits hidden. Unit tests remove prerequisites one at a time.
 ## Secret-dependent work
 
 The Sandy Bridge record path uses AES-NI and carryless multiplication,
-scalar ChaCha add/XOR/rotate rounds and fixed-width Poly1305 arithmetic.
+ChaCha add/XOR/rotate rounds (four blocks at a time in XMM, scalar for short
+input) and fixed-width scalar Poly1305 arithmetic.
 Software AES uses Boolean S-box circuits and software GHASH uses 128
 masked steps. Tag comparisons scan the full fixed tag. SHA-2 and Keccak
 index by round and message position. ML-KEM uses reciprocal arithmetic,
@@ -86,12 +105,12 @@ fresh in-memory client and server connections, X25519, a verified P-256
 identity, AES-128-GCM and no resumption. The AEAD unit benchmark seals
 16 KiB in place with five bytes of AAD and distinct nonces, reusing the
 expanded key. It includes the unit-test dispatch instrumentation.
+The Xeon's ChaCha20-Poly1305 figure predates the XMM ChaCha kernel.
 After measurement we checked vector counts, removed unused curve accessors
 and updated comments. The dispatch evidence above is from the final build.
 
-`STRAUMR_TEST_CPU=portable` and `STRAUMR_TEST_CPU=sandybridge` only remove
-features in unit-test processes. Run the `cipher::`, `hash::` and
-`wycheproof::` filters with each mask. Integration tests link production
+`STRAUMR_TEST_CPU` holds a unit-test process to one capability level; the
+level tests above need no mask. Integration tests link production
 dispatch. The retained corpus is `testdata/wycheproof/`, regenerated by
 `tools/wycheproof/convert.py`. Filtered headers retain the upstream count
 alongside the checked local count.

@@ -34,6 +34,13 @@ construction. A hybrid-only group list excludes TLS 1.2 from the client
 offer and server selection. External signing still requires setting the
 minimum version to TLS 1.3 explicitly.
 
+Without a configured list, each version's suites are ranked for the CPU:
+AES-128-GCM, AES-256-GCM, then ChaCha20-Poly1305 where AES-GCM runs on
+hardware instructions, and ChaCha20-Poly1305 first where it does not. A
+client offering both versions lists the TLS 1.3 suites first. An observer
+can tell the two orders apart; configure a list for an offer that is the
+same everywhere.
+
 `Connection::negotiated_cipher_suite` returns the selected suite once known.
 Use its `codepoint()` or `name()` for diagnostics. Signers, pending requests
 and `Connection::peer_signature_scheme` use

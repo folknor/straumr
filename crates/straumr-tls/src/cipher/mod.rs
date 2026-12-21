@@ -38,8 +38,8 @@ pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 6] {
         ("poly1305", poly1305),
         (
             "chacha20poly1305",
-            // The stitched loop runs exactly where Poly1305's IFMA kernel can
-            // (`Poly1305::stitch_ready`), for messages of 1 KiB and more.
+            // The stitched loop takes the same token as Poly1305's IFMA
+            // kernel, for messages of 1 KiB and more.
             if poly1305 == "avx512ifma" {
                 "stitched-avx512ifma"
             } else {
@@ -209,10 +209,8 @@ impl From<TagMismatch> for AeadError {
     }
 }
 
-/// Error returned by the fallible stream-cipher entry points
-/// ([`ChaCha20::try_apply_keystream`], [`ChaCha20::apply_keystream_djb`])
-/// when the request would run the block
-/// counter past the end of its range.
+/// Error returned by [`ChaCha20::try_apply_keystream`] when the request would
+/// run the block counter past the end of its range.
 ///
 /// Wrapping the counter would repeat keystream already used under the same
 /// (key, nonce) - a two-time pad - so these functions refuse instead and leave

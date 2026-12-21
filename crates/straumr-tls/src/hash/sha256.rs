@@ -142,36 +142,32 @@ macro_rules! round {
     };
 }
 
-/// The SHA-256 backends, best first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The SHA-256 backends, best first, each with the proof that it can run.
+#[derive(Clone, Copy)]
 enum Backend {
     /// SHA-NI on x86_64, the `sha2` extension on aarch64.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    Hardware,
+    Hardware(super::sha_hw::ShaIsa),
     #[cfg(target_arch = "x86_64")]
-    Avx,
+    Avx(crate::cpu::Avx),
     #[cfg(target_arch = "x86_64")]
-    Ssse3,
+    Ssse3(crate::cpu::Ssse3),
     Portable,
 }
 
-/// The best backend available under the active CPU profile. The order is the
-/// same for one block and for many.
+/// The best backend available. The order is the same for one block and for
+/// many.
 #[inline]
 fn backend() -> Backend {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if super::sha_hw::sha256_supported() {
-        return Backend::Hardware;
+    if let Some(isa) = super::sha_hw::ShaIsa::get() {
+        return Backend::Hardware(isa);
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        use crate::cpu;
-        if cpu::avx() {
-            return Backend::Avx;
-        }
-        if cpu::ssse3() {
-            return Backend::Ssse3;
-        }
+    if let Some(isa) = crate::cpu::Avx::get() {
+        return Backend::Avx(isa);
+    } else if let Some(isa) = crate::cpu::Ssse3::get() {
+        return Backend::Ssse3(isa);
     }
     Backend::Portable
 }
@@ -181,13 +177,13 @@ fn backend() -> Backend {
 pub(super) fn bench_kernel() -> &'static str {
     match backend() {
         #[cfg(target_arch = "x86_64")]
-        Backend::Hardware => "sha-ni",
+        Backend::Hardware(_) => "sha-ni",
         #[cfg(target_arch = "aarch64")]
-        Backend::Hardware => "armv8-sha2",
+        Backend::Hardware(_) => "armv8-sha2",
         #[cfg(target_arch = "x86_64")]
-        Backend::Avx => "avx",
+        Backend::Avx(_) => "avx",
         #[cfg(target_arch = "x86_64")]
-        Backend::Ssse3 => "ssse3",
+        Backend::Ssse3(_) => "ssse3",
         Backend::Portable => "scalar",
     }
 }
@@ -199,22 +195,15 @@ pub(super) fn bench_kernel() -> &'static str {
 /// on aarch64), an x86_64 kernel with a vector message schedule, or the
 /// portable path. All produce identical state and are constant-time.
 #[inline]
-#[cfg_attr(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    allow(unsafe_code)
-)]
 fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
     assert!(data.len().is_multiple_of(64));
     match backend() {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        // SAFETY: `backend()` checked `sha256_supported()`.
-        Backend::Hardware => unsafe { super::sha_hw::compress256_blocks(h, data) },
+        Backend::Hardware(isa) => super::sha_hw::compress256_blocks(isa, h, data),
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: `backend()` checked AVX.
-        Backend::Avx => unsafe { xmm::compress_blocks_avx(h, data) },
+        Backend::Avx(isa) => xmm::compress_blocks_avx(isa, h, data),
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: `backend()` checked SSSE3.
-        Backend::Ssse3 => unsafe { xmm::compress_blocks_ssse3(h, data) },
+        Backend::Ssse3(isa) => xmm::compress_blocks_ssse3(isa, h, data),
         Backend::Portable => compress256_soft_blocks(h, data),
     }
 }
@@ -284,21 +273,30 @@ fn compress256_soft_blocks(state: &mut [u32; 8], data: &[u8]) {
 /// No data-dependent branches or memory indices: constant-time like the
 /// portable path, which it matches word for word (pinned by tests).
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
 mod xmm {
     use super::{K256, rotr, rounds8};
-    use core::arch::x86_64::*;
+    use crate::cpu::{self, Avx, Ssse3};
+    use core::arch::x86_64::__m128i;
 
-    /// The `K + W` buffer: 16 vectors, aligned for them.
-    #[repr(C, align(16))]
-    struct Wk([u32; 64]);
+    cpu::entry! { Ssse3 =>
+        /// The kernel in the two-operand encoding.
+        pub(super) fn compress_blocks_ssse3(state: &mut [u32; 8], data: &[u8]) => body;
+    }
+    cpu::entry! { Avx =>
+        /// The kernel in the three-operand encoding.
+        pub(super) fn compress_blocks_avx(state: &mut [u32; 8], data: &[u8]) => body_avx;
+    }
+
+    #[inline(always)]
+    fn body_avx(isa: Avx, state: &mut [u32; 8], data: &[u8]) {
+        body(*isa, state, data);
+    }
 
     /// `(K[t], .., K[t + 3])`.
     #[inline(always)]
-    unsafe fn k4(t: usize) -> __m128i {
+    fn k4(t: usize) -> __m128i {
         let k: &[u32; 4] = K256[t..t + 4].try_into().unwrap();
-        // SAFETY: `k` is 16 readable bytes (the load is unaligned).
-        unsafe { _mm_loadu_si128(k.as_ptr().cast()) }
+        cpu::from_array(k)
     }
 
     /// `σ1` of the two words of `x` that `DUP` doubles up into the two halves
@@ -306,14 +304,12 @@ mod xmm {
     /// rotation in the low half; the high halves are garbage for the caller's
     /// shuffle to drop.
     #[inline(always)]
-    unsafe fn sigma1<const DUP: i32>(x: __m128i) -> __m128i {
-        unsafe {
-            let d = _mm_shuffle_epi32::<DUP>(x);
-            _mm_xor_si128(
-                _mm_xor_si128(_mm_srli_epi64::<17>(d), _mm_srli_epi64::<19>(d)),
-                _mm_srli_epi32::<10>(d),
-            )
-        }
+    fn sigma1<const DUP: i32>(isa: Ssse3, x: __m128i) -> __m128i {
+        let d = isa._mm_shuffle_epi32::<DUP>(x);
+        isa._mm_xor_si128(
+            isa._mm_xor_si128(isa._mm_srli_epi64::<17>(d), isa._mm_srli_epi64::<19>(d)),
+            isa._mm_srli_epi32::<10>(d),
+        )
     }
 
     /// `W[t+16 .. t+20]` from the window `x0 = W[t .. t+4]`, ...,
@@ -322,111 +318,90 @@ mod xmm {
     /// The upper two words need `σ1` of the lower two, so `σ1` is added in two
     /// steps.
     #[inline(always)]
-    unsafe fn schedule(x0: __m128i, x1: __m128i, x2: __m128i, x3: __m128i) -> __m128i {
-        unsafe {
-            // The low half of each 64-bit lane, packed into words 0 and 1, or
-            // into words 2 and 3; the other two words zero.
-            let to_low = _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1);
-            let to_high = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, 3, 8, 9, 10, 11);
-            let w1 = _mm_alignr_epi8::<4>(x1, x0);
-            let w9 = _mm_alignr_epi8::<4>(x3, x2);
-            // σ0(x) = ror7 ^ ror18 ^ shr3.
-            let ror7 = _mm_or_si128(_mm_srli_epi32::<7>(w1), _mm_slli_epi32::<25>(w1));
-            let ror18 = _mm_or_si128(_mm_srli_epi32::<18>(w1), _mm_slli_epi32::<14>(w1));
-            let s0 = _mm_xor_si128(_mm_xor_si128(ror7, ror18), _mm_srli_epi32::<3>(w1));
-            let sum = _mm_add_epi32(_mm_add_epi32(x0, w9), s0);
-            // Words 2 and 3 of `x3` are W[t+14] and W[t+15].
-            let low = _mm_add_epi32(sum, _mm_shuffle_epi8(sigma1::<0b11_11_10_10>(x3), to_low));
-            // Words 0 and 1 of `low` are the finished W[t+16] and W[t+17].
-            _mm_add_epi32(low, _mm_shuffle_epi8(sigma1::<0b01_01_00_00>(low), to_high))
-        }
+    fn schedule(isa: Ssse3, x0: __m128i, x1: __m128i, x2: __m128i, x3: __m128i) -> __m128i {
+        // The low half of each 64-bit lane, packed into words 0 and 1, or
+        // into words 2 and 3; the other two words zero.
+        let to_low = isa._mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1);
+        let to_high = isa._mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, 3, 8, 9, 10, 11);
+        let w1 = isa._mm_alignr_epi8::<4>(x1, x0);
+        let w9 = isa._mm_alignr_epi8::<4>(x3, x2);
+        // σ0(x) = ror7 ^ ror18 ^ shr3.
+        let ror7 = isa._mm_or_si128(isa._mm_srli_epi32::<7>(w1), isa._mm_slli_epi32::<25>(w1));
+        let ror18 = isa._mm_or_si128(isa._mm_srli_epi32::<18>(w1), isa._mm_slli_epi32::<14>(w1));
+        let s0 = isa._mm_xor_si128(isa._mm_xor_si128(ror7, ror18), isa._mm_srli_epi32::<3>(w1));
+        let sum = isa._mm_add_epi32(isa._mm_add_epi32(x0, w9), s0);
+        // Words 2 and 3 of `x3` are W[t+14] and W[t+15].
+        let low = isa._mm_add_epi32(
+            sum,
+            isa._mm_shuffle_epi8(sigma1::<0b11_11_10_10>(isa, x3), to_low),
+        );
+        // Words 0 and 1 of `low` are the finished W[t+16] and W[t+17].
+        isa._mm_add_epi32(
+            low,
+            isa._mm_shuffle_epi8(sigma1::<0b01_01_00_00>(isa, low), to_high),
+        )
     }
 
     /// Inlined into each entry point, so it is compiled with that entry's
     /// features (at least SSSE3).
     #[inline(always)]
-    unsafe fn body(state: &mut [u32; 8], data: &[u8]) {
-        unsafe {
-            // Byte-reverse each 32-bit word (big-endian load).
-            let bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-            let mut wk = Wk([0; 64]);
-            // Every buffer access goes through this one pointer.
-            let wkw: *mut u32 = wk.0.as_mut_ptr();
-            let wkp = wkw.cast::<__m128i>();
-            // `K + W` of round `t < 64`.
-            let rd = |t: usize| *wkw.add(t);
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    fn body(isa: Ssse3, state: &mut [u32; 8], data: &[u8]) {
+        // Byte-reverse each 32-bit word (big-endian load).
+        let bswap = isa._mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        let mut wk = cpu::WordBuffer::<__m128i, 16>::zeroed();
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
-            for block in data.as_chunks::<64>().0 {
-                let p = block.as_ptr().cast::<__m128i>();
-                let mut x = [_mm_setzero_si128(); 4];
-                for (i, xi) in x.iter_mut().enumerate() {
-                    *xi = _mm_shuffle_epi8(_mm_loadu_si128(p.add(i)), bswap);
-                    _mm_store_si128(wkp.add(i), _mm_add_epi32(*xi, k4(4 * i)));
-                }
-                let (a0, b0, c0, d0, e0, f0, g0, h0) = (a, b, c, d, e, f, g, h);
-                for r in (0..48).step_by(16) {
-                    macro_rules! step {
-                        ($i:literal) => {{
-                            let t = r + 16 + 4 * $i;
-                            x[$i] =
-                                schedule(x[$i], x[($i + 1) % 4], x[($i + 2) % 4], x[($i + 3) % 4]);
-                            _mm_store_si128(wkp.add(t / 4), _mm_add_epi32(x[$i], k4(t)));
-                        }};
-                    }
-                    step!(0);
-                    step!(1);
-                    rounds8!(round, [a, b, c, d, e, f, g, h], rd, r);
-                    step!(2);
-                    step!(3);
-                    rounds8!(round, [a, b, c, d, e, f, g, h], rd, r + 8);
-                }
-                rounds8!(round, [a, b, c, d, e, f, g, h], rd, 48);
-                rounds8!(round, [a, b, c, d, e, f, g, h], rd, 56);
-                a = a.wrapping_add(a0);
-                b = b.wrapping_add(b0);
-                c = c.wrapping_add(c0);
-                d = d.wrapping_add(d0);
-                e = e.wrapping_add(e0);
-                f = f.wrapping_add(f0);
-                g = g.wrapping_add(g0);
-                h = h.wrapping_add(h0);
+        for block in data.as_chunks::<64>().0 {
+            let mut x = [isa._mm_setzero_si128(); 4];
+            for (i, (xi, words)) in x.iter_mut().zip(block.as_chunks::<16>().0).enumerate() {
+                *xi = isa._mm_shuffle_epi8(cpu::from_array(words), bswap);
+                wk.put(i, isa._mm_add_epi32(*xi, k4(4 * i)));
             }
-            *state = [a, b, c, d, e, f, g, h];
-            // The buffer holds message-derived words (key material under
-            // HMAC). The four live schedule vectors in `x` count as register
-            // copies, which with compiler spills are not covered: wiping
-            // them would force them into memory.
-            for i in 0..16 {
-                core::ptr::write_volatile(wkp.add(i), _mm_setzero_si128());
+            let (a0, b0, c0, d0, e0, f0, g0, h0) = (a, b, c, d, e, f, g, h);
+            for r in (0..48).step_by(16) {
+                macro_rules! step {
+                    ($i:literal) => {{
+                        let t = r + 16 + 4 * $i;
+                        x[$i] = schedule(
+                            isa,
+                            x[$i],
+                            x[($i + 1) % 4],
+                            x[($i + 2) % 4],
+                            x[($i + 3) % 4],
+                        );
+                        wk.put(t / 4, isa._mm_add_epi32(x[$i], k4(t)));
+                    }};
+                }
+                step!(0);
+                step!(1);
+                rounds8!(round, [a, b, c, d, e, f, g, h], |t| wk.word::<u32>(t), r);
+                step!(2);
+                step!(3);
+                rounds8!(
+                    round,
+                    [a, b, c, d, e, f, g, h],
+                    |t| wk.word::<u32>(t),
+                    r + 8
+                );
             }
+            rounds8!(round, [a, b, c, d, e, f, g, h], |t| wk.word::<u32>(t), 48);
+            rounds8!(round, [a, b, c, d, e, f, g, h], |t| wk.word::<u32>(t), 56);
+            a = a.wrapping_add(a0);
+            b = b.wrapping_add(b0);
+            c = c.wrapping_add(c0);
+            d = d.wrapping_add(d0);
+            e = e.wrapping_add(e0);
+            f = f.wrapping_add(f0);
+            g = g.wrapping_add(g0);
+            h = h.wrapping_add(h0);
         }
+        *state = [a, b, c, d, e, f, g, h];
+        // The buffer holds message-derived words (key material under
+        // HMAC). The four live schedule vectors in `x` count as register
+        // copies, which with compiler spills are not covered: wiping
+        // them would force them into memory.
+        wk.wipe();
     }
-
-    macro_rules! entry {
-        ($(#[$doc:meta])* $name:ident, $features:literal) => {
-            $(#[$doc])*
-            #[target_feature(enable = $features)]
-            pub(super) unsafe fn $name(state: &mut [u32; 8], data: &[u8]) {
-                // SAFETY: this entry's features include the SSSE3 the body
-                // needs; its pointer arithmetic stays inside each 64-byte
-                // block and the 16-vector buffer.
-                unsafe { body(state, data) }
-            }
-        };
-    }
-    entry!(
-        /// # Safety
-        /// The CPU must support SSSE3.
-        compress_blocks_ssse3,
-        "ssse3"
-    );
-    entry!(
-        /// # Safety
-        /// The CPU must support AVX.
-        compress_blocks_avx,
-        "avx"
-    );
 }
 
 /// The SHA-256 hash function.
@@ -499,6 +474,12 @@ mod tests {
     use super::*;
     use crate::test_util::from_hex;
 
+    /// A level with the SHA-1 and SHA-256 instructions.
+    #[cfg(target_arch = "x86_64")]
+    const SHA_LEVEL: &str = "alderlake";
+    #[cfg(target_arch = "aarch64")]
+    const SHA_LEVEL: &str = "armv8-crypto";
+
     /// FIPS 180-4 section 6.2.2 as written: the whole schedule first, then 64
     /// rounds shifting all eight variables. The reference every compression
     /// path is compared with; it shares nothing with them but `K256`.
@@ -541,21 +522,29 @@ mod tests {
     /// input alignment within a vector. The input ends exactly at the end of
     /// its heap allocation.
     #[test]
-    #[allow(unsafe_code)] // calls the `unsafe` kernels directly
     fn every_kernel_matches_the_textbook_loop() {
-        type Kernel = unsafe fn(&mut [u32; 8], &[u8]);
+        type Kernel = fn(&mut [u32; 8], &[u8]);
+        /// A kernel behind its token's check.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        macro_rules! kernel {
+            ($name:literal, $token:ty, $entry:path) => {
+                ($name, <$token>::get().is_some(), |h, data| {
+                    $entry(<$token>::get().unwrap(), h, data);
+                })
+            };
+        }
         let kernels: &[(&str, bool, Kernel)] = &[
             ("portable", true, compress256_soft_blocks),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            (
+            kernel!(
                 "hardware",
-                super::super::sha_hw::sha256_supported(),
-                super::super::sha_hw::compress256_blocks,
+                super::super::sha_hw::ShaIsa,
+                super::super::sha_hw::compress256_blocks
             ),
             #[cfg(target_arch = "x86_64")]
-            ("ssse3", crate::cpu::ssse3(), xmm::compress_blocks_ssse3),
+            kernel!("ssse3", crate::cpu::Ssse3, xmm::compress_blocks_ssse3),
             #[cfg(target_arch = "x86_64")]
-            ("avx", crate::cpu::avx(), xmm::compress_blocks_avx),
+            kernel!("avx", crate::cpu::Avx, xmm::compress_blocks_avx),
         ];
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
@@ -580,16 +569,32 @@ mod tests {
                 let iv: [u32; 8] = core::array::from_fn(|_| next() as u32);
                 let (mut want, mut got) = (iv, iv);
                 textbook(&mut want, &data[offset..]);
-                // SAFETY: the features were checked above.
-                unsafe { kernel(&mut got, &data[offset..]) };
+                kernel(&mut got, &data[offset..]);
                 assert_eq!(got, want, "sha256 {name}, {blocks} blocks at {offset}");
             }
         }
     }
 
+    /// The known answers and the textbook comparison at every capability
+    /// level.
+    #[test]
+    fn dispatched_digest_at_every_level() {
+        let ran = crate::cpu::levels::at_every_level("sha256", || {
+            sha256_vectors();
+            streaming_matches_oneshot();
+            dispatched_digest_matches_the_textbook_loop();
+        });
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        ran.expect(SHA_LEVEL, "compress256_blocks");
+        #[cfg(target_arch = "x86_64")]
+        ran.expect("westmere", "sha256::xmm::compress_blocks_ssse3")
+            .expect("sandybridge", "sha256::xmm::compress_blocks_avx");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = ran;
+    }
+
     /// The dispatched digest, one-shot and streamed, equals the textbook loop
     /// over hand-made padding, across the padding boundaries.
-    #[test]
     fn dispatched_digest_matches_the_textbook_loop() {
         let data: alloc::vec::Vec<u8> = (0..1000u32).map(|i| (i * 7 + i / 256) as u8).collect();
         for len in (0..300).chain([999, 1000]) {

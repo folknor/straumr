@@ -29,6 +29,8 @@
 )]
 
 use super::chacha20poly1305::OneTimeKey;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::{Avx2, Avx512Ifma};
 use crate::zeroize::Zeroize;
 
 /// A Poly1305 authenticator state.
@@ -85,14 +87,18 @@ impl Poly1305 {
         // partial block) falls through to the scalar paths. Control flow
         // depends only on the public message length.
         #[cfg(target_arch = "x86_64")]
-        if data.len() >= ifma::MIN_LEN && ifma::supported() {
-            let vec_len = data.len() & !127;
-            ifma::blocks(&mut self.st, &data[..vec_len]);
-            data = &data[vec_len..];
-        } else if data.len() >= simd::MIN_LEN && simd::supported() {
-            let vec_len = data.len() & !127;
-            simd::blocks(self, &data[..vec_len]);
-            data = &data[vec_len..];
+        if data.len() >= ifma::MIN_LEN
+            && let Some(isa) = Avx512Ifma::get()
+        {
+            let (groups, rest) = data.as_chunks::<128>();
+            ifma::blocks(isa, &mut self.st, groups);
+            data = rest;
+        } else if data.len() >= simd::MIN_LEN
+            && let Some(isa) = Avx2::get()
+        {
+            let (groups, rest) = data.as_chunks::<128>();
+            simd::blocks(isa, &mut self.st, groups);
+            data = rest;
         }
 
         // 64-bit targets: interleaved Horner stripes - four (`h = (h + m)·r⁴`)
@@ -131,28 +137,29 @@ impl Poly1305 {
     #[cfg(straumr_bench)]
     pub(super) fn bench_kernel() -> &'static str {
         #[cfg(target_arch = "x86_64")]
-        if ifma::supported() {
+        if Avx512Ifma::get().is_some() {
             return "avx512ifma";
-        } else if simd::supported() {
+        } else if Avx2::get().is_some() {
             return "avx2";
         }
         "scalar"
     }
 
-    /// Whether ChaCha20-Poly1305's stitched loop can run: AVX-512 IFMA (and
-    /// so AVX-512F) is available and the state is block-aligned. Public
-    /// facts only.
+    /// Starts ChaCha20-Poly1305's stitched loop (see [`ifma::Stitch`]).
+    ///
+    /// # Panics
+    /// Panics unless the state [is block-aligned](Self::is_block_aligned).
     #[cfg(target_arch = "x86_64")]
-    pub(super) fn stitch_ready(&self) -> bool {
-        self.leftover == 0 && ifma::supported()
+    #[inline(always)]
+    pub(super) fn stitch(&mut self, isa: Avx512Ifma) -> ifma::Stitch<'_> {
+        assert!(self.is_block_aligned(), "bytes wait for a full block");
+        ifma::Stitch::new(isa, &mut self.st)
     }
 
-    /// Starts ChaCha20-Poly1305's stitched loop (see [`ifma::Stitch`]).
-    /// Only valid once [`stitch_ready`](Self::stitch_ready) said so.
+    /// Whether no byte waits for a full block. A public fact.
     #[cfg(target_arch = "x86_64")]
-    pub(super) fn stitch(&mut self) -> ifma::Stitch<'_> {
-        assert!(self.stitch_ready());
-        ifma::Stitch::new(&mut self.st)
+    pub(super) fn is_block_aligned(&self) -> bool {
+        self.leftover == 0
     }
 
     /// Finalizes and returns the 16-byte authentication tag.
@@ -681,11 +688,11 @@ mod imp {
 /// Pinned to the scalar path by a differential test over every length in
 /// `0..=1100`, large messages, extreme limbs and odd-sized streaming chunks.
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
 pub(super) mod ifma {
     use super::imp;
+    use crate::cpu::{self, Avx512Ifma};
     use crate::zeroize::Zeroize;
-    use core::arch::x86_64::*;
+    use core::arch::x86_64::{__m512i, __mmask8};
 
     /// Below this many bytes the scalar path wins: the power vectors and the
     /// fold cost more than they save (measured on Zen 5: ~1.8 vs 1.5 cycles
@@ -698,16 +705,12 @@ pub(super) mod ifma {
     const M44: i64 = 0x0fff_ffff_ffff;
     const M42: i64 = 0x03ff_ffff_ffff;
 
-    pub(super) fn supported() -> bool {
-        crate::cpu::avx512ifma()
-    }
+    /// A group of eight message blocks, one per lane.
+    type Group = [u8; 128];
 
-    /// Absorbs `data` (a non-empty multiple of 128 bytes) into `st`.
-    pub(super) fn blocks(st: &mut imp::State, data: &[u8]) {
-        assert!(supported() && !data.is_empty() && data.len().is_multiple_of(128));
-        // SAFETY: `supported()` (checked by the caller) confirmed AVX-512F
-        // and AVX-512 IFMA.
-        unsafe { blocks_ifma(st, data) }
+    cpu::entry! { Avx512Ifma =>
+        /// Absorbs `groups` (at least one) into `st`.
+        pub(super) fn blocks(st: &mut imp::State, groups: &[Group]) => absorb_all;
     }
 
     /// Lane mask of the lanes whose fold exponent `e = 8 − j` (for the block
@@ -727,80 +730,93 @@ pub(super) mod ifma {
 
     /// `20·r` per lane (the wrap-around multiples of limbs 1 and 2).
     #[inline(always)]
-    unsafe fn times20(r: __m512i) -> __m512i {
-        unsafe { _mm512_add_epi64(_mm512_slli_epi64::<4>(r), _mm512_slli_epi64::<2>(r)) }
+    fn times20(isa: Avx512Ifma, r: __m512i) -> __m512i {
+        isa._mm512_add_epi64(isa._mm512_slli_epi64::<4>(r), isa._mm512_slli_epi64::<2>(r))
     }
 
     /// Eight consecutive full blocks as radix-2⁴⁴ limbs with the 2¹²⁸ bit.
     /// Lane `2k` holds block `k`, lane `2k + 1` block `4 + k`.
     #[inline(always)]
-    unsafe fn load8(p: *const u8) -> [__m512i; 3] {
-        unsafe {
-            let a = _mm512_loadu_si512(p.cast());
-            let b = _mm512_loadu_si512(p.add(64).cast());
-            let t0 = _mm512_unpacklo_epi64(a, b);
-            let t1 = _mm512_unpackhi_epi64(a, b);
-            let m44 = _mm512_set1_epi64(M44);
-            [
-                _mm512_and_si512(t0, m44),
-                _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srli_epi64::<44>(t0), _mm512_slli_epi64::<20>(t1)),
-                    m44,
+    fn load8(isa: Avx512Ifma, group: &Group) -> [__m512i; 3] {
+        let (halves, _) = group.as_chunks::<64>();
+        let a = cpu::from_array(&halves[0]);
+        let b = cpu::from_array(&halves[1]);
+        let t0 = isa._mm512_unpacklo_epi64(a, b);
+        let t1 = isa._mm512_unpackhi_epi64(a, b);
+        let m44 = isa._mm512_set1_epi64(M44);
+        [
+            isa._mm512_and_si512(t0, m44),
+            isa._mm512_and_si512(
+                isa._mm512_or_si512(
+                    isa._mm512_srli_epi64::<44>(t0),
+                    isa._mm512_slli_epi64::<20>(t1),
                 ),
-                _mm512_or_si512(_mm512_srli_epi64::<24>(t1), _mm512_set1_epi64(1 << 40)),
-            ]
-        }
+                m44,
+            ),
+            isa._mm512_or_si512(
+                isa._mm512_srli_epi64::<24>(t1),
+                isa._mm512_set1_epi64(1 << 40),
+            ),
+        ]
     }
 
     /// Lane-wise `h·r + m mod 2¹³⁰−5` with the scalar path's carry chain.
     /// `s = [20·r₁, 20·r₂]`. Output limbs: `h₀ < 2⁴⁴`, `h₁ < 2⁴⁴ + 2¹⁴`,
     /// `h₂ < 2⁴²`.
     #[inline(always)]
-    unsafe fn mul_add(
+    fn mul_add(
+        isa: Avx512Ifma,
         h: &[__m512i; 3],
         r: &[__m512i; 3],
         s: &[__m512i; 2],
         m: &[__m512i; 3],
     ) -> [__m512i; 3] {
-        unsafe {
-            let z = _mm512_setzero_si512();
-            let lo = |acc, a, b| _mm512_madd52lo_epu64(acc, a, b);
-            let hi = |acc, a, b| _mm512_madd52hi_epu64(acc, a, b);
-            // Column k: d_k = Σ h_i·r_j over i + j ≡ k, split into the low
-            // 52 bits (`l`, weight 2^(44k)) and the rest (`u`, weight
-            // 2^(44k + 52)). Ordered h₂, h₀, h₁: the carry chain below
-            // finishes `h₂` first and `h₁` last, so the next step's
-            // multiplies can start early (measured: 0.141 → 0.131
-            // cycles/byte with two chains).
-            let l0 = lo(lo(lo(m[0], h[2], s[0]), h[0], r[0]), h[1], s[1]);
-            let l1 = lo(lo(lo(m[1], h[2], s[1]), h[0], r[1]), h[1], r[0]);
-            let l2 = lo(lo(lo(m[2], h[2], r[0]), h[0], r[2]), h[1], r[1]);
-            let u0 = hi(hi(hi(z, h[2], s[0]), h[0], r[0]), h[1], s[1]);
-            let u1 = hi(hi(hi(z, h[2], s[1]), h[0], r[1]), h[1], r[0]);
-            let u2 = hi(hi(hi(z, h[2], r[0]), h[0], r[2]), h[1], r[1]);
+        let z = isa._mm512_setzero_si512();
+        let lo = |acc, a, b| isa._mm512_madd52lo_epu64(acc, a, b);
+        let hi = |acc, a, b| isa._mm512_madd52hi_epu64(acc, a, b);
+        // Column k: d_k = Σ h_i·r_j over i + j ≡ k, split into the low
+        // 52 bits (`l`, weight 2^(44k)) and the rest (`u`, weight
+        // 2^(44k + 52)). Ordered h₂, h₀, h₁: the carry chain below
+        // finishes `h₂` first and `h₁` last, so the next step's
+        // multiplies can start early (measured: 0.141 → 0.131
+        // cycles/byte with two chains).
+        let l0 = lo(lo(lo(m[0], h[2], s[0]), h[0], r[0]), h[1], s[1]);
+        let l1 = lo(lo(lo(m[1], h[2], s[1]), h[0], r[1]), h[1], r[0]);
+        let l2 = lo(lo(lo(m[2], h[2], r[0]), h[0], r[2]), h[1], r[1]);
+        let u0 = hi(hi(hi(z, h[2], s[0]), h[0], r[0]), h[1], s[1]);
+        let u1 = hi(hi(hi(z, h[2], s[1]), h[0], r[1]), h[1], r[0]);
+        let u2 = hi(hi(hi(z, h[2], r[0]), h[0], r[2]), h[1], r[1]);
 
-            let m44 = _mm512_set1_epi64(M44);
-            let m42 = _mm512_set1_epi64(M42);
-            let add = |a, b| _mm512_add_epi64(a, b);
-            // 2⁵² = 2⁴⁴·2⁸ moves `u_k` one limb up; past limb 2 the weight
-            // is 2¹³⁰·2¹⁰ ≡ 5·2¹⁰.
-            let l1 = add(
-                l1,
-                add(_mm512_srli_epi64::<44>(l0), _mm512_slli_epi64::<8>(u0)),
-            );
-            let h0 = _mm512_and_si512(l0, m44);
-            let l2 = add(
-                l2,
-                add(_mm512_srli_epi64::<44>(l1), _mm512_slli_epi64::<8>(u1)),
-            );
-            let h1 = _mm512_and_si512(l1, m44);
-            let c = add(_mm512_srli_epi64::<42>(l2), _mm512_slli_epi64::<10>(u2));
-            let h2 = _mm512_and_si512(l2, m42);
-            let h0 = add(h0, add(c, _mm512_slli_epi64::<2>(c)));
-            let h1 = add(h1, _mm512_srli_epi64::<44>(h0));
-            let h0 = _mm512_and_si512(h0, m44);
-            [h0, h1, h2]
-        }
+        let m44 = isa._mm512_set1_epi64(M44);
+        let m42 = isa._mm512_set1_epi64(M42);
+        let add = |a, b| isa._mm512_add_epi64(a, b);
+        // 2⁵² = 2⁴⁴·2⁸ moves `u_k` one limb up; past limb 2 the weight
+        // is 2¹³⁰·2¹⁰ ≡ 5·2¹⁰.
+        let l1 = add(
+            l1,
+            add(
+                isa._mm512_srli_epi64::<44>(l0),
+                isa._mm512_slli_epi64::<8>(u0),
+            ),
+        );
+        let h0 = isa._mm512_and_si512(l0, m44);
+        let l2 = add(
+            l2,
+            add(
+                isa._mm512_srli_epi64::<44>(l1),
+                isa._mm512_slli_epi64::<8>(u1),
+            ),
+        );
+        let h1 = isa._mm512_and_si512(l1, m44);
+        let c = add(
+            isa._mm512_srli_epi64::<42>(l2),
+            isa._mm512_slli_epi64::<10>(u2),
+        );
+        let h2 = isa._mm512_and_si512(l2, m42);
+        let h0 = add(h0, add(c, isa._mm512_slli_epi64::<2>(c)));
+        let h1 = add(h1, isa._mm512_srli_epi64::<44>(h0));
+        let h0 = isa._mm512_and_si512(h0, m44);
+        [h0, h1, h2]
     }
 
     /// The per-call constants: the fold powers and the stride.
@@ -817,106 +833,81 @@ pub(super) mod ifma {
         /// Scrubs the powers of `r` (one lane of `pw[0]` is `r` itself).
         #[inline(always)]
         fn wipe(&mut self) {
-            wipe(self.pw.as_flattened_mut());
-            wipe(&mut self.step);
-            wipe(&mut self.step_s);
+            cpu::wipe(self.pw.as_flattened_mut());
+            cpu::wipe(&mut self.step);
+            cpu::wipe(&mut self.step_s);
         }
     }
 
-    /// Best-effort wipe of vector state (volatile stores plus a compiler
-    /// fence, the contract of [`crate::zeroize::Zeroize`], which cannot take
-    /// a vendor vector type): powers of `r` and the chain accumulators.
-    /// Once per kernel call, so the stores being volatile costs nothing
-    /// measurable. Uses no AVX-512 intrinsic, so it is also sound from
-    /// [`Stitch`]'s `Drop`, which is not compiled with the feature.
     #[inline(always)]
-    fn wipe(v: &mut [__m512i]) {
-        for x in v.iter_mut() {
-            // SAFETY: `x` is a live exclusive reference, and `__m512i` is
-            // plain integer data for which all-zero bytes are a valid value.
-            unsafe { core::ptr::write_volatile(x, core::mem::zeroed()) };
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    fn bcast(isa: Avx512Ifma, x: &[u64; 3]) -> [__m512i; 3] {
+        core::array::from_fn(|l| isa._mm512_set1_epi64(x[l] as i64))
     }
 
     #[inline(always)]
-    unsafe fn bcast(x: &[u64; 3]) -> [__m512i; 3] {
-        unsafe { core::array::from_fn(|l| _mm512_set1_epi64(x[l] as i64)) }
-    }
-
-    #[inline(always)]
-    unsafe fn mults(r: &[__m512i; 3]) -> [__m512i; 2] {
-        unsafe { [times20(r[1]), times20(r[2])] }
+    fn mults(isa: Avx512Ifma, r: &[__m512i; 3]) -> [__m512i; 2] {
+        [times20(isa, r[1]), times20(isa, r[2])]
     }
 
     /// Builds the lane power vectors. Lane `L` holds block `j(L)` of a group
     /// and, in the chain holding the final group, owes `r^(8 − j)`:
     /// `r · Π r^(2^i)` over the set bits `i` of `7 − j`.
     #[inline(always)]
-    unsafe fn setup(st: &imp::State) -> Pow {
-        unsafe {
-            let z = [_mm512_setzero_si512(); 3];
-            let mut rp = st.r_pows();
-            let one = [
-                _mm512_set1_epi64(1),
-                _mm512_setzero_si512(),
-                _mm512_setzero_si512(),
-            ];
-            let pick = |mask: __mmask8, x: &[u64; 3]| -> [__m512i; 3] {
-                let b = bcast(x);
-                core::array::from_fn(|l| _mm512_mask_blend_epi64(mask, one[l], b[l]))
-            };
-            let x0 = pick(exp_mask(0), &rp[0]);
-            let x1 = pick(exp_mask(1), &rp[1]);
-            let x2 = pick(exp_mask(2), &rp[2]);
-            let r1 = bcast(&rp[0]);
-            let x01 = mul_add(&x0, &x1, &mults(&x1), &z);
-            let x2r = mul_add(&x2, &r1, &mults(&r1), &z);
-            let lo_pow = mul_add(&x01, &x2r, &mults(&x2r), &z);
-            let r8 = bcast(&rp[3]);
-            let r16 = bcast(&rp[4]);
-            let p1 = mul_add(&lo_pow, &r8, &mults(&r8), &z);
-            let p2 = mul_add(&lo_pow, &r16, &mults(&r16), &z);
-            let p3 = mul_add(&p1, &r16, &mults(&r16), &z);
-            let step = bcast(&rp[5]);
-            let step_s = mults(&step);
-            rp.zeroize();
-            Pow {
-                pw: [lo_pow, p1, p2, p3],
-                step,
-                step_s,
-            }
+    fn setup(isa: Avx512Ifma, st: &imp::State) -> Pow {
+        let z = [isa._mm512_setzero_si512(); 3];
+        let mut rp = st.r_pows();
+        let one = [
+            isa._mm512_set1_epi64(1),
+            isa._mm512_setzero_si512(),
+            isa._mm512_setzero_si512(),
+        ];
+        let pick = |mask: __mmask8, x: &[u64; 3]| -> [__m512i; 3] {
+            let b = bcast(isa, x);
+            core::array::from_fn(|l| isa._mm512_mask_blend_epi64(mask, one[l], b[l]))
+        };
+        let x0 = pick(exp_mask(0), &rp[0]);
+        let x1 = pick(exp_mask(1), &rp[1]);
+        let x2 = pick(exp_mask(2), &rp[2]);
+        let r1 = bcast(isa, &rp[0]);
+        let x01 = mul_add(isa, &x0, &x1, &mults(isa, &x1), &z);
+        let x2r = mul_add(isa, &x2, &r1, &mults(isa, &r1), &z);
+        let lo_pow = mul_add(isa, &x01, &x2r, &mults(isa, &x2r), &z);
+        let r8 = bcast(isa, &rp[3]);
+        let r16 = bcast(isa, &rp[4]);
+        let p1 = mul_add(isa, &lo_pow, &r8, &mults(isa, &r8), &z);
+        let p2 = mul_add(isa, &lo_pow, &r16, &mults(isa, &r16), &z);
+        let p3 = mul_add(isa, &p1, &r16, &mults(isa, &r16), &z);
+        let step = bcast(isa, &rp[5]);
+        let step_s = mults(isa, &step);
+        rp.zeroize();
+        Pow {
+            pw: [lo_pow, p1, p2, p3],
+            step,
+            step_s,
         }
     }
 
-    /// Starts the chains on the first `CHAINS` groups at `p` (fewer if
-    /// `groups` is smaller; missing chains stay zero), with the running `h`
-    /// joining lane 0 of chain 0 (block 0, the oldest).
+    /// Starts a chain on each of `groups` (at most `CHAINS`; the chains left
+    /// over stay zero), with the running `h` joining lane 0 of chain 0
+    /// (block 0, the oldest).
     #[inline(always)]
-    unsafe fn start(st: &imp::State, p: *const u8, groups: usize) -> [[__m512i; 3]; CHAINS] {
-        unsafe {
-            let mut acc = [[_mm512_setzero_si512(); 3]; CHAINS];
-            for (c, x) in acc.iter_mut().enumerate() {
-                if c < groups {
-                    *x = load8(p.add(128 * c));
-                }
-            }
-            let h = st.h44();
-            for (x, &hl) in acc[0].iter_mut().zip(h.iter()) {
-                *x = _mm512_add_epi64(*x, _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, hl as i64));
-            }
-            acc
+    fn start(isa: Avx512Ifma, st: &imp::State, groups: &[Group]) -> [[__m512i; 3]; CHAINS] {
+        let mut acc = [[isa._mm512_setzero_si512(); 3]; CHAINS];
+        for (x, group) in acc.iter_mut().zip(groups) {
+            *x = load8(isa, group);
         }
+        let h = st.h44();
+        for (x, &hl) in acc[0].iter_mut().zip(h.iter()) {
+            *x = isa._mm512_add_epi64(*x, isa._mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, hl as i64));
+        }
+        acc
     }
 
-    /// Advances chains `0..n` by one group each from `p` (chain `c` takes
-    /// the group at `p + 128c`).
+    /// Advances one chain by each of `groups`, from chain 0 on.
     #[inline(always)]
-    unsafe fn step(acc: &mut [[__m512i; 3]; CHAINS], pow: &Pow, p: *const u8, n: usize) {
-        unsafe {
-            for (c, x) in acc.iter_mut().enumerate().take(n) {
-                *x = mul_add(x, &pow.step, &pow.step_s, &load8(p.add(128 * c)));
-            }
+    fn step(isa: Avx512Ifma, acc: &mut [[__m512i; 3]; CHAINS], pow: &Pow, groups: &[Group]) {
+        for (x, group) in acc.iter_mut().zip(groups) {
+            *x = mul_add(isa, x, &pow.step, &pow.step_s, &load8(isa, group));
         }
     }
 
@@ -926,61 +917,55 @@ pub(super) mod ifma {
     /// irrelevant), then every lane of every chain is summed - at most 32
     /// limbs below 2⁴⁴ + 2¹⁴, far from overflow.
     #[inline(always)]
-    unsafe fn fold(st: &mut imp::State, pow: &Pow, acc: &[[__m512i; 3]; CHAINS], groups: usize) {
-        unsafe {
-            let z = [_mm512_setzero_si512(); 3];
-            let mut tot = z;
-            for (c, x) in acc.iter().enumerate() {
-                let k = (groups + CHAINS - 1 - c) % CHAINS;
-                let f = mul_add(x, &pow.pw[k], &mults(&pow.pw[k]), &z);
-                for (t, v) in tot.iter_mut().zip(f.iter()) {
-                    *t = _mm512_add_epi64(*t, *v);
-                }
+    fn fold(
+        isa: Avx512Ifma,
+        st: &mut imp::State,
+        pow: &Pow,
+        acc: &[[__m512i; 3]; CHAINS],
+        groups: usize,
+    ) {
+        let z = [isa._mm512_setzero_si512(); 3];
+        let mut tot = z;
+        for (c, x) in acc.iter().enumerate() {
+            let k = (groups + CHAINS - 1 - c) % CHAINS;
+            let f = mul_add(isa, x, &pow.pw[k], &mults(isa, &pow.pw[k]), &z);
+            for (t, v) in tot.iter_mut().zip(f.iter()) {
+                *t = isa._mm512_add_epi64(*t, *v);
             }
-            let sum: [u64; 3] = core::array::from_fn(|l| _mm512_reduce_add_epi64(tot[l]) as u64);
-            st.set_h44(sum);
         }
+        let sum: [u64; 3] = core::array::from_fn(|l| isa._mm512_reduce_add_epi64(tot[l]) as u64);
+        st.set_h44(sum);
     }
 
-    #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn blocks_ifma(st: &mut imp::State, data: &[u8]) {
-        unsafe {
-            let groups = data.len() / 128;
-            let p = data.as_ptr();
-            let mut pow = setup(st);
-            let mut acc = start(st, p, groups);
-            let mut g = CHAINS;
-            while g + CHAINS <= groups {
-                step(&mut acc, &pow, p.add(128 * g), CHAINS);
-                g += CHAINS;
-            }
-            step(
-                &mut acc,
-                &pow,
-                p.add(128 * g.min(groups)),
-                groups.saturating_sub(g),
-            );
-            fold(st, &pow, &acc, groups);
-            // The powers of `r` forge tags for this key and the chains are
-            // the running hash: do not leave them in the dead frame (the
-            // AVX2 kernel and the scalar paths wipe theirs likewise).
-            pow.wipe();
-            wipe(acc.as_flattened_mut());
+    #[inline(always)]
+    fn absorb_all(isa: Avx512Ifma, st: &mut imp::State, groups: &[Group]) {
+        assert!(!groups.is_empty(), "the fold needs a final group");
+        let mut pow = setup(isa, st);
+        let (first, rest) = groups.split_at(groups.len().min(CHAINS));
+        let mut acc = start(isa, st, first);
+        let (rounds, last) = rest.as_chunks::<CHAINS>();
+        for round in rounds {
+            step(isa, &mut acc, &pow, round);
         }
+        step(isa, &mut acc, &pow, last);
+        fold(isa, st, &pow, &acc, groups.len());
+        // The powers of `r` forge tags for this key and the chains are
+        // the running hash: do not leave them in the dead frame (the
+        // AVX2 kernel and the scalar paths wipe theirs likewise).
+        pow.wipe();
+        cpu::wipe(acc.as_flattened_mut());
     }
 
     /// ChaCha20-Poly1305's stitched-loop handle: absorbs 128-byte groups
     /// one at a time (so the cipher can call it between its rounds) into
-    /// the same four chains as [`blocks_ifma`], and folds them back into
-    /// the state when finished. Its methods are `#[inline(always)]` and
-    /// must only be called from code compiled with AVX-512F and AVX-512
-    /// IFMA enabled, which [`Poly1305::stitch`](super::Poly1305) having
-    /// returned it guarantees the CPU supports.
+    /// the same four chains as [`absorb_all`], and folds them back into
+    /// the state when finished.
     ///
     /// Dropping it (after [`finish`](Self::finish), or on any other path
     /// out of the caller) scrubs the powers of `r` and the accumulators in
     /// place.
     pub(in crate::cipher) struct Stitch<'a> {
+        isa: Avx512Ifma,
         st: &'a mut imp::State,
         pow: Option<Pow>,
         acc: [[__m512i; 3]; CHAINS],
@@ -988,40 +973,41 @@ pub(super) mod ifma {
     }
 
     impl<'a> Stitch<'a> {
-        pub(super) fn new(st: &'a mut imp::State) -> Self {
+        #[inline(always)]
+        pub(super) fn new(isa: Avx512Ifma, st: &'a mut imp::State) -> Self {
             Stitch {
+                isa,
                 st,
                 pow: None,
-                // SAFETY: `__m512i` is plain integer data, for which all-zero
-                // bytes are a valid value.
-                acc: unsafe { core::mem::zeroed() },
+                acc: [[isa._mm512_setzero_si512(); 3]; CHAINS],
                 groups: 0,
             }
         }
 
-        /// Absorbs the 128 bytes at `p` as the next group.
-        ///
-        /// # Safety
-        /// `p` must be valid for 128 bytes of reads; the caller must be
-        /// compiled with AVX-512F and AVX-512 IFMA.
+        /// Absorbs the next group.
         #[inline(always)]
-        pub(in crate::cipher) unsafe fn absorb(&mut self, p: *const u8) {
-            unsafe {
-                let g = self.groups;
-                let c = g % CHAINS;
-                if g < CHAINS {
-                    if g == 0 {
-                        self.pow = Some(setup(self.st));
-                        self.acc = start(self.st, p, 1);
-                    } else {
-                        self.acc[c] = load8(p);
-                    }
+        pub(in crate::cipher) fn absorb(&mut self, group: &Group) {
+            let isa = self.isa;
+            let g = self.groups;
+            let c = g % CHAINS;
+            if g < CHAINS {
+                if g == 0 {
+                    self.pow = Some(setup(isa, self.st));
+                    self.acc = start(isa, self.st, core::slice::from_ref(group));
                 } else {
-                    let pow = self.pow.as_ref().expect("set up on the first group");
-                    self.acc[c] = mul_add(&self.acc[c], &pow.step, &pow.step_s, &load8(p));
+                    self.acc[c] = load8(isa, group);
                 }
-                self.groups = g + 1;
+            } else {
+                let pow = self.pow.as_ref().expect("set up on the first group");
+                self.acc[c] = mul_add(
+                    isa,
+                    &self.acc[c],
+                    &pow.step,
+                    &pow.step_s,
+                    &load8(isa, group),
+                );
             }
+            self.groups = g + 1;
         }
 
         /// Folds the chains back into the Poly1305 state. Call it once,
@@ -1029,15 +1015,10 @@ pub(super) mod ifma {
         /// by value would move (copy) the powers and accumulators to a
         /// second stack location, and the drop-time wipe would then scrub
         /// only that copy.
-        ///
-        /// # Safety
-        /// The caller must be compiled with AVX-512F and AVX-512 IFMA.
         #[inline(always)]
-        pub(in crate::cipher) unsafe fn finish(&mut self) {
-            unsafe {
-                if let Some(pow) = &self.pow {
-                    fold(self.st, pow, &self.acc, self.groups);
-                }
+        pub(in crate::cipher) fn finish(&mut self) {
+            if let Some(pow) = &self.pow {
+                fold(self.isa, self.st, pow, &self.acc, self.groups);
             }
         }
     }
@@ -1048,7 +1029,7 @@ pub(super) mod ifma {
             if let Some(pow) = &mut self.pow {
                 pow.wipe();
             }
-            wipe(self.acc.as_flattened_mut());
+            cpu::wipe(self.acc.as_flattened_mut());
         }
     }
 }
@@ -1068,10 +1049,10 @@ pub(super) mod ifma {
 /// target; `r` and `h` are converted to and from 26-bit limbs at the
 /// kernel boundary.
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
 mod simd {
-    use super::Poly1305;
-    use core::arch::x86_64::*;
+    use super::imp;
+    use crate::cpu::{self, Avx2};
+    use core::arch::x86_64::__m256i;
 
     /// Below this many bytes the scalar path wins (power precomputation and
     /// vector setup cost more than they save).
@@ -1079,15 +1060,9 @@ mod simd {
 
     const MASK26: u64 = 0x03ff_ffff;
 
-    pub(super) fn supported() -> bool {
-        crate::cpu::avx2()
-    }
-
-    /// Absorbs `data` (a non-empty multiple of 128 bytes) into `st.h`.
-    pub(super) fn blocks(st: &mut Poly1305, data: &[u8]) {
-        assert!(supported() && !data.is_empty() && data.len().is_multiple_of(128));
-        // SAFETY: `supported()` (checked by the caller) confirmed AVX2.
-        unsafe { blocks_avx2(st, data) }
+    cpu::entry! { Avx2 =>
+        /// Absorbs `groups` of eight blocks (at least one) into `st`.
+        pub(super) fn blocks(st: &mut imp::State, groups: &[[u8; 128]]) => absorb_all;
     }
 
     /// Scalar `a·b mod 2¹³⁰−5` on 5×26-bit limbs (schoolbook + partial
@@ -1127,48 +1102,59 @@ mod simd {
     /// result holds limb `i` of blocks 0..4 in its four 64-bit lanes, with the
     /// implicit 2¹²⁸ bit set on limb 4 (all blocks here are full blocks).
     #[inline(always)]
-    unsafe fn load4(m: &[u8]) -> [__m256i; 5] {
-        unsafe {
-            let lo = _mm256_loadu_si256(m.as_ptr().cast()); // blocks 0,1
-            let hi = _mm256_loadu_si256(m.as_ptr().add(32).cast()); // blocks 2,3
-            let a = _mm256_permute2x128_si256::<0x20>(lo, hi); // [block0 | block2]
-            let b = _mm256_permute2x128_si256::<0x31>(lo, hi); // [block1 | block3]
-            // Even/odd 32-bit words of each block, still block-interleaved:
-            // e = [b0w0 b1w0 b0w1 b1w1 | b2w0 b3w0 b2w1 b3w1] (as 8×u32).
-            let e = _mm256_unpacklo_epi32(a, b);
-            let o = _mm256_unpackhi_epi32(a, b);
-            // wN = 32-bit word N of blocks 0..4, zero-extended to u64 lanes.
-            let pick = |v: __m256i, idx: i32| {
-                let packed = match idx {
-                    0 => _mm256_permute4x64_epi64::<0b1000>(v),
-                    _ => _mm256_permute4x64_epi64::<0b1101>(v),
-                };
-                _mm256_cvtepu32_epi64(_mm256_castsi256_si128(packed))
+    fn load4(isa: Avx2, m: &[u8; 64]) -> [__m256i; 5] {
+        let (pairs, _) = m.as_chunks::<32>();
+        let lo = cpu::from_array(&pairs[0]); // blocks 0,1
+        let hi = cpu::from_array(&pairs[1]); // blocks 2,3
+        let a = isa._mm256_permute2x128_si256::<0x20>(lo, hi); // [block0 | block2]
+        let b = isa._mm256_permute2x128_si256::<0x31>(lo, hi); // [block1 | block3]
+        // Even/odd 32-bit words of each block, still block-interleaved:
+        // e = [b0w0 b1w0 b0w1 b1w1 | b2w0 b3w0 b2w1 b3w1] (as 8×u32).
+        let e = isa._mm256_unpacklo_epi32(a, b);
+        let o = isa._mm256_unpackhi_epi32(a, b);
+        // wN = 32-bit word N of blocks 0..4, zero-extended to u64 lanes.
+        let pick = |v: __m256i, idx: i32| {
+            let packed = match idx {
+                0 => isa._mm256_permute4x64_epi64::<0b1000>(v),
+                _ => isa._mm256_permute4x64_epi64::<0b1101>(v),
             };
-            let w0 = pick(e, 0);
-            let w1 = pick(e, 1);
-            let w2 = pick(o, 0);
-            let w3 = pick(o, 1);
+            isa._mm256_cvtepu32_epi64(isa._mm256_castsi256_si128(packed))
+        };
+        let w0 = pick(e, 0);
+        let w1 = pick(e, 1);
+        let w2 = pick(o, 0);
+        let w3 = pick(o, 1);
 
-            let mask = _mm256_set1_epi64x(MASK26 as i64);
-            let or = _mm256_or_si256;
-            [
-                _mm256_and_si256(w0, mask),
-                _mm256_and_si256(
-                    or(_mm256_srli_epi64::<26>(w0), _mm256_slli_epi64::<6>(w1)),
-                    mask,
+        let mask = isa._mm256_set1_epi64x(MASK26 as i64);
+        let or = |a, b| isa._mm256_or_si256(a, b);
+        [
+            isa._mm256_and_si256(w0, mask),
+            isa._mm256_and_si256(
+                or(
+                    isa._mm256_srli_epi64::<26>(w0),
+                    isa._mm256_slli_epi64::<6>(w1),
                 ),
-                _mm256_and_si256(
-                    or(_mm256_srli_epi64::<20>(w1), _mm256_slli_epi64::<12>(w2)),
-                    mask,
+                mask,
+            ),
+            isa._mm256_and_si256(
+                or(
+                    isa._mm256_srli_epi64::<20>(w1),
+                    isa._mm256_slli_epi64::<12>(w2),
                 ),
-                _mm256_and_si256(
-                    or(_mm256_srli_epi64::<14>(w2), _mm256_slli_epi64::<18>(w3)),
-                    mask,
+                mask,
+            ),
+            isa._mm256_and_si256(
+                or(
+                    isa._mm256_srli_epi64::<14>(w2),
+                    isa._mm256_slli_epi64::<18>(w3),
                 ),
-                or(_mm256_srli_epi64::<8>(w3), _mm256_set1_epi64x(1 << 24)),
-            ]
-        }
+                mask,
+            ),
+            or(
+                isa._mm256_srli_epi64::<8>(w3),
+                isa._mm256_set1_epi64x(1 << 24),
+            ),
+        ]
     }
 
     /// Lane-wise `h·r mod 2¹³⁰−5` with the same lazy carry structure as the
@@ -1176,168 +1162,182 @@ mod simd {
     /// `s` its wrap-around limbs `5·r[1..=4]`; `h` limbs may reach 2²⁸.
     /// Output limbs are below `2²⁶ + 2⁹`.
     #[inline(always)]
-    unsafe fn mul_carry(h: &[__m256i; 5], r: &[__m256i; 5], s: &[__m256i; 4]) -> [__m256i; 5] {
-        unsafe {
-            let mul = |a, b| _mm256_mul_epu32(a, b);
-            let add = |a, b| _mm256_add_epi64(a, b);
+    fn mul_carry(isa: Avx2, h: &[__m256i; 5], r: &[__m256i; 5], s: &[__m256i; 4]) -> [__m256i; 5] {
+        let mul = |a, b| isa._mm256_mul_epu32(a, b);
+        let add = |a, b| isa._mm256_add_epi64(a, b);
 
-            // Schoolbook with the 5·r wrap-around terms; every product is at
-            // most 2²⁸·2²⁹ = 2⁵⁷ and each column sums five of them, well
-            // inside the 64-bit lanes.
-            let d0 = add(
-                add(mul(h[0], r[0]), mul(h[1], s[3])),
-                add(mul(h[2], s[2]), add(mul(h[3], s[1]), mul(h[4], s[0]))),
-            );
-            let d1 = add(
-                add(mul(h[0], r[1]), mul(h[1], r[0])),
-                add(mul(h[2], s[3]), add(mul(h[3], s[2]), mul(h[4], s[1]))),
-            );
-            let d2 = add(
-                add(mul(h[0], r[2]), mul(h[1], r[1])),
-                add(mul(h[2], r[0]), add(mul(h[3], s[3]), mul(h[4], s[2]))),
-            );
-            let d3 = add(
-                add(mul(h[0], r[3]), mul(h[1], r[2])),
-                add(mul(h[2], r[1]), add(mul(h[3], r[0]), mul(h[4], s[3]))),
-            );
-            let d4 = add(
-                add(mul(h[0], r[4]), mul(h[1], r[3])),
-                add(mul(h[2], r[2]), add(mul(h[3], r[1]), mul(h[4], r[0]))),
-            );
+        // Schoolbook with the 5·r wrap-around terms; every product is at
+        // most 2²⁸·2²⁹ = 2⁵⁷ and each column sums five of them, well
+        // inside the 64-bit lanes.
+        let d0 = add(
+            add(mul(h[0], r[0]), mul(h[1], s[3])),
+            add(mul(h[2], s[2]), add(mul(h[3], s[1]), mul(h[4], s[0]))),
+        );
+        let d1 = add(
+            add(mul(h[0], r[1]), mul(h[1], r[0])),
+            add(mul(h[2], s[3]), add(mul(h[3], s[2]), mul(h[4], s[1]))),
+        );
+        let d2 = add(
+            add(mul(h[0], r[2]), mul(h[1], r[1])),
+            add(mul(h[2], r[0]), add(mul(h[3], s[3]), mul(h[4], s[2]))),
+        );
+        let d3 = add(
+            add(mul(h[0], r[3]), mul(h[1], r[2])),
+            add(mul(h[2], r[1]), add(mul(h[3], r[0]), mul(h[4], s[3]))),
+        );
+        let d4 = add(
+            add(mul(h[0], r[4]), mul(h[1], r[3])),
+            add(mul(h[2], r[2]), add(mul(h[3], r[1]), mul(h[4], r[0]))),
+        );
 
-            // Partial carry propagation back into (lazy) 26-bit limbs.
-            let mask = _mm256_set1_epi64x(MASK26 as i64);
-            let mut c = _mm256_srli_epi64::<26>(d0);
-            let h0 = _mm256_and_si256(d0, mask);
-            let d1 = add(d1, c);
-            c = _mm256_srli_epi64::<26>(d1);
-            let h1 = _mm256_and_si256(d1, mask);
-            let d2 = add(d2, c);
-            c = _mm256_srli_epi64::<26>(d2);
-            let h2 = _mm256_and_si256(d2, mask);
-            let d3 = add(d3, c);
-            c = _mm256_srli_epi64::<26>(d3);
-            let h3 = _mm256_and_si256(d3, mask);
-            let d4 = add(d4, c);
-            c = _mm256_srli_epi64::<26>(d4);
-            let h4 = _mm256_and_si256(d4, mask);
-            // h0 += c·5, then one more carry into h1.
-            let h0 = add(h0, add(c, _mm256_slli_epi64::<2>(c)));
-            c = _mm256_srli_epi64::<26>(h0);
-            let h0 = _mm256_and_si256(h0, mask);
-            let h1 = add(h1, c);
-            [h0, h1, h2, h3, h4]
-        }
+        // Partial carry propagation back into (lazy) 26-bit limbs.
+        let mask = isa._mm256_set1_epi64x(MASK26 as i64);
+        let mut c = isa._mm256_srli_epi64::<26>(d0);
+        let h0 = isa._mm256_and_si256(d0, mask);
+        let d1 = add(d1, c);
+        c = isa._mm256_srli_epi64::<26>(d1);
+        let h1 = isa._mm256_and_si256(d1, mask);
+        let d2 = add(d2, c);
+        c = isa._mm256_srli_epi64::<26>(d2);
+        let h2 = isa._mm256_and_si256(d2, mask);
+        let d3 = add(d3, c);
+        c = isa._mm256_srli_epi64::<26>(d3);
+        let h3 = isa._mm256_and_si256(d3, mask);
+        let d4 = add(d4, c);
+        c = isa._mm256_srli_epi64::<26>(d4);
+        let h4 = isa._mm256_and_si256(d4, mask);
+        // h0 += c·5, then one more carry into h1.
+        let h0 = add(h0, add(c, isa._mm256_slli_epi64::<2>(c)));
+        c = isa._mm256_srli_epi64::<26>(h0);
+        let h0 = isa._mm256_and_si256(h0, mask);
+        let h1 = add(h1, c);
+        [h0, h1, h2, h3, h4]
     }
 
-    #[target_feature(enable = "avx2")]
-    unsafe fn blocks_avx2(st: &mut Poly1305, data: &[u8]) {
-        unsafe {
-            // Powers of the evaluation point: r¹..r⁸. Every one of these is
-            // key-derived (r is half the Poly1305 one-time key), so they are
-            // wiped at the end of the function alongside `sum`/`lanes`.
-            let mut r1 = st.st.r26();
-            let mut r2 = mul_mod(&r1, &r1);
-            let mut r3 = mul_mod(&r2, &r1);
-            let mut r4 = mul_mod(&r2, &r2);
-            let mut r5 = mul_mod(&r4, &r1);
-            let mut r6 = mul_mod(&r4, &r2);
-            let mut r7 = mul_mod(&r4, &r3);
-            let mut r8 = mul_mod(&r4, &r4);
+    /// `5·v` per lane.
+    #[inline(always)]
+    fn times5(isa: Avx2, v: __m256i) -> __m256i {
+        isa._mm256_add_epi64(v, isa._mm256_slli_epi64::<2>(v))
+    }
 
-            let times5 = |v| _mm256_add_epi64(v, _mm256_slli_epi64::<2>(v));
+    /// The multiplier with `r[k]` in lane `k`, and its wrap-around limbs.
+    /// Loops and not `array::from_fn`: a closure is not compiled with the
+    /// kernel's features, and LLVM can leave its intrinsics out of line.
+    #[inline(always)]
+    fn multiplier(isa: Avx2, r: [&[u32; 5]; 4]) -> ([__m256i; 5], [__m256i; 4]) {
+        let mut limbs = [isa._mm256_setzero_si256(); 5];
+        for (j, limb) in limbs.iter_mut().enumerate() {
+            *limb = isa._mm256_setr_epi64x(
+                i64::from(r[0][j]),
+                i64::from(r[1][j]),
+                i64::from(r[2][j]),
+                i64::from(r[3][j]),
+            );
+        }
+        let mut wrapped = [limbs[1]; 4];
+        for (w, limb) in wrapped.iter_mut().zip(&limbs[1..]) {
+            *w = times5(isa, *limb);
+        }
+        (limbs, wrapped)
+    }
 
-            // r⁸ broadcast to every lane, for the striped Horner loop.
-            let rr: [__m256i; 5] = core::array::from_fn(|j| _mm256_set1_epi64x(r8[j] as i64));
-            let ss: [__m256i; 4] = core::array::from_fn(|j| times5(rr[j + 1]));
+    #[inline(always)]
+    fn absorb_all(isa: Avx2, st: &mut imp::State, groups: &[[u8; 128]]) {
+        let (first, rest) = groups.split_first().expect("at least one group");
 
-            // Two independent accumulators, blocks 0..4 and 4..8 of each
-            // 128-byte stripe; h_in joins lane 0 of the first (the stream of
-            // the oldest block, whose exponent is the highest).
-            let mut ha = load4(data);
-            let mut hb = load4(&data[64..128]);
-            let mut h_in = st.st.h26();
-            for (a, &hin) in ha.iter_mut().zip(h_in.iter()) {
-                *a = _mm256_add_epi64(*a, _mm256_setr_epi64x(hin as i64, 0, 0, 0));
+        // Powers of the evaluation point: r¹..r⁸. Every one of these is
+        // key-derived (r is half the Poly1305 one-time key), so they are
+        // wiped at the end of the function alongside `sum`/`lanes`.
+        let mut r1 = st.r26();
+        let mut r2 = mul_mod(&r1, &r1);
+        let mut r3 = mul_mod(&r2, &r1);
+        let mut r4 = mul_mod(&r2, &r2);
+        let mut r5 = mul_mod(&r4, &r1);
+        let mut r6 = mul_mod(&r4, &r2);
+        let mut r7 = mul_mod(&r4, &r3);
+        let mut r8 = mul_mod(&r4, &r4);
+
+        // r⁸ broadcast to every lane, for the striped Horner loop.
+        let (rr, ss) = multiplier(isa, [&r8, &r8, &r8, &r8]);
+
+        // Two independent accumulators, blocks 0..4 and 4..8 of each
+        // 128-byte stripe; h_in joins lane 0 of the first (the stream of
+        // the oldest block, whose exponent is the highest).
+        let mut ha = load4(isa, &first.as_chunks::<64>().0[0]);
+        let mut hb = load4(isa, &first.as_chunks::<64>().0[1]);
+        let mut h_in = st.h26();
+        for (a, &hin) in ha.iter_mut().zip(h_in.iter()) {
+            *a = isa._mm256_add_epi64(*a, isa._mm256_setr_epi64x(hin as i64, 0, 0, 0));
+        }
+
+        // h = (h · r⁸) + next stripe, for each remaining stripe. The two
+        // chains have no data dependency until the fold.
+        for group in rest {
+            let (halves, _) = group.as_chunks::<64>();
+            ha = mul_carry(isa, &ha, &rr, &ss);
+            hb = mul_carry(isa, &hb, &rr, &ss);
+            let ma = load4(isa, &halves[0]);
+            let mb = load4(isa, &halves[1]);
+            for (i, a) in ha.iter_mut().enumerate() {
+                *a = isa._mm256_add_epi64(*a, ma[i]);
+                hb[i] = isa._mm256_add_epi64(hb[i], mb[i]);
             }
+        }
 
-            // h = (h · r⁸) + next stripe, for each remaining stripe. The two
-            // chains have no data dependency until the fold.
-            let mut off = 128;
-            while off < data.len() {
-                ha = mul_carry(&ha, &rr, &ss);
-                hb = mul_carry(&hb, &rr, &ss);
-                let ma = load4(&data[off..off + 64]);
-                let mb = load4(&data[off + 64..off + 128]);
-                for (i, a) in ha.iter_mut().enumerate() {
-                    *a = _mm256_add_epi64(*a, ma[i]);
-                    hb[i] = _mm256_add_epi64(hb[i], mb[i]);
-                }
-                off += 128;
-            }
+        // Fold: lane k of the first accumulator still owes a factor
+        // r⁸⁻ᵏ, lane k of the second r⁴⁻ᵏ; then sum all eight lanes.
+        let (rpa, spa) = multiplier(isa, [&r8, &r7, &r6, &r5]);
+        let (rpb, spb) = multiplier(isa, [&r4, &r3, &r2, &r1]);
+        let ha = mul_carry(isa, &ha, &rpa, &spa);
+        let hb = mul_carry(isa, &hb, &rpb, &spb);
 
-            // Fold: lane k of the first accumulator still owes a factor
-            // r⁸⁻ᵏ, lane k of the second r⁴⁻ᵏ; then sum all eight lanes.
-            let rpa: [__m256i; 5] = core::array::from_fn(|j| {
-                _mm256_setr_epi64x(r8[j] as i64, r7[j] as i64, r6[j] as i64, r5[j] as i64)
-            });
-            let spa: [__m256i; 4] = core::array::from_fn(|j| times5(rpa[j + 1]));
-            let rpb: [__m256i; 5] = core::array::from_fn(|j| {
-                _mm256_setr_epi64x(r4[j] as i64, r3[j] as i64, r2[j] as i64, r1[j] as i64)
-            });
-            let spb: [__m256i; 4] = core::array::from_fn(|j| times5(rpb[j + 1]));
-            let ha = mul_carry(&ha, &rpa, &spa);
-            let hb = mul_carry(&hb, &rpb, &spb);
+        let mut sum = [0u64; 5];
+        for i in 0..5 {
+            let mut lanes = [0u64; 4];
+            // Limb-wise pair sum first: lanes stay below 2²⁷ + 2¹⁰.
+            let h = isa._mm256_add_epi64(ha[i], hb[i]);
+            cpu::to_array(&mut lanes, h);
+            // Four lanes below 2²⁷ + 2¹⁰ each: the sum stays under 2²⁹.
+            sum[i] = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+            // Best-effort wipe of the spilled secret lanes.
+            lanes = [0; 4];
+            let _ = core::hint::black_box(&lanes);
+        }
 
-            let mut sum = [0u64; 5];
-            for i in 0..5 {
-                let mut lanes = [0u64; 4];
-                // Limb-wise pair sum first: lanes stay below 2²⁷ + 2¹⁰.
-                let h = _mm256_add_epi64(ha[i], hb[i]);
-                _mm256_storeu_si256(lanes.as_mut_ptr().cast(), h);
-                // Four lanes below 2²⁷ + 2¹⁰ each: the sum stays under 2²⁹.
-                sum[i] = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-                // Best-effort wipe of the spilled secret lanes.
-                lanes = [0; 4];
-                let _ = core::hint::black_box(&lanes);
-            }
+        // Carry back into lazy 26-bit limbs, then into the scalar state.
+        let mut c = sum[0] >> 26;
+        let h0 = (sum[0] as u32) & 0x03ff_ffff;
+        sum[1] += c;
+        c = sum[1] >> 26;
+        let h1 = (sum[1] as u32) & 0x03ff_ffff;
+        sum[2] += c;
+        c = sum[2] >> 26;
+        let h2 = (sum[2] as u32) & 0x03ff_ffff;
+        sum[3] += c;
+        c = sum[3] >> 26;
+        let h3 = (sum[3] as u32) & 0x03ff_ffff;
+        sum[4] += c;
+        c = sum[4] >> 26;
+        let h4 = (sum[4] as u32) & 0x03ff_ffff;
+        let h0 = h0 as u64 + c * 5;
+        let carry = (h0 >> 26) as u32;
+        st.set_h26([(h0 as u32) & 0x03ff_ffff, h1 + carry, h2, h3, h4]);
+        // `sum` and `h_in` are accumulator state. This kernel runs once
+        // per `update` of >= MIN_LEN bytes, so its scratch keeps the
+        // cheap vector store plus `black_box` rather than per-limb
+        // volatile stores (which would be a visible share of a 256-byte
+        // update).
+        sum = [0; 5];
+        h_in = [0; 5];
+        let _ = core::hint::black_box(&sum);
+        let _ = core::hint::black_box(&h_in);
 
-            // Carry back into lazy 26-bit limbs, then into the scalar state.
-            let mut c = sum[0] >> 26;
-            let h0 = (sum[0] as u32) & 0x03ff_ffff;
-            sum[1] += c;
-            c = sum[1] >> 26;
-            let h1 = (sum[1] as u32) & 0x03ff_ffff;
-            sum[2] += c;
-            c = sum[2] >> 26;
-            let h2 = (sum[2] as u32) & 0x03ff_ffff;
-            sum[3] += c;
-            c = sum[3] >> 26;
-            let h3 = (sum[3] as u32) & 0x03ff_ffff;
-            sum[4] += c;
-            c = sum[4] >> 26;
-            let h4 = (sum[4] as u32) & 0x03ff_ffff;
-            let h0 = h0 as u64 + c * 5;
-            let carry = (h0 >> 26) as u32;
-            st.st
-                .set_h26([(h0 as u32) & 0x03ff_ffff, h1 + carry, h2, h3, h4]);
-            // `sum` and `h_in` are accumulator state. This kernel runs once
-            // per `update` of >= MIN_LEN bytes, so its scratch keeps the
-            // cheap vector store plus `black_box` rather than per-limb
-            // volatile stores (which would be a visible share of a 256-byte
-            // update).
-            sum = [0; 5];
-            h_in = [0; 5];
-            let _ = core::hint::black_box(&sum);
-            let _ = core::hint::black_box(&h_in);
-
-            // Best-effort wipe of the key-derived powers.
-            for p in [
-                &mut r1, &mut r2, &mut r3, &mut r4, &mut r5, &mut r6, &mut r7, &mut r8,
-            ] {
-                *p = [0u32; 5];
-                let _ = core::hint::black_box(&*p);
-            }
+        // Best-effort wipe of the key-derived powers.
+        for p in [
+            &mut r1, &mut r2, &mut r3, &mut r4, &mut r5, &mut r6, &mut r7, &mut r8,
+        ] {
+            *p = [0u32; 5];
+            let _ = core::hint::black_box(&*p);
         }
     }
 }
@@ -1449,10 +1449,24 @@ mod tests {
     /// Every length in `0..=1024`, one-shot and under chunked streaming that
     /// straddles the leftover buffer, the two-stripe / vector paths and the
     /// single-block tail, must match the independent big-integer reference.
-    /// This pins the radix-2⁴⁴ stripe folds and whichever vector kernel the
-    /// dispatcher picks alike.
+    /// This pins the radix-2⁴⁴ stripe folds and, over the capability levels,
+    /// every vector kernel the dispatcher can pick.
     #[test]
     fn all_lengths_match_reference() {
+        let ran = crate::cpu::levels::at_every_level("poly1305", || {
+            rfc8439_tag();
+            rfc8439_a3_edge_cases();
+            streaming_matches_one_shot();
+            lengths_match_reference();
+        });
+        #[cfg(target_arch = "x86_64")]
+        ran.expect("haswell", "simd::blocks")
+            .expect("ifma-without-vl", "ifma::blocks");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ran;
+    }
+
+    fn lengths_match_reference() {
         use alloc::vec::Vec;
         let mut state = 0x243f_6a88_85a3_08d3u64;
         let mut data = Vec::new();
@@ -1487,7 +1501,7 @@ mod tests {
     }
 
     /// Each x86_64 vector tier, driven directly (so an IFMA host still tests
-    /// the AVX2 kernel, which the dispatcher would never pick there), must
+    /// the AVX2 kernel at lengths where the dispatcher would not pick it), must
     /// produce the exact scalar tag for every length in `0..=1100`, for
     /// large messages and for extreme limbs, with the kernel entered both
     /// from a zero and from a non-zero accumulator. Then the dispatcher
@@ -1497,9 +1511,12 @@ mod tests {
     #[test]
     fn simd_matches_scalar() {
         use alloc::vec::Vec;
-        let ifma = super::ifma::supported();
-        let avx2 = super::simd::supported();
-        for (name, on) in [("avx512-ifma 4x8-way", ifma), ("avx2 2x4-way", avx2)] {
+        let ifma = Avx512Ifma::get();
+        let avx2 = Avx2::get();
+        for (name, on) in [
+            ("avx512-ifma 4x8-way", ifma.is_some()),
+            ("avx2 2x4-way", avx2.is_some()),
+        ] {
             crate::cpu::report_kernel("poly1305", &format_args!("{name} kernel vs scalar"), on);
         }
 
@@ -1520,24 +1537,31 @@ mod tests {
             p.finish()
         };
         // `pre` bytes (a multiple of 16) through the scalar path, then the
-        // largest multiple of 128 bytes through the chosen kernel, then the
-        // rest through the scalar path again.
-        let forced = |key: &[u8; 32], data: &[u8], pre: usize, tier: u8| -> [u8; 16] {
-            let mut p = Poly1305::new(OneTimeKey::from_test_vector(key));
-            let pre = pre.min(data.len() & !15);
-            p.update(&data[..pre]);
-            let rest = &data[pre..];
-            let vec_len = rest.len() & !127;
-            if vec_len > 0 {
-                match tier {
-                    0 => super::ifma::blocks(&mut p.st, &rest[..vec_len]),
-                    _ => super::simd::blocks(&mut p, &rest[..vec_len]),
+        // whole 128-byte groups through each kernel, then the rest through
+        // the scalar path again.
+        let check = |key: &[u8; 32], data: &[u8], pre: usize, want: [u8; 16]| {
+            let forced = |kernel: &dyn Fn(&mut imp::State, &[[u8; 128]])| {
+                let mut p = Poly1305::new(OneTimeKey::from_test_vector(key));
+                let (head, rest) = data.split_at(pre.min(data.len() & !15));
+                p.update(head);
+                let (groups, rest) = rest.as_chunks::<128>();
+                if !groups.is_empty() {
+                    kernel(&mut p.st, groups);
                 }
+                for chunk in rest.chunks(48) {
+                    p.update(chunk);
+                }
+                p.finish()
+            };
+            let len = data.len();
+            if let Some(isa) = ifma {
+                let got = forced(&|st, groups| super::ifma::blocks(isa, st, groups));
+                assert_eq!(got, want, "ifma len={len} pre={pre}");
             }
-            for chunk in rest[vec_len..].chunks(48) {
-                p.update(chunk);
+            if let Some(isa) = avx2 {
+                let got = forced(&|st, groups| super::simd::blocks(isa, st, groups));
+                assert_eq!(got, want, "avx2 len={len} pre={pre}");
             }
-            p.finish()
         };
 
         // Extreme limbs: the largest clamped `r` with all-ones data keeps
@@ -1548,12 +1572,7 @@ mod tests {
             let expected = scalar_tag(&key, &data);
             assert_eq!(expected, reference_tag(&key, &data), "oracle len={len}");
             for pre in [0usize, 16] {
-                if ifma {
-                    assert_eq!(forced(&key, &data, pre, 0), expected, "ifma ff len={len}");
-                }
-                if avx2 {
-                    assert_eq!(forced(&key, &data, pre, 1), expected, "avx2 ff len={len}");
-                }
+                check(&key, &data, pre, expected);
             }
         }
 
@@ -1567,20 +1586,7 @@ mod tests {
             let expected = scalar_tag(&key, &data);
 
             for pre in [0usize, 16, 48] {
-                if ifma {
-                    assert_eq!(
-                        forced(&key, &data, pre, 0),
-                        expected,
-                        "ifma len={len} pre={pre}"
-                    );
-                }
-                if avx2 {
-                    assert_eq!(
-                        forced(&key, &data, pre, 1),
-                        expected,
-                        "avx2 len={len} pre={pre}"
-                    );
-                }
+                check(&key, &data, pre, expected);
             }
 
             // One-shot through the dispatcher.

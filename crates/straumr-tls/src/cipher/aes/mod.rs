@@ -14,32 +14,40 @@ pub(super) mod arm;
 mod gf;
 mod soft;
 #[cfg(target_arch = "x86_64")]
-pub(super) mod x86;
+mod x86;
 #[cfg(target_arch = "x86_64")]
-use super::wide_x86::{self, Tier};
+pub(super) mod x86_wide;
+#[cfg(target_arch = "x86_64")]
+use super::wide_x86::Tier;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::AesNi as AesIsa;
+#[cfg(target_arch = "aarch64")]
+use crate::cpu::ArmAes as AesIsa;
 #[cfg(target_arch = "aarch64")]
 use arm as hardware;
 #[cfg(target_arch = "x86_64")]
 use x86 as hardware;
 
+/// Where a key's rounds run, with the proof that they can.
 #[derive(Clone, Copy)]
 enum Backend {
     Software,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Hardware {
+        isa: AesIsa,
         #[cfg(target_arch = "x86_64")]
         wide: Option<Tier>,
     },
 }
 
-// The only hardware constructor. cpu::aes also checks SSE2 on x86 and
-// NEON on Arm. Pin the wide tier here for all modes using this key.
+// Pins the wide tier here for all modes using this key.
 fn detect_backend() -> Backend {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if crate::cpu::aes() {
+    if let Some(isa) = AesIsa::get() {
         return Backend::Hardware {
+            isa,
             #[cfg(target_arch = "x86_64")]
-            wide: wide_x86::tier(),
+            wide: Tier::get(),
         };
     }
     Backend::Software
@@ -53,7 +61,7 @@ pub(super) fn gcm_accelerated() -> bool {
     match detect_backend() {
         Backend::Software => false,
         #[cfg(target_arch = "x86_64")]
-        Backend::Hardware { wide } => wide.is_some(),
+        Backend::Hardware { wide, .. } => wide.is_some(),
         #[cfg(target_arch = "aarch64")]
         Backend::Hardware { .. } => true,
     }
@@ -67,18 +75,21 @@ pub(super) fn bench_kernels() -> [(&'static str, &'static str); 3] {
     let (aes, ghash, gcm) = match detect_backend() {
         Backend::Software => ("soft", "soft", "two-pass"),
         #[cfg(target_arch = "x86_64")]
-        Backend::Hardware { wide: None } => ("aesni", "soft", "two-pass"),
+        Backend::Hardware { wide: None, .. } => ("aesni", "soft", "two-pass"),
         #[cfg(target_arch = "x86_64")]
         Backend::Hardware {
-            wide: Some(Tier::Xmm),
+            wide: Some(Tier::Xmm(_)),
+            ..
         } => ("aesni-xmm", "clmul-xmm", "fused-xmm"),
         #[cfg(target_arch = "x86_64")]
         Backend::Hardware {
-            wide: Some(Tier::Ymm),
+            wide: Some(Tier::Ymm(_)),
+            ..
         } => ("vaes-ymm", "vpclmul-ymm", "fused-ymm"),
         #[cfg(target_arch = "x86_64")]
         Backend::Hardware {
-            wide: Some(Tier::Zmm),
+            wide: Some(Tier::Zmm(_)),
+            ..
         } => ("vaes-zmm", "vpclmul-zmm", "fused-zmm"),
         #[cfg(target_arch = "aarch64")]
         Backend::Hardware { .. } => ("armv8-aes", "pmull", "fused-pmull"),
@@ -167,16 +178,16 @@ impl AesKey {
     pub(super) fn wide_tier(&self) -> Option<Tier> {
         match with_schedule!(self, |s| s.backend) {
             Backend::Software => None,
-            Backend::Hardware { wide } => wide,
+            Backend::Hardware { wide, .. } => wide,
         }
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub(super) fn hardware(&self) -> bool {
-        matches!(
-            with_schedule!(self, |s| s.backend),
-            Backend::Hardware { .. }
-        )
+    pub(super) fn hardware(&self) -> Option<AesIsa> {
+        match with_schedule!(self, |s| s.backend) {
+            Backend::Software => None,
+            Backend::Hardware { isa } => Some(isa),
+        }
     }
 
     #[inline]
@@ -209,7 +220,6 @@ impl AesKey {
 }
 
 #[inline]
-#[allow(unsafe_code)]
 fn crypt_block<S: Schedule, const DEC: bool>(backend: Backend, s: &S, block: &mut [u8; 16]) {
     match backend {
         Backend::Software => {
@@ -220,36 +230,30 @@ fn crypt_block<S: Schedule, const DEC: bool>(backend: Backend, s: &S, block: &mu
             }
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        // SAFETY: detect_backend confirmed hardware AES for this key.
-        Backend::Hardware { .. } => unsafe {
+        Backend::Hardware { isa, .. } => {
             if DEC {
-                hardware::decrypt_block(s, block);
+                hardware::decrypt_block(isa, s, block);
             } else {
-                hardware::encrypt_block(s, block);
+                hardware::encrypt_block(isa, s, block);
             }
-        },
+        }
     }
 }
 
 #[inline]
-#[allow(unsafe_code)]
 fn crypt_blocks<S: Schedule, const DEC: bool>(backend: Backend, s: &S, blocks: &mut [u8]) {
     match backend {
         Backend::Software => soft::crypt_blocks::<S, DEC>(s, blocks),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Hardware { wide: Some(t), .. } => x86_wide::ecb::<S, DEC>(t, s, blocks),
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        // SAFETY: detect_backend confirmed AES and the optional wide tier.
-        // Both callers checked for a whole number of blocks.
-        Backend::Hardware { .. } => unsafe {
-            #[cfg(target_arch = "x86_64")]
-            if let Backend::Hardware { wide: Some(t) } = backend {
-                return x86::ecb::<S, DEC>(t, s, blocks);
-            }
+        Backend::Hardware { isa, .. } => {
             if DEC {
-                hardware::decrypt_blocks(s, blocks);
+                hardware::decrypt_blocks(isa, s, blocks);
             } else {
-                hardware::encrypt_blocks(s, blocks);
+                hardware::encrypt_blocks(isa, s, blocks);
             }
-        },
+        }
     }
 }
 
@@ -257,12 +261,10 @@ fn crypt_blocks<S: Schedule, const DEC: bool>(backend: Backend, s: &S, blocks: &
 /// backend's S-box (the AES instruction when present, else the bitsliced
 /// circuit with the spare lanes zero).
 #[inline]
-#[allow(unsafe_code)]
 fn sub_word(backend: Backend, w: [u8; 4]) -> [u8; 4] {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if matches!(backend, Backend::Hardware { .. }) {
-        // SAFETY: detect_backend confirmed hardware AES.
-        return unsafe { hardware::sub_word(w) };
+    if let Backend::Hardware { isa, .. } = backend {
+        return hardware::sub_word(isa, w);
     }
     let _ = backend;
     let mut s = [u32::from_le_bytes(w) as u128];
@@ -328,12 +330,11 @@ impl AesRounds {
 
     /// One bare AES round (AESENC: `MixColumns(ShiftRows(SubBytes(state))) ⊕ rk`) on the cached backend.
     #[inline]
-    #[allow(unsafe_code)]
     pub(crate) fn round(self, state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
         match self.backend {
             Backend::Software => soft::aes_round_soft(state, round_key),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            Backend::Hardware { .. } => unsafe { hardware::aes_round(state, round_key) },
+            Backend::Hardware { isa, .. } => hardware::aes_round(isa, state, round_key),
         }
     }
 }
@@ -397,22 +398,52 @@ mod tests {
         }
     }
 
-    /// Checked against the CPU probes, not the dispatcher: the default suite
-    /// order hangs on this answer.
+    /// The published answers and the backend comparison at every capability
+    /// level, AES instructions without the wide baseline included.
+    #[test]
+    fn known_answers_at_every_level() {
+        let ran = crate::cpu::levels::at_every_level("aes", || {
+            fips197_aes128();
+            fips197_aes256();
+            hardware_matches_software();
+            sub_word_backends_agree();
+            aes_round_hardware_matches_software();
+        });
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        for kernel in [
+            "::encrypt_block",
+            "::decrypt_block",
+            "::encrypt_blocks",
+            "::decrypt_blocks",
+            "::sub_word",
+            "::aes_round",
+        ] {
+            #[cfg(target_arch = "x86_64")]
+            ran.expect("aes-only", kernel);
+            #[cfg(target_arch = "aarch64")]
+            ran.expect("armv8-crypto", kernel);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = ran;
+    }
+
+    /// The default suite order hangs on this answer: hardware AES-GCM needs
+    /// the carry-less multiply beside the AES instructions, and neither alone
+    /// counts.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn gcm_acceleration_needs_aes_and_carryless_multiply() {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use crate::cpu;
-            let expect = cpu::sse2() && cpu::ssse3() && cpu::aes() && cpu::pclmulqdq();
-            assert_eq!(gcm_accelerated(), expect);
-            // AES instructions without the wide baseline do not count.
-            wide_x86::test_cap::with(None, || assert!(!gcm_accelerated()));
+        use crate::cpu::levels::with_level;
+        for level in ["portable", "aes-only", "clmul-only"] {
+            assert!(!with_level(level, gcm_accelerated), "{level}");
         }
-        #[cfg(target_arch = "aarch64")]
-        assert_eq!(gcm_accelerated(), crate::cpu::aes());
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        assert!(!gcm_accelerated());
+        for level in ["westmere", "sandybridge", "haswell", "host"] {
+            assert_eq!(
+                with_level(level, gcm_accelerated),
+                crate::cpu::WideXmm::get().is_some(),
+                "{level}"
+            );
+        }
     }
 
     /// On a host with a hardware AES extension, the default backend must agree
@@ -440,9 +471,9 @@ mod tests {
                 hw.decrypt_block(&mut h1);
                 assert_eq!(h1, a, "{} dec_block roundtrip", stringify!($ty));
 
-                // Batched: 19 blocks → exercises the 8-wide path, the
-                // 4-block remainder group and the single-block tail.
-                let mut data = [0u8; 16 * 19];
+                // Batched: 23 blocks, two 8-wide groups, the 4-block
+                // remainder group and a single-block tail.
+                let mut data = [0u8; 16 * 23];
                 fill(0xDEAD_BEEF, &mut data);
                 let (mut hb, mut sb) = (data, data);
                 hw.encrypt_blocks(&mut hb);

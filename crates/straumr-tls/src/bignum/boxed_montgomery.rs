@@ -95,8 +95,7 @@ pub struct BoxedMontModulus {
     r2: Vec<Limb>,
     limbs: usize,
     /// The AVX-512 IFMA form of the modulus, built when the CPU has IFMA
-    /// (see `bignum::ifma`); the exponentiations use it whenever the
-    /// portable-dispatch override is off.
+    /// (see `bignum::ifma`); the exponentiations use it whenever it is there.
     #[cfg(target_arch = "x86_64")]
     ifma: Option<IfmaModulus>,
 }
@@ -163,11 +162,11 @@ impl BoxedMontModulus {
         };
         m.r2 = m.compute_r2();
         #[cfg(target_arch = "x86_64")]
-        if ifma::supported() {
+        if let Some(isa) = crate::cpu::Avx512Ifma::get() {
             // The bit length is public (see `compute_r2`).
             let top = crate::ct::declassify_value(m.n[limbs - 1].leading_zeros()) as usize;
             let bits = 64 * limbs - top;
-            m.ifma = IfmaModulus::new(&m.n, bits, |e| {
+            m.ifma = IfmaModulus::new(isa, &m.n, bits, |e| {
                 // 2^e mod n through the portable Horner reduction.
                 let mut x = vec![0 as Limb; e / 64 + 1];
                 x[e / 64] = 1 << (e % 64);
@@ -178,17 +177,10 @@ impl BoxedMontModulus {
         m
     }
 
-    /// The IFMA parameters, when present and the kernels may run now.
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn ifma(&self) -> Option<&IfmaModulus> {
-        self.ifma.as_ref().filter(|_| ifma::supported())
-    }
-
     /// Runs one exponentiation job on the IFMA backend, if available.
     #[cfg(target_arch = "x86_64")]
     fn ifma_job(&self, job: Job<'_>) -> Option<BoxedUint> {
-        let im = self.ifma()?;
+        let im = self.ifma.as_ref()?;
         let mut out = vec![0 as Limb; self.limbs];
         ifma::run([im], [job], [&mut out]);
         Some(BoxedUint::from_limbs(out))
@@ -674,7 +666,7 @@ impl BoxedMontModulus {
     ) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
         if exp.bit_len() <= 64
-            && let Some(im) = self.ifma()
+            && let Some(im) = self.ifma.as_ref()
         {
             let l = self.limbs;
             let mut b = base.limbs_resized(l);
@@ -765,7 +757,7 @@ impl BoxedMontModulus {
         bits: usize,
     ) -> (BoxedUint, BoxedUint) {
         #[cfg(target_arch = "x86_64")]
-        if let (Some(ia), Some(ib)) = (ma.ifma(), mb.ifma())
+        if let (Some(ia), Some(ib)) = (&ma.ifma, &mb.ifma)
             && ia.pairs_with(ib)
         {
             let (mut ba, mut bb) = (
@@ -811,7 +803,7 @@ impl BoxedMontModulus {
         bits: usize,
     ) -> (BoxedUint, BoxedUint) {
         #[cfg(target_arch = "x86_64")]
-        if let (Some(ia), Some(ib)) = (ma.ifma(), mb.ifma())
+        if let (Some(ia), Some(ib)) = (&ma.ifma, &mb.ifma)
             && ia.pairs_with(ib)
         {
             let mut ins = [

@@ -225,3 +225,36 @@ fn pss_verify() {
         });
     }
 }
+
+/// One verification and one signing file at every CPU capability level. The
+/// other files run once, on what the host has: their portable ladders are
+/// slow, and `bignum::boxed_montgomery` compares the two backends over every
+/// width.
+#[test]
+fn pkcs1v15_at_every_level() {
+    let verify = load("rsa_signature_2048_sha256");
+    let sign = load("rsa_pkcs1_1024_sig_gen");
+    let ran = crate::cpu::levels::at_every_level("rsa pkcs1v15", || {
+        // The caches start empty: a parsed key keeps its backend. Signing
+        // blinds with fresh randomness, which no dispatch depends on.
+        let mut keys = Cached::new();
+        run_with(&verify, policy, |group, case| {
+            let pk = keys.get(group.str("publicKeyDer"), || public_key(group, false));
+            outcome_of(&pk.verify_pkcs1v15::<Sha256>(&case.hex("msg"), &case.hex("sig")))
+        });
+        let mut keys = Cached::new();
+        run_with(&sign, policy, |group, case| {
+            let sk = keys.get(group.str("privateKeyPkcs8"), || private_key(group));
+            let msg = case.hex("msg");
+            with_digest!(group.str("sha"), D => match sk.sign_pkcs1v15::<D>(&msg) {
+                Ok(sig) => check_eq(&sig, &case.hex("sig"), "signature"),
+                Err(_) => Outcome::Rejected,
+            })
+        });
+    });
+    #[cfg(target_arch = "x86_64")]
+    ran.expect("ifma-without-vl", "bignum::ifma::ladder")
+        .expect("ifma-without-vl", "bignum::ifma::pow_public");
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ran;
+}

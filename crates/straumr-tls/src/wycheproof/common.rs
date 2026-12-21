@@ -8,6 +8,7 @@
 //! every mismatching `tcId` (rather than the first one) so a regression shows
 //! its whole shape at once.
 
+use crate::cpu::levels::{Coverage, at_every_level};
 use core::panic;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -320,6 +321,28 @@ where
     F: FnMut(&Fields, &Fields) -> Outcome,
 {
     run(&load(name), f)
+}
+
+/// [`check`] at every CPU capability level. `f` must expand its keys itself,
+/// case by case: a key keeps the kernel it was made for. For the suites that
+/// finish quickly on the portable paths too.
+pub fn check_at_every_level<F>(name: &'static str, f: F) -> Coverage
+where
+    F: Fn(&Fields, &Fields) -> Outcome,
+{
+    run_at_every_level(name, |_, _| None, f)
+}
+
+/// [`run_with`] at every CPU capability level, as [`check_at_every_level`].
+pub fn run_at_every_level<F, S>(name: &'static str, strict: S, f: F) -> Coverage
+where
+    F: Fn(&Fields, &Fields) -> Outcome,
+    S: Fn(&Fields, &Fields) -> Option<Expected>,
+{
+    let file = load(name);
+    at_every_level(name, || {
+        run_with(&file, &strict, &f);
+    })
 }
 
 /// Hex decoding (upper or lower case, even length).

@@ -13,8 +13,14 @@
 )]
 
 use super::chacha20::ChaCha20;
+#[cfg(target_arch = "x86_64")]
+use super::chacha20::{Interleave, simd512::xor_pass};
 use super::poly1305::Poly1305;
+#[cfg(target_arch = "x86_64")]
+use super::poly1305::ifma::Stitch;
 use super::{AeadError, AeadTag, Nonce96, TagMismatch};
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::{self, Avx512Ifma};
 use crate::ct::ConstantTimeEq;
 use crate::zeroize::Zeroizing;
 
@@ -101,14 +107,15 @@ impl ChaCha20Poly1305 {
     /// against the counter limit.
     #[cfg(target_arch = "x86_64")]
     fn stitched(&self, mac: &mut Poly1305, nonce: &[u8; 12], buf: &mut [u8], open: bool) -> usize {
-        if buf.len() < 1024 || !mac.stitch_ready() {
+        let Some(isa) = Avx512Ifma::get() else {
+            return 0;
+        };
+        let (passes, _) = buf.as_chunks_mut::<1024>();
+        if passes.is_empty() || !mac.is_block_aligned() {
             return 0;
         }
-        // SAFETY: `stitch_ready` confirmed AVX-512F and AVX-512 IFMA.
-        #[allow(unsafe_code)]
-        unsafe {
-            stitched_avx512(&self.cipher, mac, nonce, buf, open)
-        }
+        stitched_loop(isa, &self.cipher, mac, nonce, passes, open);
+        passes.as_flattened().len()
     }
 
     /// RFC 8439 §2.8 caps a single ChaCha20-Poly1305 message at
@@ -215,75 +222,101 @@ impl ChaCha20Poly1305 {
     }
 }
 
-/// The stitched loop: each 1 KiB ChaCha20 pass runs Poly1305's IFMA steps
-/// for its eight 128-byte groups before double rounds 1-8 (one each), so
-/// the multiplies fill issue slots the rounds leave idle rather than running
-/// as a second pass. Sealing absorbs the previous pass's ciphertext during
-/// each pass (the last one after the loop); opening absorbs each pass's own
-/// input, which the keystream XOR at the end of the pass then overwrites.
-/// Measured on Zen 5 (cycles/byte, seal): two passes 0.684 (16 KiB) / 0.643
-/// (1 MiB), stitched at rounds 0-7 0.638 / 0.587, at rounds 1-8 0.621 /
-/// 0.569; ChaCha20 alone is 0.525. (Calling the plain 1 KiB kernel and the
-/// IFMA steps one after the other in one loop, relying on out-of-order
-/// overlap, measured slower than two passes: 0.710 / 0.660.)
-///
-/// Returns the bytes covered.
-///
-/// Invariant the open's [`Rollback`](super::Rollback) rests on: nothing here
-/// can unwind from the first keystream store until it returns. The length
-/// assert runs before any store, the pass hook only absorbs (its one
-/// `expect` holds because group 0 sets up the powers), and the counters are
-/// bounded by the validated message cap. Keep it that way: a panic added
-/// after the first store would leave plaintext the rollback never covers.
-///
-/// # Safety
-/// The CPU must support AVX-512F and AVX-512 IFMA, `mac` must be
-/// [`stitch_ready`](Poly1305::stitch_ready), and the 32-bit block counter
-/// must not wrap over `buf`.
+/// Absorbs one 128-byte group of `source` before each of double rounds 1-8.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512ifma")]
-#[allow(unsafe_code)]
-unsafe fn stitched_avx512(
+struct AbsorbBetweenRounds<'a, 'st> {
+    stitch: &'a mut Stitch<'st>,
+    source: &'a [u8; 1024],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Interleave for AbsorbBetweenRounds<'_, '_> {
+    #[inline(always)]
+    fn step(&mut self, round: usize) {
+        if (1..9).contains(&round) {
+            self.stitch
+                .absorb(&self.source.as_chunks::<128>().0[round - 1]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+cpu::entry! { Avx512Ifma =>
+    /// The stitched loop: each 1 KiB ChaCha20 pass runs Poly1305's IFMA steps
+    /// for its eight 128-byte groups before double rounds 1-8 (one each), so
+    /// the multiplies fill issue slots the rounds leave idle rather than running
+    /// as a second pass. Sealing absorbs the previous pass's ciphertext during
+    /// each pass (the last one after the loop); opening absorbs each pass's own
+    /// input, which the keystream XOR at the end of the pass then overwrites.
+    /// Measured on Zen 5 (cycles/byte, seal): two passes 0.684 (16 KiB) / 0.643
+    /// (1 MiB), stitched at rounds 0-7 0.638 / 0.587, at rounds 1-8 0.621 /
+    /// 0.569; ChaCha20 alone is 0.525. (Calling the plain 1 KiB kernel and the
+    /// IFMA steps one after the other in one loop, relying on out-of-order
+    /// overlap, measured slower than two passes: 0.710 / 0.660.)
+    ///
+    /// Invariant the open's [`Rollback`](super::Rollback) rests on: nothing here
+    /// can unwind from the first keystream store until it returns. The check
+    /// that `mac` is block-aligned runs before any store, absorbing has one
+    /// `expect`, which holds because group 0 sets up the powers, and the
+    /// counters are bounded by the validated message cap. Keep it that way: a
+    /// panic added after the first store would leave plaintext the rollback
+    /// never covers.
+    ///
+    /// The 32-bit block counter must not wrap over `passes`.
+    fn stitched_loop(
+        cipher: &ChaCha20,
+        mac: &mut Poly1305,
+        nonce: &[u8; 12],
+        passes: &mut [[u8; 1024]],
+        open: bool,
+    ) => stitched_body;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn stitched_body(
+    isa: Avx512Ifma,
     cipher: &ChaCha20,
     mac: &mut Poly1305,
     nonce: &[u8; 12],
-    buf: &mut [u8],
+    passes: &mut [[u8; 1024]],
     open: bool,
-) -> usize {
-    unsafe {
-        assert!(buf.len() >= 1024);
-        let n = buf.len() & !1023;
-        let mut s = mac.stitch();
-        // All accesses go through this one pointer: chunk `i` is written
-        // while chunk `i − 1` is read.
-        let base = buf.as_mut_ptr();
-        for i in 0..n / 1024 {
-            let p = base.add(1024 * i);
-            let ctr = 1 + 16 * i as u32;
-            if open {
-                cipher.xor_pass_avx512(nonce, ctr, p, &mut |dr| {
-                    if (1..9).contains(&dr) {
-                        s.absorb(p.add(128 * (dr - 1)));
-                    }
-                });
-            } else {
-                let prev = p.wrapping_sub(1024);
-                cipher.xor_pass_avx512(nonce, ctr, p, &mut |dr| {
-                    if i > 0 && (1..9).contains(&dr) {
-                        s.absorb(prev.add(128 * (dr - 1)));
-                    }
-                });
-            }
+) {
+    let mut stitch = mac.stitch(isa);
+    let mut ctr = 1u32;
+    if open {
+        for pass in passes {
+            let mut absorb = AbsorbBetweenRounds {
+                stitch: &mut stitch,
+                source: pass,
+            };
+            let ks = cipher.keystream16(*isa, nonce, ctr, &mut absorb);
+            xor_pass(*isa, &ks, pass);
+            ctr = ctr.wrapping_add(16);
         }
-        if !open {
-            let last = base.add(n - 1024);
-            for g in 0..8 {
-                s.absorb(last.add(128 * g));
-            }
+    } else {
+        let Some((first, rest)) = passes.split_first_mut() else {
+            return;
+        };
+        // Nothing to absorb yet.
+        let ks = cipher.keystream16(*isa, nonce, ctr, &mut ());
+        xor_pass(*isa, &ks, first);
+        let mut previous = &*first;
+        for pass in rest {
+            ctr = ctr.wrapping_add(16);
+            let mut absorb = AbsorbBetweenRounds {
+                stitch: &mut stitch,
+                source: previous,
+            };
+            let ks = cipher.keystream16(*isa, nonce, ctr, &mut absorb);
+            xor_pass(*isa, &ks, pass);
+            previous = pass;
         }
-        s.finish();
-        n
+        for group in previous.as_chunks::<128>().0 {
+            stitch.absorb(group);
+        }
     }
+    stitch.finish();
 }
 
 #[cfg(test)]
@@ -332,16 +365,23 @@ only one tip for the future, sunscreen would be it.",
     /// large buffers, with and without AAD. Opening must round-trip, and a
     /// rejected open must leave the ciphertext exactly as it was (the
     /// stitched open decrypts before it knows, then re-encrypts).
+    ///
+    /// Runs at every capability level, so each pair of ChaCha20 and Poly1305
+    /// kernels a CPU can have is composed at least once.
     #[test]
     fn matches_two_pass_reference() {
-        use alloc::vec::Vec;
+        let ran = crate::cpu::levels::at_every_level("chacha20poly1305", || {
+            rfc8439_seal();
+            compare_with_two_pass_reference();
+        });
         #[cfg(target_arch = "x86_64")]
-        crate::cpu::report_kernel(
-            "chacha20poly1305",
-            &"stitched avx512-ifma loop vs reference",
-            super::super::poly1305::Poly1305::new(OneTimeKey::from_test_vector(&[0; 32]))
-                .stitch_ready(),
-        );
+        ran.expect("ifma-without-vl", "chacha20poly1305::stitched_loop");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ran;
+    }
+
+    fn compare_with_two_pass_reference() {
+        use alloc::vec::Vec;
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(3));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
         let aead = ChaCha20Poly1305::new(&crate::Zeroizing::new(key));

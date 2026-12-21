@@ -37,9 +37,9 @@
 //! from a comparison against an opaque (`black_box`ed) index vector, so the
 //! compiler cannot turn the scan into an indexed load or a branch.
 //!
-//! The backend is used only when the CPU reports AVX-512F + AVX-512 IFMA (and
-//! the OS saves ZMM state). Test profiles can disable it.
-#![allow(unsafe_code)]
+//! A modulus built for the backend carries the proof that the CPU can run it,
+//! so the choice is made once, when the modulus is built.
+
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -54,6 +54,7 @@
 
 use super::montgomery::{inv_mod_2_64, mont_final_sub};
 use super::uint::Limb;
+use crate::cpu::{self, Avx512Ifma};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::x86_64::*;
@@ -70,11 +71,6 @@ const MAX_V: usize = 16;
 /// below. Two problems of more than eight registers each would not fit the
 /// register file anyway.
 const MAX_PAIR_V: usize = 8;
-
-#[inline]
-pub(crate) fn supported() -> bool {
-    crate::cpu::avx512ifma()
-}
 
 /// One operand: `V` ZMM registers' worth of 52-bit digits, little-endian,
 /// 64-byte aligned so the loads are full-line.
@@ -143,6 +139,8 @@ fn from_digits(dg: &[u64], out: &mut [Limb]) {
 /// prime), so wiped on drop.
 #[derive(Clone)]
 pub(crate) struct IfmaModulus {
+    /// The proof that the kernels can run.
+    isa: Avx512Ifma,
     /// Digit count `d` (`R = 2^(52·d)`).
     d: usize,
     /// ZMM registers per operand, `⌈d/8⌉`.
@@ -172,6 +170,7 @@ impl IfmaModulus {
     /// for the kernels. `pow2_mod_n(e)` must return `2^e mod n` as limbs -
     /// the caller's portable reduction supplies `R² mod n`.
     pub(crate) fn new(
+        isa: Avx512Ifma,
         n: &[Limb],
         bits: usize,
         pow2_mod_n: impl FnOnce(usize) -> Vec<Limb>,
@@ -193,6 +192,7 @@ impl IfmaModulus {
         to_digits(&rr_limbs, &mut rr[..d]);
         crate::zeroize::Zeroize::zeroize(&mut rr_limbs);
         Some(IfmaModulus {
+            isa,
             d,
             v,
             n: nd,
@@ -250,25 +250,20 @@ fn window(e: &[Limb], pos: usize, width: usize, bound: usize) -> usize {
 /// same digit count) and writes each fully reduced result to `outs[k]`
 /// (`n_limbs.len()` limbs). Every base must be below its modulus; all jobs
 /// must be of the same kind and the same `bits`.
-///
-/// # Panics
-/// Panics if [`enabled`] is false - callers check it first.
 pub(crate) fn run<const K: usize>(
     ms: [&IfmaModulus; K],
     jobs: [Job<'_>; K],
     outs: [&mut [Limb]; K],
 ) {
-    assert!(supported(), "ifma::run without IFMA support");
-    let v = ms[0].v;
+    let (isa, v) = (ms[0].isa, ms[0].v);
     assert!(ms.iter().all(|m| m.d == ms[0].d));
-    // SAFETY: `supported()` confirmed AVX-512F and AVX-512 IFMA (with OS ZMM
-    // state) at run time, which is every target feature the kernels use.
-    unsafe {
+
+    {
         if K == 1 {
-            dispatch!(v, ladder, K, (ms, jobs, outs), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
+            dispatch!(v, ladder, K, (isa, ms, jobs, outs), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
         } else {
             assert!(v <= MAX_PAIR_V, "ifma::run: pair too wide");
-            dispatch!(v, ladder, K, (ms, jobs, outs), 1 2 3 4 5 6 7 8);
+            dispatch!(v, ladder, K, (isa, ms, jobs, outs), 1 2 3 4 5 6 7 8);
         }
     }
 }
@@ -296,32 +291,23 @@ use dispatch;
 /// `base^exp mod n` for a **public** exponent of at most 64 bits
 /// (left-to-right binary, branching on the exponent's bits only); `base`
 /// stays protected. Result fully reduced into `out`.
-///
-/// # Panics
-/// Panics if [`enabled`] is false.
 pub(crate) fn pow_public_u64(m: &IfmaModulus, base: &[Limb], exp: u64, out: &mut [Limb]) {
-    assert!(supported(), "ifma::pow_public_u64 without IFMA support");
-    // SAFETY: as in `run`.
-    unsafe {
-        dispatch!(m.v, pow_public_impl, (m, base, exp, out), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
-    }
+    dispatch!(m.v, pow_public, (m.isa, m, base, exp, out), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
 }
 
-/// Loads one ZMM register's digits.
-#[target_feature(enable = "avx512f")]
-#[inline]
-fn load(x: &[u64; 8]) -> __m512i {
-    // SAFETY: `x` is eight readable `u64`s; the unaligned load has no
-    // alignment requirement.
-    unsafe { _mm512_loadu_epi64(x.as_ptr().cast()) }
+cpu::entry! { Avx512Ifma =>
+    /// The shared fixed-window ladder (see [`run`]).
+    fn ladder{const V: usize, const K: usize}[V, K](
+        ms: [&IfmaModulus; K],
+        jobs: [Job<'_>; K],
+        outs: [&mut [Limb]; K]) = ladder_kernel::<V, K>;
 }
-
-/// Stores one ZMM register's digits.
-#[target_feature(enable = "avx512f")]
-#[inline]
-fn store(x: &mut [u64; 8], v: __m512i) {
-    // SAFETY: `x` is eight writable `u64`s.
-    unsafe { _mm512_storeu_epi64(x.as_mut_ptr().cast(), v) }
+cpu::entry! { Avx512Ifma =>
+    fn pow_public{const V: usize}[V](
+        m: &IfmaModulus,
+        base: &[Limb],
+        exp: u64,
+        out: &mut [Limb]) = pow_public_kernel::<V>;
 }
 
 /// Resolves the per-lane carries of an accumulator whose lanes hold up to
@@ -388,8 +374,8 @@ fn amm<const V: usize, const K: usize>(
     let mut a0 = [0u64; K];
     for k in 0..K {
         for v in 0..V {
-            av[k][v] = load(&a[k].0[v]);
-            nv[k][v] = load(&n[k].0[v]);
+            av[k][v] = cpu::from_array(&a[k].0[v]);
+            nv[k][v] = cpu::from_array(&n[k].0[v]);
         }
         a0[k] = a[k].0[0][0];
     }
@@ -433,7 +419,7 @@ fn amm<const V: usize, const K: usize>(
     for k in 0..K {
         normalize(&mut l[k]);
         for v in 0..V {
-            store(&mut out[k].0[v], l[k][v]);
+            cpu::to_array(&mut out[k].0[v], l[k][v]);
         }
     }
     out
@@ -453,12 +439,12 @@ fn gather<const V: usize>(table: &[Zv<V>], idx: usize) -> Zv<V> {
     for (e, ent) in table.iter().enumerate() {
         let mask = _mm512_cmpeq_epi64_mask(_mm512_set1_epi64(e as i64), iv);
         for v in 0..V {
-            acc[v] = _mm512_mask_mov_epi64(acc[v], mask, load(&ent.0[v]));
+            acc[v] = _mm512_mask_mov_epi64(acc[v], mask, cpu::from_array(&ent.0[v]));
         }
     }
     let mut out = Zv::<V>::ZERO;
     for v in 0..V {
-        store(&mut out.0[v], acc[v]);
+        cpu::to_array(&mut out.0[v], acc[v]);
     }
     out
 }
@@ -480,9 +466,8 @@ fn finish<const V: usize>(m: &IfmaModulus, acc: &Zv<V>, out: &mut [Limb]) {
     crate::zeroize::Zeroize::zeroize(&mut t);
 }
 
-/// The shared fixed-window ladder (see [`run`]).
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn ladder<const V: usize, const K: usize>(
+fn ladder_kernel<const V: usize, const K: usize>(
     ms: [&IfmaModulus; K],
     jobs: [Job<'_>; K],
     outs: [&mut [Limb]; K],
@@ -611,7 +596,7 @@ fn ladder<const V: usize, const K: usize>(
 }
 
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn pow_public_impl<const V: usize>(m: &IfmaModulus, base: &[Limb], exp: u64, out: &mut [Limb]) {
+fn pow_public_kernel<const V: usize>(m: &IfmaModulus, base: &[Limb], exp: u64, out: &mut [Limb]) {
     let d = m.d;
     let n = [zv_from::<V>(&m.n)];
     let rr = zv_from::<V>(&m.rr);
@@ -673,19 +658,22 @@ mod tests {
     /// patterns built to chain long propagate runs.
     #[test]
     fn normalize_matches_ripple() {
-        if !supported() {
+        let Some(isa) = Avx512Ifma::get() else {
             return;
+        };
+        cpu::entry! { Avx512Ifma =>
+            fn normalized(lanes: &[u64; 24]) -> [u64; 24] = run3;
         }
         #[target_feature(enable = "avx512f")]
         fn run3(lanes: &[u64; 24]) -> [u64; 24] {
             let mut l = [_mm512_setzero_si512(); 3];
             for v in 0..3 {
-                l[v] = load(lanes[8 * v..8 * v + 8].try_into().unwrap());
+                l[v] = cpu::from_array(&lanes.as_chunks::<8>().0[v]);
             }
             normalize(&mut l);
             let mut out = [0u64; 24];
             for v in 0..3 {
-                store((&mut out[8 * v..8 * v + 8]).try_into().unwrap(), l[v]);
+                cpu::to_array(&mut out.as_chunks_mut::<8>().0[v], l[v]);
             }
             out
         }
@@ -709,8 +697,7 @@ mod tests {
                 want[j] = (t as u64) & M52;
                 carry = t >> 52;
             }
-            // SAFETY: `supported()` checked AVX-512F above.
-            let got = unsafe { run3(&lanes) };
+            let got = normalized(isa, &lanes);
             assert_eq!(got, want, "round {round}");
         }
     }

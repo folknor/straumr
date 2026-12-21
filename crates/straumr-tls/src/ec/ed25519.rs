@@ -514,6 +514,20 @@ mod tests {
         }
     }
 
+    /// The RFC 8032 answers at every capability level.
+    #[test]
+    fn rfc8032_at_every_level() {
+        let ran = crate::cpu::levels::at_every_level("ed25519 rfc8032", || {
+            rfc8032_public_keys();
+            rfc8032_sign();
+            rfc8032_verify();
+        });
+        #[cfg(target_arch = "x86_64")]
+        ran.expect("icelake", "edwards::mul_base");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ran;
+    }
+
     #[test]
     fn generated_key_roundtrip() {
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ed25519", b"nonce", &[]);

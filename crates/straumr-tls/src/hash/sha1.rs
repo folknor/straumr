@@ -29,18 +29,8 @@ pub(crate) const K1: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c
 /// aarch64) when the CPU supports them, falling back to the portable software
 /// path otherwise. Both produce identical state and are constant-time.
 #[inline]
-#[cfg_attr(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    allow(unsafe_code)
-)]
 pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if super::sha_hw::sha1_supported() {
-        // SAFETY: guarded by the `sha1_supported()` feature check.
-        unsafe { super::sha_hw::compress_sha1(state, block) };
-        return;
-    }
-    compress_soft(state, block);
+    compress_blocks(state, block);
 }
 
 /// Compresses `data` (a whole number of 64-byte blocks) into the state.
@@ -50,16 +40,11 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
 /// avoiding the per-block spill/reload of repeated [`compress`] calls - and
 /// otherwise loops the software compression.
 #[inline]
-#[cfg_attr(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    allow(unsafe_code)
-)]
 fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
     assert!(data.len().is_multiple_of(64));
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if super::sha_hw::sha1_supported() {
-        // SAFETY: guarded by the `sha1_supported()` feature check.
-        unsafe { super::sha_hw::compress_sha1_blocks(state, data) };
+    if let Some(isa) = super::sha_hw::ShaIsa::get() {
+        super::sha_hw::compress_sha1_blocks(isa, state, data);
         return;
     }
     for block in data.chunks_exact(64) {
@@ -231,25 +216,26 @@ mod tests {
     use super::*;
     use crate::test_util::from_hex;
 
+    /// A level with the SHA-1 and SHA-256 instructions.
+    #[cfg(target_arch = "x86_64")]
+    const SHA_LEVEL: &str = "alderlake";
+    #[cfg(target_arch = "aarch64")]
+    const SHA_LEVEL: &str = "armv8-crypto";
+
     /// The hardware SHA-1 compression must produce identical state to the
     /// software path for every block, across all initial-state / message
     /// combinations exercised here. Runs only where the extension exists.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
-    #[allow(unsafe_code)] // calls the `unsafe` hardware backend directly
     fn sha1_hardware_matches_software() {
         // Say which path was taken: these tests self-skip on CPUs without the
         // extension, so under `--nocapture` a skip is otherwise indistinguishable
         // from a real run - and "the suite is green" would wrongly imply the
         // hardware kernel was exercised. Matters most for the aarch64 kernels,
         // which no x86 CI job can reach.
-        if !crate::cpu::report_kernel(
-            "sha1",
-            &"hardware kernel vs software",
-            super::super::sha_hw::sha1_supported(),
-        ) {
-            return;
-        }
+        let isa = super::super::sha_hw::ShaIsa::get();
+        crate::cpu::report_kernel("sha1", &"hardware kernel vs software", isa.is_some());
+        let Some(isa) = isa else { return };
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             s ^= s << 13;
@@ -273,8 +259,7 @@ mod tests {
             let mut a = h_sw;
             let mut b = h_hw;
             compress_soft(&mut a, &block);
-            // SAFETY: the `sha1_supported()` check above returned early.
-            unsafe { super::super::sha_hw::compress_sha1(&mut b, &block) };
+            super::super::sha_hw::compress_sha1_blocks(isa, &mut b, &block);
             assert_eq!(a, b, "HW/soft mismatch");
         }
         // Multi-block kernel: the register-resident `compress_sha1_blocks` over a
@@ -292,8 +277,7 @@ mod tests {
                 *b = (next() >> 24) as u8;
             }
             let mut h_hw = start;
-            // SAFETY: the `sha1_supported()` check above returned early.
-            unsafe { super::super::sha_hw::compress_sha1_blocks(&mut h_hw, &blocks) };
+            super::super::sha_hw::compress_sha1_blocks(isa, &mut h_hw, &blocks);
             let mut h_sw = start;
             for chunk in blocks.chunks_exact(64) {
                 compress_soft(&mut h_sw, chunk.try_into().unwrap());
@@ -344,6 +328,19 @@ mod tests {
         h.update(&big[63..130]);
         h.update(&big[130..]);
         assert_eq!(h.finalize(), oneshot);
+    }
+
+    /// The known answers at every capability level.
+    #[test]
+    fn known_answers_at_every_level() {
+        let ran = crate::cpu::levels::at_every_level("sha1", || {
+            fips_vectors();
+            streaming_matches_oneshot();
+        });
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        ran.expect(SHA_LEVEL, "compress_sha1_blocks");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = ran;
     }
 
     #[test]

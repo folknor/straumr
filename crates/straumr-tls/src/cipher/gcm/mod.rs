@@ -120,7 +120,6 @@ impl Gcm {
     /// here can unwind from the kernel's first store until this returns. The
     /// only indices are bounded by the fixed schedule and whole groups.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[allow(unsafe_code)]
     fn fused_bulk(
         &self,
         ctr0: GcmCounter,
@@ -133,23 +132,31 @@ impl Gcm {
             let (tier, table) = self.ghash.clmul()?;
             let x = self.ghash.update(0, aad);
             let n = buffer.len() & !15;
-            // SAFETY: the table carries the tier selected when expanding the
-            // AES key. Each variant supplies its own fixed round count.
-            let x = with_schedule!(&self.cipher, |s| unsafe {
-                fused_x86::gcm_crypt(tier, s, ctr0, table, x, &mut buffer[..n], encrypt)
-            });
+            let x = with_schedule!(&self.cipher, |s| fused_x86::gcm_crypt(
+                tier,
+                s,
+                ctr0,
+                table,
+                x,
+                &mut buffer[..n],
+                encrypt
+            ));
             (x, n)
         };
         #[cfg(target_arch = "aarch64")]
         let (x, fused) = {
-            let table = self.ghash.pmull()?;
+            let (isa, table) = self.ghash.pmull()?;
             let x = self.ghash.update(0, aad);
             let n = buffer.len() & !127;
-            // SAFETY: the PMULL table requires AES and NEON. Only whole
-            // eight-block groups enter the stitched kernel.
-            let x = with_schedule!(&self.cipher, |s| unsafe {
-                fused_arm::ctr_ghash_fused(s, ctr0, table, x, &mut buffer[..n], encrypt)
-            });
+            let x = with_schedule!(&self.cipher, |s| fused_arm::ctr_ghash_fused(
+                isa,
+                s,
+                ctr0,
+                table,
+                x,
+                &mut buffer[..n],
+                encrypt
+            ));
             (x, n)
         };
         Some((x, fused))
@@ -442,11 +449,11 @@ mod tests {
             {
                 #[cfg(target_arch = "x86_64")]
                 {
-                    crate::cipher::wide_x86::tier().is_some()
+                    crate::cpu::WideXmm::get().is_some()
                 }
                 #[cfg(target_arch = "aarch64")]
                 {
-                    crate::cpu::aes()
+                    crate::cpu::ArmAes::get().is_some()
                 }
             },
         ) {
@@ -554,17 +561,19 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    use crate::cipher::wide_x86::test_cap::fill;
+    use crate::cipher::wide_x86::{Tier, fill};
 
-    /// The test cap changes between expansion, mode construction and use.
+    /// The level changes between expansion, mode construction and use.
     /// Only the selection at expansion may affect the keyed context.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn gcm_keeps_key_tier() {
-        use crate::cipher::wide_x86::test_cap;
-        for tier in test_cap::caps("key expansion") {
-            let key = test_cap::with(tier, || Aes256::new(&crate::Zeroizing::new([42; 32])));
-            let gcm = test_cap::with(None, || Gcm::new(key));
+        use crate::cpu::levels::with_level;
+        for level in ["portable", "westmere", "alderlake", "host"] {
+            let (tier, key) = with_level(level, || {
+                (Tier::get(), Aes256::new(&crate::Zeroizing::new([42; 32])))
+            });
+            let gcm = with_level("portable", || Gcm::new(key));
             assert_eq!(gcm.cipher.wide_tier(), tier);
             assert_eq!(gcm.ghash.clmul().map(|(t, _)| t), tier);
             let mut data = [0; 128];
@@ -580,16 +589,14 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn wide_gcm_kernel_counter_wrap() {
-        use crate::cipher::{ghash::clmul_x86, wide_x86::test_cap};
+        use crate::cipher::ghash::clmul_x86;
         // `aes` is hardware-backed (for its schedule); its single-block path
         // is checked against the portable AES elsewhere.
-        #[allow(unsafe_code)]
-        fn run(aes: &AesKey, t: crate::cipher::wide_x86::Tier) {
+        fn run(aes: &AesKey, t: Tier) {
             let mut hb = [0u8; 16];
             aes.encrypt_block(&mut hb);
             let h = u128::from_be_bytes(hb);
-            // SAFETY: `t` is a tier this CPU supports.
-            let table = unsafe { clmul_x86::ghash_table(h) };
+            let table = clmul_x86::ghash_table(t.xmm(), h);
             for &lo in &[0xffff_ffffu32, 0xffff_fffe, 0xffff_fff0, 0xffff_ff00, 7] {
                 let ctr = 0x1111_2222_3333_4444_5555_6666_0000_0000u128 | lo as u128;
                 for &n in &[1usize, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 300] {
@@ -609,18 +616,15 @@ mod tests {
                         let want_x = ct
                             .chunks_exact(16)
                             .fold(x0, |x, b| gf_mul(x ^ load_block(b), h));
-                        // SAFETY: caps only lists tiers supported by the host.
-                        let x = with_schedule!(aes, |rk| unsafe {
-                            fused_x86::gcm_crypt(
-                                t,
-                                rk,
-                                super::GcmCounter(ctr),
-                                &table,
-                                x0,
-                                &mut buf,
-                                encrypt,
-                            )
-                        });
+                        let x = with_schedule!(aes, |rk| fused_x86::gcm_crypt(
+                            t,
+                            rk,
+                            super::GcmCounter(ctr),
+                            &table,
+                            x0,
+                            &mut buf,
+                            encrypt,
+                        ));
                         assert_eq!(buf, want, "{t:?} lo={lo:x} n={n} enc={encrypt}");
                         assert_eq!(x, want_x, "{t:?} lo={lo:x} n={n} enc={encrypt}");
                     }
@@ -629,8 +633,7 @@ mod tests {
         }
         let mut k = [0u8; 32];
         fill(9, &mut k);
-        for cap in test_cap::caps("gcm kernel") {
-            let Some(t) = cap else { continue };
+        for t in Tier::all("gcm kernel") {
             run(
                 &AesKey::from(Aes128::new(&crate::Zeroizing::new(
                     k[..16].try_into().unwrap(),
@@ -649,7 +652,6 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn wide_gcm_tiers_match_portable() {
-        use crate::cipher::wide_x86::test_cap;
         fn run(hw: &Gcm, sw: &Gcm, name: &str) {
             let nonce = from_hex::<12>("cafebabefacedbaddecaf888");
             let long_nonce = [0x42u8; 20];
@@ -688,20 +690,48 @@ mod tests {
         // The reference is portable end to end (software AES and GHASH).
         let s128 = Gcm::new(Aes128::new_software(&crate::Zeroizing::new(k16)));
         let s256 = Gcm::new(Aes256::new_software(&crate::Zeroizing::new(k)));
-        for cap in test_cap::caps("gcm") {
-            test_cap::with(cap, || {
-                run(
-                    &Gcm::new(Aes128::new(&crate::Zeroizing::new(k16))),
-                    &s128,
-                    "AES-128",
-                );
-                run(
-                    &Gcm::new(Aes256::new(&crate::Zeroizing::new(k))),
-                    &s256,
-                    "AES-256",
-                );
-            });
-        }
+        let ran = crate::cpu::levels::at_every_level("gcm", || {
+            run(
+                &Gcm::new(Aes128::new(&crate::Zeroizing::new(k16))),
+                &s128,
+                "AES-128",
+            );
+            run(
+                &Gcm::new(Aes256::new(&crate::Zeroizing::new(k))),
+                &s256,
+                "AES-256",
+            );
+        });
+        ran.expect("westmere", "fused_x86::xmm::gcm")
+            .expect("alderlake", "fused_x86::ymm::gcm")
+            .expect("icelake", "fused_x86::zmm::gcm")
+            // The associated data and the tails.
+            .expect("westmere", "clmul_x86::xmm::ghash")
+            .expect("alderlake", "clmul_x86::ymm::ghash")
+            .expect("icelake", "clmul_x86::zmm::ghash")
+            .expect("westmere", "clmul_x86::ghash_table")
+            .expect("westmere", "gf_mul_x86::gf_mul");
+    }
+
+    /// The published answers at every capability level.
+    #[test]
+    fn known_answers_at_every_level() {
+        let ran = crate::cpu::levels::at_every_level("gcm vectors", || {
+            tc1_empty();
+            tc2_one_block();
+            tc3_multiblock();
+            tc4_with_aad();
+            tc5_iv_8_bytes();
+            tc6_iv_60_bytes();
+            tc15_tc16_aes256();
+            decrypt_roundtrip_and_reject();
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            fused_matches_two_pass();
+        });
+        #[cfg(target_arch = "aarch64")]
+        ran.expect("armv8-crypto", "fused_arm::ctr_ghash_fused");
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = ran;
     }
 
     // McGrew & Viega GCM test vectors (AES-128).

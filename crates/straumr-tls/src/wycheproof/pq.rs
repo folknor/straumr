@@ -1,4 +1,4 @@
-use super::common::{Fields, Outcome, check, check_eq};
+use super::common::{Fields, Outcome, check_at_every_level, check_eq};
 use std::prelude::rust_2021::*;
 // ---------------------------------------------------------------- ML-KEM
 
@@ -83,8 +83,8 @@ fn kem_keypair<S: Kem>(case: &Fields) -> Option<(S::Dk, S::Ek)> {
 /// decapsulate `c` and compare the shared secret `K`. The
 /// `MalleableCiphertext` cases give the implicit-rejection secret as `K`, so
 /// this also pins the FIPS 203 rejection path (`J(z‖c)`).
-fn kem_base<S: Kem>(name: &str) {
-    check(name, |group, case| {
+fn kem_base<S: Kem>(name: &'static str) {
+    check_at_every_level(name, |group, case| {
         assert_eq!(group.str("parameterSet"), S::PS);
         let Some((dk, ek)) = kem_keypair::<S>(case) else {
             return Outcome::Rejected;
@@ -102,8 +102,8 @@ fn kem_base<S: Kem>(name: &str) {
 /// `mlkem_<ps>_encaps`: encapsulate with explicit `m` to `ek`. The key goes
 /// through the §7.2 check, so `ModulusOverflow` ("Public key not reduced")
 /// and wrong-length keys are rejected before any arithmetic.
-fn kem_encaps<S: Kem>(name: &str) {
-    check(name, |group, case| {
+fn kem_encaps<S: Kem>(name: &'static str) {
+    check_at_every_level(name, |group, case| {
         assert_eq!(group.str("parameterSet"), S::PS);
         let Some(ek) = S::ek(&case.hex("ek")) else {
             return Outcome::Rejected;
@@ -120,8 +120,8 @@ fn kem_encaps<S: Kem>(name: &str) {
 }
 
 /// `mlkem_<ps>_keygen_seed`: keygen from `seed`, compare both `ek` and `dk`.
-fn kem_keygen<S: Kem>(name: &str) {
-    check(name, |group, case| {
+fn kem_keygen<S: Kem>(name: &'static str) {
+    let ran = check_at_every_level(name, |group, case| {
         assert_eq!(group.str("parameterSet"), S::PS);
         let Some((dk, ek)) = kem_keypair::<S>(case) else {
             return Outcome::Rejected;
@@ -131,13 +131,18 @@ fn kem_keygen<S: Kem>(name: &str) {
         }
         check_eq(&S::dk_bytes(&dk), &case.hex("dk"), "decapsulation key")
     });
+    #[cfg(target_arch = "x86_64")]
+    ran.expect("haswell", "keccak_x4::avx2::keccak_p_x4")
+        .expect("avx512f-only", "keccak_x4::avx512::keccak_p_x8");
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ran;
 }
 
 /// `mlkem_<ps>_semi_expanded_decaps`: decapsulate with an imported `dk`.
 /// Wrong lengths and a hash mismatch (§7.3, which also catches a corrupted
 /// embedded `ek`) must be rejected; the embedded `ek` must match the file's.
-fn kem_decaps<S: Kem>(name: &str) {
-    check(name, |group, case| {
+fn kem_decaps<S: Kem>(name: &'static str) {
+    check_at_every_level(name, |group, case| {
         assert_eq!(group.str("parameterSet"), S::PS);
         let Some(dk) = S::dk(&case.hex("dk")) else {
             return Outcome::Rejected;

@@ -68,8 +68,8 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
     let x1 = Fe::from_bytes(&ub);
 
     #[cfg(target_arch = "x86_64")]
-    let (mut x2, mut z2) = if crate::ec::curve25519::ifma::supported() {
-        crate::ec::curve25519::ifma::ladder(&k, &x1)
+    let (mut x2, mut z2) = if let Some(isa) = crate::cpu::Avx512IfmaVl::get() {
+        crate::ec::curve25519::ifma::ladder(isa, &k, &x1)
     } else {
         ladder(&k, &x1)
     };
@@ -342,13 +342,9 @@ mod tests {
     fn ifma_ladder_matches_portable() {
         use crate::ec::curve25519::ifma;
         use crate::rng::RngCore;
-        if !crate::cpu::report_kernel(
-            "x25519",
-            &"avx512-ifma ladder vs portable",
-            ifma::supported(),
-        ) {
-            return;
-        }
+        let isa = crate::cpu::Avx512IfmaVl::get();
+        crate::cpu::report_kernel("x25519", &"avx512-ifma ladder vs portable", isa.is_some());
+        let Some(isa) = isa else { return };
         let mut us = [[0u8; 32]; 48];
         us[1][0] = 1;
         us[2] = hex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
@@ -378,7 +374,7 @@ mod tests {
                 kc[31] &= 127;
                 kc[31] |= 64;
                 let (x2, z2) = ladder(&kc, &x1);
-                let (vx2, vz2) = ifma::ladder(&kc, &x1);
+                let (vx2, vz2) = ifma::ladder(isa, &kc, &x1);
                 assert_eq!(x2.to_bytes(), vx2.to_bytes(), "x2 for u={u:02x?}");
                 assert_eq!(z2.to_bytes(), vz2.to_bytes(), "z2 for u={u:02x?}");
             }

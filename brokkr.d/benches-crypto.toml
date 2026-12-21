@@ -40,7 +40,7 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
-params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.suite = { choices = ["tls13-aes128-gcm", "tls13-aes256-gcm", "tls13-chacha20", "tls12-ecdhe-ecdsa-aes128-gcm", "tls12-ecdhe-ecdsa-chacha20"], default = "tls13-chacha20", help = "the suite both sides are restricted to" }
 params.record-bytes = { integer = "u32", min = 1, max = 16384, default = "16384", help = "plaintext bytes per send, one record each: 16384 full records, 256 small ones" }
 params.bytes = { integer = "u64", min = 1, help = "plaintext bytes moved in the window, a multiple of record-bytes; unset, the script's per-suite default" }
@@ -62,7 +62,7 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
-params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.order = { choices = ["aes-first", "chacha-first"], default = "aes-first", help = "the client's offer order of the two ECDHE-ECDSA AEAD suites" }
 params.count = { integer = "u64", min = 1, default = "300000", help = "handshakes in the window (about a minute at the 200 us a handshake pair took in calibration)" }
 params.identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity; must be ecdsa-p256" }
@@ -83,7 +83,7 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
-params.mask = { choices = ["none", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.algo = { choices = ["sha1", "sha256", "sha384", "sha512", "sha3-256", "shake128"], default = "sha256", help = "the hash" }
 params.chunk = { integer = "u32", min = 1, default = "16384", help = "bytes per update call" }
 params.bytes = { integer = "u64", min = 1, help = "bytes hashed in the window, a multiple of chunk; unset, the script's per-algorithm default" }
@@ -101,7 +101,7 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
-params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.op = { choices = ["keygen", "encapsulate", "decapsulate"], default = "keygen", help = "the operation" }
 params.param-set = { choices = ["ml-kem-768"], default = "ml-kem-768", help = "the parameter set (the public API has ML-KEM-768 only)" }
 params.count = { integer = "u64", min = 1, default = "3000000", help = "operations in the window (about a minute at the 19 to 24 us an operation took in calibration)" }
@@ -119,7 +119,7 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
-params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.len = { integer = "u32", min = 1, default = "48", help = "bytes per comparison: 16, 32, 48, 64, or a tail length such as 47" }
 params.equal = { choices = ["yes", "no"], default = "yes", help = "yes: the pairs match; no: they differ in the last byte" }
 params.count = { integer = "u64", min = 1, help = "comparisons in the window; unset, 240e9 / len, so every length compares about the same bytes" }
