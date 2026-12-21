@@ -36,6 +36,7 @@ mod host_fill;
 pub use wasm::OsRng;
 
 pub use hmac_drbg::HmacDrbg;
+pub(crate) use hmac_drbg::rfc6979;
 
 /// The requested random output could not be produced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

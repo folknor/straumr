@@ -211,6 +211,24 @@ impl<D: Digest> HmacDrbg<D> {
     }
 }
 
+/// RFC 6979 §3.2 nonce sampling. Each generate request ends with the
+/// K/V update needed if the candidate is rejected. The caller supplies
+/// order-width scratch space and interprets and checks each candidate.
+pub(crate) fn rfc6979<D: Digest, T>(
+    secret: &[u8],
+    hash: &[u8],
+    scratch: &mut [u8],
+    mut accept: impl FnMut(&[u8]) -> Option<T>,
+) -> Result<T, RngError> {
+    let mut drbg = HmacDrbg::<D>::new(secret, hash, &[]);
+    loop {
+        drbg.generate(scratch, &[])?;
+        if let Some(candidate) = accept(scratch) {
+            return Ok(candidate);
+        }
+    }
+}
+
 impl<D: Digest> Drop for HmacDrbg<D> {
     fn drop(&mut self) {
         // Wipe the secret chaining value so it does not linger in freed

@@ -6,18 +6,19 @@
 
 use super::p256::Fe;
 use crate::ct::ConstantTimeLess;
-use crate::hash::{Digest, Hmac};
-use crate::zeroize::Zeroize;
+use crate::hash::Digest;
+use crate::zeroize::{Zeroize, Zeroizing};
 
-/// Interprets the leftmost 256 bits of `hash` as an integer (RFC 6979
-/// `bits2int` for a 256-bit group).
-///
+/// Selects the bytes containing the leftmost `qlen` bits and returns
+/// the number of low bits to discard from the selected prefix.
+pub(super) fn bits2int_prefix(data: &[u8], qlen: usize) -> (&[u8], usize) {
+    let len = data.len().min(qlen.div_ceil(8));
+    (&data[..len], (len * 8).saturating_sub(qlen))
+}
+
+/// Interprets the leftmost 256 bits as an integer.
 pub(super) fn bits2int(hash: &[u8]) -> Fe {
-    if hash.len() >= 32 {
-        Fe::from_be_bytes(&hash[..32])
-    } else {
-        Fe::from_be_bytes(hash)
-    }
+    Fe::from_be_bytes(bits2int_prefix(hash, 256).0)
 }
 
 /// Returns true iff `1 <= v < n`. The two [`Choice`]s are combined with a
@@ -32,61 +33,22 @@ pub(super) fn in_range(v: &Fe, n: &Fe) -> bool {
 
 /// RFC 6979 deterministic nonce generation for a 256-bit group of order `n`,
 /// using HMAC-`D`.
-pub(super) fn generate_k<D: Digest>(d: &Fe, hash: &[u8], n: &Fe) -> Fe {
-    let mut d_oct = [0u8; 32];
-    d.write_be_bytes(&mut d_oct);
-    // bits2octets(hash) = (bits2int(hash) mod n), 32 bytes.
-    let mut h_oct = [0u8; 32];
-    bits2int(hash).reduce_once(n).write_be_bytes(&mut h_oct);
-
-    let mut v = D::zeroed_output();
-    for b in v.as_mut() {
-        *b = 0x01;
-    }
-    let mut k = D::zeroed_output(); // all zero
-
-    // K = HMAC_K(V || 0x00 || int2octets(d) || bits2octets(h)); V = HMAC_K(V)
-    for &sep in &[0x00u8, 0x01u8] {
-        let mut mac = Hmac::<D>::new(k.as_ref());
-        mac.update(v.as_ref());
-        mac.update(&[sep]);
-        mac.update(&d_oct);
-        mac.update(&h_oct);
-        k = mac.finalize();
-        v = Hmac::<D>::mac(k.as_ref(), v.as_ref());
-    }
-
-    let candidate = loop {
-        // T = leftmost 256 bits of successive HMAC blocks.
-        let mut t = [0u8; 32];
-        let mut filled = 0;
-        while filled < 32 {
-            v = Hmac::<D>::mac(k.as_ref(), v.as_ref());
-            let block = v.as_ref();
-            let take = (32 - filled).min(block.len());
-            t[filled..filled + take].copy_from_slice(&block[..take]);
-            filled += take;
-        }
-        let candidate = bits2int(&t);
-        t.zeroize();
+pub(super) fn generate_k<D: Digest>(d: &Fe, z: &Fe, n: &Fe) -> Result<Fe, super::Error> {
+    let mut d_oct = Zeroizing::new([0u8; 32]);
+    let mut h_oct = Zeroizing::new([0u8; 32]);
+    let mut scratch = Zeroizing::new([0u8; 32]);
+    d.write_be_bytes(&mut d_oct[..]);
+    z.write_be_bytes(&mut h_oct[..]);
+    crate::rng::rfc6979::<D, _>(&d_oct[..], &h_oct[..], &mut scratch[..], |bytes| {
+        let mut candidate = bits2int(bytes);
         if in_range(&candidate, n) {
-            break candidate;
+            Some(candidate)
+        } else {
+            candidate.zeroize();
+            None
         }
-        let mut mac = Hmac::<D>::new(k.as_ref());
-        mac.update(v.as_ref());
-        mac.update(&[0x00]);
-        k = mac.finalize();
-        v = Hmac::<D>::mac(k.as_ref(), v.as_ref());
-    };
-
-    // `d_oct` is a verbatim copy of the long-term private scalar and the
-    // HMAC-DRBG state (`k`, `v`) reproduces the nonce; wipe all of it before
-    // the frame is released.
-    d_oct.zeroize();
-    h_oct.zeroize();
-    k.as_mut().zeroize();
-    v.as_mut().zeroize();
-    candidate
+    })
+    .map_err(|_| super::Error::InvalidInput)
 }
 
 #[cfg(test)]

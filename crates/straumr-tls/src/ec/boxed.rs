@@ -18,9 +18,9 @@ use super::curves::CurveId;
 const EC_PUBLIC_KEY_OID: &[u64] = crate::x509::oid::EC_PUBLIC_KEY;
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
-use crate::hash::{Digest, Hmac};
+use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngCore, RngError};
-use crate::zeroize::{Zeroize, Zeroizing};
+use crate::zeroize::Zeroizing;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -76,12 +76,12 @@ fn in_range(v: &BoxedUint, n: &BoxedUint) -> bool {
 /// RFC 6979 `bits2int`: the integer of the leftmost `qlen` bits of `data`.
 /// With `qlen = n.bit_len()`, the result is below `2^qlen <= 2n`.
 pub(super) fn bits2int(data: &[u8], qlen: usize) -> BoxedUint {
-    let blen = data.len() * 8;
-    let v = BoxedUint::from_be_bytes(data);
-    if blen > qlen {
-        v.shr_bits(blen - qlen)
+    let (prefix, shift) = super::ecdsa::bits2int_prefix(data, qlen);
+    let value = BoxedUint::from_be_bytes(prefix);
+    if shift == 0 {
+        value
     } else {
-        v
+        value.shr_bits(shift)
     }
 }
 
@@ -130,62 +130,26 @@ fn random_scalar<R: RngCore>(
 
 /// RFC 6979 deterministic nonce `k` for order `n` (bit length `qlen`), using
 /// HMAC-`D`, with `order_len`-byte octet strings.
-pub(super) fn generate_k<D: Digest>(
+fn generate_k<D: Digest>(
     d: &BoxedUint,
-    hash: &[u8],
+    z: &BoxedUint,
     n: &BoxedUint,
     order_len: usize,
     qlen: usize,
-) -> BoxedUint {
-    let mut d_oct = d.to_be_bytes(order_len);
-    let mut h_oct = bits2int(hash, qlen).reduce_once(n).to_be_bytes(order_len);
-
-    let mut v = D::zeroed_output();
-    for b in v.as_mut() {
-        *b = 0x01;
-    }
-    let mut k = D::zeroed_output(); // all zero
-
-    for &sep in &[0x00u8, 0x01u8] {
-        let mut mac = Hmac::<D>::new(k.as_ref());
-        mac.update(v.as_ref());
-        mac.update(&[sep]);
-        mac.update(&d_oct);
-        mac.update(&h_oct);
-        k = mac.finalize();
-        v = Hmac::<D>::mac(k.as_ref(), v.as_ref());
-    }
-
-    let candidate = loop {
-        // T = leftmost `order_len` bytes of successive HMAC blocks. The
-        // buffer is sized to a whole number of blocks up front so appending a
-        // block never reallocates: a reallocation would hand the old,
-        // unwiped buffer (most of the nonce) back to the allocator.
-        let mut t = Vec::with_capacity(order_len.div_ceil(D::OUTPUT_LEN) * D::OUTPUT_LEN);
-        while t.len() < order_len {
-            v = Hmac::<D>::mac(k.as_ref(), v.as_ref());
-            t.extend_from_slice(v.as_ref());
-        }
-        let candidate = bits2int(&t[..order_len], qlen);
-        t.zeroize();
+) -> Result<BoxedUint, Error> {
+    let d_oct = Zeroizing::new(d.to_be_bytes(order_len));
+    let h_oct = Zeroizing::new(z.to_be_bytes(order_len));
+    let mut scratch = Zeroizing::new(vec![0; order_len]);
+    crate::rng::rfc6979::<D, _>(&d_oct, &h_oct, &mut scratch, |bytes| {
+        let mut candidate = bits2int(bytes, qlen);
         if in_range(&candidate, n) {
-            break candidate;
+            Some(candidate)
+        } else {
+            candidate.zeroize();
+            None
         }
-        let mut mac = Hmac::<D>::new(k.as_ref());
-        mac.update(v.as_ref());
-        mac.update(&[0x00]);
-        k = mac.finalize();
-        v = Hmac::<D>::mac(k.as_ref(), v.as_ref());
-    };
-
-    // `d_oct` is a verbatim copy of the long-term private scalar, and the
-    // HMAC-DRBG state (`k`, `v`) reproduces the nonce. Wipe all of it before
-    // the buffers are returned to the allocator.
-    d_oct.zeroize();
-    h_oct.zeroize();
-    k.as_mut().zeroize();
-    v.as_mut().zeroize();
-    candidate
+    })
+    .map_err(|_| Error::InvalidInput)
 }
 
 /// Stack arithmetic for P-256 behind the runtime curve API.
@@ -200,7 +164,7 @@ mod fixed {
     use crate::ec::ecdsa::{bits2int, generate_k};
     use crate::ec::p256::P256;
     use crate::hash::Digest;
-    use crate::zeroize::Zeroize;
+    use crate::zeroize::{Zeroize, Zeroizing};
     use alloc::vec::Vec;
 
     type Fe = Uint<4>;
@@ -275,9 +239,9 @@ mod fixed {
         let c = P256::new();
         let n = P256::order();
         let fq = P256::order_modulus();
-        let mut d = to_fe(d);
+        let d = Zeroizing::new(to_fe(d));
         let z = bits2int(prehash).reduce_once(&n);
-        let mut k = generate_k::<D>(&d, prehash, &n);
+        let mut k = generate_k::<D>(&d, &z, &n)?;
         let out = match c.to_affine(&c.mul_generator(&k)) {
             None => Err(Error::InvalidInput),
             Some((x, _)) => {
@@ -300,7 +264,6 @@ mod fixed {
             }
         };
         k.zeroize();
-        d.zeroize();
         let (r, s) = out?;
         let (r, s) = public_point(from_fe(&r), from_fe(&s));
         Ok((r, s))
@@ -585,7 +548,7 @@ impl BoxedEcdsaPrivateKey {
         let order_len = self.curve.order_len();
 
         let z = bits2int(prehash, n.bit_len()).reduce_once(&n);
-        let mut k = generate_k::<D>(&self.d, prehash, &n, order_len, n.bit_len());
+        let mut k = generate_k::<D>(&self.d, &z, &n, order_len, n.bit_len())?;
 
         let affine = c.to_affine(&c.mul_generator(&k));
         let Some((full_x, _)) = affine else {
