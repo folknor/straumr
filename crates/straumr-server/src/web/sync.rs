@@ -2,13 +2,12 @@
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker once per request.
 use super::{
-    App, Body, ContextInfo, Incoming, Next, Packet, Producer, Reader, Reply, Request, Task,
-    drive::BLOCK,
+    App, ContextInfo, Incoming, Next, Packet, Producer, Reader, Reply, Request, Task, drive::BLOCK,
 };
 use crate::{BodyLimit, Response};
 use futures_lite::{future::block_on, io::Cursor};
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -262,7 +261,7 @@ impl App {
         self.routes.insert_app(
             method,
             path,
-            super::RouteEntry {
+            super::app::RouteEntry {
                 limit,
                 handler: Arc::new(call),
             },
@@ -365,28 +364,6 @@ impl ContextInfo {
             std::thread::sleep(left.min(Duration::from_millis(50)));
         }
         true
-    }
-}
-
-/// A [`Body`] for synchronous code, from [`Body::blocking`].
-pub struct BlockingBody(pub(super) Body);
-impl Read for BlockingBody {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        block_on(futures_lite::AsyncReadExt::read(&mut self.0, buf))
-    }
-}
-impl BlockingBody {
-    /// The whole body, up to the route limit and this cap.
-    pub fn collect(self, cap: BodyLimit) -> io::Result<Vec<u8>> {
-        block_on(self.0.collect(cap))
-    }
-    #[cfg(feature = "json")]
-    pub fn json<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
-        block_on(self.0.json(cap))
-    }
-    #[cfg(feature = "form")]
-    pub fn form<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
-        block_on(self.0.form(cap))
     }
 }
 

@@ -1,0 +1,145 @@
+use super::{Params, Reply, ReplyBody, Request, Source, Threads, cors, sync};
+use crate::{BodyLimit, Response, router::Router};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, atomic::Ordering},
+};
+
+pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+type Handler = Arc<dyn Fn(Request) -> Task<Reply> + Send + Sync>;
+type Layer = Arc<dyn Fn(Request, Next) -> Task<Reply> + Send + Sync>;
+/// The remainder of the middleware chain. The first registered layer runs first.
+pub struct Next {
+    layers: std::vec::IntoIter<Layer>,
+    handler: Handler,
+}
+impl Next {
+    pub fn run(mut self, req: Request) -> impl Future<Output = Reply> + Send {
+        match self.layers.next() {
+            Some(layer) => layer(req, self),
+            None => (self.handler)(req),
+        }
+    }
+}
+pub(super) struct RouteEntry {
+    pub(super) limit: BodyLimit,
+    pub(super) handler: Handler,
+}
+#[derive(Default)]
+pub struct App {
+    pub(super) routes: Router<RouteEntry>,
+    pub(super) layers: Vec<Layer>,
+    cors: bool,
+    pub(super) workers: Arc<sync::Workers>,
+}
+impl App {
+    /// Allow all origins without credentials. Preflight bypasses application
+    /// authentication. Actual requests still pass through the layers.
+    pub fn permissive_cors(&mut self) {
+        self.cors = true;
+    }
+    pub fn layer<F: Future<Output = Reply> + Send + 'static>(
+        &mut self,
+        layer: impl Fn(Request, Next) -> F + Send + Sync + 'static,
+    ) {
+        self.layers
+            .push(Arc::new(move |req, next| Box::pin(layer(req, next))));
+    }
+    /// Register a method and raw path with optional :param and final *rest.
+    /// Each request has its own decoded byte budget. Capture shared state
+    /// in the closure. A duplicate route shape is a configuration error.
+    pub fn route<F: Future<Output = Reply> + Send + 'static>(
+        &mut self,
+        method: &str,
+        path: &str,
+        limit: BodyLimit,
+        handler: impl Fn(Request) -> F + Send + Sync + 'static,
+    ) {
+        self.routes.insert_app(
+            method,
+            path,
+            RouteEntry {
+                limit,
+                handler: Arc::new(move |req| Box::pin(handler(req))),
+            },
+        );
+    }
+    /// Invoke the same application stack without HTTP serialization.
+    pub async fn call(&self, mut req: Request) -> Reply {
+        let head = req.head.view();
+        if self.cors
+            && let Some(reply) = cors::preflight(&head)
+        {
+            return reply.into();
+        }
+        let failure = std::sync::Arc::<_>::clone(&req.body.failure);
+        let next = match self.dispatch(&mut req) {
+            Ok(next) => next,
+            Err(response) => {
+                // Logging and request taps also see misses. No layer may
+                // demand an upload we refused at its head.
+                req.body.source = None;
+                Next {
+                    layers: self.layers.clone().into_iter(),
+                    handler: Arc::new(move |_| {
+                        let response = (*response).clone();
+                        Box::pin(async move { response.into() })
+                    }),
+                }
+            }
+        };
+        let info = req.info.clone();
+        let threads = req.threads.clone();
+        let mut reply = next.run(req).await;
+        let status = failure.load(Ordering::Acquire);
+        if status != 0 {
+            if reply.response.status() < 400
+                || !matches!(reply.body, ReplyBody::Buffered)
+                || reply.error.is_some()
+            {
+                let error = reply.error.take();
+                reply = Response::new(status).into();
+                reply.error = error;
+            }
+            reply.response = reply.response.close();
+        }
+        if let ReplyBody::Stream(source) = &reply.body
+            && !matches!(source, Source::Async(_))
+        {
+            reply.offload = Some((
+                std::sync::Arc::<_>::clone(&self.workers),
+                threads.unwrap_or_else(Threads::shared),
+                info,
+            ));
+        }
+        self.decorate(reply)
+    }
+    pub(super) fn decorate(&self, mut reply: Reply) -> Reply {
+        if self.cors {
+            reply.response = cors::permissive_origin(reply.response).header("vary", "Origin");
+        }
+        reply
+    }
+    pub(super) fn dispatch(&self, req: &mut Request) -> Result<Next, Box<Response>> {
+        let head = req.head.view();
+        if head.has_unknown_expectation() {
+            return Err(Box::new(Response::new(417)));
+        }
+        if head.header("content-encoding").is_some() {
+            return Err(Box::new(Response::new(415)));
+        }
+        let matched = self.routes.resolve(&head).map_err(Box::new)?;
+        let RouteEntry { limit, handler } = matched.value;
+        let budget = limit.streaming();
+        budget
+            .admit(head.framing(), req.body.known)
+            .map_err(|_| Box::new(Response::new(413)))?;
+        req.body.budget = budget;
+        req.params = Params::from_captures(matched.params);
+        Ok(Next {
+            layers: self.layers.clone().into_iter(),
+            handler: std::sync::Arc::clone(handler),
+        })
+    }
+}

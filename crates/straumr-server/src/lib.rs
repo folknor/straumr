@@ -189,3 +189,12 @@ fn invalid_response() -> Response {
 /// Socket reads one disconnect probe may spend on a peer that keeps sending.
 const PROBE_READS: usize = 16;
 const DISCARD_BLOCK: usize = 4096;
+
+/// The transport peer of a server request.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Peer {
+    Tcp(std::net::SocketAddr),
+    Unix,
+    #[default]
+    InProcess,
+}

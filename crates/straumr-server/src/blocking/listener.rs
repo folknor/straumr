@@ -3,7 +3,10 @@
 
 use super::endpoint::{Endpoint, Source};
 use super::*;
-use crate::admission::{AdmissionQueue, idle_victims};
+use crate::{
+    Peer,
+    admission::{AdmissionQueue, idle_victims},
+};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
@@ -18,26 +21,21 @@ pub use straumr_diagnostics::ServerPhase as Phase;
 pub enum ListenerEvent {
     Rejected {
         id: u64,
-        peer: SocketAddr,
-        total: u64,
-    },
-    /// The same for a Unix socket, whose peers have no address.
-    RejectedUnix {
-        id: u64,
+        peer: Peer,
         total: u64,
     },
     /// Once per listener and streak until a successful accept.
     AcceptRetry(io::Error),
     Failure {
         id: u64,
-        peer: Option<SocketAddr>,
+        peer: Peer,
         listener: usize,
         phase: Phase,
         error: io::Error,
     },
     Panicked {
         id: u64,
-        peer: Option<SocketAddr>,
+        peer: Peer,
         listener: usize,
         phase: Phase,
     },
@@ -328,7 +326,7 @@ impl Events {
     fn emit(&self, event: ListenerEvent) {
         use straumr_diagnostics::Event;
         straumr_diagnostics::report!(match &event {
-            ListenerEvent::Rejected { id, .. } | ListenerEvent::RejectedUnix { id, .. } => {
+            ListenerEvent::Rejected { id, .. } => {
                 Event::ServerRejected { id: *id }
             }
             ListenerEvent::AcceptRetry(error) => Event::ServerAcceptRetry { kind: error.kind() },
@@ -367,7 +365,7 @@ impl Events {
 /// One registered connection, until the last holder drops it.
 pub(crate) struct Slot {
     pub id: u64,
-    peer: Option<SocketAddr>,
+    peer: Peer,
     listener: usize,
     events: Events,
     socket: Endpoint,
@@ -619,7 +617,7 @@ impl Server {
 pub(crate) struct Origin {
     /// Index of the listener.
     pub source: usize,
-    pub peer: Option<SocketAddr>,
+    pub peer: Peer,
     pub start: Instant,
 }
 
@@ -820,13 +818,11 @@ impl Listen {
         Ok(())
     }
 
-    fn reject(&self, id: u64, peer: Option<SocketAddr>) {
+    fn reject(&self, id: u64, peer: Peer) {
         let rejected = &self.events.stop.0.rejected;
         let total = rejected.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        self.events.emit(match peer {
-            Some(peer) => ListenerEvent::Rejected { id, peer, total },
-            None => ListenerEvent::RejectedUnix { id, total },
-        });
+        self.events
+            .emit(ListenerEvent::Rejected { id, peer, total });
     }
 
     /// Start a connection. Hands the peer back while there is no slot.

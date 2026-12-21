@@ -27,7 +27,7 @@
 //!     app.permissive_cors();
 //!     app.blocking_route("PUT", "/file", BodyLimit(1 << 30), store);
 //!     app.blocking_route("GET", "/hello/:name", BodyLimit(0), |req| {
-//!         Response::text(200, req.param("name").unwrap())
+//!         Response::text(200, req.param("name").unwrap().as_str())
 //!     });
 //!     let mut server = Server::new(app)
 //!         .tcp(TcpListener::bind("127.0.0.1:8080")?)
@@ -49,7 +49,7 @@
 //! [`ContextInfo::stopping`] and [`ContextInfo::wait_stop`]. What is left then
 //! has its socket shut. Running code cannot be interrupted otherwise.
 use super::{
-    App, Body, Config, ContextInfo, Peer, Reply, Request, Source, Upgrade, Upgraded,
+    App, Body, Config, ContextInfo, Reply, Request, Source, Upgrade, Upgraded,
     drive::{Meter, Wire, drive},
     park::{Poller, Reason},
 };
@@ -306,7 +306,7 @@ impl Worker {
         };
         let info = ContextInfo {
             clock: Some(self.config.clock),
-            peer: origin.peer.map_or(Peer::Unix, Peer::Tcp),
+            peer: origin.peer,
             id: slot.id,
             listener: origin.source,
             #[cfg(feature = "tokio")]

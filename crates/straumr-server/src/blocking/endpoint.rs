@@ -1,11 +1,9 @@
 //! The sockets a listener hands out, whatever their address family.
 use super::{Duration, Read, Shutdown, Stream, TcpStream, Write, io};
+use crate::Peer;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::{
-    net::{SocketAddr, TcpListener},
-    sync::Arc,
-};
+use std::{net::TcpListener, sync::Arc};
 
 /// A connected socket. Clones share one descriptor.
 #[derive(Clone)]
@@ -150,16 +148,15 @@ impl Source {
             Self::Unix(listener) => listener.set_nonblocking(true),
         }
     }
-    /// The address is `None` on a Unix socket.
-    pub(super) fn accept(&self) -> io::Result<(Endpoint, Option<SocketAddr>)> {
+    pub(super) fn accept(&self) -> io::Result<(Endpoint, Peer)> {
         match self {
             Self::Tcp(listener) => listener
                 .accept()
-                .map(|(s, peer)| (Endpoint::Tcp(Arc::new(s)), Some(peer))),
+                .map(|(s, peer)| (Endpoint::Tcp(Arc::new(s)), Peer::Tcp(peer))),
             #[cfg(unix)]
             Self::Unix(listener) => listener
                 .accept()
-                .map(|(s, _)| (Endpoint::Unix(Arc::new(s)), None)),
+                .map(|(s, _)| (Endpoint::Unix(Arc::new(s)), Peer::Unix)),
         }
     }
 }

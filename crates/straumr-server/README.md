@@ -95,7 +95,7 @@ fn main() -> io::Result<()> {
         next.run(req)
     });
     app.blocking_route("GET", "/hello/:name", BodyLimit(0), |req| {
-        Response::text(200, req.param("name").unwrap())
+        Response::text(200, req.param("name").unwrap().as_str())
     });
     app.blocking_route("PUT", "/upload", BodyLimit(1 << 30), upload);
 
@@ -164,7 +164,7 @@ use straumr_server::{BodyLimit, Response, web::{App, runtime::Server}};
 # async fn run(stop: tokio::sync::oneshot::Receiver<()>) -> std::io::Result<()> {
 let mut app = App::default();
 app.route("GET", "/hello/:name", BodyLimit(0), |req| async move {
-    Response::text(200, req.param("name").unwrap()).into()
+    Response::text(200, req.param("name").unwrap().as_str()).into()
 });
 let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
 Server::new(app).tcp(listener, async { stop.await.unwrap() }).await?;

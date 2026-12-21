@@ -5,6 +5,14 @@ use crate::{
     exchange::{HeadFailure, head_out},
 };
 use futures_lite::future::{block_on, or};
+use futures_lite::{AsyncReadExt, io::Cursor};
+use std::{
+    any::Any,
+    future::Future,
+    io,
+    pin::Pin,
+    sync::atomic::{AtomicU16, Ordering},
+};
 use std::{
     num::NonZeroUsize,
     time::{Duration, Instant, SystemTime},

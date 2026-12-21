@@ -9,7 +9,7 @@ use std::{
 };
 use straumr_server::{
     BodyLimit, OwnedRequestHead, Response, ServerConn, ServerEvent,
-    web::{headers::*, *},
+    web::{forwarded::*, headers::*, *},
 };
 fn head(fields: &str) -> OwnedRequestHead {
     let mut c = ServerConn::new();
@@ -47,8 +47,8 @@ fn wire(app: &Arc<App>, msg: &str) -> String {
 }
 #[test]
 fn streaming_and_admission() {
-    assert_eq!(decode_component("a+b%252F").as_deref(), Some("a+b%2F"));
-    assert_eq!(decode_component("%zz"), None);
+    assert_eq!(RawPath::new("a+b%252F").decode().as_deref(), Some("a+b%2F"));
+    assert_eq!(RawPath::new("%zz").decode(), None);
     let mut app = App::default();
     app.permissive_cors();
     app.layer(|r, next| async move {
@@ -63,7 +63,7 @@ fn streaming_and_admission() {
         Reply::stream(Response::new(200), None, Cursor::new(data))
     });
     app.route("GET", "/static/*rest", BodyLimit(0), |r| async move {
-        assert_eq!(r.param("rest"), Some("a/b"));
+        assert_eq!(r.param("rest").map(RawPath::as_str), Some("a/b"));
         Response::text(200, "hello").into()
     });
     let app = Arc::new(app);
@@ -398,21 +398,25 @@ fn disk_variants_and_traversal() {
         "%ff",
     ] {
         assert_eq!(
-            dir.serve(&head("").view(), path, "text/plain")
+            dir.serve(&head("").view(), RawPath::new(path), "text/plain")
                 .response()
                 .status(),
             404
         );
     }
     let release = Directory::open_release(&root, 42).unwrap();
-    let published = release.serve(&head("Accept-Encoding: br\r\n").view(), "a", "text/plain");
+    let published = release.serve(
+        &head("Accept-Encoding: br\r\n").view(),
+        RawPath::new("a"),
+        "text/plain",
+    );
     assert_eq!(
         published.response().header_value("etag"),
         Some(&b"W/\"br-000000000000002a\""[..])
     );
     assert!(published.response().header_value("last-modified").is_none());
 
-    let serve = |s: &str| dir.serve(&head(s).view(), "a", "text/plain");
+    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain");
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
     assert_eq!(reply.response().status(), 206);
     assert_eq!(
@@ -599,9 +603,9 @@ fn synchronous_tile_requests_reuse_the_only_worker_slot() {
     let mut app = App::default();
     app.permissive_cors();
     app.sync_route("GET", "/tiles/:z/:x/:y", BodyLimit(0), 1, |r| {
-        assert_eq!(r.param("z"), Some("3"));
-        assert_eq!(r.param("x"), Some("2"));
-        assert_eq!(r.param("y"), Some("1"));
+        assert_eq!(r.param("z").map(RawPath::as_str), Some("3"));
+        assert_eq!(r.param("x").map(RawPath::as_str), Some("2"));
+        assert_eq!(r.param("y").map(RawPath::as_str), Some("1"));
         Response::new(200)
             .header("content-encoding", "br")
             .body(&b"tile"[..])
@@ -633,6 +637,7 @@ fn blocking_web_handler_panic_reports_connection_identity() {
     let stop = server.shutdown_handle();
     let task = std::thread::spawn(move || server.serve().unwrap());
     let mut conn = TcpStream::connect(addr).unwrap();
+    let peer_addr = conn.local_addr().unwrap();
     conn.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
     let result = rx.recv_timeout(Duration::from_secs(2));
@@ -642,9 +647,10 @@ fn blocking_web_handler_panic_reports_connection_identity() {
         result.unwrap(),
         ListenerEvent::Panicked {
             id: 1,
+            peer: Peer::Tcp(peer),
             phase: Phase::Handler,
             ..
-        }
+        } if peer == peer_addr
     ));
 }
 

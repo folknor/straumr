@@ -166,7 +166,7 @@ mod disk {
             && !is_device_name(seg)
     }
     fn segment(s: &str) -> Option<String> {
-        let s = crate::web::decode_component(s)?;
+        let s = crate::web::RawPath::new(s).decode()?;
         (safe_segment(&s) && !s.chars().any(char::is_control)).then_some(s)
     }
     fn missing(error: &io::Error) -> bool {
@@ -251,16 +251,26 @@ mod disk {
         }
 
         /// Pass the raw, percent-encoded tail under the mount, without a leading slash.
-        pub fn serve(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Reply {
+        pub fn serve(
+            &self,
+            h: &RequestHead<'_>,
+            raw: crate::web::RawPath<'_>,
+            mime: &str,
+        ) -> Reply {
             match self.find(h, raw, mime) {
                 Ok(reply) => reply,
                 Err(error) if missing(&error) => Response::new(404).into(),
                 Err(error) => error.into(),
             }
         }
-        fn find(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> io::Result<Reply> {
+        fn find(
+            &self,
+            h: &RequestHead<'_>,
+            raw: crate::web::RawPath<'_>,
+            mime: &str,
+        ) -> io::Result<Reply> {
             let mut parent = self.root.try_clone()?;
-            let mut parts = raw.split('/');
+            let mut parts = raw.as_str().split('/');
             let absent = || io::Error::from(io::ErrorKind::NotFound);
             let name = parts.next_back().and_then(segment).ok_or_else(absent)?;
             for part in parts {

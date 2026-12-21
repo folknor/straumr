@@ -74,7 +74,7 @@ async fn portal_over_unix() {
     });
     app.route("GET", "/assets/*path", BodyLimit(0), |req| async move {
         assert_eq!(headers::cookie(&req.head.view(), "sid"), Some("example"));
-        assert_eq!(req.param("path"), Some("index.html"));
+        assert_eq!(req.param("path").map(RawPath::as_str), Some("index.html"));
         files::embedded(
             &req.head.view(),
             "text/html",
