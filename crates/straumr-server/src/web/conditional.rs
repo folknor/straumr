@@ -138,7 +138,11 @@ fn range(value: &str, len: u64) -> Option<Result<ByteRange, ()>> {
             last
         } else {
             let m = number(b)?;
-            if m < n {
+            // Both numbers are valid decimals. Compare significant digits
+            // before saturation can hide a reversed range.
+            let a = a.trim_start_matches('0');
+            let b = b.trim_start_matches('0');
+            if (b.len(), b) < (a.len(), a) {
                 return None;
             }
             m.min(last)
@@ -180,6 +184,28 @@ fn tags(h: &RequestHead<'_>, field: &str, tag: Option<EntityTag<'_>>, strong: bo
 mod tests {
     use super::*;
     use straumr_http_core::{ServerConn, ServerEvent};
+
+    #[test]
+    fn compares_range_bounds_at_full_precision() {
+        for (value, expected) in [
+            ("bytes=18446744073709551617-18446744073709551616", None),
+            ("bytes=100000000000000000000-99999999999999999999", None),
+            (
+                "bytes=18446744073709551616-18446744073709551617",
+                Some(Err(())),
+            ),
+            (
+                "bytes=00018446744073709551616-18446744073709551616",
+                Some(Err(())),
+            ),
+            (
+                "bytes=0002-18446744073709551616",
+                Some(Ok(ByteRange { start: 2, count: 8 })),
+            ),
+        ] {
+            assert_eq!(range(value, 10), expected, "{value}");
+        }
+    }
 
     #[test]
     fn evaluates_conditions_before_ranges() {
