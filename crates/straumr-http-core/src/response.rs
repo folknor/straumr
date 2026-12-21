@@ -7,9 +7,9 @@ use crate::{
     error::HttpError,
     forward::{HopByHop, end_to_end},
     head::{
-        BodyFraming, Field, FieldSpan, HeadKind, HeaderValues, Headers, LineScan, ListElements,
-        Scan, SliceSink, Span, Version, find_header, header_values, list_values, parse_version,
-        protocol_matches, scan_fields, transfer_framing,
+        BodyFraming, Field, FieldScanPolicy, FieldSpan, HeadKind, HeaderValues, Headers, LineScan,
+        ListElements, Scan, SliceSink, Span, Version, find_header, header_values, list_values,
+        parse_version, protocol_matches, scan_fields, transfer_framing,
     },
     limits::Limits,
     method::Method,
@@ -122,7 +122,14 @@ pub(crate) fn interpret_response(
     let tunnel = asked.connect && (200..300).contains(&status);
     // RFC 9110 section 9.3.6 ignores both framing fields on a successful CONNECT.
     // RFC 9110 section 5.6.1.2 permits a bounded number of empty list elements.
-    let facts = scan_fields(head, fields, 16, tunnel)?;
+    let facts = scan_fields(
+        head,
+        fields,
+        FieldScanPolicy {
+            max_empty_transfer_codings: 16,
+            ignore_framing: tunnel,
+        },
+    )?;
     let bodiless =
         asked.head || (100..200).contains(&status) || status == 204 || status == 304 || tunnel;
     let framing = if bodiless {

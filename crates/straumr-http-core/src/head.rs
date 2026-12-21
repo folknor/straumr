@@ -785,13 +785,20 @@ pub(crate) struct FieldFacts {
     host: Option<Span>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FieldScanPolicy {
+    /// Total allowance across all Transfer-Encoding fields in this head.
+    pub(crate) max_empty_transfer_codings: usize,
+    pub(crate) ignore_framing: bool,
+}
+
 pub(crate) fn scan_fields(
     head: &[u8],
     fields: &[Field],
-    mut empty_codings: usize,
-    ignore_framing: bool,
+    policy: FieldScanPolicy,
 ) -> Result<FieldFacts, HttpError> {
     let mut facts = FieldFacts::default();
+    let mut empty_codings = policy.max_empty_transfer_codings;
     // The lengths of the six names below: most fields are ruled out before
     // any compare.
     const LENGTHS: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
@@ -801,13 +808,13 @@ pub(crate) fn scan_fields(
             continue;
         }
         let value = field.value.get(head);
-        if !ignore_framing && name.eq_ignore_ascii_case(b"content-length") {
+        if !policy.ignore_framing && name.eq_ignore_ascii_case(b"content-length") {
             if facts.content_length.is_some() {
                 return Err(HttpError::DuplicateContentLength);
             }
             facts.content_length =
                 Some(parse_decimal(value).ok_or(HttpError::InvalidContentLength)?);
-        } else if !ignore_framing && name.eq_ignore_ascii_case(b"transfer-encoding") {
+        } else if !policy.ignore_framing && name.eq_ignore_ascii_case(b"transfer-encoding") {
             facts.te_seen = true;
             let mut chunked_params = false;
             let on_grammar = transfer_codings(value, &mut empty_codings, |coding, params| {
@@ -1020,7 +1027,14 @@ pub(crate) fn interpret_request(
         },
     };
 
-    let facts = scan_fields(head, fields, 0, false)?;
+    let facts = scan_fields(
+        head,
+        fields,
+        FieldScanPolicy {
+            max_empty_transfer_codings: 0,
+            ignore_framing: false,
+        },
+    )?;
     let framing = match transfer_framing(&facts, version)? {
         Some(f) => f,
         None => match facts.content_length {
