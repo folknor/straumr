@@ -1295,7 +1295,7 @@ impl BoxedRsaPrivateKey {
     /// # Side channels
     /// Key generation is shaped independently of the secret material it
     /// produces: `d = e⁻¹ mod φ(n)` comes from the fixed-trip-count
-    /// [`inv_mod_ct_boxed`](crate::bignum::inv_mod_ct_boxed), and the
+    /// [`inv_mod_ct_boxed`](crate::bignum::test_support::ct_inverse::inv_mod_ct_boxed), and the
     /// primality test of the candidate that becomes `p` or `q` uses no
     /// division instruction and a fixed number of squarings per Miller-Rabin
     /// round. What remains observable is public by nature: how many
@@ -1360,7 +1360,7 @@ impl BoxedRsaPrivateKey {
         rng: &mut R,
         rounds: usize,
     ) -> Self {
-        use crate::bignum::inv_mod_ct_boxed;
+        use crate::bignum::test_support::ct_inverse::inv_mod_ct_boxed;
         let one = BoxedUint::from_u64(1);
         // An odd size splits as ⌈bits/2⌉ + ⌊bits/2⌋. With the top two bits of
         // each prime forced, p·q ≥ (3/4)·2^p_bits · (3/4)·2^q_bits
@@ -2081,6 +2081,7 @@ impl BoxedRsaPrivateKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bignum::test_support::{inverse_oracle::inv_mod_boxed, prime::is_prime_boxed};
     use crate::hash::{Sha1, Sha256};
     use crate::rng::HmacDrbg;
     use crate::test_util::rsa_test_key_a;
@@ -2758,7 +2759,7 @@ mod tests {
         let one = BoxedUint::from_u64(1);
         let dp = sk_a.d.reduce(&sk_a.p.sub(&one));
         let dq = sk_a.d.reduce(&sk_a.q.sub(&one));
-        let qinv = crate::bignum::inv_mod_boxed(&sk_a.q, &sk_a.p).unwrap();
+        let qinv = inv_mod_boxed(&sk_a.q, &sk_a.p).unwrap();
         let der = encode_sequence(
             &[
                 encode_integer(&[0]),
@@ -2995,7 +2996,7 @@ mod tests {
             let r = super::super::prime::random_prime_boxed(&mut rng, 384, 8);
             let n = p.mul(&q).mul(&r);
             let phi = p.sub(&one).mul(&q.sub(&one)).mul(&r.sub(&one));
-            if let Some(d) = crate::bignum::inv_mod_boxed(&e, &phi) {
+            if let Some(d) = inv_mod_boxed(&e, &phi) {
                 return ThreePrime { n, e, d, p, q, r };
             }
         }
@@ -3031,7 +3032,7 @@ mod tests {
         let one = BoxedUint::from_u64(1);
         let dp = d.reduce(&c.p.sub(&one));
         let dq = d.reduce(&c.q.sub(&one));
-        let qinv = crate::bignum::inv_mod_boxed(&c.q, &c.p).unwrap();
+        let qinv = inv_mod_boxed(&c.q, &c.p).unwrap();
         let mut body = [
             encode_integer(&[version]),
             encode_integer(&be_min(&c.n)),
@@ -3075,7 +3076,7 @@ mod tests {
         assert_eq!(crt.others.len(), 1);
         // The derived coefficient is the RFC 8017 §3.2 `t₃ = (p·q)⁻¹ mod r`
         // and the exponent `d₃ = d mod (r − 1)`.
-        let pq_inv = crate::bignum::inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
+        let pq_inv = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
         assert_eq!(crt.others[0].t, pq_inv);
         assert_eq!(
             crt.others[0].d,
@@ -3138,7 +3139,7 @@ mod tests {
         // The emitted blob is the hand-built one with the RFC's `t₃`.
         let one = BoxedUint::from_u64(1);
         let d3 = c.d.reduce(&c.r.sub(&one));
-        let t3 = crate::bignum::inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
+        let t3 = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
         assert_eq!(der, pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3)], false));
 
         let parsed = BoxedRsaPrivateKey::from_pkcs1_der(&der).unwrap();
@@ -3183,7 +3184,7 @@ mod tests {
         let one = BoxedUint::from_u64(1);
         let two = BoxedUint::from_u64(2);
         let d3 = c.d.reduce(&c.r.sub(&one));
-        let t3 = crate::bignum::inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
+        let t3 = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
         let good = pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3)], false);
         BoxedRsaPrivateKey::from_pkcs1_der(&good).expect("the honest blob parses");
         // The blob's own d₃ / t₃ are recomputed, not trusted: garbage there
@@ -3311,8 +3312,8 @@ mod tests {
             let (p, q) = key.primes().unwrap();
             assert_eq!(p.bit_len(), bits.div_ceil(2), "p size at {bits}");
             assert_eq!(q.bit_len(), bits / 2, "q size at {bits}");
-            assert!(crate::bignum::prime::is_prime_boxed(p, &mut rng, 20));
-            assert!(crate::bignum::prime::is_prime_boxed(q, &mut rng, 20));
+            assert!(is_prime_boxed(p, &mut rng, 20));
+            assert!(is_prime_boxed(q, &mut rng, 20));
 
             let pk = key.public_key();
             let m = [0x5au8; 20];
@@ -3454,7 +3455,7 @@ mod tests {
         let (p, q) = (&parts[3], &parts[4]);
         assert_eq!(parts[5], key.d.reduce(&p.sub(&one)));
         assert_eq!(parts[6], key.d.reduce(&q.sub(&one)));
-        assert_eq!(parts[7], crate::bignum::inv_mod_boxed(q, p).unwrap());
+        assert_eq!(parts[7], inv_mod_boxed(q, p).unwrap());
 
         let rebuilt = from_parts(parts.clone()).unwrap();
         let sig = rebuilt.sign_pkcs1v15::<Sha256>(b"from parts").unwrap();
@@ -3554,7 +3555,7 @@ mod tests {
             ("qInv unreduced", with(7, qinv.add(p)), Error::InvalidKey),
             (
                 "qInv = p⁻¹ mod q",
-                with(7, crate::bignum::inv_mod_boxed(p, q).unwrap()),
+                with(7, inv_mod_boxed(p, q).unwrap()),
                 Error::InvalidKey
             ),
             ("qInv = 0", with(7, BoxedUint::zero(1)), Error::InvalidKey),
@@ -3568,7 +3569,7 @@ mod tests {
         swapped.swap(3, 4);
         assert!(from_parts(swapped.clone()).is_err());
         swapped.swap(5, 6);
-        swapped[7] = crate::bignum::inv_mod_boxed(p, q).unwrap();
+        swapped[7] = inv_mod_boxed(p, q).unwrap();
         let k2 = from_parts(swapped).expect("p/q swapped consistently");
         assert_eq!(
             k2.raw_private(&[7; 32]).unwrap(),

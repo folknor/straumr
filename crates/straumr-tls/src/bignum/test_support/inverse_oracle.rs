@@ -1,13 +1,15 @@
+//! Variable-time inverse for RSA test fixtures and expected values.
+//!
 //! Modular inverse via the extended Euclidean algorithm.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::Uint;
+use crate::bignum::Uint;
 use crate::ct::ConstantTimeLess;
 
-use super::BoxedUint;
+use crate::bignum::BoxedUint;
 
 /// Runtime-sized counterpart of [`inv_mod`] for [`BoxedUint`]. Same iterative
 /// extended-Euclid algorithm and non-constant-time caveat; used by runtime RSA
@@ -131,8 +133,8 @@ fn signed_sub<const LIMBS: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::MontModulus;
     use super::*;
+    use crate::bignum::MontModulus;
     use crate::ct::ConstantTimeEq;
 
     #[test]
@@ -204,7 +206,7 @@ mod tests {
     /// the fixed-width `inv_mod`, and report `None` when `gcd(a, m) != 1`.
     #[test]
     fn boxed_inverse_multi_limb() {
-        use super::super::BoxedMontModulus;
+        use crate::bignum::BoxedMontModulus;
         use alloc::vec::Vec;
 
         let mut s = 0x5EED_1234_ABCD_EF01u64;

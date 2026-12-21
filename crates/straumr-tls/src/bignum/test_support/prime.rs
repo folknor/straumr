@@ -6,7 +6,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::{
+use crate::bignum::{
     BoxedMontModulus, BoxedUint, Limb, mod_small_limbs, mod_u32_with_recip, recip_u32,
     trailing_zeros_step,
 };
@@ -121,7 +121,7 @@ fn split_pow2_boxed(x: &BoxedUint) -> (BoxedUint, u32) {
     for &limb in x.as_limbs() {
         trailing_zeros_step(limb, &mut s, &mut still_zero);
     }
-    let width = x.limbs() * super::LIMB_BITS;
+    let width = x.limbs() * crate::bignum::LIMB_BITS;
     let mut d = x.clone();
     let mut k = 0;
     while (1usize << k) < width {
@@ -244,7 +244,7 @@ pub(crate) fn miller_rabin_boxed<R: RngCore>(n: &BoxedUint, rng: &mut R, rounds:
         // a kept candidate, declassified here. Its length does not depend on
         // `s`: it squares up to the full width, masked by `j < s`.
         if crate::ct::declassify_value(s > MR_FIXED_SQUARINGS) {
-            for j in MR_FIXED_SQUARINGS..(n.limbs() * super::LIMB_BITS) as u32 {
+            for j in MR_FIXED_SQUARINGS..(n.limbs() * crate::bignum::LIMB_BITS) as u32 {
                 x = modulus.mont_sqr(&x);
                 pass |= j.ct_lt(&s) & x.ct_eq(&n_minus_1_m);
             }

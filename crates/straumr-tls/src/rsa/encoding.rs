@@ -580,7 +580,7 @@ mod tests {
                 let (n, hi) = p.mul_wide(&q);
                 assert_eq!(hi, Uint::<32>::ZERO);
                 let phi = p.wrapping_sub(&one).mul_wide(&q.wrapping_sub(&one)).0;
-                if let Some(d) = crate::bignum::inv_mod(&e, &phi) {
+                if let Some(d) = crate::bignum::test_support::inverse_oracle::inv_mod(&e, &phi) {
                     break (p, q, n, d);
                 }
                 p = p.wrapping_add(&Uint::<32>::from_u64(2));

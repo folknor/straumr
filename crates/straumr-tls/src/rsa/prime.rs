@@ -1,9 +1,8 @@
 //! Random prime generation for test-only RSA key generation. The
-//! Miller-Rabin test itself lives in `bignum::prime`, shared with parameter
-//! validation; both key types generate through [`random_prime_boxed`].
+//! bignum test support supplies Miller-Rabin for [`random_prime_boxed`].
 
-use crate::bignum::prime::is_prime_boxed_with;
-use crate::bignum::prime::{TrialDivision, miller_rabin_boxed};
+use crate::bignum::test_support::prime::is_prime_boxed_with;
+use crate::bignum::test_support::prime::{TrialDivision, miller_rabin_boxed};
 use crate::bignum::{SIEVE_MIN_BITS, SIEVE_WINDOW};
 use crate::rng::RngCore;
 use crate::zeroize::Zeroizing;
@@ -137,7 +136,7 @@ pub(crate) fn random_prime_boxed<R: RngCore>(
 mod tests {
     use super::*;
     use crate::bignum::BoxedUint;
-    use crate::bignum::prime::is_prime_boxed;
+    use crate::bignum::test_support::prime::is_prime_boxed;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
 

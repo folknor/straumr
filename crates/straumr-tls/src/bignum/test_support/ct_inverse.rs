@@ -23,11 +23,11 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::{LIMB_BITS, Uint};
+use crate::bignum::{LIMB_BITS, Uint};
 use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess, CtOption};
 
-use super::BoxedUint;
-use super::boxed::{adc_limbs, sbb_limbs, select_limbs};
+use crate::bignum::BoxedUint;
+use crate::bignum::boxed::{adc_limbs, sbb_limbs, select_limbs};
 use alloc::vec::Vec;
 
 /// `x / 2 mod m` for `x < m`, `m` odd: `x >> 1` when `x` is even, else
@@ -170,7 +170,7 @@ fn shr1_in_place(x: &mut [u64], top: u64) {
 fn sub_in_place(x: &mut [u64], y: &[u64]) -> u64 {
     let mut bo = 0;
     for (xi, &yi) in x.iter_mut().zip(y) {
-        let (d, b) = super::uint::sbb(*xi, yi, bo);
+        let (d, b) = crate::bignum::uint::sbb(*xi, yi, bo);
         *xi = d;
         bo = b;
     }
@@ -185,7 +185,7 @@ fn add_masked_in_place(x: &mut [u64], y: &[u64], mask: u64) -> u64 {
     let mask = crate::ct::barrier::opaque(mask);
     let mut c = 0;
     for (xi, &yi) in x.iter_mut().zip(y) {
-        let (s, co) = super::uint::adc(*xi, yi & mask, c);
+        let (s, co) = crate::bignum::uint::adc(*xi, yi & mask, c);
         *xi = s;
         c = co;
     }
@@ -312,7 +312,7 @@ pub fn inv_mod_ct_boxed(e: &BoxedUint, phi: &BoxedUint) -> CtOption<BoxedUint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bignum::inv_mod;
+    use crate::bignum::test_support::inverse_oracle::inv_mod;
 
     fn lcg(state: &mut u64) -> u64 {
         *state = state
@@ -408,7 +408,7 @@ mod tests {
     /// `a = 1`, `a = m − 1`, and `a` wider than `m`.
     #[test]
     fn boxed_odd_inverse_sweep() {
-        use crate::bignum::inv_mod_boxed;
+        use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         for limbs in 1..=17usize {
             for k in 0..4 {
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn boxed_forms_match_fixed() {
-        use crate::bignum::inv_mod_boxed;
+        use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
         let mut state = 0x0f0f_1e1e_2d2d_3c3cu64;
         for _ in 0..100 {
             let m = random_uint::<4>(&mut state);
