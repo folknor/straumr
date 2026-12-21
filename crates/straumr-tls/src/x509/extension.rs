@@ -6,10 +6,11 @@
 //! or
 //! [`CertificationRequest::create_with_extensions`](super::CertificationRequest::create_with_extensions).
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{DistinguishedName, oid};
+use super::{DistinguishedName, GeneralNameForm, oid};
 use crate::der::{
     Reader, encode_boolean, encode_context, encode_integer, encode_octet_string, encode_sequence,
     encode_tlv, oid_tlv, tag,
@@ -70,17 +71,19 @@ impl GeneralName {
     pub(crate) fn to_der(&self) -> Vec<u8> {
         match self {
             // [1] IMPLICIT IA5String → primitive context tag 0x81.
-            GeneralName::Email(s) => encode_tlv(0x81, s.as_bytes()),
+            GeneralName::Email(s) => encode_tlv(GeneralNameForm::Email as u8, s.as_bytes()),
             // [2] IMPLICIT IA5String → primitive context tag 0x82.
-            GeneralName::Dns(s) => encode_tlv(0x82, s.as_bytes()),
+            GeneralName::Dns(s) => encode_tlv(GeneralNameForm::Dns as u8, s.as_bytes()),
             // [4] EXPLICIT Name → constructed context tag 0xA4 wrapping the
             // Name SEQUENCE (EXPLICIT because Name is a CHOICE).
-            GeneralName::DirectoryName(dn) => encode_tlv(0xA4, &dn.to_der()),
+            GeneralName::DirectoryName(dn) => {
+                encode_tlv(GeneralNameForm::Directory as u8, &dn.to_der())
+            }
             // [6] IMPLICIT IA5String → primitive context tag 0x86.
-            GeneralName::Uri(s) => encode_tlv(0x86, s.as_bytes()),
+            GeneralName::Uri(s) => encode_tlv(GeneralNameForm::Uri as u8, s.as_bytes()),
             // [7] IMPLICIT OCTET STRING → primitive context tag 0x87.
-            GeneralName::IpV4(ip) => encode_tlv(0x87, ip),
-            GeneralName::IpV6(ip) => encode_tlv(0x87, ip),
+            GeneralName::IpV4(ip) => encode_tlv(GeneralNameForm::Ip as u8, ip),
+            GeneralName::IpV6(ip) => encode_tlv(GeneralNameForm::Ip as u8, ip),
         }
     }
 }
@@ -129,36 +132,60 @@ impl KeyUsage {
     }
 }
 
+/// A purpose in the extendedKeyUsage extension. Standard purposes borrow
+/// their static arcs, so checking a purpose never allocates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPurpose(Cow<'static, [u64]>);
+
+impl KeyPurpose {
+    pub const SERVER_AUTH: Self = Self(Cow::Borrowed(oid::ID_KP_SERVER_AUTH));
+    pub const CLIENT_AUTH: Self = Self(Cow::Borrowed(oid::ID_KP_CLIENT_AUTH));
+    pub const OCSP_SIGNING: Self = Self(Cow::Borrowed(oid::ID_KP_OCSP_SIGNING));
+    pub const ANY: Self = Self(Cow::Borrowed(oid::ANY_EXTENDED_KEY_USAGE));
+
+    pub fn arcs(&self) -> &[u64] {
+        &self.0
+    }
+}
+
+impl From<Vec<u64>> for KeyPurpose {
+    fn from(arcs: Vec<u64>) -> Self {
+        Self(Cow::Owned(arcs))
+    }
+}
+
+/// A policy identifier in certificatePolicies or policyMappings.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PolicyOid(Cow<'static, [u64]>);
+
+impl PolicyOid {
+    pub const ANY: Self = Self(Cow::Borrowed(oid::ANY_POLICY));
+
+    pub const fn from_static(arcs: &'static [u64]) -> Self {
+        Self(Cow::Borrowed(arcs))
+    }
+    pub fn arcs(&self) -> &[u64] {
+        &self.0
+    }
+}
+
+impl From<Vec<u64>> for PolicyOid {
+    fn from(arcs: Vec<u64>) -> Self {
+        Self(Cow::Owned(arcs))
+    }
+}
+
 /// The presence and purpose OIDs of an X.509 extended key usage extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtendedKeyUsage {
-    /// The certificate carries no extended key usage extension.
     Absent,
-    /// The certificate explicitly declares these purpose OIDs.
-    Present(Vec<Vec<u64>>),
-}
-
-/// The certificate's role when applying extended key usage policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExtendedKeyUsageRole {
-    /// A TLS intermediate or trust anchor may declare anyExtendedKeyUsage.
-    Ca,
-    /// A TLS leaf with the extension must name the requested purpose.
-    TlsLeaf,
-    /// A delegated OCSP responder must explicitly declare OCSPSigning.
-    OcspResponder,
+    Present(Vec<KeyPurpose>),
 }
 
 impl ExtendedKeyUsage {
-    /// Whether the requested purpose OID is allowed for this certificate role.
-    pub fn permits(&self, purpose: &[u64], role: ExtendedKeyUsageRole) -> bool {
-        match self {
-            Self::Absent => role != ExtendedKeyUsageRole::OcspResponder,
-            Self::Present(oids) => oids.iter().any(|usage| {
-                usage == purpose
-                    || (role == ExtendedKeyUsageRole::Ca && usage == oid::ANY_EXTENDED_KEY_USAGE)
-            }),
-        }
+    /// True only for an explicitly asserted purpose.
+    pub fn contains(&self, purpose: &KeyPurpose) -> bool {
+        matches!(self, Self::Present(purposes) if purposes.contains(purpose))
     }
 }
 
@@ -397,11 +424,11 @@ fn encode_subtrees(names: &[GeneralName]) -> Vec<u8> {
 ///
 /// Each entry encodes only its `policyIdentifier` OID; policy qualifiers are
 /// not emitted in v1.
-pub fn certificate_policies(policy_oids: &[&[u64]]) -> Extension {
+pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Extension {
     let mut body = Vec::new();
     for o in policy_oids {
         // PolicyInformation ::= SEQUENCE { policyIdentifier OID, policyQualifiers? ... }
-        body.extend_from_slice(&encode_sequence(&oid_tlv(o)));
+        body.extend_from_slice(&encode_sequence(&oid_tlv(o.arcs())));
     }
     Extension {
         oid: oid::CERTIFICATE_POLICIES.to_vec(),
@@ -413,12 +440,12 @@ pub fn certificate_policies(policy_oids: &[&[u64]]) -> Extension {
 /// `policyMappings` (RFC 5280 §4.2.1.5). Each pair is
 /// `(issuerDomainPolicy, subjectDomainPolicy)` OID arcs. The RFC marks this
 /// SHOULD-critical; emitted critical here.
-pub fn policy_mappings(pairs: &[(&[u64], &[u64])]) -> Extension {
+pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Extension {
     let mut body = Vec::new();
     for (issuer, subject) in pairs {
         // PolicyMapping ::= SEQUENCE { issuerDomainPolicy OID,
         //                              subjectDomainPolicy OID }
-        let pair = [oid_tlv(issuer), oid_tlv(subject)].concat();
+        let pair = [oid_tlv(issuer.arcs()), oid_tlv(subject.arcs())].concat();
         body.extend_from_slice(&encode_sequence(&pair));
     }
     Extension {
@@ -445,7 +472,10 @@ pub fn policy_constraints(
     }
     if let Some(n) = inhibit_mapping {
         let int = encode_integer(&n.to_be_bytes());
-        body.extend_from_slice(&encode_tlv(0x81, integer_content(&int)));
+        body.extend_from_slice(&encode_tlv(
+            GeneralNameForm::Email as u8,
+            integer_content(&int),
+        ));
     }
     Extension {
         oid: oid::POLICY_CONSTRAINTS.to_vec(),
@@ -485,7 +515,7 @@ pub fn crl_distribution_points(urls: &[&str]) -> Extension {
     let mut body = Vec::new();
     for url in urls {
         // GeneralName::uniformResourceIdentifier [6] IA5String → tag 0x86.
-        let gn = encode_tlv(0x86, url.as_bytes());
+        let gn = encode_tlv(GeneralNameForm::Uri as u8, url.as_bytes());
         // GeneralNames ::= SEQUENCE OF GeneralName.
         let gnames = encode_sequence(&gn);
         // DistributionPointName ::= CHOICE { fullName [0] GeneralNames, ... }
@@ -619,23 +649,22 @@ mod tests {
 
     #[test]
     fn extended_key_usage_policy_by_role() {
-        use ExtendedKeyUsageRole::{Ca, OcspResponder, TlsLeaf};
-
-        let wildcard = ExtendedKeyUsage::Present(vec![oid::ANY_EXTENDED_KEY_USAGE.to_vec()]);
-        let server = ExtendedKeyUsage::Present(vec![oid::ID_KP_SERVER_AUTH.to_vec()]);
-        let responder = ExtendedKeyUsage::Present(vec![oid::ID_KP_OCSP_SIGNING.to_vec()]);
-        for (role, purpose, allows_absent, allows_any) in [
-            (Ca, oid::ID_KP_SERVER_AUTH, true, true),
-            (TlsLeaf, oid::ID_KP_SERVER_AUTH, true, false),
-            (OcspResponder, oid::ID_KP_OCSP_SIGNING, false, false),
+        use super::super::cert::CaRole::*;
+        let wildcard = ExtendedKeyUsage::Present(vec![KeyPurpose::ANY]);
+        let server = ExtendedKeyUsage::Present(vec![KeyPurpose::SERVER_AUTH]);
+        let responder = ExtendedKeyUsage::Present(vec![KeyPurpose::OCSP_SIGNING]);
+        for (role, purpose, absent, any, server_ok) in [
+            (Anchor, KeyPurpose::SERVER_AUTH, true, true, true),
+            (Intermediate, KeyPurpose::SERVER_AUTH, true, true, true),
+            (Leaf, KeyPurpose::SERVER_AUTH, true, false, true),
+            (Leaf, KeyPurpose::CLIENT_AUTH, true, false, false),
+            (OcspResponder, KeyPurpose::OCSP_SIGNING, false, false, false),
         ] {
-            assert_eq!(
-                ExtendedKeyUsage::Absent.permits(purpose, role),
-                allows_absent
-            );
-            assert_eq!(wildcard.permits(purpose, role), allows_any);
-            assert_eq!(server.permits(purpose, role), role != OcspResponder);
-            assert_eq!(responder.permits(purpose, role), role == OcspResponder);
+            let permits = |eku| role.permits_eku(eku, &purpose);
+            assert_eq!(permits(&ExtendedKeyUsage::Absent), absent);
+            assert_eq!(permits(&wildcard), any);
+            assert_eq!(permits(&server), server_ok);
+            assert_eq!(permits(&responder), role == OcspResponder);
         }
     }
 
@@ -753,7 +782,10 @@ mod tests {
 
     #[test]
     fn certificate_policies_emits_one_per_oid() {
-        let p = certificate_policies(&[&[2, 23, 140, 1, 2, 1], &[2, 23, 140, 1, 2, 2]]);
+        let p = certificate_policies(&[
+            &PolicyOid::from_static(&[2, 23, 140, 1, 2, 1]),
+            &PolicyOid::from_static(&[2, 23, 140, 1, 2, 2]),
+        ]);
         assert!(!p.critical);
         let mut r = Reader::new(&p.value);
         let mut seq = r.read_sequence().unwrap();

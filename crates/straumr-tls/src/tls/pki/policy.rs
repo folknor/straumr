@@ -20,11 +20,10 @@
 use super::error::PathError;
 #[cfg(test)]
 use crate::tls::Error;
-use crate::x509::{Certificate, oid};
+use crate::x509::{Certificate, PolicyOid};
 use alloc::vec::Vec;
 
-/// An OID, as the arc vector the x509 layer produces.
-type Oid = Vec<u64>;
+static ANY: PolicyOid = PolicyOid::ANY;
 
 /// Test inputs for policy tree processing. Live verification starts
 /// unrestricted and enforces every constraint in the path.
@@ -36,7 +35,7 @@ pub(super) struct PolicyOptions {
     /// restricts the acceptable policies to `set`; an empty `set` means the
     /// caller will accept no policy, which (with explicit policy required)
     /// rejects every chain.
-    pub initial_policies: Option<Vec<Oid>>,
+    pub initial_policies: Option<Vec<PolicyOid>>,
     /// `initial-explicit-policy`: when true, the path is required to be valid
     /// for at least one of `initial_policies` - i.e. the policy tree must be
     /// non-empty at the end. This is what makes policy processing
@@ -63,9 +62,9 @@ impl PolicyOptions {
     /// is NOT in force - it requires a policy yet accepts none, so every chain
     /// is rejected; pass at least one OID (or `any_policy`) for a useful
     /// constraint.
-    pub fn require(policies: &[&[u64]]) -> Self {
+    pub fn require(policies: &[&PolicyOid]) -> Self {
         PolicyOptions {
-            initial_policies: Some(policies.iter().map(|p| p.to_vec()).collect()),
+            initial_policies: Some(policies.iter().copied().cloned().collect()),
             require_explicit_policy: true,
             inhibit_policy_mapping: false,
             inhibit_any_policy: false,
@@ -79,11 +78,11 @@ impl PolicyOptions {
 #[derive(Clone, Debug)]
 struct Node<'a> {
     /// `valid_policy`: the policy OID this node asserts.
-    valid_policy: &'a [u64],
+    valid_policy: &'a PolicyOid,
     /// `expected_policy_set`: the set of policy OIDs that, in the next
     /// certificate, are considered equivalent to `valid_policy` (RFC 5280
     /// §6.1.2(a)).
-    expected_policy_set: Vec<&'a [u64]>,
+    expected_policy_set: Vec<&'a PolicyOid>,
     /// Index of the parent node, or `usize::MAX` for a depth-0 root.
     parent: usize,
     /// Depth in the tree (number of certificates processed when this node was
@@ -105,8 +104,8 @@ impl PolicyTree<'_> {
     fn initial() -> Self {
         PolicyTree {
             nodes: alloc::vec![Node {
-                valid_policy: oid::ANY_POLICY,
-                expected_policy_set: alloc::vec![oid::ANY_POLICY],
+                valid_policy: &ANY,
+                expected_policy_set: alloc::vec![&ANY],
                 parent: usize::MAX,
                 depth: 0,
             }],
@@ -167,8 +166,8 @@ pub(super) struct PolicyLimits {
 
 impl PolicyLimits {
     pub fn parse(cert: &Certificate) -> Result<Self, crate::x509::Error> {
-        let (explicit, mapping, _) = cert.policy_constraints()?.unwrap_or_default();
-        let any = cert.inhibit_any_policy()?.map(|(skip, _)| skip);
+        let (explicit, mapping) = cert.policy_constraints()?.unwrap_or_default();
+        let any = cert.inhibit_any_policy()?;
         Ok(Self {
             explicit,
             mapping,
@@ -178,16 +177,16 @@ impl PolicyLimits {
 }
 
 pub(super) struct Policies {
-    oids: Vec<Oid>,
-    mappings: Vec<(Oid, Oid)>,
+    oids: Vec<PolicyOid>,
+    mappings: Vec<(PolicyOid, PolicyOid)>,
     limits: PolicyLimits,
 }
 
 impl Policies {
     pub fn parse(cert: &Certificate) -> Result<Self, crate::x509::Error> {
         Ok(Self {
-            oids: cert.certificate_policies()?.unwrap_or_default().0,
-            mappings: cert.policy_mappings()?.unwrap_or_default().0,
+            oids: cert.certificate_policies()?.unwrap_or_default(),
+            mappings: cert.policy_mappings()?.unwrap_or_default(),
             limits: PolicyLimits::parse(cert)?,
         })
     }
@@ -200,7 +199,7 @@ pub(super) struct PolicyState<'a> {
     mapping: u32,
     any: u32,
     max_nodes: usize,
-    user_set: Option<&'a [Oid]>,
+    user_set: Option<&'a [PolicyOid]>,
 }
 
 impl<'a> PolicyState<'a> {
@@ -307,7 +306,7 @@ impl<'a> PolicyState<'a> {
 /// RFC 5280 §6.1.3(d), growing the tree one row deeper.
 fn process_certificate_policies<'a>(
     tree: &mut PolicyTree<'a>,
-    policy_oids: &'a [Oid],
+    policy_oids: &'a [PolicyOid],
     allow_any: bool,
     max_nodes: usize,
 ) -> Result<(), PathError> {
@@ -316,30 +315,26 @@ fn process_certificate_policies<'a>(
     let new_depth = parent_depth + 1;
 
     // Separate anyPolicy from the concrete policies of this cert.
-    let has_any = policy_oids.iter().any(|p| p.as_slice() == oid::ANY_POLICY);
-    let concrete: Vec<&Oid> = policy_oids
-        .iter()
-        .filter(|p| p.as_slice() != oid::ANY_POLICY)
-        .collect();
+    let has_any = policy_oids.contains(&ANY);
 
     let mut new_nodes: Vec<Node<'a>> = Vec::new();
     // Bound the row as it grows, accounting for already committed nodes.
     let remaining = max_nodes - tree.nodes.len();
 
     // (d)(1): for each policy P (not anyPolicy) in certificatePolicies:
-    for p in &concrete {
+    for p in policy_oids.iter().filter(|p| *p != &ANY) {
         // (d)(1)(i): find parent leaf nodes whose expected_policy_set
         // contains P; create a child of each.
         let mut matched = false;
         for &pi in &parent_leaves {
-            if tree.nodes[pi].expected_policy_set.contains(&p.as_slice()) {
+            if tree.nodes[pi].expected_policy_set.contains(&p) {
                 matched = true;
                 push_node(
                     remaining,
                     &mut new_nodes,
                     Node {
-                        valid_policy: p.as_slice(),
-                        expected_policy_set: alloc::vec![p.as_slice()],
+                        valid_policy: p,
+                        expected_policy_set: alloc::vec![p],
                         parent: pi,
                         depth: new_depth,
                     },
@@ -350,13 +345,13 @@ fn process_certificate_policies<'a>(
         // valid_policy == anyPolicy, create a child of that anyPolicy node.
         if !matched {
             for &pi in &parent_leaves {
-                if tree.nodes[pi].valid_policy == oid::ANY_POLICY {
+                if tree.nodes[pi].valid_policy == &ANY {
                     push_node(
                         remaining,
                         &mut new_nodes,
                         Node {
-                            valid_policy: p.as_slice(),
-                            expected_policy_set: alloc::vec![p.as_slice()],
+                            valid_policy: p,
+                            expected_policy_set: alloc::vec![p],
                             parent: pi,
                             depth: new_depth,
                         },
@@ -413,7 +408,7 @@ fn push_node<'a>(
 /// RFC 5280 §6.1.4(b).
 fn process_mappings<'a>(
     tree: &mut PolicyTree<'a>,
-    mappings: &'a [(Oid, Oid)],
+    mappings: &'a [(PolicyOid, PolicyOid)],
     allowed: bool,
     max_nodes: usize,
 ) -> Result<(), PathError> {
@@ -424,7 +419,7 @@ fn process_mappings<'a>(
         // of depth i whose valid_policy is an issuerDomainPolicy that is
         // mapped. We prune such nodes from the current leaf row.
         let d = tree.depth;
-        let mapped: Vec<&Oid> = mappings.iter().map(|(i, _)| i).collect();
+        let mapped: Vec<&PolicyOid> = mappings.iter().map(|(i, _)| i).collect();
         // Decide which nodes survive, then compact while remapping the
         // surviving nodes' `parent` indices. Without the remap, draining
         // and rebuilding `tree.nodes` shifts positions, so a surviving
@@ -435,9 +430,7 @@ fn process_mappings<'a>(
         let keep: Vec<bool> = tree
             .nodes
             .iter()
-            .map(|node| {
-                !(node.depth == d && mapped.iter().any(|m| m.as_slice() == node.valid_policy))
-            })
+            .map(|node| !(node.depth == d && mapped.contains(&node.valid_policy)))
             .collect();
         let mut remap = alloc::vec![usize::MAX; tree.nodes.len()];
         let mut survive = Vec::new();
@@ -466,11 +459,11 @@ fn process_mappings<'a>(
 /// synthesized node gets the entire set, even for interleaved mappings.
 fn apply_policy_mappings<'a>(
     tree: &mut PolicyTree<'a>,
-    mappings: &'a [(Oid, Oid)],
+    mappings: &'a [(PolicyOid, PolicyOid)],
     max_nodes: usize,
 ) -> Result<(), PathError> {
     use alloc::collections::{BTreeMap, BTreeSet};
-    let mut by_issuer = BTreeMap::<&[u64], BTreeSet<&[u64]>>::new();
+    let mut by_issuer = BTreeMap::<&PolicyOid, BTreeSet<&PolicyOid>>::new();
     for (issuer, subject) in mappings {
         by_issuer.entry(issuer).or_default().insert(subject);
     }
@@ -479,7 +472,7 @@ fn apply_policy_mappings<'a>(
     let mut any_parent = None;
     let mut matched = BTreeSet::new();
     for node in tree.nodes.iter_mut().filter(|n| n.depth == tree.depth) {
-        if node.valid_policy == oid::ANY_POLICY {
+        if node.valid_policy == &ANY {
             any_parent = Some(node.parent);
         } else if let Some(subjects) = by_issuer.get(node.valid_policy) {
             node.expected_policy_set = subjects.iter().copied().collect();
@@ -509,7 +502,7 @@ fn apply_policy_mappings<'a>(
 /// each branch in the anchor domain (the shallowest concrete policy,
 /// before any mappings). Only an all-anyPolicy branch satisfies every
 /// requested policy. An empty user set never intersects the tree.
-fn has_acceptable_policy(tree: &PolicyTree<'_>, user_set: Option<&[Oid]>) -> bool {
+fn has_acceptable_policy(tree: &PolicyTree<'_>, user_set: Option<&[PolicyOid]>) -> bool {
     let Some(set) = user_set else {
         return !tree.nodes.is_empty();
     };
@@ -517,15 +510,15 @@ fn has_acceptable_policy(tree: &PolicyTree<'_>, user_set: Option<&[Oid]>) -> boo
         return false;
     }
     tree.leaf_indices().into_iter().any(|mut index| {
-        let mut policy = oid::ANY_POLICY;
+        let mut policy = &ANY;
         while index != usize::MAX {
             let node = &tree.nodes[index];
-            if node.valid_policy != oid::ANY_POLICY {
+            if node.valid_policy != &ANY {
                 policy = node.valid_policy;
             }
             index = node.parent;
         }
-        policy == oid::ANY_POLICY || set.iter().any(|p| p == policy)
+        policy == &ANY || set.contains(policy)
     })
 }
 
@@ -535,21 +528,21 @@ mod tests {
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::signature_registry::SignaturePolicy;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
+    use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
     use crate::tls::pki::store::RootCertStore;
     use crate::tls::pki::test_support::{boxed, validity};
-    use crate::tls::pki::{
-        search::{CheckTime, Verifier},
-        verify::ChainPurpose,
-    };
     use crate::x509::extension;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, Time};
     use alloc::vec;
     use alloc::vec::Vec;
 
     // Two example policy OIDs and the CA/B-forum DV policy.
-    const POLICY_A: &[u64] = &[2, 23, 140, 1, 2, 1]; // domain-validated
-    const POLICY_B: &[u64] = &[1, 3, 6, 1, 4, 1, 99999, 1];
-    const POLICY_C: &[u64] = &[1, 3, 6, 1, 4, 1, 99999, 2];
+    static P_A: PolicyOid = PolicyOid::from_static(&[2, 23, 140, 1, 2, 1]);
+    const POLICY_A: &PolicyOid = &P_A; // domain-validated
+    static P_B: PolicyOid = PolicyOid::from_static(&[1, 3, 6, 1, 4, 1, 99999, 1]);
+    const POLICY_B: &PolicyOid = &P_B;
+    static P_C: PolicyOid = PolicyOid::from_static(&[1, 3, 6, 1, 4, 1, 99999, 2]);
+    const POLICY_C: &PolicyOid = &P_C;
 
     /// Builds a 2-cert chain `[leaf, intermediate]` + a trust anchor, with the
     /// given extension lists on the intermediate and the leaf. Returns
@@ -652,7 +645,7 @@ mod tests {
         );
         let (_, wildcard) = build_chain(
             core::slice::from_ref(&concrete),
-            &[extension::certificate_policies(&[oid::ANY_POLICY])],
+            &[extension::certificate_policies(&[&ANY])],
         );
         let (_, mapped) = build_chain(
             &[
@@ -709,7 +702,7 @@ mod tests {
     #[test]
     fn rollover_preserves_counters_and_applies_its_own_limits() {
         let upper = Policies {
-            oids: vec![POLICY_A.to_vec()],
+            oids: vec![POLICY_A.clone()],
             mappings: vec![],
             limits: PolicyLimits {
                 explicit: Some(2),
@@ -718,7 +711,7 @@ mod tests {
             },
         };
         let mut rekey = Policies {
-            oids: vec![oid::ANY_POLICY.to_vec()],
+            oids: vec![PolicyOid::ANY],
             mappings: vec![],
             limits: PolicyLimits::default(),
         };
@@ -798,7 +791,7 @@ mod tests {
         // Intermediate asserts anyPolicy, leaf asserts POLICY_A. Requiring
         // POLICY_A succeeds (anyPolicy expands to cover it).
         let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[oid::ANY_POLICY])],
+            &[extension::certificate_policies(&[&ANY])],
             &[extension::certificate_policies(&[POLICY_A])],
         );
         verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).unwrap();
@@ -812,7 +805,7 @@ mod tests {
     fn any_policy_at_depth_one_does_not_satisfy_unrelated_policy() {
         // Intermediate asserts anyPolicy, leaf asserts POLICY_A only. The path
         // is valid for POLICY_A, not for POLICY_B.
-        let int_exts = [extension::certificate_policies(&[oid::ANY_POLICY])];
+        let int_exts = [extension::certificate_policies(&[&ANY])];
         let leaf_exts = [extension::certificate_policies(&[POLICY_A])];
         let (store, chain) = build_chain(&int_exts, &leaf_exts);
         assert!(verify(&store, &chain, &PolicyOptions::require(&[POLICY_B])).is_err());
@@ -827,8 +820,8 @@ mod tests {
     #[test]
     fn any_policy_through_leaf_expands_to_user_set() {
         let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[oid::ANY_POLICY])],
-            &[extension::certificate_policies(&[oid::ANY_POLICY])],
+            &[extension::certificate_policies(&[&ANY])],
+            &[extension::certificate_policies(&[&ANY])],
         );
         verify(&store, &chain, &PolicyOptions::require(&[POLICY_B])).unwrap();
     }
@@ -840,7 +833,7 @@ mod tests {
     #[test]
     fn require_explicit_policy_one_applies_to_the_leaf() {
         let opts = PolicyOptions {
-            initial_policies: Some(vec![POLICY_A.to_vec()]),
+            initial_policies: Some(vec![POLICY_A.clone()]),
             require_explicit_policy: false,
             inhibit_policy_mapping: false,
             inhibit_any_policy: false,
@@ -874,7 +867,7 @@ mod tests {
         // anyPolicy inhibited it creates no anyPolicy node; the leaf's
         // concrete POLICY_A then has no parent to attach to → empty tree →
         // reject.
-        let int_exts = [extension::certificate_policies(&[oid::ANY_POLICY])];
+        let int_exts = [extension::certificate_policies(&[&ANY])];
         let leaf_exts = [extension::certificate_policies(&[POLICY_A])];
         let (store, chain) = build_chain(&int_exts, &leaf_exts);
         let mut opts = PolicyOptions::require(&[POLICY_A]);
@@ -919,7 +912,7 @@ mod tests {
         for subject in [POLICY_B, POLICY_C] {
             let (store, chain) = build_chain(
                 &[
-                    extension::certificate_policies(&[oid::ANY_POLICY]),
+                    extension::certificate_policies(&[&ANY]),
                     extension::policy_mappings(&[(POLICY_A, POLICY_B), (POLICY_A, POLICY_C)]),
                 ],
                 &[extension::certificate_policies(&[subject])],
@@ -933,7 +926,7 @@ mod tests {
             );
             opts.inhibit_policy_mapping = true;
             assert_eq!(verify(&store, &chain, &opts), Err(Error::BadCertificate));
-            opts.initial_policies = Some(vec![subject.to_vec()]);
+            opts.initial_policies = Some(vec![subject.clone()]);
             verify(&store, &chain, &opts).unwrap();
         }
     }
@@ -942,11 +935,11 @@ mod tests {
     fn mapped_siblings_share_the_tree_cap_and_do_not_duplicate_existing_nodes() {
         let opts = PolicyOptions::require(&[POLICY_A]);
         let policies = Policies {
-            oids: vec![oid::ANY_POLICY.to_vec(), POLICY_B.to_vec()],
+            oids: vec![PolicyOid::ANY, POLICY_B.clone()],
             mappings: vec![
-                (POLICY_A.to_vec(), POLICY_B.to_vec()),
-                (POLICY_B.to_vec(), POLICY_C.to_vec()),
-                (POLICY_A.to_vec(), POLICY_C.to_vec()),
+                (POLICY_A.clone(), POLICY_B.clone()),
+                (POLICY_B.clone(), POLICY_C.clone()),
+                (POLICY_A.clone(), POLICY_C.clone()),
             ],
             limits: PolicyLimits::default(),
         };
@@ -998,7 +991,7 @@ mod tests {
         // Caller only constrains the policy set (no initial explicit policy);
         // the cert's policyConstraints supplies the explicit requirement.
         let opts = PolicyOptions {
-            initial_policies: Some(vec![POLICY_A.to_vec()]),
+            initial_policies: Some(vec![POLICY_A.clone()]),
             require_explicit_policy: false,
             inhibit_policy_mapping: false,
             inhibit_any_policy: false,
@@ -1066,7 +1059,7 @@ mod tests {
             depth: 1,
         };
 
-        let mappings = [(POLICY_B.to_vec(), POLICY_A.to_vec())];
+        let mappings = [(POLICY_B.clone(), POLICY_A.clone())];
         process_mappings(&mut tree, &mappings, false, 3).unwrap();
 
         // Node 0 stays at index 0; old node 2 moves to index 1 and its parent
@@ -1185,9 +1178,9 @@ mod tests {
     }
 
     /// `m` distinct test policy OIDs.
-    fn policy_set(m: u64) -> Vec<Vec<u64>> {
+    fn policy_set(m: u64) -> Vec<PolicyOid> {
         (0..m)
-            .map(|i| vec![1, 3, 6, 1, 4, 1, 99999, 100 + i])
+            .map(|i| vec![1, 3, 6, 1, 4, 1, 99999, 100 + i].into())
             .collect()
     }
 
@@ -1200,8 +1193,8 @@ mod tests {
     #[test]
     fn exponential_policy_tree_is_capped() {
         let policies = policy_set(10);
-        let refs: Vec<&[u64]> = policies.iter().map(alloc::vec::Vec::as_slice).collect();
-        let pairs: Vec<(&[u64], &[u64])> = refs
+        let refs: Vec<&PolicyOid> = policies.iter().collect();
+        let pairs: Vec<(&PolicyOid, &PolicyOid)> = refs
             .iter()
             .flat_map(|a| refs.iter().map(move |b| (*a, *b)))
             .collect();
@@ -1245,8 +1238,8 @@ mod tests {
     #[test]
     fn policy_extension_entry_caps() {
         let policies = policy_set(20);
-        let refs: Vec<&[u64]> = policies.iter().map(alloc::vec::Vec::as_slice).collect();
-        let pairs: Vec<(&[u64], &[u64])> = refs
+        let refs: Vec<&PolicyOid> = policies.iter().collect();
+        let pairs: Vec<(&PolicyOid, &PolicyOid)> = refs
             .iter()
             .flat_map(|a| refs.iter().map(move |b| (*a, *b)))
             .collect();
@@ -1275,16 +1268,16 @@ mod tests {
             .unwrap()
         };
         let many = policy_set(257);
-        let many_refs: Vec<&[u64]> = many.iter().map(alloc::vec::Vec::as_slice).collect();
+        let many_refs: Vec<&PolicyOid> = many.iter().collect();
         let ok = build(&[extension::certificate_policies(&many_refs[..256])]);
-        assert_eq!(ok.certificate_policies().unwrap().unwrap().0.len(), 256);
+        assert_eq!(ok.certificate_policies().unwrap().unwrap().len(), 256);
         let over = build(&[extension::certificate_policies(&many_refs)]);
         assert!(over.certificate_policies().is_err());
 
-        let map_pairs: Vec<(&[u64], &[u64])> =
+        let map_pairs: Vec<(&PolicyOid, &PolicyOid)> =
             many_refs.iter().map(|p| (*p, many_refs[0])).collect();
         let ok = build(&[extension::policy_mappings(&map_pairs[..256])]);
-        assert_eq!(ok.policy_mappings().unwrap().unwrap().0.len(), 256);
+        assert_eq!(ok.policy_mappings().unwrap().unwrap().len(), 256);
         let over = build(&[extension::policy_mappings(&map_pairs)]);
         assert!(over.policy_mappings().is_err());
     }

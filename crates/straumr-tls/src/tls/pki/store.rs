@@ -109,6 +109,28 @@ impl Distrust {
     }
 }
 
+/// Stable domain tags for the two kinds of ticket-bound distrust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DistrustEntry<'a> {
+    Spki(&'a [u8; 32]),
+    Cert(&'a [u8; 32]),
+}
+
+impl<'a> DistrustEntry<'a> {
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::Spki(_) => 0,
+            Self::Cert(_) => 1,
+        }
+    }
+
+    pub(crate) fn digest(self) -> &'a [u8; 32] {
+        match self {
+            Self::Spki(hash) | Self::Cert(hash) => hash,
+        }
+    }
+}
+
 impl RootCertStore {
     /// An empty store.
     pub fn new() -> Self {
@@ -143,9 +165,14 @@ impl RootCertStore {
             .to_vec();
         // An anchor may carry a smaller key than the default policy permits.
         // Verification applies the active signature policy before using it.
-        crate::x509::CertProfile::TrustAnchor
+        CaRole::Anchor
             .check_critical_extensions(&cert)
-            .map_err(|_| StoreError::UnsupportedCritical)?;
+            .map_err(|err| match err {
+                crate::x509::CriticalError::Invalid(e) => StoreError::Certificate(e),
+                crate::x509::CriticalError::Unsupported(oid) => {
+                    StoreError::UnsupportedCritical(oid)
+                }
+            })?;
         let spki_der = cert.spki_der().map_err(StoreError::Certificate)?.to_vec();
         let cert_sha256 = cert.sha256_thumbprint();
         let constraints = CaConstraints::parse(&cert).map_err(StoreError::Certificate)?;
@@ -257,16 +284,13 @@ impl RootCertStore {
         self.distrusted.cert_sha256.contains(&anchor.cert_sha256)
     }
 
-    /// The distrust list as `(tag, hash)` pairs (`0` = public key, `1` =
-    /// certificate), keys first, each sorted by hash, so the same list
-    /// added in any order gives the same pairs. Folded into session-ticket bindings
-    /// next to [`anchor_identities`](Self::anchor_identities).
-    pub(crate) fn distrust_identities(&self) -> impl Iterator<Item = (u8, &[u8; 32])> {
+    /// Public keys first, then certificates, each sorted by hash.
+    pub(crate) fn distrust_identities(&self) -> impl Iterator<Item = DistrustEntry<'_>> {
         self.distrusted
             .spki_sha256
             .iter()
-            .map(|h| (0u8, h))
-            .chain(self.distrusted.cert_sha256.iter().map(|h| (1u8, h)))
+            .map(DistrustEntry::Spki)
+            .chain(self.distrusted.cert_sha256.iter().map(DistrustEntry::Cert))
     }
 
     /// Iterates over every trust anchor whose subject `Name` DER matches
@@ -295,5 +319,24 @@ impl RootCertStore {
         self.anchors
             .iter()
             .map(|a| (a.subject_der.as_slice(), a.spki_der.as_slice()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_distrust_encoding_is_stable_and_domain_separated() {
+        let mut store = RootCertStore::new();
+        store.distrust_cert_sha256([1; 32]);
+        store.distrust_spki_sha256([2; 32]);
+        store.distrust_spki_sha256([1; 32]);
+        store.distrust_cert_sha256([1; 32]);
+        let entries: Vec<_> = store
+            .distrust_identities()
+            .map(|entry| (entry.tag(), *entry.digest()))
+            .collect();
+        assert_eq!(entries, [(0, [1; 32]), (0, [2; 32]), (1, [1; 32])]);
     }
 }

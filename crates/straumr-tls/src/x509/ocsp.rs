@@ -220,7 +220,7 @@ struct BasicParts<'a> {
 
 /// Why a response could not establish certificate status. A verified
 /// revoked or unknown status is an [`OcspCertStatus`], not a check error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OcspCheckError {
     X509(Error),
@@ -231,7 +231,7 @@ pub enum OcspCheckError {
     ResponderCa,
     ResponderSignature,
     ResponderPurpose,
-    ResponderCriticalExtension,
+    ResponderCriticalExtension(super::UnsupportedExtension),
     ResponderValidity,
     NoMatchingResponse,
     InvalidTime,
@@ -259,7 +259,7 @@ impl core::fmt::Display for OcspCheckError {
             Self::ResponderCa => f.write_str("OCSP responder has CA authority"),
             Self::ResponderSignature => f.write_str("invalid responder certificate signature"),
             Self::ResponderPurpose => f.write_str("missing OCSP signing purpose"),
-            Self::ResponderCriticalExtension => {
+            Self::ResponderCriticalExtension(_) => {
                 f.write_str("unsupported critical responder extension")
             }
             Self::ResponderValidity => f.write_str("responder outside validity period"),
@@ -285,24 +285,16 @@ impl core::error::Error for OcspCheckError {
 
 /// Options for [`OcspResponse::check_for_cert_with_options`].
 ///
-/// Bundles the verification knobs so the call site stays a single argument as
-/// new options are added (rather than growing the method's parameter list).
-/// Construct with [`OcspCheckOptions::new`] - which takes the mandatory
-/// signature [`SignaturePolicy`] that gates every signature the check verifies
-/// - then layer the optional settings:
+/// Provide a verification time for both response freshness and delegated
+/// responder validity. A missing instant fails with [OcspCheckError::InvalidTime].
+/// The nonce and maximum age are optional.
 ///
 /// ```ignore
 /// let opts = OcspCheckOptions::new(&policy)
-///     .with_time(Some(&now))      // staple freshness + responder validity
-///     .with_nonce(&request_nonce); // RFC 6960 §4.4.1 nonce binding
+///     .with_time(Some(&now))
+///     .with_nonce(&request_nonce);
 /// let status = resp.check_for_cert_with_options(&leaf, &issuer, &opts)?;
 /// ```
-///
-/// The fields are private and the only constructors are [`new`](Self::new) plus
-/// the `with_*` builders, so a future option can be added as one more private
-/// field + builder method without breaking callers. `Copy` is intentionally
-/// *not* derived: it would otherwise become a backward-compatibility hazard if
-/// a later option needs an owned (non-`Copy`) type.
 #[derive(Clone)]
 pub struct OcspCheckOptions<'a> {
     pub(crate) policy: &'a SignaturePolicy,
@@ -314,9 +306,8 @@ pub struct OcspCheckOptions<'a> {
 impl<'a> OcspCheckOptions<'a> {
     /// New options gating every verified signature - the BasicOCSPResponse
     /// signature and any delegated-responder cert signature - by `policy`.
-    /// Freshness is skipped (no clock) and the response nonce is not checked
-    /// until you add them with [`with_time`](Self::with_time) /
-    /// [`with_nonce`](Self::with_nonce).
+    /// Supply the verification instant with [Self::with_time]. Checking
+    /// without a clock returns [OcspCheckError::InvalidTime].
     pub fn new(policy: &'a SignaturePolicy) -> Self {
         Self {
             policy,
@@ -327,8 +318,7 @@ impl<'a> OcspCheckOptions<'a> {
     }
 
     /// Sets the clock used for staple freshness (`thisUpdate`/`nextUpdate`) and
-    /// delegated-responder certificate validity. `None` skips both checks - the
-    /// TLS layer passes `None` only under `verify_certificates = false`.
+    /// delegated-responder certificate validity. A missing time fails closed.
     pub fn with_time(mut self, now: Option<&'a Time>) -> Self {
         self.now = now;
         self
@@ -353,11 +343,7 @@ impl<'a> OcspCheckOptions<'a> {
     /// `now - thisUpdate` exceeds it.
     ///
     /// This only affects responses lacking `nextUpdate`: when the field is
-    /// present it remains the (stricter, responder-stated) bound. It also
-    /// requires a clock - [`with_time`](Self::with_time) must supply one, or
-    /// no freshness check runs at all. Leaving `max_age` unset preserves the
-    /// permissive default, which conformant responders that omit
-    /// `nextUpdate` rely on.
+    /// present it remains the responder-stated bound.
     pub fn with_max_age(mut self, max_age: u64) -> Self {
         self.max_age = Some(max_age);
         self
@@ -563,7 +549,7 @@ impl OcspResponse {
         // responderID
         td.read_any()?;
         // producedAt
-        td.read_any()?;
+        read_generalized_time(&mut td)?;
         // responses
         let responses_tlv = td.read_element()?;
         let mut rr = Reader::new(responses_tlv);
@@ -604,8 +590,8 @@ impl OcspResponse {
             let _ = td.read_tlv(tag::context(0))?; // version
         }
         td.read_any()?; // responderID
-        td.read_any()?; // producedAt
-        td.read_any()?; // responses
+        read_generalized_time(&mut td)?; // producedAt
+        td.read_sequence()?; // responses
         // responseExtensions [1] EXPLICIT Extensions OPTIONAL
         if td.is_empty() || td.peek_tag() != Some(tag::context(1)) {
             return Ok(None);
@@ -642,8 +628,8 @@ impl OcspResponse {
         issuer_name_der: &[u8],
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
+        now: &Time,
     ) -> Result<OcspCertStatus, OcspCheckError> {
-        let now = opts.now;
         let issuer_key_bits = spki_key_bits(issuer_spki_der)?;
         // Locate the SingleResponse for this leaf.
         let single = self
@@ -652,8 +638,9 @@ impl OcspResponse {
 
         // RFC 6960 §3.2 requires a stated nextUpdate to be later than now.
         // The caller's max_age supplies an inclusive ceiling only when the
-        // response omits nextUpdate.
-        if let Some(now) = now {
+        // response omits nextUpdate. Dates are validated during decoding.
+        // Reject pre-epoch dates here since the age policy uses unsigned seconds.
+        {
             let now = now.to_unix_checked().ok_or(OcspCheckError::InvalidTime)?;
             let start = single
                 .this_update
@@ -745,7 +732,7 @@ impl OcspResponse {
 /// Reads a `GeneralizedTime` - the only time type RFC 6960 uses - binding the
 /// body to the exact 15-byte `YYYYMMDDHHMMSSZ` form. Without the length
 /// check, a 13-byte UTCTime-shaped body smuggled under the GENERALIZED_TIME
-/// tag would hit the two-digit-year century pivot in [`Time::components`]
+/// tag would hit the two-digit-year century pivot in the time parser
 /// (which keys off the stored length), letting one blob parse to two
 /// different instants across parsers.
 fn read_generalized_time(r: &mut Reader<'_>) -> Result<Time, Error> {
@@ -754,7 +741,7 @@ fn read_generalized_time(r: &mut Reader<'_>) -> Result<Time, Error> {
         return Err(Error::Malformed);
     }
     let s = core::str::from_utf8(value).map_err(|_| Error::Malformed)?;
-    Ok(Time::from_repr(s))
+    Time::from_repr(s)
 }
 
 /// Reads one `SingleResponse` row.
@@ -1112,7 +1099,7 @@ impl OcspResponseBuilder {
                 reason,
             } => {
                 let mut ri = Vec::new();
-                ri.extend_from_slice(&revocation_time.to_generalized_time());
+                ri.extend_from_slice(&revocation_time.to_generalized_time()?);
                 if let Some(r) = reason {
                     let enumerated = encode_tlv(0x0a, &[*r as u8]);
                     ri.extend_from_slice(&encode_context(0, &enumerated));
@@ -1127,9 +1114,9 @@ impl OcspResponseBuilder {
         let mut sr = Vec::new();
         sr.extend_from_slice(&cert_id);
         sr.extend_from_slice(&cert_status);
-        sr.extend_from_slice(&self.this_update.to_generalized_time());
+        sr.extend_from_slice(&self.this_update.to_generalized_time()?);
         if let Some(nu) = &self.next_update {
-            sr.extend_from_slice(&encode_context(0, &nu.to_generalized_time()));
+            sr.extend_from_slice(&encode_context(0, &nu.to_generalized_time()?));
         }
         let single_response = encode_sequence(&sr);
 
@@ -1151,7 +1138,7 @@ impl OcspResponseBuilder {
         let produced_at = self.produced_at.as_ref().unwrap_or(&self.this_update);
         let mut td = Vec::new();
         td.extend_from_slice(&responder_id);
-        td.extend_from_slice(&produced_at.to_generalized_time());
+        td.extend_from_slice(&produced_at.to_generalized_time()?);
         td.extend_from_slice(&responses);
         if let Some(nonce_bytes) = &self.nonce {
             // RFC 8954 §2.1: nonce body is 1-32 octets; the extnValue OCTET
@@ -1391,8 +1378,8 @@ mod tests {
     use crate::ec::Ed25519PrivateKey;
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::x509::{
-        CertSigner, Certificate, DistinguishedName, ExtendedKeyUsageRole, Extension, Time,
-        Validity, extension,
+        CertSigner, Certificate, DistinguishedName, Extension, KeyPurpose, Time, Validity,
+        extension,
     };
     use alloc::vec;
 
@@ -1504,7 +1491,7 @@ mod tests {
                 Err(OcspCheckError::SignaturePolicy)
             ));
             assert_eq!(
-                resp.check_for_cert(&leaf, &issuer, Some(&now)).unwrap(),
+                resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
                 OcspCertStatus::Good
             );
             let mut der = resp.to_der().to_vec();
@@ -1734,7 +1721,7 @@ mod tests {
         let issuer_pub = issuer_signer.public_key();
         extracted.verify_signature_with(&issuer_pub).unwrap();
         let ekus = extracted.extended_key_usages().unwrap();
-        assert!(ekus.permits(oid::ID_KP_OCSP_SIGNING, ExtendedKeyUsageRole::OcspResponder));
+        assert!(ekus.contains(&KeyPurpose::OCSP_SIGNING));
     }
 
     /// Build a delegated OCSP responder cert (signed by `issuer_key`, carrying
@@ -1798,7 +1785,7 @@ mod tests {
                 &OcspCheckOptions::new(&policy).with_time(Some(&now)),
             )
         };
-        assert!(direct.check_for_cert(&leaf, &issuer, Some(&now)).is_ok());
+        assert!(direct.check_for_cert(&leaf, &issuer, &now).is_ok());
         assert_eq!(check(&direct).unwrap().signer, OcspSigner::Issuer);
         for (name, usage, accepted) in [
             (issuer.subject().unwrap(), Ku::NON_REPUDIATION, true),
@@ -1821,7 +1808,8 @@ mod tests {
                     extension::key_usage(usage),
                     extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
                 ],
-            );
+            )
+            .unwrap();
             let signature = ca.sign_pkcs1v15::<Sha512>(prepared.tbs()).unwrap();
             let cert = prepared.finish(&signature);
             let response = good()
@@ -1831,7 +1819,7 @@ mod tests {
             let signature = key.sign_pkcs1v15::<Sha512>(response.tbs()).unwrap();
             let response = response.finish(&signature);
             assert_eq!(
-                response.check_for_cert(&leaf, &issuer, Some(&now)).is_ok(),
+                response.check_for_cert(&leaf, &issuer, &now).is_ok(),
                 accepted
             );
             if accepted {
@@ -1886,7 +1874,7 @@ mod tests {
 
         let now = Time::utc(2026, 6, 1, 0, 0, 0);
         assert!(matches!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)),
+            resp.check_for_cert(&leaf, &issuer, &now),
             Err(OcspCheckError::ResponderCa)
         ));
 
@@ -1902,7 +1890,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            ok.check_for_cert(&leaf, &issuer, Some(&now)).unwrap(),
+            ok.check_for_cert(&leaf, &issuer, &now).unwrap(),
             OcspCertStatus::Good
         );
     }
@@ -1955,8 +1943,8 @@ mod tests {
 
         let now = Time::utc(2026, 6, 1, 0, 0, 0);
         assert!(matches!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)),
-            Err(OcspCheckError::ResponderCriticalExtension)
+            resp.check_for_cert(&leaf, &issuer, &now),
+            Err(OcspCheckError::ResponderCriticalExtension(oid)) if oid.arcs() == [1,3,6,1,4,1,99999,1]
         ));
 
         // Sanity: the same extension marked non-critical is tolerated (RFC
@@ -1994,7 +1982,7 @@ mod tests {
             .sign(&CertSigner::Ed25519(&responder_key))
             .unwrap();
         assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)).unwrap(),
+            resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
             OcspCertStatus::Good
         );
     }
@@ -2014,7 +2002,7 @@ mod tests {
         let resp = delegated_good_response(&issuer, &leaf, &issuer_key, &expired);
         let now = Time::utc(2026, 6, 1, 0, 0, 0);
         assert!(matches!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)),
+            resp.check_for_cert(&leaf, &issuer, &now),
             Err(OcspCheckError::ResponderValidity)
         ));
 
@@ -2025,17 +2013,20 @@ mod tests {
         );
         let resp = delegated_good_response(&issuer, &leaf, &issuer_key, &valid);
         assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)).unwrap(),
+            resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
             OcspCertStatus::Good
         );
 
-        // With `now == None` (verify_certificates = false), the expired
-        // responder is NOT enforced - matching the freshness gate's behavior.
-        let resp = delegated_good_response(&issuer, &leaf, &issuer_key, &expired);
-        assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, None).unwrap(),
-            OcspCertStatus::Good
-        );
+        let policy = SignaturePolicy::modern();
+        for options in [
+            OcspCheckOptions::new(&policy),
+            OcspCheckOptions::new(&policy).with_time(None),
+        ] {
+            assert_eq!(
+                resp.check_for_cert_with_options(&leaf, &issuer, &options),
+                Err(OcspCheckError::InvalidTime)
+            );
+        }
     }
 
     #[test]
@@ -2137,7 +2128,7 @@ mod tests {
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let mut sr = cert_id;
         sr.extend_from_slice(&encode_tlv(0x80, &[])); // good [0] IMPLICIT NULL
-        sr.extend_from_slice(&now.to_generalized_time()); // thisUpdate
+        sr.extend_from_slice(&now.to_generalized_time().unwrap()); // thisUpdate
         if !single_exts.is_empty() {
             sr.extend_from_slice(&encode_context(1, &ext_block(single_exts)));
         }
@@ -2145,7 +2136,7 @@ mod tests {
 
         // responderID byKey [2] EXPLICIT KeyHash.
         let mut td = encode_context(2, &encode_octet_string(&[0x33u8; 20]));
-        td.extend_from_slice(&now.to_generalized_time()); // producedAt
+        td.extend_from_slice(&now.to_generalized_time().unwrap()); // producedAt
         td.extend_from_slice(&responses);
         if !response_exts.is_empty() {
             td.extend_from_slice(&encode_context(1, &ext_block(response_exts)));
@@ -2377,7 +2368,7 @@ mod tests {
         .sign(&signer)
         .unwrap();
         let status = resp
-            .check_for_cert_with_nonce(&leaf, &issuer, Some(&now), nonce)
+            .check_for_cert_with_nonce(&leaf, &issuer, &now, nonce)
             .unwrap();
         assert_eq!(status, OcspCertStatus::Good);
     }
@@ -2397,7 +2388,7 @@ mod tests {
         // No nonce embedded.
         .sign(&signer)
         .unwrap();
-        let result = resp.check_for_cert_with_nonce(&leaf, &issuer, Some(&now), b"expected");
+        let result = resp.check_for_cert_with_nonce(&leaf, &issuer, &now, b"expected");
         assert!(matches!(result, Err(OcspCheckError::NonceMissing)));
     }
 
@@ -2416,7 +2407,7 @@ mod tests {
         .nonce(b"responder-chose-different")
         .sign(&signer)
         .unwrap();
-        let result = resp.check_for_cert_with_nonce(&leaf, &issuer, Some(&now), b"client-asked");
+        let result = resp.check_for_cert_with_nonce(&leaf, &issuer, &now, b"client-asked");
         assert!(matches!(result, Err(OcspCheckError::NonceMismatch)));
     }
 
@@ -2516,7 +2507,7 @@ mod tests {
         .sign(&signer)
         .unwrap();
         assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)).unwrap(),
+            resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
             OcspCertStatus::Good
         );
     }
@@ -2532,19 +2523,19 @@ mod tests {
             .unwrap();
         let before = Time::utc(2025, 12, 31, 23, 59, 59);
         assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, Some(&before)),
+            resp.check_for_cert(&leaf, &issuer, &before),
             Err(OcspCheckError::FutureThisUpdate)
         );
         assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, Some(&start)),
+            resp.check_for_cert(&leaf, &issuer, &start),
             Ok(OcspCertStatus::Good)
         );
         assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, Some(&end)),
+            resp.check_for_cert(&leaf, &issuer, &end),
             Err(OcspCheckError::Stale)
         );
         assert_eq!(
-            resp.check_for_cert(&issuer, &issuer, Some(&start)),
+            resp.check_for_cert(&issuer, &issuer, &start),
             Err(OcspCheckError::NoMatchingResponse)
         );
 
@@ -2553,33 +2544,41 @@ mod tests {
         *der.last_mut().unwrap() ^= 1;
         let bad = OcspResponse::from_der(der).unwrap();
         assert_eq!(
-            bad.check_for_cert(&leaf, &issuer, Some(&end)),
+            bad.check_for_cert(&leaf, &issuer, &end),
             Err(OcspCheckError::InvalidSignature)
         );
     }
 
     #[test]
-    fn check_for_cert_fails_closed_on_malformed_this_update() {
-        // A malformed thisUpdate must not be coerced to the Unix epoch (which
-        // would look perpetually in the past and pass freshness). It must
-        // fail closed instead.
+    fn check_for_cert_rejects_impossible_produced_at_this_update_and_next_update() {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let signer = CertSigner::Rsa(&issuer_key);
         let now = Time::utc(2026, 1, 2, 0, 0, 0);
-        let resp = OcspResponseBuilder::good(
-            &leaf,
-            &issuer,
-            // Unparsable repr: serialized verbatim, rejected on re-parse.
-            Time::from_repr("not-a-time"),
-            Some(Time::utc(2026, 1, 8, 0, 0, 0)),
-        )
-        .unwrap()
-        .sign(&signer)
-        .unwrap();
-        assert!(matches!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)),
-            Err(OcspCheckError::X509(Error::Malformed))
-        ));
+        for field in [b"20260102000000Z", b"20260101000000Z", b"20260108000000Z"] {
+            let mut prepared = OcspResponseBuilder::good(
+                &leaf,
+                &issuer,
+                Time::utc(2026, 1, 1, 0, 0, 0),
+                Some(Time::utc(2026, 1, 8, 0, 0, 0)),
+            )
+            .unwrap()
+            .produced_at(now.clone())
+            .prepare(SignatureAlgId::RsaPkcs1Sha256)
+            .unwrap();
+            // Sign an impossible month so refusal cannot be due to a bad signature.
+            let offset = prepared
+                .tbs
+                .windows(field.len())
+                .position(|w| w == field)
+                .unwrap();
+            prepared.tbs[offset + 4..offset + 6].copy_from_slice(b"13");
+            let signature = signer.sign(prepared.tbs()).unwrap();
+            let resp = prepared.finish(&signature);
+            assert_eq!(
+                resp.check_for_cert(&leaf, &issuer, &now),
+                Err(OcspCheckError::X509(Error::Malformed))
+            );
+        }
     }
 
     // Revocation-path signature-downgrade gate (MEDIUM): the BasicOCSPResponse
@@ -2628,30 +2627,8 @@ mod tests {
         // And under the default modern() policy (which permits rsa-pkcs1-sha256)
         // the same response validates Good.
         assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)).unwrap(),
+            resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
             OcspCertStatus::Good
         );
-    }
-
-    #[test]
-    fn check_for_cert_fails_closed_on_malformed_next_update() {
-        // A present-but-malformed nextUpdate must reject, not be treated as
-        // "no expiry".
-        let (issuer, leaf, issuer_key) = issuer_and_leaf();
-        let signer = CertSigner::Rsa(&issuer_key);
-        let now = Time::utc(2026, 1, 2, 0, 0, 0);
-        let resp = OcspResponseBuilder::good(
-            &leaf,
-            &issuer,
-            Time::utc(2026, 1, 1, 0, 0, 0),
-            Some(Time::from_repr("not-a-time")),
-        )
-        .unwrap()
-        .sign(&signer)
-        .unwrap();
-        assert!(matches!(
-            resp.check_for_cert(&leaf, &issuer, Some(&now)),
-            Err(OcspCheckError::X509(Error::Malformed))
-        ));
     }
 }

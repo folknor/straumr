@@ -5,9 +5,9 @@
 //! certificates from a CA key, and parsing + signature verification, using
 //! RSA with PKCS#1 v1.5 signatures.
 
-// `anykey` builds the unified `AnyKey` / KEM routing on top of the `key` traits
-// (it returns `key::Algorithm`, `Box<dyn key::Decapsulator>`, ...), so it needs
-// both `mlkem` (the only KEM) and `key`.
+// Issuance is part of the base X.509 API. The server's loopback
+// identity and the certificate builders share the same key types and
+// encoders as verification, with no optional dependency to isolate.
 pub(crate) mod cert;
 mod crl;
 mod csr;
@@ -28,13 +28,16 @@ pub use cert::{CaStatus, Certificate, PreparedCertificate, SanIp};
 pub use crl::{CertificateRevocationList, CrlBuilder, CrlReason, PreparedCrl, RevokedCertificate};
 pub use csr::CertificationRequest;
 pub use extension::{
-    ExtendedKeyUsage, ExtendedKeyUsageRole, Extension, GeneralName, KeyUsage, KeyUsageBit,
-    KeyUsageBits,
+    ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits,
+    PolicyOid,
 };
 pub use name::DistinguishedName;
 pub(crate) use name::decode_directory_string;
 pub(crate) use name::email_addresses_in_name;
-pub use name_constraints::{NameConstraints, NameSubtrees};
+pub use name_constraints::{
+    DnsSubtree, EmailSubtree, GeneralNameForm, GeneralNameForms, HostSubtree, IpSubtree,
+    NameConstraints, NameSubtrees,
+};
 pub use ocsp::{
     OcspCertStatus, OcspCheckOptions, OcspRequest, OcspRequestBuilder, OcspResponse,
     OcspResponseBuilder, OcspResponseStatus, OcspSigner, OcspSingleResponse, PreparedOcsp,
@@ -311,15 +314,35 @@ pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<
 mod identity;
 pub use identity::Ps256Signer;
 
-/// Certificate extension processing differs by the certificate's role.
-#[derive(Clone, Copy)]
-pub(crate) enum CertProfile {
-    TrustAnchor,
-    TlsPath,
-    OcspResponder,
+/// An unsupported critical extension. Inspect its arcs explicitly.
+/// Peer-supplied identifiers are excluded from diagnostic formatting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UnsupportedExtension(Vec<u64>);
+
+impl UnsupportedExtension {
+    pub fn arcs(&self) -> &[u64] {
+        &self.0
+    }
 }
 
-impl CertProfile {
+impl core::fmt::Debug for UnsupportedExtension {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("UnsupportedExtension")
+    }
+}
+
+pub(crate) enum CriticalError {
+    Invalid(Error),
+    Unsupported(UnsupportedExtension),
+}
+
+impl From<Error> for CriticalError {
+    fn from(e: Error) -> Self {
+        Self::Invalid(e)
+    }
+}
+
+impl cert::CaRole {
     fn recognizes_critical(self, arcs: &[u64]) -> bool {
         match arcs {
             oid::BASIC_CONSTRAINTS
@@ -327,18 +350,20 @@ impl CertProfile {
             | oid::EXT_KEY_USAGE
             | oid::SUBJECT_ALT_NAME => true,
             oid::NAME_CONSTRAINTS | oid::POLICY_CONSTRAINTS | oid::INHIBIT_ANY_POLICY => {
-                matches!(self, Self::TrustAnchor | Self::TlsPath)
+                matches!(self, Self::Anchor | Self::Intermediate | Self::Leaf)
             }
-            oid::CERTIFICATE_POLICIES | oid::POLICY_MAPPINGS => matches!(self, Self::TlsPath),
+            oid::CERTIFICATE_POLICIES | oid::POLICY_MAPPINGS => {
+                matches!(self, Self::Intermediate | Self::Leaf)
+            }
             oid::ID_PKIX_OCSP_NOCHECK => matches!(self, Self::OcspResponder),
             _ => false,
         }
     }
 
-    pub(crate) fn check_critical_extensions(self, cert: &Certificate) -> Result<(), Error> {
+    pub(crate) fn check_critical_extensions(self, cert: &Certificate) -> Result<(), CriticalError> {
         for arcs in cert.critical_extension_oids()? {
             if !self.recognizes_critical(&arcs) {
-                return Err(Error::Verification);
+                return Err(CriticalError::Unsupported(UnsupportedExtension(arcs)));
             }
             if arcs == oid::NAME_CONSTRAINTS {
                 cert.name_constraints()?.ok_or(Error::Verification)?;
@@ -350,32 +375,28 @@ impl CertProfile {
 
 #[cfg(test)]
 mod profile_tests {
-    use super::{CertProfile, oid};
+    use super::{cert::CaRole::*, oid};
 
     #[test]
     fn critical_certificate_extensions_by_role() {
-        let profiles = [
-            CertProfile::TrustAnchor,
-            CertProfile::TlsPath,
-            CertProfile::OcspResponder,
-        ];
+        let profiles = [Anchor, Intermediate, Leaf, OcspResponder];
         for (arcs, expected) in [
-            (oid::BASIC_CONSTRAINTS, [true; 3]),
-            (oid::KEY_USAGE, [true; 3]),
-            (oid::EXT_KEY_USAGE, [true; 3]),
-            (oid::SUBJECT_ALT_NAME, [true; 3]),
-            (oid::NAME_CONSTRAINTS, [true, true, false]),
-            (oid::CERTIFICATE_POLICIES, [false, true, false]),
-            (oid::POLICY_MAPPINGS, [false, true, false]),
-            (oid::POLICY_CONSTRAINTS, [true, true, false]),
-            (oid::INHIBIT_ANY_POLICY, [true, true, false]),
-            (oid::ID_PKIX_OCSP_NOCHECK, [false, false, true]),
-            (oid::ID_PKIX_OCSP_NONCE, [false; 3]),
-            (oid::SUBJECT_KEY_IDENTIFIER, [false; 3]),
-            (oid::AUTHORITY_KEY_IDENTIFIER, [false; 3]),
-            (oid::CRL_DISTRIBUTION_POINTS, [false; 3]),
-            (oid::SCT_LIST, [false; 3]),
-            (oid::CT_POISON, [false; 3]),
+            (oid::BASIC_CONSTRAINTS, [true; 4]),
+            (oid::KEY_USAGE, [true; 4]),
+            (oid::EXT_KEY_USAGE, [true; 4]),
+            (oid::SUBJECT_ALT_NAME, [true; 4]),
+            (oid::NAME_CONSTRAINTS, [true, true, true, false]),
+            (oid::CERTIFICATE_POLICIES, [false, true, true, false]),
+            (oid::POLICY_MAPPINGS, [false, true, true, false]),
+            (oid::POLICY_CONSTRAINTS, [true, true, true, false]),
+            (oid::INHIBIT_ANY_POLICY, [true, true, true, false]),
+            (oid::ID_PKIX_OCSP_NOCHECK, [false, false, false, true]),
+            (oid::ID_PKIX_OCSP_NONCE, [false; 4]),
+            (oid::SUBJECT_KEY_IDENTIFIER, [false; 4]),
+            (oid::AUTHORITY_KEY_IDENTIFIER, [false; 4]),
+            (oid::CRL_DISTRIBUTION_POINTS, [false; 4]),
+            (oid::SCT_LIST, [false; 4]),
+            (oid::CT_POISON, [false; 4]),
         ] {
             assert_eq!(
                 profiles.map(|profile| profile.recognizes_critical(arcs)),

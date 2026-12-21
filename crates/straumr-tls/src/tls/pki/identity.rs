@@ -1,9 +1,9 @@
 //! TLS reference identities and SAN matching.
 
+use crate::ident::looks_like_ip_literal;
 use crate::ident::{ReferenceName, strip_trailing_dot};
 use crate::tls::Error;
 use crate::x509::Certificate;
-use crate::x509::cert::looks_like_ip_literal;
 use alloc::string::String;
 use core::net::IpAddr;
 
@@ -61,9 +61,7 @@ pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
     // matching it would let a peer present a spelling that escapes a
     // dNSName constraint on the name it resolves to. Checked before the
     // single trailing dot is stripped below.
-    if crate::x509::cert::has_empty_dns_label(pattern)
-        || crate::x509::cert::has_empty_dns_label(host)
-    {
+    if crate::ident::has_empty_dns_label(pattern) || crate::ident::has_empty_dns_label(host) {
         return false;
     }
     let pattern = strip_trailing_dot(pattern);

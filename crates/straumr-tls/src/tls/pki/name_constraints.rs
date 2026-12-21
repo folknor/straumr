@@ -1,9 +1,12 @@
 //! RFC 5280 name constraint evaluation on the selected path.
 use super::error::{Limit, NameForm, PathError};
+use crate::ident::looks_like_ip_literal;
 use crate::ident::{ReferenceName, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
-use crate::x509::{Certificate, cert::looks_like_ip_literal};
+use crate::x509::{
+    Certificate, DnsSubtree, EmailSubtree, GeneralNameForm, HostSubtree, IpSubtree, SanIp,
+};
 use alloc::vec::Vec;
 
 /// Charge all comparisons on this edge to the shared search budget.
@@ -18,7 +21,7 @@ pub(super) fn check_names(
     }
     let sans = cert.subject_alt_name_entries()?;
     let mut names = sans.len() + 1;
-    if !sans.iter().any(|(tag, _)| *tag == 0x81) {
+    if !sans.iter().any(|(tag, _)| *tag == GeneralNameForm::Email) {
         names += crate::x509::email_addresses_in_name(cert.subject_der()?)?.len();
     }
     for nc in in_scope {
@@ -141,23 +144,20 @@ fn enforce_constraints_on_cert(
     // The permitted-subtree direction below needs no such treatment: a
     // wildcard is permitted only when its literal suffix already sits inside
     // a permitted base, which is the conservative answer.
-    let excluded_dns_hit = |name: &str, base: &str| {
+    let excluded_dns_hit = |name: &str, base: &DnsSubtree| {
         dns_in_subtree(name, base)
-            || name
-                .strip_prefix("*.")
-                .is_some_and(|apex| dns_in_subtree(base, apex))
-    };
-    let ip_bytes = |ip: &crate::x509::SanIp| -> Vec<u8> {
-        match ip {
-            crate::x509::SanIp::V4(b) => b.to_vec(),
-            crate::x509::SanIp::V6(b) => b.to_vec(),
-        }
+            || name.strip_prefix("*.").is_some_and(|apex| match base {
+                DnsSubtree::Any => true,
+                DnsSubtree::Domain(domain) | DnsSubtree::Subdomains(domain) => {
+                    domain_or_below(domain, strip_trailing_dot(apex))
+                }
+            })
     };
 
     for nc in active {
         // A subtree form we cannot evaluate, constraining a form the
         // certificate presents: fail closed.
-        if nc.unsupported_forms() & forms != 0 {
+        if nc.unsupported_forms().intersects(forms) {
             return Err(PathError::NameConstraint(NameForm::Unsupported));
         }
 
@@ -179,11 +179,10 @@ fn enforce_constraints_on_cert(
         {
             return Err(PathError::NameConstraint(NameForm::Dns));
         }
-        if ips.iter().any(|ip| {
-            ex.ip
-                .iter()
-                .any(|(a, m)| ip_in_subtree(&ip_bytes(ip), a, m))
-        }) {
+        if ips
+            .iter()
+            .any(|ip| ex.ip.iter().any(|base| ip_in_subtree(ip, base)))
+        {
             return Err(PathError::NameConstraint(NameForm::Ip));
         }
         if emails
@@ -217,11 +216,9 @@ fn enforce_constraints_on_cert(
             return Err(PathError::NameConstraint(NameForm::Dns));
         }
         if !pm.ip.is_empty()
-            && !ips.iter().all(|ip| {
-                pm.ip
-                    .iter()
-                    .any(|(a, m)| ip_in_subtree(&ip_bytes(ip), a, m))
-            })
+            && !ips
+                .iter()
+                .all(|ip| pm.ip.iter().any(|base| ip_in_subtree(ip, base)))
         {
             return Err(PathError::NameConstraint(NameForm::Ip));
         }
@@ -261,51 +258,34 @@ fn enforce_constraints_on_cert(
 /// Case-insensitive compare per RFC 4343 §2. A single trailing dot (the
 /// fully-qualified "root" form, `host.example.com.`) is stripped from both
 /// sides first - see [`strip_trailing_dot`].
-fn dns_in_subtree(name: &str, base: &str) -> bool {
-    let name_l = strip_trailing_dot(name).to_ascii_lowercase();
-    let base_l = strip_trailing_dot(base).to_ascii_lowercase();
-    // RFC 5280 §4.2.1.10: a dNSName constraint matches every name built by
-    // adding labels to its left, and the empty string is a left-extension of
-    // every DNS name. So an empty base matches all DNS names - `permitted:
-    // dNSName ""` permits every host, `excluded: dNSName ""` (the CA/Browser
-    // Forum "no DNS names at all" technically-constrained sub-CA form) forbids
-    // every host.
-    if base_l.is_empty() {
-        return true;
+fn dns_in_subtree(name: &str, base: &DnsSubtree) -> bool {
+    let name = strip_trailing_dot(name);
+    match base {
+        DnsSubtree::Any => true,
+        DnsSubtree::Domain(domain) => domain_or_below(name, domain),
+        DnsSubtree::Subdomains(suffix) => ends_with_ascii(name, suffix),
     }
-    if let Some(suffix) = base_l.strip_prefix('.') {
-        // ".example.com" → match strict subdomains only.
-        if name_l.len() <= suffix.len() {
-            return false;
-        }
-        let cut = name_l.len() - suffix.len();
-        return name_l.as_bytes()[cut - 1] == b'.' && name_l[cut..] == *suffix;
-    }
-    // "example.com" → exact match OR label-aligned suffix.
-    if name_l == base_l {
-        return true;
-    }
-    if name_l.len() > base_l.len() {
-        let cut = name_l.len() - base_l.len();
-        return name_l.as_bytes()[cut - 1] == b'.' && name_l[cut..] == base_l;
-    }
-    false
 }
 
-/// True if `host` (the raw SAN iPAddress octet string) is within the CIDR
-/// subtree `addr / mask`. Lengths must match (both v4 = 4, both v6 = 16);
-/// length mismatch returns false (a v4 host cannot match a v6 constraint
-/// or vice versa).
-fn ip_in_subtree(host: &[u8], addr: &[u8], mask: &[u8]) -> bool {
-    if host.len() != addr.len() || host.len() != mask.len() {
-        return false;
+fn ends_with_ascii(name: &str, suffix: &str) -> bool {
+    name.len() >= suffix.len()
+        && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn domain_or_below(name: &str, domain: &str) -> bool {
+    ends_with_ascii(name, domain)
+        && (name.len() == domain.len() || name.as_bytes()[name.len() - domain.len() - 1] == b'.')
+}
+
+fn ip_in_subtree(host: &SanIp, base: &IpSubtree) -> bool {
+    fn in_network<const N: usize>(host: &[u8; N], address: &[u8; N], mask: &[u8; N]) -> bool {
+        (0..N).all(|i| host[i] & mask[i] == address[i] & mask[i])
     }
-    for i in 0..host.len() {
-        if (host[i] & mask[i]) != (addr[i] & mask[i]) {
-            return false;
-        }
+    match (host, base) {
+        (SanIp::V4(host), IpSubtree::V4 { address, mask }) => in_network(host, address, mask),
+        (SanIp::V6(host), IpSubtree::V6 { address, mask }) => in_network(host, address, mask),
+        _ => false,
     }
-    true
 }
 
 /// True if `host` (the domain part of a mailbox, or the host component of a
@@ -319,13 +299,13 @@ fn ip_in_subtree(host: &[u8], addr: &[u8], mask: &[u8]) -> bool {
 /// trailing dot (the fully-qualified form) is stripped from both sides first
 /// ([`strip_trailing_dot`]), so `a@victim.example.` cannot escape an
 /// excluded `victim.example`.
-fn host_in_subtree(host: &str, base: &str) -> bool {
-    let host_l = strip_trailing_dot(host).to_ascii_lowercase();
-    let base_l = strip_trailing_dot(base).to_ascii_lowercase();
-    if base_l.starts_with('.') {
-        host_l.len() > base_l.len() && host_l.ends_with(&base_l)
-    } else {
-        host_l == base_l
+fn host_in_subtree(host: &str, base: &HostSubtree) -> bool {
+    let host = strip_trailing_dot(host);
+    match base {
+        HostSubtree::Exact(name) => host.eq_ignore_ascii_case(name),
+        HostSubtree::Subdomains(suffix) => {
+            host.len() > suffix.len() && ends_with_ascii(host, suffix)
+        }
     }
 }
 
@@ -337,16 +317,16 @@ fn host_in_subtree(host: &str, base: &str) -> bool {
 /// domain is ignored) or a host / leading-dot domain
 /// applied to the mailbox's domain part ([`host_in_subtree`]). A name
 /// without an `@` has no domain part and matches no subtree.
-fn email_in_subtree(mailbox: &str, base: &str) -> bool {
+fn email_in_subtree(mailbox: &str, base: &EmailSubtree) -> bool {
     let Some((local, domain)) = mailbox.rsplit_once('@') else {
         return false;
     };
-    match base.rsplit_once('@') {
-        Some((base_local, base_domain)) => {
-            local == base_local
-                && strip_trailing_dot(domain).eq_ignore_ascii_case(strip_trailing_dot(base_domain))
-        }
-        None => host_in_subtree(domain, base),
+    match base {
+        EmailSubtree::Mailbox {
+            local: user,
+            domain: host,
+        } => local == user && strip_trailing_dot(domain).eq_ignore_ascii_case(host),
+        EmailSubtree::Host(base) => host_in_subtree(domain, base),
     }
 }
 
@@ -397,7 +377,7 @@ fn uri_host(uri: &str, backslash_ends_authority: bool) -> Option<&str> {
 /// name component ([`uri_host`]) matches no subtree. Used for `permitted`
 /// subtrees, so it fails closed: when a `\` makes the host ambiguous, both
 /// readings must fall within `base`.
-fn uri_in_subtree(uri: &str, base: &str) -> bool {
+fn uri_in_subtree(uri: &str, base: &HostSubtree) -> bool {
     uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
         && uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
 }
@@ -406,19 +386,23 @@ fn uri_in_subtree(uri: &str, base: &str) -> bool {
 /// closed: it is a hit when *either* reading of an ambiguous (`\`-bearing)
 /// authority falls within `base` (see [`uri_host`]); without a backslash the
 /// two readings coincide and this is [`uri_in_subtree`].
-fn uri_excluded_hit(uri: &str, base: &str) -> bool {
+fn uri_excluded_hit(uri: &str, base: &HostSubtree) -> bool {
     uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
         || uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
 }
 
 /// One `AttributeTypeAndValue` of an RDN: the type OID body, and the value's
 /// tag and content.
-type Atv<'a> = (&'a [u8], u8, &'a [u8]);
+struct Attribute<'a> {
+    oid: &'a [u8],
+    tag: u8,
+    value: &'a [u8],
+}
 
 /// Splits a DER `Name` TLV into its RDNs, each as the list of its
 /// `AttributeTypeAndValue`s, or `None` if the bytes are not a well-formed
 /// `SEQUENCE OF SET OF SEQUENCE { OID, ANY }`.
-fn dn_rdns(name_der: &[u8]) -> Option<Vec<Vec<Atv<'_>>>> {
+fn dn_rdns(name_der: &[u8]) -> Option<Vec<Vec<Attribute<'_>>>> {
     let mut reader = crate::der::Reader::new(name_der);
     let mut seq = reader.read_sequence().ok()?;
     reader.finish().ok()?;
@@ -431,7 +415,11 @@ fn dn_rdns(name_der: &[u8]) -> Option<Vec<Vec<Atv<'_>>>> {
             let ty = atv.read_oid().ok()?;
             let (t, v) = atv.read_any().ok()?;
             atv.finish().ok()?;
-            atvs.push((ty, t, v));
+            atvs.push(Attribute {
+                oid: ty,
+                tag: t,
+                value: v,
+            });
         }
         if atvs.is_empty() {
             return None;
@@ -462,16 +450,16 @@ fn normalize_dir_string(s: &str) -> alloc::string::String {
 /// after [`normalize_dir_string`]. A value that does not decode as a
 /// directory string matches exactly when `fail_closed` (see
 /// [`dn_in_subtree`]).
-fn atv_matches(name: &Atv<'_>, base: &Atv<'_>, fail_closed: bool) -> bool {
-    if name.0 != base.0 {
+fn atv_matches(name: &Attribute<'_>, base: &Attribute<'_>, fail_closed: bool) -> bool {
+    if name.oid != base.oid {
         return false;
     }
-    if name.1 == base.1 && name.2 == base.2 {
+    if name.tag == base.tag && name.value == base.value {
         return true;
     }
     match (
-        crate::x509::decode_directory_string(name.1, name.2),
-        crate::x509::decode_directory_string(base.1, base.2),
+        crate::x509::decode_directory_string(name.tag, name.value),
+        crate::x509::decode_directory_string(base.tag, base.value),
     ) {
         (Ok(n), Ok(b)) => normalize_dir_string(&n) == normalize_dir_string(&b),
         _ => fail_closed,
@@ -485,8 +473,13 @@ const MAX_RDN_ATTRS: usize = super::VERIFY_LIMITS.rdn_attributes;
 /// Whether two RDNs (sets of `AttributeTypeAndValue`) match: same number of
 /// attributes and a one-to-one pairing of matching attributes, irrespective
 /// of order (an RDN is a SET).
-fn rdn_matches(name: &[Atv<'_>], base: &[Atv<'_>], fail_closed: bool) -> bool {
-    fn pair(name: &[Atv<'_>], base: &[Atv<'_>], used: &mut [bool], fail_closed: bool) -> bool {
+fn rdn_matches(name: &[Attribute<'_>], base: &[Attribute<'_>], fail_closed: bool) -> bool {
+    fn pair(
+        name: &[Attribute<'_>],
+        base: &[Attribute<'_>],
+        used: &mut [bool],
+        fail_closed: bool,
+    ) -> bool {
         let Some((first, rest)) = base.split_first() else {
             return true;
         };
@@ -551,7 +544,7 @@ pub(super) fn cn_is_plausible_dns_name(cn: &str) -> bool {
     !cn.is_empty()
         && cn.bytes().all(|b| (0x20..=0x7E).contains(&b))
         && !looks_like_ip_literal(cn)
-        && !crate::x509::cert::has_empty_dns_label(cn)
+        && !crate::ident::has_empty_dns_label(cn)
 }
 
 #[cfg(test)]
@@ -560,8 +553,8 @@ mod tests {
     use crate::tls::pki::test_support::*;
     use crate::tls::pki::{
         CrlStore, RootCertStore,
-        search::{CheckTime, Verifier},
-        verify::{ChainPurpose, leaf_issuer},
+        search::{ChainPurpose, CheckTime, Verifier},
+        verify::leaf_issuer,
         verify_hostname,
     };
     use crate::tls::pki::{identity::dns_name_matches, is_self_signed};
@@ -668,27 +661,54 @@ mod tests {
     #[test]
     fn dns_in_subtree_label_alignment() {
         // base "example.com" matches exactly + any label-aligned subdomain.
-        assert!(super::dns_in_subtree("example.com", "example.com"));
-        assert!(super::dns_in_subtree("foo.example.com", "example.com"));
-        assert!(super::dns_in_subtree("a.b.example.com", "example.com"));
+        assert!(super::dns_in_subtree("example.com", &"example.com".into()));
+        assert!(super::dns_in_subtree(
+            "foo.example.com",
+            &"example.com".into()
+        ));
+        assert!(super::dns_in_subtree(
+            "a.b.example.com",
+            &"example.com".into()
+        ));
         // ...but NOT a name with the same suffix at a different label boundary.
-        assert!(!super::dns_in_subtree("notexample.com", "example.com"));
+        assert!(!super::dns_in_subtree(
+            "notexample.com",
+            &"example.com".into()
+        ));
         // base ".example.com" matches strict subdomains only.
-        assert!(super::dns_in_subtree("foo.example.com", ".example.com"));
-        assert!(!super::dns_in_subtree("example.com", ".example.com"));
+        assert!(super::dns_in_subtree(
+            "foo.example.com",
+            &".example.com".into()
+        ));
+        assert!(!super::dns_in_subtree(
+            "example.com",
+            &".example.com".into()
+        ));
         // Case-insensitive.
-        assert!(super::dns_in_subtree("FOO.Example.Com", "example.com"));
+        assert!(super::dns_in_subtree(
+            "FOO.Example.Com",
+            &"example.com".into()
+        ));
         // A single trailing dot (the explicit-FQDN form) is normalized away on
         // both sides: it must not let a name escape a subtree.
-        assert!(super::dns_in_subtree("example.com.", "example.com"));
-        assert!(super::dns_in_subtree("foo.example.com.", "example.com"));
-        assert!(super::dns_in_subtree("example.com", "example.com."));
-        assert!(super::dns_in_subtree("foo.example.com.", ".example.com"));
-        assert!(!super::dns_in_subtree("notexample.com.", "example.com"));
+        assert!(super::dns_in_subtree("example.com.", &"example.com".into()));
+        assert!(super::dns_in_subtree(
+            "foo.example.com.",
+            &"example.com".into()
+        ));
+        assert!(super::dns_in_subtree("example.com", &"example.com.".into()));
+        assert!(super::dns_in_subtree(
+            "foo.example.com.",
+            &".example.com".into()
+        ));
+        assert!(!super::dns_in_subtree(
+            "notexample.com.",
+            &"example.com".into()
+        ));
         // RFC 5280 §4.2.1.10: an empty base is a left-extension of every DNS
         // name, so it matches everything (the CA/B "no DNS names" form).
-        assert!(super::dns_in_subtree("anything.example", ""));
-        assert!(super::dns_in_subtree("example.com", ""));
+        assert!(super::dns_in_subtree("anything.example", &"".into()));
+        assert!(super::dns_in_subtree("example.com", &"".into()));
     }
 
     /// Regression: a SAN dNSName with a trailing dot used to slip past an
@@ -777,13 +797,21 @@ mod tests {
     #[test]
     fn ip_in_subtree_cidr() {
         // 10.0.0.0/8 matches 10.x.y.z, not 11.x.y.z.
-        let addr = [10u8, 0, 0, 0];
-        let mask = [0xffu8, 0, 0, 0];
-        assert!(super::ip_in_subtree(&[10, 1, 2, 3], &addr, &mask));
-        assert!(super::ip_in_subtree(&[10, 0, 0, 0], &addr, &mask));
-        assert!(!super::ip_in_subtree(&[11, 0, 0, 1], &addr, &mask));
+        let network = IpSubtree::V4 {
+            address: [10, 0, 0, 0],
+            mask: [255, 0, 0, 0],
+        };
+        assert!(super::ip_in_subtree(&SanIp::V4([10, 1, 2, 3]), &network));
+        assert!(super::ip_in_subtree(&SanIp::V4([10, 0, 0, 0]), &network));
+        assert!(!super::ip_in_subtree(&SanIp::V4([11, 0, 0, 1]), &network));
         // v4 host against a v6 constraint never matches.
-        assert!(!super::ip_in_subtree(&[10, 0, 0, 1], &[0; 16], &[0; 16]));
+        assert!(!super::ip_in_subtree(
+            &SanIp::V4([10, 0, 0, 1]),
+            &IpSubtree::V6 {
+                address: [0; 16],
+                mask: [0; 16]
+            }
+        ));
     }
 
     /// Builds a 2-CA chain (root → intermediate → leaf) with the intermediate
@@ -1607,9 +1635,13 @@ mod tests {
         };
         let (root, _, _) =
             build_anchor_nc_chain(Some(unknown), "int.good.example", "host.good.example");
+        let err = store.add_der(root.to_der().to_vec()).unwrap_err();
         assert_eq!(
-            store.add_der(root.to_der().to_vec()),
-            Err(crate::tls::StoreError::UnsupportedCritical)
+            alloc::format!("{err:?}"),
+            "UnsupportedCritical(UnsupportedExtension)"
+        );
+        assert!(
+            matches!(err, crate::tls::StoreError::UnsupportedCritical(oid) if oid.arcs() == [1,2,3,4])
         );
         assert!(store.is_empty());
     }
@@ -2845,66 +2877,108 @@ mod tests {
 
     #[test]
     fn host_in_subtree_semantics() {
-        assert!(super::host_in_subtree("example.com", "example.com"));
-        assert!(super::host_in_subtree("EXAMPLE.com", "example.COM"));
-        assert!(!super::host_in_subtree("a.example.com", "example.com"));
-        assert!(!super::host_in_subtree("example.com", ".example.com"));
-        assert!(super::host_in_subtree("a.example.com", ".example.com"));
-        assert!(super::host_in_subtree("a.b.example.com", ".example.com"));
-        assert!(!super::host_in_subtree("notexample.com", ".example.com"));
-        assert!(!super::host_in_subtree("", ".example.com"));
-        assert!(!super::host_in_subtree("example.com", ""));
+        assert!(super::host_in_subtree("example.com", &"example.com".into()));
+        assert!(super::host_in_subtree("EXAMPLE.com", &"example.COM".into()));
+        assert!(!super::host_in_subtree(
+            "a.example.com",
+            &"example.com".into()
+        ));
+        assert!(!super::host_in_subtree(
+            "example.com",
+            &".example.com".into()
+        ));
+        assert!(super::host_in_subtree(
+            "a.example.com",
+            &".example.com".into()
+        ));
+        assert!(super::host_in_subtree(
+            "a.b.example.com",
+            &".example.com".into()
+        ));
+        assert!(!super::host_in_subtree(
+            "notexample.com",
+            &".example.com".into()
+        ));
+        assert!(!super::host_in_subtree("", &".example.com".into()));
+        assert!(!super::host_in_subtree("example.com", &"".into()));
         // A single trailing dot on either side is the same host.
-        assert!(super::host_in_subtree("example.com.", "example.com"));
-        assert!(super::host_in_subtree("example.com", "example.com."));
-        assert!(super::host_in_subtree("a.example.com.", ".example.com"));
-        assert!(!super::host_in_subtree("example.com.", ".example.com"));
+        assert!(super::host_in_subtree(
+            "example.com.",
+            &"example.com".into()
+        ));
+        assert!(super::host_in_subtree(
+            "example.com",
+            &"example.com.".into()
+        ));
+        assert!(super::host_in_subtree(
+            "a.example.com.",
+            &".example.com".into()
+        ));
+        assert!(!super::host_in_subtree(
+            "example.com.",
+            &".example.com".into()
+        ));
     }
 
     #[test]
     fn email_in_subtree_semantics() {
-        assert!(super::email_in_subtree("a@example.com", "example.com"));
-        assert!(super::email_in_subtree("a@x.example.com", ".example.com"));
-        assert!(super::email_in_subtree("a@example.com", "a@EXAMPLE.com"));
-        assert!(!super::email_in_subtree("A@example.com", "a@example.com"));
-        assert!(!super::email_in_subtree("b@example.com", "a@example.com"));
-        assert!(!super::email_in_subtree("a", "example.com"));
-        assert!(!super::email_in_subtree("a", "a@example.com"));
+        assert!(super::email_in_subtree(
+            "a@example.com",
+            &"example.com".into()
+        ));
+        assert!(super::email_in_subtree(
+            "a@x.example.com",
+            &".example.com".into()
+        ));
+        assert!(super::email_in_subtree(
+            "a@example.com",
+            &"a@EXAMPLE.com".into()
+        ));
+        assert!(!super::email_in_subtree(
+            "A@example.com",
+            &"a@example.com".into()
+        ));
+        assert!(!super::email_in_subtree(
+            "b@example.com",
+            &"a@example.com".into()
+        ));
+        assert!(!super::email_in_subtree("a", &"example.com".into()));
+        assert!(!super::email_in_subtree("a", &"a@example.com".into()));
         // The domain part is what follows the LAST '@'.
         assert!(super::email_in_subtree(
             "\"a@b\"@example.com",
-            "example.com"
+            &"example.com".into()
         ));
-        assert!(!super::email_in_subtree("a@b@evil.example", "b"));
+        assert!(!super::email_in_subtree("a@b@evil.example", &"b".into()));
         // A trailing dot on the domain part does not escape a subtree; the
         // local part stays case-sensitive.
         assert!(super::email_in_subtree(
             "a@victim.example.",
-            "victim.example"
+            &"victim.example".into()
         ));
         assert!(super::email_in_subtree(
             "a@x.victim.example.",
-            ".victim.example"
+            &".victim.example".into()
         ));
         assert!(super::email_in_subtree(
             "a@Victim.Example.",
-            "a@victim.example"
+            &"a@victim.example".into()
         ));
         assert!(super::email_in_subtree(
             "a@victim.example",
-            "a@victim.example."
+            &"a@victim.example.".into()
         ));
         assert!(!super::email_in_subtree(
             "A@victim.example.",
-            "a@victim.example"
+            &"a@victim.example".into()
         ));
         assert!(super::uri_in_subtree(
             "https://victim.example./x",
-            "victim.example"
+            &"victim.example".into()
         ));
         assert!(super::uri_in_subtree(
             "https://a.victim.example.:443/",
-            ".victim.example"
+            &".victim.example".into()
         ));
     }
 

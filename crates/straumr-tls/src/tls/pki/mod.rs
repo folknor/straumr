@@ -9,7 +9,7 @@ mod identity;
 mod name_constraints;
 mod policy;
 mod revocation;
-mod search;
+pub(super) mod search;
 mod store;
 #[cfg(test)]
 mod test_support;

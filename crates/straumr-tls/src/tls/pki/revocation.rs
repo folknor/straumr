@@ -17,9 +17,10 @@
 
 use super::crls::{Coverage, CrlStore};
 use super::error::PathError;
+use super::search::CheckTime;
 use super::store::RootCertStore;
 use crate::x509::{
-    AnyPublicKey, ExtendedKeyUsageRole, KeyUsage, VerifiedStaple, ocsp::OcspCheckError, oid,
+    AnyPublicKey, KeyPurpose, KeyUsage, VerifiedStaple, cert::CaRole, ocsp::OcspCheckError,
 };
 
 #[cfg(test)]
@@ -39,13 +40,13 @@ impl OcspResponse {
         &self,
         leaf: &Certificate,
         issuer: &Certificate,
-        now: Option<&Time>,
+        now: &Time,
     ) -> Result<OcspCertStatus, OcspCheckError> {
         let policy = SignaturePolicy::modern();
         self.check_for_cert_with_options(
             leaf,
             issuer,
-            &OcspCheckOptions::new(&policy).with_time(now),
+            &OcspCheckOptions::new(&policy).with_time(Some(now)),
         )
     }
 
@@ -57,14 +58,11 @@ impl OcspResponse {
     ///   that fails and a delegated responder certificate is embedded in
     ///   `BasicOCSPResponse.certs[0]`, verifies that responder cert against
     ///   the issuer, checks it carries the `id-kp-OCSPSigning` EKU
-    ///   (RFC 6960 §4.2.2.2) and - when `now` is `Some` - that the responder
+    ///   (RFC 6960 §4.2.2.2) and that the responder
     ///   cert is still inside its own validity period, then uses the responder
     ///   key to verify the OCSP signature.
     /// - Freshness: requires the matching `SingleResponse` to have
-    ///   `thisUpdate <= now` and (when present) `now < nextUpdate`. When
-    ///   `now` is `None` the freshness check is skipped - the TLS layer
-    ///   passes `None` only under `verify_certificates = false`, where the
-    ///   peer's certificates are not validated either.
+    ///   `thisUpdate <= now` and (when present) `now < nextUpdate`.
     /// - Match: see [`find_response_for`](Self::find_response_for).
     ///
     /// [`OcspCheckError`] distinguishes signature and authorization
@@ -105,7 +103,7 @@ impl OcspResponse {
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
         let policy = opts.policy;
-        let now = opts.now;
+        let now = opts.now.ok_or(OcspCheckError::InvalidTime)?;
         // 1. Signature. Try the issuer key first; fall back to a delegated
         //    responder cert if present. Both the BasicOCSPResponse signature
         //    and the responder cert's signature are gated by `policy`.
@@ -117,20 +115,17 @@ impl OcspResponse {
             let der = self.responder_der()?.ok_or(direct)?;
             let (responder, responder_key) = Certificate::decode_checked(der.to_vec())?;
             // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
-            use crate::x509::KeyUsageBit as Ku;
+            let role = CaRole::OcspResponder;
             if responder.issuer_der()? != issuer_name_der {
                 return Err(OcspCheckError::ResponderIssuer);
             }
             let usage = responder.key_usage()?;
-            if !(usage.permits(Ku::DigitalSignature) || usage.permits(Ku::NonRepudiation)) {
+            if !role.permits_usage(usage) {
                 return Err(OcspCheckError::ResponderKeyUsage);
             }
             // A delegated responder may sign status responses. Its
             // basicConstraints and keyUsage must permit the responder role.
-            if !responder
-                .ca_status()?
-                .permits(usage, crate::x509::cert::CaRole::OcspResponder)
-            {
+            if !responder.ca_status()?.permits(usage, role) {
                 return Err(OcspCheckError::ResponderCa);
             }
             // The responder cert chains back to the issuer (single hop -
@@ -146,24 +141,19 @@ impl OcspResponse {
             )?;
             // ...with id-kp-OCSPSigning in its EKU.
             let ekus = responder.extended_key_usages()?;
-            if !ekus.permits(oid::ID_KP_OCSP_SIGNING, ExtendedKeyUsageRole::OcspResponder) {
+            if !role.permits_eku(&ekus, &KeyPurpose::OCSP_SIGNING) {
                 return Err(OcspCheckError::ResponderPurpose);
             }
             // Responders are end entities. Their role has no processing
             // for name constraints or certificate policy extensions.
-            crate::x509::CertProfile::OcspResponder
-                .check_critical_extensions(&responder)
-                .map_err(|_| OcspCheckError::ResponderCriticalExtension)?;
-            // ...and (when a clock is supplied) still inside its own
-            // notBefore/notAfter window. Without this, the private key of an
-            // expired-but-once-valid OCSPSigning cert could forge a "good"
-            // status indefinitely: expiry is precisely what should retire that
-            // key. The `now` is None only under `verify_certificates = false`,
-            // where the peer chain isn't validated either - so mirror the
-            // freshness gate below and skip the check in that mode.
-            if let Some(now) = now
-                && !responder.validity()?.accepts(now)
-            {
+            role.check_critical_extensions(&responder)
+                .map_err(|err| match err {
+                    crate::x509::CriticalError::Invalid(e) => OcspCheckError::X509(e),
+                    crate::x509::CriticalError::Unsupported(oid) => {
+                        OcspCheckError::ResponderCriticalExtension(oid)
+                    }
+                })?;
+            if !responder.validity()?.accepts(now) {
                 return Err(OcspCheckError::ResponderValidity);
             }
             self.verify_signature_with_policy(&responder_key, policy)?;
@@ -172,7 +162,7 @@ impl OcspResponse {
             OcspSigner::Issuer
         };
 
-        let status = self.checked_status(leaf, issuer_name_der, issuer_spki_der, opts)?;
+        let status = self.checked_status(leaf, issuer_name_der, issuer_spki_der, opts, now)?;
         Ok(VerifiedStaple {
             status,
             signer,
@@ -201,7 +191,7 @@ impl OcspResponse {
         &self,
         leaf: &Certificate,
         issuer: &Certificate,
-        now: Option<&Time>,
+        now: &Time,
         expected_nonce: &[u8],
     ) -> Result<OcspCertStatus, OcspCheckError> {
         let policy = SignaturePolicy::modern();
@@ -209,7 +199,7 @@ impl OcspResponse {
             leaf,
             issuer,
             &OcspCheckOptions::new(&policy)
-                .with_time(now)
+                .with_time(Some(now))
                 .with_nonce(expected_nonce),
         )
     }
@@ -223,23 +213,20 @@ fn check_stapled_ocsp(
     leaf: &Certificate,
     ocsp_der: &[u8],
     policy: &SignaturePolicy,
-    now: Option<&Time>,
+    now: &Time,
 ) -> Result<(), Error> {
-    use super::{
-        search::{CheckTime, Verifier},
-        verify::ChainPurpose,
-    };
+    use super::search::{ChainPurpose, CheckTime, Verifier};
     let crls = CrlStore::new();
     let issuer = Verifier::new(
         store,
         &crls,
-        CheckTime::At(now.ok_or(Error::NoVerificationTime)?),
+        CheckTime::At(now),
         policy,
         ChainPurpose::Server,
     )
     .verify(chain)?
     .leaf_issuer;
-    check_stapled_ocsp_for_issuer(store, &crls, &issuer, leaf, ocsp_der, policy, now)
+    check_stapled_ocsp_for_issuer(store, &crls, &issuer, leaf, ocsp_der, policy, Some(now))
 }
 
 /// Bind the staple to the path selected with the caller's CRLs.
@@ -267,6 +254,7 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
     policy: &SignaturePolicy,
     now: Option<&Time>,
 ) -> Result<(), Error> {
+    let now = now.ok_or(Error::NoVerificationTime)?;
     let invalid = |_| Error::OcspResponseInvalid;
     let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(invalid)?;
     let verified = resp
@@ -274,7 +262,7 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
             leaf,
             &issuer.identity.name_der,
             &issuer.identity.spki_der,
-            &OcspCheckOptions::new(policy).with_time(now),
+            &OcspCheckOptions::new(policy).with_time(Some(now)),
         )
         .map_err(|_| Error::OcspResponseInvalid)?;
     if let OcspSigner::Delegated(responder) = verified.signer {
@@ -289,7 +277,7 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
                 &verified.issuer_key,
                 issuer.identity.key_usage,
                 crls,
-                now,
+                CheckTime::At(now),
                 policy,
                 &mut issuer.signatures.clone(),
             )
@@ -324,7 +312,7 @@ pub(super) fn check_revocation(
     issuer_key: &AnyPublicKey,
     issuer_key_usage: KeyUsage,
     crls: &CrlStore,
-    now: Option<&Time>,
+    now: CheckTime<'_>,
     policy: &SignaturePolicy,
     work: &mut super::search::SignatureWork,
 ) -> Result<(), PathError> {
@@ -352,7 +340,7 @@ pub(super) fn check_revocation(
             report!(Event::TlsCrlSkipped(CrlRejection::MissingOrInvalidNumber));
             continue;
         }
-        if let Some(n) = now {
+        if let Some(n) = now.instant() {
             let this_update = crl
                 .this_update()
                 .map_err(|_| PathError::RevocationUndetermined)?;
@@ -390,9 +378,9 @@ mod ocsp_tests {
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::CrlStore;
     use crate::tls::pki::{
-        search::{CheckTime, Verifier},
+        search::{ChainPurpose, CheckTime, Verifier},
         test_support::{boxed, validity},
-        verify::{ChainPurpose, IssuerIdentity},
+        verify::IssuerIdentity,
     };
     use crate::x509::{
         AnyPublicKey, CertSigner, DistinguishedName, OcspResponseBuilder, extension,
@@ -518,14 +506,14 @@ mod ocsp_tests {
         .unwrap();
 
         let staple = good_staple(&p.leaf, &p.bogus, &CertSigner::Rsa(&p.bogus_key));
-        let r = check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, Some(&now()));
+        let r = check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, &now());
         assert_eq!(r, Err(Error::OcspResponseInvalid));
 
         // Same forged issuer, but a `revoked` row from the real CA is what
         // the attacker is hiding: the genuine staple is still honoured when
         // presented.
         let staple = revoked_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
-        let r = check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, Some(&now()));
+        let r = check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, &now());
         assert_eq!(r, Err(Error::CertificateRevoked));
     }
 
@@ -539,19 +527,12 @@ mod ocsp_tests {
         let policy = SignaturePolicy::modern();
         let staple = good_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
         for chain in [vec![der(&p.leaf), der(&p.root)], vec![der(&p.leaf)]] {
-            check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, Some(&now())).unwrap();
+            check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, &now()).unwrap();
         }
         // ...and a `revoked` root-signed staple is honoured on the
         // single-cert chain too.
         let staple = revoked_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
-        let r = check_stapled_ocsp(
-            &p.store,
-            &[der(&p.leaf)],
-            &p.leaf,
-            &staple,
-            &policy,
-            Some(&now()),
-        );
+        let r = check_stapled_ocsp(&p.store, &[der(&p.leaf)], &p.leaf, &staple, &policy, &now());
         assert_eq!(r, Err(Error::CertificateRevoked));
     }
 
@@ -610,10 +591,10 @@ mod ocsp_tests {
         );
 
         let staple = good_staple(&leaf, &intermediate, &CertSigner::Rsa(&int_key));
-        check_stapled_ocsp(&p.store, &chain, &leaf, &staple, &policy, Some(&now())).unwrap();
+        check_stapled_ocsp(&p.store, &chain, &leaf, &staple, &policy, &now()).unwrap();
 
         let staple = good_staple(&leaf, &p.root, &CertSigner::Rsa(&p.root_key));
-        let r = check_stapled_ocsp(&p.store, &chain, &leaf, &staple, &policy, Some(&now()));
+        let r = check_stapled_ocsp(&p.store, &chain, &leaf, &staple, &policy, &now());
         assert_eq!(r, Err(Error::OcspResponseInvalid));
     }
 
@@ -661,7 +642,7 @@ mod ocsp_tests {
         let direct = staple(&CertSigner::Rsa(&p.root_key));
         let chain = vec![der(&p.leaf)];
         let run = |store: &RootCertStore, ocsp: &[u8]| {
-            check_stapled_ocsp(store, &chain, &p.leaf, ocsp, &policy, Some(&now()))
+            check_stapled_ocsp(store, &chain, &p.leaf, ocsp, &policy, &now())
         };
         run(&p.store, &delegated).unwrap();
         run(&p.store, &direct).unwrap();
@@ -892,11 +873,8 @@ mod ocsp_tests {
 mod tests {
     use super::*;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
+    use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
     use crate::tls::pki::test_support::*;
-    use crate::tls::pki::{
-        search::{CheckTime, Verifier},
-        verify::ChainPurpose,
-    };
     use crate::x509::oid;
     use crate::x509::{Certificate, DistinguishedName, Time};
     /// A CRL signed by the CA that revokes the leaf serial → chain
@@ -1479,7 +1457,7 @@ mod tests {
         let algid_sha1 = algorithm_identifier(oid::SHA1_WITH_RSA, true);
         // Revoked-certificates SEQUENCE: one entry { serial=99, revoked_at }.
         let serial = crate::der::encode_integer(&[99]);
-        let revoked_at = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice();
+        let revoked_at = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap();
         let entry = encode_sequence(&[serial, revoked_at].concat());
         // Build the TBS body manually so we can splice in a revoked entry
         // (the in-tree `CrlBuilder` always uses the signer's chosen algid,
@@ -1489,7 +1467,7 @@ mod tests {
         body.extend_from_slice(&crate::der::encode_integer(&[1])); // version v2
         body.extend_from_slice(&algid_sha1);
         body.extend_from_slice(&ca_name.to_der());
-        body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice());
+        body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
         body.extend_from_slice(&encode_sequence(&entry));
         // crlExtensions [0] { cRLNumber 1 }.
         body.extend_from_slice(&[

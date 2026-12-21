@@ -38,12 +38,12 @@ pub(crate) enum Limit {
     Comparisons,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PathError {
     Malformed,
     InvalidSerial,
     DisallowedKey,
-    UnsupportedCritical,
+    UnsupportedCritical(crate::x509::UnsupportedExtension),
     RejectedIssuer,
     NotCa,
     KeyUsage(KeyUsageBit),
@@ -69,7 +69,7 @@ pub(crate) enum PathError {
 impl PathError {
     /// Failed issuer matches are less informative than a verified self
     /// signature. Neither can displace an actual path constraint failure.
-    fn severity(self) -> u8 {
+    fn severity(&self) -> u8 {
         match self {
             Self::UnknownIssuer => 0,
             Self::InvalidSignature | Self::ExactAnchorRequired | Self::RejectedIssuer => 1,
@@ -87,16 +87,16 @@ impl PathError {
         }
     }
 
-    pub(super) fn diagnostic(self) -> CertificateRejection {
+    pub(super) fn diagnostic(&self) -> CertificateRejection {
         use CertificateRejection as Cause;
         match self {
             Self::Malformed => Cause::Malformed,
             Self::InvalidSerial => Cause::InvalidSerial,
             Self::DisallowedKey => Cause::DisallowedKey,
-            Self::UnsupportedCritical => Cause::UnsupportedCritical,
+            Self::UnsupportedCritical(_) => Cause::UnsupportedCritical,
             Self::RejectedIssuer => Cause::RejectedIssuer,
             Self::NotCa => Cause::NotCa,
-            Self::KeyUsage(bit) => Cause::KeyUsage(bit as u8),
+            Self::KeyUsage(bit) => Cause::KeyUsage(*bit as u8),
             Self::Purpose => Cause::Purpose,
             Self::CaExtensionOnLeaf => Cause::CaExtensionOnLeaf,
             Self::ExactAnchorRequired => Cause::ExactAnchorRequired,
@@ -160,11 +160,11 @@ impl From<PathError> for Error {
 }
 
 /// A refused trust anchor or CRL. The store is unchanged on failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoreError {
     Certificate(crate::x509::Error),
-    UnsupportedCritical,
+    UnsupportedCritical(crate::x509::UnsupportedExtension),
     Crl(crate::x509::Error),
     CrlAlgorithm(crate::x509::Error),
     CrlIssuer(crate::x509::Error),
@@ -175,7 +175,9 @@ impl core::fmt::Display for StoreError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Certificate(e) => write!(f, "invalid trust anchor ({e})"),
-            Self::UnsupportedCritical => f.write_str("unsupported critical trust anchor extension"),
+            Self::UnsupportedCritical(_) => {
+                f.write_str("unsupported critical trust anchor extension")
+            }
             Self::Crl(e) => write!(f, "invalid CRL ({e})"),
             Self::CrlAlgorithm(e) => write!(f, "invalid CRL signature algorithm ({e})"),
             Self::CrlIssuer(e) => write!(f, "invalid CRL issuer ({e})"),
@@ -192,7 +194,7 @@ impl core::error::Error for StoreError {
             | Self::CrlAlgorithm(e)
             | Self::CrlIssuer(e)
             | Self::CrlEntries(e) => Some(e),
-            Self::UnsupportedCritical => None,
+            Self::UnsupportedCritical(_) => None,
         }
     }
 }
@@ -215,10 +217,10 @@ mod tests {
         ]
         .windows(2)
         {
-            let mut forward = pair[0];
-            forward.remember(pair[1]);
-            let mut reverse = pair[1];
-            reverse.remember(pair[0]);
+            let mut forward = pair[0].clone();
+            forward.remember(pair[1].clone());
+            let mut reverse = pair[1].clone();
+            reverse.remember(pair[0].clone());
             assert_eq!(forward, pair[1]);
             assert_eq!(reverse, pair[1]);
         }

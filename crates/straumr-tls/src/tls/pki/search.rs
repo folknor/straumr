@@ -9,12 +9,12 @@ use super::{
     CrlStore, RootCertStore, name_constraints::check_names, revocation::check_revocation,
     store::TrustAnchor,
 };
+pub(in crate::tls) use crate::x509::cert::ChainPurpose;
 use crate::{
     signature_registry::SignaturePolicy,
     tls::Error,
     x509::{
-        AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsageRole, KeyUsage, KeyUsageBit,
-        NameConstraints, Time,
+        AnyPublicKey, CaStatus, Certificate, KeyUsage, KeyUsageBit, NameConstraints, Time,
         cert::{CaRole, anchor_allows_path},
         limits::{VERIFY_LIMITS, VerifyLimits},
     },
@@ -38,14 +38,14 @@ struct Candidate {
 
 /// Only isolated path tests can waive validity and CRL currency checks.
 #[derive(Clone, Copy)]
-pub(super) enum CheckTime<'a> {
+pub(in crate::tls) enum CheckTime<'a> {
     At(&'a Time),
     #[cfg(test)]
     Skip,
 }
 
 impl<'a> CheckTime<'a> {
-    fn instant(self) -> Option<&'a Time> {
+    pub(super) fn instant(self) -> Option<&'a Time> {
         match self {
             Self::At(time) => Some(time),
             #[cfg(test)]
@@ -54,7 +54,7 @@ impl<'a> CheckTime<'a> {
     }
 }
 
-pub(super) struct Verifier<'a> {
+pub(in crate::tls) struct Verifier<'a> {
     roots: &'a RootCertStore,
     crls: &'a CrlStore,
     time: CheckTime<'a>,
@@ -65,7 +65,7 @@ pub(super) struct Verifier<'a> {
 }
 
 impl<'a> Verifier<'a> {
-    pub(super) fn new(
+    pub(in crate::tls) fn new(
         roots: &'a RootCertStore,
         crls: &'a CrlStore,
         time: CheckTime<'a>,
@@ -131,11 +131,11 @@ impl Work {
             .iter()
             .find(|(i, k, _)| *i == child && *k == digest)
         {
-            return *verdict;
+            return verdict.clone();
         }
         self.signatures.charge()?;
         let verdict = verify_cert_against_issuer(cert, key, policy);
-        self.edges.push((child, digest, verdict));
+        self.edges.push((child, digest, verdict.clone()));
         verdict
     }
 }
@@ -204,17 +204,14 @@ impl<'a> PathState<'a> {
             )?,
             purpose: search.purpose,
         };
-        state.constrain(&anchor.constraints)?;
+        state.constrain(&anchor.constraints, CaRole::Anchor)?;
         Ok(state)
     }
 
     /// For one fixed purpose, intersecting EKUs is a rejection as soon
     /// as any issuer excludes that purpose.
-    fn constrain(&mut self, ca: &'a CaConstraints) -> Result<(), PathError> {
-        if !ca
-            .eku
-            .permits(self.purpose.required_eku(), ExtendedKeyUsageRole::Ca)
-        {
+    fn constrain(&mut self, ca: &'a CaConstraints, role: CaRole) -> Result<(), PathError> {
+        if !role.permits_eku(&ca.eku, &self.purpose.required_eku()) {
             return Err(PathError::Purpose);
         }
         if let CaStatus::Ca {
@@ -235,7 +232,7 @@ impl<'a> PathState<'a> {
             next.remaining = next.remaining.checked_sub(1).ok_or(PathError::PathLen)?;
             check_names(&child.cert, &self.names, false, work)?;
         }
-        next.constrain(&child.constraints)?;
+        next.constrain(&child.constraints, CaRole::Intermediate)?;
         next.policies
             .intermediate(&child.policies, child.self_issued)?;
         next.path.push(child.index);
@@ -284,9 +281,16 @@ impl Verifier<'_> {
         self.policy
             .admit_key(&key)
             .map_err(|_| PathError::DisallowedKey)?;
-        crate::x509::CertProfile::TlsPath
-            .check_critical_extensions(&cert)
-            .map_err(|_| PathError::UnsupportedCritical)?;
+        let role = if index == 0 {
+            CaRole::Leaf
+        } else {
+            CaRole::Intermediate
+        };
+        role.check_critical_extensions(&cert)
+            .map_err(|err| match err {
+                crate::x509::CriticalError::Invalid(e) => PathError::from(e),
+                crate::x509::CriticalError::Unsupported(oid) => PathError::UnsupportedCritical(oid),
+            })?;
         if let Some(now) = self.time.instant()
             && !cert.validity()?.accepts(now)
         {
@@ -500,7 +504,7 @@ impl Verifier<'_> {
             key,
             usage,
             self.crls,
-            self.time.instant(),
+            self.time,
             self.policy,
             &mut work.signatures,
         )
@@ -577,6 +581,39 @@ mod tests {
     use straumr_diagnostics::CertificateRejection;
 
     #[test]
+    fn critical_extension_is_local_to_the_refusal() {
+        use crate::x509::{CertSigner, Extension};
+        let key = rsa_test_key_a().to_boxed();
+        let cert = Certificate::self_signed_with_extensions(
+            &CertSigner::Rsa(&key),
+            &DistinguishedName::common_name("unsupported"),
+            &validity(),
+            1,
+            &[Extension {
+                oid: alloc::vec![1, 2, 3, 4],
+                critical: true,
+                value: alloc::vec![5, 0],
+            }],
+        )
+        .unwrap();
+        let refusal = Verifier::new(
+            &RootCertStore::new(),
+            &CrlStore::new(),
+            CheckTime::Skip,
+            &SignaturePolicy::modern(),
+            ChainPurpose::Client,
+        )
+        .build_path(&[cert.to_der().to_vec()])
+        .unwrap_err();
+        assert!(matches!(&refusal, PathError::UnsupportedCritical(oid) if oid.arcs() == [1,2,3,4]));
+        assert_eq!(
+            refusal.diagnostic(),
+            CertificateRejection::UnsupportedCritical
+        );
+        assert_eq!(Error::from(refusal), Error::BadCertificate);
+    }
+
+    #[test]
     fn signature_cache_preserves_refusal_and_budget() {
         let cert = Certificate::self_signed(
             &rsa_test_key_a(),
@@ -586,7 +623,9 @@ mod tests {
             false,
         )
         .unwrap();
-        let key = cert_key(&cert, &SignaturePolicy::modern()).unwrap();
+        let key = SignaturePolicy::modern()
+            .key_from_spki(cert.spki_der().unwrap())
+            .unwrap();
         let policy = SignaturePolicy::empty();
         let mut work = Work::new();
         for _ in 0..2 {

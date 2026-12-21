@@ -3,13 +3,15 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{
-    CaStatus, Certificate, MAX_CERT_EXTENSIONS, has_empty_dns_label, looks_like_ip_literal,
-};
+use super::{CaStatus, Certificate, MAX_CERT_EXTENSIONS};
 use crate::der::{Reader, parse_oid, pem_decode, pem_encode, tag};
+use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{ExtendedKeyUsage, Extension, KeyUsage, KeyUsageBits};
 use crate::x509::name_constraints::{directory_name_tlv, ia5_name, parse_name_constraints};
-use crate::x509::{DistinguishedName, Error, NameConstraints, Validity, oid};
+use crate::x509::{
+    DistinguishedName, Error, KeyPurpose, NameConstraints, PolicyOid, Validity, oid,
+};
+use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 
 const PEM_LABEL: &str = "CERTIFICATE";
 
@@ -74,11 +76,12 @@ impl Certificate {
         }
         for (tag, value) in cert.subject_alt_name_entries()? {
             match tag {
-                0x81 | 0x82 | 0x86 | 0x87 | 0xa4 => (),
-                0x88 if !san_critical => {
+                Form::Email | Form::Dns | Form::Uri | Form::Ip | Form::Directory => (),
+                Form::RegisteredId if !san_critical => {
                     parse_oid(&value)?;
                 }
-                0xa0 | 0xa3 | 0xa5 if !san_critical && !value.is_empty() => (),
+                Form::Other | Form::X400 | Form::EdiParty if !san_critical && !value.is_empty() => {
+                }
                 _ => return Err(Error::Malformed),
             }
         }
@@ -359,7 +362,7 @@ impl Certificate {
     /// key-size policy. A SHA-1- or MD5-based signature, or an undersized RSA
     /// key, will verify **successfully** here. Callers MUST enforce their own
     /// policy (e.g. `tls::pki::verify` gates each signature through
-    /// `SignaturePolicy::permits` before trusting it). Do not treat a
+    /// `SignaturePolicy::check_chain_signature` before trusting it). Do not treat a
     /// successful return as evidence the algorithm is acceptable.
     pub fn verify_signature_with(&self, issuer: &crate::x509::AnyPublicKey) -> Result<(), Error> {
         self.check_signature_algid_consistent()?;
@@ -389,12 +392,9 @@ impl Certificate {
         policy: &crate::signature_registry::SignaturePolicy,
     ) -> Result<(), Error> {
         let alg = self.signature_algorithm()?;
-        let algo = issuer
-            .signature_algorithm(&alg)
-            .ok_or(Error::Verification)?;
-        if !policy.permits_certificate(algo, issuer) {
-            return Err(Error::Verification);
-        }
+        policy
+            .check_chain_signature(issuer, &alg)
+            .map_err(|_| Error::Verification)?;
         self.verify_signature_with(issuer)
     }
 
@@ -486,7 +486,7 @@ impl Certificate {
         self.walk_extensions(|id, _critical, value| {
             if id == oid::SUBJECT_ALT_NAME {
                 walk_general_names(value, |t, v| {
-                    if t == 0x81 {
+                    if t == Form::Email {
                         out.push(String::from(ia5_san_name(v)?));
                     }
                     Ok(())
@@ -506,7 +506,7 @@ impl Certificate {
         self.walk_extensions(|id, _critical, value| {
             if id == oid::SUBJECT_ALT_NAME {
                 walk_general_names(value, |t, v| {
-                    if t == 0x86 {
+                    if t == Form::Uri {
                         out.push(String::from(ia5_san_name(v)?));
                     }
                     Ok(())
@@ -526,7 +526,7 @@ impl Certificate {
         self.walk_extensions(|id, _critical, value| {
             if id == oid::SUBJECT_ALT_NAME {
                 walk_general_names(value, |t, v| {
-                    if t == 0xA4 {
+                    if t == Form::Directory {
                         out.push(directory_name_tlv(v)?.to_vec());
                     }
                     Ok(())
@@ -537,22 +537,13 @@ impl Certificate {
         Ok(out)
     }
 
-    /// Bitmask of the `GeneralName` CHOICE alternatives present in the
-    /// `subjectAltName` extension: bit `n` is set when at least one `[n]`
-    /// entry exists (`otherName` is bit 0, `rfc822Name` bit 1, ... ,
-    /// `registeredID` bit 8). Zero when there is no such extension. Used by
-    /// the chain validator to tell whether a name-constraint form it cannot
-    /// evaluate would actually apply to this certificate.
-    // Consumed only by the `tls`-gated path validator (`tls::pki`).
-    pub(crate) fn subject_alt_name_forms(&self) -> Result<u16, Error> {
-        let mut forms = 0u16;
-        self.walk_extensions(|id, _critical, value| {
+    /// Forms present in the subjectAltName extension.
+    pub(crate) fn subject_alt_name_forms(&self) -> Result<GeneralNameForms, Error> {
+        let mut forms = GeneralNameForms::default();
+        self.walk_extensions(|id, _, value| {
             if id == oid::SUBJECT_ALT_NAME {
-                walk_general_names(value, |t, _| {
-                    let choice = t & 0x1f;
-                    if choice <= 8 {
-                        forms |= 1 << choice;
-                    }
+                walk_general_names(value, |form, _| {
+                    forms.insert(form);
                     Ok(())
                 })?;
             }
@@ -561,16 +552,13 @@ impl Certificate {
         Ok(forms)
     }
 
-    /// Every `GeneralName` of the `subjectAltName` extension as a raw
-    /// `(tag, content)` pair, in wire order; empty when there is no such
-    /// extension. Used by the chain validator to compare the name set of a
-    /// re-issued pinned certificate against the pinned anchor's byte-for-byte.
-    pub(crate) fn subject_alt_name_entries(&self) -> Result<Vec<(u8, Vec<u8>)>, Error> {
+    /// All GeneralNames in wire order, retaining raw content octets.
+    pub(crate) fn subject_alt_name_entries(&self) -> Result<Vec<(Form, Vec<u8>)>, Error> {
         let mut out = Vec::new();
-        self.walk_extensions(|id, _critical, value| {
+        self.walk_extensions(|id, _, value| {
             if id == oid::SUBJECT_ALT_NAME {
-                walk_general_names(value, |t, v| {
-                    out.push((t, v.to_vec()));
+                walk_general_names(value, |form, v| {
+                    out.push((form, v.to_vec()));
                     Ok(())
                 })?;
             }
@@ -657,21 +645,20 @@ impl Certificate {
     }
 
     /// Returns the `policyIdentifier` OIDs from the `certificatePolicies`
-    /// extension (RFC 5280 §4.2.1.4), in order, or an empty list if the
+    /// extension (RFC 5280 §4.2.1.4), in order, or `None` if the
     /// certificate has no such extension. `anyPolicy` (2.5.29.32.0) is
     /// surfaced like any other OID - the policy-tree validator interprets it.
     ///
     /// Policy qualifiers are parsed-past but not returned (only the leading
     /// `policyIdentifier` of each `PolicyInformation` is needed for path
-    /// validation). The second flag of the tuple reports whether the
-    /// extension was marked critical.
+    /// validation).
     ///
     /// At most 256 `PolicyInformation` entries are accepted; a longer list is
     /// rejected as malformed (it bounds RFC 5280 §6.1 policy-tree fan-out).
     #[allow(clippy::type_complexity)]
-    pub fn certificate_policies(&self) -> Result<Option<(Vec<Vec<u64>>, bool)>, Error> {
-        let mut out: Option<(Vec<Vec<u64>>, bool)> = None;
-        self.walk_extensions(|id, critical, value| {
+    pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
+        let mut out: Option<Vec<PolicyOid>> = None;
+        self.walk_extensions(|id, _, value| {
             if id == oid::CERTIFICATE_POLICIES {
                 let mut oids = Vec::new();
                 let mut r = Reader::new(value);
@@ -685,15 +672,12 @@ impl Certificate {
                 //   policyQualifiers SEQUENCE OF .. OPTIONAL }
                 while !seq.is_empty() {
                     let mut pi = seq.read_sequence()?;
-                    let pid = parse_oid(pi.read_oid()?)?;
+                    let pid = PolicyOid::from(parse_oid(pi.read_oid()?)?);
                     // RFC 5280 §4.2.1.4: at most one PolicyInformation per
                     // policyIdentifier. A duplicate is a parser-confusion
                     // vector (two validators disagreeing on which entry wins),
                     // so reject it.
-                    if oids
-                        .iter()
-                        .any(|p: &Vec<u64>| p.as_slice() == pid.as_slice())
-                    {
+                    if oids.contains(&pid) {
                         return Err(Error::Malformed);
                     }
                     if oids.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
@@ -717,7 +701,7 @@ impl Certificate {
                     pi.finish()?;
                 }
                 r.finish()?;
-                out = Some((oids, critical));
+                out = Some(oids);
             }
             Ok(())
         })?;
@@ -726,7 +710,7 @@ impl Certificate {
 
     /// Returns the `policyMappings` extension (RFC 5280 §4.2.1.5) as a list of
     /// `(issuerDomainPolicy, subjectDomainPolicy)` OID pairs, or `None` if
-    /// absent. The boolean reports the extension's critical flag.
+    /// absent.
     ///
     /// RFC 5280 §4.2.1.5: a CA MUST NOT map to or from `anyPolicy`; such a
     /// mapping is rejected as malformed.
@@ -734,9 +718,9 @@ impl Certificate {
     /// At most 256 pairs are accepted; a longer list is rejected as
     /// malformed (it bounds RFC 5280 §6.1 policy-tree fan-out).
     #[allow(clippy::type_complexity)]
-    pub fn policy_mappings(&self) -> Result<Option<(Vec<(Vec<u64>, Vec<u64>)>, bool)>, Error> {
-        let mut out: Option<(Vec<(Vec<u64>, Vec<u64>)>, bool)> = None;
-        self.walk_extensions(|id, critical, value| {
+    pub fn policy_mappings(&self) -> Result<Option<Vec<(PolicyOid, PolicyOid)>>, Error> {
+        let mut out: Option<Vec<(PolicyOid, PolicyOid)>> = None;
+        self.walk_extensions(|id, _, value| {
             if id == oid::POLICY_MAPPINGS {
                 let mut pairs = Vec::new();
                 let mut r = Reader::new(value);
@@ -758,10 +742,10 @@ impl Certificate {
                     if pairs.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
                         return Err(Error::Malformed);
                     }
-                    pairs.push((issuer, subject));
+                    pairs.push((issuer.into(), subject.into()));
                 }
                 r.finish()?;
-                out = Some((pairs, critical));
+                out = Some(pairs);
             }
             Ok(())
         })?;
@@ -770,13 +754,12 @@ impl Certificate {
 
     /// Returns the `policyConstraints` extension (RFC 5280 §4.2.1.11) as
     /// `(requireExplicitPolicy, inhibitPolicyMapping)` skip-counts, each
-    /// `Option<u32>` (`None` when that field is absent). The boolean reports
-    /// the critical flag. Returns `None` for the whole tuple if the
+    /// `Option<u32>` (`None` when that field is absent). Returns `None` for the whole tuple if the
     /// certificate carries no `policyConstraints` extension.
     #[allow(clippy::type_complexity)]
-    pub fn policy_constraints(&self) -> Result<Option<(Option<u32>, Option<u32>, bool)>, Error> {
-        let mut out: Option<(Option<u32>, Option<u32>, bool)> = None;
-        self.walk_extensions(|id, critical, value| {
+    pub fn policy_constraints(&self) -> Result<Option<(Option<u32>, Option<u32>)>, Error> {
+        let mut out: Option<(Option<u32>, Option<u32>)> = None;
+        self.walk_extensions(|id, _, value| {
             if id == oid::POLICY_CONSTRAINTS {
                 let mut r = Reader::new(value);
                 let mut seq = r.read_sequence()?;
@@ -806,7 +789,7 @@ impl Certificate {
                 if require.is_none() && inhibit.is_none() {
                     return Err(Error::Malformed);
                 }
-                out = Some((require, inhibit, critical));
+                out = Some((require, inhibit));
             }
             Ok(())
         })?;
@@ -814,17 +797,16 @@ impl Certificate {
     }
 
     /// Returns the `inhibitAnyPolicy` skip-count (RFC 5280 §4.2.1.14), or
-    /// `None` if the extension is absent. The boolean reports the critical
-    /// flag (the RFC requires this extension to be critical).
-    pub fn inhibit_any_policy(&self) -> Result<Option<(u32, bool)>, Error> {
-        let mut out: Option<(u32, bool)> = None;
-        self.walk_extensions(|id, critical, value| {
+    /// `None` if the extension is absent.
+    pub fn inhibit_any_policy(&self) -> Result<Option<u32>, Error> {
+        let mut out: Option<u32> = None;
+        self.walk_extensions(|id, _, value| {
             if id == oid::INHIBIT_ANY_POLICY {
                 // InhibitAnyPolicy ::= SkipCerts ::= INTEGER (0..MAX).
                 let mut r = Reader::new(value);
                 let n = read_skipcerts(r.read_tlv(tag::INTEGER)?)?;
                 r.finish()?;
-                out = Some((n, critical));
+                out = Some(n);
             }
             Ok(())
         })?;
@@ -934,7 +916,7 @@ impl Certificate {
                 }
                 while !seq.is_empty() {
                     let raw = seq.read_oid()?;
-                    out.push(parse_oid(raw)?);
+                    out.push(KeyPurpose::from(parse_oid(raw)?));
                 }
                 // No trailing bytes after the SEQUENCE inside extnValue.
                 r.finish()?;
@@ -1145,7 +1127,7 @@ impl Certificate {
 /// * have no empty label ([`has_empty_dns_label`]): `a..b`, `.a`, `a..`.
 pub(in crate::x509) fn parse_dns_names(der: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
     walk_general_names(der, |t, value| {
-        if t == 0x82 {
+        if t == Form::Dns {
             let s = ia5_san_name(value)?;
             if looks_like_ip_literal(s) || has_empty_dns_label(s) {
                 return Err(Error::Malformed);
@@ -1157,12 +1139,12 @@ pub(in crate::x509) fn parse_dns_names(der: &[u8], out: &mut Vec<String>) -> Res
 }
 
 /// Walks a `GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName` body
-/// (the value of a `subjectAltName` extension), handing each entry's raw
-/// tag and content octets to `f`. An empty list, or trailing bytes after
+/// (the value of a `subjectAltName` extension), handing each entry's
+/// form and content octets to `f`. An empty list, or trailing bytes after
 /// the SEQUENCE, is `Malformed`.
 fn walk_general_names(
     der: &[u8],
-    mut f: impl FnMut(u8, &[u8]) -> Result<(), Error>,
+    mut f: impl FnMut(Form, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut reader = Reader::new(der);
     let mut seq = reader.read_sequence()?;
@@ -1173,7 +1155,7 @@ fn walk_general_names(
     }
     while !seq.is_empty() {
         let (t, value) = seq.read_any()?;
-        f(t, value)?;
+        f(Form::decode(t)?, value)?;
     }
     // No trailing bytes after the SEQUENCE inside extnValue.
     reader.finish()?;
@@ -1206,15 +1188,8 @@ pub enum SanIp {
 /// as `V6`, with IPv4-mapped-IPv6 (`::ffff:0.0.0.0/96`) rejected as
 /// Malformed.
 fn parse_ip_addresses(der: &[u8], out: &mut Vec<SanIp>) -> Result<(), Error> {
-    let mut reader = Reader::new(der);
-    let mut seq = reader.read_sequence()?;
-    // `GeneralNames ::= SEQUENCE SIZE (1..MAX)` (parity with `parse_dns_names`).
-    if seq.is_empty() {
-        return Err(Error::Malformed);
-    }
-    while !seq.is_empty() {
-        let (t, value) = seq.read_any()?;
-        if t == 0x87 {
+    walk_general_names(der, |t, value| {
+        if t == Form::Ip {
             match value.len() {
                 4 => {
                     let mut v = [0u8; 4];
@@ -1238,11 +1213,8 @@ fn parse_ip_addresses(der: &[u8], out: &mut Vec<SanIp>) -> Result<(), Error> {
                 _ => return Err(Error::Malformed),
             }
         }
-    }
-    // No trailing bytes after the SEQUENCE inside extnValue (parity with
-    // `parse_dns_names`).
-    reader.finish()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Decodes a `SkipCerts ::= INTEGER (0..MAX)` value body (the raw INTEGER
@@ -1298,7 +1270,10 @@ mod tests {
     use crate::x509::Time;
     use crate::x509::cert::{build::rsa_spki, build_tbs_raw};
     use crate::x509::name_constraints::{self, NameSubtrees};
-    use crate::x509::{AnyPrivateKey, AnyPublicKey, GeneralName, algorithm_identifier};
+    use crate::x509::{
+        AnyPrivateKey, AnyPublicKey, DnsSubtree, EmailSubtree, GeneralName, HostSubtree, IpSubtree,
+        algorithm_identifier,
+    };
     use crate::x509::{cert::CaRole, extension};
     use alloc::vec;
 
@@ -1590,7 +1565,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         body.extend_from_slice(&encode_integer(&1u64.to_be_bytes())); // serial
         body.extend_from_slice(&inner_algid);
         body.extend_from_slice(&name.to_der());
-        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&validity().to_der().unwrap());
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         let tbs = encode_sequence(&body);
@@ -1626,7 +1601,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("pss params");
         let spki = rsa_spki(&key.public_key());
-        let tbs = build_tbs_raw(1, &name, &name, &validity(), &spki, inner_algid, &[]);
+        let tbs = build_tbs_raw(1, &name, &name, &validity(), &spki, inner_algid, &[]).unwrap();
         let sig = sign(&tbs);
         Certificate::from_der(encode_sequence(
             &[tbs, outer_algid.to_vec(), encode_bit_string(&sig)].concat(),
@@ -1739,7 +1714,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             // Two-phase issuance: the same identifier, an external PSS
             // signature over the named digest.
             let prepared =
-                Certificate::prepare(alg_id, &ca_name, &leaf_name, &leaf_pub, &validity(), 2, &[]);
+                Certificate::prepare(alg_id, &ca_name, &leaf_name, &leaf_pub, &validity(), 2, &[])
+                    .unwrap();
             let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-external", b"n", &[]);
             let sig = match hash {
                 PssHash::Sha256 => ca_key.sign_pss::<Sha256, _>(prepared.tbs(), &mut rng),
@@ -2066,7 +2042,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let eku = cert.extended_key_usages().unwrap();
         assert_eq!(
             eku,
-            ExtendedKeyUsage::Present(vec![oid::ID_KP_SERVER_AUTH.to_vec()])
+            ExtendedKeyUsage::Present(vec![KeyPurpose::SERVER_AUTH])
         );
         // extensions() lists all three.
         let all = cert.extensions().unwrap();
@@ -2118,7 +2094,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             &validity(),
             7,
             &exts,
-        );
+        )
+        .unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
         let two_phase = prepared.finish(&sig);
 
@@ -2532,7 +2509,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         perm.extend_from_slice(&subtree);
         let body = encode_sequence(&perm);
         let nc = name_constraints::parse_name_constraints(&body).unwrap();
-        assert_eq!(nc.permitted.dns, alloc::vec![String::from("example.com")]);
+        assert_eq!(
+            nc.permitted.dns,
+            alloc::vec![DnsSubtree::Domain("example.com".into())]
+        );
     }
 
     /// Every `SEQUENCE SIZE (1..MAX)` extension body must be rejected when
@@ -2593,7 +2573,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
         body.extend_from_slice(&algid);
         body.extend_from_slice(&name.to_der());
-        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&validity().to_der().unwrap());
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         // Bypass the legitimate v3-only builder: encode the `[3] extensions`
@@ -2660,7 +2640,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
         body.extend_from_slice(&algid);
         body.extend_from_slice(&name.to_der());
-        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&validity().to_der().unwrap());
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         body.extend_from_slice(before);
@@ -2769,7 +2749,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         body.extend_from_slice(&encode_integer(&serial_body));
         body.extend_from_slice(&algid);
         body.extend_from_slice(&name.to_der());
-        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&validity().to_der().unwrap());
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         body.extend_from_slice(&extension::encode_extensions_field(&[
@@ -2801,7 +2781,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         body.extend_from_slice(&encode_integer(&serial_body));
         body.extend_from_slice(&algid);
         body.extend_from_slice(&name.to_der());
-        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&validity().to_der().unwrap());
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         body.extend_from_slice(&extension::encode_extensions_field(&[
@@ -2833,7 +2813,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         body.extend_from_slice(&neg);
         body.extend_from_slice(&algid);
         body.extend_from_slice(&name.to_der());
-        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&validity().to_der().unwrap());
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         body.extend_from_slice(&extension::encode_extensions_field(&[
@@ -2943,8 +2923,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let body = dns_subtree(b"");
         let mut out = NameSubtrees::default();
         name_constraints::parse_subtrees(&body, &mut out).unwrap();
-        assert_eq!(out.dns, alloc::vec![alloc::string::String::new()]);
-        assert_eq!(out.unsupported_forms, 0);
+        assert_eq!(out.dns, alloc::vec![DnsSubtree::Any]);
+        assert_eq!(out.unsupported_forms, GeneralNameForms::default());
     }
 
     #[test]
@@ -2954,7 +2934,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         name_constraints::parse_subtrees(&body, &mut out).unwrap();
         assert_eq!(
             out.dns,
-            alloc::vec![alloc::string::String::from(".example.com")]
+            alloc::vec![DnsSubtree::Subdomains(".example.com".into())]
         );
     }
 
@@ -3003,17 +2983,33 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         .concat();
         let mut out = NameSubtrees::default();
         name_constraints::parse_subtrees(&body, &mut out).unwrap();
-        assert_eq!(out.email, alloc::vec![String::from(".Example.COM")]);
-        assert_eq!(out.dns, alloc::vec![String::from("example.com")]);
+        assert_eq!(
+            out.email,
+            alloc::vec![EmailSubtree::Host(HostSubtree::Subdomains(
+                ".Example.COM".into()
+            ))]
+        );
+        assert_eq!(
+            out.dns,
+            alloc::vec![DnsSubtree::Domain("example.com".into())]
+        );
         assert_eq!(out.directory, alloc::vec![name]);
-        assert_eq!(out.uri, alloc::vec![String::from("host.example")]);
+        assert_eq!(
+            out.uri,
+            alloc::vec![HostSubtree::Exact("host.example".into())]
+        );
         assert_eq!(
             out.ip,
-            alloc::vec![(alloc::vec![10, 0, 0, 0], alloc::vec![255, 0, 0, 0])]
+            alloc::vec![IpSubtree::V4 {
+                address: [10, 0, 0, 0],
+                mask: [255, 0, 0, 0]
+            }]
         );
         assert_eq!(
             out.unsupported_forms,
-            (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8)
+            [Form::Other, Form::X400, Form::EdiParty, Form::RegisteredId]
+                .into_iter()
+                .collect()
         );
         // Through the extension body, into the two lists.
         let nc_body = encode_sequence(
@@ -3026,11 +3022,16 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let nc = name_constraints::parse_name_constraints(&nc_body).unwrap();
         assert_eq!(
             nc.permitted.email,
-            alloc::vec![String::from("corp.example")]
+            alloc::vec![EmailSubtree::Host(HostSubtree::Exact(
+                "corp.example".into()
+            ))]
         );
-        assert_eq!(nc.permitted.unsupported_forms, 0);
-        assert_eq!(nc.excluded.unsupported_forms, 1 << 0);
-        assert_eq!(nc.unsupported_forms(), 1 << 0);
+        assert_eq!(nc.permitted.unsupported_forms, GeneralNameForms::default());
+        assert_eq!(
+            nc.excluded.unsupported_forms,
+            [Form::Other].into_iter().collect()
+        );
+        assert_eq!(nc.unsupported_forms(), [Form::Other].into_iter().collect());
         // An empty directoryName (a prefix of every name) is legal.
         let mut out = NameSubtrees::default();
         name_constraints::parse_subtrees(
@@ -3177,7 +3178,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         );
         assert_eq!(
             cert.subject_alt_name_forms().unwrap(),
-            (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7)
+            [Form::Email, Form::Dns, Form::Directory, Form::Uri, Form::Ip]
+                .into_iter()
+                .collect()
         );
         // No SAN at all: empty everything, zero mask.
         let bare =
@@ -3185,7 +3188,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert!(bare.subject_alt_emails().unwrap().is_empty());
         assert!(bare.subject_alt_uris().unwrap().is_empty());
         assert!(bare.subject_alt_directory_names().unwrap().is_empty());
-        assert_eq!(bare.subject_alt_name_forms().unwrap(), 0);
+        assert_eq!(
+            bare.subject_alt_name_forms().unwrap(),
+            GeneralNameForms::default()
+        );
         // Malformed entries of each form make the accessor fail.
         let raw_san = |entries: &[alloc::vec::Vec<u8>]| Extension {
             oid: oid::SUBJECT_ALT_NAME.to_vec(),
@@ -3205,7 +3211,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // by an entry of a different form.
         let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x81, b"")])]);
         assert!(cert.subject_alt_names().unwrap().is_empty());
-        assert_eq!(cert.subject_alt_name_forms().unwrap(), 1 << 1);
+        assert_eq!(
+            cert.subject_alt_name_forms().unwrap(),
+            [Form::Email].into_iter().collect()
+        );
     }
 
     /// F5: `cA BOOLEAN DEFAULT FALSE` - DER forbids encoding the default,

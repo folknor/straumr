@@ -218,7 +218,7 @@ impl CrlBuilder {
             &self.entries,
             self.crl_number.as_deref(),
             &algid,
-        );
+        )?;
         let sig = signer.sign(&tbs)?;
         Ok(PreparedCrl { tbs, algid }.finish(&sig))
     }
@@ -232,7 +232,7 @@ impl CrlBuilder {
     /// No key material is required here - `sig_alg` must match the algorithm
     /// the external signer will use, since it is written into both the inner
     /// `signature` field and the outer `signatureAlgorithm`.
-    pub fn prepare(self, sig_alg: SignatureAlgId) -> PreparedCrl {
+    pub fn prepare(self, sig_alg: SignatureAlgId) -> Result<PreparedCrl, Error> {
         let algid = sig_alg.algorithm_identifier();
         let tbs = encode_tbs_cert_list(
             &self.issuer_der,
@@ -241,8 +241,8 @@ impl CrlBuilder {
             &self.entries,
             self.crl_number.as_deref(),
             &algid,
-        );
-        PreparedCrl { tbs, algid }
+        )?;
+        Ok(PreparedCrl { tbs, algid })
     }
 }
 
@@ -283,9 +283,9 @@ fn crl_reason_extension(reason: CrlReason) -> Vec<u8> {
 }
 
 /// Encodes one row of `revokedCertificates`.
-fn encode_revoked(entry: &RevokedCertificate) -> Vec<u8> {
+fn encode_revoked(entry: &RevokedCertificate) -> Result<Vec<u8>, Error> {
     let serial = encode_integer(entry.serial.magnitude());
-    let rdate = entry.revocation_date.to_der_choice();
+    let rdate = entry.revocation_date.to_der_choice()?;
     let mut body = Vec::new();
     body.extend_from_slice(&serial);
     body.extend_from_slice(&rdate);
@@ -296,7 +296,7 @@ fn encode_revoked(entry: &RevokedCertificate) -> Vec<u8> {
         let ext = crl_reason_extension(reason);
         body.extend_from_slice(&encode_sequence(&ext));
     }
-    encode_sequence(&body)
+    Ok(encode_sequence(&body))
 }
 
 /// Encodes the non-critical `cRLNumber` top-level extension carrying the
@@ -318,20 +318,20 @@ fn encode_tbs_cert_list(
     entries: &[RevokedCertificate],
     crl_number: Option<&[u8]>,
     algid: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
     // version = v2 (1) - required when extensions or v2 fields are present.
     body.extend_from_slice(&encode_integer(&[1]));
     body.extend_from_slice(algid);
     body.extend_from_slice(issuer_der);
-    body.extend_from_slice(&this_update.to_der_choice());
+    body.extend_from_slice(&this_update.to_der_choice()?);
     if let Some(n) = next_update {
-        body.extend_from_slice(&n.to_der_choice());
+        body.extend_from_slice(&n.to_der_choice()?);
     }
     if !entries.is_empty() {
         let mut list = Vec::new();
         for e in entries {
-            list.extend_from_slice(&encode_revoked(e));
+            list.extend_from_slice(&encode_revoked(e)?);
         }
         body.extend_from_slice(&encode_sequence(&list));
     }
@@ -340,7 +340,7 @@ fn encode_tbs_cert_list(
         let exts = encode_sequence(&crl_number_extension(number));
         body.extend_from_slice(&encode_context(0, &exts));
     }
-    encode_sequence(&body)
+    Ok(encode_sequence(&body))
 }
 
 /// The three top-level parts of a `CertificateList`.
@@ -953,7 +953,7 @@ mod tests {
             );
             assert!(crl.is_revoked(&[0x01]).unwrap());
             // Two-phase: the same identifier, an external PSS signature.
-            let prepared = build().prepare(alg_id);
+            let prepared = build().prepare(alg_id).unwrap();
             let sig = signer.sign(prepared.tbs()).unwrap();
             let two_phase = prepared.finish(&sig);
             assert_eq!(two_phase.to_der(), crl.to_der());
@@ -991,7 +991,7 @@ mod tests {
 
         // Two-phase: the "HSM" is the same in-process key, but invoked only on
         // the prepared TBS bytes - no key was handed to the builder.
-        let prepared = build().prepare(SignatureAlgId::RsaPkcs1Sha256);
+        let prepared = build().prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
         let two_phase = prepared.finish(&sig);
 
@@ -1069,7 +1069,8 @@ mod tests {
             &[],
             None,
             &inner_algid,
-        );
+        )
+        .unwrap();
         let sig = signer.sign(&tbs).unwrap();
         // Outer = sha1WithRSAEncryption (different OID than inner).
         let outer_algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
@@ -1102,7 +1103,7 @@ mod tests {
         body.extend_from_slice(&encode_integer(&[99])); // bogus version
         body.extend_from_slice(&algid);
         body.extend_from_slice(&dn.to_der());
-        body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice());
+        body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
         let tbs = encode_sequence(&body);
         let sig = signer.sign(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
@@ -1127,7 +1128,7 @@ mod tests {
 
         // Build a revoked-cert entry by hand.
         let serial = encode_integer(&[0x07]);
-        let rdate = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice();
+        let rdate = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap();
         let enumerated = encode_tlv(0x0a, &[0xff]);
         let mut ext_body = oid_tlv(oid::CRL_REASON_CODE);
         ext_body.extend_from_slice(&encode_octet_string(&enumerated));
@@ -1144,7 +1145,7 @@ mod tests {
         tbs_body.extend_from_slice(&encode_integer(&[1]));
         tbs_body.extend_from_slice(&algid);
         tbs_body.extend_from_slice(&dn.to_der());
-        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice());
+        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
         tbs_body.extend_from_slice(&revoked_seq);
         let tbs = encode_sequence(&tbs_body);
         let sig = signer.sign(&tbs).unwrap();
@@ -1175,14 +1176,14 @@ mod tests {
         };
         let exts = encode_sequence(&[reason_ext(1), reason_ext(0)].concat());
         let mut entry = encode_integer(&[0x07]);
-        entry.extend_from_slice(&Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice());
+        entry.extend_from_slice(&Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap());
         entry.extend_from_slice(&exts);
         let revoked_seq = encode_sequence(&encode_sequence(&entry));
 
         let mut tbs_body = encode_integer(&[1]);
         tbs_body.extend_from_slice(&algid);
         tbs_body.extend_from_slice(&dn.to_der());
-        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice());
+        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
         tbs_body.extend_from_slice(&revoked_seq);
         let tbs = encode_sequence(&tbs_body);
         let sig = signer.sign(&tbs).unwrap();
@@ -1220,7 +1221,7 @@ mod tests {
         tbs_body.extend_from_slice(&encode_integer(&[1]));
         tbs_body.extend_from_slice(&algid);
         tbs_body.extend_from_slice(&dn.to_der());
-        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice());
+        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
         tbs_body.extend_from_slice(before);
         if !exts.is_empty() {
             // crlExtensions [0] EXPLICIT Extensions.
@@ -1392,7 +1393,7 @@ mod tests {
         // earlier value.
         let mut b = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None);
         b.crl_number(1).crl_number(5);
-        let prepared = b.prepare(SignatureAlgId::RsaPkcs1Sha256);
+        let prepared = b.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
         let crl = prepared.finish(&sig);
         let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();

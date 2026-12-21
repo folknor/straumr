@@ -29,14 +29,11 @@ use super::store::{RootCertStore, TrustAnchor};
 use super::{
     CrlStore,
     identity::verify_hostname,
-    search::{CheckTime, Verifier},
+    search::{ChainPurpose, CheckTime, Verifier},
 };
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
-use crate::x509::{
-    AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsageRole, KeyUsage, KeyUsageBit, Time,
-    cert::CaRole, oid,
-};
+use crate::x509::{AnyPublicKey, CaStatus, Certificate, KeyUsage, KeyUsageBit, Time, cert::CaRole};
 use alloc::vec::Vec;
 
 /// The selected issuer and the path signature allowance available for the
@@ -153,30 +150,6 @@ pub(crate) fn verify_chain_with_crls_verified(
     .verify(chain)
 }
 
-/// Whether the leaf is the *server* (verified by a TLS client) or the
-/// *client* (verified by a TLS server in mTLS). The distinction matters for
-/// the leaf's `extKeyUsage`: server certs need `id-kp-serverAuth`, client
-/// certs need `id-kp-clientAuth` (RFC 5280 §4.2.1.12). Conflating the two
-/// would let a server cert authenticate as a client (or vice versa).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChainPurpose {
-    /// The leaf is a TLS server certificate. Requires `id-kp-serverAuth`
-    /// EKU when an EKU extension is present.
-    Server,
-    /// The leaf is a TLS client certificate (mTLS). Requires
-    /// `id-kp-clientAuth` EKU when an EKU extension is present.
-    Client,
-}
-
-impl ChainPurpose {
-    pub(super) fn required_eku(self) -> &'static [u64] {
-        match self {
-            Self::Server => oid::ID_KP_SERVER_AUTH,
-            Self::Client => oid::ID_KP_CLIENT_AUTH,
-        }
-    }
-}
-
 /// Verifies the certificate chain a client presented to a server that
 /// requested one (RFC 8446 §4.4.2.4 / RFC 5246 §7.4.6) and returns the leaf
 /// key its `CertificateVerify` is then checked under. Shared by the TLS 1.2
@@ -241,7 +214,9 @@ pub(super) fn verify_cert_against_issuer(
 /// Whether `cert` names itself as its issuer and its own key signed it.
 pub(crate) fn is_self_signed(cert: &Certificate, policy: &SignaturePolicy) -> bool {
     cert.is_self_issued() == Ok(true)
-        && cert_key(cert, policy)
+        && cert
+            .spki_der()
+            .and_then(|spki| policy.key_from_spki(spki))
             .is_ok_and(|key| verify_cert_against_issuer(cert, &key, policy).is_ok())
 }
 
@@ -264,16 +239,14 @@ pub(super) fn check_leaf_profile(
     {
         return Err(PathError::CaExtensionOnLeaf);
     }
-    if !ca.permits(usage, CaRole::Leaf) {
+    let role = CaRole::Leaf;
+    if !ca.permits(usage, role) {
         return Err(PathError::KeyUsage(KeyUsageBit::KeyCertSign));
     }
-    if !usage.permits(KeyUsageBit::DigitalSignature) {
+    if !role.permits_usage(usage) {
         return Err(PathError::KeyUsage(KeyUsageBit::DigitalSignature));
     }
-    if !cert
-        .extended_key_usages()?
-        .permits(purpose.required_eku(), ExtendedKeyUsageRole::TlsLeaf)
-    {
+    if !role.permits_eku(&cert.extended_key_usages()?, &purpose.required_eku()) {
         return Err(PathError::Purpose);
     }
     Ok(match ca {
@@ -284,7 +257,7 @@ pub(super) fn check_leaf_profile(
 
 pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
     let cert = Certificate::parse_der(der).map_err(|_| Error::BadCertificate)?;
-    crate::x509::CertProfile::TlsPath
+    CaRole::Leaf
         .check_critical_extensions(&cert)
         .map_err(|_| Error::BadCertificate)?;
     // The platform preflight has no proof of an exact local anchor.
@@ -359,8 +332,8 @@ mod tests {
     use super::*;
     use crate::test_util::{from_hex_vec, rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::test_support::*;
-    use crate::x509::Validity;
     use crate::x509::{Certificate, DistinguishedName, Time};
+    use crate::x509::{Validity, oid};
     #[test]
     fn rfc8448_self_signed_anchor() {
         // The RFC 8448 server certificate is self-signed ("rsa" -> "rsa"); its
@@ -459,7 +432,13 @@ mod tests {
                 name_constraints(&[GeneralName::Dns(".example".into())], &[]),
                 false,
             ),
-            (policy_mappings(&[(&[1, 2, 3], &[1, 2, 4])]), false),
+            (
+                policy_mappings(&[(
+                    &PolicyOid::from_static(&[1, 2, 3]),
+                    &PolicyOid::from_static(&[1, 2, 4]),
+                )]),
+                false,
+            ),
             (inhibit_any_policy(1), false),
         ] {
             let leaf = Certificate::issue_with_extensions(
@@ -931,7 +910,7 @@ mod tests {
             // Reject the algorithm identifier before attempting point decoding.
             for p in [policy(), policy().with_min_ec_bits(224)] {
                 assert!(matches!(
-                    super::spki_key(&spki, &p),
+                    p.key_from_spki(&spki),
                     Err(crate::x509::Error::UnsupportedAlgorithm)
                 ));
             }
@@ -973,7 +952,7 @@ mod tests {
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
         let algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
-        let tbs = build_tbs_raw(1, &subj, &subj, &validity(), &spki, &algid, &exts);
+        let tbs = build_tbs_raw(1, &subj, &subj, &validity(), &spki, &algid, &exts).unwrap();
         let sig = key.sign_pkcs1v15::<Sha1>(&tbs).unwrap();
         let der = encode_sequence(&[tbs.clone(), algid.clone(), encode_bit_string(&sig)].concat());
         let legacy = Certificate::from_der(der).unwrap();
@@ -1038,7 +1017,7 @@ mod tests {
         let inner = algorithm_identifier(oid::SHA256_WITH_RSA, true);
         let outer = algorithm_identifier(oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
-        let tbs = build_tbs_raw(1, &subj, &subj, &validity(), &spki, &inner, &exts);
+        let tbs = build_tbs_raw(1, &subj, &subj, &validity(), &spki, &inner, &exts).unwrap();
         let sig = key.sign_pkcs1v15::<Sha1>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, outer, encode_bit_string(&sig)].concat());
         let mismatched = Certificate::from_der(der).unwrap();

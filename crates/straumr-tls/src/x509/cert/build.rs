@@ -63,13 +63,13 @@ pub(crate) fn build_tbs_raw(
     spki_der: &[u8],
     sig_algid: &[u8],
     extensions: &[Extension],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
     body.extend_from_slice(&encode_context(0, &encode_integer(&[2]))); // version v3
     body.extend_from_slice(&encode_integer(&serial.to_be_bytes()));
     body.extend_from_slice(sig_algid);
     body.extend_from_slice(&issuer.to_der());
-    body.extend_from_slice(&validity.to_der());
+    body.extend_from_slice(&validity.to_der()?);
     body.extend_from_slice(&subject.to_der());
     body.extend_from_slice(spki_der);
     // RFC 5280 §4.1.2.9: `Extensions ::= SEQUENCE SIZE (1..MAX)` - a
@@ -79,7 +79,7 @@ pub(crate) fn build_tbs_raw(
     if !extensions.is_empty() {
         body.extend_from_slice(&extensions_explicit(extensions));
     }
-    encode_sequence(&body)
+    Ok(encode_sequence(&body))
 }
 
 /// Builds the DER `TBSCertificate` for an RSA subject key (SHA-256 with RSA).
@@ -92,7 +92,7 @@ fn build_tbs<const LIMBS: usize>(
     subject_key: &RsaPublicKey<LIMBS>,
     is_ca: bool,
     dns_names: &[&str],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Error> {
     let exts = legacy_extensions(is_ca, dns_names);
     build_tbs_raw(
         serial,
@@ -178,7 +178,7 @@ impl Certificate {
             subject_key,
             is_ca,
             dns_names,
-        );
+        )?;
         let sig = issuer_key.sign_pkcs1v15::<Sha256>(&tbs)?;
         let der = encode_sequence(
             &[
@@ -287,7 +287,7 @@ impl Certificate {
             &subject_key.to_spki_der(),
             &algid,
             extensions,
-        );
+        )?;
         let sig = signer.sign(&tbs)?;
         Ok(PreparedCertificate { tbs, algid }.finish(&sig))
     }
@@ -312,7 +312,7 @@ impl Certificate {
         validity: &Validity,
         serial: u64,
         extensions: &[Extension],
-    ) -> PreparedCertificate {
+    ) -> Result<PreparedCertificate, Error> {
         let algid = sig_alg.algorithm_identifier();
         let tbs = build_tbs_raw(
             serial,
@@ -322,8 +322,8 @@ impl Certificate {
             &subject_key.to_spki_der(),
             &algid,
             extensions,
-        );
-        PreparedCertificate { tbs, algid }
+        )?;
+        Ok(PreparedCertificate { tbs, algid })
     }
 
     /// Issues a self-signed certificate (issuer == subject, signed by `signer`)

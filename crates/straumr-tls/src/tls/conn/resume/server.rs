@@ -81,9 +81,9 @@ impl TicketPolicy<'_> {
                 // A distrust entry added since the ticket was issued must
                 // not be skipped by resuming it. An empty list adds nothing,
                 // so tickets of stores without one are unaffected.
-                for (tag, hash) in policy.roots.distrust_identities() {
-                    mac.update(&[tag]);
-                    mac.update(hash);
+                for entry in policy.roots.distrust_identities() {
+                    mac.update(&[entry.tag()]);
+                    mac.update(entry.digest());
                 }
                 // Likewise a CRL added since issuance: a resumed handshake
                 // re-uses the issuing handshake's chain verification and

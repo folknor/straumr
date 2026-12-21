@@ -1,5 +1,4 @@
 //! Reference identities shared by certificate issuance and TLS verification.
-use crate::x509::cert::looks_like_ip_literal;
 use alloc::string::String;
 use core::net::IpAddr;
 
@@ -46,4 +45,44 @@ pub(crate) fn strip_trailing_dot(name: &str) -> &str {
         Some(stripped) if !stripped.is_empty() => stripped,
         _ => name,
     }
+}
+
+/// True if `s` is shaped like an IP literal: any string containing a colon
+/// (IPv6 in any form), or one whose last label (after a single trailing dot)
+/// is all decimal digits or `0x`/`0X` followed by hex digits. The latter
+/// covers every form libc's `inet_aton` (and so `getaddrinfo`, `ping`,
+/// `curl`, ...) resolves as an IPv4 address without DNS: the dotted quad,
+/// but also `10.1`, `2130706433`, `0x7f.1` and octal `010.0.0.1`. A strict
+/// dotted-quad test missed those, so such a dNSName SAN reached an IP while
+/// dodging iPAddress name constraints. No real top-level domain is
+/// all-numeric (RFC 3696 §2), so names such as `1password.com` or
+/// `123.example` are unaffected. Used at parse time (dNSName entries that
+/// look like IPs are rejected outright) and by the hostname matcher (an
+/// IP-shaped host or pattern matches no dNSName).
+pub(crate) fn looks_like_ip_literal(s: &str) -> bool {
+    if s.bytes().any(|b| b == b':') {
+        return true;
+    }
+    let s = s.strip_suffix('.').unwrap_or(s);
+    let last = s.rsplit('.').next().unwrap_or(s);
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    match last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+/// True if the DNS name `s` has an empty label: a leading dot, `..`, or
+/// more than one trailing dot (a single trailing dot, the explicit-FQDN
+/// form, is not an empty label). Such a name is no valid host name, and
+/// stripping only one trailing dot left `victim.com..` distinct from (and so
+/// outside an excluded subtree for) `victim.com`.
+pub(crate) fn has_empty_dns_label(s: &str) -> bool {
+    let s = s.strip_suffix('.').unwrap_or(s);
+    s.split('.').any(str::is_empty)
 }
