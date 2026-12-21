@@ -9,7 +9,7 @@
 )]
 
 use super::Digest;
-use super::block::{MdState, words_to_bytes_be};
+use super::block::{Compress, MdBuffer};
 
 const IV: [u32; 5] = [
     0x6745_2301,
@@ -142,10 +142,33 @@ fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
     state[4] = state[4].wrapping_add(e);
 }
 
+#[derive(Clone)]
+struct Sha1Compression;
+
+impl Compress<64> for Sha1Compression {
+    type State = [u32; 5];
+
+    const LENGTH_BYTES: usize = 8;
+
+    fn block(state: &mut Self::State, block: &[u8; 64]) {
+        compress(state, block);
+    }
+
+    fn blocks(state: &mut Self::State, data: &[u8]) {
+        compress_blocks(state, data);
+    }
+
+    fn output(state: &Self::State, out: &mut [u8]) {
+        for (chunk, word) in out.chunks_mut(4).zip(state) {
+            chunk.copy_from_slice(&word.to_be_bytes()[..chunk.len()]);
+        }
+    }
+}
+
 /// The SHA-1 hash function.
 #[derive(Clone)]
 pub struct Sha1 {
-    state: MdState<5>,
+    state: MdBuffer<64, Sha1Compression>,
 }
 
 impl Digest for Sha1 {
@@ -157,7 +180,7 @@ impl Digest for Sha1 {
     #[inline]
     fn new() -> Self {
         Sha1 {
-            state: MdState::new_bulk(IV, true, compress, compress_blocks),
+            state: MdBuffer::new(IV),
         }
     }
     #[inline]
@@ -189,7 +212,7 @@ impl Digest for Sha1 {
 
     #[inline]
     fn finalize(self) -> [u8; 20] {
-        words_to_bytes_be(&self.state.finalize())
+        self.state.finalize()
     }
     #[inline]
     fn zeroize(&mut self) {

@@ -4,6 +4,8 @@ mod hmac;
 pub(crate) mod keccak;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod keccak_x4;
+#[cfg(feature = "legacy-digests")]
+pub mod legacy;
 mod sha1;
 pub(crate) mod sha256;
 mod sha3;

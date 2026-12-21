@@ -5,6 +5,7 @@
 )]
 
 use super::Digest;
+use super::block::{Compress, MdBuffer};
 
 /// SHA-256 initial hash value.
 pub(crate) const H256: [u32; 8] = [
@@ -87,151 +88,26 @@ pub(crate) const K256: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Streaming state shared by SHA-256 (they differ only in the
-/// initial value and the amount of output retained).
 #[derive(Clone)]
-struct State256 {
-    h: [u32; 8],
-    /// Partial input not yet compressed (`block_len` valid bytes).
-    block: [u8; 64],
-    block_len: usize,
-    /// Total message length in bytes.
-    msg_len: u64,
-}
+struct Sha256Compression;
 
-impl State256 {
-    #[inline]
-    fn new(iv: [u32; 8]) -> Self {
-        State256 {
-            h: iv,
-            block: [0u8; 64],
-            block_len: 0,
-            msg_len: 0,
-        }
+impl Compress<64> for Sha256Compression {
+    type State = [u32; 8];
+
+    const LENGTH_BYTES: usize = 8;
+
+    fn block(state: &mut Self::State, block: &[u8; 64]) {
+        compress256(state, block);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
-        self.msg_len = self.msg_len.wrapping_add(data.len() as u64);
-
-        // Top up a partially filled block first.
-        if self.block_len > 0 {
-            let take = (64 - self.block_len).min(data.len());
-            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
-            self.block_len += take;
-            data = &data[take..];
-            if self.block_len == 64 {
-                compress256(&mut self.h, &self.block);
-                self.block_len = 0;
-            }
-        }
-
-        // Compress all full blocks straight from the input in one call, so the
-        // hardware backend keeps the state register-resident across them.
-        let full = data.len() & !63;
-        if full > 0 {
-            compress256_blocks(&mut self.h, &data[..full]);
-            data = &data[full..];
-        }
-
-        // Stash the remainder.
-        if !data.is_empty() {
-            self.block[..data.len()].copy_from_slice(data);
-            self.block_len = data.len();
-        }
+    fn blocks(state: &mut Self::State, data: &[u8]) {
+        compress256_blocks(state, data);
     }
 
-    /// Best-effort wipe of the state words and partial block.
-    fn zeroize(&mut self) {
-        crate::zeroize::Zeroize::zeroize(&mut self.h[..]);
-        crate::zeroize::Zeroize::zeroize(&mut self.block[..]);
-        self.block_len = 0;
-        self.msg_len = 0;
-    }
-
-    /// [`Digest::hmac_iterate`] for an `N`-byte digest (32 or 28): requires
-    /// both states to sit right after their single pad block.
-    fn hmac_iterate<const N: usize>(
-        &self,
-        outer: &Self,
-        u: &mut [u8; N],
-        acc: &mut [u8; N],
-        rounds: u32,
-    ) -> bool {
-        if self.block_len != 0 || outer.block_len != 0 || self.msg_len != 64 || outer.msg_len != 64
-        {
-            return false;
+    fn output(state: &Self::State, out: &mut [u8]) {
+        for (chunk, word) in out.chunks_mut(4).zip(state) {
+            chunk.copy_from_slice(&word.to_be_bytes()[..chunk.len()]);
         }
-        let len = ((64 + N as u64) * 8).to_be_bytes();
-        super::hmac::hmac_iterate_with(
-            (&self.h, &outer.h),
-            &len,
-            u,
-            acc,
-            rounds,
-            compress256,
-            |h, out| {
-                for (o, w) in out.chunks_mut(4).zip(h.iter()) {
-                    o.copy_from_slice(&w.to_be_bytes()[..o.len()]);
-                }
-            },
-        );
-        true
-    }
-
-    /// [`Digest::hmac_short`] for an `N`-byte digest (32 or 28): the inner
-    /// state must hold exactly its pad block plus whatever short message is
-    /// buffered, the outer state exactly its pad block.
-    fn hmac_short<const N: usize>(&self, outer: &Self, parts: &[&[u8]]) -> Option<[u8; N]> {
-        if self.msg_len != 64 + self.block_len as u64 || outer.block_len != 0 || outer.msg_len != 64
-        {
-            return None;
-        }
-        super::hmac::hmac_short_with::<_, 64, N>(
-            (&self.h, &outer.h),
-            &self.block[..self.block_len],
-            parts,
-            55,
-            compress256,
-            |h, out| {
-                for (o, w) in out.chunks_mut(4).zip(h.iter()) {
-                    o.copy_from_slice(&w.to_be_bytes()[..o.len()]);
-                }
-            },
-            |bits, block| block[56..].copy_from_slice(&bits.to_be_bytes()),
-        )
-    }
-
-    /// Applies SHA-2 padding and returns the final state words.
-    fn finalize(mut self) -> [u32; 8] {
-        let bit_len = self.msg_len.wrapping_mul(8);
-
-        let mut i = self.block_len;
-        self.block[i] = 0x80;
-        i += 1;
-
-        // Need 8 trailing bytes for the length; if they don't fit, finish this
-        // block and continue in a fresh zero block.
-        if i > 56 {
-            while i < 64 {
-                self.block[i] = 0;
-                i += 1;
-            }
-            compress256(&mut self.h, &self.block);
-            i = 0;
-        }
-        while i < 56 {
-            self.block[i] = 0;
-            i += 1;
-        }
-        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        compress256(&mut self.h, &self.block);
-
-        // `self` is consumed here and has no `Drop`; the partial block still
-        // holds the tail of the message (possibly key material when used
-        // under HMAC/KDFs), so wipe it and the state words before returning.
-        let out = self.h;
-        self.zeroize();
-        out
     }
 }
 
@@ -342,20 +218,10 @@ pub(crate) fn compress256_soft(h: &mut [u32; 8], block: &[u8; 64]) {
     h[7] = h[7].wrapping_add(hh);
 }
 
-/// Serializes `n` state words as big-endian bytes into a fresh array.
-#[inline]
-fn words_to_bytes<const N: usize>(h: &[u32; 8]) -> [u8; N] {
-    let mut out = [0u8; N];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(h.iter()) {
-        chunk.copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
 /// The SHA-256 hash function.
 #[derive(Clone)]
 pub struct Sha256 {
-    state: State256,
+    state: MdBuffer<64, Sha256Compression>,
 }
 
 impl Digest for Sha256 {
@@ -367,7 +233,7 @@ impl Digest for Sha256 {
     #[inline]
     fn new() -> Self {
         Sha256 {
-            state: State256::new(H256),
+            state: MdBuffer::new(H256),
         }
     }
 
@@ -403,7 +269,7 @@ impl Digest for Sha256 {
 
     #[inline]
     fn finalize(self) -> [u8; 32] {
-        words_to_bytes(&self.state.finalize())
+        self.state.finalize()
     }
     #[inline]
     fn zeroize(&mut self) {

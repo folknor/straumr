@@ -20,6 +20,8 @@ public-suffix = []
 ureq = ["dep:ureq"]
 webpki-roots = ["dep:webpki-root-certs"]
 native-roots = []
+# MD4 and MD5 for legacy protocol interoperability.
+legacy-digests = []
 # SystemTrust: CryptoAPI on Windows, the installed root bundle elsewhere.
 system-trust = ["dep:windows-sys"]
 tokio = ["dep:tokio"]

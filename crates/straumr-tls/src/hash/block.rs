@@ -1,110 +1,108 @@
-//! Shared 64-byte Merkle-Damgård buffering for the MD4 / MD5 / SHA-1 /
-//! RIPEMD-160 family.
-//!
-//! These hashes share the same framing - 64-byte blocks, a `0x80` pad byte, and
-//! a trailing 64-bit message-bit-length - differing only in their compression
-//! function and in the endianness of the length field (big-endian for SHA-1,
-//! little-endian for the MD/RIPEMD hashes). [`MdState`] captures the common
-//! part; each algorithm supplies its `compress` function.
+//! Shared streaming and padding for Merkle-Damgård digests.
 
-/// Multi-block compression: folds a whole number of 64-byte blocks into the `W`
-/// state words in a single call (see [`MdState::new_bulk`]).
-type CompressBlocks<const W: usize> = fn(&mut [u32; W], &[u8]);
+use crate::zeroize::Zeroize;
 
-/// Streaming state for a 64-byte-block Merkle-Damgård hash over `W` 32-bit
-/// state words.
-#[derive(Clone)]
-pub(super) struct MdState<const W: usize> {
-    h: [u32; W],
-    block: [u8; 64],
-    block_len: usize,
-    msg_len: u64,
-    /// Whether the trailing length field is big-endian (SHA-1) vs little-endian.
-    len_be: bool,
-    compress: fn(&mut [u32; W], &[u8; 64]),
-    /// Optional multi-block compression for the bulk path (see [`Self::new_bulk`]).
-    compress_blocks: Option<CompressBlocks<W>>,
-}
+pub(super) trait Compress<const B: usize>: Clone {
+    type State: Copy + Zeroize;
 
-impl<const W: usize> MdState<W> {
-    #[inline]
-    pub(super) fn new(iv: [u32; W], len_be: bool, compress: fn(&mut [u32; W], &[u8; 64])) -> Self {
-        MdState {
-            h: iv,
-            block: [0u8; 64],
-            block_len: 0,
-            msg_len: 0,
-            len_be,
-            compress,
-            compress_blocks: None,
+    const LENGTH_BYTES: usize;
+    const LENGTH_BIG_ENDIAN: bool = true;
+
+    fn block(state: &mut Self::State, block: &[u8; B]);
+
+    fn blocks(state: &mut Self::State, data: &[u8]) {
+        for block in data.as_chunks::<B>().0 {
+            Self::block(state, block);
         }
     }
 
-    /// Like [`Self::new`], but with a multi-block compression function for the
-    /// bulk path: [`Self::update`] hands every full block of the input to
-    /// `compress_blocks` in one call instead of looping `compress`, so a hardware
-    /// backend can keep the hash state register-resident across them (SHA-1).
-    /// `compress` still handles the partial-block top-up and the padding blocks.
-    #[inline]
-    pub(super) fn new_bulk(
-        iv: [u32; W],
-        len_be: bool,
-        compress: fn(&mut [u32; W], &[u8; 64]),
-        compress_blocks: CompressBlocks<W>,
-    ) -> Self {
-        MdState {
-            compress_blocks: Some(compress_blocks),
-            ..Self::new(iv, len_be, compress)
+    fn output(state: &Self::State, out: &mut [u8]);
+}
+
+#[derive(Clone)]
+pub(super) struct MdBuffer<const B: usize, S: Compress<B>> {
+    state: S::State,
+    block: [u8; B],
+    block_len: usize,
+    msg_len: u128,
+}
+
+impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
+    const LENGTH_START: usize = B - S::LENGTH_BYTES;
+
+    pub(super) fn new(state: S::State) -> Self {
+        Self {
+            state,
+            block: [0; B],
+            block_len: 0,
+            msg_len: 0,
         }
     }
 
     pub(super) fn update(&mut self, mut data: &[u8]) {
-        self.msg_len = self.msg_len.wrapping_add(data.len() as u64);
-
-        if self.block_len > 0 {
-            let take = (64 - self.block_len).min(data.len());
+        self.msg_len = self.msg_len.wrapping_add(data.len() as u128);
+        if self.block_len != 0 {
+            let take = (B - self.block_len).min(data.len());
             self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
             self.block_len += take;
             data = &data[take..];
-            if self.block_len == 64 {
-                (self.compress)(&mut self.h, &self.block);
-                self.block_len = 0;
+            if self.block_len < B {
+                return;
             }
+            S::block(&mut self.state, &self.block);
         }
 
-        // Compress all full blocks. With a bulk function they go out in a single
-        // call, so a hardware backend keeps the state register-resident across
-        // them; otherwise, block by block.
-        let full = data.len() & !63;
-        if full > 0 {
-            if let Some(compress_blocks) = self.compress_blocks {
-                compress_blocks(&mut self.h, &data[..full]);
-            } else {
-                for block in data[..full].chunks_exact(64) {
-                    (self.compress)(&mut self.h, block.try_into().unwrap());
-                }
-            }
-            data = &data[full..];
+        let full = data.len() - data.len() % B;
+        if full != 0 {
+            S::blocks(&mut self.state, &data[..full]);
         }
+        let tail = &data[full..];
+        self.block[..tail.len()].copy_from_slice(tail);
+        self.block_len = tail.len();
+    }
 
-        if !data.is_empty() {
-            self.block[..data.len()].copy_from_slice(data);
-            self.block_len = data.len();
+    fn put_length(bits: u128, block: &mut [u8; B]) {
+        let tail = &mut block[Self::LENGTH_START..];
+        if S::LENGTH_BIG_ENDIAN {
+            tail.copy_from_slice(&bits.to_be_bytes()[16 - S::LENGTH_BYTES..]);
+        } else {
+            tail.copy_from_slice(&bits.to_le_bytes()[..S::LENGTH_BYTES]);
         }
     }
 
-    /// Best-effort wipe of the state words and partial block.
+    pub(super) fn finalize<const N: usize>(mut self) -> [u8; N] {
+        let bits = self.msg_len.wrapping_mul(8);
+        let pad_end = self.block_len + 1;
+        self.block[self.block_len] = 0x80;
+        self.block[pad_end..].fill(0);
+        if pad_end > Self::LENGTH_START {
+            S::block(&mut self.state, &self.block);
+            self.block[..Self::LENGTH_START].fill(0);
+        }
+        Self::put_length(bits, &mut self.block);
+        S::block(&mut self.state, &self.block);
+        let mut out = [0; N];
+        S::output(&self.state, &mut out);
+        self.zeroize();
+        out
+    }
+
     pub(super) fn zeroize(&mut self) {
-        crate::zeroize::Zeroize::zeroize(&mut self.h[..]);
-        crate::zeroize::Zeroize::zeroize(&mut self.block[..]);
+        self.state.zeroize();
+        self.block.zeroize();
         self.block_len = 0;
         self.msg_len = 0;
     }
 
-    /// [`Digest::hmac_iterate`](super::Digest::hmac_iterate) for an `N`-byte
-    /// digest whose output words use the same byte order as the length field
-    /// (SHA-1: big-endian; the caller opts in per hash). Requires both states
-    /// to sit right after their single pad block.
+    /// The state has absorbed exactly the HMAC pad block and a buffered tail.
+    fn has_pad_and_tail(&self) -> bool {
+        self.msg_len == B as u128 + self.block_len as u128
+    }
+
+    fn has_pad_only(&self) -> bool {
+        self.block_len == 0 && self.has_pad_and_tail()
+    }
+
     pub(super) fn hmac_iterate<const N: usize>(
         &self,
         outer: &Self,
@@ -112,117 +110,39 @@ impl<const W: usize> MdState<W> {
         acc: &mut [u8; N],
         rounds: u32,
     ) -> bool {
-        if self.block_len != 0 || outer.block_len != 0 || self.msg_len != 64 || outer.msg_len != 64
-        {
+        if !self.has_pad_only() || !outer.has_pad_only() || N >= Self::LENGTH_START {
             return false;
         }
-        let bits = (64 + N as u64) * 8;
-        let be = self.len_be;
-        let len = if be {
-            bits.to_be_bytes()
-        } else {
-            bits.to_le_bytes()
-        };
-        let compress = self.compress;
+        let mut block = [0; B];
+        Self::put_length((B + N) as u128 * 8, &mut block);
         super::hmac::hmac_iterate_with(
-            (&self.h, &outer.h),
-            &len,
+            (&self.state, &outer.state),
+            &block[Self::LENGTH_START..],
             u,
             acc,
             rounds,
-            compress,
-            |h, out| {
-                for (o, w) in out.chunks_mut(4).zip(h.iter()) {
-                    let b = if be { w.to_be_bytes() } else { w.to_le_bytes() };
-                    o.copy_from_slice(&b[..o.len()]);
-                }
-            },
+            S::block,
+            S::output,
         );
         true
     }
 
-    /// [`Digest::hmac_short`](super::Digest::hmac_short) for an `N`-byte
-    /// digest whose output words use the same byte order as the length field.
-    /// The inner state must hold exactly its pad block plus whatever short
-    /// message is buffered, the outer state exactly its pad block.
     pub(super) fn hmac_short<const N: usize>(
         &self,
         outer: &Self,
         parts: &[&[u8]],
     ) -> Option<[u8; N]> {
-        if self.msg_len != 64 + self.block_len as u64 || outer.block_len != 0 || outer.msg_len != 64
-        {
+        if !self.has_pad_and_tail() || !outer.has_pad_only() {
             return None;
         }
-        let be = self.len_be;
-        let compress = self.compress;
-        super::hmac::hmac_short_with::<_, 64, N>(
-            (&self.h, &outer.h),
+        super::hmac::hmac_short_with(
+            (&self.state, &outer.state),
             &self.block[..self.block_len],
             parts,
-            55,
-            compress,
-            |h, out| {
-                for (o, w) in out.chunks_mut(4).zip(h.iter()) {
-                    let b = if be { w.to_be_bytes() } else { w.to_le_bytes() };
-                    o.copy_from_slice(&b[..o.len()]);
-                }
-            },
-            |bits, block| {
-                let b = if be {
-                    bits.to_be_bytes()
-                } else {
-                    bits.to_le_bytes()
-                };
-                block[56..].copy_from_slice(&b);
-            },
+            Self::LENGTH_START - 1,
+            S::block,
+            S::output,
+            |bits, block| Self::put_length(u128::from(bits), block),
         )
     }
-
-    /// Applies the padding and returns the final state words.
-    pub(super) fn finalize(mut self) -> [u32; W] {
-        let bit_len = self.msg_len.wrapping_mul(8);
-        let len_bytes = if self.len_be {
-            bit_len.to_be_bytes()
-        } else {
-            bit_len.to_le_bytes()
-        };
-
-        let mut i = self.block_len;
-        self.block[i] = 0x80;
-        i += 1;
-
-        if i > 56 {
-            while i < 64 {
-                self.block[i] = 0;
-                i += 1;
-            }
-            (self.compress)(&mut self.h, &self.block);
-            i = 0;
-        }
-        while i < 56 {
-            self.block[i] = 0;
-            i += 1;
-        }
-        self.block[56..64].copy_from_slice(&len_bytes);
-        (self.compress)(&mut self.h, &self.block);
-
-        // `self` is consumed here and has no `Drop`. The partial block still
-        // holds the message tail, and under HMAC the outer hasher finalized
-        // here carries the `K' ^ opad` midstate - key-equivalent material - so
-        // wipe the block and state words before returning, as SHA-2 does.
-        let out = self.h;
-        self.zeroize();
-        out
-    }
-}
-
-/// Serializes `W` state words as big-endian bytes (SHA-1).
-#[inline]
-pub(super) fn words_to_bytes_be<const W: usize, const N: usize>(h: &[u32; W]) -> [u8; N] {
-    let mut out = [0u8; N];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(h.iter()) {
-        chunk.copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
