@@ -208,10 +208,7 @@ impl RemoteName {
             || name.contains(&b'/')
             || name.contains(&0)
         {
-            return Err(Error::Protocol(format!(
-                "a directory listing holds the unsafe name {:?}",
-                sanitize_line(&name)
-            )));
+            return Err(Error::UnsafeName(sanitize_line(&name)));
         }
         Ok(Self(name))
     }

@@ -228,7 +228,10 @@ fn listing_of(name: &'static [u8]) -> straumr_sftp::Result<Vec<straumr_sftp::Dir
             _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
-    sftp.read_dir("/in")
+    let result = sftp.read_dir("/in");
+    assert!(sftp.is_usable());
+    assert!(matches!(sftp.read_dir("/in"), Ok(entries) if entries.is_empty()));
+    result
 }
 
 #[test]
@@ -242,7 +245,7 @@ fn names_that_are_paths_are_refused() {
         b"a\0b",
     ] {
         let error = listing_of(name).unwrap_err();
-        assert!(matches!(error, Error::Protocol(_)), "{name:?}: {error}");
+        assert!(matches!(error, Error::UnsafeName(_)), "{name:?}: {error}");
     }
     // Harmless on the server, not all of them here.
     for (name, local) in [

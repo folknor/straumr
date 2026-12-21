@@ -79,7 +79,6 @@ pub(crate) struct Client<T> {
     options: SessionOptions,
     limits: Limits,
     id: u64,
-    dead: bool,
     /// Handles opened by an operation for its own use.
     transient: Vec<Vec<u8>>,
     /// The handle of a file being closed, until the close is queued.
@@ -113,7 +112,6 @@ impl<T: Transport> Client<T> {
             }),
             limits: Limits::default(),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            dead: false,
             transient: Vec::new(),
             closing: None,
             atomic: None,
@@ -165,7 +163,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn is_usable(&self) -> bool {
-        !self.dead
+        self.session.is_usable()
     }
 
     pub(crate) fn interrupted_upload(&self) -> Option<InterruptedUpload> {
@@ -191,7 +189,7 @@ impl<T: Transport> Client<T> {
 
     /// One round of I/O. Any failure ends the session.
     async fn step(&mut self) -> Result<()> {
-        if self.dead {
+        if !self.is_usable() {
             return Err(Error::Disconnected);
         }
         let started = (self.options.clock)();
@@ -246,7 +244,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn die(&mut self) {
-        self.dead = true;
+        self.session.end();
         if let Some(atomic) = self.atomic.take() {
             let record = atomic.record();
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpUploadTemporaryRetained {
@@ -294,17 +292,17 @@ impl<T: Transport> Client<T> {
             if let Err(error) = transport.pump(cx, session) {
                 return Poll::Ready(Err(error));
             }
-            poll(cx).map_err(|error| {
+            poll(cx).map(Ok)
+        })
+        .await;
+        match result {
+            Ok(local) => local.map_err(|error| {
                 Error::Local(std::io::Error::new(
                     error.kind(),
                     format!("{operation}: {error}"),
                 ))
-            })
-        })
-        .await;
-        match result {
-            Err(error) if error.is_fatal() => Err(self.fail(error).await),
-            result => result,
+            }),
+            Err(error) => Err(self.fail(error).await),
         }
     }
 
@@ -319,7 +317,7 @@ impl<T: Transport> Client<T> {
     /// This can itself be dropped and started again: the state is updated in
     /// the same poll that takes a reply.
     async fn settle_requests(&mut self) -> Result<()> {
-        if self.dead {
+        if !self.is_usable() {
             return Err(Error::Disconnected);
         }
         self.settle_atomic().await?;
@@ -410,7 +408,7 @@ impl<T: Transport> Client<T> {
 
     /// Clean up after an operation that opened something.
     async fn finish<R>(&mut self, result: Result<R>) -> Result<R> {
-        if self.dead {
+        if !self.is_usable() {
             return result;
         }
         let settled = self.settle().await;
@@ -1272,7 +1270,7 @@ impl<T: Transport> Client<T> {
 
     pub(crate) async fn close(&mut self) -> Result<()> {
         let result = self.settle().await;
-        if self.dead {
+        if !self.is_usable() {
             return result;
         }
         let (until, _) =

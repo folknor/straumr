@@ -419,6 +419,16 @@ fn unfit_replies_end_the_session() {
         let error = session.receive(&reply).unwrap_err();
         assert!(matches!(error, Error::Protocol(_)), "{request:?}: {error}");
         assert!(!error.to_string().contains("not yet sent"));
+        assert!(!session.is_usable());
+        assert!(matches!(
+            session.request(&request),
+            Err(Error::Disconnected)
+        ));
+        assert!(matches!(
+            session.close_abandoned(b"h"),
+            Err(Error::Disconnected)
+        ));
+        assert!(session.output().is_empty());
         // A good reply comes too late.
         assert!(matches!(
             session.receive(&status(0, 4)),

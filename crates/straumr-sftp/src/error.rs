@@ -82,9 +82,8 @@ impl fmt::Display for Failure {
 
 /// Everything that can go wrong.
 ///
-/// After [`Error::TimedOut`], [`Error::Closed`] or [`Error::Protocol`] the
-/// connection is gone. If that happened during a request that changes
-/// something on the server, the change may or may not have been made.
+/// Query the client's `is_usable()` after an operation to determine whether
+/// the connection can still be used.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -126,6 +125,8 @@ pub enum Error {
     Disconnected,
     /// The server broke the protocol.
     Protocol(String),
+    /// A directory listing contained an unsafe name. The text is escaped.
+    UnsafeName(String),
     /// The server refused a request.
     Status {
         /// The server's outcome code.
@@ -209,23 +210,6 @@ impl Error {
             _ => None,
         }
     }
-
-    /// Whether the session cannot be used after this error.
-    pub fn is_fatal(&self) -> bool {
-        matches!(
-            self,
-            Error::WorkerSpawn { .. }
-                | Error::Spawn { .. }
-                | Error::Connect(_)
-                | Error::HostKey(_)
-                | Error::Authentication(_)
-                | Error::TimedOut(_)
-                | Error::Closed(_)
-                | Error::Disconnected
-                | Error::Protocol(_)
-                | Error::CommitUnknown { .. }
-        )
-    }
 }
 
 impl fmt::Display for Error {
@@ -244,6 +228,9 @@ impl fmt::Display for Error {
             Error::TimedOut(what) => write!(f, "timed out: {what}"),
             Error::Closed(failure) => write!(f, "the SFTP connection closed: {failure}"),
             Error::Disconnected => f.write_str("the SFTP session has already ended"),
+            Error::UnsafeName(name) => {
+                write!(f, "a directory listing holds the unsafe name {name:?}")
+            }
             Error::Protocol(text) => write!(f, "SFTP protocol error: {text}"),
             Error::Status {
                 code,
@@ -320,9 +307,10 @@ impl From<Error> for io::Error {
             Error::TimedOut(_) => io::ErrorKind::TimedOut,
             Error::Closed(_) | Error::CommitUnknown { .. } => io::ErrorKind::ConnectionAborted,
             Error::Disconnected => io::ErrorKind::NotConnected,
-            Error::Protocol(_) | Error::Changed(_) | Error::SizeMismatch { .. } => {
-                io::ErrorKind::InvalidData
-            }
+            Error::Protocol(_)
+            | Error::UnsafeName(_)
+            | Error::Changed(_)
+            | Error::SizeMismatch { .. } => io::ErrorKind::InvalidData,
             Error::Status { code, .. } => match *code {
                 StatusCode::NoSuchFile => io::ErrorKind::NotFound,
                 StatusCode::PermissionDenied => io::ErrorKind::PermissionDenied,

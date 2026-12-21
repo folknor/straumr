@@ -54,7 +54,7 @@ pub struct Session {
     replies: HashMap<u32, Reply>,
     extensions: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     completed: u64,
-    failed: bool,
+    ended: bool,
 }
 
 impl Default for Session {
@@ -76,8 +76,17 @@ impl Session {
             replies: HashMap::new(),
             extensions: None,
             completed: 0,
-            failed: false,
+            ended: false,
         }
+    }
+
+    /// Whether this session can continue exchanging messages.
+    pub fn is_usable(&self) -> bool {
+        !self.ended
+    }
+
+    pub(crate) fn end(&mut self) {
+        self.ended = true;
     }
 
     /// Whether the server has answered the opening message.
@@ -143,6 +152,9 @@ impl Session {
     /// Queue a request. Replies that nobody has taken count against the limit
     /// of [`MAX_OUTSTANDING`] too.
     pub fn request(&mut self, request: &Request<'_>) -> Result<RequestId> {
+        if self.ended {
+            return Err(Error::Disconnected);
+        }
         if !self.is_ready() {
             return Err(protocol("a request before the server's version"));
         }
@@ -155,6 +167,9 @@ impl Session {
 
     /// Queue the close of a handle whose owner is gone.
     pub fn close_abandoned(&mut self, handle: &[u8]) -> Result<()> {
+        if self.ended {
+            return Err(Error::Disconnected);
+        }
         if handle.len() > wire::MAX_HANDLE {
             return Err(Error::LimitExceeded("the handle to close is too long"));
         }
@@ -207,13 +222,13 @@ impl Session {
     /// Process bytes from the server.
     ///
     /// After an error the two sides no longer agree on the state of the
-    /// connection, and the session refuses all further input.
+    /// connection, and the session refuses further input and requests.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.failed {
+        if self.ended {
             return Err(Error::Disconnected);
         }
         let result = self.receive_inner(bytes);
-        self.failed = result.is_err();
+        self.ended = result.is_err();
         result
     }
 
