@@ -1680,10 +1680,12 @@ impl BoxedRsaPublicKey {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
         let (n, bits) = seq.read_unsigned_integer_bits()?;
-        let e = seq.read_unsigned_integer_bytes()?;
+        let (e, exponent_bits) = seq.read_unsigned_integer_bits()?;
         seq.finish()?;
         reader.finish()?;
-        if !(policy.min_bits..=policy.max_bits).contains(&bits) {
+        if !(policy.min_bits..=policy.max_bits).contains(&bits)
+            || exponent_bits > policy.max_exponent_bits
+        {
             return Err(crate::der::Error::Malformed);
         }
         let n = BoxedUint::from_be_bytes(n);
@@ -2335,7 +2337,17 @@ mod tests {
         e_bytes[31] = 0x01;
         let e256 = BoxedUint::from_be_bytes(&e_bytes);
         assert_eq!(e256.bit_len(), 256);
-        assert!(BoxedRsaPublicKey::try_new(n, e256).is_ok());
+        let key = BoxedRsaPublicKey::try_new(n, e256).unwrap();
+        let der = key.to_pkcs1_der();
+        assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_ok());
+        let policy = RsaPolicy {
+            max_exponent_bits: 255,
+            ..RsaPolicy::DEFAULT
+        };
+        assert!(matches!(
+            BoxedRsaPublicKey::from_pkcs1_der_with_policy(&der, &policy),
+            Err(crate::der::Error::Malformed)
+        ));
     }
 
     /// BN-9: the boxed PKCS#1 private-key parser must reject `d = 0` and
