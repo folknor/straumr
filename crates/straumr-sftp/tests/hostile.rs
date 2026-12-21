@@ -73,7 +73,10 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
         (vec![0, 0, 0, 0], "length"),
         (vec![255, 255, 255, 255], "length"),
         (b"motd: hello\n".to_vec(), "text instead of SFTP"),
-        (fields().u32(2).message(2), "version 2"),
+        (
+            fields().u32(2).message(straumr_sftp::wire::kind::VERSION),
+            "version 2",
+        ),
         (status(0, code::OK), "unknown request"),
     ] {
         let error = scripted(quick(), move |_, write| write.write_all(&reply)).unwrap_err();
@@ -177,7 +180,7 @@ fn both_sides_writing_at_once_do_not_deadlock() {
             .u32(0)
             .bytes(&[b'.'; 100_000])
             .bytes(b"")
-            .message(101)
+            .message(straumr_sftp::wire::kind::STATUS)
     };
     let mut sftp = answering(quick(), &[], move |r| {
         Some(match r.kind {
@@ -286,7 +289,7 @@ fn text_in_an_error_is_made_safe_to_print() {
             .u32(3)
             .bytes(b"no\x1b[2J\r\nroot: ok")
             .bytes(b"");
-        Some(body.message(101))
+        Some(body.message(straumr_sftp::wire::kind::STATUS))
     });
     let error = sftp.stat("/a\nb").unwrap_err();
     assert!(error.is_permission_denied());
@@ -452,7 +455,7 @@ fn a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session() {
     assert_eq!(checkpoint.offset, 123_456);
     assert!(matches!(
         sftp.download_with("/b", &mut sink, &options, &mut checkpoint),
-        Err(Error::InvalidPath(_))
+        Err(Error::CheckpointMismatch)
     ));
     sink.1 = usize::MAX;
     let size = sftp
@@ -641,7 +644,7 @@ fn a_file_from_another_session_is_refused() {
     let server = || answering(quick(), &[], file(pattern(10), 10));
     let (mut one, mut two) = (server(), server());
     let file = one.open("/a", 1, &Attrs::default()).unwrap();
-    assert!(matches!(two.file_attrs(&file), Err(Error::InvalidPath(_))));
+    assert!(matches!(two.file_attrs(&file), Err(Error::ForeignHandle)));
     let mut buf = [0; 20];
     assert_eq!(one.read_at(&file, 4, &mut buf).unwrap(), 6);
     one.close_file(file).unwrap();
@@ -733,7 +736,7 @@ fn attributes_without_content_count_against_a_listing() {
             READDIR => {
                 let mut body = fields().u32(r.id).u32(1).bytes(b"a").bytes(b"");
                 body.0.extend(&attrs.0);
-                body.message(104)
+                body.message(straumr_sftp::wire::kind::NAME)
             }
             _ => status(r.id, code::OK),
         })

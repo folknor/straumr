@@ -1,5 +1,5 @@
 #![doc = include_str!("../README.md")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod api;
@@ -13,11 +13,17 @@ mod ssh;
 pub mod tokio;
 mod transport;
 mod types;
+// The sans-IO Session accepts wire requests and yields wire replies, so
+// custom transports need these types alongside the high-level client.
+#[cfg(windows)]
+mod windows_pipe;
 pub mod wire;
 
 pub use blocking::Sftp;
 pub use error::{Error, Failure, PipeFailure, Result};
-pub use ssh::{Auth, HostKeyPolicy, Secret, SshCommand, SshConfig, SshConfigFile};
+pub use ssh::{
+    Auth, HostKeyPolicy, Secret, SshCommand, SshConfig, SshConfigFile, ValidatedSshConfig,
+};
 pub use types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,

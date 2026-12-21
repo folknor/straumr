@@ -7,7 +7,7 @@
 //! [`Client::settle`], which closes, removes and waits until the server has
 //! answered everything, so no old request can overlap a new one.
 
-use crate::limits::{LAST_WORDS, MAX_LISTING, OVERHEAD};
+use crate::limits::{MAX_LISTING, OVERHEAD};
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Failure, Result, sanitize_line};
 use crate::session::{MAX_OUTSTANDING, RequestId, Session};
-use crate::transport::{Sink, Source, Transport};
+use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,
@@ -96,12 +96,21 @@ impl<T: Transport> Client<T> {
         transport: T,
         options: SessionOptions,
         deadline: Instant,
+        is_ssh: bool,
     ) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut client = Self {
             session: Session::new(),
             transport,
-            entropy: Box::new(|dest| getrandom::fill(dest).map_err(|_| Error::RandomUnavailable)),
+            entropy: Box::new(|dest| {
+                getrandom::fill(dest)
+                    .inspect_err(|_| {
+                        straumr_diagnostics::report!(
+                            straumr_diagnostics::Event::EntropyUnavailable
+                        );
+                    })
+                    .map_err(|_| Error::RandomUnavailable)
+            }),
             limits: Limits::default(),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             dead: false,
@@ -125,7 +134,7 @@ impl<T: Transport> Client<T> {
             Err(Error::Closed(failure)) if client.session.is_ready() => {
                 Err(Error::Connect(failure))
             }
-            Err(Error::Closed(failure)) => Err(client.transport.startup_error(failure)),
+            Err(Error::Closed(failure)) => Err(crate::ssh::startup_error(is_ssh, failure)),
             Err(error) => Err(error),
         }
     }
@@ -192,9 +201,9 @@ impl<T: Transport> Client<T> {
                 };
                 return Ok(());
             }
-            Err(Error::TimedOut(_)) if deadline < idle => Error::TimedOut(DEADLINE),
-            Err(Error::TimedOut(_)) => Error::TimedOut("no progress from the server"),
-            Err(error) => error,
+            Err(StepError::Deadline) if deadline < idle => Error::TimedOut(DEADLINE),
+            Err(StepError::Deadline) => Error::TimedOut("no progress from the server"),
+            Err(StepError::Transport(error)) => error,
         };
         Err(self.fail(error).await)
     }
@@ -219,7 +228,7 @@ impl<T: Transport> Client<T> {
                 self.0.abort();
             }
         }
-        let until = after((self.options.clock)(), LAST_WORDS);
+        let until = after((self.options.clock)(), self.options.last_words_timeout);
         let until = self.deadline.map_or(until, |hard| hard.min(until));
         let transport = Abort(&mut self.transport);
         poll_fn(|cx| transport.0.poll_failure(cx, until)).await
@@ -228,7 +237,11 @@ impl<T: Transport> Client<T> {
     fn die(&mut self) {
         self.dead = true;
         if let Some(atomic) = self.atomic.take() {
-            self.interrupted = Some(atomic.record());
+            let record = atomic.record();
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpUploadTemporaryRetained {
+                confirmed: record.leftover == Leftover::Present
+            });
+            self.interrupted = Some(record);
         }
     }
 
@@ -258,6 +271,7 @@ impl<T: Transport> Client<T> {
     /// arrive, and the server for its replies to be read.
     async fn local<R>(
         &mut self,
+        operation: &'static str,
         mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
     ) -> Result<R> {
         let (transport, session) = (&mut self.transport, &mut self.session);
@@ -269,7 +283,12 @@ impl<T: Transport> Client<T> {
             if let Err(error) = transport.pump(cx, session) {
                 return Poll::Ready(Err(error));
             }
-            poll(cx).map_err(Error::Local)
+            poll(cx).map_err(|error| {
+                Error::Local(std::io::Error::new(
+                    error.kind(),
+                    format!("{operation}: {error}"),
+                ))
+            })
         })
         .await;
         match result {
@@ -366,6 +385,9 @@ impl<T: Transport> Client<T> {
                 let leftover = if gone {
                     Leftover::None
                 } else {
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::SftpUploadTemporaryRetained { confirmed: true }
+                    );
                     Leftover::Present
                 };
                 (Publication::NotPublished, leftover)
@@ -399,15 +421,22 @@ impl<T: Transport> Client<T> {
         ok(reply, name, &show(path))
     }
 
+    // The public wire encoder must check paths from independent callers.
+    // Validate here too so an invalid high-level call never settles requests
+    // left behind by another operation.
+    async fn path_reply(&mut self, path: &[u8], request: Request<'_>) -> Result<Reply> {
+        check_path(path)?;
+        self.settle().await?;
+        self.call(&request).await
+    }
+
     async fn attrs(
         &mut self,
         name: &'static str,
         path: &[u8],
         request: Request<'_>,
     ) -> Result<Attrs> {
-        check_path(path)?;
-        self.settle().await?;
-        match self.call(&request).await? {
+        match self.path_reply(path, request).await? {
             Reply::Attrs(attrs) => Ok(attrs),
             other => Err(refused(other, name, &show(path))),
         }
@@ -419,9 +448,7 @@ impl<T: Transport> Client<T> {
         path: &[u8],
         request: Request<'_>,
     ) -> Result<Vec<u8>> {
-        check_path(path)?;
-        self.settle().await?;
-        match self.call(&request).await? {
+        match self.path_reply(path, request).await? {
             // The session lets only a single name through.
             Reply::Name(mut names) if !names.is_empty() => Ok(names.remove(0).filename),
             other => Err(refused(other, name, &show(path))),
@@ -674,7 +701,7 @@ impl<T: Transport> Client<T> {
         if file.session == self.id {
             Ok(())
         } else {
-            Err(Error::InvalidPath("the file belongs to another session"))
+            Err(Error::ForeignHandle)
         }
     }
 
@@ -827,7 +854,9 @@ impl<T: Transport> Client<T> {
         while filled < buf.len() {
             let rest = &mut buf[filled..];
             let room = rest.len();
-            let count = self.local(|cx| source.poll_read(cx, rest)).await?;
+            let count = self
+                .local("reading the upload source", |cx| source.poll_read(cx, rest))
+                .await?;
             if count > room {
                 return Err(Error::Local(std::io::Error::other(
                     "the source claims to have read more than it was asked for",
@@ -850,7 +879,9 @@ impl<T: Transport> Client<T> {
         offset: &mut u64,
     ) -> Result<()> {
         while !data.is_empty() {
-            let count = self.local(|cx| sink.poll_write(cx, data)).await?;
+            let count = self
+                .local("writing the download sink", |cx| sink.poll_write(cx, data))
+                .await?;
             if count == 0 || count > data.len() {
                 return Err(Error::Local(std::io::ErrorKind::WriteZero.into()));
             }
@@ -871,7 +902,7 @@ impl<T: Transport> Client<T> {
         if checkpoint.path.is_empty() && checkpoint.offset == 0 {
             checkpoint.path = path.to_vec();
         } else if checkpoint.path != path {
-            return Err(Error::InvalidPath("the checkpoint is for another file"));
+            return Err(Error::CheckpointMismatch);
         }
         self.settle().await?;
         let result = self.download_inner(path, sink, options, checkpoint).await;
@@ -997,7 +1028,8 @@ impl<T: Transport> Client<T> {
             }
         }
         // Last, because for an empty file this is what creates the local one.
-        self.local(|cx| sink.poll_flush(cx)).await?;
+        self.local("flushing the download sink", |cx| sink.poll_flush(cx))
+            .await?;
         Ok(checkpoint.offset)
     }
 
@@ -1012,7 +1044,7 @@ impl<T: Transport> Client<T> {
         if checkpoint.path.is_empty() && checkpoint.offset == 0 {
             checkpoint.path = path.to_vec();
         } else if checkpoint.path != path {
-            return Err(Error::InvalidPath("the checkpoint is for another file"));
+            return Err(Error::CheckpointMismatch);
         }
         if options.fsync {
             self.need(Extension::FSYNC)?;
@@ -1256,7 +1288,7 @@ impl<T: Transport> Client<T> {
         if self.dead {
             return result;
         }
-        let until = after((self.options.clock)(), self.options.idle_timeout);
+        let until = after((self.options.clock)(), self.options.shutdown_timeout);
         let until = self.deadline.map_or(until, |hard| hard.min(until));
         let (transport, session) = (&mut self.transport, &mut self.session);
         poll_fn(|cx| transport.poll_close(cx, session, until)).await;

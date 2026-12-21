@@ -13,8 +13,7 @@ use std::collections::HashMap;
 use crate::error::{Error, Result};
 use crate::wire::{self, Decoder, Limits, Message, Reply, Request, StatVfs, protocol, status};
 
-/// How many requests may await a reply.
-pub const MAX_OUTSTANDING: usize = 1024;
+pub use crate::limits::MAX_OUTSTANDING;
 
 /// Names one request of one [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +36,7 @@ enum Expect {
 struct Pending {
     expect: Expect,
     abandoned: bool,
+    close: bool,
     /// Where the request ends in all the bytes ever queued.
     end: u64,
 }
@@ -145,6 +145,9 @@ impl Session {
 
     /// Queue the close of a handle whose owner is gone.
     pub fn close_abandoned(&mut self, handle: &[u8]) -> Result<()> {
+        if handle.len() > wire::MAX_HANDLE {
+            return Err(Error::LimitExceeded("the handle to close is too long"));
+        }
         if self.pending.len() >= MAX_OUTSTANDING + CLOSE_RESERVE {
             return Err(Error::LimitExceeded("too many handles to clean up"));
         }
@@ -152,6 +155,11 @@ impl Session {
     }
 
     fn queue(&mut self, request: &Request<'_>, abandoned: bool) -> Result<RequestId> {
+        // Keep consumed bytes from accumulating if writes and requests interleave.
+        if self.output.len() + wire::MAX_PACKET + 4 > crate::limits::OUTPUT_BUFFER {
+            self.output.drain(..self.written);
+            self.written = 0;
+        }
         let id = self.free_id();
         request.encode(id, &mut self.output)?;
         let expect = match request {
@@ -168,6 +176,7 @@ impl Session {
         let pending = Pending {
             expect,
             abandoned,
+            close: matches!(request, Request::Close { .. }),
             end,
         };
         self.pending.insert(id, pending);
@@ -252,6 +261,12 @@ impl Session {
             return Err(protocol(format!("a reply that does not fit request {id}")));
         }
         let abandoned = pending.abandoned;
+        if pending.close
+            && let Reply::Status(status) = &reply
+            && status.code != status::OK
+        {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused);
+        }
         self.pending.remove(&id);
         if abandoned {
             self.discard(reply)?;

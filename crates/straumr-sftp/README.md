@@ -37,6 +37,10 @@ credentials are `Error::Authentication`, and everything else is
 `Error::Connect` with what `ssh` said. These categories rest on OpenSSH's
 wording, so use them for messages and not for security decisions.
 
+With diagnostics active, `HostKeyPolicy::AcceptNew` reports a newly recorded
+key using OpenSSH's own log from a private temporary directory. The event
+contains no host, key or process output.
+
 A password or passphrase reaches `ssh` through its environment. The same user
 and root can read it there while the connection lasts. `SshConfig::askpass`
 takes a program of your own instead. If `ssh` ever words its question
@@ -48,7 +52,7 @@ program that speaks SFTP.
 
 ## Time limits
 
-Both connection and idle timeouts must be positive and at most one day.
+All session timeouts must be positive and at most one day.
 `connect_timeout` covers everything until the session is usable, though
 checking the files in the settings and starting the process cannot be
 interrupted.
@@ -81,3 +85,41 @@ reply is tens to hundreds of KiB, so the client hands each one's buffer back
 with `Session::recycle` once its bytes are delivered, and the next reply is
 decoded into it; a driver of its own does the same. Which allocator a service
 runs on is the application's decision.
+
+## Resource limits
+
+| Resource | Limit |
+|---|---|
+| Wire packet body and received handle | 256 KiB and 256 bytes |
+| Ordinary outstanding requests and uncollected replies combined | 1024 |
+| Additional abandoned-handle closes | 1024, each at most 269 bytes including framing |
+| Tokio queued output | At most 268,715,008 encoded bytes in the session, including consumed prefixes awaiting compaction. Each write offers at most 64 KiB to the pipe or caller-supplied writer, which has its own buffering. |
+| Blocking queued output | At most 4 MiB in the handoff queue and 4 MiB in the writer's current batch, in addition to the session output bound |
+| Blocking received queue | At most 1 MiB plus one 64 KiB read, less one byte |
+| Driver read/write batch | 64 KiB for both drivers |
+| Process stderr | Last 16 KiB retained, read in 4 KiB batches |
+| Reusable reply buffers | Up to four data buffers of at most 256 KiB capacity each |
+| Transfer defaults and ceiling | 32 KiB chunks and 64 requests by default. Transfer windows are capped at half the ordinary slots. Negotiated server limits and packet framing can reduce chunks. |
+| Directory listing | One million entries by default and a fixed 256 MiB estimated memory limit |
+| Transfer size | Optional caller limit for downloads. File offsets are unsigned 64-bit values. |
+| Timeouts | Connection 30 s, idle 60 s, shutdown 60 s and stderr/status collection 2 s by default. Each must be positive and at most one day. |
+
+The output bound counts encoded bytes, with up to 1024 full ordinary packets
+plus 1024 close packets. Allocator capacity and operating-system pipe buffers
+are separate. Blocking stderr uses nonblocking reads on Unix and checks for available bytes
+on Windows. A descendant holding stderr open can delay diagnostic collection
+until its deadline. Tokio uses readiness on Unix and checks for available bytes
+on Windows, and cancels the stderr task when the child is released. Its process and
+time APIs are enabled only with the crate's `tokio` feature.
+
+`SshConfig::validate` prepares a reusable command template for
+`connect_validated`. It resolves the executable and captures the environment
+at validation time. Use a trusted absolute `SshConfig::program` path when
+the system copy is older than the supported floor or PATH contains a shadowing
+binary. The command sets `PermitRemoteOpen=none` with forwarding disabled.
+That option requires the OpenSSH 8.5 parser before authentication can begin.
+Reading a user or explicit SSH configuration file requires OpenSSH 8.7 for
+`StdinNull` and `ForkAfterAuthentication`. On
+Windows the password and passphrase methods require an explicit askpass program. System configuration and key file contents are read by ssh itself
+on each connection. `Secret` clears its own storage on drop. Copies held by
+the prepared command, the OS, and ssh are outside that storage.

@@ -10,12 +10,8 @@ use crate::error::{Error, Result, sanitize_line};
 /// The protocol version this crate speaks.
 pub const VERSION: u32 = 3;
 
-/// The largest message accepted, without its length prefix. This is the limit
-/// OpenSSH uses in both directions.
-pub const MAX_PACKET: usize = 256 * 1024;
-
-/// The longest handle the protocol allows.
-pub const MAX_HANDLE: usize = 256;
+use crate::limits::SPARE_DATA;
+pub use crate::limits::{MAX_HANDLE, MAX_PACKET};
 
 #[doc(hidden)]
 pub mod kind {
@@ -269,6 +265,7 @@ impl Attrs {
 /// A request from the client. Paths and handles are byte strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(missing_docs, reason = "the fields are those of the protocol")]
+#[non_exhaustive]
 pub enum Request<'a> {
     Open {
         path: &'a [u8],
@@ -534,6 +531,7 @@ pub struct Name {
 /// A reply from the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(missing_docs, reason = "the variants are those of the protocol")]
+#[non_exhaustive]
 pub enum Reply {
     Status(Status),
     Handle(Vec<u8>),
@@ -546,6 +544,7 @@ pub enum Reply {
 
 /// A message from the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Message {
     /// The answer to [`init`].
     Version {
@@ -719,12 +718,6 @@ pub struct Decoder {
     /// Spent `DATA` buffers, filled again by the next replies.
     spare: Vec<Vec<u8>>,
 }
-
-/// How many spent `DATA` buffers a [`Decoder`] keeps. A read reply is up to
-/// the server's packet size, tens to hundreds of KiB, so a new one per reply
-/// often goes through `mmap` under glibc; a few spares cover a transfer that
-/// hands each buffer back before it waits for the next reply.
-const SPARE_DATA: usize = 4;
 
 impl Decoder {
     /// Take back the buffer of a [`Reply::Data`] once its bytes are used, to

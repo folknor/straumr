@@ -6,6 +6,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::io::Read;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,8 +21,17 @@ pub(crate) fn pipe_stdio(command: &mut Command) {
         .stderr(Stdio::piped());
 }
 
+pub(crate) fn prepare_process(command: &mut Command) -> impl Fn(std::io::Error) -> Error + use<> {
+    pipe_stdio(command);
+    let program = command.get_program().to_owned();
+    move |source| Error::Spawn {
+        program: program.clone(),
+        source,
+    }
+}
+
 /// A password or a passphrase. Its `Debug` output hides the value.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Secret(String);
 
 impl Secret {
@@ -30,7 +40,7 @@ impl Secret {
         Self(value.into())
     }
 
-    /// `ssh` reads one line of at most 1023 bytes and drops the rest without
+    /// OpenSSH readpass.c ssh_askpass reads one line of at most 1023 bytes and drops the rest without
     /// a word, so anything longer would be sent wrong.
     fn checked(&self) -> Result<&str> {
         if self.0.is_empty() {
@@ -42,6 +52,24 @@ impl Secret {
             ));
         }
         Ok(&self.0)
+    }
+}
+
+impl Drop for Secret {
+    #[allow(unsafe_code, reason = "wipe the owned allocation with volatile stores")]
+    fn drop(&mut self) {
+        // SAFETY: this is the exclusively borrowed backing allocation of
+        // the secret. Zero is valid UTF-8 and the initialized length is unchanged.
+        unsafe {
+            let bytes = self.0.as_mut_vec();
+            for byte in &mut *bytes {
+                std::ptr::write_volatile(byte, 0);
+            }
+            for byte in bytes.spare_capacity_mut() {
+                std::ptr::write_volatile(byte.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -64,7 +92,7 @@ impl fmt::Debug for Secret {
 }
 
 /// How to log in.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum Auth {
     /// Whatever `ssh` finds without asking: the agent, the user's default
@@ -84,6 +112,7 @@ pub enum Auth {
 
 /// What to do about a server whose key is not in the known hosts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HostKeyPolicy {
     /// Refuse it.
     #[default]
@@ -97,6 +126,7 @@ pub enum HostKeyPolicy {
 
 /// Which configuration files `ssh` reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SshConfigFile {
     /// None. `ssh` gets a small, fixed environment too.
     #[default]
@@ -104,6 +134,7 @@ pub enum SshConfigFile {
     /// The user's and the system's. These can redirect the connection, change
     /// the name a host key is looked up by, and run commands, so they are
     /// trusted like this program. `ssh` inherits the environment.
+    /// Requires OpenSSH 8.7 for the options that keep stdin and the process attached.
     User,
     /// This one, under the same terms as [`SshConfigFile::User`].
     File(PathBuf),
@@ -130,6 +161,47 @@ pub struct SshConfig {
     options: Vec<(String, String)>,
 }
 
+/// An SSH command template with paths and environment resolved at validation time.
+///
+/// The template may hold credentials in its environment. Its debug output is
+/// redacted, and it should be kept only as long as reconnects are needed.
+pub struct ValidatedSshConfig(SshCommand);
+
+impl fmt::Debug for ValidatedSshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatedSshConfig").finish_non_exhaustive()
+    }
+}
+
+impl ValidatedSshConfig {
+    /// Build a fresh command without re-reading the caller's working directory,
+    /// environment, or configuration settings.
+    pub fn command(&self, connect_timeout: Duration) -> Result<SshCommand> {
+        crate::limits::validate_timeout(connect_timeout)?;
+        let template = &self.0.command;
+        let mut command = Command::new(template.get_program());
+        connect_timeout_arg(&mut command, connect_timeout);
+        command.args(template.get_args().skip(2)).env_clear();
+        for (name, value) in template.get_envs() {
+            if let Some(value) = value {
+                command.env(name, value);
+            }
+        }
+        pipe_stdio(&mut command);
+        Ok(SshCommand {
+            command,
+            accepts_new: self.0.accepts_new,
+            inherits_environment: false,
+        })
+    }
+}
+
+fn connect_timeout_arg(command: &mut Command, timeout: Duration) {
+    // OpenSSH accepts whole seconds. The driver enforces the precise deadline.
+    let seconds = timeout.as_secs() + u64::from(timeout.subsec_nanos() != 0);
+    command.arg("-o").arg(format!("ConnectTimeout={seconds}"));
+}
+
 impl fmt::Debug for SshConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshConfig").finish_non_exhaustive()
@@ -137,7 +209,11 @@ impl fmt::Debug for SshConfig {
 }
 
 /// A prepared OpenSSH command with redacted debug output.
-pub struct SshCommand(Command);
+pub struct SshCommand {
+    command: Command,
+    accepts_new: bool,
+    inherits_environment: bool,
+}
 
 impl fmt::Debug for SshCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -148,7 +224,39 @@ impl fmt::Debug for SshCommand {
 impl SshCommand {
     /// Extract the command for spawning. Its environment can contain credentials.
     pub fn into_command(self) -> Command {
-        self.0
+        self.command
+    }
+
+    pub(crate) fn for_driver(self) -> (Command, Option<std::sync::Arc<HostKeyLog>>) {
+        if !self.accepts_new || !straumr_diagnostics::enabled() {
+            return (self.command, None);
+        }
+        let Some(log) = HostKeyLog::new() else {
+            return (self.command, None);
+        };
+
+        // -E separates OpenSSH's own messages from remote channel stderr.
+        // Force only the host-key routine to log while leaving banners off.
+        let mut command = Command::new(self.command.get_program());
+        command
+            .arg("-E")
+            .arg(log.0.join("ssh.log"))
+            .args(["-o", "LogVerbose=*sshconnect.c:check_host_key():*"])
+            .args(self.command.get_args())
+            .env_clear();
+        // Command exposes environment overrides but keeps its inheritance
+        // setting private, so the template records it separately.
+        if self.inherits_environment {
+            command.envs(std::env::vars_os());
+        }
+        for (name, value) in self.command.get_envs() {
+            if let Some(value) = value {
+                command.env(name, value);
+            } else {
+                command.env_remove(name);
+            }
+        }
+        (command, Some(std::sync::Arc::new(log)))
     }
 }
 
@@ -254,16 +362,40 @@ impl SshConfig {
         self
     }
 
+    /// Resolve local settings once for subsequent connections.
+    pub fn validate(&self) -> Result<ValidatedSshConfig> {
+        let mut config = self.clone();
+        let program = config.ssh_program();
+        let resolved = resolve_program(&program).ok_or_else(|| {
+            self::config(format!("cannot resolve SSH program {}", program.display()))
+        })?;
+        config.program = Some(resolved);
+        Ok(ValidatedSshConfig(
+            config.build_command(Duration::from_secs(1), true)?,
+        ))
+    }
+
     /// Check the settings and build the command. Its standard streams are
     /// pipes.
     pub fn command(&self, connect_timeout: Duration) -> Result<SshCommand> {
+        self.build_command(connect_timeout, false)
+    }
+
+    fn build_command(
+        &self,
+        connect_timeout: Duration,
+        snapshot_environment: bool,
+    ) -> Result<SshCommand> {
         crate::limits::validate_timeout(connect_timeout)?;
         check_host(&self.host)?;
-        let isolated = self.config == SshConfigFile::Isolated;
+        let isolated = matches!(self.config, SshConfigFile::Isolated);
         let mut command = Command::new(self.ssh_program());
+        connect_timeout_arg(&mut command, connect_timeout);
         pipe_stdio(&mut command);
         if isolated {
             self.isolate_environment(&mut command);
+        } else if snapshot_environment {
+            command.env_clear().envs(std::env::vars_os());
         }
 
         match &self.config {
@@ -281,15 +413,14 @@ impl SshConfig {
         let mut set = |name: &str, value: &str| {
             command.arg("-o").arg(format!("{name}={value}"));
         };
-        // OpenSSH accepts whole seconds. The driver enforces the precise deadline.
-        let seconds = (connect_timeout.as_secs() + u64::from(connect_timeout.subsec_nanos() != 0))
-            .to_string();
-        set("ConnectTimeout", &seconds);
         // At this level the server's banner is not shown, so it cannot pose
         // as a message from ssh.
         set("LogLevel", "ERROR");
         set("RequestTTY", "no");
         set("ClearAllForwardings", "yes");
+        // This OpenSSH 8.5 option is inert with all forwards cleared. Older
+        // clients fail in their option parser before they can prompt on a tty.
+        set("PermitRemoteOpen", "none");
         set("ForwardAgent", "no");
         set("ForwardX11", "no");
         set("ControlMaster", "no");
@@ -374,7 +505,11 @@ impl SshConfig {
         }
         command.args(["-s", "--", &self.host, "sftp"]);
         self.set_askpass(&mut command, secret, &prompts, isolated)?;
-        Ok(SshCommand(command))
+        Ok(SshCommand {
+            command,
+            accepts_new: self.host_key_policy == HostKeyPolicy::AcceptNew,
+            inherits_environment: !isolated && !snapshot_environment,
+        })
     }
 
     fn ssh_program(&self) -> PathBuf {
@@ -382,7 +517,7 @@ impl SshConfig {
             Some(path) => path.clone(),
             None => {
                 let usual = PathBuf::from("/usr/bin/ssh");
-                if usual.exists() {
+                if executable(&usual) {
                     usual
                 } else {
                     PathBuf::from("ssh")
@@ -409,7 +544,7 @@ impl SshConfig {
             "TMP",
         ];
         command.env_clear();
-        let agent = (self.auth == Auth::Default).then_some("SSH_AUTH_SOCK");
+        let agent = matches!(self.auth, Auth::Default).then_some("SSH_AUTH_SOCK");
         for name in KEEP.iter().copied().chain(agent) {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
@@ -444,14 +579,9 @@ impl SshConfig {
                 "with a configuration file, a password or passphrase needs an askpass program",
             ));
         }
-        let printenv = ["/usr/bin/printenv", "/bin/printenv"]
-            .into_iter()
-            .find(|path| Path::new(path).exists())
-            .ok_or_else(|| {
-                config(
-                    "there is no printenv here; a password or passphrase needs an askpass program",
-                )
-            })?;
+        let printenv = printenv_program().ok_or_else(|| {
+            config("there is no printenv here; a password or passphrase needs an askpass program")
+        })?;
         if prompts.iter().any(|prompt| prompt.contains('=')) {
             return Err(config(
                 "with '=' in the user name or key path, a secret needs an askpass program",
@@ -475,7 +605,7 @@ impl SshConfig {
     }
 }
 
-/// The question `ssh` asks for a password, also as older versions shorten it.
+/// Mirrors OpenSSH sshconnect2.c userauth_passwd, including its older byte cuts.
 /// `host` is the name the host key is looked up by.
 fn password_prompts(user: &str, host: &str) -> Vec<String> {
     vec![
@@ -484,7 +614,7 @@ fn password_prompts(user: &str, host: &str) -> Vec<String> {
     ]
 }
 
-/// The question `ssh` asks for the passphrase of the key at `path`.
+/// Mirrors OpenSSH sshconnect2.c load_identity_file, including the older byte cut.
 fn passphrase_prompts(path: &Path) -> Result<Vec<String>> {
     let path = text(path)?;
     if path.len() > 100 && !path.is_char_boundary(100) {
@@ -506,6 +636,45 @@ fn cut(s: &str, max: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+fn resolve_program(program: &Path) -> Option<PathBuf> {
+    if program.components().count() != 1 {
+        return absolute(program).ok().filter(|path| executable(path));
+    }
+    let search_path = std::env::var_os("PATH")?;
+    std::env::split_paths(&search_path).find_map(|dir| {
+        let mut candidate = absolute(&dir.join(program)).ok()?;
+        if cfg!(windows) && candidate.extension().is_none() {
+            candidate.set_extension("exe");
+        }
+        executable(&candidate).then_some(candidate)
+    })
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata().is_ok_and(|metadata| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        metadata.is_file()
+    })
+}
+
+fn printenv_program() -> Option<&'static Path> {
+    // The stock Windows OpenSSH installation has no printenv. Require a
+    // caller-selected helper there instead of using an arbitrary PATH entry.
+    if cfg!(windows) {
+        return None;
+    }
+    ["/usr/bin/printenv", "/bin/printenv"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| executable(path))
 }
 
 fn config(text: impl Into<String>) -> Error {
@@ -598,6 +767,94 @@ fn quote(path: &Path) -> Result<String> {
     Ok(quoted)
 }
 
+pub(crate) struct HostKeyLog(PathBuf);
+
+impl HostKeyLog {
+    fn new() -> Option<Self> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)
+            .inspect_err(|_| {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+            })
+            .ok()?;
+        let dir =
+            std::env::temp_dir().join(format!("straumr-ssh-{:032x}", u128::from_ne_bytes(nonce)));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).ok()?;
+        let log = Self(dir);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(log.0.join("ssh.log")).ok()?;
+        Some(log)
+    }
+
+    pub(crate) fn finish<T>(&self, result: Result<T>) -> Result<T> {
+        let mut bytes = Vec::new();
+        if let Ok(file) = std::fs::File::open(self.0.join("ssh.log")) {
+            drop(
+                file.take(crate::limits::STDERR_TAIL as u64)
+                    .read_to_end(&mut bytes),
+            );
+        }
+        // Unix unlinks an open log immediately. On platforms where the
+        // child still holds it open, the process retains the cleanup guard.
+        self.remove();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.lines().any(|line| {
+            line.split_once(":check_host_key():")
+                .is_some_and(|(file, message)| {
+                    file.ends_with("sshconnect.c")
+                        && message.contains("): Warning: Permanently added '")
+                        && message.ends_with("to the list of known hosts.")
+                })
+        }) {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted);
+        }
+        match result {
+            Err(
+                Error::Connect(mut failure)
+                | Error::HostKey(mut failure)
+                | Error::Authentication(mut failure),
+            ) if !bytes.is_empty() => {
+                // Preserve classification and the local error text when -E
+                // moves OpenSSH's output out of the driver's stderr pipe.
+                let mut local = Tail::default();
+                local.push(&bytes);
+                let stderr = std::mem::replace(&mut failure.message, local.failure(None).message);
+                match classify(failure) {
+                    Error::Connect(mut failure) if !stderr.is_empty() => {
+                        failure.message = stderr;
+                        Err(Error::Connect(failure))
+                    }
+                    error => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+
+    fn remove(&self) {
+        drop(std::fs::remove_file(self.0.join("ssh.log")));
+        drop(std::fs::remove_dir(&self.0));
+    }
+}
+
+impl Drop for HostKeyLog {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 /// Say why `ssh` ended before there was a session.
 ///
 /// The categories rest on the wording of OpenSSH, and whole lines are
@@ -609,6 +866,8 @@ pub(crate) fn startup_error(is_ssh: bool, failure: Failure) -> Error {
     classify(failure)
 }
 
+// OpenSSH sshconnect.c emits host-key refusal and sshconnect2.c reports
+// exhausted authentication methods. These strings are diagnostic categories.
 fn classify(failure: Failure) -> Error {
     let mut lines = failure.message.lines().map(str::trim_end);
     if lines
@@ -642,8 +901,24 @@ pub(crate) struct Tail {
 }
 
 impl Tail {
-    pub(crate) fn record_read_error(&mut self, error: &std::io::Error) {
-        self.read_error = Some(PipeFailure::new("reading process stderr", error));
+    pub(crate) fn record_read(&mut self, buf: &[u8], result: std::io::Result<usize>) -> bool {
+        let count = result.unwrap_or_else(|error| {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
+                stderr: true,
+                kind: error.kind(),
+            });
+            self.read_error = Some(PipeFailure::new("reading process stderr", &error));
+            0
+        });
+        self.push(&buf[..count]);
+        self.ended = count == 0;
+        #[cfg(feature = "tokio")]
+        if self.ended
+            && let Some(waker) = self.waker.take()
+        {
+            waker.wake();
+        }
+        self.ended
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) {
@@ -668,6 +943,7 @@ impl Tail {
             exit: exit.map(|exit| exit.to_string_lossy().into_owned()),
             message: text.to_owned(),
             io: self.read_error,
+            cleanup: None,
         }
     }
 }

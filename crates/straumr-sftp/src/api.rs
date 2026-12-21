@@ -2,6 +2,8 @@
 
 /// `$run` waits for an operation in the way of the driver; `$async` is the
 /// `async` keyword, or nothing.
+// Both drivers expose the same operations. The supplied dispatch macro is
+// the boundary between awaiting in Tokio and polling once in the blocking API.
 macro_rules! shared_methods {
     ($run:ident, $adapter:ident, [$($read:tt)+], [$($write:tt)+] $(, $async:tt)?) => {
         /// The extensions the server listed, as name and data.

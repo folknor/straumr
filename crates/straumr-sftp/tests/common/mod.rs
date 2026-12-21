@@ -214,3 +214,25 @@ pub fn pattern(length: usize) -> Vec<u8> {
         .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
         .collect()
 }
+
+/// A short-lived descendant probes the stderr pipe after the session closes.
+pub fn inherited_stderr_command(marker: &std::path::Path) -> Command {
+    let mut command = straumr_test_support::require_peer("sh");
+    command
+        .args([
+            "-c",
+            r#"
+        (
+            trap '' PIPE
+            exec 3>&2
+            sleep 0.5
+            if printf late >&3 2>/dev/null; then printf open; else printf closed; fi
+        ) </dev/null > "$1" &
+        printf 'final\n' >&2
+        exit 7
+    "#,
+            "sftp-stderr-test",
+        ])
+        .arg(marker);
+    command
+}

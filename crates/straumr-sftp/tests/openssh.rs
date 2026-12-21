@@ -141,6 +141,25 @@ fn an_encrypted_key_needs_its_passphrase() {
 }
 
 #[test]
+fn validated_reconnect_and_askpass_line_boundary() {
+    let world = World::new();
+    let passphrase = "x".repeat(1023);
+    world.keygen("long", &passphrase);
+    fs::copy(world.dir.path("long.pub"), world.dir.path("authorized")).unwrap();
+    let config = world.config(world.key("long", Some(&passphrase)));
+    let validated = config.validate().unwrap();
+    for _ in 0..2 {
+        Sftp::connect_validated(&validated, quick())
+            .unwrap()
+            .close()
+            .unwrap();
+    }
+    let too_long = format!("{passphrase}x");
+    let error = connect(&world.config(world.key("long", Some(&too_long)))).unwrap_err();
+    assert!(matches!(error, Error::InvalidConfig(_)));
+}
+
+#[test]
 fn paths_with_every_special_character_are_taken_literally() {
     let world = World::new();
     let odd = world.dir.path("odd %h \"q\" #\\ ~ it's");
@@ -158,6 +177,14 @@ fn paths_with_every_special_character_are_taken_literally() {
 
 #[test]
 fn unknown_and_changed_host_keys_are_refused() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACCEPTED: AtomicUsize = AtomicUsize::new(0);
+    straumr_diagnostics::set_observer(|event| {
+        if event == straumr_diagnostics::Event::SftpHostKeyAccepted {
+            ACCEPTED.fetch_add(1, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
     let world = World::new();
     for (known, text) in [
         ("empty", "No ED25519 host key is known"),
@@ -188,8 +215,11 @@ fn unknown_and_changed_host_keys_are_refused() {
         .known_hosts(world.dir.path("new"))
         .host_key_policy(HostKeyPolicy::AcceptNew);
     connect(&config).unwrap();
+    assert_eq!(ACCEPTED.load(Ordering::Relaxed), 1);
+    connect(&config).unwrap();
     let strict = config.host_key_policy(HostKeyPolicy::Strict);
     connect(&strict).unwrap();
+    assert_eq!(ACCEPTED.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -385,13 +415,15 @@ fn unusable_settings_fail_before_anything_runs() {
 fn text_after_the_server_has_spoken_is_not_about_the_login() {
     let world = World::new();
     // Says VERSION with the limits extension, then poses as ssh.
-    let body =
-        "printf '\\0\\0\\0\\040\\2\\0\\0\\0\\3\\0\\0\\0\\022limits@openssh.com\\0\\0\\0\\0011'
-echo 'Host key verification failed.' >&2
-exit 255";
+    let limits = std::str::from_utf8(straumr_sftp::wire::extension::LIMITS).unwrap();
+    fs::write(world.dir.path("version"), common::version(&[(limits, "1")])).unwrap();
+    let body = format!(
+        "cat '{}'\necho 'Host key verification failed.' >&2\nexit 255",
+        world.dir.remote("version"),
+    );
     let config = world
         .config(Auth::Default)
-        .program(world.script("pose", body));
+        .program(world.script("pose", &body));
     match connect(&config).unwrap_err() {
         Error::Connect(failure) => assert!(failure.message.contains("Host key")),
         error => panic!("{error}"),

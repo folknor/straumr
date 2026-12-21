@@ -413,7 +413,9 @@ fn chunks_are_sent_while_the_source_waits() {
                     // chunk only once this has been read.
                     _ => {
                         let body = common::fields().u32(r.id).u32(0);
-                        body.bytes(&[b'.'; 10_000]).bytes(b"").message(101)
+                        body.bytes(&[b'.'; 10_000])
+                            .bytes(b"")
+                            .message(straumr_sftp::wire::kind::STATUS)
                     }
                 })
             }
@@ -514,5 +516,84 @@ fn a_lost_connection_ends_an_upload_that_waits_for_its_source() {
         let upload = sftp.upload("/a", source);
         let result = tokio::time::timeout(Duration::from_secs(5), upload).await;
         assert!(matches!(result.unwrap(), Err(Error::Closed(_))));
+    });
+}
+
+#[test]
+fn local_files_resume_and_preserve_unopened_destination() {
+    run(async {
+        let scratch = Scratch::new();
+        let mut sftp = connect().await;
+        let remote = scratch.remote("remote");
+        let source = scratch.path("source");
+        let target = scratch.path("target");
+        fs::write(&source, b"abcdef").unwrap();
+        sftp.upload(&remote, &b"abc"[..]).await.unwrap();
+        let mut upload = UploadCheckpoint {
+            path: remote.as_bytes().to_vec(),
+            offset: 3,
+            ..UploadCheckpoint::default()
+        };
+        assert_eq!(
+            sftp.upload_file(&source, &remote, &UploadOptions::default(), &mut upload)
+                .await
+                .unwrap(),
+            6
+        );
+        fs::write(&target, b"abc stale bytes").unwrap();
+        let mut download = DownloadCheckpoint::default();
+        sftp.download_file(&remote, &target, &DownloadOptions::default(), &mut download)
+            .await
+            .unwrap();
+        download.offset = 3;
+        fs::write(&target, b"abc stale bytes").unwrap();
+        sftp.download_file(&remote, &target, &DownloadOptions::default(), &mut download)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"abcdef");
+        assert!(
+            sftp.download_file(
+                scratch.remote("missing"),
+                &target,
+                &DownloadOptions::default(),
+                &mut DownloadCheckpoint::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"abcdef");
+    });
+}
+
+#[test]
+fn inherited_stderr_does_not_delay_process_failure() {
+    run(async {
+        let scratch = Scratch::new();
+        let marker = scratch.path("stderr-probe");
+        let command = common::inherited_stderr_command(&marker);
+        let started = Instant::now();
+        let error = Sftp::from_command(
+            command,
+            SessionOptions {
+                last_words_timeout: Duration::from_millis(100),
+                ..quick()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(error, Error::Connect(failure) if failure.message == "final"));
+        loop {
+            let status = fs::read_to_string(&marker).unwrap_or_default();
+            if !status.is_empty() {
+                assert_eq!(status, "closed");
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "stderr probe did not run"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     });
 }

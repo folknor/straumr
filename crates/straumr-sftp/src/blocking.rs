@@ -23,8 +23,8 @@ use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, Result};
 use crate::session::Session;
-use crate::ssh::{SshConfig, Tail, startup_error};
-use crate::transport::{Blocking, Transport, retry};
+use crate::ssh::{SshConfig, Tail, ValidatedSshConfig};
+use crate::transport::{Blocking, StepError, Transport, retry};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
@@ -77,11 +77,11 @@ impl Shared {
     }
 
     fn hand_over(&self, state: &mut State, session: &mut Session) {
-        let room = state.outgoing.len() < SEND_BUFFER && !state.write_failed;
-        if room && !session.output().is_empty() {
+        let room = SEND_BUFFER.saturating_sub(state.outgoing.len());
+        let count = room.min(session.output().len());
+        if count != 0 && !state.write_failed {
             // Copied, so the session's output keeps its allocation.
-            let count = session.output().len();
-            state.outgoing.extend_from_slice(session.output());
+            state.outgoing.extend_from_slice(&session.output()[..count]);
             session.consume_output(count);
             self.changed.notify_all();
         }
@@ -183,6 +183,7 @@ type Interrupt = Box<dyn FnOnce() + Send>;
 
 struct Process {
     child: Child,
+    host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
     stderr: Arc<Mutex<Tail>>,
 }
 
@@ -211,8 +212,6 @@ struct Pipes {
     interrupt: Option<Interrupt>,
     /// What `State::written` was when `step` last returned.
     written: u64,
-    /// Kept apart from the process, which is gone once the session has ended.
-    is_ssh: bool,
 }
 
 impl Pipes {
@@ -221,7 +220,6 @@ impl Pipes {
         write: impl Write + Send + 'static,
         process: Option<Process>,
         interrupt: Option<Interrupt>,
-        is_ssh: bool,
     ) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         // Built first: dropping it on an error below stops what was started.
@@ -231,7 +229,6 @@ impl Pipes {
             process,
             interrupt,
             written: 0,
-            is_ssh,
         };
         let reader = Arc::clone(&shared);
         spawn("sftp-read", move || reader.read_loop(read))?;
@@ -239,9 +236,13 @@ impl Pipes {
         Ok(pipes)
     }
 
-    fn step(&mut self, session: &mut Session, deadline: Instant) -> Result<()> {
+    fn step(
+        &mut self,
+        session: &mut Session,
+        deadline: Instant,
+    ) -> std::result::Result<(), StepError> {
         if (self.clock)() >= deadline {
-            return Err(Error::TimedOut(""));
+            return Err(StepError::Deadline);
         }
         let mut state = self.shared.lock();
         loop {
@@ -253,18 +254,18 @@ impl Pipes {
                 let bytes = std::mem::take(&mut state.received);
                 drop(state);
                 self.shared.changed.notify_all();
-                return session.receive(&bytes);
+                return session.receive(&bytes).map_err(Into::into);
             }
             // With a failed write, replies to earlier requests may still come,
             // and the end of the other pipe follows.
             if state.read_ended {
-                return Err(Error::Closed(Failure::default()));
+                return Err(Error::Closed(Failure::default()).into());
             }
             if wrote {
                 return Ok(());
             }
             if (self.clock)() >= deadline {
-                return Err(Error::TimedOut(""));
+                return Err(StepError::Deadline);
             }
             state = self
                 .shared
@@ -293,7 +294,8 @@ impl Pipes {
         }
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> Option<PipeFailure> {
+        let mut failure = None;
         self.shared.lock().stop = true;
         self.shared.changed.notify_all();
         if let Some(interrupt) = self.interrupt.take() {
@@ -301,25 +303,41 @@ impl Pipes {
             drop(spawn("sftp-interrupt", interrupt));
         }
         if let Some(mut process) = self.process.take() {
+            match process.child.try_wait() {
+                Ok(Some(_)) => return None,
+                Ok(None) => {}
+                Err(error) => {
+                    failure = Some(PipeFailure::new("reaping the SFTP process", &error));
+                }
+            }
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
             if let Err(error) = process.child.kill() {
+                failure.get_or_insert(PipeFailure::new("killing the SFTP process", &error));
                 straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed {
                     kind: error.kind()
                 });
             }
             // It is gone at once as a rule. If not, do not wait here.
-            if matches!(process.child.try_wait(), Ok(None)) {
-                drop(spawn("sftp-reap", move || {
-                    drop(process.child.wait());
-                }));
+            match process.child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    drop(spawn("sftp-reap", move || {
+                        drop(process.child.wait());
+                        drop(process.host_key_log.take());
+                    }));
+                }
+                Err(error) => {
+                    failure.get_or_insert(PipeFailure::new("reaping the SFTP process", &error));
+                }
             }
         }
+        failure
     }
 }
 
 impl Drop for Pipes {
     fn drop(&mut self) {
-        self.stop();
+        let _failure = self.stop();
     }
 }
 
@@ -329,7 +347,7 @@ impl Transport for Pipes {
         _: &mut Context<'_>,
         session: &mut Session,
         deadline: Instant,
-    ) -> Poll<Result<()>> {
+    ) -> Poll<std::result::Result<(), StepError>> {
         Poll::Ready(self.step(session, deadline))
     }
 
@@ -372,12 +390,9 @@ impl Transport for Pipes {
                 complete
             });
         }
+        last.cleanup = self.stop();
         last.io = self.shared.lock().failure.or(last.io);
         Poll::Ready(last)
-    }
-
-    fn startup_error(&self, failure: Failure) -> Error {
-        startup_error(self.is_ssh, failure)
     }
 
     fn poll_close(
@@ -391,7 +406,7 @@ impl Transport for Pipes {
     }
 
     fn abort(&mut self) {
-        self.stop();
+        let _failure = self.stop();
     }
 }
 
@@ -425,6 +440,9 @@ fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()>
 }
 
 /// Poll once. The blocking driver does its waiting inside the poll.
+// Only the shared client futures may reach this dispatcher. Every blocking
+// transport and local adapter poll completes synchronously, so no wakeup or
+// executor is required to run one operation.
 fn run<R>(operation: impl Future<Output = Result<R>>) -> Result<R> {
     match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => result,
@@ -509,15 +527,30 @@ impl Sftp {
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        let command = config.command(options.connect_timeout)?.into_command();
-        Self::from_process(command, options, true, deadline)
+        let (command, log) = config.command(options.connect_timeout)?.for_driver();
+        let result = Self::from_process(command, options, true, deadline, log.clone());
+        match log {
+            Some(log) => log.finish(result),
+            None => result,
+        }
+    }
+
+    /// Connect using settings resolved by [`SshConfig::validate`].
+    pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
+        let deadline = options.validate((options.clock)())?;
+        let (command, log) = config.command(options.connect_timeout)?.for_driver();
+        let result = Self::from_process(command, options, true, deadline, log.clone());
+        match log {
+            Some(log) => log.finish(result),
+            None => result,
+        }
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        Self::from_process(command, options, false, deadline)
+        Self::from_process(command, options, false, deadline, None)
     }
 
     fn from_process(
@@ -525,44 +558,67 @@ impl Sftp {
         options: SessionOptions,
         is_ssh: bool,
         deadline: Instant,
+        host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
     ) -> Result<Self> {
-        if !is_ssh {
-            crate::ssh::pipe_stdio(&mut command);
-        }
-        let mut child = command.spawn().map_err(Error::Spawn)?;
-        let (Some(stdin), Some(stdout), Some(mut stderr)) =
+        let spawn_error = crate::ssh::prepare_process(&mut command);
+        let mut child = command.spawn().map_err(&spawn_error)?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
-            return Err(Error::Spawn(io::Error::other("the pipes are missing")));
+            return Err(spawn_error(io::Error::other("the pipes are missing")));
         };
         let tail = Arc::new(Mutex::new(Tail::default()));
         let process = Process {
             child,
+            host_key_log,
             stderr: Arc::clone(&tail),
         };
-        let pipes = Pipes::new(stdout, stdin, Some(process), None, is_ssh)?;
+        let pipes = Pipes::new(stdout, stdin, Some(process), None)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+            let flags = fcntl_getfl(&stderr).map_err(|error| spawn_error(error.into()))?;
+            fcntl_setfl(&stderr, flags | OFlags::NONBLOCK)
+                .map_err(|error| spawn_error(error.into()))?;
+        }
+        #[cfg(not(windows))]
+        let mut stderr = stderr;
+        #[cfg(windows)]
+        let mut stderr = crate::windows_pipe::ProcessStderr(File::from(
+            std::os::windows::io::OwnedHandle::from(stderr),
+        ));
+        let shared = Arc::clone(&pipes.shared);
         spawn("sftp-stderr", move || {
             let mut buf = [0; crate::limits::STDERR_BUFFER];
+            let mut pause = crate::limits::REAP_BACKOFF_INITIAL;
             loop {
-                let count = retry(|| stderr.read(&mut buf)).unwrap_or_else(|error| {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
-                        stderr: true,
-                        kind: error.kind(),
-                    });
-                    tail.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .record_read_error(&error);
-                    0
-                });
-                let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
-                tail.push(&buf[..count]);
-                tail.ended = count == 0;
-                if tail.ended {
+                if shared.lock().stop {
+                    return;
+                }
+                let read = retry(|| stderr.read(&mut buf));
+                if read
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                {
+                    let state = shared.lock();
+                    if state.stop {
+                        return;
+                    }
+                    drop(shared.wait_until(state, pause));
+                    pause = (pause * 2).min(crate::limits::REAP_BACKOFF_MAX);
+                    continue;
+                }
+                pause = crate::limits::REAP_BACKOFF_INITIAL;
+                if tail
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record_read(&buf, read)
+                {
                     return;
                 }
             }
         })?;
-        Self::start(pipes, options, deadline)
+        Self::start(pipes, options, deadline, is_ssh)
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a
@@ -580,15 +636,21 @@ impl Sftp {
     ) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
         Self::start(
-            Pipes::new(read, write, None, interrupt, false)?,
+            Pipes::new(read, write, None, interrupt)?,
             options,
             deadline,
+            false,
         )
     }
 
-    fn start(mut pipes: Pipes, options: SessionOptions, deadline: Instant) -> Result<Self> {
+    fn start(
+        mut pipes: Pipes,
+        options: SessionOptions,
+        deadline: Instant,
+        is_ssh: bool,
+    ) -> Result<Self> {
         pipes.clock = options.clock;
-        run(Client::start(pipes, options, deadline)).map(|client| Self { client })
+        run(Client::start(pipes, options, deadline, is_ssh)).map(|client| Self { client })
     }
 
     shared_methods!(block, Blocking, [Read], [Write]);
@@ -612,6 +674,7 @@ impl Sftp {
             file: None,
         };
         self.download_with(path, sink, options, checkpoint)
+            .map_err(|error| error.with_local_path(local.as_ref()))
     }
 
     /// Upload a local file, from the start or from `checkpoint`.
@@ -622,10 +685,14 @@ impl Sftp {
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<u64> {
-        let mut file = File::open(local).map_err(Error::Local)?;
-        file.seek(SeekFrom::Start(checkpoint.offset))
-            .map_err(Error::Local)?;
-        self.upload_with(path, file, options, checkpoint)
+        let local = local.as_ref();
+        let result = (|| {
+            let mut file = File::open(local).map_err(Error::Local)?;
+            file.seek(SeekFrom::Start(checkpoint.offset))
+                .map_err(Error::Local)?;
+            self.upload_with(path, file, options, checkpoint)
+        })();
+        result.map_err(|error: Error| error.with_local_path(local))
     }
 }
 

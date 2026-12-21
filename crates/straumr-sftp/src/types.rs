@@ -20,6 +20,10 @@ pub struct SessionOptions {
     /// output accepted by the transport; a server that sends a reply one byte
     /// at a time makes none. Time spent in a local source or sink is free.
     pub idle_timeout: Duration,
+    /// Time allowed to flush output and wait for the peer during close.
+    pub shutdown_timeout: Duration,
+    /// Time allowed to collect process status and stderr after a pipe closes.
+    pub last_words_timeout: Duration,
     /// Bytes per read and write request. Zero requests the minimum of one byte.
     /// The server's own limits can lower it.
     pub chunk_size: u32,
@@ -33,6 +37,8 @@ pub struct SessionOptions {
 impl SessionOptions {
     pub(crate) fn validate(&self, started: Instant) -> Result<Instant> {
         crate::limits::deadline(started, self.idle_timeout)?;
+        crate::limits::deadline(started, self.shutdown_timeout)?;
+        crate::limits::deadline(started, self.last_words_timeout)?;
         crate::limits::deadline(started, self.connect_timeout)
     }
 }
@@ -42,6 +48,8 @@ impl PartialEq for SessionOptions {
         std::ptr::fn_addr_eq(self.clock, other.clock)
             && self.connect_timeout == other.connect_timeout
             && self.idle_timeout == other.idle_timeout
+            && self.shutdown_timeout == other.shutdown_timeout
+            && self.last_words_timeout == other.last_words_timeout
             && self.chunk_size == other.chunk_size
             && self.window == other.window
             && self.max_entries == other.max_entries
@@ -56,9 +64,11 @@ impl Default for SessionOptions {
             clock: Instant::now,
             connect_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
+            shutdown_timeout: Duration::from_secs(60),
+            last_words_timeout: Duration::from_secs(2),
             chunk_size: crate::limits::DEFAULT_CHUNK,
-            window: 64,
-            max_entries: 1_000_000,
+            window: crate::limits::DEFAULT_WINDOW,
+            max_entries: crate::limits::DEFAULT_MAX_ENTRIES,
         }
     }
 }

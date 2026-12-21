@@ -504,5 +504,35 @@ fn processes_that_hang_fail_or_talk_are_handled() {
         error => panic!("{error}"),
     }
     let missing = Sftp::from_command(Command::new("/nonexistent/ssh"), quick());
-    assert!(matches!(missing, Err(Error::Spawn(_))));
+    assert!(matches!(missing, Err(Error::Spawn { .. })));
+}
+
+#[test]
+fn inherited_stderr_does_not_delay_process_failure() {
+    let scratch = Scratch::new();
+    let marker = scratch.path("stderr-probe");
+    let command = common::inherited_stderr_command(&marker);
+    let started = Instant::now();
+    let error = Sftp::from_command(
+        command,
+        SessionOptions {
+            last_words_timeout: Duration::from_millis(100),
+            ..quick()
+        },
+    )
+    .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(matches!(error, Error::Connect(failure) if failure.message == "final"));
+    loop {
+        let status = fs::read_to_string(&marker).unwrap_or_default();
+        if !status.is_empty() {
+            assert_eq!(status, "closed");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stderr probe did not run"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

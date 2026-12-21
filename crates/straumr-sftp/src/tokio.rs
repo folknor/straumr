@@ -10,13 +10,14 @@
 
 use std::future::Future;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
-use ::tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use ::tokio::io::{AsyncRead, AsyncSeekExt, AsyncWrite, ReadBuf};
 use ::tokio::process::Child;
 use ::tokio::time::{Sleep, sleep_until};
 
@@ -24,16 +25,73 @@ use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, Result};
 use crate::session::Session;
-use crate::ssh::{SshConfig, Tail, startup_error};
-use crate::transport::{Sink, Source, Transport};
+use crate::ssh::{SshConfig, Tail, ValidatedSshConfig};
+use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
 
+type OpenLocalFile = Pin<Box<dyn Future<Output = io::Result<::tokio::fs::File>> + Send>>;
+
+struct LocalFile {
+    opening: OpenLocalFile,
+    file: Option<::tokio::fs::File>,
+    pending_write: Option<usize>,
+}
+
+impl LocalFile {
+    fn poll_file(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut ::tokio::fs::File>> {
+        if self.file.is_none() {
+            self.file = Some(ready!(self.opening.as_mut().poll(cx))?);
+        }
+        Poll::Ready(self.file.as_mut().ok_or(io::ErrorKind::NotFound.into()))
+    }
+}
+
+impl Sink for LocalFile {
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        if self.pending_write.is_none() {
+            let file = ready!(self.poll_file(cx))?;
+            self.pending_write = Some(ready!(Pin::new(file).poll_write(cx, data))?);
+        }
+        // Tokio can acknowledge the in-memory copy while its file write is
+        // still pending. Advance the checkpoint only after the write completes.
+        let file = ready!(self.poll_file(cx))?;
+        ready!(Pin::new(file).poll_flush(cx))?;
+        Poll::Ready(
+            self.pending_write
+                .take()
+                .ok_or(io::ErrorKind::WriteZero.into()),
+        )
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(ready!(self.poll_file(cx))?).poll_flush(cx)
+    }
+}
+
+async fn open_download(path: PathBuf, offset: u64) -> io::Result<::tokio::fs::File> {
+    let mut file = ::tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(offset == 0)
+        .truncate(false)
+        .open(path)
+        .await?;
+    if file.metadata().await?.len() < offset {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the local file is shorter than the checkpoint",
+        ));
+    }
+    file.set_len(offset).await?;
+    file.seek(io::SeekFrom::Start(offset)).await?;
+    Ok(file)
+}
+
 struct Process {
     child: Child,
+    host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
     stderr: Arc<Mutex<Tail>>,
-    is_ssh: bool,
     stderr_task: ::tokio::task::JoinHandle<()>,
 }
 
@@ -49,7 +107,7 @@ struct Pipes {
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
     write: Option<Pin<Box<dyn AsyncWrite + Send>>>,
     process: Option<Process>,
-    sleep: Option<Pin<Box<Sleep>>>,
+    sleep: Option<(Instant, Pin<Box<Sleep>>)>,
     buf: Vec<u8>,
     written: u64,
     /// What `written` was when `poll_step` last returned.
@@ -67,7 +125,9 @@ impl Pipes {
             return Poll::Ready(());
         };
         while !self.write_failed && !session.output().is_empty() {
-            match ready!(write.as_mut().poll_write(cx, session.output())) {
+            let output = session.output();
+            let chunk = &output[..output.len().min(crate::limits::IO_BUFFER)];
+            match ready!(write.as_mut().poll_write(cx, chunk)) {
                 Ok(count) if count > 0 => {
                     session.consume_output(count);
                     self.written += count as u64;
@@ -101,9 +161,9 @@ impl Transport for Pipes {
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Instant,
-    ) -> Poll<Result<()>> {
+    ) -> Poll<std::result::Result<(), StepError>> {
         if (self.clock)() >= deadline {
-            return Poll::Ready(Err(Error::TimedOut("")));
+            return Poll::Ready(Err(StepError::Deadline));
         }
         #[expect(
             clippy::let_underscore_must_use,
@@ -112,26 +172,28 @@ impl Transport for Pipes {
         let _ = self.poll_output(cx, session);
         let wrote = std::mem::replace(&mut self.reported, self.written) != self.written;
         let Some(read) = &mut self.read else {
-            return Poll::Ready(Err(Error::Closed(Failure::default())));
+            return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
         };
         let mut buf = ReadBuf::new(&mut self.buf);
         match read.as_mut().poll_read(cx, &mut buf) {
             Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
-                return Poll::Ready(session.receive(buf.filled()));
+                return Poll::Ready(session.receive(buf.filled()).map_err(Into::into));
             }
             Poll::Ready(Err(error)) => {
                 self.failure
                     .get_or_insert(PipeFailure::new("reading SFTP output", &error));
-                return Poll::Ready(Err(Error::Closed(Failure::default())));
+                return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
             }
-            Poll::Ready(Ok(())) => return Poll::Ready(Err(Error::Closed(Failure::default()))),
+            Poll::Ready(Ok(())) => {
+                return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
+            }
             Poll::Pending => {}
         }
         if wrote {
             return Poll::Ready(Ok(()));
         }
         ready!(self.poll_deadline(cx, deadline));
-        Poll::Ready(Err(Error::TimedOut("")))
+        Poll::Ready(Err(StepError::Deadline))
     }
 
     fn pump(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Result<()> {
@@ -170,14 +232,24 @@ impl Transport for Pipes {
         if (self.clock)() >= deadline {
             return Poll::Ready(());
         }
-        let deadline = deadline.into();
-        let sleep = self
+        let left = deadline.saturating_duration_since((self.clock)());
+        let wake = ::tokio::time::Instant::now() + left;
+        let (scheduled, sleep) = self
             .sleep
-            .get_or_insert_with(|| Box::pin(sleep_until(deadline)));
-        if sleep.deadline() != deadline {
-            sleep.as_mut().reset(deadline);
+            .get_or_insert_with(|| (deadline, Box::pin(sleep_until(wake))));
+        if *scheduled != deadline {
+            *scheduled = deadline;
+            sleep.as_mut().reset(wake);
         }
-        sleep.as_mut().poll(cx)
+        if sleep.as_mut().poll(cx).is_ready() {
+            if (self.clock)() >= deadline {
+                return Poll::Ready(());
+            }
+            // The injected clock may advance independently of Tokio's clock.
+            sleep.as_mut().reset(wake);
+            return sleep.as_mut().poll(cx);
+        }
+        Poll::Pending
     }
 
     fn bytes_written(&self) -> u64 {
@@ -215,13 +287,6 @@ impl Transport for Pipes {
         Poll::Pending
     }
 
-    fn startup_error(&self, failure: Failure) -> Error {
-        startup_error(
-            self.process.as_ref().is_some_and(|process| process.is_ssh),
-            failure,
-        )
-    }
-
     fn poll_close(
         &mut self,
         cx: &mut Context<'_>,
@@ -253,6 +318,12 @@ impl Transport for Pipes {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed {
                     kind: error.kind()
                 });
+            }
+            if process.host_key_log.is_some() {
+                drop(::tokio::spawn(async move {
+                    drop(process.child.wait().await);
+                    drop(process);
+                }));
             }
         }
     }
@@ -314,15 +385,33 @@ impl Sftp {
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        let command = config.command(options.connect_timeout)?.into_command();
-        Self::from_process(command, options, true, deadline).await
+        let (command, log) = config.command(options.connect_timeout)?.for_driver();
+        let result = Self::from_process(command, options, true, deadline, log.clone()).await;
+        match log {
+            Some(log) => log.finish(result),
+            None => result,
+        }
+    }
+
+    /// Connect using settings resolved by [`SshConfig::validate`].
+    pub async fn connect_validated(
+        config: &ValidatedSshConfig,
+        options: SessionOptions,
+    ) -> Result<Self> {
+        let deadline = options.validate((options.clock)())?;
+        let (command, log) = config.command(options.connect_timeout)?.for_driver();
+        let result = Self::from_process(command, options, true, deadline, log.clone()).await;
+        match log {
+            Some(log) => log.finish(result),
+            None => result,
+        }
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        Self::from_process(command, options, false, deadline).await
+        Self::from_process(command, options, false, deadline, None).await
     }
 
     async fn from_process(
@@ -330,42 +419,44 @@ impl Sftp {
         options: SessionOptions,
         is_ssh: bool,
         deadline: Instant,
+        host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
     ) -> Result<Self> {
-        if !is_ssh {
-            crate::ssh::pipe_stdio(&mut command);
-        }
+        let spawn_error = crate::ssh::prepare_process(&mut command);
+        #[cfg(windows)]
+        let mut stderr = {
+            // Tokio's Windows process stderr uses a blocking thread. Own
+            // the parent pipe directly so the reader can be cancelled.
+            let (reader, writer) = std::io::pipe().map_err(&spawn_error)?;
+            command.stderr(writer);
+            crate::windows_pipe::ProcessStderr(std::fs::File::from(
+                std::os::windows::io::OwnedHandle::from(reader),
+            ))
+        };
         let mut child = ::tokio::process::Command::from(command)
             .kill_on_drop(true)
             .spawn()
-            .map_err(Error::Spawn)?;
-        let (Some(stdin), Some(stdout), Some(mut stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            return Err(Error::Spawn(io::Error::other("the pipes are missing")));
+            .map_err(&spawn_error)?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(spawn_error(io::Error::other("the pipes are missing")));
+        };
+        #[cfg(not(windows))]
+        let Some(mut stderr) = child.stderr.take() else {
+            return Err(spawn_error(io::Error::other("the stderr pipe is missing")));
         };
         let tail = Arc::new(Mutex::new(Tail::default()));
         let reader_tail = Arc::clone(&tail);
         let stderr_task = ::tokio::spawn(async move {
             let mut buf = [0; crate::limits::STDERR_BUFFER];
             loop {
-                let count = stderr.read(&mut buf).await.unwrap_or_else(|error| {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
-                        stderr: true,
-                        kind: error.kind(),
-                    });
-                    reader_tail
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .record_read_error(&error);
-                    0
-                });
-                let mut tail = reader_tail.lock().unwrap_or_else(PoisonError::into_inner);
-                tail.push(&buf[..count]);
-                tail.ended = count == 0;
-                if tail.ended {
-                    if let Some(waker) = tail.waker.take() {
-                        waker.wake();
-                    }
+                #[cfg(not(windows))]
+                let read = ::tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await;
+                #[cfg(windows)]
+                let read = stderr.read_async(&mut buf).await;
+                if reader_tail
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record_read(&buf, read)
+                {
                     return;
                 }
             }
@@ -375,12 +466,13 @@ impl Sftp {
             Box::pin(stdin),
             Some(Process {
                 child,
+                host_key_log,
                 stderr: tail,
-                is_ssh,
                 stderr_task,
             }),
             options,
             deadline,
+            is_ssh,
         )
         .await
     }
@@ -393,7 +485,15 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        Self::start(Box::pin(read), Box::pin(write), None, options, deadline).await
+        Self::start(
+            Box::pin(read),
+            Box::pin(write),
+            None,
+            options,
+            deadline,
+            false,
+        )
+        .await
     }
 
     async fn start(
@@ -402,6 +502,7 @@ impl Sftp {
         process: Option<Process>,
         options: SessionOptions,
         deadline: Instant,
+        is_ssh: bool,
     ) -> Result<Self> {
         let pipes = Pipes {
             clock: options.clock,
@@ -416,8 +517,51 @@ impl Sftp {
             write_failed: false,
             failure: None,
         };
-        let client = Client::start(pipes, options, deadline).await?;
+        let client = Client::start(pipes, options, deadline, is_ssh).await?;
         Ok(Self { client })
+    }
+
+    /// Download into a local file, from the start or from `checkpoint`.
+    ///
+    /// The local file is opened only after the remote file passes validation.
+    /// A resumed file is truncated to the checkpoint before writing.
+    pub async fn download_file(
+        &mut self,
+        path: impl AsRef<[u8]>,
+        local: impl AsRef<Path>,
+        options: &DownloadOptions,
+        checkpoint: &mut DownloadCheckpoint,
+    ) -> Result<u64> {
+        let local = local.as_ref();
+        let mut sink = LocalFile {
+            opening: Box::pin(open_download(local.to_owned(), checkpoint.offset)),
+            file: None,
+            pending_write: None,
+        };
+        self.client
+            .download(path.as_ref(), &mut sink, options, checkpoint)
+            .await
+            .map_err(|error| error.with_local_path(local))
+    }
+
+    /// Upload a local file, from the start or from `checkpoint`.
+    pub async fn upload_file(
+        &mut self,
+        local: impl AsRef<Path>,
+        path: impl AsRef<[u8]>,
+        options: &UploadOptions,
+        checkpoint: &mut UploadCheckpoint,
+    ) -> Result<u64> {
+        let local = local.as_ref();
+        let result = async {
+            let mut file = ::tokio::fs::File::open(local).await.map_err(Error::Local)?;
+            file.seek(io::SeekFrom::Start(checkpoint.offset))
+                .await
+                .map_err(Error::Local)?;
+            self.upload_with(path, file, options, checkpoint).await
+        }
+        .await;
+        result.map_err(|error| error.with_local_path(local))
     }
 
     shared_methods!(

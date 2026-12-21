@@ -11,6 +11,17 @@ use std::time::Instant;
 use crate::error::{Failure, Result};
 use crate::session::Session;
 
+pub(crate) enum StepError {
+    Deadline,
+    Transport(crate::Error),
+}
+
+impl From<crate::Error> for StepError {
+    fn from(error: crate::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
 pub(crate) trait Transport {
     /// Move some bytes between the session and the server, waiting until that
     /// is possible. `deadline` is checked before anything else.
@@ -19,7 +30,7 @@ pub(crate) trait Transport {
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Instant,
-    ) -> Poll<Result<()>>;
+    ) -> Poll<std::result::Result<(), StepError>>;
 
     /// Send and receive what is possible without waiting, and have `cx` woken
     /// when more is. The end of the connection is an error, after everything
@@ -36,9 +47,6 @@ pub(crate) trait Transport {
 
     /// Collect what the process said before it ended, until `deadline`.
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<Failure>;
-
-    /// Turn the failure of a session that never started into an error.
-    fn startup_error(&self, failure: Failure) -> crate::Error;
 
     /// Send the rest of the output, close it, and let the other side finish.
     /// Returns once that is done or `deadline` passes.
