@@ -38,7 +38,7 @@ enum C {
     Reset {
         stream: u32,
         code: ErrorCode,
-        remote: bool,
+        origin: ResetOrigin,
     },
     Rejected {
         stream: u32,
@@ -110,11 +110,11 @@ fn drain_client(c: &mut ClientConn) -> Vec<C> {
                 Event::Reset {
                     stream,
                     code,
-                    remote,
+                    origin,
                 } => C::Reset {
                     stream: stream.value(),
                     code,
-                    remote,
+                    origin,
                 },
                 Event::Rejected { stream, reason } => C::Rejected {
                     stream: stream.value(),
@@ -282,9 +282,9 @@ fn test_request_body_informational_and_trailers() {
         authority: "example.com",
         path: "/upload",
         fields: &[
-            ("Content-Length", b"5"),
-            ("Connection", b"close"),
-            ("Host", b"x"),
+            HeaderField::new(b"Content-Length", b"5"),
+            HeaderField::new(b"Connection", b"close"),
+            HeaderField::new(b"Host", b"x"),
         ],
     };
     let stream = c.send_request(&head, false).unwrap();
@@ -373,7 +373,7 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
     let request = RequestParts {
         method: "CONNECT",
         authority: "example.com:443",
-        fields: &[("content-length", b"0")],
+        fields: &[HeaderField::new(b"content-length", b"0")],
         ..get("")
     };
     let stream = c.send_request(&request, false).unwrap();
@@ -417,7 +417,7 @@ fn test_early_no_content_does_not_end_the_request_upload() {
     let (mut c, mut s) = pair(Config::new());
     let request = RequestParts {
         method: "POST",
-        fields: &[("content-length", b"1")],
+        fields: &[HeaderField::new(b"content-length", b"1")],
         ..get("/")
     };
     let stream = c.send_request(&request, false).unwrap();
@@ -489,15 +489,15 @@ fn test_request_head_checks() {
             ..get("/")
         },
         RequestParts {
-            fields: &[("a b", b"1")],
+            fields: &[HeaderField::new(b"a b", b"1")],
             ..get("/")
         },
         RequestParts {
-            fields: &[("x", b"a\r\nb")],
+            fields: &[HeaderField::new(b"x", b"a\r\nb")],
             ..get("/")
         },
         RequestParts {
-            fields: &[("te", b"gzip")],
+            fields: &[HeaderField::new(b"te", b"gzip")],
             ..get("/")
         },
     ];
@@ -518,7 +518,7 @@ fn test_request_head_checks() {
     assert!(c.send_request(&connect, false).is_ok());
     // A body promised as empty with END_STREAM is fine; a non-empty one is not.
     let head = RequestParts {
-        fields: &[("content-length", b"3")],
+        fields: &[HeaderField::new(b"content-length", b"3")],
         ..get("/")
     };
     assert_eq!(c.send_request(&head, true), Err(SendError::Body));
@@ -529,11 +529,11 @@ fn test_request_content_length_requires_one_unsigned_decimal() {
     let mut c = ClientConn::new(Config::new());
     let pending = c.output().len();
     for fields in [
-        &[("content-length", b"+5".as_slice())][..],
-        &[("content-length", b"18446744073709551616".as_slice())],
+        &[HeaderField::new(b"content-length", b"+5")][..],
+        &[HeaderField::new(b"content-length", b"18446744073709551616")],
         &[
-            ("content-length", b"5".as_slice()),
-            ("Content-Length", b"5"),
+            HeaderField::new(b"content-length", b"5"),
+            HeaderField::new(b"Content-Length", b"5"),
         ],
     ] {
         let request = RequestParts { fields, ..get("/") };
@@ -544,7 +544,7 @@ fn test_request_content_length_requires_one_unsigned_decimal() {
         assert_eq!(c.output().len(), pending);
     }
     let request = RequestParts {
-        fields: &[("content-length", b"5")],
+        fields: &[HeaderField::new(b"content-length", b"5")],
         ..get("/")
     };
     assert!(c.send_request(&request, false).is_ok());
@@ -578,12 +578,12 @@ fn test_goaway_refuses_unprocessed_streams() {
             C::Reset {
                 stream: 3,
                 code: ErrorCode::REFUSED_STREAM,
-                remote: true
+                origin: ResetOrigin::Refused
             },
             C::Reset {
                 stream: 5,
                 code: ErrorCode::REFUSED_STREAM,
-                remote: true
+                origin: ResetOrigin::Refused
             }
         ]
     );
@@ -680,7 +680,7 @@ fn rejected(reason: Malformed) -> Vec<C> {
         C::Reset {
             stream: 1,
             code: ErrorCode::PROTOCOL_ERROR,
-            remote: false,
+            origin: ResetOrigin::Local,
         },
     ]
 }
@@ -749,7 +749,7 @@ fn test_response_body_rules() {
     let reset = |code| C::Reset {
         stream: 1,
         code,
-        remote: false,
+        origin: ResetOrigin::Local,
     };
     // DATA before the response head.
     let mut c = client_with_stream("GET");
@@ -1111,11 +1111,11 @@ fn window_credit_is_bounded_even_after_useful_work() {
 fn sensitive_fields_do_not_enter_the_dynamic_table() {
     let mut c = client_with_stream("GET");
     let req = RequestParts {
-        fields: &[("x-private", b"password")],
+        fields: &[HeaderField::sensitive(b"X-Private", b"password")],
         ..get("/")
     };
     let size = c.encoder.table_size();
-    c.send_request_sensitive(&req, true, &[true]).unwrap();
+    c.send_request(&req, true).unwrap();
     assert_eq!(c.encoder.table_size(), size);
 }
 
@@ -1269,7 +1269,7 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
         Some(&C::Reset {
             stream: 1,
             code: ErrorCode::NO_ERROR,
-            remote: true
+            origin: ResetOrigin::Remote
         }),
         "{ce:?}"
     );

@@ -59,6 +59,7 @@ fn driver_hostile_framing() {
         let error =
             exchange(setup(), move |s| s.write_all(prefix.as_bytes()).unwrap()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Truncated);
+        assert_eq!(error.stream(), None);
     }
     for response in [
         "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na".into(),
@@ -391,11 +392,14 @@ fn driver_h2_framing_floods_and_refusal() {
         ErrorKind::Limit
     );
     for head in [hints, frame(1, 4, 1, b"\x88")] {
-        let refused = frame(3, 0, 1, &7u32.to_be_bytes());
-        assert_eq!(
-            h2_result([head, refused].concat()).unwrap_err().kind(),
-            ErrorKind::Reset(h2::ErrorCode::REFUSED_STREAM)
-        );
+        for refusal in [frame(3, 0, 1, &7u32.to_be_bytes()), frame(7, 0, 0, &[0; 8])] {
+            assert_eq!(
+                h2_result([head.as_slice(), &refusal].concat())
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Reset(h2::ErrorCode::REFUSED_STREAM)
+            );
+        }
     }
     let mut oversized = vec![0x88];
     oversized.extend_from_slice(&[0x90; 3000]);

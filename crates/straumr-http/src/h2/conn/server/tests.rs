@@ -123,7 +123,7 @@ enum Ev {
     Reset {
         stream: u32,
         code: ErrorCode,
-        remote: bool,
+        origin: ResetOrigin,
     },
     Rejected {
         stream: u32,
@@ -191,11 +191,11 @@ fn own(e: Event<'_>) -> Ev {
         Event::Reset {
             stream,
             code,
-            remote,
+            origin,
         } => Ev::Reset {
             stream: stream.value(),
             code,
-            remote,
+            origin,
         },
         Event::Rejected { stream, reason } => Ev::Rejected {
             stream: stream.value(),
@@ -559,7 +559,7 @@ fn test_content_length_must_match_the_body() {
             Ev::Reset {
                 stream: 1,
                 code: ErrorCode::PROTOCOL_ERROR,
-                remote: false
+                origin: ResetOrigin::Local
             }
         ]
     );
@@ -574,7 +574,7 @@ fn test_content_length_must_match_the_body() {
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
         code: ErrorCode::PROTOCOL_ERROR,
-        remote: false
+        origin: ResetOrigin::Local
     }));
 }
 
@@ -600,7 +600,7 @@ fn test_trailers() {
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
         code: ErrorCode::PROTOCOL_ERROR,
-        remote: false
+        origin: ResetOrigin::Local
     }));
 }
 
@@ -915,7 +915,7 @@ fn test_peer_initial_window_change_applies_to_open_streams() {
         evs.contains(&Ev::Reset {
             stream: 1,
             code: ErrorCode::FLOW_CONTROL_ERROR,
-            remote: false
+            origin: ResetOrigin::Local
         }),
         "{evs:?}"
     );

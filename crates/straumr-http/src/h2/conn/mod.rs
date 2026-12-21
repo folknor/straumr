@@ -67,6 +67,10 @@
 //! ```
 
 mod bdp;
+mod client;
+mod server;
+pub use client::RequestParts;
+use sealed::Step;
 mod error;
 mod fields;
 mod priority;
@@ -351,7 +355,18 @@ const fn clamp(n: u32, lo: u32, hi: u32) -> u32 {
     }
 }
 
-/// What [`ServerConn::poll`] reports.
+/// What caused a stream reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetOrigin {
+    /// This connection detected a stream error.
+    Local,
+    /// The peer ended the stream. Processing may already have started.
+    Remote,
+    /// The peer refused this request before any response, including interim heads.
+    Refused,
+}
+
+/// What [`Connection::poll`] reports.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Event<'a> {
@@ -398,16 +413,14 @@ pub enum Event<'a> {
         /// The fields.
         fields: &'a HeaderList,
     },
-    /// A stream ended before its exchange completed: the peer reset it
-    /// (`remote`), or this side did because of the peer's error. Stop
-    /// working on it.
+    /// A stream ended before its exchange completed. Stop working on it.
     Reset {
         /// The stream.
         stream: StreamId,
         /// The code sent or received.
         code: ErrorCode,
-        /// Whether the peer sent the reset.
-        remote: bool,
+        /// The source and processing status of this reset.
+        origin: ResetOrigin,
     },
     /// A request the connection answered on its own (reset, or `431`),
     /// before any [`Event::Request`]. For logging and connection gates.
@@ -424,8 +437,8 @@ pub enum Event<'a> {
         stream: StreamId,
     },
     /// The peer sent `GOAWAY`: it opens no more streams. On a client, every
-    /// stream above the one it names was not processed, and is reported as
-    /// [`Event::Reset`] with `REFUSED_STREAM` (safe to retry).
+    /// stream above the one it names gets [`Event::Reset`] with `REFUSED_STREAM`.
+    /// Only [`ResetOrigin::Refused`] establishes that it was unprocessed.
     GoAway {
         /// The code it sent.
         code: ErrorCode,
@@ -499,19 +512,19 @@ impl core::fmt::Display for SendError {
 impl core::error::Error for SendError {}
 
 #[derive(Debug)]
-struct Stream {
+struct Stream<S> {
+    role: S,
     /// The peer sent `END_STREAM`.
     peer_ended: bool,
     /// This side sent `END_STREAM`.
     local_ended: bool,
-    /// The final response head was sent.
-    responded: bool,
     /// The request method on the wire.
     method: Method,
     /// Expected incoming DATA length and bytes received.
     content_length: Option<u64>,
     received: u64,
-    /// Expected outgoing DATA length and bytes sent.
+    /// Both roles check outgoing DATA and trailers against this length.
+    /// The client sets it on the request, the server on the final response.
     send_length: Option<u64>,
     sent: u64,
     /// Body bytes the peer may still send, and bytes handed out not yet
@@ -521,13 +534,6 @@ struct Stream {
     unreleased: u32,
     send_window: i64,
     wants_write: bool,
-    priority: PriorityParams,
-    /// Client: informational response heads accepted on this stream.
-    interim: u16,
-    /// Client: the final status received; `None` until the response head.
-    response_status: Option<u16>,
-    /// An extended `CONNECT`'s `:protocol` (RFC 8441).
-    protocol: Option<Box<[u8]>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,35 +559,50 @@ struct Block {
     continuations: u32,
 }
 
-/// What one frame produced.
-enum Step {
-    Nothing,
-    Data {
-        stream: StreamId,
-        at: usize,
-        len: usize,
-        end_stream: bool,
-    },
-    Trailers(StreamId),
-    Response {
-        stream: StreamId,
-        status: u16,
-        end_stream: bool,
-    },
-    Informational {
-        stream: StreamId,
-        status: u16,
-    },
-}
-
 const SHUTDOWN_PING: [u8; 8] = *b"h2-net\x00\x01";
 /// The adaptive window's round-trip sample.
 const BDP_PING: [u8; 8] = *b"h2-net\x00\x02";
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::Server {}
-    impl Sealed for super::Client {}
+    use super::*;
+
+    pub trait Sealed: Sized {
+        type StreamState: core::fmt::Debug + Send + Sync;
+        fn can_receive(state: &Self::StreamState) -> bool;
+        fn can_send(state: &Self::StreamState) -> bool;
+        fn peer_reset(state: &Self::StreamState, code: ErrorCode) -> ResetOrigin;
+        fn headers(conn: &mut Connection<Self>, stream: StreamId, end: bool) -> Result<Step, Fail>
+        where
+            Self: Role;
+        fn priority_update(
+            conn: &mut Connection<Self>,
+            stream: StreamId,
+            field: &[u8],
+        ) -> Result<Step, Fail>
+        where
+            Self: Role;
+    }
+
+    /// What one frame produced.
+    pub enum Step {
+        Nothing,
+        Data {
+            stream: StreamId,
+            at: usize,
+            len: usize,
+            end_stream: bool,
+        },
+        Trailers(StreamId),
+        Response {
+            stream: StreamId,
+            status: u16,
+            end_stream: bool,
+        },
+        Informational {
+            stream: StreamId,
+            status: u16,
+        },
+    }
 }
 
 /// Which side of a connection this is: [`Server`] or [`Client`]. Sealed.
@@ -642,7 +663,7 @@ pub struct Connection<R: Role> {
     /// Where each field's lowercased name sits in `scratch_fields`, and the
     /// field's place in the caller's list.
     scratch_spans: Vec<(usize, usize, usize)>,
-    streams: BTreeMap<u32, Stream>,
+    streams: BTreeMap<u32, Stream<R::StreamState>>,
     /// Streams this side reset lately, whose late frames are ignored.
     recent_resets: VecDeque<u32>,
     last_peer_stream: u32,
@@ -670,7 +691,6 @@ pub struct Connection<R: Role> {
     bdp: Option<bdp::Bdp>,
     /// The driver's clock, as of its last [`set_time`](Self::set_time).
     now: Option<std::time::Instant>,
-    role: core::marker::PhantomData<R>,
 }
 
 #[derive(Debug)]
@@ -686,7 +706,7 @@ enum Queued {
     Reset {
         stream: StreamId,
         code: ErrorCode,
-        remote: bool,
+        origin: ResetOrigin,
     },
     Rejected {
         stream: StreamId,
@@ -766,7 +786,6 @@ impl<R: Role> Connection<R> {
                 .adaptive_window
                 .then(|| bdp::Bdp::new(config.stream_window)),
             now: None,
-            role: core::marker::PhantomData,
         };
         conn.send_preface();
         conn
@@ -998,11 +1017,11 @@ impl<R: Role> Connection<R> {
             Queued::Reset {
                 stream,
                 code,
-                remote,
+                origin,
             } => Event::Reset {
                 stream,
                 code,
-                remote,
+                origin,
             },
             Queued::Rejected { stream, reason } => Event::Rejected { stream, reason },
             Queued::Writable(stream) => Event::Writable { stream },
@@ -1162,7 +1181,7 @@ impl<R: Role> Connection<R> {
                 self.events.push_back(Queued::Reset {
                     stream,
                     code,
-                    remote: false,
+                    origin: ResetOrigin::Local,
                 });
             }
         }
@@ -1281,7 +1300,7 @@ impl<R: Role> Connection<R> {
                     return Ok(Step::Nothing);
                 }
                 // DATA before the final response head is malformed.
-                if R::CLIENT && s.response_status.is_none() {
+                if !R::can_receive(&s.role) {
                     self.release_connection(u32::try_from(flow).unwrap_or(0));
                     self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
                     return Ok(Step::Nothing);
@@ -1378,32 +1397,7 @@ impl<R: Role> Connection<R> {
             }
             Frame::PriorityUpdate { prioritized, field } => {
                 self.charge_control()?;
-                if R::CLIENT {
-                    // RFC 9218 section 7.1: only clients send it.
-                    return Err(ConnErrorKind::Protocol(Violation::PriorityUpdate));
-                }
-                if !prioritized.is_client_initiated() {
-                    // A server never pushes, so an even stream is wrong
-                    // (RFC 9218 section 7.1).
-                    return Err(ConnErrorKind::Protocol(Violation::BadStreamId {
-                        stream: prioritized,
-                    }));
-                }
-                let Some(priority) = PriorityParams::try_parse(field) else {
-                    return Ok(Step::Nothing);
-                };
-                let id = prioritized.value();
-                if let Some(s) = self.streams.get_mut(&id) {
-                    s.priority = priority;
-                    self.events
-                        .push_back(Queued::Priority(prioritized, priority));
-                } else if id > self.last_peer_stream
-                    && (self.pending_priority.len() < self.config.max_concurrent_streams as usize
-                        || self.pending_priority.contains_key(&id))
-                {
-                    let _ = self.pending_priority.insert(id, priority);
-                }
-                Ok(Step::Nothing)
+                R::priority_update(self, prioritized, field)
             }
             Frame::Priority { .. } | Frame::Unknown { .. } => {
                 self.charge_control()?;
@@ -1427,7 +1421,7 @@ impl<R: Role> Connection<R> {
                         self.events.push_back(Queued::Reset {
                             stream,
                             code,
-                            remote: true,
+                            origin: R::peer_reset(&s.role, code),
                         });
                     }
                     None => self.charge_control()?,
@@ -1540,7 +1534,7 @@ impl<R: Role> Connection<R> {
                             self.events.push_back(Queued::Reset {
                                 stream: StreamId::masked(id),
                                 code: ErrorCode::REFUSED_STREAM,
-                                remote: true,
+                                origin: R::peer_reset(&s.role, ErrorCode::REFUSED_STREAM),
                             });
                         }
                     }
@@ -1618,249 +1612,7 @@ impl<R: Role> Connection<R> {
         let decoded = self.decoder.decode(&block, &mut self.list);
         self.block = block;
         decoded.map_err(ConnErrorKind::Hpack)?;
-        if R::CLIENT {
-            return self.response_block(stream, end_stream);
-        }
-
-        let id = stream.value();
-        if self.streams.contains_key(&id) {
-            return self.trailers(stream, end_stream);
-        }
-        if id <= self.last_peer_stream {
-            if self.recent_resets.contains(&id) {
-                self.charge_control()?;
-                return Ok(Step::Nothing);
-            }
-            return Err(ConnErrorKind::StreamClosed { stream });
-        }
-        if !stream.is_client_initiated() {
-            return Err(ConnErrorKind::Protocol(Violation::BadStreamId { stream }));
-        }
-        self.last_peer_stream = id;
-        let pending = self.pending_priority.remove(&id);
-        if self
-            .pending_priority
-            .first_key_value()
-            .is_some_and(|(k, _)| *k <= id)
-        {
-            // Updates for streams that can no longer open.
-            self.pending_priority = self.pending_priority.split_off(&(id + 1));
-        }
-        if let State::Draining { last, .. } = self.state
-            && id > last
-        {
-            // After the final GOAWAY: ignored, as RFC 9113 says.
-            return Ok(Step::Nothing);
-        }
-        if self.streams.len() >= self.config.max_concurrent_streams as usize {
-            self.events.push_back(Queued::Rejected {
-                stream,
-                reason: Rejection::TooManyStreams,
-            });
-            self.reset_for_peer(stream, ErrorCode::REFUSED_STREAM, false)?;
-            return Ok(Step::Nothing);
-        }
-        self.record_work();
-        let mut s = Stream {
-            peer_ended: end_stream,
-            local_ended: false,
-            responded: false,
-            method: Method::Other,
-            content_length: None,
-            received: 0,
-            send_length: None,
-            sent: 0,
-            recv_window: i64::from(self.config.stream_window),
-            held: 0,
-            unreleased: 0,
-            send_window: i64::from(self.peer.initial_window_size),
-            wants_write: false,
-            priority: PriorityParams::default(),
-            interim: 0,
-            response_status: None,
-            protocol: None,
-        };
-        if self.list.is_oversized() {
-            // Answered here; the application never sees it.
-            let _ = self.streams.insert(id, s);
-            self.events.push_back(Queued::Rejected {
-                stream,
-                reason: Rejection::HeadersTooLarge,
-            });
-            let _send_head_result = self.send_head(stream, 431, &[], true);
-            if !end_stream {
-                // Ask the client to stop sending the body (RFC 9113 8.1).
-                self.reset_for_peer(stream, ErrorCode::NO_ERROR, false)?;
-            } else {
-                self.charge_reset()?;
-            }
-            let _ = self.streams.remove(&id);
-            return Ok(Step::Nothing);
-        }
-        let mapped = match fields::map_request(
-            &self.list,
-            end_stream,
-            !R::CLIENT && self.config.connect_protocol,
-            &self.limits,
-            &mut self.synth,
-            &mut self.slots,
-        ) {
-            Ok(m) => m,
-            Err(reason) => {
-                self.events.push_back(Queued::Rejected {
-                    stream,
-                    reason: Rejection::Malformed(reason),
-                });
-                self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, false)?;
-                return Ok(Step::Nothing);
-            }
-        };
-        s.content_length = mapped.content_length;
-        s.method = mapped.method;
-        s.protocol = mapped.protocol;
-        s.priority = pending.unwrap_or_else(|| self.field_priority());
-        let priority = s.priority;
-        let _ = self.streams.insert(id, s);
-        self.events.push_back(Queued::Request {
-            stream,
-            head: mapped.head,
-            scheme: mapped.scheme,
-            priority,
-            end_stream,
-        });
-        Ok(Step::Nothing)
-    }
-
-    /// Client: a field block on one of this side's streams: a response
-    /// head (informational or final) or trailers.
-    fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
-        let id = stream.value();
-        let Some(s) = self.streams.get_mut(&id) else {
-            if self.recent_resets.contains(&id) {
-                self.charge_control()?;
-                return Ok(Step::Nothing);
-            }
-            if self.is_idle(id) {
-                return Err(ConnErrorKind::Protocol(Violation::IdleStream {
-                    kind: frame::FrameType::HEADERS,
-                    stream,
-                }));
-            }
-            return Err(ConnErrorKind::StreamClosed { stream });
-        };
-        if s.peer_ended {
-            self.reset_for_peer(stream, ErrorCode::STREAM_CLOSED, true)?;
-            return Ok(Step::Nothing);
-        }
-        let reject = |this: &mut Self, reason: Rejection| -> Result<Step, Fail> {
-            this.events.push_back(Queued::Rejected { stream, reason });
-            this.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
-            Ok(Step::Nothing)
-        };
-        if self.list.is_oversized() {
-            return reject(self, Rejection::HeadersTooLarge);
-        }
-        if s.response_status.is_some() {
-            // Trailers: they end the stream.
-            if !end_stream {
-                return reject(self, Rejection::Malformed(Malformed::TrailersWithoutEnd));
-            }
-            if s.content_length.is_some_and(|cl| cl != s.received) {
-                return reject(self, Rejection::Malformed(Malformed::ContentLength));
-            }
-            if let Err(m) = fields::check_trailers(&self.list) {
-                return reject(self, Rejection::Malformed(m));
-            }
-            if let Some(s) = self.streams.get_mut(&id) {
-                s.peer_ended = true;
-            }
-            self.close_if_done(stream);
-            return Ok(Step::Trailers(stream));
-        }
-        let (status, framing) = match fields::check_response(&self.list, s.method) {
-            Ok(v) => v,
-            Err(m) => return reject(self, Rejection::Malformed(m)),
-        };
-        if status < 200 {
-            if end_stream {
-                return reject(self, Rejection::Malformed(Malformed::Status));
-            }
-            if s.interim == self.config.max_interim {
-                self.events.push_back(Queued::Rejected {
-                    stream,
-                    reason: Rejection::TooManyInterim,
-                });
-                self.reset(stream, ErrorCode::CANCEL);
-                return Ok(Step::Nothing);
-            }
-            s.interim += 1;
-            return Ok(Step::Informational { stream, status });
-        }
-        let content_length = framing.data_length();
-        if end_stream && content_length.is_some_and(|n| n > 0) {
-            return reject(self, Rejection::Malformed(Malformed::ContentLength));
-        }
-        self.record_work();
-        if let Some(s) = self.streams.get_mut(&id) {
-            s.response_status = Some(status);
-            s.content_length = content_length;
-            if framing == ResponseFraming::Tunnel {
-                // Both directions now carry tunnel bytes.
-                s.send_length = None;
-            }
-            s.peer_ended = end_stream;
-        }
-        self.close_if_done(stream);
-        Ok(Step::Response {
-            stream,
-            status,
-            end_stream,
-        })
-    }
-
-    /// The `priority` field of the request just decoded; several fields
-    /// are one dictionary, joined with commas (RFC 8941 section 3.2).
-    fn field_priority(&self) -> PriorityParams {
-        let mut fields = self.list.iter().filter(|f| f.name == b"priority");
-        let Some(first) = fields.next() else {
-            return PriorityParams::default();
-        };
-        let Some(second) = fields.next() else {
-            return PriorityParams::parse(first.value);
-        };
-        let mut joined = Vec::with_capacity(first.value.len() + second.value.len() + 16);
-        joined.extend_from_slice(first.value);
-        for f in core::iter::once(second).chain(fields) {
-            joined.push(b',');
-            joined.extend_from_slice(f.value);
-        }
-        PriorityParams::parse(&joined)
-    }
-
-    fn trailers(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
-        let Some(s) = self.streams.get_mut(&stream.value()) else {
-            return Ok(Step::Nothing);
-        };
-        if s.peer_ended {
-            self.reset_for_peer(stream, ErrorCode::STREAM_CLOSED, true)?;
-            return Ok(Step::Nothing);
-        }
-        let problem = if !end_stream {
-            Some(Malformed::TrailersWithoutEnd)
-        } else if self.list.is_oversized() {
-            Some(Malformed::FieldValue)
-        } else if s.content_length.is_some_and(|cl| cl != s.received) {
-            Some(Malformed::ContentLength)
-        } else {
-            fields::check_trailers(&self.list).err()
-        };
-        if problem.is_some() {
-            self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
-            return Ok(Step::Nothing);
-        }
-        s.peer_ended = true;
-        self.close_if_done(stream);
-        Ok(Step::Trailers(stream))
+        R::headers(self, stream, end_stream)
     }
 
     fn close_if_done(&mut self, stream: StreamId) {
@@ -1918,114 +1670,6 @@ impl<R: Role> Connection<R> {
         self.release_connection(n);
     }
 
-    /// The server's response head (`send_headers`, and the connection's
-    /// own `431`).
-    fn send_head(
-        &mut self,
-        stream: StreamId,
-        status: u16,
-        fields: &[(&str, &[u8])],
-        end_stream: bool,
-    ) -> Result<(), SendError> {
-        if self.state == State::Closed {
-            return Err(SendError::Closed);
-        }
-        let s = self
-            .streams
-            .get(&stream.value())
-            .ok_or(SendError::UnknownStream)?;
-        if s.responded {
-            return Err(SendError::OutOfOrder);
-        }
-        if !(100..=599).contains(&status) || status == 101 {
-            return Err(SendError::Status);
-        }
-        let informational = status < 200;
-        if informational && end_stream {
-            return Err(SendError::Status);
-        }
-        let kind = response_kind(s.method, status);
-
-        // Lowercase names into scratch space and check every field before
-        // anything is written.
-        let mut names = core::mem::take(&mut self.scratch_fields);
-        names.clear();
-        let mut spans = core::mem::take(&mut self.scratch_spans);
-        spans.clear();
-        let mut send_length = None;
-        for (i, (name, value)) in fields.iter().enumerate() {
-            let name = name.as_bytes();
-            if fields::is_connection_specific(name) {
-                continue;
-            }
-            let start = names.len();
-            names.extend(name.iter().map(u8::to_ascii_lowercase));
-            let lower = names.get(start..).unwrap_or_default();
-            let field = HeaderField::new(lower, value);
-            if let Err(e) = fields::check_regular(&field) {
-                self.scratch_fields = names;
-                self.scratch_spans = spans;
-                return Err(SendError::Field(e));
-            }
-            if lower == b"content-length" {
-                let length = straumr_http_core::grammar::parse_decimal(value);
-                if !kind.allows_framing_fields() || send_length.is_some() || length.is_none() {
-                    self.scratch_fields = names;
-                    self.scratch_spans = spans;
-                    return Err(SendError::Field(Malformed::ContentLength));
-                }
-                send_length = length;
-            }
-            spans.push((start, names.len(), i));
-        }
-        let framing = ResponseFraming::new(kind, send_length);
-        let end_stream = end_stream || (!informational && framing == ResponseFraming::Empty);
-        if end_stream && framing.data_length().is_some_and(|n| n > 0) {
-            self.scratch_fields = names;
-            self.scratch_spans = spans;
-            return Err(SendError::Body);
-        }
-        let mut status_text = [0u8; 3];
-        status_text[0] = b'0' + u8::try_from(status / 100).map_err(|_| SendError::Status)?;
-        status_text[1] = b'0' + (status / 10 % 10) as u8;
-        status_text[2] = b'0' + (status % 10) as u8;
-        let mut block = core::mem::take(&mut self.outbound);
-        block.clear();
-        self.encoder.encode(
-            core::iter::once(HeaderField::new(b":status", &status_text)).chain(spans.iter().map(
-                |&(a, b, i)| {
-                    HeaderField::new(
-                        names.get(a..b).unwrap_or_default(),
-                        fields.get(i).map_or(&[][..], |f| f.1),
-                    )
-                },
-            )),
-            &mut block,
-        );
-        self.write_block(stream, &block, end_stream);
-        self.outbound = block;
-        self.scratch_fields = names;
-        self.scratch_spans = spans;
-
-        if let Some(s) = self.streams.get_mut(&stream.value()) {
-            if !informational {
-                s.responded = true;
-                s.send_length = framing.data_length();
-                if framing == ResponseFraming::Tunnel {
-                    s.content_length = None;
-                }
-            }
-            if end_stream {
-                s.local_ended = true;
-                self.completed = self.completed.saturating_add(1);
-            }
-        }
-        if end_stream {
-            self.close_if_done(stream);
-        }
-        Ok(())
-    }
-
     /// Writes a field block as `HEADERS` and as many `CONTINUATION` frames
     /// as the peer's maximum frame size needs.
     fn write_block(&mut self, stream: StreamId, block: &[u8], end_stream: bool) {
@@ -2074,7 +1718,7 @@ impl<R: Role> Connection<R> {
             .streams
             .get_mut(&stream.value())
             .ok_or(SendError::UnknownStream)?;
-        if !s.responded {
+        if !R::can_send(&s.role) {
             return Err(SendError::OutOfOrder);
         }
         if s.local_ended {
@@ -2149,7 +1793,7 @@ impl<R: Role> Connection<R> {
             .streams
             .get(&stream.value())
             .ok_or(SendError::UnknownStream)?;
-        if !s.responded {
+        if !R::can_send(&s.role) {
             return Err(SendError::OutOfOrder);
         }
         if s.local_ended {
@@ -2209,287 +1853,3 @@ impl<R: Role> Connection<R> {
         }
     }
 }
-
-impl Connection<Server> {
-    /// A connection that has accepted a socket (after TLS and ALPN `h2`,
-    /// or behind a trusted proxy for cleartext). Its `SETTINGS` are already
-    /// in [`output`](Self::output): the server preface needs no wait.
-    #[must_use]
-    pub fn new(config: Config) -> Self {
-        Self::with_config(config)
-    }
-
-    /// The current priority of an open stream.
-    #[must_use]
-    pub fn priority(&self, stream: StreamId) -> Option<PriorityParams> {
-        self.streams.get(&stream.value()).map(|s| s.priority)
-    }
-
-    /// An open stream's `:protocol`, when its request was an extended
-    /// `CONNECT` (RFC 8441; [`Config::connect_protocol`]).
-    #[must_use]
-    pub fn protocol(&self, stream: StreamId) -> Option<&[u8]> {
-        self.streams.get(&stream.value())?.protocol.as_deref()
-    }
-
-    /// Sends a response head (or an informational `1xx` head, which may
-    /// come more than once before the final one). `fields` are regular
-    /// fields; names are lowercased, and the fields HTTP/2 forbids
-    /// (`connection`, `keep-alive`, `proxy-connection`,
-    /// `transfer-encoding`, `upgrade`) are dropped, so an HTTP/1.1
-    /// response maps across as it is. `end_stream` means no body follows;
-    /// it is forced for final responses to `HEAD` and for `204` and `304`,
-    /// except that every successful `CONNECT` opens a tunnel. A tunnel
-    /// carries DATA without a content length. Supplying `content-length`
-    /// on a tunnel, `1xx` or `204` is an error.
-    ///
-    /// # Errors
-    ///
-    /// A [`SendError`]; nothing is written.
-    pub fn send_headers(
-        &mut self,
-        stream: StreamId,
-        status: u16,
-        fields: &[(&str, &[u8])],
-        end_stream: bool,
-    ) -> Result<(), SendError> {
-        self.send_head(stream, status, fields, end_stream)
-    }
-}
-
-impl Connection<Client> {
-    /// A connection that has just connected (after TLS and ALPN `h2`). The
-    /// client preface and its `SETTINGS` (server push refused) are already
-    /// in [`output`](Self::output): requests can follow at once.
-    #[must_use]
-    pub fn new(config: Config) -> Self {
-        Self::with_config(config)
-    }
-
-    /// Queue one probe. A matching ACK discharges this probe exactly once.
-    pub fn ping(&mut self, payload: [u8; 8]) -> bool {
-        if self.probe.is_some() || self.is_done() || payload == SHUTDOWN_PING {
-            return false;
-        }
-        self.probe = Some(payload);
-        self.write_frame(&Frame::Ping {
-            ack: false,
-            payload,
-        });
-        true
-    }
-
-    /// Whether the outstanding probe still needs its matching ACK.
-    pub fn awaiting_ping(&self) -> bool {
-        self.probe.is_some()
-    }
-
-    /// Current peer limit, also used for pool admission.
-    pub fn stream_limit(&self) -> u32 {
-        self.peer.max_concurrent_streams.unwrap_or(u32::MAX)
-    }
-
-    /// Opens a stream with a request head; returns its identifier. Names
-    /// are lowercased; `host` and the fields HTTP/2 forbids (`connection`,
-    /// `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`)
-    /// are dropped, since `:authority` carries the host. `end_stream` means
-    /// no body follows; otherwise send it with
-    /// [`send_data`](Connection::send_data), whose total must match a
-    /// `content-length` given here.
-    ///
-    /// # Errors
-    ///
-    /// A [`SendError`]; nothing is written. [`SendError::Busy`] at the
-    /// peer's stream limit, [`SendError::GoingAway`] after a `GOAWAY`.
-    pub fn send_request(
-        &mut self,
-        request: &RequestParts<'_>,
-        end_stream: bool,
-    ) -> Result<StreamId, SendError> {
-        self.send_request_sensitive(request, end_stream, &[])
-    }
-
-    /// The flags correspond to regular fields, in order. A true flag forces
-    /// never-indexed representation, even for a name unknown to HPACK.
-    pub fn send_request_sensitive(
-        &mut self,
-        request: &RequestParts<'_>,
-        end_stream: bool,
-        sensitive: &[bool],
-    ) -> Result<StreamId, SendError> {
-        match self.state {
-            State::Closed => return Err(SendError::Closed),
-            State::Draining { .. } => return Err(SendError::GoingAway),
-            _ if self.peer_goaway => return Err(SendError::GoingAway),
-            _ => {}
-        }
-        let Some(stream) = StreamId::new(self.next_stream) else {
-            return Err(SendError::GoingAway);
-        };
-        let limit = self
-            .peer
-            .max_concurrent_streams
-            .map_or(usize::MAX, |n| n as usize);
-        if self.streams.len() >= limit {
-            return Err(SendError::Busy);
-        }
-        let method = request.method.as_bytes();
-        let token = |b: &u8| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        };
-        if method.is_empty() || !method.iter().all(token) {
-            return Err(SendError::Field(Malformed::MissingPseudo));
-        }
-        let request_method = Method::from_bytes(method);
-        let connect = request_method == Method::Connect;
-        let authority = request.authority.as_bytes();
-        if authority.is_empty() || authority.contains(&b'@') {
-            return Err(SendError::Field(Malformed::Authority));
-        }
-        fields::check_value(authority).map_err(SendError::Field)?;
-        let path = request.path.as_bytes();
-        let origin_form = path.first() == Some(&b'/') || (path == b"*" && method == b"OPTIONS");
-        if !connect && !origin_form {
-            return Err(SendError::Field(Malformed::Path));
-        }
-        fields::check_value(path).map_err(SendError::Field)?;
-
-        let mut names = core::mem::take(&mut self.scratch_fields);
-        names.clear();
-        let mut spans = core::mem::take(&mut self.scratch_spans);
-        spans.clear();
-        let mut send_length = None;
-        for (i, (name, value)) in request.fields.iter().enumerate() {
-            let name = name.as_bytes();
-            if fields::is_connection_specific(name) || name.eq_ignore_ascii_case(b"host") {
-                continue;
-            }
-            let start = names.len();
-            names.extend(name.iter().map(u8::to_ascii_lowercase));
-            let lower = names.get(start..).unwrap_or_default();
-            if let Err(e) = fields::check_regular(&HeaderField::new(lower, value)) {
-                self.scratch_fields = names;
-                self.scratch_spans = spans;
-                return Err(SendError::Field(e));
-            }
-            if lower == b"content-length" {
-                let length = straumr_http_core::grammar::parse_decimal(value);
-                if send_length.is_some() || length.is_none() {
-                    self.scratch_fields = names;
-                    self.scratch_spans = spans;
-                    return Err(SendError::Field(Malformed::ContentLength));
-                }
-                send_length = length;
-            }
-            spans.push((start, names.len(), i));
-        }
-        if end_stream && send_length.is_some_and(|n| n > 0) {
-            self.scratch_fields = names;
-            self.scratch_spans = spans;
-            return Err(SendError::Body);
-        }
-        let scheme = request.scheme.as_str().as_bytes();
-        let mut pseudo: Vec<HeaderField<'_>> = Vec::with_capacity(4);
-        pseudo.push(HeaderField::new(b":method", method));
-        if !connect {
-            pseudo.push(HeaderField::new(b":scheme", scheme));
-        }
-        pseudo.push(HeaderField::new(b":authority", authority));
-        if !connect {
-            pseudo.push(HeaderField::new(b":path", path));
-        }
-        let mut block = core::mem::take(&mut self.outbound);
-        block.clear();
-        self.encoder.encode(
-            pseudo.into_iter().chain(spans.iter().map(|&(a, b, i)| {
-                let name = names.get(a..b).unwrap_or_default();
-                let value = request.fields.get(i).map_or(&[][..], |f| f.1);
-                if sensitive.get(i).copied().unwrap_or(false) {
-                    HeaderField::sensitive(name, value)
-                } else {
-                    HeaderField::new(name, value)
-                }
-            })),
-            &mut block,
-        );
-        self.write_block(stream, &block, end_stream);
-        self.outbound = block;
-        self.scratch_fields = names;
-        self.scratch_spans = spans;
-        self.next_stream = self.next_stream.saturating_add(2);
-        let s = Stream {
-            peer_ended: false,
-            local_ended: end_stream,
-            // The head left: a body may follow.
-            responded: true,
-            method: request_method,
-            content_length: None,
-            received: 0,
-            send_length,
-            sent: 0,
-            recv_window: i64::from(self.config.stream_window),
-            held: 0,
-            unreleased: 0,
-            send_window: i64::from(self.peer.initial_window_size),
-            wants_write: false,
-            priority: PriorityParams::default(),
-            interim: 0,
-            response_status: None,
-            protocol: None,
-        };
-        let _ = self.streams.insert(stream.value(), s);
-        Ok(stream)
-    }
-}
-
-/// A request head for [`ClientConn::send_request`].
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http::h2::conn::{RequestParts, Scheme};
-///
-/// let head = RequestParts {
-///     method: "GET",
-///     scheme: Scheme::Https,
-///     authority: "example.com",
-///     path: "/index.html",
-///     fields: &[("accept", b"text/html")],
-/// };
-/// assert_eq!(head.path, "/index.html");
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct RequestParts<'a> {
-    /// The method (`CONNECT` sends no `:scheme` or `:path`).
-    pub method: &'a str,
-    /// The scheme.
-    pub scheme: Scheme,
-    /// The authority (`host[:port]`, no userinfo).
-    pub authority: &'a str,
-    /// The path and query, starting with `/` (`*` for `OPTIONS`).
-    pub path: &'a str,
-    /// The regular fields.
-    pub fields: &'a [(&'a str, &'a [u8])],
-}
-
-#[cfg(test)]
-mod client_tests;
-#[cfg(test)]
-mod tests;

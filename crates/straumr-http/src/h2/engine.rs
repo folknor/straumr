@@ -1,0 +1,283 @@
+//! Multiplexed HTTP/2 adapter. The connection owns framing and flow control.
+use super::*;
+use crate::h2::{
+    ErrorCode,
+    conn::{self, Event, ResetOrigin},
+    hpack::HeaderField,
+};
+
+pub(super) struct H2Engine {
+    conn: conn::ClientConn,
+    limit: usize,
+    retired: bool,
+    quiet: Instant,
+    ping_timeout: Duration,
+    ping_interval: Option<NonZeroDuration>,
+    ping_end: Option<Instant>,
+    sequence: u64,
+    probe_bytes: usize,
+}
+
+impl H2Engine {
+    pub(super) fn new(cfg: &Config, now: Instant) -> Self {
+        Self {
+            conn: conn::ClientConn::new(
+                conn::Config::new()
+                    .stream_window(65535)
+                    .connection_window(1 << 23)
+                    .adaptive_window(true)
+                    .max_interim(cfg.limits.interim)
+                    .max_header_list_size(cfg.limits.h2_response_header_list_size),
+            ),
+            limit: cfg.limits.h2_streams,
+            retired: false,
+            quiet: now,
+            ping_timeout: cfg.ping_timeout,
+            ping_interval: cfg.ping_interval,
+            ping_end: None,
+            sequence: 0,
+            probe_bytes: 0,
+        }
+    }
+}
+
+impl Engine for H2Engine {
+    type Key = StreamId;
+    type Upload = StreamId;
+    const PROTOCOL: Protocol = Protocol::Http2;
+
+    fn limit(&self) -> usize {
+        self.limit.min(self.conn.stream_limit() as usize)
+    }
+    fn retired(&self) -> bool {
+        self.retired
+    }
+    fn feed(&mut self, bytes: &[u8], _: bool, now: Instant) -> Result<usize> {
+        if bytes.is_empty() {
+            return Err(Error::new(ErrorKind::Truncated));
+        }
+        self.quiet = now;
+        self.conn.set_time(now);
+        Ok(self.conn.feed(bytes))
+    }
+
+    fn output(&self) -> &[u8] {
+        self.conn.output()
+    }
+    fn consume(&mut self, n: usize, now: Instant) {
+        // A partial write toward a queued probe is still progress.
+        if self.probe_bytes != 0 && self.ping_end.is_some() {
+            self.probe_bytes = self.probe_bytes.saturating_sub(n);
+            self.ping_end = Some(after(now, self.ping_timeout));
+        }
+        self.conn.consume_output(n);
+    }
+    fn reset(&mut self, key: StreamId) {
+        self.conn.reset(key, ErrorCode::CANCEL);
+    }
+    fn release(&mut self, key: StreamId, n: usize) {
+        self.conn.release(key, n);
+    }
+
+    fn stream(key: StreamId) -> Option<StreamId> {
+        Some(key)
+    }
+
+    fn begin(&mut self, r: &Request) -> Result<(StreamId, Option<StreamId>)> {
+        let host = crate::transport::authority(&r.url);
+        let path = request_path(r);
+        let empty = r.body.is_empty();
+        let length = r
+            .body
+            .length
+            .filter(|_| !empty || matches!(r.method, Method::POST | Method::PUT | Method::PATCH));
+
+        let mut fields = Vec::with_capacity(r.headers.len() + 2);
+        let len;
+        if let Some(n) = length {
+            len = n.to_string();
+            fields.push(HeaderField::new(b"content-length", len.as_bytes()));
+        }
+        if !empty && r.expect_continue {
+            fields.push(HeaderField::new(b"expect", b"100-continue"));
+        }
+        fields.extend(r.headers.iter().map(|(k, v)| HeaderField {
+            name: k.as_str().as_bytes(),
+            value: v.as_bytes(),
+            sensitive: v.is_sensitive(),
+        }));
+        let key = self
+            .conn
+            .send_request(
+                &conn::RequestParts {
+                    method: r.method.as_str(),
+                    scheme: if r.url.scheme() == "https" {
+                        conn::Scheme::Https
+                    } else {
+                        conn::Scheme::Http
+                    },
+                    authority: host,
+                    path,
+                    fields: &fields,
+                },
+                empty,
+            )
+            .map_err(|e| {
+                let kind = match e {
+                    conn::SendError::Busy
+                    | conn::SendError::GoingAway
+                    | conn::SendError::Closed => crate::ErrorKind::NotSent,
+                    _ => crate::ErrorKind::Invalid,
+                };
+                Error::with_source(kind, e)
+            })?;
+
+        Ok((key, (!empty).then_some(key)))
+    }
+
+    fn send(&mut self, stream: StreamId, bytes: &[u8]) -> Result<usize> {
+        self.conn
+            .send_data(stream, bytes, bytes.is_empty())
+            .map_err(|_| Error::new(ErrorKind::Upload))
+    }
+
+    fn poll(&mut self, _: bool) -> Result<Step<'_, StreamId>> {
+        let Some(event) = self
+            .conn
+            .poll()
+            .map_err(|e| Error::with_source(ErrorKind::Protocol, e))?
+        else {
+            return Ok(Step::NeedInput);
+        };
+        Ok(match event {
+            Event::Response {
+                stream,
+                status,
+                fields,
+                end_stream,
+            } => Step::Exchange(
+                stream,
+                ExchangeEvent::Head {
+                    status,
+                    // The engine validated the single leading :status.
+                    headers: headers(fields.iter().skip(1).map(|f| (f.name, f.value)))?,
+                    end: end_stream,
+                },
+            ),
+            Event::Informational { stream, status, .. } => {
+                Step::Exchange(stream, ExchangeEvent::Interim(status))
+            }
+            Event::Data {
+                stream,
+                data,
+                end_stream,
+            } => Step::Exchange(
+                stream,
+                ExchangeEvent::Data {
+                    bytes: data,
+                    end: end_stream,
+                },
+            ),
+            Event::Trailers { stream, .. } => Step::Exchange(stream, ExchangeEvent::End),
+            Event::Rejected { stream, reason } => {
+                let kind = match reason {
+                    conn::Rejection::TooManyInterim => ErrorKind::Limit,
+                    _ => ErrorKind::Protocol,
+                };
+                Step::Exchange(
+                    stream,
+                    ExchangeEvent::Failed(Error::with_source(kind, reason)),
+                )
+            }
+            Event::Reset {
+                stream,
+                code,
+                origin,
+            } => {
+                let error = match origin {
+                    ResetOrigin::Refused => Error::new(ErrorKind::Refused).unprocessed(),
+                    ResetOrigin::Remote | ResetOrigin::Local => Error::new(ErrorKind::Reset(code)),
+                };
+                Step::Exchange(stream, ExchangeEvent::Failed(error))
+            }
+            Event::GoAway { .. } => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway);
+                self.retired = true;
+                Step::Control
+            }
+            _ => Step::Control,
+        })
+    }
+
+    fn tick(&mut self, now: Instant) -> Result<Option<Instant>> {
+        if !self.conn.awaiting_ping() {
+            self.ping_end = None;
+        }
+        if let Some(interval) = self.ping_interval {
+            if self.ping_end.is_none() && now >= after(self.quiet, interval.get()) {
+                self.sequence = self.sequence.wrapping_add(1);
+                if self.conn.ping(self.sequence.to_be_bytes()) {
+                    self.probe_bytes = self.conn.output().len();
+                    self.ping_end = Some(after(now, self.ping_timeout));
+                }
+            }
+            if self.ping_end.is_some_and(|t| now >= t) {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout);
+                return Err(Error::new(ErrorKind::PingTimeout));
+            }
+            return Ok(Some(
+                self.ping_end
+                    .unwrap_or_else(|| after(self.quiet, interval.get())),
+            ));
+        }
+
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h2::{
+        frame::{self, Decoded, Frame},
+        hpack::{Decoder, HeaderList},
+    };
+
+    #[test]
+    fn sensitivity_follows_each_value_past_generated_fields() {
+        let now = Instant::now();
+        let mut engine = H2Engine::new(&Config::default(), now);
+        engine.consume(engine.output().len(), now);
+        let mut request = Request::new(Method::POST, "https://example.com/")
+            .unwrap()
+            .body(Body::bytes(b"abc"));
+        request.expect_continue = true;
+        let mut secret = HeaderValue::from_static("private");
+        secret.set_sensitive(true);
+        request.headers.append("x-custom", secret);
+        request
+            .headers
+            .append("x-custom", HeaderValue::from_static("public"));
+        engine.begin(&request).unwrap();
+
+        let Decoded::Frame {
+            frame: Frame::Headers { fragment, .. },
+            ..
+        } = frame::decode(engine.output(), 16384).unwrap()
+        else {
+            panic!("expected HEADERS");
+        };
+        let mut list = HeaderList::new(4096);
+        Decoder::new(4096).decode(fragment, &mut list).unwrap();
+        let fields: Vec<_> = list.iter().filter(|f| !f.name.starts_with(b":")).collect();
+        assert_eq!(
+            fields,
+            [
+                HeaderField::new(b"content-length", b"3"),
+                HeaderField::new(b"expect", b"100-continue"),
+                HeaderField::sensitive(b"x-custom", b"private"),
+                HeaderField::new(b"x-custom", b"public"),
+            ]
+        );
+    }
+}
