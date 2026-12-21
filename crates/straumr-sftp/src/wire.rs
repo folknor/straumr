@@ -5,6 +5,8 @@
 //! see `NOTICE`. Validation here is strict: a message must be exactly as long
 //! as its fields, because bytes left over mean the two sides disagree.
 
+use std::time::{Duration, SystemTime};
+
 pub use crate::error::Capability;
 use crate::error::{Error, Result, sanitize_line};
 
@@ -168,6 +170,88 @@ impl Extension {
     };
 }
 
+/// SFTP extension records in wire order. Repeated names are preserved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extensions(Vec<ExtensionRecord>);
+
+/// An extension name and its opaque wire data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionRecord {
+    /// The wire name.
+    pub name: Vec<u8>,
+    /// The wire data.
+    pub data: Vec<u8>,
+}
+
+impl Extensions {
+    /// An empty set of extension records.
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Append a record in wire order.
+    pub fn push(&mut self, record: ExtensionRecord) {
+        self.0.push(record);
+    }
+
+    /// Data in the first record with this name.
+    pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
+        self.iter()
+            .find(|record| record.name == name)
+            .map(|record| record.data.as_slice())
+    }
+
+    /// Whether any record advertises this exact extension version.
+    pub fn supports(&self, extension: Extension) -> bool {
+        self.iter().any(|record| {
+            record.name == extension.name.as_bytes() && record.data == extension.version
+        })
+    }
+
+    /// Iterate over records in wire order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &ExtensionRecord> {
+        self.0.iter()
+    }
+
+    fn read_record(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        self.push(ExtensionRecord {
+            name: r.bytes()?.to_vec(),
+            data: r.bytes()?.to_vec(),
+        });
+        Ok(())
+    }
+}
+
+/// Numeric ownership of a remote file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    /// User ID.
+    pub uid: u32,
+    /// Group ID.
+    pub gid: u32,
+}
+
+/// SFTP v3 timestamps in seconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Times {
+    /// Last access time.
+    pub accessed: u32,
+    /// Last modification time.
+    pub modified: u32,
+}
+
+impl Times {
+    /// Last access time as a system time, if representable.
+    pub fn accessed_at(self) -> Option<SystemTime> {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(self.accessed)))
+    }
+
+    /// Last modification time as a system time, if representable.
+    pub fn modified_at(self) -> Option<SystemTime> {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(self.modified)))
+    }
+}
+
 const ATTR_SIZE: u32 = 0x0000_0001;
 const ATTR_UIDGID: u32 = 0x0000_0002;
 const ATTR_PERMISSIONS: u32 = 0x0000_0004;
@@ -186,13 +270,13 @@ pub struct Attrs {
     /// Size in bytes.
     pub size: Option<u64>,
     /// Numeric owner and group.
-    pub uid_gid: Option<(u32, u32)>,
+    pub owner: Option<Owner>,
     /// The file type and permission bits, as in `st_mode`.
     pub permissions: Option<u32>,
     /// Access and modification time in seconds since the Unix epoch.
-    pub times: Option<(u32, u32)>,
+    pub times: Option<Times>,
     /// Attributes named by extensions.
-    pub extended: Vec<(Vec<u8>, Vec<u8>)>,
+    pub extended: Extensions,
 }
 
 impl Attrs {
@@ -213,8 +297,8 @@ impl Attrs {
     }
 
     /// Modification time in seconds since the Unix epoch.
-    pub fn mtime(&self) -> Option<u64> {
-        self.times.map(|(_, modified)| u64::from(modified))
+    pub fn mtime(&self) -> Option<u32> {
+        self.times.map(|times| times.modified)
     }
 
     /// Whether this is a directory. False if the server did not say.
@@ -240,10 +324,10 @@ impl Attrs {
         let mut flags = 0;
         for (present, flag) in [
             (self.size.is_some(), ATTR_SIZE),
-            (self.uid_gid.is_some(), ATTR_UIDGID),
+            (self.owner.is_some(), ATTR_UIDGID),
             (self.permissions.is_some(), ATTR_PERMISSIONS),
             (self.times.is_some(), ATTR_ACMODTIME),
-            (!self.extended.is_empty(), ATTR_EXTENDED),
+            (!self.extended.0.is_empty(), ATTR_EXTENDED),
         ] {
             if present {
                 flags |= flag;
@@ -253,22 +337,22 @@ impl Attrs {
         if let Some(size) = self.size {
             put_u64(out, size);
         }
-        if let Some((uid, gid)) = self.uid_gid {
+        if let Some(Owner { uid, gid }) = self.owner {
             put_u32(out, uid);
             put_u32(out, gid);
         }
         if let Some(mode) = self.permissions {
             put_u32(out, mode);
         }
-        if let Some((accessed, modified)) = self.times {
+        if let Some(Times { accessed, modified }) = self.times {
             put_u32(out, accessed);
             put_u32(out, modified);
         }
-        if !self.extended.is_empty() {
-            put_len(out, self.extended.len())?;
-            for (name, value) in &self.extended {
-                put_bytes(out, name)?;
-                put_bytes(out, value)?;
+        if !self.extended.0.is_empty() {
+            put_len(out, self.extended.0.len())?;
+            for record in self.extended.iter() {
+                put_bytes(out, &record.name)?;
+                put_bytes(out, &record.data)?;
             }
         }
         Ok(())
@@ -284,21 +368,25 @@ impl Attrs {
             attrs.size = Some(r.u64()?);
         }
         if flags & ATTR_UIDGID != 0 {
-            attrs.uid_gid = Some((r.u32()?, r.u32()?));
+            attrs.owner = Some(Owner {
+                uid: r.u32()?,
+                gid: r.u32()?,
+            });
         }
         if flags & ATTR_PERMISSIONS != 0 {
             attrs.permissions = Some(r.u32()?);
         }
         if flags & ATTR_ACMODTIME != 0 {
-            attrs.times = Some((r.u32()?, r.u32()?));
+            attrs.times = Some(Times {
+                accessed: r.u32()?,
+                modified: r.u32()?,
+            });
         }
         if flags & ATTR_EXTENDED != 0 {
             // Each pair takes at least eight bytes, so a false count runs out
             // of message before it costs anything.
             for _ in 0..r.u32()? {
-                attrs
-                    .extended
-                    .push((r.bytes()?.to_vec(), r.bytes()?.to_vec()));
+                attrs.extended.read_record(r)?;
             }
         }
         Ok(attrs)
@@ -596,7 +684,7 @@ pub enum Message {
         /// The version the server chose.
         version: u32,
         /// The extensions it offers, as name and data.
-        extensions: Vec<(Vec<u8>, Vec<u8>)>,
+        extensions: Extensions,
     },
     /// The answer to the request with this id.
     Reply {
@@ -620,9 +708,9 @@ impl Message {
         let kind = r.u8()?;
         if kind == kind::VERSION {
             let version = r.u32()?;
-            let mut extensions = Vec::new();
+            let mut extensions = Extensions::new();
             while !r.0.is_empty() {
-                extensions.push((r.bytes()?.to_vec(), r.bytes()?.to_vec()));
+                extensions.read_record(&mut r)?;
             }
             return Ok(Message::Version {
                 version,

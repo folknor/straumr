@@ -11,7 +11,10 @@ use crate::limits::CLOSE_RESERVE;
 use std::collections::HashMap;
 
 use crate::error::{Capability, Error, Result};
-use crate::wire::{self, Decoder, Limits, Message, Reply, Request, StatVfs, StatusCode, protocol};
+use crate::wire::{
+    self, Decoder, Extension, Extensions, Limits, Message, Reply, Request, StatVfs, StatusCode,
+    protocol,
+};
 
 pub use crate::limits::MAX_OUTSTANDING;
 
@@ -52,7 +55,7 @@ pub struct Session {
     next_id: u32,
     pending: HashMap<u32, Pending>,
     replies: HashMap<u32, Reply>,
-    extensions: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    extensions: Option<Extensions>,
     completed: u64,
     ended: bool,
 }
@@ -94,16 +97,10 @@ impl Session {
         self.extensions.is_some()
     }
 
-    /// Whether the server offers `name` in the version given.
-    pub fn supports(&self, name: &[u8], version: &[u8]) -> bool {
-        self.extensions()
-            .iter()
-            .any(|(n, v)| n == name && v == version)
-    }
-
     /// The extensions the server listed, as name and data.
-    pub fn extensions(&self) -> &[(Vec<u8>, Vec<u8>)] {
-        self.extensions.as_deref().unwrap_or_default()
+    pub fn extensions(&self) -> &Extensions {
+        static EMPTY: Extensions = Extensions::new();
+        self.extensions.as_ref().unwrap_or(&EMPTY)
     }
 
     /// Bytes to send to the server.
@@ -140,10 +137,8 @@ impl Session {
         self.completed
     }
 
-    pub(crate) fn check_extension(&self, request: &Request<'_>) -> Result<()> {
-        if let Some(extension) = request.extension()
-            && !self.supports(extension.name.as_bytes(), extension.version)
-        {
+    pub(crate) fn require_extension(&self, extension: Extension) -> Result<()> {
+        if !self.extensions().supports(extension) {
             return Err(Error::Unsupported(Capability::Extension(extension)));
         }
         Ok(())
@@ -158,7 +153,9 @@ impl Session {
         if !self.is_ready() {
             return Err(protocol("a request before the server's version"));
         }
-        self.check_extension(request)?;
+        if let Some(extension) = request.extension() {
+            self.require_extension(extension)?;
+        }
         if self.pending.len() + self.replies.len() >= MAX_OUTSTANDING {
             return Err(Error::LimitExceeded("too many outstanding requests"));
         }

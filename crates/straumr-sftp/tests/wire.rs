@@ -9,15 +9,32 @@ use straumr_sftp::wire::{
     Capability, Decoder, Extension, Limits, MAX_PACKET, Message, Reply, Request, StatVfs, init,
     open,
 };
-use straumr_sftp::{Attrs, Error};
+use straumr_sftp::{Attrs, Error, ExtensionRecord, Extensions, Owner, Times};
+
+fn extensions(entries: &[(&[u8], &[u8])]) -> Extensions {
+    let mut extensions = Extensions::new();
+    for &(name, data) in entries {
+        extensions.push(ExtensionRecord {
+            name: name.to_vec(),
+            data: data.to_vec(),
+        });
+    }
+    extensions
+}
 
 fn full_attrs() -> Attrs {
     Attrs {
         size: Some(1 << 40),
-        uid_gid: Some((1000, 1001)),
+        owner: Some(Owner {
+            uid: 1000,
+            gid: 1001,
+        }),
         permissions: Some(0o100_644),
-        times: Some((1, 2)),
-        extended: vec![(b"k".to_vec(), b"v".to_vec())],
+        times: Some(Times {
+            accessed: 1,
+            modified: 2,
+        }),
+        extended: extensions(&[(b"k", b"v")]),
     }
 }
 
@@ -186,10 +203,7 @@ fn messages() -> Vec<(Vec<u8>, Message)> {
             version(&[("a@b", "1"), ("c@d", "2")]),
             Message::Version {
                 version: 3,
-                extensions: vec![
-                    (b"a@b".to_vec(), b"1".to_vec()),
-                    (b"c@d".to_vec(), b"2".to_vec()),
-                ],
+                extensions: extensions(&[(b"a@b", b"1"), (b"c@d", b"2")]),
             },
         ),
         (
@@ -586,6 +600,24 @@ fn extension_requests_require_the_advertised_version() {
         assert!(session.output().is_empty());
         assert_eq!(session.outstanding(), 0);
     }
+}
+
+#[test]
+fn duplicate_extensions_keep_wire_order_and_match_any_advertised_version() {
+    let extension = Extension::LIMITS;
+    let mut session = Session::new();
+    assert!(!session.extensions().supports(extension));
+    session.take_output();
+    session
+        .receive(&version(&[(extension.name, "2"), (extension.name, "1")]))
+        .unwrap();
+    assert_eq!(
+        session.extensions().get(extension.name.as_bytes()),
+        Some(b"2".as_slice())
+    );
+    assert_eq!(session.extensions().iter().len(), 2);
+    assert!(session.extensions().supports(extension));
+    session.request(&Request::Limits).unwrap();
 }
 
 #[test]

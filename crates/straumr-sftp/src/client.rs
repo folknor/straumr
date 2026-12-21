@@ -23,7 +23,8 @@ use crate::types::{
     Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,
 };
 use crate::wire::{
-    Attrs, Limits, MAX_PACKET, Reply, Request, StatVfs, StatusCode, check_path, open,
+    Attrs, Extension, Extensions, Limits, MAX_PACKET, Reply, Request, StatVfs, StatusCode,
+    check_path, open,
 };
 
 const DEADLINE: &str = "the deadline for the session has passed";
@@ -141,7 +142,7 @@ impl<T: Transport> Client<T> {
         while !self.session.is_ready() {
             self.step().await?;
         }
-        if self.session.check_extension(&Request::Limits).is_ok() {
+        if self.session.require_extension(Extension::LIMITS).is_ok() {
             // A server may list the extension and still refuse the request.
             if let Reply::Extended(payload) = self.call(&Request::Limits).await? {
                 self.limits = Limits::decode(&payload)?;
@@ -150,7 +151,7 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    pub(crate) fn extensions(&self) -> &[(Vec<u8>, Vec<u8>)] {
+    pub(crate) fn extensions(&self) -> &Extensions {
         self.session.extensions()
     }
 
@@ -646,8 +647,8 @@ impl<T: Transport> Client<T> {
                     continue;
                 }
                 bytes += size_of::<DirEntry>() + name.filename.len();
-                for (key, value) in &name.attrs.extended {
-                    bytes += size_of_val(key) + key.len() + size_of_val(value) + value.len();
+                for record in name.attrs.extended.iter() {
+                    bytes += size_of_val(record) + record.name.len() + record.data.len();
                 }
                 if bytes > MAX_LISTING {
                     return Err(Error::LimitExceeded(
@@ -1026,9 +1027,7 @@ impl<T: Transport> Client<T> {
         check_path(path)?;
         bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
         if options.fsync {
-            // The handle is assigned by the open, after this preflight.
-            self.session
-                .check_extension(&Request::Fsync { handle: b"" })?;
+            self.session.require_extension(Extension::FSYNC)?;
         }
         self.settle().await?;
         let result = self.upload_inner(path, source, options, checkpoint).await;
@@ -1172,15 +1171,10 @@ impl<T: Transport> Client<T> {
     ) -> Result<u64> {
         check_path(path)?;
         if !options.exclusive {
-            self.session.check_extension(&Request::PosixRename {
-                from: b"",
-                to: path,
-            })?;
+            self.session.require_extension(Extension::POSIX_RENAME)?;
         }
         if options.fsync {
-            // The handle is assigned by the open, after this preflight.
-            self.session
-                .check_extension(&Request::Fsync { handle: b"" })?;
+            self.session.require_extension(Extension::FSYNC)?;
         }
         let temporary = temporary_name(path, self.entropy.as_ref())?;
         self.settle().await?;

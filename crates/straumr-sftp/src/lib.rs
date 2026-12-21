@@ -29,4 +29,4 @@ pub use types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,
 };
-pub use wire::{Attrs, Limits, StatVfs};
+pub use wire::{Attrs, Extension, ExtensionRecord, Extensions, Limits, Owner, StatVfs, Times};

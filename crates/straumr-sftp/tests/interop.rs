@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use common::{Scratch, pattern, quick, sftp_server};
 use straumr_sftp::wire::open;
 use straumr_sftp::{
-    Attrs, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp,
+    Attrs, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp, Times,
     UploadCheckpoint, UploadOptions,
 };
 
@@ -26,10 +26,7 @@ fn the_server_offers_what_we_use() {
     assert!(sftp.limits().read.is_some_and(|n| n >= 32 * 1024));
     for name in ["posix-rename", "fsync", "statvfs", "hardlink", "limits"] {
         let full = format!("{name}@openssh.com");
-        assert!(
-            sftp.extensions().iter().any(|(n, _)| n == full.as_bytes()),
-            "{name}"
-        );
+        assert!(sftp.extensions().get(full.as_bytes()).is_some(), "{name}");
     }
     sftp.close().unwrap();
 }
@@ -124,7 +121,10 @@ fn metadata_and_names() {
 
     sftp.set_permissions(&file, 0o640).unwrap();
     let times = Attrs {
-        times: Some((1_000_000_000, 1_100_000_000)),
+        times: Some(Times {
+            accessed: 1_000_000_000,
+            modified: 1_100_000_000,
+        }),
         ..Attrs::default()
     };
     sftp.set_attrs(&file, &times).unwrap();
@@ -132,6 +132,10 @@ fn metadata_and_names() {
     assert_eq!(attrs.size, Some(5));
     assert_eq!(attrs.permissions, Some(0o100_640));
     assert_eq!(attrs.mtime(), Some(1_100_000_000));
+    assert_eq!(
+        attrs.times.unwrap().modified_at(),
+        Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000))
+    );
     assert!(attrs.is_file());
 
     sftp.symlink("file", dir.remote("link")).unwrap();

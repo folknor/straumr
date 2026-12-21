@@ -7,7 +7,7 @@
 macro_rules! shared_methods {
     ($run:ident, $adapter:ident, [$($read:tt)+], [$($write:tt)+] $(, $async:tt)?) => {
         /// The extensions the server listed, as name and data.
-        pub fn extensions(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        pub fn extensions(&self) -> &$crate::wire::Extensions {
             self.client.extensions()
         }
 

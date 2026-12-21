@@ -130,8 +130,8 @@ pub struct DownloadCheckpoint {
     pub offset: u64,
     /// The size of the remote file when it was opened.
     pub size: Option<u64>,
-    /// The modification time of the remote file when it was opened.
-    pub mtime: Option<u64>,
+    /// The modification time when the file was opened, in Unix epoch seconds.
+    pub mtime: Option<u32>,
 }
 
 /// How far an upload has come.
