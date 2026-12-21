@@ -10,7 +10,6 @@
 )]
 
 use super::Error;
-use super::boxed_curve::BoxedCurve;
 use super::curves::CurveId;
 
 /// `id-ecPublicKey` (`1.2.840.10045.2.1`) - the PKCS#8 algorithm OID for
@@ -36,7 +35,7 @@ pub(super) fn der_magnitude_len(body: &[u8]) -> usize {
 /// A runtime-curve ECDSA public key (an affine point on its curve).
 #[derive(Clone, Debug)]
 pub struct BoxedEcdsaPublicKey {
-    curve: BoxedCurve,
+    curve: CurveId,
     x: BoxedUint,
     y: BoxedUint,
 }
@@ -44,14 +43,14 @@ pub struct BoxedEcdsaPublicKey {
 /// A runtime-curve ECDSA private key (a scalar in `[1, n-1]`).
 #[derive(Clone)]
 pub struct BoxedEcdsaPrivateKey {
-    curve: BoxedCurve,
+    curve: CurveId,
     d: BoxedUint,
 }
 
 /// A runtime-curve ECDSA signature `(r, s)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoxedEcdsaSignature {
-    curve: BoxedCurve,
+    curve: CurveId,
     r: BoxedUint,
     s: BoxedUint,
 }
@@ -59,7 +58,7 @@ pub struct BoxedEcdsaSignature {
 /// A runtime-curve ECDH private key.
 #[derive(Clone)]
 pub struct BoxedEcdhPrivateKey {
-    curve: BoxedCurve,
+    curve: CurveId,
     d: BoxedUint,
 }
 
@@ -96,7 +95,7 @@ pub(super) fn bits2int(data: &[u8], qlen: usize) -> BoxedUint {
 /// Stop after 128 rejected draws. For supported curves, independent uniform
 /// draws are each accepted with probability above 1/2.
 fn random_scalar<R: RngCore>(
-    curve: &BoxedCurve,
+    curve: CurveId,
     n: &BoxedUint,
     rng: &mut R,
 ) -> Result<BoxedUint, RngError> {
@@ -298,20 +297,16 @@ mod fixed {
 }
 
 /// The public key `d·G` for a scalar `d ∈ [1, n-1]` on `curve`.
-fn derive_public_key(curve: &BoxedCurve, d: &BoxedUint) -> BoxedEcdsaPublicKey {
-    let (x, y) = match curve.id() {
-        Some(CurveId::P256) => fixed::p256_public_key(d),
+fn derive_public_key(curve: CurveId, d: &BoxedUint) -> BoxedEcdsaPublicKey {
+    let (x, y) = match curve {
+        CurveId::P256 => fixed::p256_public_key(d),
         _ => return derive_public_key_generic(curve, d),
     };
-    BoxedEcdsaPublicKey {
-        curve: curve.clone(),
-        x,
-        y,
-    }
+    BoxedEcdsaPublicKey { curve, x, y }
 }
 
 /// [`derive_public_key`] on the generic arithmetic.
-fn derive_public_key_generic(curve: &BoxedCurve, d: &BoxedUint) -> BoxedEcdsaPublicKey {
+fn derive_public_key_generic(curve: CurveId, d: &BoxedUint) -> BoxedEcdsaPublicKey {
     let c = curve.curve();
     let (x, y) = c
         .to_affine(&c.mul_generator(d))
@@ -319,11 +314,7 @@ fn derive_public_key_generic(curve: &BoxedCurve, d: &BoxedUint) -> BoxedEcdsaPub
     // The public key is public (its encoders scan it for its width).
     crate::ct::declassify_val(x.as_limbs());
     crate::ct::declassify_val(y.as_limbs());
-    BoxedEcdsaPublicKey {
-        curve: curve.clone(),
-        x,
-        y,
-    }
+    BoxedEcdsaPublicKey { curve, x, y }
 }
 
 impl BoxedEcdsaPublicKey {
@@ -335,10 +326,8 @@ impl BoxedEcdsaPublicKey {
     /// the compressed even-`Y` point `0x02 || X`.
     ///
     /// Rejects a bad length/tag, an out-of-range coordinate, an off-curve point,
-    /// or an abscissa with no square root - and, on a custom curve with a
-    /// cofactor, a point outside the generator's subgroup.
-    pub fn from_sec1(curve: impl Into<BoxedCurve>, bytes: &[u8]) -> Result<Self, Error> {
-        let curve = curve.into();
+    /// or an abscissa with no square root. All supported curves have cofactor one.
+    pub fn from_sec1(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
         let flen = curve.field_len();
         let c = curve.curve();
         let (x, y) = match bytes.first().copied() {
@@ -362,9 +351,6 @@ impl BoxedEcdsaPublicKey {
             }
             _ => return Err(Error::Malformed),
         };
-        if !curve.accepts_point(&x, &y) {
-            return Err(Error::InvalidInput);
-        }
         Ok(BoxedEcdsaPublicKey { curve, x, y })
     }
 
@@ -380,12 +366,7 @@ impl BoxedEcdsaPublicKey {
 
     /// The named curve this key belongs to.
     pub fn curve(&self) -> CurveId {
-        self.curve.id().expect("only named curves are supported")
-    }
-
-    /// The named curve this key belongs to.
-    pub fn named_curve(&self) -> Option<CurveId> {
-        self.curve.id()
+        self.curve
     }
 
     /// Verifies `sig` over `msg`, hashing with `D`.
@@ -398,8 +379,8 @@ impl BoxedEcdsaPublicKey {
     /// `prehash` to the curve order's bit length. See
     /// [`BoxedEcdsaPrivateKey::sign_prehash`].
     pub fn verify_prehash(&self, prehash: &[u8], sig: &BoxedEcdsaSignature) -> Result<(), Error> {
-        let fast = match self.curve.id() {
-            Some(CurveId::P256) => fixed::p256_verify,
+        let fast = match self.curve {
+            CurveId::P256 => fixed::p256_verify,
             _ => return self.verify_prehash_generic(prehash, sig),
         };
         if self.curve != sig.curve {
@@ -445,8 +426,7 @@ impl BoxedEcdsaPublicKey {
 impl BoxedEcdsaPrivateKey {
     /// Creates a private key from a big-endian scalar on `curve`, checking it is
     /// in `[1, n-1]`.
-    pub fn from_bytes(curve: impl Into<BoxedCurve>, bytes: &[u8]) -> Result<Self, Error> {
-        let curve = curve.into();
+    pub fn from_bytes(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
         let d = BoxedUint::from_be_bytes(bytes);
         let n = curve.curve().order();
         if in_range(&d, &n) {
@@ -462,17 +442,16 @@ impl BoxedEcdsaPrivateKey {
     /// Returns the entropy source's error on failure.
     /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
     pub fn try_generate<R: RngCore + CryptoRng>(
-        curve: impl Into<BoxedCurve>,
+        curve: CurveId,
         rng: &mut R,
     ) -> Result<Self, RngError> {
-        let curve = curve.into();
         let n = curve.curve().order();
-        let d = random_scalar(&curve, &n, rng)?;
+        let d = random_scalar(curve, &n, rng)?;
         Ok(Self { curve, d })
     }
 
     /// The secret scalar `d` as a big-endian byte string of the curve's
-    /// order width ([`BoxedCurve::order_len`] bytes, e.g. 32 for P-256, 66
+    /// order width ([`CurveId::order_len`] bytes, e.g. 32 for P-256, 66
     /// for P-521), left-padded with zeros - the `privateKey` octets of a
     /// SEC1 `ECPrivateKey` and the input [`from_bytes`](Self::from_bytes)
     /// takes back. Returned in a [`Zeroizing`] buffer that wipes itself on
@@ -483,17 +462,12 @@ impl BoxedEcdsaPrivateKey {
 
     /// The named curve this key belongs to.
     pub fn curve(&self) -> CurveId {
-        self.curve.id().expect("only named curves are supported")
-    }
-
-    /// The named curve this key belongs to.
-    pub fn named_curve(&self) -> Option<CurveId> {
-        self.curve.id()
+        self.curve
     }
 
     /// Derives the public key `d * G`.
     pub fn public_key(&self) -> BoxedEcdsaPublicKey {
-        derive_public_key(&self.curve, &self.d)
+        derive_public_key(self.curve, &self.d)
     }
 
     /// Signs `msg`, hashing with `D` and deriving the nonce per RFC 6979.
@@ -521,7 +495,7 @@ impl BoxedEcdsaPrivateKey {
     pub fn sign_prehash<D: Digest>(&self, prehash: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
         let (r, s) = self.sign_prehash_inner::<D>(prehash)?;
         Ok(BoxedEcdsaSignature {
-            curve: self.curve.clone(),
+            curve: self.curve,
             r,
             s,
         })
@@ -555,7 +529,8 @@ impl BoxedEcdsaPrivateKey {
             k.zeroize();
             return Err(Error::InvalidInput);
         };
-        let r = self.curve.x_mod_n(&full_x, &n);
+        // Every supported curve has p < 2n, so one masked subtraction suffices.
+        let r = full_x.reduce_once(&n);
         // `r` is published in the signature; the degenerate `r = 0` is a
         // public error return.
         if r.ct_is_zero().declassify() {
@@ -585,11 +560,10 @@ impl BoxedEcdsaPrivateKey {
 
 impl BoxedEcdsaSignature {
     pub(super) fn from_components(
-        curve: impl Into<BoxedCurve>,
+        curve: CurveId,
         r: BoxedUint,
         s: BoxedUint,
     ) -> Result<Self, Error> {
-        let curve = curve.into();
         let n = curve.curve().order();
         if !in_range(&r, &n) || !in_range(&s, &n) {
             return Err(Error::Verification);
@@ -663,8 +637,7 @@ impl BoxedEcdsaSignature {
 
     /// Decodes a strict DER signature with both components in `[1, n-1]`,
     /// where `n` is the order of the given curve.
-    pub fn from_der(der: &[u8], curve: impl Into<BoxedCurve>) -> Result<Self, Error> {
-        let curve = curve.into();
+    pub fn from_der(der: &[u8], curve: CurveId) -> Result<Self, Error> {
         let max_len = curve.order_len();
         use crate::der::Reader;
         let mut reader = Reader::new(der);
@@ -713,7 +686,7 @@ fn check_embedded_public_key(
     let mut pr = Reader::new(field);
     let bits = pr.read_bit_string().map_err(|_| Error::Malformed)?;
     pr.finish().map_err(|_| Error::Malformed)?;
-    let embedded = BoxedEcdsaPublicKey::from_sec1(&key.curve, bits)?;
+    let embedded = BoxedEcdsaPublicKey::from_sec1(key.curve, bits)?;
     // Compare the canonical uncompressed encodings, so a compressed embedded
     // key matches the derived one.
     if embedded.to_sec1() != key.public_key().to_sec1() {
@@ -725,9 +698,7 @@ fn check_embedded_public_key(
 /// SEC1 `ECPrivateKey` DER/PEM (`EC PRIVATE KEY`), the format OpenSSL emits for
 /// EC keys.
 impl BoxedEcdsaPrivateKey {
-    /// Encodes the key as a SEC1 `ECPrivateKey` DER structure (with the curve
-    /// parameters - the named-curve OID, or a custom curve's explicit
-    /// `specifiedCurve` - and the public key included).
+    /// Encodes a SEC1 `ECPrivateKey` with the named-curve OID and public key.
     pub fn to_sec1_der(&self) -> Vec<u8> {
         use crate::der::{
             encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
@@ -738,7 +709,7 @@ impl BoxedEcdsaPrivateKey {
         let priv_oct = Zeroizing::new(encode_octet_string(&d));
         let version = encode_integer(&[1]);
         // parameters [0] EXPLICIT ECParameters.
-        let params = encode_context(0, &self.curve.to_der());
+        let params = encode_context(0, &self.curve.to_ec_parameters_der());
         // publicKey [1] EXPLICIT BIT STRING (uncompressed SEC1 point).
         let pubkey = encode_context(1, &encode_bit_string(&self.public_key().to_sec1()));
         let mut body = Zeroizing::new(Vec::with_capacity(
@@ -757,7 +728,7 @@ impl BoxedEcdsaPrivateKey {
     }
 
     /// Parses a SEC1 `ECPrivateKey` DER structure. The parameters are a
-    /// supported named curve, or explicit ones (see [`BoxedCurve::from_der`]).
+    /// supported named curve, or explicit ones (see [`CurveId::from_ec_parameters_der`]).
     ///
     /// The version must be `ecPrivkeyVer1` (1). The OPTIONAL `[1]` publicKey
     /// is checked against the private scalar when present (a key that
@@ -778,7 +749,7 @@ impl BoxedEcdsaPrivateKey {
         let params = seq
             .read_tlv(tag::context(0))
             .map_err(|_| Error::Malformed)?;
-        let curve = BoxedCurve::from_der(params)?;
+        let curve = CurveId::from_ec_parameters_der(params)?;
         let key = Self::from_bytes(curve, priv_bytes)?;
         check_embedded_public_key(&mut seq, &key)?;
         seq.finish().map_err(|_| Error::Malformed)?;
@@ -799,7 +770,13 @@ impl BoxedEcdsaPrivateKey {
     /// `ECPrivateKey` ([`Self::to_sec1_der`]) in the `privateKey` OCTET STRING.
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
-        let algid = encode_sequence(&[oid_tlv(EC_PUBLIC_KEY_OID), self.curve.to_der()].concat());
+        let algid = encode_sequence(
+            &[
+                oid_tlv(EC_PUBLIC_KEY_OID),
+                self.curve.to_ec_parameters_der(),
+            ]
+            .concat(),
+        );
         // The SEC1 encoding and its OCTET STRING wrapping hold `d`: wipe
         // both on drop, and size `body` up front so no growth leaves a copy.
         let sec1 = Zeroizing::new(self.to_sec1_der());
@@ -824,7 +801,7 @@ impl BoxedEcdsaPrivateKey {
     /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` (RFC 5958) wrapping a SEC1
     /// EC private key. The curve is taken from the `privateKeyAlgorithm`
     /// parameters (a named curve, or explicit ones - see
-    /// [`BoxedCurve::from_der`]). The version must be 0 (v1) or 1 (v2,
+    /// [`CurveId::from_ec_parameters_der`]). The version must be 0 (v1) or 1 (v2,
     /// `OneAsymmetricKey`), and the inner SEC1 version 1.
     ///
     /// The inner SEC1 structure's OPTIONAL fields are no longer skipped
@@ -849,7 +826,8 @@ impl BoxedEcdsaPrivateKey {
         if alg.as_slice() != EC_PUBLIC_KEY_OID {
             return Err(Error::Malformed);
         }
-        let curve = BoxedCurve::from_der(algid.read_element().map_err(|_| Error::Malformed)?)?;
+        let curve =
+            CurveId::from_ec_parameters_der(algid.read_element().map_err(|_| Error::Malformed)?)?;
         algid.finish().map_err(|_| Error::Malformed)?;
         let inner = seq.read_octet_string().map_err(|_| Error::Malformed)?;
         // inner = SEC1 ECPrivateKey { version, privateKey OCTET STRING,
@@ -869,7 +847,7 @@ impl BoxedEcdsaPrivateKey {
             let params = iseq
                 .read_tlv(tag::context(0))
                 .map_err(|_| Error::Malformed)?;
-            if BoxedCurve::from_der(params)? != curve {
+            if CurveId::from_ec_parameters_der(params)? != curve {
                 return Err(Error::Malformed);
             }
         }
@@ -950,7 +928,7 @@ impl BoxedEcdsaPrivateKey {
 impl From<BoxedEcdsaPrivateKey> for BoxedEcdhPrivateKey {
     fn from(key: BoxedEcdsaPrivateKey) -> Self {
         BoxedEcdhPrivateKey {
-            curve: key.curve.clone(),
+            curve: key.curve,
             d: key.d.clone(),
         }
     }
@@ -967,20 +945,15 @@ impl BoxedEcdhPrivateKey {
     ///
     /// Returns the entropy source's error on failure.
     /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
-    pub fn try_generate<R: RngCore>(
-        curve: impl Into<BoxedCurve>,
-        rng: &mut R,
-    ) -> Result<Self, RngError> {
-        let curve = curve.into();
+    pub fn try_generate<R: RngCore>(curve: CurveId, rng: &mut R) -> Result<Self, RngError> {
         let n = curve.curve().order();
-        let d = random_scalar(&curve, &n, rng)?;
+        let d = random_scalar(curve, &n, rng)?;
         Ok(Self { curve, d })
     }
 
     /// Creates an ECDH private key from a big-endian scalar on `curve`.
     #[cfg(test)]
-    pub fn from_bytes(curve: impl Into<BoxedCurve>, bytes: &[u8]) -> Result<Self, Error> {
-        let curve = curve.into();
+    pub fn from_bytes(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
         let d = BoxedUint::from_be_bytes(bytes);
         let n = curve.curve().order();
         if in_range(&d, &n) {
@@ -990,7 +963,7 @@ impl BoxedEcdhPrivateKey {
         }
     }
 
-    /// The secret scalar `d`, big-endian, [`BoxedCurve::order_len`] bytes
+    /// The secret scalar `d`, big-endian, [`CurveId::order_len`] bytes
     /// wide (zero-padded), in a [`Zeroizing`] buffer - the inverse of
     /// [`from_bytes`](Self::from_bytes). See
     /// [`BoxedEcdsaPrivateKey::to_bytes`].
@@ -1020,12 +993,12 @@ impl BoxedEcdhPrivateKey {
     /// The named curve this key lives on.
     #[cfg(test)]
     pub fn curve(&self) -> CurveId {
-        self.curve.id().expect("only named curves are supported")
+        self.curve
     }
 
     /// The public key `d * G` to send to the peer.
     pub fn public_key(&self) -> BoxedEcdsaPublicKey {
-        derive_public_key(&self.curve, &self.d)
+        derive_public_key(self.curve, &self.d)
     }
 
     /// The ECDH shared secret with `peer`: the affine x-coordinate of
@@ -1034,8 +1007,8 @@ impl BoxedEcdhPrivateKey {
         if peer.curve != self.curve {
             return Err(Error::InvalidInput);
         }
-        match self.curve.id() {
-            Some(CurveId::P256) => fixed::p256_diffie_hellman(&self.d, &peer.x, &peer.y),
+        match self.curve {
+            CurveId::P256 => fixed::p256_diffie_hellman(&self.d, &peer.x, &peer.y),
             _ => self.diffie_hellman_generic(peer),
         }
     }
@@ -1518,7 +1491,7 @@ x2dqVh/sT12MnE=\n\
             for d in &scalars {
                 let sk = BoxedEcdsaPrivateKey::from_bytes(curve, &d.to_be_bytes(32)).unwrap();
                 let pk = sk.public_key();
-                let pk_generic = derive_public_key_generic(&curve.into(), &sk.d);
+                let pk_generic = derive_public_key_generic(curve, &sk.d);
                 assert_eq!(pk.to_sec1(), pk_generic.to_sec1(), "{curve:?} public key");
 
                 let dh = BoxedEcdhPrivateKey::from(sk.clone());
@@ -1597,7 +1570,10 @@ x2dqVh/sT12MnE=\n\
         let mut st = 0xd1ff_u64;
         for &curve in CurveId::ALL {
             let c = curve.curve();
-            for m in [c.order(), c.field_modulus()] {
+            // Both ECDSA x-coordinate reductions rely on this bound.
+            let n = c.order();
+            assert!(c.field_modulus().lt(&n.add(&n)), "{curve:?}");
+            for m in [n, c.field_modulus()] {
                 let one = BoxedUint::from_u64(1);
                 let two_m = m.add(&m);
                 let mut vals = vec![
@@ -1735,7 +1711,7 @@ x2dqVh/sT12MnE=\n\
         use crate::der::{encode_integer, encode_sequence};
 
         for &curve in CurveId::ALL {
-            let n = BoxedCurve::from(curve).curve().order();
+            let n = curve.curve().order();
             let max = n
                 .sub(&BoxedUint::from_be_bytes(&[1]))
                 .to_be_bytes(curve.order_len());

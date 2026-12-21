@@ -114,9 +114,7 @@ u16_id!(
         RSA_PSS_RSAE_SHA256 = 0x0804,
         /// rsa_pss_rsae_sha384.
         RSA_PSS_RSAE_SHA384 = 0x0805,
-        /// rsa_pss_rsae_sha512. In the registry (`rsa-pss-rsae-sha512`) but
-        /// not offered by default, so a peer's `CertificateVerify` under it
-        /// is refused as unoffered.
+        /// rsa_pss_rsae_sha512.
         RSA_PSS_RSAE_SHA512 = 0x0806,
         /// rsa_pss_pss_sha256 (RFC 8446 §4.2.3): RSASSA-PSS under a key the
         /// certificate carries as `id-RSASSA-PSS` (RFC 4055), where the
@@ -128,10 +126,13 @@ u16_id!(
         RSA_PSS_PSS_SHA512 = 0x080B,
         /// ecdsa_brainpoolP256r1tls13_sha256 (RFC 8734). TLS 1.3 only: RFC
         /// 8734 §2 forbids these code points in TLS 1.2 `signature_algorithms`.
+        #[cfg_attr(not(test), expect(dead_code))]
         ECDSA_BRAINPOOLP256R1TLS13_SHA256 = 0x081A,
         /// ecdsa_brainpoolP384r1tls13_sha384 (RFC 8734). TLS 1.3 only.
+        #[cfg_attr(not(test), expect(dead_code))]
         ECDSA_BRAINPOOLP384R1TLS13_SHA384 = 0x081B,
         /// ecdsa_brainpoolP512r1tls13_sha512 (RFC 8734). TLS 1.3 only.
+        #[cfg_attr(not(test), expect(dead_code))]
         ECDSA_BRAINPOOLP512R1TLS13_SHA512 = 0x081C,
         /// ml-dsa-44 (draft-ietf-tls-mldsa). The TLS 1.3 wire format for
         /// these schemes carries the raw ML-DSA signature bytes in the
@@ -182,6 +183,7 @@ impl SignatureScheme {
     /// used in TLS 1.2" (whose `signature_algorithms` are (hash, signature)
     /// pairs with no Brainpool assignment), so the TLS 1.2 engines refuse to
     /// negotiate under them.
+    #[cfg(test)]
     pub(crate) fn is_brainpool_tls13(self) -> bool {
         matches!(
             self,

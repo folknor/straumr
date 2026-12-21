@@ -21,11 +21,6 @@ use super::conn::ReplayWindow;
 /// A signing key for the local endpoint (server certificate signing, or
 /// client mTLS signing).
 ///
-/// Renamed from `ServerKey` (which used to be misleadingly named for what is
-/// also the client mTLS key). The old name remains as a
-/// `pub type ServerKey = SigningKey;` alias for one
-/// release.
-///
 /// This enum is held once per [`Config`] (effectively per endpoint), so any
 /// variant-size disparity `clippy::large_enum_variant` flags is a non-issue.
 #[allow(clippy::large_enum_variant)]
@@ -33,10 +28,11 @@ use super::conn::ReplayWindow;
 #[non_exhaustive]
 pub enum SigningKey {
     /// RSA key; signs RSASSA-PSS under the scheme family the leaf
-    /// certificate's SPKI calls for (RFC 8446 §4.2.3): `rsa_pss_rsae_sha256`
+    /// certificate's SPKI calls for (RFC 8446 §4.2.3): `rsa_pss_rsae_*`
     /// when the leaf carries the key as `rsaEncryption`, `rsa_pss_pss_*`
     /// when as `id-RSASSA-PSS` (RFC 4055) - over the digest the SPKI's
-    /// restriction names, SHA-256 when unrestricted.
+    /// restriction names, preferring SHA-256 when unrestricted. TLS 1.2
+    /// also supports PKCS#1 v1.5 for rsaEncryption.
     Rsa(BoxedRsaPrivateKey),
     /// ECDSA key; the scheme is chosen from the curve at sign time.
     Ecdsa(BoxedEcdsaPrivateKey),
@@ -65,8 +61,8 @@ pub enum SigningKey {
     /// entries are narrowed to the family the leaf's SPKI form permits
     /// (`rsa_pss_rsae_*` for `rsaEncryption`, `rsa_pss_pss_*` of the
     /// restricted digest for `id-RSASSA-PSS`), so an RSA signer may list
-    /// both. Supported for TLS 1.3 only; the TLS 1.2 engines take no
-    /// external key.
+    /// both. Set the minimum version to TLS 1.3. A configuration admitting
+    /// TLS 1.2 fails with [`ConfigError::ExternalSigningRequiresTls13`].
     External {
         /// IANA `SignatureScheme` code points the key can produce, preferred
         /// first.
@@ -801,15 +797,7 @@ impl Config {
             return Err(ConfigError::NoGroups);
         }
         if let Some(id) = &self.identity {
-            use crate::ec::CurveId;
-            if let SigningKey::Ecdsa(k) = &id.key
-                && !matches!(
-                    k.named_curve(),
-                    Some(CurveId::P256 | CurveId::P384 | CurveId::P521)
-                )
-            {
-                return Err(ConfigError::UnsupportedKeyCurve);
-            }
+            plan.check_signing(id)?;
         }
         if self.rng.is_none() {
             return Err(ConfigError::MissingEntropySource);
@@ -866,6 +854,26 @@ pub(crate) struct VersionPlan {
     pub(crate) usable: Versions,
 }
 
+impl VersionPlan {
+    fn check_signing(self, id: &Identity) -> Result<(), ConfigError> {
+        // Clients offer the admitted range even with a suite restriction.
+        // No 1.2 engine may be built with a key that requires suspension.
+        if self.admitted != Versions::Tls13
+            && !id.key.supports_signing_version(ProtocolVersion::TLSv1_2)
+        {
+            return Err(ConfigError::ExternalSigningRequiresTls13);
+        }
+        let leaf = id.key.leaf_form(&id.cert_chain);
+        let supports = |v| !id.key.schemes(v, Some(leaf)).is_empty();
+        if (self.usable != Versions::Tls13 && !supports(ProtocolVersion::TLSv1_2))
+            || (self.usable != Versions::Tls12 && !supports(ProtocolVersion::TLSv1_3))
+        {
+            return Err(ConfigError::NoSigningScheme);
+        }
+        Ok(())
+    }
+}
+
 /// A [`Config`] that cannot be used, refused by [`ConfigBuilder::build`]
 /// and by the connection constructors (as
 /// [`Error::Config`](super::Error::Config)).
@@ -883,9 +891,11 @@ pub enum ConfigError {
     /// [`Config::key_exchange_groups`] is an empty list, which leaves no
     /// group to agree a key with.
     NoGroups,
-    /// The identity is an ECDSA key on a curve TLS has no signature scheme
-    /// for.
-    UnsupportedKeyCurve,
+    /// The configured protocol range includes TLS 1.2, which cannot
+    /// suspend the handshake for external signing.
+    ExternalSigningRequiresTls13,
+    /// The identity has no signing scheme for a usable TLS version.
+    NoSigningScheme,
     /// The [`Config::cipher_suites`] restriction excludes every cipher suite
     /// the configured protocol version(s) support. It fails closed rather
     /// than widening the offer back to the full default set: a typo'd suite
@@ -917,8 +927,11 @@ impl core::fmt::Display for ConfigError {
             ConfigError::InvertedVersions => "min_version is above max_version",
             ConfigError::UnsupportedGroup => "unsupported key-exchange group",
             ConfigError::NoGroups => "key_exchange_groups is empty",
-            ConfigError::UnsupportedKeyCurve => {
-                "the ECDSA identity key's curve has no TLS signature scheme"
+            ConfigError::ExternalSigningRequiresTls13 => {
+                "external signing requires a minimum version of TLS 1.3"
+            }
+            ConfigError::NoSigningScheme => {
+                "identity has no usable signature scheme for a configured TLS version"
             }
             ConfigError::NoUsableCipherSuites => {
                 "cipher_suites restriction matches no supported cipher suite"
@@ -1040,11 +1053,6 @@ impl ConfigBuilder {
     /// holds no key material and is installed unchecked. See
     /// [`Identity::check_key_matches_leaf`].
     pub fn try_identity(self, chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, super::Error> {
-        if let SigningKey::Ecdsa(k) = &key
-            && super::crypto::sign::tls_signature_scheme_for_curve(k.curve()).is_none()
-        {
-            return Err(super::Error::UnsupportedKeyType);
-        }
         let identity = Identity::new(chain, key);
         identity.check_key_matches_leaf()?;
         Ok(self.identity(identity.cert_chain, identity.key))
@@ -1052,6 +1060,7 @@ impl ConfigBuilder {
     /// Install a cert chain + a transparent pluggable [`HandshakeSigner`](super::HandshakeSigner)
     /// (TPM/HSM or in-process via [`LocalSigner`][super::LocalSigner]).
     ///
+    /// Requires a minimum version of TLS 1.3.
     /// The engine advertises `key.schemes()` and parks at the identity
     /// signature; [`super::Connection::drive`] then brokers the signature
     /// through `key` so the caller never hand-manages it.
@@ -1409,46 +1418,6 @@ impl ConfigBuilder {
     }
 }
 
-// ---- Internal conversions ----------------------------------------------------
-
-impl SigningKey {
-    /// Construct a per-(version, role) [`super::conn::ServerKey`] from this
-    /// signing key (TLS 1.3 server).
-    ///
-    /// `LocalSigner` is its only caller.
-    pub(crate) fn to_server_key_13(&self) -> super::conn::ServerKey {
-        match self {
-            SigningKey::Rsa(k) => super::conn::ServerKey::Rsa(k.clone()),
-            SigningKey::Ecdsa(k) => super::conn::ServerKey::Ecdsa(k.clone()),
-            SigningKey::Ed25519(k) => super::conn::ServerKey::Ed25519(k.clone()),
-            SigningKey::External { schemes } => super::conn::ServerKey::External {
-                schemes: schemes
-                    .iter()
-                    .map(|&s| super::codec::SignatureScheme(s))
-                    .collect(),
-            },
-        }
-    }
-
-    /// Construct a TLS 1.2 server config from this key + chain.
-    /// Returns `None` for external signers (the TLS 1.2 engine has no
-    /// suspend/resume path). Ed25519 goes with the `ECDHE_ECDSA` suites
-    /// (RFC 8422 §2.2).
-    pub(crate) fn try_into_server_config_12(
-        &self,
-        chain: Vec<Vec<u8>>,
-    ) -> Option<super::conn::ServerConfig12> {
-        match self {
-            SigningKey::Rsa(k) => Some(super::conn::ServerConfig12::with_rsa(chain, k.clone())),
-            SigningKey::Ecdsa(k) => Some(super::conn::ServerConfig12::with_ecdsa(chain, k.clone())),
-            SigningKey::Ed25519(k) => {
-                Some(super::conn::ServerConfig12::with_ed25519(chain, k.clone()))
-            }
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,6 +1608,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn external_signing_requires_tls13_for_both_roles() {
+        use crate::tls::{Connection, Error, LocalSigner};
+        let key = Ed25519PrivateKey::from_bytes([0x33; 32]);
+        let chain = chain_for(&key);
+        let external =
+            |schemes| Config::builder().identity(chain.clone(), SigningKey::External { schemes });
+        let reason = ConfigError::ExternalSigningRequiresTls13;
+        for max in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+            assert_eq!(
+                external(vec![0x0807]).max_version(max).build().err(),
+                Some(reason)
+            );
+            let plugin = Arc::new(LocalSigner::new(SigningKey::Ed25519(key.clone())));
+            assert_eq!(
+                Config::builder()
+                    .max_version(max)
+                    .private_key(chain.clone(), plugin)
+                    .build()
+                    .err(),
+                Some(reason)
+            );
+        }
+        for schemes in [vec![], vec![0xffff], vec![0x0401]] {
+            assert_eq!(
+                external(schemes)
+                    .min_version(ProtocolVersion::TLSv1_3)
+                    .build()
+                    .err(),
+                Some(ConfigError::NoSigningScheme)
+            );
+        }
+        let mut cfg = external(vec![0x0807])
+            .min_version(ProtocolVersion::TLSv1_3)
+            .build()
+            .unwrap();
+        cfg.edit(|c| c.min_version = ProtocolVersion::TLSv1_2);
+        assert_eq!(Connection::client(&cfg).err(), Some(Error::Config(reason)));
+        assert_eq!(Connection::server(&cfg).err(), Some(Error::Config(reason)));
+    }
+
     /// `try_private_key` checks the SPKI a `HandshakeSigner` declares
     /// (`LocalSigner` always does) and skips the check for a signer that
     /// declares none.
@@ -1668,11 +1678,13 @@ mod tests {
                 &self,
                 _scheme: u16,
                 _message: &[u8],
+                _entropy: &dyn EntropySource,
             ) -> Result<alloc::boxed::Box<dyn SignOp>, super::super::Error> {
                 Err(super::super::Error::InappropriateState)
             }
         }
         let cfg = Config::builder()
+            .min_version(ProtocolVersion::TLSv1_3)
             .try_private_key(chain, Arc::new(Opaque))
             .expect("a signer with no declared SPKI is installed unchecked")
             .build()

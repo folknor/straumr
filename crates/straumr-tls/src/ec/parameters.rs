@@ -2,145 +2,9 @@
 
 use super::Error;
 use super::curves::CurveId;
-use super::weierstrass::Curve;
-
 use super::weierstrass::MAX_LIMBS;
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
-
-/// A named curve shared by the runtime ECDSA and ECDH implementations.
-#[derive(Clone)]
-pub struct BoxedCurve(Repr);
-
-#[derive(Clone)]
-enum Repr {
-    Named(CurveId),
-}
-
-impl From<CurveId> for BoxedCurve {
-    fn from(id: CurveId) -> Self {
-        BoxedCurve(Repr::Named(id))
-    }
-}
-
-impl From<&BoxedCurve> for BoxedCurve {
-    fn from(curve: &BoxedCurve) -> Self {
-        curve.clone()
-    }
-}
-
-impl PartialEq for BoxedCurve {
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Repr::Named(a), Repr::Named(b)) => a == b,
-        }
-    }
-}
-
-impl Eq for BoxedCurve {}
-
-impl PartialEq<CurveId> for BoxedCurve {
-    fn eq(&self, other: &CurveId) -> bool {
-        self.id() == Some(*other)
-    }
-}
-
-impl core::fmt::Debug for BoxedCurve {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match &self.0 {
-            Repr::Named(id) => id.fmt(f),
-        }
-    }
-}
-
-impl BoxedCurve {
-    /// The named curve.
-    pub fn id(&self) -> Option<CurveId> {
-        match &self.0 {
-            Repr::Named(id) => Some(*id),
-        }
-    }
-
-    /// The field-element byte length (see [`CurveId::field_len`]).
-    pub fn field_len(&self) -> usize {
-        match &self.0 {
-            Repr::Named(id) => id.field_len(),
-        }
-    }
-
-    /// The scalar (group-order) byte length (see [`CurveId::order_len`]).
-    pub fn order_len(&self) -> usize {
-        match &self.0 {
-            Repr::Named(id) => id.order_len(),
-        }
-    }
-
-    /// Whether the cofactor is 1, i.e. every point on the curve is in the
-    /// generator's group (no subgroup check needed on import, and an
-    /// x-coordinate is below `2n`).
-    pub(crate) fn cofactor_is_one(&self) -> bool {
-        match &self.0 {
-            Repr::Named(_) => true,
-        }
-    }
-
-    /// The arithmetic for this curve.
-    pub(crate) fn curve(&self) -> &dyn Curve {
-        match &self.0 {
-            Repr::Named(id) => id.curve(),
-        }
-    }
-
-    /// Whether the on-curve public point `(x, y)` may be used as a key:
-    /// always on a cofactor-1 curve, otherwise iff it lies in the order-`n`
-    /// subgroup (a point with a small-order component would leak the
-    /// private scalar modulo that order through ECDH, and breaks the
-    /// completeness of the point formulas).
-    pub(crate) fn accepts_point(&self, x: &BoxedUint, y: &BoxedUint) -> bool {
-        let _ = (x, y);
-        true
-    }
-
-    /// `x mod n` for a field element `x < p` (an affine x-coordinate on its
-    /// way to becoming the ECDSA `r`): one masked subtraction when the
-    /// cofactor is 1 (`p < 2n`), a long division otherwise, whose schedule
-    /// depends only on the (public) widths. Constant time in `x` either way.
-    pub(crate) fn x_mod_n(&self, x: &BoxedUint, n: &BoxedUint) -> BoxedUint {
-        if self.cofactor_is_one() {
-            x.reduce_once(n)
-        } else {
-            x.reduce(n)
-        }
-    }
-}
-
-impl BoxedCurve {
-    /// The named curve with exactly these parameters, if any: `Some(Ok)`
-    /// for a match with `h = 1`, `Some(Err)` for a match with any other
-    /// cofactor (a named curve's cofactor is 1), `None` otherwise.
-    fn match_named(
-        p: &BoxedUint,
-        a: &BoxedUint,
-        b: &BoxedUint,
-        gx: &BoxedUint,
-        gy: &BoxedUint,
-        n: &BoxedUint,
-        h: &BoxedUint,
-    ) -> Option<Result<Self, Error>> {
-        let id = CurveId::ALL.iter().copied().find(|id| {
-            let c = id.curve();
-            c.field_modulus() == *p
-                && c.coefficients() == (a.clone(), b.clone())
-                && c.generator_affine() == (gx.clone(), gy.clone())
-                && c.order() == *n
-        })?;
-        Some(if *h == BoxedUint::from_u64(1) {
-            Ok(id.into())
-        } else {
-            Err(Error::InvalidInput)
-        })
-    }
-}
 
 /// `prime-field` (`1.2.840.10045.1.1`), the X9.62 `FieldID` type of a curve
 /// over `F_p`.
@@ -148,38 +12,30 @@ const PRIME_FIELD_OID: &[u64] = &[1, 2, 840, 10045, 1, 1];
 
 /// `ECParameters` (RFC 5480 §2.1.1 / SEC 1 v2 §C.2): the curve field of an
 /// EC key's `AlgorithmIdentifier` and of a SEC1 `ECPrivateKey`.
-impl BoxedCurve {
-    /// Encodes the named curve OID.
-    pub fn to_der(&self) -> Vec<u8> {
-        match &self.0 {
-            Repr::Named(id) => crate::der::oid_tlv(id.named_curve_oid()),
-        }
+impl CurveId {
+    /// Encodes ECParameters using the named curve OID.
+    pub fn to_ec_parameters_der(self) -> Vec<u8> {
+        crate::der::oid_tlv(self.named_curve_oid())
     }
 
     /// Parses a DER `ECParameters`: a `namedCurve` OID this crate knows, or
     /// a `specifiedCurve` over a prime field (versions 1-3; the optional
     /// seed is ignored; the base point must be uncompressed). Explicit
-    /// parameters must match a named curve. A missing cofactor is inferred
-    /// by rounding (p + 1) / n to the nearest integer.
-    ///
-    /// The widths are bounded as the parameters are read, before any
-    /// arithmetic: `p` and `n` to 576 bits, `a` and `b` to the width of
-    /// `p`, the cofactor to half of it (plus slack). Anything wider is
-    /// [`Error::InvalidInput`], at the cost of a length comparison.
+    /// parameters must match a named curve.
+    /// Every supported curve has cofactor one. If present it must agree.
+    /// Field and order widths are bounded before constructing bignums.
     ///
     /// Returns [`Error::Malformed`] for a structural error, an unknown OID
     /// or `implicitCurve`, and [`Error::InvalidInput`] for parameters that
     /// fail validation or do not match a named curve.
-    pub fn from_der(der: &[u8]) -> Result<Self, Error> {
+    pub fn from_ec_parameters_der(der: &[u8]) -> Result<Self, Error> {
         use crate::der::{Reader, parse_oid, tag};
         let mal = |_| Error::Malformed;
         let mut r = Reader::new(der);
         if r.peek_tag() == Some(tag::OID) {
             let arcs = parse_oid(r.read_oid().map_err(mal)?).map_err(mal)?;
             r.finish().map_err(mal)?;
-            return CurveId::from_named_curve_oid(&arcs)
-                .map(Self::from)
-                .ok_or(Error::Malformed);
+            return CurveId::from_named_curve_oid(&arcs).ok_or(Error::Malformed);
         }
         let mut seq = r.read_sequence().map_err(mal)?;
         r.finish().map_err(mal)?;
@@ -192,10 +48,7 @@ impl BoxedCurve {
         if field_type.as_slice() != PRIME_FIELD_OID {
             return Err(Error::Malformed);
         }
-        // Every width is bounded as it is read, before any `BoxedUint` is
-        // built from it: the arithmetic below is
-        // quadratic in these widths, and the DER carries whatever length an
-        // attacker likes.
+        // Bound all input widths before constructing bignums.
         let p = bounded_uint(field.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)?;
         field.finish().map_err(mal)?;
         let flen = p.bit_len().div_ceil(8);
@@ -215,41 +68,27 @@ impl BoxedCurve {
             _ => return Err(Error::Malformed),
         };
         let n = bounded_uint(seq.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)?;
-        let h = if seq.peek_tag() == Some(tag::INTEGER) {
-            bounded_uint(
-                seq.read_unsigned_integer_bytes().map_err(mal)?,
-                max_cofactor_bits(p.bit_len()),
-            )?
-        } else {
-            if n.is_zero() {
-                return Err(Error::InvalidInput);
-            }
-            p.add(&BoxedUint::from_u64(1))
-                .add(&n.shr_bits(1))
-                .divrem(&n)
-                .0
-        };
+        if seq.peek_tag() == Some(tag::INTEGER)
+            && seq.read_unsigned_integer_bytes().map_err(mal)? != [1]
+        {
+            return Err(Error::InvalidInput);
+        }
         seq.finish().map_err(mal)?;
-
-        Self::match_named(&p, &a, &b, &gx, &gy, &n, &h).unwrap_or(Err(Error::InvalidInput))
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|id| {
+                let c = id.curve();
+                c.field_modulus() == p
+                    && c.coefficients() == (a.clone(), b.clone())
+                    && c.generator_affine() == (gx.clone(), gy.clone())
+                    && c.order() == n
+            })
+            .ok_or(Error::InvalidInput)
     }
 }
 
-/// The widest field (and order) a curve may have: the engine's widest limb
-/// width. `from_der` applies it in every build, before it does arithmetic on
-/// explicit parameters.
-///
 const MAX_BITS: usize = 64 * MAX_LIMBS;
-
-/// The widest cofactor a curve over a `p_bits`-bit field can have. With
-/// `n > 4√p` (which `from_params` requires), Hasse's `h·n ≤ p + 1 + 2√p`
-/// gives `h < √p`, i.e. at most `⌈p_bits / 2⌉` bits; the bound leaves a
-/// little slack and is only there to keep `h` out of the quadratic
-/// arithmetic until the exact Hasse check has run.
-///
-fn max_cofactor_bits(p_bits: usize) -> usize {
-    p_bits / 2 + 2
-}
 
 /// The integer of the big-endian `bytes`, or [`Error::InvalidInput`] if it
 /// is wider than `max_bits`. Leading zero octets (a DER sign octet, octet
@@ -270,7 +109,7 @@ mod tests {
     use crate::ec::BoxedEcdsaPrivateKey;
 
     /// OpenSSL 3.5 `ecparam -param_enc explicit` output for curves without
-    /// a `CurveId` (and two with one: wtls12 is P-224, prime256v1 P-256).
+    /// a `CurveId`, plus prime256v1 (P-256).
     macro_rules! params {
         ($($name:literal),* $(,)?) => {
             [$(($name, include_bytes!(concat!("../../testdata/ec-explicit/params-", $name, ".der")) as &[u8])),*]
@@ -307,8 +146,8 @@ mod tests {
     /// this build.
     #[test]
     fn explicit_named_parameters_map_to_curve_id() {
-        let p256 = BoxedCurve::from_der(PARAMS[23].1).unwrap();
-        assert_eq!(p256.id(), Some(CurveId::P256));
+        let p256 = CurveId::from_ec_parameters_der(PARAMS[23].1).unwrap();
+        assert_eq!(p256, CurveId::P256);
         // A key OpenSSL wrote with explicit P-256 parameters loads as a
         // P-256 key, and re-encodes with the named-curve OID.
         let key = BoxedEcdsaPrivateKey::from_sec1_pem(include_str!(
@@ -321,10 +160,30 @@ mod tests {
             BoxedEcdsaPrivateKey::from_sec1_der(&der).unwrap().curve(),
             CurveId::P256
         );
-        // Any other explicit curve is refused.
+        for (name, der) in &PARAMS[..23] {
+            assert_eq!(
+                CurveId::from_ec_parameters_der(der),
+                Err(Error::InvalidInput),
+                "{name}"
+            );
+        }
+        for &curve in CurveId::ALL {
+            assert_eq!(
+                CurveId::from_ec_parameters_der(&curve.to_ec_parameters_der()),
+                Ok(curve)
+            );
+        }
+        let mut bad = PARAMS[23].1.to_vec();
+        assert!(bad.ends_with(&[2, 1, 1]));
+        let mut omitted = bad.clone();
+        omitted.truncate(omitted.len() - 3);
+        assert_eq!(omitted[1], 0x81);
+        omitted[2] -= 3;
+        assert_eq!(CurveId::from_ec_parameters_der(&omitted), Ok(CurveId::P256));
+        *bad.last_mut().unwrap() = 2;
         assert_eq!(
-            BoxedCurve::from_der(PARAMS[0].1).err(),
-            Some(Error::InvalidInput)
+            CurveId::from_ec_parameters_der(&bad),
+            Err(Error::InvalidInput)
         );
     }
 
@@ -393,18 +252,30 @@ mod tests {
         let small = [0x7f; 32];
         // Oversized p (the field width then makes a, b, G oversized too).
         let der = specified_curve_raw(&big, &big, None);
-        assert_eq!(BoxedCurve::from_der(&der).err(), Some(Error::InvalidInput));
+        assert_eq!(
+            CurveId::from_ec_parameters_der(&der).err(),
+            Some(Error::InvalidInput)
+        );
         // Oversized n alone, with and without a cofactor.
         let der = specified_curve_raw(&small, &big, None);
-        assert_eq!(BoxedCurve::from_der(&der).err(), Some(Error::InvalidInput));
+        assert_eq!(
+            CurveId::from_ec_parameters_der(&der).err(),
+            Some(Error::InvalidInput)
+        );
         let der = specified_curve_raw(&small, &big, Some(&[1]));
-        assert_eq!(BoxedCurve::from_der(&der).err(), Some(Error::InvalidInput));
+        assert_eq!(
+            CurveId::from_ec_parameters_der(&der).err(),
+            Some(Error::InvalidInput)
+        );
         // Oversized a (an OCTET STRING wider than the field).
         let mut der = specified_curve_raw(&small, &small, Some(&[1]));
         let at = der
             .windows(34)
             .position(|w| w[..2] == [0x04, 0x20] && w[2..] == [0; 32]);
         der[at.unwrap() + 2] = 0xff;
-        assert_eq!(BoxedCurve::from_der(&der).err(), Some(Error::InvalidInput));
+        assert_eq!(
+            CurveId::from_ec_parameters_der(&der).err(),
+            Some(Error::InvalidInput)
+        );
     }
 }

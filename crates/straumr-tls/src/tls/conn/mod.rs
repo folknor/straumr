@@ -18,9 +18,6 @@ pub(crate) use client::{
     ClientCertConfig, ClientConnection, DEFAULT_GROUPS, DEFAULT_SHARE_GROUPS,
     ReceivedSessionTicket, SUPPORTED_GROUPS, select_offered_groups,
 };
-// The signing key behind a client identity: `tls::crypto::sign` signs the
-// client `CertificateVerify` of every engine with it.
-pub(crate) use client::ClientKey;
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
 pub(crate) use resume::client::{ResumptionSessionKind, StoredSession, StoredSession12};
@@ -29,8 +26,8 @@ pub(crate) use common::drain_into;
 // The TLS 1.2 suite and group tables, for the version-spanning connection.
 pub(crate) use client12::{GROUPS_12, SUITES_12, lookup_suite_12};
 pub use server::ReplayWindow;
+pub(crate) use server::ServerConfig;
 pub(crate) use server::ServerConnection;
-pub(crate) use server::{ServerConfig, ServerKey};
 pub(crate) use server12::ServerConfig12;
 pub(crate) use server12::ServerConnection12;
 
@@ -466,8 +463,8 @@ mod loopback_tests {
     /// mTLS with RSA client certificates: the client signs its
     /// `CertificateVerify` with `rsa_pss_rsae_sha256` when its leaf carries
     /// an `rsaEncryption` SPKI and with `rsa_pss_pss_*` (over the pinned
-    /// digest) when it carries `id-RSASSA-PSS`, using a salt derived from
-    /// the key and the transcript (the client engine has no RNG); the
+    /// digest) when it carries `id-RSASSA-PSS`, using the signing entropy
+    /// reserved when the client connection was created. The
     /// server verifies each under the matching key form.
     #[test]
     fn rsa_client_certificates_under_mtls() {

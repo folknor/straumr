@@ -552,7 +552,7 @@ fn client_verification_failures_send_matching_alerts() {
             roots: other_ca.roots(),
             crls: None,
             local: Error::UnknownIssuer,
-            alert: AlertDescription::UNKNOWN_CA,
+            alert: AlertDescription::UnknownCa,
         },
         Case {
             what: "untrusted self-signed leaf",
@@ -561,7 +561,7 @@ fn client_verification_failures_send_matching_alerts() {
             roots: ca.roots(),
             crls: None,
             local: Error::SelfSignedCertificate,
-            alert: AlertDescription::UNKNOWN_CA,
+            alert: AlertDescription::UnknownCa,
         },
         Case {
             what: "expired",
@@ -588,7 +588,7 @@ fn client_verification_failures_send_matching_alerts() {
             roots: ca.roots(),
             crls: Some(ca.crl_revoking(77)),
             local: Error::CertificateRevoked,
-            alert: AlertDescription::CERTIFICATE_REVOKED,
+            alert: AlertDescription::CertificateRevoked,
         },
         Case {
             what: "host name mismatch",
@@ -657,7 +657,7 @@ fn server_client_auth_failures_send_matching_alerts() {
                 client_leaf.clone(),
                 client_key.clone(),
                 Error::UnknownIssuer,
-                AlertDescription::UNKNOWN_CA,
+                AlertDescription::UnknownCa,
             ),
             (
                 "expired",
@@ -738,7 +738,7 @@ fn client_certificate_verifier_chooses_the_alert() {
             .unwrap();
 
         // Verification off: the verifier alone rejects, with its alert.
-        let rejecter = Recorder::new(Err(AlertDescription::UNKNOWN_CA));
+        let rejecter = Recorder::new(Err(AlertDescription::UnknownCa));
         let client_cfg = unverifying_client(v, v)
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&rejecter))
             .build()
@@ -748,12 +748,12 @@ fn client_certificate_verifier_chooses_the_alert() {
         let out = run(&mut client, &mut server);
         assert_eq!(
             out.client,
-            Err(Error::CertificateRejected(AlertDescription::UNKNOWN_CA)),
+            Err(Error::CertificateRejected(AlertDescription::UnknownCa)),
             "{v:?}"
         );
         assert_eq!(
             out.server,
-            Err(Error::AlertReceived(AlertDescription::UNKNOWN_CA)),
+            Err(Error::AlertReceived(AlertDescription::UnknownCa)),
             "{v:?}"
         );
         assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
@@ -885,7 +885,7 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
         // TLS 1.3: the client is done; TLS 1.2: it awaits the server's
         // Finished. Either way its last flight is queued but not yet sent.
         client
-            .abort_with_alert(AlertDescription::UNKNOWN_CA)
+            .abort_with_alert(AlertDescription::UnknownCa)
             .unwrap();
         // Idempotent; the connection refuses further use.
         client
@@ -899,7 +899,7 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
 
         assert_eq!(
             server.feed(&out),
-            Err(Error::AlertReceived(AlertDescription::UNKNOWN_CA)),
+            Err(Error::AlertReceived(AlertDescription::UnknownCa)),
             "{v:?}"
         );
     }
@@ -974,7 +974,7 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
     .unwrap();
     let mut server = Connection::server(&auto_cfg).unwrap();
     server
-        .abort_with_alert(AlertDescription::UNKNOWN_CA)
+        .abort_with_alert(AlertDescription::UnknownCa)
         .unwrap();
     assert!(matches!(server.drive(), Ok(crate::tls::Step::WantWrite)));
     let alert = server.pop().unwrap();
@@ -990,7 +990,7 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
     let _ch = client.pop().unwrap();
     assert_eq!(
         client.feed(&alert),
-        Err(Error::AlertReceived(AlertDescription::UNKNOWN_CA))
+        Err(Error::AlertReceived(AlertDescription::UnknownCa))
     );
 }
 
@@ -998,13 +998,13 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
 /// wire encoding.
 #[test]
 fn certificate_alert_codes() {
-    assert_eq!(AlertDescription::UNKNOWN_CA.as_u8(), 48);
-    assert_eq!(AlertDescription::CERTIFICATE_REVOKED.as_u8(), 44);
+    assert_eq!(AlertDescription::UnknownCa.as_u8(), 48);
+    assert_eq!(AlertDescription::CertificateRevoked.as_u8(), 44);
     assert_eq!(AlertDescription::AccessDenied.as_u8(), 49);
     assert_eq!(AlertDescription::CertificateExpired.as_u8(), 45);
     for a in [
-        AlertDescription::UNKNOWN_CA,
-        AlertDescription::CERTIFICATE_REVOKED,
+        AlertDescription::UnknownCa,
+        AlertDescription::CertificateRevoked,
         AlertDescription::AccessDenied,
     ] {
         assert_eq!(AlertDescription::from_u8(a.as_u8()), a);

@@ -186,7 +186,7 @@ fn drivers_tell_certificate_failures_apart() {
     // Trusts another certificate of the same name.
     let (_, _, _, namesake) = support::identity("p256");
     let empty = RootCertStore::new;
-    let unknown = AlertDescription::UNKNOWN_CA;
+    let unknown = AlertDescription::UnknownCa;
     for version in [TLSv1_2, TLSv1_3] {
         for (cert, roots, name, year, error, alert) in [
             (
@@ -267,7 +267,7 @@ fn drivers_tell_platform_failures_apart() {
     struct Unknown;
     impl CertificateVerifier for Unknown {
         fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-            Err(AlertDescription::UNKNOWN_CA)
+            Err(AlertDescription::UnknownCa)
         }
     }
     for version in [TLSv1_2, TLSv1_3] {

@@ -38,14 +38,17 @@ use super::common::{CloseReason, Closed};
 use super::resume::FixedClock;
 use super::resume::server::{ClientAuthPolicy, TicketDomain, TicketPolicy};
 use super::resume::ticket12::{Ticket12Plaintext, open_ticket, seal_ticket};
-use super::server::ServerKey;
+use crate::tls::SigningKey;
+use crate::tls::crypto::sign::LeafRsaForm;
 
 use crate::ct::ConstantTimeEq;
+#[cfg(test)]
+use crate::ec::BoxedEcdsaPrivateKey;
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId};
+use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 
-use crate::hash::{Sha256, Sha384, Sha512};
 use crate::rng::RngCore;
+#[cfg(test)]
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
@@ -87,10 +90,8 @@ use alloc::vec::Vec;
 pub(crate) struct ServerConfig12 {
     /// Certificate chain (leaf first) presented to the peer.
     cert_chain: Vec<Vec<u8>>,
-    /// The server's signing key. Reused from [`super::server::ServerKey`] but
-    /// only the RSA, [`ServerKey::Ecdsa`] and [`ServerKey::Ed25519`] variants
-    /// are valid here.
-    key: ServerKey,
+    form: LeafRsaForm,
+    key: SigningKey,
     /// ALPN protocols this server accepts, in preference order.
     alpn_protocols: Vec<Vec<u8>>,
     /// `record_size_limit` (RFC 8449) we advertise - the largest plaintext
@@ -192,10 +193,10 @@ impl Drop for ServerConfig12 {
 impl ServerConfig12 {
     /// Shared constructor: a default TLS 1.2 configuration presenting
     /// `cert_chain` and signing with `key`. The `with_*` helpers differ only
-    /// in which [`ServerKey`] they wrap.
-    fn from_key(cert_chain: Vec<Vec<u8>>, key: ServerKey) -> Self {
-        let key = key.bound_to_leaf(&cert_chain);
+    /// in which [`SigningKey`] they wrap.
+    pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         ServerConfig12 {
+            form: key.leaf_form(&cert_chain),
             cert_chain,
             key,
             alpn_protocols: Vec::new(),
@@ -305,23 +306,26 @@ impl ServerConfig12 {
     }
 
     /// A configuration presenting `cert_chain` and signing with an RSA private
-    /// `key` (RSA-PSS, scheme `rsa_pss_rsae_sha256`).
+    /// `key` (RSA-PSS preferred, PKCS#1 v1.5 fallback).
+    #[cfg(test)]
     pub fn with_rsa(cert_chain: Vec<Vec<u8>>, key: BoxedRsaPrivateKey) -> Self {
-        Self::from_key(cert_chain, ServerKey::Rsa(key))
+        Self::from_key(cert_chain, SigningKey::Rsa(key))
     }
 
     /// A configuration presenting `cert_chain` and signing with an ECDSA
     /// private `key` (scheme follows the curve).
+    #[cfg(test)]
     pub fn with_ecdsa(cert_chain: Vec<Vec<u8>>, key: BoxedEcdsaPrivateKey) -> Self {
-        Self::from_key(cert_chain, ServerKey::Ecdsa(key))
+        Self::from_key(cert_chain, SigningKey::Ecdsa(key))
     }
 
     /// A configuration presenting `cert_chain` and signing with an Ed25519
     /// private `key`, for the `ECDHE_ECDSA` suites (RFC 8422 §2.2). The
     /// `ServerKeyExchange` is signed with `ed25519` (0x0807): PureEdDSA over
     /// the unhashed parameters (RFC 8422 §5.4, §5.10).
+    #[cfg(test)]
     pub fn with_ed25519(cert_chain: Vec<Vec<u8>>, key: crate::ec::Ed25519PrivateKey) -> Self {
-        Self::from_key(cert_chain, ServerKey::Ed25519(key))
+        Self::from_key(cert_chain, SigningKey::Ed25519(key))
     }
 
     /// Sets the ALPN protocols the server is willing to negotiate.
@@ -424,58 +428,19 @@ impl ServerConfig12 {
     /// suite negotiation: an RSA key can only sign RSA suites; an ECDSA or
     /// EdDSA key can only sign ECDSA suites (RFC 8422 §2.2: `ECDHE_ECDSA`
     /// is "Ephemeral ECDH with ECDSA or EdDSA signatures").
-    fn sig_kind(&self) -> SigKind {
+    fn sig_kind(&self) -> Option<SigKind> {
         match &self.key {
-            ServerKey::Rsa(_) | ServerKey::RsaPss(..) => SigKind::Rsa,
-            ServerKey::Ecdsa(_) | ServerKey::Ed25519(_) => SigKind::Ecdsa,
-            // Other variants are inhabited by the shared `ServerKey` enum but
-            // are unreachable through the public TLS-1.2 constructors. Default
-            // to a kind that will fail to match any of our suites.
-            _ => SigKind::Rsa,
+            SigningKey::Rsa(_) => Some(SigKind::Rsa),
+            SigningKey::Ecdsa(_) | SigningKey::Ed25519(_) => Some(SigKind::Ecdsa),
+            SigningKey::External { .. } => None,
         }
     }
 
-    /// The signature scheme this server's key will use in `ServerKeyExchange`
-    /// given the client's `offered` `signature_algorithms`. For ECDSA the choice
-    /// tracks the curve: the NIST curves have RFC 8446 code points; the RFC
-    /// 8734 Brainpool code points are TLS 1.3 only (§2: "MUST NOT be used in
-    /// TLS 1.2") - the ClientHello handler reports a key with no scheme as
-    /// `Error::UnsupportedKeyType` rather than signing under a code point
-    /// the client would reject.
-    /// An `rsaEncryption` RSA key takes the first of
-    /// `TLS12_RSA_SCHEME_PREFERENCE` the client offered - RSA-PSS (RFC 8446
-    /// §4.2.3 defines it for TLS 1.2 too), else RSASSA-PKCS1-v1_5 (RFC 5246
-    /// §7.4.1.4.1; forbidden only in TLS 1.3 handshake signatures); a leaf
-    /// certified as `id-RSASSA-PSS` signs `rsa_pss_pss_*` only. An EdDSA key
-    /// signs under its own scheme and no other (RFC 8422 §5.9: "EdDSA keys
-    /// using the Ed25519 algorithm MUST use the ed25519 signature
-    /// algorithm").
-    ///
-    /// `Error::HandshakeFailure` when the client offered none of the
-    /// schemes the key could use (RFC 5246 §7.4.3: the signature must use a
-    /// pair "present in the signature_algorithms extension").
+    /// RFC 5246 §7.4.3 requires a pair from the client's signature_algorithms.
     fn signature_scheme(&self, offered: &[SignatureScheme]) -> Result<SignatureScheme, Error> {
-        let own = match &self.key {
-            ServerKey::Rsa(k) => {
-                return crate::tls::crypto::sign::tls12_rsa_scheme_for(k, offered)
-                    .ok_or(Error::HandshakeFailure);
-            }
-            ServerKey::RsaPss(_, hash) => Some(crate::tls::crypto::sign::rsa_pss_pss_scheme(*hash)),
-            ServerKey::Ecdsa(k) => {
-                crate::tls::crypto::sign::tls_signature_scheme_for_curve(k.curve())
-                    .filter(|s| !s.is_brainpool_tls13())
-            }
-            ServerKey::Ed25519(_) => Some(SignatureScheme::ED25519),
-            // This engine has no external-signer path; the constructors
-            // above never build one.
-            _ => None,
-        };
-        let own = own.ok_or(Error::UnsupportedKeyType)?;
-        if offered.contains(&own) {
-            Ok(own)
-        } else {
-            Err(Error::HandshakeFailure)
-        }
+        self.key
+            .negotiate(ProtocolVersion::TLSv1_2, self.form, offered)
+            .ok_or(Error::HandshakeFailure)
     }
 }
 
@@ -1185,10 +1150,10 @@ impl<R: RngCore> ServerConnection12<R> {
             .copied()
             .find(|g| groups.as_ref().is_none_or(|gs| gs.contains(g)))
             .ok_or(Error::HandshakeFailure)?;
-        if let (Some(gs), ServerKey::Ecdsa(key)) = (&groups, &self.config.key) {
+        if let (Some(gs), SigningKey::Ecdsa(key)) = (&groups, &self.config.key) {
             super::client12::check_signing_curve(key.curve(), gs)?;
         }
-        let sig_kind = self.config.sig_kind();
+        let sig_kind = self.config.sig_kind().ok_or(Error::UnsupportedKeyType)?;
         let candidates: Vec<SuiteParams12> = self
             .config
             .suite_preference_12()
@@ -1300,7 +1265,7 @@ impl<R: RngCore> ServerConnection12<R> {
         let suite = lookup_suite_12(suite_code)?;
         // The resumed suite must also match the configured server key's
         // signature family.
-        if suite.sig_kind != self.config.sig_kind() {
+        if suite.sig_kind != self.config.sig_kind()? {
             return None;
         }
         // Expiry: ticket_lifetime seconds from creation. Every ticket this
@@ -1695,32 +1660,12 @@ impl<R: RngCore> ServerConnection12<R> {
         let to_sign = signed_message(&cr, &sr, group, &point);
         // Settled against the client's offer on the ClientHello.
         let scheme = self.ske_scheme.ok_or(Error::InappropriateState)?;
-        let signature: Vec<u8> = match &self.config.key {
-            // RSA-PSS or, for a client offering no PSS scheme, PKCS#1 v1.5.
-            ServerKey::Rsa(k) => {
-                crate::tls::crypto::sign::sign_rsa_tls12(k, scheme, &to_sign, &mut self.rng)?
-            }
-            ServerKey::RsaPss(k, _) => {
-                crate::tls::crypto::sign::sign_rsa_pss(k, scheme, &to_sign, &mut self.rng)?
-            }
-            ServerKey::Ecdsa(k) => {
-                let sig = match k.curve() {
-                    CurveId::P384 => k.sign::<Sha384>(&to_sign),
-                    CurveId::P521 => k.sign::<Sha512>(&to_sign),
-                    _ => k.sign::<Sha256>(&to_sign),
-                }
-                .map_err(|_| Error::HandshakeFailure)?;
-                sig.to_der()
-            }
-            // RFC 8422 §5.4 / §5.10: PureEdDSA over the same bytes ECDSA
-            // would hash - `client_random || server_random || params`, fed
-            // to the signing algorithm as they are ("with no hashing"). The
-            // signature is the raw 64-byte octet string.
-            ServerKey::Ed25519(k) => k.sign(&to_sign).to_bytes().to_vec(),
-            // External keys: `signature_scheme` found no scheme above, so
-            // this is not reached.
-            _ => return Err(Error::UnsupportedKeyType),
-        };
+        let signature = self.config.key.sign(
+            ProtocolVersion::TLSv1_2,
+            scheme,
+            &to_sign,
+            Some(&mut self.rng),
+        )?;
 
         let ske = ServerKeyExchange {
             group,
@@ -2231,10 +2176,8 @@ mod tests {
         let key =
             BoxedRsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
                 .unwrap();
-        let pss = ServerConfig12::from_key(
-            Vec::new(),
-            ServerKey::RsaPss(key, crate::x509::PssHash::Sha256),
-        );
+        let mut pss = ServerConfig12::with_rsa(Vec::new(), key);
+        pss.form = LeafRsaForm::RsaPss(Some(crate::x509::PssHash::Sha256));
         assert!(matches!(
             pss.signature_scheme(&s(&[0x0401, 0x0804])),
             Err(Error::HandshakeFailure)

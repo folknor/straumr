@@ -206,7 +206,7 @@ impl super::CertificateVerifier for Platform {
         })?;
         self.0.verify(peer).map_err(|alert| {
             // The alert cannot say it, so look at the certificate.
-            if alert == AlertDescription::UNKNOWN_CA
+            if alert == AlertDescription::UnknownCa
                 && crate::x509::Certificate::from_der(leaf.clone())
                     .is_ok_and(|c| super::pki::is_self_signed(&c, &self.1))
             {
@@ -1132,7 +1132,7 @@ impl Connection {
                     .signer_entropy
                     .as_deref()
                     .ok_or(Error::Config(ConfigError::MissingEntropySource))?;
-                signer.start_sign_with_entropy(req.scheme, &req.message, entropy)?
+                signer.start_sign(req.scheme, &req.message, entropy)?
             };
             self.active_sign = Some(op);
         }
@@ -1571,7 +1571,7 @@ impl Connection {
     }
 
     /// Aborts the connection with a fatal alert of `description` - e.g.
-    /// [`AlertDescription::UNKNOWN_CA`], [`BadCertificate`] or
+    /// [`AlertDescription::UnknownCa`], [`BadCertificate`] or
     /// [`CertificateExpired`] after the caller's own check of
     /// [`peer_certificates`](Self::peer_certificates) failed, the way an
     /// OpenSSL verify callback makes the peer see `tlsv1 alert unknown ca`
@@ -2201,10 +2201,11 @@ pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientCon
         cc.verification_time = Some(t.clone());
     }
     cc = cc.with_signature_policy(signature_policy.clone());
-    if let Some(id) = identity
-        && let Some(c) = client_cert_from_signing(id)
-    {
-        cc = cc.with_client_cert(c);
+    if let Some(id) = identity {
+        cc = cc.with_client_cert(super::conn::ClientCertConfig::from_key(
+            id.cert_chain.clone(),
+            id.key.clone(),
+        ));
     }
     cc = cc.with_server_cert_type_preference(server_cert_type_preference.to_vec());
     cc = cc.with_client_cert_type_preference(client_cert_type_preference.to_vec());
@@ -2344,10 +2345,11 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
     }
     cc = cc.with_signature_policy(signature_policy.clone());
     cc = cc.with_require_ems(require_extended_master_secret);
-    if let Some(id) = identity
-        && let Some(c) = client_cert_from_signing(id)
-    {
-        cc = cc.with_client_cert(c);
+    if let Some(id) = identity {
+        cc = cc.with_client_cert(super::conn::ClientCertConfig::from_key(
+            id.cert_chain.clone(),
+            id.key.clone(),
+        ));
     }
     // RFC 7250 raw public keys, forwarded exactly as to the TLS 1.3 engine so
     // a version-spanning handshake authenticates the peer the same way
@@ -2426,23 +2428,6 @@ fn build_tls12_client(
     super::conn::ClientConnection12::new(cc, server_name, &mut config_rng(cfg)?)
 }
 
-/// The TLS 1.3 server engine config for `id`'s chain and signing key.
-fn tls13_server_config_from_identity(id: &super::config::Identity) -> super::conn::ServerConfig {
-    let chain = id.cert_chain.clone();
-    match &id.key {
-        super::config::SigningKey::Rsa(k) => super::conn::ServerConfig::with_rsa(chain, k.clone()),
-        super::config::SigningKey::Ecdsa(k) => {
-            super::conn::ServerConfig::with_ecdsa(chain, k.clone())
-        }
-        super::config::SigningKey::Ed25519(k) => {
-            super::conn::ServerConfig::with_ed25519(chain, k.clone())
-        }
-        super::config::SigningKey::External { schemes } => {
-            super::conn::ServerConfig::with_external(chain, schemes.clone())
-        }
-    }
-}
-
 pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerConfig, Error> {
     let parts = cfg.parts();
     let CommonOpts {
@@ -2491,7 +2476,7 @@ pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerCon
     );
 
     let mut sc = match identity {
-        Some(id) => tls13_server_config_from_identity(id),
+        Some(id) => super::conn::ServerConfig::from_key(id.cert_chain.clone(), id.key.clone()),
         // RFC 8446 §2.2: a PSK handshake sends no certificate, so a server
         // that only ever serves external PSKs needs none. Without PSKs to
         // serve it could not authenticate itself to anyone.
@@ -2689,10 +2674,7 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
 
     let id = identity.ok_or(Error::Config(ConfigError::MissingIdentity))?;
     let chain = id.cert_chain.clone();
-    let mut sc = id
-        .key
-        .try_into_server_config_12(chain)
-        .ok_or(Error::UnsupportedVersion)?;
+    let mut sc = super::conn::ServerConfig12::from_key(chain, id.key.clone());
     // RFC 8446 §4.1.3 downgrade sentinel: only set it when this deployment is
     // actually TLS-1.3-capable (a version-spanning server). A pinned `max=1.2`
     // server must not, or 1.3-capable clients would abort - and neither must
@@ -2747,25 +2729,6 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
     }
     sc.key_log = key_log.clone();
     Ok(sc)
-}
-
-pub(crate) fn client_cert_from_signing(
-    id: &super::config::Identity,
-) -> Option<super::conn::ClientCertConfig> {
-    Some(match &id.key {
-        super::config::SigningKey::Rsa(k) => {
-            super::conn::ClientCertConfig::with_rsa(id.cert_chain.clone(), k.clone())
-        }
-        super::config::SigningKey::Ecdsa(k) => {
-            super::conn::ClientCertConfig::with_ecdsa(id.cert_chain.clone(), k.clone())
-        }
-        super::config::SigningKey::Ed25519(k) => {
-            super::conn::ClientCertConfig::with_ed25519(id.cert_chain.clone(), k.clone())
-        }
-        super::config::SigningKey::External { schemes } => {
-            super::conn::ClientCertConfig::with_external(id.cert_chain.clone(), schemes.clone())
-        }
-    })
 }
 
 // The `Connection` loopback harness seeds its configs from `rng::OsRng` and
@@ -5135,9 +5098,8 @@ mod tests {
     /// the server aborts the handshake (handshake_failure) rather than stalling.
     #[test]
     fn server_external_signing_rejects_disjoint_schemes() {
-        // Advertise only an unassigned scheme no client ever offers, so the
-        // intersection with the ClientHello's signature_algorithms is empty.
-        const UNOFFERED: u16 = 0xFFFF;
+        // The server has a valid P-256 scheme but the client only offers Ed25519.
+        const UNOFFERED: u16 = 0x0403;
         let (_key, leaf) = ecdsa_p256_identity();
         let server_cfg = Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
@@ -5153,6 +5115,7 @@ mod tests {
         let client_cfg = Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+            .signature_policy(crate::signature_registry::SignaturePolicy::empty().permit("ed25519"))
             .verify_certificates(false)
             .server_name("ext.example")
             .build()
@@ -5237,11 +5200,52 @@ mod tests {
         assert!(client.is_handshake_complete() && server.is_handshake_complete());
     }
 
+    #[test]
+    fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
+        use crate::rng::RngError;
+        use crate::tls::{HandshakeSigner, LocalSigner, SigningKey};
+        struct Unavailable;
+        impl EntropySource for Unavailable {
+            fn fill(&self, _: &mut [u8]) {
+                panic!("unexpected infallible entropy draw")
+            }
+            fn try_fill(&self, _: &mut [u8]) -> Result<(), RngError> {
+                Err(RngError::Unavailable)
+            }
+        }
+        let ec = LocalSigner::new(SigningKey::Ecdsa(ecdsa_p256_identity().0));
+        let ed = LocalSigner::new(SigningKey::Ed25519(
+            crate::ec::Ed25519PrivateKey::from_bytes([1; 32]),
+        ));
+        let rsa = LocalSigner::new(SigningKey::Rsa(
+            crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(
+                &crate::test_util::rsa_test_key_a().to_pkcs1_der(),
+            )
+            .unwrap(),
+        ));
+        for (signer, scheme) in [
+            (&ec, 0x0503),
+            (&ec, 0x0807),
+            (&ed, 0x0403),
+            (&rsa, 0x0401),
+            (&rsa, 0xffff),
+        ] {
+            assert_eq!(
+                signer.start_sign(scheme, b"message", &Unavailable).err(),
+                Some(Error::UnsupportedSignatureScheme(scheme))
+            );
+        }
+        assert_eq!(
+            rsa.start_sign(0x0806, b"message", &Unavailable).err(),
+            Some(Error::Entropy(RngError::Unavailable))
+        );
+    }
+
     /// A `LocalSigner` around an RSA key advertises both RSA-PSS families,
     /// and the server engine narrows them to the one the leaf's SPKI form
     /// permits (RFC 8446 §4.2.3): installed with an `id-RSASSA-PSS` leaf
     /// pinned to SHA-384 the server signs `rsa_pss_pss_sha384`, with an
-    /// `rsaEncryption` leaf `rsa_pss_rsae_sha256`. The client verifies the
+    /// `rsaEncryption` leaf the client can select any PSS digest. It verifies the
     /// CertificateVerify under the leaf key - which refuses the other
     /// family - so a completed handshake pins the choice.
     #[test]
@@ -5296,9 +5300,26 @@ mod tests {
         let signer: Arc<dyn HandshakeSigner> = Arc::new(LocalSigner::new(
             super::super::config::SigningKey::Rsa(boxed),
         ));
-        assert_eq!(signer.schemes(), [0x0804, 0x0809, 0x080A, 0x080B]);
+        assert_eq!(
+            signer.schemes(),
+            [0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B]
+        );
 
-        for leaf in [pss_leaf, rsae_leaf] {
+        use crate::signature_registry::SignaturePolicy;
+        for (leaf, policy, expected) in [
+            (pss_leaf, SignaturePolicy::modern(), 0x080a),
+            (rsae_leaf.clone(), SignaturePolicy::modern(), 0x0804),
+            (
+                rsae_leaf.clone(),
+                SignaturePolicy::empty().permit("rsa-pss-rsae-sha384"),
+                0x0805,
+            ),
+            (
+                rsae_leaf,
+                SignaturePolicy::empty().permit("rsa-pss-rsae-sha512"),
+                0x0806,
+            ),
+        ] {
             let entropy = Arc::new(CountingEntropy(AtomicUsize::new(0)));
             let source = Arc::clone(&entropy);
             let server_cfg = Config::builder()
@@ -5311,6 +5332,7 @@ mod tests {
             let client_cfg = Config::builder()
                 .rng(Arc::new(crate::rng::OsRng))
                 .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+                .signature_policy(policy)
                 .verify_certificates(false)
                 .server_name("ext.example")
                 .build()
@@ -5353,6 +5375,7 @@ mod tests {
                 }
             }
             assert!(observed_signature);
+            assert_eq!(client.peer_signature_scheme(), Some(expected));
             assert!(client.is_handshake_complete() && server.is_handshake_complete());
         }
     }
@@ -5392,7 +5415,12 @@ mod tests {
                 clippy::unwrap_in_result,
                 reason = "A failing local socket pair indicates a fixture failure rather than a signature verdict"
             )]
-            fn start_sign(&self, _scheme: u16, message: &[u8]) -> Result<Box<dyn SignOp>, Error> {
+            fn start_sign(
+                &self,
+                _scheme: u16,
+                message: &[u8],
+                _entropy: &dyn EntropySource,
+            ) -> Result<Box<dyn SignOp>, Error> {
                 use std::io::Write;
                 let (near, mut far) = UnixStream::pair().unwrap();
                 // Pre-arm: a byte already waiting makes `near` readable, so the
@@ -5429,7 +5457,9 @@ mod tests {
         let (key, leaf) = ecdsa_p256_identity();
         // Retain a reactor token past the lifetime of the device operation.
         let device = DeviceKey { key: key.clone() };
-        let op = device.start_sign(ECDSA_SECP256R1_SHA256, b"test").unwrap();
+        let op = device
+            .start_sign(ECDSA_SECP256R1_SHA256, b"test", &crate::rng::OsRng)
+            .unwrap();
         let token = op.readiness().unwrap();
         drop(op);
         let mut byte = [0];

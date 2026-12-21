@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn blocking_verifier_leaves_the_executor_alone() {
-        for verdict in [Ok(()), Err(AlertDescription::UNKNOWN_CA)] {
+        for verdict in [Ok(()), Err(AlertDescription::UnknownCa)] {
             let (asked, questions) = async_channel::unbounded();
             let slow = Arc::new(Slow { asked, verdict });
             // Built with `custom`: the verifier alone says it blocks.
@@ -347,9 +347,6 @@ mod tests {
         let (client, _) = connect(&TlsPolicy::with_system_trust(trust), async {});
         let e = client.unwrap_err();
         let e = e.get_ref().unwrap().downcast_ref::<Error>().unwrap();
-        assert_eq!(
-            e.certificate_rejection(),
-            Some(AlertDescription::UNKNOWN_CA)
-        );
+        assert_eq!(e.certificate_rejection(), Some(AlertDescription::UnknownCa));
     }
 }

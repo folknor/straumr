@@ -375,9 +375,7 @@ mod policy {
                     u32::try_from(k.modulus().bit_len())
                         .is_ok_and(|bits| (floor..=Self::MAX_RSA_BITS).contains(&bits))
                 }
-                AnyPublicKey::Ecdsa(k) => k
-                    .named_curve()
-                    .is_some_and(|curve| curve.order_bits() >= self.min_ec_bits),
+                AnyPublicKey::Ecdsa(k) => k.curve().order_bits() >= self.min_ec_bits,
                 AnyPublicKey::Ed25519(_) => true,
                 _ => false,
             };

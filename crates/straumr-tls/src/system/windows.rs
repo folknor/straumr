@@ -127,7 +127,7 @@ pub(super) fn check(
         && let Some(issuer) = path.leaf_issuer()
         && stapled_revoked(&chain[0], &issuer, staple, time)
     {
-        return Err(AlertDescription::CERTIFICATE_REVOKED);
+        return Err(AlertDescription::CertificateRevoked);
     }
     verdict
 }

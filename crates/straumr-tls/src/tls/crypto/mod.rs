@@ -28,10 +28,7 @@ pub(crate) use schedule::{
     next_traffic_secret, psk_from_resumption, tls_exporter,
 };
 #[allow(unused_imports)]
-pub(crate) use sign::{
-    certificate_verify_content, sign_certificate_verify, signature_scheme_for, verify_signature,
-    verify_signature_tls12,
-};
+pub(crate) use sign::{certificate_verify_content, verify_signature, verify_signature_tls12};
 #[allow(unused_imports)]
 pub(crate) use suite::{
     AeadAlg, SuiteParams, lookup as lookup_suite, supported as supported_suites,

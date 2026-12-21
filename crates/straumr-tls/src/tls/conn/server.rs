@@ -28,10 +28,13 @@ use super::{DEFAULT_GROUPS, PskOutcome};
 #[cfg(test)]
 use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
+use crate::ec::{BoxedEcdhPrivateKey, CurveId};
+#[cfg(test)]
+use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
 use crate::hash::{Hmac, Sha256, Sha384};
 use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
 use crate::rng::RngCore;
+#[cfg(test)]
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
@@ -40,13 +43,14 @@ use crate::tls::codec::{
     NamedGroup, NewSessionTicket, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
     read_handshake, with_len_u16, with_len_u24,
 };
+use crate::tls::crypto::sign::LeafRsaForm;
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, binder_finished_key, certificate_verify_content,
     finished_verify_data, kex, psk_from_resumption, supported_suites, tls_exporter,
 };
 use crate::tls::keylog::KeyLog;
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode};
-use crate::tls::{AlertDescription, Error};
+use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
 use alloc::vec::Vec;
 
 use crate::ct::ConstantTimeEq;
@@ -185,70 +189,14 @@ impl ReplayWindow {
     }
 }
 
-/// The server's signing key, used to sign the `CertificateVerify`.
-///
-/// This enum exists once per `ServerConfig` (effectively per server
-/// instance), so any variant-size disparity `clippy::large_enum_variant`
-/// flags is a non-issue - boxing would add a heap indirection on every
-/// signing call without meaningful savings.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum ServerKey {
-    /// An RSA key certified as `rsaEncryption`; signs with
-    /// `rsa_pss_rsae_sha256`.
-    Rsa(BoxedRsaPrivateKey),
-    /// An RSA key certified as `id-RSASSA-PSS` (RFC 4055); signs with the
-    /// `rsa_pss_pss_*` scheme for the digest - the SPKI restriction's, or
-    /// SHA-256 when unrestricted (RFC 8446 §4.2.3). Produced from
-    /// [`Rsa`](Self::Rsa) by [`bound_to_leaf`](Self::bound_to_leaf).
-    RsaPss(BoxedRsaPrivateKey, crate::x509::PssHash),
-    /// An ECDSA key; signs with the scheme matching its curve.
-    Ecdsa(BoxedEcdsaPrivateKey),
-    /// An Ed25519 key; signs with `ed25519`.
-    Ed25519(Ed25519PrivateKey),
-    /// An external key: signing is performed out-of-band by the caller. The
-    /// handshake suspends at `CertificateVerify` and resumes once the caller
-    /// supplies the signature. `schemes` are the IANA `SignatureScheme` code
-    /// points the key can produce, most-preferred first.
-    External {
-        /// Acceptable signature schemes, preferred first.
-        schemes: Vec<SignatureScheme>,
-    },
-}
-impl ServerKey {
-    /// Binds an RSA key to the SPKI form of `chain[0]` (RFC 8446 §4.2.3):
-    /// an in-process [`Rsa`](Self::Rsa) key whose leaf certifies it as
-    /// `id-RSASSA-PSS` becomes [`RsaPss`](Self::RsaPss) and signs
-    /// `rsa_pss_pss_*` over the restriction's digest, and an
-    /// [`External`](Self::External) key's advertised schemes are narrowed to
-    /// those the leaf permits (`rsa_pss_rsae_*` for an `rsaEncryption` leaf,
-    /// `rsa_pss_pss_*` of the restricted digest for an `id-RSASSA-PSS` one).
-    /// Every other key, and a chain whose leaf does not parse, is returned
-    /// unchanged.
-    pub(crate) fn bound_to_leaf(self, chain: &[Vec<u8>]) -> Self {
-        use crate::tls::crypto::sign::{LeafRsaForm, leaf_permits_scheme, leaf_rsa_form};
-        let form = leaf_rsa_form(chain);
-        match (self, form) {
-            (ServerKey::Rsa(k), LeafRsaForm::RsaPss(hash)) => {
-                ServerKey::RsaPss(k, hash.unwrap_or(crate::x509::PssHash::Sha256))
-            }
-            (ServerKey::External { schemes }, form) => ServerKey::External {
-                schemes: schemes
-                    .into_iter()
-                    .filter(|s| leaf_permits_scheme(form, *s))
-                    .collect(),
-            },
-            (key, _) => key,
-        }
-    }
-}
-
 /// Configuration for a TLS server: a certificate chain and its signing key.
 ///
 /// `pub(crate)`: external users build a [`crate::tls::Config`] and call
 /// [`crate::tls::Connection::server`], which derives this internal config.
 pub(crate) struct ServerConfig {
     cert_chain: Vec<Vec<u8>>,
-    key: ServerKey,
+    key: SigningKey,
+    form: LeafRsaForm,
     /// ALPN protocols this server accepts, in preference order. The server
     /// picks its first entry that also appears in the client's offer.
     alpn_protocols: Vec<Vec<u8>>,
@@ -376,12 +324,10 @@ impl Drop for ServerConfig {
 
 impl ServerConfig {
     /// Shared constructor: a default configuration presenting `cert_chain`
-    /// (leaf first) and signing with `key`, bound to the leaf's SPKI form
-    /// ([`ServerKey::bound_to_leaf`]). The `with_*` helpers differ only in
-    /// which [`ServerKey`] they wrap, so they all funnel through here.
-    fn from_key(cert_chain: Vec<Vec<u8>>, key: ServerKey) -> Self {
-        let key = key.bound_to_leaf(&cert_chain);
+    /// (leaf first) and signing with `key`, bound to the leaf's SPKI form.
+    pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         ServerConfig {
+            form: key.leaf_form(&cert_chain),
             cert_chain,
             key,
             alpn_protocols: Vec::new(),
@@ -417,53 +363,49 @@ impl ServerConfig {
     /// serves [external PSKs](Self::external_psks): a PSK handshake sends
     /// neither `Certificate` nor `CertificateVerify` (RFC 8446 §2.2).
     ///
-    /// It is an [`ServerKey::External`] key that can produce no signature
+    /// It is an [`SigningKey::External`] key that can produce no signature
     /// scheme, so a ClientHello that ends up without an accepted PSK finds
     /// nothing to negotiate in `signature_algorithms` and is refused with
     /// `handshake_failure` before any certificate message could be built.
     pub(crate) fn psk_only() -> Self {
         Self::from_key(
             Vec::new(),
-            ServerKey::External {
+            SigningKey::External {
                 schemes: Vec::new(),
             },
         )
     }
 
     /// A configuration presenting `cert_chain` (leaf first) and signing with an
-    /// RSA private `key` (RSA-PSS: `rsa_pss_rsae_sha256` when the leaf
+    /// RSA private `key` (RSA-PSS: `rsa_pss_rsae_*` when the leaf
     /// certifies the key as `rsaEncryption`, `rsa_pss_pss_*` when as
     /// `id-RSASSA-PSS`).
+    #[cfg(test)]
     pub fn with_rsa(cert_chain: Vec<Vec<u8>>, key: BoxedRsaPrivateKey) -> Self {
-        Self::from_key(cert_chain, ServerKey::Rsa(key))
+        Self::from_key(cert_chain, SigningKey::Rsa(key))
     }
 
     /// A configuration presenting `cert_chain` (leaf first) and signing with an
     /// ECDSA private `key` (the scheme follows the key's curve).
+    #[cfg(test)]
     pub fn with_ecdsa(cert_chain: Vec<Vec<u8>>, key: BoxedEcdsaPrivateKey) -> Self {
-        Self::from_key(cert_chain, ServerKey::Ecdsa(key))
+        Self::from_key(cert_chain, SigningKey::Ecdsa(key))
     }
 
     /// A configuration presenting `cert_chain` (leaf first) and signing with an
     /// Ed25519 private `key`.
+    #[cfg(test)]
     pub fn with_ed25519(cert_chain: Vec<Vec<u8>>, key: Ed25519PrivateKey) -> Self {
-        Self::from_key(cert_chain, ServerKey::Ed25519(key))
+        Self::from_key(cert_chain, SigningKey::Ed25519(key))
     }
 
     /// A configuration presenting `cert_chain` (leaf first) whose
     /// `CertificateVerify` is signed out-of-band by the caller. `schemes` are
     /// the IANA `SignatureScheme` code points the external key can produce,
-    /// most-preferred first. See [`ServerKey::External`].
+    /// most-preferred first. See [`SigningKey::External`].
+    #[cfg(test)]
     pub fn with_external(cert_chain: Vec<Vec<u8>>, schemes: Vec<u16>) -> Self {
-        let schemes = {
-            let supported = ext::offered_signature_schemes();
-            schemes
-                .into_iter()
-                .map(SignatureScheme)
-                .filter(|s| supported.contains(s))
-                .collect()
-        };
-        Self::from_key(cert_chain, ServerKey::External { schemes })
+        Self::from_key(cert_chain, SigningKey::External { schemes })
     }
 
     /// Replaces the signature-algorithm whitelist used to validate client
@@ -705,35 +647,10 @@ impl ServerConfig {
         self
     }
 
-    /// Selects the signature scheme to use against a client that offered
-    /// `offered`. For an in-process key this is the key's fixed scheme (if the
-    /// client accepts it); for an [`ServerKey::External`] key it is the first
-    /// advertised scheme the client also offered. `None` means no overlap -
-    /// the caller aborts with `handshake_failure`.
+    /// No overlap with the client offer aborts the certificate handshake.
     fn negotiate_sig_scheme(&self, offered: &[SignatureScheme]) -> Option<SignatureScheme> {
-        // RFC 8446 §4.4.3: `rsa_pkcs1_*` is forbidden in a TLS 1.3
-        // `CertificateVerify` - those code points only ever describe chain
-        // signatures (`signature_algorithms_cert`). A client that offers one
-        // must not be taken up on it: an external signer would be asked for a
-        // PKCS#1 v1.5 signature the peer is required to reject.
-        //
-        // A key with no IANA scheme at all (`signature_scheme_for` is
-        // `None`) cannot produce a signature any
-        // conformant peer verifies, so there is nothing to negotiate.
-        match &self.key {
-            // The RSAE preference list starts with the three PSS schemes.
-            // Reject its TLS 1.2-only PKCS#1 fallback.
-            ServerKey::Rsa(key) => super::super::crypto::sign::tls12_rsa_scheme_for(key, offered)
-                .filter(|s| !s.is_rsa_pkcs1()),
-            ServerKey::External { schemes } => schemes
-                .iter()
-                .copied()
-                .find(|s| offered.contains(s) && !s.is_rsa_pkcs1()),
-            key => {
-                let s = super::super::crypto::signature_scheme_for(key)?;
-                (offered.contains(&s) && !s.is_rsa_pkcs1()).then_some(s)
-            }
-        }
+        self.key
+            .negotiate(ProtocolVersion::TLSv1_3, self.form, offered)
     }
 }
 
@@ -884,7 +801,7 @@ struct ClientFinishKeys {
 }
 
 /// State stashed while the server flight is suspended awaiting an external
-/// `CertificateVerify` signature (see [`ServerKey::External`]). Holds the bytes
+/// `CertificateVerify` signature (see [`SigningKey::External`]). Holds the bytes
 /// the caller must sign plus everything `finish_server_flight` needs once the
 /// signature arrives - the flight cannot be re-derived from scratch.
 struct PendingServerFlight {
@@ -951,7 +868,7 @@ pub struct ServerConnection<R: RngCore> {
     /// scheme, or - for an external key - the first advertised scheme the
     /// client also offered). Set while processing the ClientHello.
     negotiated_sig_scheme: Option<SignatureScheme>,
-    /// External-signing continuation: when an [`ServerKey::External`] key is in
+    /// External-signing continuation: when an [`SigningKey::External`] key is in
     /// use, the server flight is built through Certificate, the
     /// `CertificateVerify` input + the state needed to finish the flight is
     /// stashed here, and the engine yields. `provide_signature` consumes it.
@@ -2242,7 +2159,7 @@ impl<R: RngCore> ServerConnection<R> {
             let scheme = self
                 .negotiated_sig_scheme
                 .expect("signature scheme negotiated during ClientHello");
-            if matches!(self.config.key, ServerKey::External { .. }) {
+            if matches!(self.config.key, SigningKey::External { .. }) {
                 self.pending_flight = Some(PendingServerFlight {
                     scheme,
                     content,
@@ -2255,16 +2172,12 @@ impl<R: RngCore> ServerConnection<R> {
                 self.state = State::AwaitingCertVerifySignature;
                 return Ok(());
             }
-            let sig = if let ServerKey::Rsa(key) = &self.config.key {
-                super::super::crypto::sign::sign_rsa_pss(key, scheme, &content, &mut self.rng)?
-            } else {
-                super::super::crypto::sign_certificate_verify(
-                    &self.config.key,
-                    &content,
-                    &mut self.rng,
-                )?
-                .1
-            };
+            let sig = self.config.key.sign(
+                ProtocolVersion::TLSv1_3,
+                scheme,
+                &content,
+                Some(&mut self.rng),
+            )?;
             self.emit_certificate_verify(scheme, &sig);
         }
         self.finish_server_flight(suite, shts, chts, ks, ch.random)

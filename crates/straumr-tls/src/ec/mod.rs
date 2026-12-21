@@ -5,7 +5,6 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 pub mod boxed;
-mod boxed_curve;
 mod curve25519;
 pub mod curves;
 #[cfg(test)]
@@ -15,13 +14,13 @@ pub mod ed25519;
 mod p256;
 mod p256_field;
 mod p256_gtable;
+mod parameters;
 mod weierstrass;
 pub mod x25519;
 
 pub use boxed::{
     BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, BoxedEcdsaSignature,
 };
-pub use boxed_curve::BoxedCurve;
 pub use curves::CurveId;
 pub use ed25519::{Ed25519PrivateKey, Ed25519PublicKey, Ed25519Signature};
 /// Limbs of the widest prime field any curve here uses (P-521), the bound

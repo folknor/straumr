@@ -54,18 +54,14 @@ pub trait HandshakeSigner: Send + Sync {
     /// Begin signing `message` under `scheme`. `message` is the exact bytes to
     /// sign (the signer applies the scheme's own hash/padding); the engine has
     /// already framed them. Returns a non-blocking [`SignOp`] driving the work.
-    fn start_sign(&self, scheme: u16, message: &[u8]) -> Result<Box<dyn SignOp>, Error>;
-
-    /// Begins signing with access to the connection's entropy source.
-    /// Device signers can use their own source through `start_sign`.
-    fn start_sign_with_entropy(
+    /// The connection supplies its configured entropy source. A device
+    /// with its own random generator may ignore it.
+    fn start_sign(
         &self,
         scheme: u16,
         message: &[u8],
-        _entropy: &dyn super::EntropySource,
-    ) -> Result<Box<dyn SignOp>, Error> {
-        self.start_sign(scheme, message)
-    }
+        entropy: &dyn super::EntropySource,
+    ) -> Result<Box<dyn SignOp>, Error>;
 
     /// The DER `SubjectPublicKeyInfo` of the public half of this key, when the
     /// signer can produce it.
@@ -280,33 +276,17 @@ impl LocalSigner {
 
 impl HandshakeSigner for LocalSigner {
     fn schemes(&self) -> Vec<u16> {
-        use super::codec::SignatureScheme;
-        match &self.key {
-            // The signer does not see the leaf certificate, so an RSA key
-            // advertises both PSS families; the engine keeps the ones the
-            // leaf's SPKI form permits (RFC 8446 §4.2.3 - `rsa_pss_rsae_*`
-            // for `rsaEncryption`, `rsa_pss_pss_*` of the restricted digest
-            // for `id-RSASSA-PSS`) when the identity is installed.
-            SigningKey::Rsa(_) => alloc::vec![
-                SignatureScheme::RSA_PSS_RSAE_SHA256.0,
-                SignatureScheme::RSA_PSS_PSS_SHA256.0,
-                SignatureScheme::RSA_PSS_PSS_SHA384.0,
-                SignatureScheme::RSA_PSS_PSS_SHA512.0,
-            ],
-            // A key with no IANA scheme advertises nothing, so the
-            // handshake fails at negotiation rather than producing a
-            // signature the peer must reject.
-            _ => super::crypto::signature_scheme_for(&self.key.to_server_key_13())
-                .map(|s| alloc::vec![s.0])
-                .unwrap_or_default(),
+        if matches!(self.key, SigningKey::External { .. }) {
+            return Vec::new();
         }
+        self.key
+            .schemes(super::ProtocolVersion::TLSv1_3, None)
+            .into_iter()
+            .map(|s| s.0)
+            .collect()
     }
 
-    fn start_sign(&self, scheme: u16, message: &[u8]) -> Result<Box<dyn SignOp>, Error> {
-        self.start_sign_with_entropy(scheme, message, &crate::rng::OsRng)
-    }
-
-    fn start_sign_with_entropy(
+    fn start_sign(
         &self,
         scheme: u16,
         message: &[u8],
@@ -323,23 +303,12 @@ impl HandshakeSigner for LocalSigner {
             }
         }
         let mut rng = Source(entropy);
-        // Sign eagerly; the op is immediately Done.
-        let sig = match &self.key {
-            // The negotiated scheme picks the PSS digest.
-            SigningKey::Rsa(k) => super::crypto::sign::sign_rsa_pss(
-                k,
-                super::codec::SignatureScheme(scheme),
-                message,
-                &mut rng,
-            )?,
-            // Every other key fixes its own scheme (already what `schemes()`
-            // advertised and what the engine negotiated), so `scheme` is
-            // informational.
-            _ => {
-                let server_key = self.key.to_server_key_13();
-                super::crypto::sign_certificate_verify(&server_key, message, &mut rng)?.1
-            }
-        };
+        let sig = self.key.sign(
+            super::ProtocolVersion::TLSv1_3,
+            super::codec::SignatureScheme(scheme),
+            message,
+            Some(&mut rng),
+        )?;
         Ok(Box::new(ReadySignOp { sig: Some(sig) }))
     }
 

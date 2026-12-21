@@ -38,12 +38,16 @@ pub enum AlertDescription {
     BadCertificate,
     /// `unsupported_certificate` (43).
     UnsupportedCertificate,
+    /// `certificate_revoked` (44).
+    CertificateRevoked,
     /// `certificate_expired` (45).
     CertificateExpired,
     /// `certificate_unknown` (46).
     CertificateUnknown,
     /// `illegal_parameter` (47).
     IllegalParameter,
+    /// `unknown_ca` (48).
+    UnknownCa,
     /// `access_denied` (49) - a valid certificate failed access control.
     AccessDenied,
     /// `decode_error` (50).
@@ -78,13 +82,6 @@ pub enum AlertDescription {
 }
 
 impl AlertDescription {
-    /// `certificate_revoked` (44).
-    pub const CERTIFICATE_REVOKED: AlertDescription = AlertDescription::Unknown(44);
-
-    /// `unknown_ca` (48) - RFC 8446 §6.2: a valid chain was received but no
-    /// trusted CA issued it (OpenSSL reports it as `tlsv1 alert unknown ca`).
-    pub const UNKNOWN_CA: AlertDescription = AlertDescription::Unknown(48);
-
     /// RFC 8446 section 6.1 gives closure codes their meaning even at
     /// fatal level. Check the wire value so Unknown cannot alias one.
     pub(crate) fn for_abort(self) -> Self {
@@ -104,9 +101,11 @@ impl AlertDescription {
             AlertDescription::HandshakeFailure => 40,
             AlertDescription::BadCertificate => 42,
             AlertDescription::UnsupportedCertificate => 43,
+            AlertDescription::CertificateRevoked => 44,
             AlertDescription::CertificateExpired => 45,
             AlertDescription::CertificateUnknown => 46,
             AlertDescription::IllegalParameter => 47,
+            AlertDescription::UnknownCa => 48,
             AlertDescription::AccessDenied => 49,
             AlertDescription::DecodeError => 50,
             AlertDescription::DecryptError => 51,
@@ -134,9 +133,11 @@ impl AlertDescription {
             40 => AlertDescription::HandshakeFailure,
             42 => AlertDescription::BadCertificate,
             43 => AlertDescription::UnsupportedCertificate,
+            44 => AlertDescription::CertificateRevoked,
             45 => AlertDescription::CertificateExpired,
             46 => AlertDescription::CertificateUnknown,
             47 => AlertDescription::IllegalParameter,
+            48 => AlertDescription::UnknownCa,
             49 => AlertDescription::AccessDenied,
             50 => AlertDescription::DecodeError,
             51 => AlertDescription::DecryptError,
@@ -288,13 +289,10 @@ pub enum Error {
     /// mismatch only surfaces as an opaque signature failure on the *peer*
     /// after the handshake has been running for a round trip.
     IdentityKeyMismatch,
-    /// The configured signing key has no IANA `SignatureScheme` it could
-    /// sign a handshake signature under for the negotiated protocol version
-    /// ([`ConfigBuilder::try_identity`](crate::tls::ConfigBuilder::try_identity)
-    /// refuses such a key up front). Signing under some other code point
-    /// instead would produce a `CertificateVerify` / `ServerKeyExchange`
-    /// every conformant peer rejects.
+    /// The signing key cannot produce a handshake signature for this version.
     UnsupportedKeyType,
+    /// The local signer cannot sign under the requested IANA scheme.
+    UnsupportedSignatureScheme(u16),
     /// TLS 1.2 peer did not negotiate RFC 7627.
     ExtendedMasterSecretRequired,
     /// More than 4 MiB of plaintext is waiting for the application.
@@ -359,6 +357,9 @@ impl core::fmt::Display for Error {
             Error::Entropy(error) => error.fmt(f),
             Error::IdentityKeyMismatch => {
                 f.write_str("signing key does not match the leaf certificate's public key")
+            }
+            Error::UnsupportedSignatureScheme(scheme) => {
+                write!(f, "signing key cannot sign under scheme {scheme:#06x}")
             }
             Error::UnsupportedKeyType => {
                 f.write_str("signing key has no TLS signature scheme for this protocol version")
@@ -428,9 +429,9 @@ impl Error {
             | Self::PathLimit
             | Self::CertificateNameMismatch
             | Self::OcspResponseInvalid => A::BadCertificate,
-            Self::UnknownIssuer | Self::SelfSignedCertificate => A::UNKNOWN_CA,
+            Self::UnknownIssuer | Self::SelfSignedCertificate => A::UnknownCa,
             Self::CertificateExpired => A::CertificateExpired,
-            Self::CertificateRevoked => A::CERTIFICATE_REVOKED,
+            Self::CertificateRevoked => A::CertificateRevoked,
             Self::CertificateRejected(alert) => alert.for_abort(),
             Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
             Self::RecordOverflow => A::RecordOverflow,
@@ -448,6 +449,7 @@ impl Error {
             | Self::Config(_)
             | Self::Entropy(_)
             | Self::IdentityKeyMismatch
+            | Self::UnsupportedSignatureScheme(_)
             | Self::UnsupportedKeyType
             | Self::PlaintextBufferFull
             | Self::OutputBufferFull
@@ -478,6 +480,7 @@ mod tests {
             (Error::NoVerificationTime, 80),
             (Error::OutputBufferFull, 80),
             (Error::UnsupportedKeyType, 80),
+            (Error::UnsupportedSignatureScheme(0xffff), 80),
             (Error::IdentityKeyMismatch, 80),
             (Error::InappropriateFallback, 86),
             (Error::MissingExtension, 109),

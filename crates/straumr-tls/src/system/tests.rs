@@ -118,13 +118,13 @@ fn system_verdict_forgives_only_a_supplied_root() {
             verdict(&r, &extras, || Err(Alert::InternalError)),
             Err(Alert::InternalError)
         );
-        assert_eq!(verdict(&r, &[], never), Err(Alert::UNKNOWN_CA));
+        assert_eq!(verdict(&r, &[], never), Err(Alert::UnknownCa));
     }
     // Another root, or one that may not issue.
     for (length, last) in [(3, 9), (2, 2)] {
         assert_eq!(
             verdict(&report(ur, unknown, length, &[last]), &extras, never),
-            Err(Alert::UNKNOWN_CA)
+            Err(Alert::UnknownCa)
         );
     }
     // Any other fault of the path, whatever its bit.
@@ -139,14 +139,14 @@ fn system_verdict_forgives_only_a_supplied_root() {
             continue;
         }
         let r = report(ur, unknown | bit, 2, &[1]);
-        assert_eq!(verdict(&r, &extras, never), Err(Alert::UNKNOWN_CA));
+        assert_eq!(verdict(&r, &extras, never), Err(Alert::UnknownCa));
     }
     // A status that does not match the policy, and a policy error of its own.
     assert!(verdict(&report(ur, 0, 2, &[1]), &extras, never).is_err());
     assert!(verdict(&report(ur, 0x40, 2, &[1]), &extras, never).is_err());
     assert_eq!(
         verdict(&report(code::REVOKED, unknown, 2, &[1]), &extras, never),
-        Err(Alert::CERTIFICATE_REVOKED)
+        Err(Alert::CertificateRevoked)
     );
     let mut lists = report(ur, unknown, 2, &[1]);
     lists.chains = 2;
@@ -157,8 +157,8 @@ fn system_verdict_forgives_only_a_supplied_root() {
 fn system_codes_names_and_sizes() {
     for (code, alert) in [
         (code::EXPIRED, Alert::CertificateExpired),
-        (code::REVOKED, Alert::CERTIFICATE_REVOKED),
-        (code::CHAINING, Alert::UNKNOWN_CA),
+        (code::REVOKED, Alert::CertificateRevoked),
+        (code::CHAINING, Alert::UnknownCa),
         (code::WRONG_USAGE, Alert::UnsupportedCertificate),
         (code::WRONG_PURPOSE, Alert::UnsupportedCertificate),
         (code::EXPLICIT_DISTRUST, Alert::BadCertificate),
@@ -206,9 +206,9 @@ fn system_filetime() {
 #[test]
 fn system_rejections_read_the_same_everywhere() {
     for (here, there) in [
-        (Error::UnknownIssuer, Alert::UNKNOWN_CA),
+        (Error::UnknownIssuer, Alert::UnknownCa),
         (Error::CertificateExpired, Alert::CertificateExpired),
-        (Error::CertificateRevoked, Alert::CERTIFICATE_REVOKED),
+        (Error::CertificateRevoked, Alert::CertificateRevoked),
         (Error::BadCertificate, Alert::BadCertificate),
     ] {
         assert_eq!(here.certificate_rejection(), Some(there));
@@ -370,7 +370,7 @@ fn system_private_root() {
     }
     assert_eq!(
         ask(&good, "server.example", &[]),
-        Err(Some(Alert::UNKNOWN_CA))
+        Err(Some(Alert::UnknownCa))
     );
     assert!(ask(&good, "other.example", &[&pki.root]).is_err());
     // Without the intermediate there is no path.
@@ -411,7 +411,7 @@ fn system_self_signed_server() {
     for name in ["localhost", "127.0.0.1"] {
         assert_eq!(ask(&chain, name, &[&cert]), Ok(()));
     }
-    assert_eq!(ask(&chain, "localhost", &[]), Err(Some(Alert::UNKNOWN_CA)));
+    assert_eq!(ask(&chain, "localhost", &[]), Err(Some(Alert::UnknownCa)));
     assert!(ask(&chain, "elsewhere", &[&cert]).is_err());
 }
 
@@ -475,7 +475,7 @@ mod on_windows {
         let check = |staple| {
             super::super::windows::check(&chain, "server.example", staple, Some(&at), &extras)
         };
-        assert_eq!(check(Some(&revoked)), Err(Alert::CERTIFICATE_REVOKED));
+        assert_eq!(check(Some(&revoked)), Err(Alert::CertificateRevoked));
         // Windows may remember the answer for a serial number. This half only
         // shows that a good response does no harm: none would do as well.
         let leaf = pki.numbered_leaf(4, &years(2024, 2044), oid::ID_KP_SERVER_AUTH);

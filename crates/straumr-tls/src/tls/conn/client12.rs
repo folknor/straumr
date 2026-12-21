@@ -37,7 +37,6 @@
 
 use super::StoredSession12;
 use super::client::ClientCertConfig;
-use super::client::ClientKey;
 #[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
 use super::common::{CloseReason, Closed};
@@ -45,6 +44,7 @@ use super::resume::client::{SessionScope, SessionVersion};
 use crate::ct::ConstantTimeEq;
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
+use crate::tls::SigningKey;
 
 use crate::rng::RngCore;
 use crate::signature_registry::SignaturePolicy;
@@ -68,7 +68,7 @@ use crate::tls::crypto::prf::{
 };
 
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
-use crate::tls::crypto::sign::{is_tls12_signature_scheme, key_fits_ecdhe_ecdsa};
+use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
 use crate::tls::crypto::{AeadAlg, Transcript, verify_signature_tls12};
 use crate::tls::keylog::KeyLog;
@@ -1742,10 +1742,7 @@ impl ClientConnection12 {
         }
 
         if let AnyPublicKey::Ecdsa(key) = &leaf_key {
-            check_signing_curve(
-                key.named_curve().ok_or(Error::UnsupportedKeyType)?,
-                &self.offered_groups,
-            )?;
+            check_signing_curve(key.curve(), &self.offered_groups)?;
         }
 
         self.cert_chain = chain;
@@ -2040,8 +2037,7 @@ impl ClientConnection12 {
     /// `Ok(None)` when our identity is not "suitable" (§7.4.6): an empty
     /// `Certificate` follows, and the server decides whether that is fatal.
     ///
-    /// A key that has no TLS 1.2 scheme at all is a configuration error
-    /// rather than a mismatch with this server: [`Error::UnsupportedKeyType`].
+    /// Configuration validation excludes keys requiring external signing.
     fn suitable_client_cert_scheme(
         &self,
         cr: &CertificateRequest12,
@@ -2050,25 +2046,16 @@ impl ClientConnection12 {
             return Ok(None);
         };
         let cert_type = match cc.key() {
-            ClientKey::Rsa(_) | ClientKey::RsaPss(..) => 1u8,
-            _ => 64u8,
+            SigningKey::Rsa(_) => 1u8,
+            SigningKey::Ecdsa(_) | SigningKey::Ed25519(_) => 64u8,
+            SigningKey::External { .. } => return Err(Error::UnsupportedKeyType),
         };
         if !cr.cert_types.contains(&cert_type) {
             return Ok(None);
         }
-        // An `rsaEncryption` key signs the first of the 1.2 RSA preference
-        // (RSA-PSS, then PKCS#1 v1.5 - RFC 5246 §7.4.1.4.1; RFC 8446
-        // forbids the latter only in TLS 1.3) that the request lists.
-        if let ClientKey::Rsa(k) = cc.key() {
-            return Ok(crate::tls::crypto::sign::tls12_rsa_scheme_for(
-                k,
-                &cr.sig_schemes,
-            ));
-        }
-        let scheme = ClientCertConfig::signature_scheme_for(cc.key())
-            .filter(|s| is_tls12_signature_scheme(*s))
-            .ok_or(Error::UnsupportedKeyType)?;
-        Ok(cr.sig_schemes.contains(&scheme).then_some(scheme))
+        Ok(cc
+            .key()
+            .negotiate(ProtocolVersion::TLSv1_2, cc.form, &cr.sig_schemes))
     }
 
     /// mTLS: emit our `Certificate` (TLS 1.2 RFC 5246 §7.4.6). The chain is

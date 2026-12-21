@@ -13,8 +13,8 @@ pub(super) fn alert(code: Option<isize>) -> AlertDescription {
         Some(CERTIFICATE_EXPIRED | CERTIFICATE_NOT_VALID_YET) => {
             AlertDescription::CertificateExpired
         }
-        Some(CERTIFICATE_REVOKED) => AlertDescription::CERTIFICATE_REVOKED,
-        Some(NOT_TRUSTED | CREATE_CHAIN_FAILED) => AlertDescription::UNKNOWN_CA,
+        Some(CERTIFICATE_REVOKED) => AlertDescription::CertificateRevoked,
+        Some(NOT_TRUSTED | CREATE_CHAIN_FAILED) => AlertDescription::UnknownCa,
         _ => AlertDescription::BadCertificate,
     }
 }
@@ -28,9 +28,9 @@ mod tests {
         for (code, expected) in [
             (-67818, AlertDescription::CertificateExpired),
             (-67819, AlertDescription::CertificateExpired),
-            (-67820, AlertDescription::CERTIFICATE_REVOKED),
-            (-67843, AlertDescription::UNKNOWN_CA),
-            (-25318, AlertDescription::UNKNOWN_CA),
+            (-67820, AlertDescription::CertificateRevoked),
+            (-67843, AlertDescription::UnknownCa),
+            (-25318, AlertDescription::UnknownCa),
             (0, AlertDescription::BadCertificate),
             (-67821, AlertDescription::BadCertificate),
         ] {

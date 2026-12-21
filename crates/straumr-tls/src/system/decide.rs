@@ -78,9 +78,9 @@ pub(super) fn verdict(
 pub(super) fn alert(code: u32) -> AlertDescription {
     match code {
         code::EXPIRED | code::VALIDITY_NESTING => AlertDescription::CertificateExpired,
-        code::REVOKED | code::REVOKED_BY_ISSUER => AlertDescription::CERTIFICATE_REVOKED,
+        code::REVOKED | code::REVOKED_BY_ISSUER => AlertDescription::CertificateRevoked,
         code::UNTRUSTED_ROOT | code::UNTRUSTED_TEST_ROOT | code::UNTRUSTED_CA | code::CHAINING => {
-            AlertDescription::UNKNOWN_CA
+            AlertDescription::UnknownCa
         }
         code::WRONG_USAGE | code::WRONG_PURPOSE => AlertDescription::UnsupportedCertificate,
         code::NAME_MISMATCH

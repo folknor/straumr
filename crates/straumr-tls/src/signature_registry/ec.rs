@@ -32,15 +32,10 @@ use crate::hash::{Sha256, Sha384, Sha512};
 use crate::x509::{AnyPublicKey, Error, oid};
 
 /// The ECDSA key inside `key` - on `curve` when one is named, on any
-/// supported named curve otherwise. Any other key, one on another curve, or
-/// one on explicit (unnamed) curve parameters is
-/// [`Error::UnsupportedAlgorithm`].
+/// supported curve otherwise.
 fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&BoxedEcdsaPublicKey, Error> {
     match key {
-        AnyPublicKey::Ecdsa(k) => match k.named_curve() {
-            Some(named) if curve.is_none_or(|c| c == named) => Ok(k),
-            _ => Err(Error::UnsupportedAlgorithm),
-        },
+        AnyPublicKey::Ecdsa(k) if curve.is_none_or(|c| c == k.curve()) => Ok(k),
         _ => Err(Error::UnsupportedAlgorithm),
     }
 }

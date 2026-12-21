@@ -60,7 +60,7 @@ fn system_handshakes() {
     for version in [TLSv1_2, TLSv1_3] {
         for (known, name, refusal) in [
             (true, "localhost", None),
-            (false, "localhost", Some(AlertDescription::UNKNOWN_CA)),
+            (false, "localhost", Some(AlertDescription::UnknownCa)),
             (
                 true,
                 "other.example",
@@ -145,7 +145,7 @@ mod http {
         let error = refusal(get(TlsConnector::with_system_trust(&trust), &url));
         assert_eq!(
             error.certificate_rejection(),
-            Some(AlertDescription::UNKNOWN_CA)
+            Some(AlertDescription::UnknownCa)
         );
         peer.join().unwrap();
     }

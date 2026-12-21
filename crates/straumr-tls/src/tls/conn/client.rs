@@ -12,10 +12,13 @@ use super::common::{ConnectionCore, Engine13, TrafficSecrets, drive13};
 use super::resume::client::{SessionScope, SessionVersion};
 use super::{PskOutcome, StoredSession};
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
+use crate::ec::{BoxedEcdhPrivateKey, CurveId};
+#[cfg(test)]
+use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
 use crate::hash::{Hmac, Sha256, Sha384};
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey};
 use crate::rng::RngCore;
+#[cfg(test)]
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
@@ -24,6 +27,7 @@ use crate::tls::codec::{
     NewSessionTicket as NstWire, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
     read_handshake, with_len_u16, with_len_u24,
 };
+use crate::tls::crypto::sign::LeafRsaForm;
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, binder_finished_key, certificate_verify_content,
     finished_verify_data, kex, lookup_suite, psk_from_resumption, tls_exporter, verify_signature,
@@ -31,7 +35,7 @@ use crate::tls::crypto::{
 use crate::tls::keylog::KeyLog;
 use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls_verified, verify_hostname};
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode, modes_wire};
-use crate::tls::{AlertDescription, Error};
+use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
 use crate::x509::{AnyPublicKey, Certificate, Time};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -49,164 +53,46 @@ pub struct ClientCertConfig {
     /// Certificate chain (leaf first), DER-encoded.
     pub(crate) chain: Vec<Vec<u8>>,
     /// Signing key paired with the leaf certificate.
-    pub(crate) key: ClientKey,
-}
-
-/// The client's signing key, mirrors the server-side variants.
-///
-/// See [`ServerKey`](super::server::ServerKey) for the rationale on
-/// suppressing `clippy::large_enum_variant` - same one-instance-per-config
-/// shape, so boxing would add indirection without savings.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone)]
-pub(crate) enum ClientKey {
-    /// An RSA key certified as `rsaEncryption`.
-    Rsa(BoxedRsaPrivateKey),
-    /// An RSA key certified as `id-RSASSA-PSS` (RFC 4055); signs the
-    /// `rsa_pss_pss_*` scheme for the digest (RFC 8446 §4.2.3). Produced
-    /// from [`Rsa`](Self::Rsa) by [`bound_to_leaf`](Self::bound_to_leaf).
-    RsaPss(BoxedRsaPrivateKey, crate::x509::PssHash),
-    Ecdsa(BoxedEcdsaPrivateKey),
-    Ed25519(Ed25519PrivateKey),
-
-    /// An external client key: `CertificateVerify` is signed out-of-band by
-    /// the caller via the suspend/resume API. `schemes` are the IANA
-    /// `SignatureScheme` code points it can produce, most-preferred first.
-    External {
-        /// Acceptable signature schemes, preferred first.
-        schemes: Vec<SignatureScheme>,
-    },
-}
-
-impl ClientKey {
-    /// Binds an RSA key to the SPKI form of `chain[0]` (RFC 8446 §4.2.3),
-    /// exactly as [`ServerKey::bound_to_leaf`](super::ServerKey::bound_to_leaf):
-    /// an in-process [`Rsa`](Self::Rsa) key certified as `id-RSASSA-PSS`
-    /// becomes [`RsaPss`](Self::RsaPss), an [`External`](Self::External)
-    /// key's schemes are narrowed to those the leaf permits, everything
-    /// else is unchanged.
-    pub(crate) fn bound_to_leaf(self, chain: &[Vec<u8>]) -> Self {
-        use crate::tls::crypto::sign::{LeafRsaForm, leaf_permits_scheme, leaf_rsa_form};
-        let form = leaf_rsa_form(chain);
-        match (self, form) {
-            (ClientKey::Rsa(k), LeafRsaForm::RsaPss(hash)) => {
-                ClientKey::RsaPss(k, hash.unwrap_or(crate::x509::PssHash::Sha256))
-            }
-            (ClientKey::External { schemes }, form) => ClientKey::External {
-                schemes: schemes
-                    .into_iter()
-                    .filter(|s| leaf_permits_scheme(form, *s))
-                    .collect(),
-            },
-            (key, _) => key,
-        }
-    }
+    pub(crate) key: SigningKey,
+    pub(super) form: LeafRsaForm,
 }
 
 impl ClientCertConfig {
-    /// A client cert + RSA-PSS signing key (`rsa_pss_rsae_sha256` when the
-    /// leaf certifies the key as `rsaEncryption`, `rsa_pss_pss_*` when as
-    /// `id-RSASSA-PSS`).
+    pub(crate) fn from_key(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
+        Self {
+            form: key.leaf_form(&chain),
+            chain,
+            key,
+        }
+    }
+
+    #[cfg(test)]
     pub fn with_rsa(chain: Vec<Vec<u8>>, key: BoxedRsaPrivateKey) -> Self {
-        let key = ClientKey::Rsa(key).bound_to_leaf(&chain);
-        ClientCertConfig { chain, key }
+        Self::from_key(chain, SigningKey::Rsa(key))
     }
 
-    /// A client cert + ECDSA signing key.
+    #[cfg(test)]
     pub fn with_ecdsa(chain: Vec<Vec<u8>>, key: BoxedEcdsaPrivateKey) -> Self {
-        ClientCertConfig {
-            chain,
-            key: ClientKey::Ecdsa(key),
-        }
+        Self::from_key(chain, SigningKey::Ecdsa(key))
     }
 
-    /// A client cert + Ed25519 signing key.
+    #[cfg(test)]
     pub fn with_ed25519(chain: Vec<Vec<u8>>, key: Ed25519PrivateKey) -> Self {
-        ClientCertConfig {
-            chain,
-            key: ClientKey::Ed25519(key),
-        }
+        Self::from_key(chain, SigningKey::Ed25519(key))
     }
 
-    /// A client cert whose `CertificateVerify` is signed out-of-band by the
-    /// caller. `schemes` are the IANA `SignatureScheme` code points the
-    /// external key can produce, most-preferred first. See [`ClientKey::External`].
+    #[cfg(test)]
     pub fn with_external(chain: Vec<Vec<u8>>, schemes: Vec<u16>) -> Self {
-        let key = ClientKey::External {
-            schemes: {
-                let supported = ext::offered_signature_schemes();
-                schemes
-                    .into_iter()
-                    .map(SignatureScheme)
-                    .filter(|s| supported.contains(s))
-                    .collect()
-            },
-        }
-        .bound_to_leaf(&chain);
-        ClientCertConfig { chain, key }
+        Self::from_key(chain, SigningKey::External { schemes })
     }
 
-    /// The scheme this client cert may sign a TLS 1.3 `CertificateVerify`
-    /// with, or `None` when the key cannot produce one.
-    ///
-    /// Narrows [`Self::signature_scheme_for`]: RFC 8446 §4.4.3 forbids
-    /// `rsa_pkcs1_*` in a 1.3 `CertificateVerify` (an external signer must
-    /// not be asked for one), and a key with no IANA scheme at all has
-    /// nothing to sign under.
-    fn tls13_signature_scheme(&self) -> Option<SignatureScheme> {
-        match &self.key {
-            ClientKey::External { schemes } => schemes.iter().copied().find(|s| !s.is_rsa_pkcs1()),
-            key => {
-                let s = Self::signature_scheme_for(key)?;
-                (!s.is_rsa_pkcs1()).then_some(s)
-            }
-        }
-    }
-
-    /// The scheme a (D)TLS 1.3 `CertificateVerify` answering a
-    /// `CertificateRequest` will use: this identity's scheme (for an
-    /// external key, its first acceptable one) restricted to the request's
-    /// `signature_algorithms`, `offered` (RFC 8446 §4.4.3: "the signature
-    /// algorithm MUST be one offered in the [...] CertificateRequest").
-    /// `None` when the key can sign under none of them - the client then has
-    /// no appropriate certificate and sends an empty `Certificate`.
+    /// No overlap with the CertificateRequest means an empty Certificate.
     pub(crate) fn scheme_for_request(
         &self,
         offered: &[SignatureScheme],
     ) -> Option<SignatureScheme> {
-        match &self.key {
-            ClientKey::External { schemes } => schemes
-                .iter()
-                .copied()
-                .find(|s| !s.is_rsa_pkcs1() && offered.contains(s)),
-            _ => self
-                .tls13_signature_scheme()
-                .filter(|s| offered.contains(s)),
-        }
-    }
-
-    /// Internal helper shared with the TLS 1.2 client: the IANA-blessed
-    /// signature scheme for a given [`ClientKey`], or `None` for a key that
-    /// has none. Same code points as the server
-    /// side (the registry is shared); the RFC 8734 Brainpool code points are
-    /// TLS 1.3 only, which the 1.2 client checks with
-    /// `SignatureScheme::is_brainpool_tls13`.
-    pub(super) fn signature_scheme_for(key: &ClientKey) -> Option<SignatureScheme> {
-        Some(match key {
-            ClientKey::Rsa(_) => SignatureScheme::RSA_PSS_RSAE_SHA256,
-            ClientKey::RsaPss(_, hash) => crate::tls::crypto::sign::rsa_pss_pss_scheme(*hash),
-            ClientKey::Ecdsa(k) => {
-                return crate::tls::crypto::sign::tls_signature_scheme_for_curve(k.curve());
-            }
-            ClientKey::Ed25519(_) => SignatureScheme::ED25519,
-
-            // Representative only; the concrete scheme is negotiated against the
-            // server's CertificateRequest.
-            ClientKey::External { schemes } => schemes
-                .first()
-                .copied()
-                .unwrap_or(SignatureScheme::RSA_PSS_RSAE_SHA256),
-        })
+        self.key
+            .negotiate(ProtocolVersion::TLSv1_3, self.form, offered)
     }
 
     /// Access for the TLS 1.2 client (uses the same struct for mTLS).
@@ -215,7 +101,7 @@ impl ClientCertConfig {
     }
 
     /// Access for the TLS 1.2 client.
-    pub(super) fn key(&self) -> &ClientKey {
+    pub(super) fn key(&self) -> &SigningKey {
         &self.key
     }
 }
@@ -508,7 +394,7 @@ enum State {
 }
 
 /// State stashed while the client mTLS flight is suspended awaiting an external
-/// `CertificateVerify` signature (see [`ClientKey::External`]). Holds the bytes
+/// `CertificateVerify` signature (see [`SigningKey::External`]). Holds the bytes
 /// to sign plus what `finish_client_flight` needs to complete the flight.
 struct PendingClientFlight {
     /// Negotiated signature scheme for the client `CertificateVerify`.
@@ -2893,7 +2779,7 @@ impl ClientConnection {
                     .config
                     .client_cert
                     .as_ref()
-                    .is_some_and(|cc| matches!(cc.key, ClientKey::External { .. }));
+                    .is_some_and(|cc| matches!(cc.key, SigningKey::External { .. }));
                 if external {
                     // External mTLS key: stash the flight continuation and
                     // yield; the caller signs and resumes via
