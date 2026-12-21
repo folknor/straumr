@@ -191,7 +191,8 @@ impl Session {
         let failed = |code| match code {
             // Not found, not downloaded, or no network to do either on.
             // 12167 covers a server that answers with 404 as well.
-            12180 | 12167 | 12002 | 12007 | 12029 | 12030 => Ok(Pac::Unreachable),
+            12180 | 12167 | 12007 | 12029 | 12030 => Ok(Pac::Unreachable),
+            ERROR_WINHTTP_TIMEOUT => Err(Error::Pac("WinHTTP evaluation timed out")),
             12015 => Err(Error::Pac("the script needs a login")),
             _ => Err(Error::Pac("WinHTTP could not run the script")),
         };
@@ -226,16 +227,21 @@ impl Session {
         let code = unsafe { WinHttpGetProxyForUrlEx(resolver.0, asked.as_ptr(), &options, id) };
         const ERROR_IO_PENDING: u32 = 997;
         let answer = match code {
-            0 | ERROR_IO_PENDING => rx.recv_timeout(self.timeout * 2).ok(),
-            code => Some(code),
+            0 | ERROR_IO_PENDING => rx.recv_timeout(self.timeout * 2),
+            code => Ok(code),
         };
         if let Some(senders) = waiting().senders.as_mut() {
             senders.remove(&id);
         }
         match answer {
-            None => return Ok(Pac::Unreachable),
-            Some(0) => {}
-            Some(code) => return failed(code),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(Error::Pac("WinHTTP evaluation timed out"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error::Pac("WinHTTP evaluation callback disconnected"));
+            }
+            Ok(0) => {}
+            Ok(code) => return failed(code),
         }
 
         let mut result = WINHTTP_PROXY_RESULT {

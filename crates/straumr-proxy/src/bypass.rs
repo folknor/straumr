@@ -34,12 +34,18 @@ enum Rule {
 
 /// A parsed bypass list. Rules compare the host as written: an address rule
 /// matches address literals and never causes a DNS lookup.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Bypass {
     rules: Vec<(Rule, Option<u16>)>,
     skipped: Vec<String>,
     reversed: bool,
     pub(crate) loopback: bool,
+}
+
+impl std::fmt::Debug for Bypass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bypass").finish_non_exhaustive()
+    }
 }
 
 impl Bypass {

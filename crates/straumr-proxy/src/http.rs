@@ -127,12 +127,7 @@ impl ForwardProxy for Exchange {
                 permit.accepted();
             } else {
                 let offered = Session::pick(challenges.iter().copied());
-                let basic = challenges.iter().any(|c| {
-                    crate::digest::parse(c)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|c| c.scheme == "basic")
-                });
+                let basic = challenges.iter().copied().any(crate::digest::offers_basic);
                 refused = match (&self.login.digest, &offered) {
                     // Only a nonce that never let anything through says the
                     // password is wrong. A stale or replaced one says nothing.
@@ -177,9 +172,10 @@ fn reduce(e: &Error) -> HttpError {
     match e {
         Error::Entropy(_) => HttpError::RandomUnavailable,
         Error::Timeout => HttpError::ConnectTimeout,
-        Error::Invalid(_) | Error::InvalidEnvironment(_) | Error::Unsupported(_) => {
-            HttpError::Invalid
-        }
+        Error::Invalid(_)
+        | Error::InvalidEnvironment(_)
+        | Error::InvalidSystemSettings(_)
+        | Error::Unsupported(_) => HttpError::Invalid,
         Error::OriginTls(_) => HttpError::OriginTls,
         Error::ProxyTls { .. } => HttpError::ProxyTls,
         Error::AuthenticationRequired => HttpError::ProxyAuthenticationRequired,

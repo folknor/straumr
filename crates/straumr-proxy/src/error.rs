@@ -17,6 +17,8 @@ pub enum Error {
     ProxyDial(io::Error),
     /// A named environment setting could not be read as a proxy.
     InvalidEnvironment(ProxyVariable),
+    /// A system settings source supplied an unusable proxy setting.
+    InvalidSystemSettings(crate::Origin),
     /// A system settings helper failed to provide readable settings.
     SettingsProgram {
         program: &'static str,
@@ -44,6 +46,8 @@ pub enum Error {
     /// The proxy refused the credentials. Also returned without dialling
     /// while the refusal is remembered. See `ProxyConnector::clear_refusals`.
     AuthenticationRejected,
+    /// All tracked proxy login slots are occupied.
+    LoginCapacity,
     /// CONNECT was answered with this status.
     Refused {
         status: u16,
@@ -65,7 +69,10 @@ pub enum Error {
 pub enum SettingsProgramFailure {
     Spawn(io::Error),
     MissingOutput,
+    ReaderCapacity,
     ReadOutput,
+    Wait,
+    Deadline,
     OutputLimit,
     InvalidUtf8,
     Unavailable,
@@ -75,8 +82,11 @@ impl fmt::Display for SettingsProgramFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Spawn(_) => "could not start",
+            Self::ReaderCapacity => "settings output reader capacity exhausted",
             Self::MissingOutput => "missing standard output pipe",
-            Self::ReadOutput => "could not read output or wait for exit within the deadline",
+            Self::ReadOutput => "could not read output",
+            Self::Wait => "could not wait for exit",
+            Self::Deadline => "did not finish within the deadline",
             Self::OutputLimit => "output limit exceeded",
             Self::InvalidUtf8 => "output is not UTF-8",
             Self::Unavailable => "did not return settings",
@@ -85,7 +95,7 @@ impl fmt::Display for SettingsProgramFailure {
 }
 
 /// Environment variable used to select a proxy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProxyVariable {
     Http,
@@ -114,6 +124,9 @@ impl fmt::Display for Error {
                 f,
                 "WinHttpGetIEProxyConfigForCurrentUser failed with code {code}"
             ),
+            Self::InvalidSystemSettings(origin) => {
+                write!(f, "invalid system proxy settings ({origin:?})")
+            }
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::OriginDial(_) => f.write_str("connection to the origin failed"),
@@ -128,6 +141,7 @@ impl fmt::Display for Error {
             Self::OriginTls(_) => f.write_str("TLS to the origin failed"),
             Self::Entropy(error) => error.fmt(f),
             Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
+            Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
             Self::AuthenticationRejected => f.write_str("the proxy refused the credentials"),
             Self::Refused { status } => {
                 write!(f, "the proxy refused the tunnel with HTTP {status}")
@@ -166,7 +180,9 @@ impl From<Error> for io::Error {
             Error::Dial(e) | Error::OriginDial(e) | Error::ProxyDial(e) | Error::Io(e) => e.kind(),
             Error::Timeout => io::ErrorKind::TimedOut,
             Error::Closed => io::ErrorKind::UnexpectedEof,
-            Error::Invalid(_) | Error::InvalidEnvironment(_) => io::ErrorKind::InvalidInput,
+            Error::Invalid(_) | Error::InvalidEnvironment(_) | Error::InvalidSystemSettings(_) => {
+                io::ErrorKind::InvalidInput
+            }
             Error::Protocol(_) => io::ErrorKind::InvalidData,
             _ => io::ErrorKind::Other,
         };

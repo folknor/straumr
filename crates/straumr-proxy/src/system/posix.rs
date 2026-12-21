@@ -2,8 +2,9 @@
 use super::{Origin, SystemSettings};
 use crate::{Bypass, Dialect, Result, Scheme};
 use std::collections::BTreeMap;
+use straumr_tls::Zeroizing;
 
-type Values = BTreeMap<(String, String), String>;
+type Values = BTreeMap<(String, String), Zeroizing<String>>;
 
 /// `gsettings list-recursively`: a schema, a key and a value on each line.
 fn parse_gsettings(output: &str) -> Values {
@@ -12,7 +13,7 @@ fn parse_gsettings(output: &str) -> Values {
         .filter_map(|line| {
             let mut parts = line.trim().splitn(3, ' ');
             let name = (parts.next()?.to_string(), parts.next()?.to_string());
-            Some((name, parts.next()?.trim().to_string()))
+            Some((name, Zeroizing::new(parts.next()?.trim().to_string())))
         })
         .collect()
 }
@@ -41,14 +42,15 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
     let raw = |schema: &str, key: &str| {
         values
             .get(&(schema.to_string(), key.to_string()))
-            .map_or("", String::as_str)
+            .map_or("", |value| value.as_str())
     };
     let text = |schema: &str, key: &str| strings(raw(schema, key)).pop().unwrap_or_default();
     let mut s = SystemSettings::new(origin);
     match text(schema, "mode").as_str() {
         "none" => {}
         "auto" => {
-            s.pac_url = Some(text(schema, "autoconfig-url")).filter(|u| !u.trim().is_empty());
+            s.pac_url =
+                Some(text(schema, "autoconfig-url").trim().to_owned()).filter(|u| !u.is_empty());
             s.auto_detect = s.pac_url.is_none();
         }
         "manual" => {
@@ -107,11 +109,9 @@ fn kde(text: &str) -> Option<SystemSettings> {
             ] {
                 // `http://host 3128`, with the port after a space.
                 let mut parts = get(name).split_whitespace();
-                let host = parts.next().unwrap_or_default().trim_end_matches('/');
-                match parts.next() {
-                    Some(port) if port != "0" => s.set(key, &format!("{host}:{port}"), scheme),
-                    _ => s.set(key, host, scheme),
-                }
+                let host = parts.next().unwrap_or_default();
+                let port = parts.next().unwrap_or_default();
+                s.set_at(key, host, port, scheme);
             }
             let dialect = if get("reversedexception").eq_ignore_ascii_case("true") {
                 Dialect::KdeReversed
@@ -122,6 +122,7 @@ fn kde(text: &str) -> Option<SystemSettings> {
         }
         "2" => {
             s.pac_url = Some(get("proxy config script").to_string()).filter(|u| !u.is_empty());
+            s.unreadable = s.pac_url.is_none();
         }
         "3" => s.auto_detect = true,
         // 4 is the environment, which was read before this.
@@ -154,19 +155,51 @@ fn network_manager(output: &str) -> Option<SystemSettings> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(super) fn read(timeout: std::time::Duration) -> Result<Option<SystemSettings>> {
+#[derive(Default)]
+pub(crate) struct DesktopEnvironment {
+    desktop: String,
+    config_dir: Option<std::path::PathBuf>,
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl DesktopEnvironment {
+    pub(crate) fn from_vars(vars: &[(std::ffi::OsString, std::ffi::OsString)]) -> Self {
+        use std::path::PathBuf;
+        let get = |key| {
+            vars.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value)
+        };
+        Self {
+            desktop: get("XDG_CURRENT_DESKTOP")
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_owned(),
+            config_dir: get("XDG_CONFIG_HOME")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| get("HOME").map(|home| PathBuf::from(home).join(".config"))),
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn read(
+    timeout: std::time::Duration,
+    env: &DesktopEnvironment,
+) -> Result<Option<SystemSettings>> {
     use super::process::run;
-    use std::{env, path::PathBuf};
     let gnome = |schema: &str, origin| {
         let output = run("gsettings", &["list-recursively", schema], timeout)?;
-        Ok(output.and_then(|out| gsettings(&parse_gsettings(&out), schema, origin)))
+        Ok(output.and_then(|out| {
+            let out = Zeroizing::new(out);
+            gsettings(&parse_gsettings(&out), schema, origin)
+        }))
     };
     let kioslaverc = || {
-        let dir = env::var_os("XDG_CONFIG_HOME")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".config")));
-        let Some(dir) = dir else { return Ok(None) };
+        let Some(dir) = &env.config_dir else {
+            return Ok(None);
+        };
         match std::fs::read_to_string(dir.join("kioslaverc")) {
             Ok(text) => Ok(kde(&text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -187,9 +220,8 @@ pub(super) fn read(timeout: std::time::Duration) -> Result<Option<SystemSettings
         }
         Ok(None)
     };
-    let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     choose(
-        &desktop,
+        &env.desktop,
         &|| gnome("org.gnome.system.proxy", Origin::Gnome),
         &|| gnome("org.mate.system.proxy", Origin::Mate),
         &kioslaverc,
@@ -201,7 +233,6 @@ type Reader<'a> = &'a dyn Fn() -> Result<Option<SystemSettings>>;
 /// The settings of the running desktop. Those of another desktop are often
 /// left over and never consulted. With no desktop named, the first one that
 /// configures a proxy wins.
-#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 fn choose(
     desktop: &str,
     gnome: Reader<'_>,
@@ -307,7 +338,12 @@ org.gnome.system.proxy.socks port 0
         assert!(!mode("ProxyType=0").unwrap().configured());
         let pac = mode("ProxyType=2\nProxy Config Script=http://p/x.pac").unwrap();
         assert_eq!(pac.pac_url.as_deref(), Some("http://p/x.pac"));
+        assert!(mode("ProxyType=2").unwrap().unreadable);
         assert!(kde("[Other]\nProxyType=1").is_none());
+        for host in ["::1", "http://::1", "http://[::1]"] {
+            let ipv6 = mode(&format!("ProxyType=1\nhttpProxy={host} 3128")).unwrap();
+            assert_eq!(ipv6.http.unwrap().to_string(), "http://[::1]:3128");
+        }
         let broken = mode("ProxyType=1\nhttpsProxy=http://p notaport").unwrap();
         let target = Target::parse("https://a.x/").unwrap();
         assert!(broken.manual(&target).is_err());

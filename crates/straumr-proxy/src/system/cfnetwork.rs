@@ -2,7 +2,6 @@
 //!
 //! Set `--cfg straumr_check_macos` to type-check this file on another host.
 #![allow(unsafe_code)]
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac};
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -219,6 +218,10 @@ fn run(script: &str, target: &str, timeout: Duration) -> Option<Vec<Entry>> {
 
 /// Let the system choose, WPAD included. CFNetwork does not say why a script
 /// gave no answer, so every such case counts as unreachable.
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(dead_code, reason = "entry point type-checked without a macOS caller")
+)]
 pub(crate) fn evaluate(script: Option<&str>, target: &Target, timeout: Duration) -> Result<Pac> {
     let asked = target.pac_url();
     let found = match script {
@@ -247,8 +250,7 @@ pub(crate) fn evaluate(script: Option<&str>, target: &Target, timeout: Duration)
                 let asked = asked.clone();
                 let answer = thread::spawn(move || run(&script, &asked, timeout))
                     .join()
-                    .ok()
-                    .flatten();
+                    .map_err(|_| Error::Pac("CFNetwork evaluation thread panicked"))?;
                 let Some(answer) = answer else {
                     return Ok(Pac::Unreachable);
                 };

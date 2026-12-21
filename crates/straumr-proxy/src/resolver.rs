@@ -1,6 +1,6 @@
 //! Which routes a target takes.
 use crate::{
-    Bypass, Dialect, Error, Proxy, Result, Route, SystemSettings, Target,
+    Bypass, Dialect, Error, Proxy, ProxyVariable, Result, Route, SystemSettings, Target,
     pac::{Engine, Pac, Source},
 };
 use std::{
@@ -48,7 +48,7 @@ pub enum PacFailure {
 /// its targets fail instead of going direct.
 #[derive(Default)]
 struct Table {
-    proxies: HashMap<&'static str, Option<Proxy>>,
+    proxies: HashMap<ProxyVariable, Option<Proxy>>,
     bypass: Bypass,
 }
 impl Table {
@@ -56,32 +56,14 @@ impl Table {
         if self.bypass.matches(target) {
             return Ok(vec![Route::Direct]);
         }
-        let own = match target.scheme() {
-            "http" | "ws" => "http",
-            "https" | "wss" => "https",
-            _ => "all",
-        };
-        use crate::error::ProxyVariable;
         let selected = self
             .proxies
-            .get(own)
-            .map(|value| {
-                let variable = match own {
-                    "http" => ProxyVariable::Http,
-                    "https" => ProxyVariable::Https,
-                    _ => ProxyVariable::All,
-                };
-                (variable, value)
-            })
-            .or_else(|| {
-                self.proxies
-                    .get("all")
-                    .map(|value| (ProxyVariable::All, value))
-            });
+            .get_key_value(&target.slot())
+            .or_else(|| self.proxies.get_key_value(&ProxyVariable::All));
         match selected {
             None => Ok(vec![Route::Direct]),
             Some((_, Some(proxy))) => Ok(vec![Route::Proxy(proxy.clone())]),
-            Some((variable, None)) => Err(Error::InvalidEnvironment(variable)),
+            Some((variable, None)) => Err(Error::InvalidEnvironment(*variable)),
         }
     }
 }
@@ -97,6 +79,8 @@ struct System {
     /// `NO_PROXY` holds for the system's proxies too.
     bypass: Bypass,
     given: Option<SystemSettings>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    desktop: crate::system::DesktopEnvironment,
     refresh: Option<Duration>,
     read: Mutex<Option<(Instant, Option<SystemSettings>)>>,
     failure: PacFailure,
@@ -158,12 +142,12 @@ impl Resolver {
     pub fn explicit(config: &ProxyConfig) -> Result<Self> {
         let mut table = Table::default();
         for (key, value) in [
-            ("http", &config.http),
-            ("https", &config.https),
-            ("all", &config.all),
+            (ProxyVariable::Http, &config.http),
+            (ProxyVariable::Https, &config.https),
+            (ProxyVariable::All, &config.all),
         ] {
-            if !value.trim().is_empty() {
-                table.proxies.insert(key, Some(Proxy::parse(value)?));
+            if let Some(proxy) = parse_proxy_setting(Some(value)) {
+                table.proxies.insert(key, Some(proxy?));
             }
         }
         table.bypass = Bypass::parse(&config.no_proxy, Dialect::NoProxy);
@@ -214,6 +198,16 @@ impl Resolver {
         }
         Ok(routes)
     }
+    /// Entries ignored while parsing the explicit or environment bypass list.
+    /// The entries may contain private host names.
+    pub fn skipped_bypass_entries(&self) -> &[String] {
+        match &self.0.kind {
+            Kind::Table(table) => table.bypass.skipped(),
+            Kind::System(system) => system.bypass.skipped(),
+            Kind::Fixed(_) | Kind::Pac(_) => &[],
+        }
+    }
+
     /// The system settings in use, read again once they are old enough.
     pub fn settings(&self) -> Result<Option<SystemSettings>> {
         let Kind::System(system) = &self.0.kind else {
@@ -235,6 +229,9 @@ impl Resolver {
                 Ok(s.clone())
             }
             _ => {
+                #[cfg(all(unix, not(target_os = "macos")))]
+                let s = crate::system::read_posix(self.0.timeout, &system.desktop)?;
+                #[cfg(not(all(unix, not(target_os = "macos"))))]
                 let s = SystemSettings::read(self.0.timeout)?;
                 *read = Some((self.0.clock.now(), s.clone()));
                 Ok(s)
@@ -326,7 +323,8 @@ impl ResolverBuilder {
         self
     }
 
-    /// Read these variables and not those of the process.
+    /// Use these variables for proxy discovery and desktop selection.
+    /// System helper processes inherit the application's environment.
     pub fn environment<K: Into<OsString>, V: Into<OsString>>(
         mut self,
         vars: impl IntoIterator<Item = (K, V)>,
@@ -387,6 +385,8 @@ impl ResolverBuilder {
             Kind::System(Box::new(System {
                 bypass: table.bypass,
                 given: self.settings,
+                #[cfg(all(unix, not(target_os = "macos")))]
+                desktop: crate::system::DesktopEnvironment::from_vars(&vars),
                 refresh: self.refresh,
                 read: Mutex::new(None),
                 failure: self.failure,
@@ -394,6 +394,12 @@ impl ResolverBuilder {
         };
         self.options.build(kind)
     }
+}
+
+fn parse_proxy_setting(value: Option<&str>) -> Option<Result<Proxy>> {
+    value
+        .filter(|value| !value.trim().is_empty())
+        .map(Proxy::parse)
 }
 
 fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
@@ -421,15 +427,20 @@ fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
     };
     let mut table = Table::default();
     for (key, name) in [
-        ("http", "HTTP_PROXY"),
-        ("https", "HTTPS_PROXY"),
-        ("all", "ALL_PROXY"),
+        (ProxyVariable::Http, "HTTP_PROXY"),
+        (ProxyVariable::Https, "HTTPS_PROXY"),
+        (ProxyVariable::All, "ALL_PROXY"),
     ] {
-        if let Some(value) = get(name)
-            && value.to_str().is_none_or(|v| !v.trim().is_empty())
-        {
-            let proxy = value.to_str().and_then(|v| Proxy::parse(v).ok());
-            table.proxies.insert(key, proxy);
+        if let Some(value) = get(name) {
+            match parse_proxy_setting(value.to_str()) {
+                Some(proxy) => {
+                    table.proxies.insert(key, proxy.ok());
+                }
+                None if value.to_str().is_none() => {
+                    table.proxies.insert(key, None);
+                }
+                None => {}
+            }
         }
     }
     let list = get("NO_PROXY").map(|v| v.to_string_lossy());
@@ -538,18 +549,19 @@ mod tests {
             assert_eq!(env(vars, url), expected, "{vars:?} {url}");
         }
         let windows = [("Http_Proxy".into(), "p:1".into())];
-        assert!(environment(&windows, true).proxies["http"].is_some());
+        assert!(environment(&windows, true).proxies[&ProxyVariable::Http].is_some());
         assert!(environment(&windows, false).proxies.is_empty());
     }
     #[test]
     fn explicit_config() {
         let config = ProxyConfig {
             https: "http://u:p@p:1".into(),
-            no_proxy: "in.x".into(),
+            no_proxy: "in.x,10.0.0.0/33".into(),
             ..Default::default()
         };
         assert!(!format!("{config:?}").contains('@'));
         let r = Resolver::explicit(&config).unwrap();
+        assert_eq!(r.skipped_bypass_entries(), ["10.0.0.0/33"]);
         let go = |r: &Resolver, u| show(r.lookup(&Target::parse(u).unwrap()));
         assert_eq!(go(&r, "https://a.x/"), "http://p:1");
         assert_eq!(go(&r, "https://b.in.x/"), "direct");
@@ -566,7 +578,7 @@ mod tests {
     #[test]
     fn system_settings_come_after_the_environment() {
         let mut s = SystemSettings::new(Origin::Application);
-        s.set("https", "sys:1", Scheme::Http);
+        s.set_at("https", "sys", "1", Scheme::Http);
         let build = |vars: &[(&str, &str)]| {
             Resolver::builder()
                 .environment(vars.iter().copied())
@@ -579,7 +591,8 @@ mod tests {
         let routes = build(&[]).lookup(&target).unwrap();
         assert!(matches!(&routes[0], Route::Proxy(p) if p.has_credentials()));
         // NO_PROXY covers the system's proxies too.
-        let r = build(&[("NO_PROXY", "a.x")]);
+        let r = build(&[("NO_PROXY", "a.x,10.0.0.0/33")]);
+        assert_eq!(r.skipped_bypass_entries(), ["10.0.0.0/33"]);
         assert_eq!(show(r.lookup(&target)), "direct");
         // Any proxy variable makes the environment decide alone.
         let r = build(&[("HTTP_PROXY", "p:1")]);

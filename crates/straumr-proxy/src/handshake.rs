@@ -190,10 +190,15 @@ impl Handshake {
                         .find(|s| self.buf.ends_with(s))
                         .map_or(0, |s| s.len())
                 }
-                State::Body(left) => left.min(4096),
+                State::Body(left) => left.min(HANDSHAKE_READ_SIZE),
                 State::Chunked => self.chunks.as_ref().map_or(1, |chunks| {
                     // Outside payload, read bytewise to stop exactly at the end.
-                    usize::try_from(chunks.remaining_chunk_data().clamp(1, 4096)).unwrap_or(1)
+                    usize::try_from(
+                        chunks
+                            .remaining_chunk_data()
+                            .clamp(1, HANDSHAKE_READ_SIZE as u64),
+                    )
+                    .unwrap_or(1)
                 }),
                 State::Method | State::Login => 2 - n,
                 State::Socks4 => 8 - n,
@@ -395,7 +400,9 @@ impl Handshake {
         } else if self.disclosed {
             return Err(Error::AuthenticationRejected);
         } else if let Some(basic) = self.proxy.basic_authorization()?
-            && fields.offers("basic").is_some()
+            && fields
+                .all("proxy-authenticate")
+                .any(crate::digest::offers_basic)
         {
             basic.as_bytes().to_vec()
         } else {
@@ -444,7 +451,11 @@ impl Handshake {
             Some(_) if self.renewed => return Err(Error::AuthenticationRejected),
             Some(_) => self.renewed = true,
             // Basic went first, to a proxy that takes Basic.
-            None if self.disclosed && fields.offers("basic").is_some() => {
+            None if self.disclosed
+                && fields
+                    .all("proxy-authenticate")
+                    .any(crate::digest::offers_basic) =>
+            {
                 return Err(Error::AuthenticationRejected);
             }
             None => {}
@@ -716,15 +727,20 @@ pub enum Progress {
     Reconnect,
 }
 
+pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
+
+pub(crate) fn handshake_io_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+        _ => Error::Io(error),
+    }
+}
+
 /// Run a handshake over a stream the caller owns. On `Open` the stream is the
 /// tunnel and nothing of it has been read. Time limits are the stream's.
 pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<Progress> {
     let retry = |e: &io::Error| e.kind() == io::ErrorKind::Interrupted;
-    let failed = |e: io::Error| match e.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
-        _ => Error::Io(e),
-    };
-    let mut buf = [0; 4096];
+    let mut buf = [0; HANDSHAKE_READ_SIZE];
     let mut flushed = true;
     loop {
         match handshake.step() {
@@ -737,18 +753,18 @@ pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<
                     flushed = false;
                 }
                 Err(e) if retry(&e) => {}
-                Err(e) => return Err(failed(e)),
+                Err(e) => return Err(handshake_io_error(e)),
             },
             Step::Receive(max) => {
                 if !std::mem::replace(&mut flushed, true) {
-                    io.flush().map_err(failed)?;
+                    io.flush().map_err(handshake_io_error)?;
                 }
                 let max = max.min(buf.len());
                 match io.read(&mut buf[..max]) {
                     Ok(0) => return Err(handshake.eof()),
                     Ok(n) => handshake.received(&buf[..n])?,
                     Err(e) if retry(&e) => {}
-                    Err(e) => return Err(failed(e)),
+                    Err(e) => return Err(handshake_io_error(e)),
                 }
             }
         }

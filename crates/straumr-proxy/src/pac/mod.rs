@@ -79,7 +79,7 @@ fn parse_entry(entry: &str) -> Option<Route> {
 }
 
 /// A place to get a script from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
     Detect,
     Location(String),

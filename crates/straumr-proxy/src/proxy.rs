@@ -59,17 +59,23 @@ impl Scheme {
 }
 
 /// A user name and password as raw bytes. Debug shows neither.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Credentials {
     pub(crate) user: Vec<u8>,
-    pub(crate) password: Vec<u8>,
+    pub(crate) password: straumr_tls::Zeroizing<Vec<u8>>,
 }
+impl PartialEq for Credentials {
+    fn eq(&self, other: &Self) -> bool {
+        self.user == other.user && *self.password == *other.password
+    }
+}
+impl Eq for Credentials {}
 impl Credentials {
     /// A Windows account is written `DOMAIN\user` or `user@REALM`.
     pub fn new(user: impl Into<Vec<u8>>, password: impl Into<Vec<u8>>) -> Self {
         Self {
             user: user.into(),
-            password: password.into(),
+            password: straumr_tls::Zeroizing::new(password.into()),
         }
     }
 }
@@ -176,14 +182,22 @@ impl Proxy {
             return Ok(None);
         };
         // RFC 7617 cannot express these, so the proxy would read another login.
-        if c.user.contains(&b':') || c.user.iter().chain(&c.password).any(u8::is_ascii_control) {
+        if c.user.contains(&b':')
+            || c.user
+                .iter()
+                .chain(c.password.iter())
+                .any(u8::is_ascii_control)
+        {
             return Err(Error::Invalid("Basic credentials"));
         }
-        let mut pair = c.user.clone();
+        let mut pair =
+            straumr_tls::Zeroizing::new(Vec::with_capacity(c.user.len() + 1 + c.password.len()));
+        pair.extend_from_slice(&c.user);
         pair.push(b':');
         pair.extend_from_slice(&c.password);
-        let mut value = http::HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(pair)))
-            .map_err(|_| Error::Invalid("Basic credentials"))?;
+        let mut value =
+            http::HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(pair.as_slice())))
+                .map_err(|_| Error::Invalid("Basic credentials"))?;
         value.set_sensitive(true);
         Ok(Some(value))
     }
@@ -266,13 +280,27 @@ impl Target {
     pub(crate) fn ip(&self) -> Option<IpAddr> {
         ip(&self.host)
     }
+    pub(crate) fn slot(&self) -> crate::ProxyVariable {
+        match self.scheme() {
+            "http" | "ws" => crate::ProxyVariable::Http,
+            "https" | "wss" => crate::ProxyVariable::Https,
+            _ => crate::ProxyVariable::All,
+        }
+    }
+
     /// What a PAC script may see. Never userinfo, a query or a fragment, and
     /// only the origin of a secure URL.
-    #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
+    #[cfg(any(
+        test,
+        windows,
+        target_os = "macos",
+        feature = "pac",
+        straumr_check_macos
+    ))]
     pub(crate) fn pac_url(&self) -> String {
-        let (path, default) = match self.scheme.as_str() {
-            "http" | "ws" => (self.path.as_str(), 80),
-            "https" | "wss" => ("/", 443),
+        let (path, default) = match self.slot() {
+            crate::ProxyVariable::Http => (self.path.as_str(), 80),
+            crate::ProxyVariable::Https => ("/", 443),
             _ => ("/", 0),
         };
         if self.port == default {

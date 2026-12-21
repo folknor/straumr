@@ -16,6 +16,7 @@ server = ["dep:straumr-server"]
 http-core = ["dep:straumr-http-core"]
 http = ["dep:straumr-http", "straumr-http/high-level-client", "straumr-http-core?/client"]
 ws = ["dep:straumr-ws"]
+# Keep the HTTP connector available to existing umbrella proxy consumers.
 proxy = ["dep:straumr-proxy", "straumr-proxy/http-connector"]
 sftp = ["dep:straumr-sftp"]
 tokio = ["straumr-tls?/tokio", "straumr-server?/tokio", "straumr-http?/tokio", "straumr-ws?/tokio", "straumr-proxy?/tokio", "straumr-sftp?/tokio"]

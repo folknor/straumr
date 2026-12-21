@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -25,6 +25,9 @@ use std::{
 const PRELUDE: &str = include_str!("prelude.js");
 const MAX_SCRIPT: usize = 1 << 20;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
+// A timed-out lookup retains its permit until the system resolver returns.
+static DNS_LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(16);
+static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(64);
 
 struct Question {
     url: String,
@@ -106,12 +109,18 @@ impl PacScript {
 }
 
 fn start(text: Arc<str>, timeout: Duration) -> Result<Sender<Question>> {
+    let slot = SCRIPT_WORKERS
+        .try_acquire()
+        .ok_or(Error::Pac("script worker capacity exhausted"))?;
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready) = mpsc::channel();
     thread::Builder::new()
         .name("straumr-pac".into())
         .stack_size(16 << 20)
-        .spawn(move || work(&text, timeout, &ready_tx, &rx))
+        .spawn(move || {
+            let _slot = slot;
+            work(&text, timeout, &ready_tx, &rx);
+        })
         .map_err(Error::Io)?;
     ready
         .recv_timeout(timeout)
@@ -428,13 +437,17 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
         b.lookups = b.lookups.checked_sub(1)?;
         Some(())
     })?;
-    Ok(NAMES.with_borrow_mut(|names| {
+    NAMES.with_borrow_mut(|names| {
         if names.len() >= 256 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        let slot = DNS_LOOKUPS
+            .try_acquire()
+            .ok_or_else(|| JsError::from_opaque(JsValue::undefined()))?;
         let (tx, rx) = mpsc::channel();
         let name = host.to_string();
         let spawned = thread::Builder::new().spawn(move || {
+            let _slot = slot;
             let list = (name.as_str(), 0)
                 .to_socket_addrs()
                 .map_or_else(|_| Vec::new(), |l| l.map(|a| a.ip()).collect());
@@ -445,8 +458,8 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
             .and_then(|_| rx.recv_timeout(DNS_TIMEOUT).ok())
             .unwrap_or_default();
         names.insert(host.into(), (Instant::now(), list.clone()));
-        list
-    }))
+        Ok(list)
+    })
 }
 /// The source address of the default route. Connecting a UDP socket only
 /// asks the routing table and sends nothing.
@@ -466,37 +479,59 @@ enum Loaded {
     Unreachable,
     Failed(&'static str),
 }
+type CachedScript = Arc<OnceLock<(Instant, Loaded)>>;
+const MAX_CACHED_SCRIPTS: usize = 8;
+
 #[derive(Default)]
-pub(super) struct Cache(Mutex<HashMap<String, (Instant, Loaded)>>);
+pub(super) struct Cache(Mutex<HashMap<Source, CachedScript>>);
 impl Cache {
     pub fn evaluate(&self, source: &Source, target: &Target, timeout: Duration) -> Result<Pac> {
-        let key = match source {
-            Source::Detect => "",
-            Source::Location(s) | Source::Text(s) => s,
-        };
-        let script = {
+        if matches!(source, Source::Text(text) if text.len() > MAX_SCRIPT) {
+            return Err(Error::Pac("the script is too long"));
+        }
+        let entry = {
             let mut cache = self
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.retain(|_, (at, loaded)| {
-                at.elapsed().as_secs()
-                    < match loaded {
-                        Loaded::Script(_) => 300,
-                        _ => 30,
-                    }
+            cache.retain(|_, entry| {
+                entry.get().is_none_or(|(at, loaded)| {
+                    at.elapsed().as_secs()
+                        < match loaded {
+                            Loaded::Script(_) => 300,
+                            _ => 30,
+                        }
+                })
             });
-            if !cache.contains_key(key) {
-                let loaded = load_source(source, timeout);
-                cache.insert(key.into(), (Instant::now(), loaded));
-            }
-            match &cache[key].1 {
-                Loaded::Script(script) => std::sync::Arc::<_>::clone(script),
-                Loaded::Unreachable => return Ok(Pac::Unreachable),
-                Loaded::Failed(why) => return Err(Error::Pac(why)),
+            if let Some(entry) = cache.get(source) {
+                Arc::clone(entry)
+            } else {
+                if cache.len() >= MAX_CACHED_SCRIPTS {
+                    let oldest = cache
+                        .iter()
+                        .filter(|(_, entry)| Arc::strong_count(entry) == 1)
+                        .filter_map(|(key, entry)| entry.get().map(|(at, _)| (at, key)))
+                        .min_by_key(|(at, _)| *at)
+                        .map(|(_, key)| key.clone())
+                        .ok_or(Error::Pac("script cache capacity exhausted"))?;
+                    cache.remove(&oldest);
+                }
+                let entry = CachedScript::default();
+                cache.insert(source.clone(), Arc::clone(&entry));
+                entry
             }
         };
-        parse_pac_result(&script.find_proxy(target)?).map(Pac::Routes)
+        let (_, loaded) = entry.get_or_init(|| {
+            let loaded = load_source(source, timeout);
+            (Instant::now(), loaded)
+        });
+        match loaded {
+            Loaded::Script(script) => {
+                parse_pac_result(&script.find_proxy(target)?).map(Pac::Routes)
+            }
+            Loaded::Unreachable => Ok(Pac::Unreachable),
+            Loaded::Failed(why) => Err(Error::Pac(why)),
+        }
     }
 }
 fn load_source(source: &Source, timeout: Duration) -> Loaded {
@@ -571,6 +606,9 @@ fn fetch(location: &str, timeout: Duration) -> std::result::Result<Option<Vec<u8
     let request = Request::get(location).map_err(|_| "script location")?;
     let response = match client.send(request) {
         Ok(response) => response,
+        Err(straumr_http::Error::RedirectAfterDispatch) => {
+            return Err("the script redirect could not be followed");
+        }
         Err(_)
             if *unreachable
                 .lock()
@@ -597,6 +635,26 @@ mod tests {
         let text = format!("function FindProxyForURL(url, host) {{ {body} }}");
         PacScript::new(&text, Duration::from_secs(5))?.find_proxy(&Target::parse(url)?)
     }
+    #[test]
+    fn script_cache_distinguishes_sources_and_bounds_entries() {
+        let cache = Cache::default();
+        let target = Target::parse("https://example.test/").unwrap();
+        let timeout = Duration::from_secs(1);
+        for i in 0..2 * MAX_CACHED_SCRIPTS {
+            let location = Source::Location(format!("invalid URL {i}"));
+            assert!(matches!(
+                cache.evaluate(&location, &target, timeout),
+                Err(Error::Pac("script location"))
+            ));
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), MAX_CACHED_SCRIPTS);
+        let text = Source::Text(format!("invalid URL {}", 2 * MAX_CACHED_SCRIPTS - 1));
+        assert!(matches!(
+            cache.evaluate(&text, &target, timeout),
+            Err(Error::Pac("the script does not load"))
+        ));
+    }
+
     #[test]
     fn functions() {
         for (expression, expected) in [

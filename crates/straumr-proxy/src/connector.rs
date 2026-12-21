@@ -2,6 +2,7 @@
 use crate::{
     Error, Handshake, Limits, LoginProvider, Proxy, Resolver, Result, Route, Step, Target,
     TlsPolicy,
+    handshake::{HANDSHAKE_READ_SIZE, handshake_io_error},
     logins::{Logins, Permit},
     proxy::bare,
     socket::{Driver, Socket, dial, resolve},
@@ -20,6 +21,8 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+
+const MAX_DOWN_PROXIES: usize = 1024;
 
 type Observer = dyn Fn(&Target, &Error) + Send + Sync;
 #[derive(Default)]
@@ -44,10 +47,6 @@ pub struct ProxyConnector {
     keepalive: Option<Duration>,
     limits: Limits,
     proxy_tls: TlsPolicy,
-    #[cfg_attr(
-        not(feature = "http-connector"),
-        expect(dead_code, reason = "Only the HTTP integration consumes this state")
-    )]
     pub(crate) origin_tls: TlsPolicy,
     provider: Option<Arc<dyn LoginProvider>>,
     observer: Option<Arc<Observer>>,
@@ -348,6 +347,7 @@ impl ProxyConnector {
                             };
                             seen.contacted.store(true, Relaxed);
                             let io = self.reach(proxy, reactor, keepalive, &seen).await?;
+                            seen.proxy_ready.store(true, Relaxed);
                             Ok((
                                 io,
                                 Some(Forward {
@@ -384,7 +384,7 @@ impl ProxyConnector {
                         && !seen.proxy_ready.load(Relaxed)
                         && (plan.full_budget || !matches!(e, Error::Timeout))
                     {
-                        self.down().insert(proxy.to_string(), self.clock.now());
+                        self.mark_down(proxy);
                         straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
                     }
                     if !silent || seen.answered.load(Relaxed) {
@@ -416,6 +416,21 @@ impl ProxyConnector {
         down.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(300));
         down
     }
+    fn mark_down(&self, proxy: &Proxy) {
+        let key = proxy.to_string();
+        let mut down = self.down();
+        if down.len() >= MAX_DOWN_PROXIES
+            && !down.contains_key(&key)
+            && let Some(oldest) = down
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(key, _)| key.clone())
+        {
+            down.remove(&oldest);
+        }
+        down.insert(key, self.clock.now());
+    }
+
     /// Proxies that are down go last, but never behind a direct route: a
     /// failure must not send later traffic around the proxies.
     fn order(&self, mut routes: Vec<Route>) -> Vec<Route> {
@@ -544,41 +559,42 @@ async fn negotiate(
     seen: &AttemptProgress,
     permit: &mut Option<Permit>,
 ) -> Result<bool> {
-    let mut buf = [0; 4096];
+    let mut buf = [0; HANDSHAKE_READ_SIZE];
     let mut flushed = true;
     loop {
-        // Copied out, since a login in progress cannot be shared across an
-        // await in a future that moves between threads.
-        let (bytes, max) = match handshake.step() {
+        let max = match handshake.step() {
             Step::Open => return Ok(true),
             Step::Reconnect => return Ok(false),
-            Step::Send(bytes) => (bytes.to_vec(), 0),
-            Step::Receive(max) => (Vec::new(), max.min(buf.len())),
-        };
-        if max == 0 {
-            let mut secret = permit.as_mut().filter(|_| handshake.holds_secret());
-            let write = std::future::poll_fn(|cx| {
-                // Asked each time, since the socket can take a while to have
-                // room and the password can be refused elsewhere meanwhile.
-                if let Some(permit) = &mut secret {
-                    if let Err(e) = permit.check() {
-                        return Poll::Ready(Err(e));
+            Step::Send(bytes) => {
+                // Release the borrow before using the handshake across IO.
+                let bytes = bytes.to_vec();
+                let mut secret = permit.as_mut().filter(|_| handshake.holds_secret());
+                let write = std::future::poll_fn(|cx| {
+                    // Asked each time, since the socket can take a while to have
+                    // room and the password can be refused elsewhere meanwhile.
+                    if let Some(permit) = &mut secret {
+                        if let Err(e) = permit.check() {
+                            return Poll::Ready(Err(e));
+                        }
+                        permit.pending = true;
                     }
-                    permit.pending = true;
+                    Pin::new(&mut *io)
+                        .poll_write(cx, &bytes)
+                        .map_err(handshake_io_error)
+                });
+                match write.await? {
+                    0 => return Err(handshake.eof()),
+                    n => handshake.sent(n),
                 }
-                Pin::new(&mut *io).poll_write(cx, &bytes).map_err(Error::Io)
-            });
-            match write.await? {
-                0 => return Err(handshake.eof()),
-                n => handshake.sent(n),
+                flushed = false;
+                continue;
             }
-            flushed = false;
-            continue;
-        }
+            Step::Receive(max) => max.min(buf.len()),
+        };
         if !std::mem::replace(&mut flushed, true) {
-            io.flush().await.map_err(Error::Io)?;
+            io.flush().await.map_err(handshake_io_error)?;
         }
-        let n = io.read(&mut buf[..max]).await.map_err(Error::Io)?;
+        let n = io.read(&mut buf[..max]).await.map_err(handshake_io_error)?;
         if n == 0 {
             return Err(handshake.eof());
         }

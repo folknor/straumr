@@ -16,6 +16,9 @@ pub(crate) mod winhttp;
 #[cfg(any(windows, test))]
 mod wininet;
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use posix::{DesktopEnvironment, read as read_posix};
+
 /// Where settings were read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -97,7 +100,9 @@ impl SystemSettings {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            posix::read(timeout)
+            let vars =
+                posix::DesktopEnvironment::from_vars(&std::env::vars_os().collect::<Vec<_>>());
+            posix::read(timeout, &vars)
         }
         #[cfg(not(any(windows, unix)))]
         {
@@ -121,20 +126,20 @@ impl SystemSettings {
         if self.bypass.matches(target) {
             return Ok(vec![Route::Direct]);
         }
-        let own = match target.scheme() {
-            "http" | "ws" => &self.http,
-            "https" | "wss" => &self.https,
+        let own = match target.slot() {
+            crate::ProxyVariable::Http => &self.http,
+            crate::ProxyVariable::Https => &self.https,
             _ => &None,
         };
         match own.as_ref().or(self.socks.as_ref()) {
             Some(proxy) => Ok(vec![Route::Proxy(proxy.clone())]),
-            None if self.unreadable => Err(crate::Error::Invalid("system proxy settings")),
+            None if self.unreadable => Err(crate::Error::InvalidSystemSettings(self.origin)),
             None => Ok(vec![Route::Direct]),
         }
     }
     /// Store a proxy setting under its scheme. An empty one is not set.
     #[cfg(any(unix, windows, test))]
-    pub(crate) fn set(&mut self, key: &str, value: &str, default: Scheme) {
+    fn set(&mut self, key: &str, value: &str, default: Scheme) {
         let value = value.trim();
         if value.is_empty() {
             return;
@@ -165,9 +170,13 @@ impl SystemSettings {
         if host.is_empty() {
             return;
         }
-        let bracket = host.parse::<std::net::Ipv6Addr>().is_ok();
-        let host = if bracket {
-            format!("[{host}]")
+        let (prefix, address) = host
+            .split_once("://")
+            .map_or(("", host), |(scheme, address)| {
+                (&host[..scheme.len() + 3], address)
+            });
+        let host = if address.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("{prefix}[{address}]")
         } else {
             host.into()
         };

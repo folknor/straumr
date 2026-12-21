@@ -34,9 +34,13 @@ fn t68char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"-._~+/".contains(&b)
 }
 
+pub(crate) fn offers_basic(value: &[u8]) -> bool {
+    parse(value).is_some_and(|challenges| challenges.iter().any(|c| c.scheme == "basic"))
+}
+
 /// Every challenge in one field value, RFC 9110 section 11.6.1. None when
 /// the value does not follow the grammar.
-pub(crate) fn parse(value: &[u8]) -> Option<Vec<Challenge>> {
+fn parse(value: &[u8]) -> Option<Vec<Challenge>> {
     let mut at = 0;
     let ows = |at: &mut usize| {
         while value.get(*at).is_some_and(|b| matches!(b, b' ' | b'\t')) {
@@ -189,7 +193,6 @@ impl Hash {
 }
 
 /// One nonce of one proxy.
-#[derive(Debug)]
 pub(crate) struct Session {
     realm: String,
     nonce: String,
@@ -201,6 +204,11 @@ pub(crate) struct Session {
     /// A request answered with it was let through, so the password is right
     /// and a later 407 only means the nonce has gone.
     proven: AtomicBool,
+}
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
 }
 impl Session {
     /// The best Digest challenge this supports, with whether it says the

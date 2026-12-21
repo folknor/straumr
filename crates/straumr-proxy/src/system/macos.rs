@@ -75,7 +75,7 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn read(timeout: std::time::Duration) -> crate::Result<Option<SystemSettings>> {
-    let dump = super::process::run("scutil", &["--proxy"], timeout)?.ok_or(
+    let dump = super::process::run("/usr/sbin/scutil", &["--proxy"], timeout)?.ok_or(
         crate::Error::SettingsProgram {
             program: "scutil",
             cause: crate::SettingsProgramFailure::Unavailable,

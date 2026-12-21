@@ -65,12 +65,16 @@ impl Client {
                     Some(i) => (&c.user[..i], &c.user[i + 1..]),
                     None => (&b""[..], &c.user[..]),
                 };
-                Ok::<_, Error>([units(user)?, units(domain)?, units(&c.password)?])
+                Ok::<_, Error>((
+                    units(user)?,
+                    units(domain)?,
+                    straumr_tls::Zeroizing::new(units(&c.password)?),
+                ))
             })
             .transpose()?;
         let identity = parts
             .as_mut()
-            .map(|[user, domain, password]| SEC_WINNT_AUTH_IDENTITY_W {
+            .map(|(user, domain, password)| SEC_WINNT_AUTH_IDENTITY_W {
                 User: user.as_mut_ptr(),
                 UserLength: user.len() as u32,
                 Domain: domain.as_mut_ptr(),
