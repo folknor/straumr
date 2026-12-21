@@ -80,6 +80,21 @@ fn test_client_close_from_server_echoed_masked() {
 }
 
 #[test]
+fn buffered_peer_close_survives_eof_until_echo_drains() {
+    let mut client = Connection::client_with_seed([4; 32]);
+    let wire = server_frame(0x8, true, &close_payload(1000, ""));
+    assert_eq!(client.feed(&wire), wire.len());
+    client.feed_eof();
+
+    assert!(matches!(client.poll(), Ok(Event::Close(Some(_)))));
+    assert_eq!(client.state(), State::Closed);
+    assert!(!client.should_close_transport());
+    client.advance_output(usize::MAX);
+    assert!(client.should_close_transport());
+    assert_eq!(client.next_deadline(), None);
+}
+
+#[test]
 fn test_close_client_initiated_completes() {
     let mut client = Connection::client_with_seed([5; 32]);
     let mut server = Connection::server();

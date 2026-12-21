@@ -185,7 +185,6 @@ struct Reader {
     input: Vec<u8>,
     pos: usize,
     filled: usize,
-    eof: bool,
     frame: Option<Streaming>,
     message: Option<MessageKind>,
     msg: Vec<u8>,
@@ -197,7 +196,6 @@ struct Reader {
     carry: [u8; 4],
     carry_len: u8,
     delivered: bool,
-    received_close: bool,
     /// Input arrived since the last `on_time`.
     arrived: bool,
     lent: Option<Lent>,
@@ -425,10 +423,106 @@ fn incomplete_tail(bytes: &[u8]) -> usize {
     0
 }
 
-/// Output side: the queue, masking, and the close flags.
+enum Endpoint {
+    Server,
+    Client(Masks),
+}
+
+enum Masks {
+    Ready(MaskGen),
+    Unavailable,
+}
+
+impl Endpoint {
+    const fn role(&self) -> Role {
+        match self {
+            Self::Server => Role::Server,
+            Self::Client(_) => Role::Client,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InputEnd {
+    Reading,
+    Eof,
+}
+
+#[derive(Clone, Copy)]
+enum TransportEnd {
+    Draining(InputEnd),
+    TimedOut,
+}
+
+#[derive(Clone, Copy)]
+enum ClosedBy {
+    PeerClose,
+    Failed,
+    Wiped,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    // EOF is recorded before polling because complete buffered frames still
+    // take precedence over an unexpected EOF.
+    Open(InputEnd),
+    Closing(InputEnd),
+    Closed {
+        by: ClosedBy,
+        transport: TransportEnd,
+    },
+}
+
+impl Phase {
+    fn state(self) -> State {
+        match self {
+            Self::Open(_) => State::Open,
+            Self::Closing(_) => State::Closing,
+            Self::Closed { .. } => State::Closed,
+        }
+    }
+
+    fn eof(self) -> bool {
+        matches!(
+            self,
+            Self::Open(InputEnd::Eof)
+                | Self::Closing(InputEnd::Eof)
+                | Self::Closed {
+                    transport: TransportEnd::Draining(InputEnd::Eof),
+                    ..
+                }
+        )
+    }
+
+    fn feed_eof(&mut self) {
+        *self = match *self {
+            Self::Open(_) => Self::Open(InputEnd::Eof),
+            Self::Closing(_) => Self::Closing(InputEnd::Eof),
+            Self::Closed {
+                by,
+                transport: TransportEnd::Draining(_),
+            } => Self::Closed {
+                by,
+                transport: TransportEnd::Draining(InputEnd::Eof),
+            },
+            closed => closed,
+        };
+    }
+
+    fn close(&mut self, by: ClosedBy) {
+        let transport = match *self {
+            Self::Open(input) | Self::Closing(input) => TransportEnd::Draining(input),
+            Self::Closed { transport, .. } => transport,
+        };
+        *self = Self::Closed { by, transport };
+    }
+}
+
+/// Output side and connection phase, shared with a split sender so it can
+/// queue a Close while the reader lends an event.
 struct Writer {
-    role: Role,
-    masks: Option<MaskGen>,
+    endpoint: Endpoint,
+    phase: Phase,
     out: Vec<u8>,
     out_pos: usize,
     /// Where the last automatic Pong starts in `out`, while it is the last
@@ -438,12 +532,8 @@ struct Writer {
     /// automatic (Pongs, keepalive Pings).
     data_end: usize,
     sending: Option<MessageKind>,
-    sent_close: bool,
-    failed: bool,
     /// The pending-output budget, copied from the limits.
     max_output: u64,
-    /// The close timeout fired: the transport may close now.
-    timed_out: bool,
     bytes_out: u64,
     messages_out: u64,
 }
@@ -454,6 +544,11 @@ impl Writer {
         self.out.len() - self.out_pos
     }
 
+    fn waiting_to_drain(&self, input: InputEnd) -> bool {
+        self.pending() > 0
+            || (self.endpoint.role() == Role::Client && matches!(input, InputEnd::Reading))
+    }
+
     /// Unwritten bytes of automatic frames behind the caller's last one, in
     /// the first `len` bytes of `out`.
     fn automatic(&self, len: usize) -> usize {
@@ -462,7 +557,11 @@ impl Writer {
 
     /// The encoded size of `len` payload bytes in one frame from this end.
     fn frame_size(&self, len: usize) -> usize {
-        let mask = if self.masks.is_some() { 4 } else { 0 };
+        let mask = if matches!(self.endpoint, Endpoint::Client(_)) {
+            4
+        } else {
+            0
+        };
         let ext = if len < 126 {
             0
         } else if len <= 0xFFFF {
@@ -613,11 +712,15 @@ impl Writer {
         if reason.len() > 123 {
             return Err(WsError::Refused(CallRefusal::ReasonTooLong));
         }
-        self.queue_close(code, reason)
+        self.queue_close(code, reason)?;
+        if let Phase::Open(input) = self.phase {
+            self.phase = Phase::Closing(input);
+        }
+        Ok(())
     }
 
     fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
-        if self.role == Role::Client {
+        if self.endpoint.role() == Role::Client {
             return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
         }
         self.check_can_send()?;
@@ -641,10 +744,10 @@ impl Writer {
         self.out_pos = 0;
         self.data_end = 0;
         self.pong_at = None;
-        if let Some(masks) = self.masks.as_mut() {
+        if let Endpoint::Client(Masks::Ready(masks)) = &mut self.endpoint {
             masks.wipe();
         }
-        self.failed = true;
+        self.phase.close(ClosedBy::Wiped);
     }
 
     fn frame(&mut self, opcode: Opcode, fin: bool, payload: &[u8]) -> Result<(), WsError> {
@@ -661,10 +764,12 @@ impl Writer {
     fn raw_frame(&mut self, opcode: Opcode, fin: bool, payload: &[u8]) -> Result<(), WsError> {
         // A client without a key source never sends: an unmasked client
         // frame is a protocol error, and a predictable key defeats masking.
-        let key = match (&mut self.masks, self.role) {
-            (Some(m), _) => Some(m.next_key().ok_or(WsError::RandomUnavailable)?),
-            (None, Role::Client) => return Err(WsError::RandomUnavailable),
-            (None, Role::Server) => None,
+        let key = match &mut self.endpoint {
+            Endpoint::Client(Masks::Ready(m)) => {
+                Some(m.next_key().ok_or(WsError::RandomUnavailable)?)
+            }
+            Endpoint::Client(Masks::Unavailable) => return Err(WsError::RandomUnavailable),
+            Endpoint::Server => None,
         };
         let len = payload.len();
         let mut header = [0u8; crate::frame::MAX_HEADER_LEN];
@@ -763,7 +868,6 @@ impl Writer {
             None => 0,
         };
         self.frame(Opcode::Close, true, &payload[..len])?;
-        self.sent_close = true;
         Ok(())
     }
 
@@ -774,7 +878,7 @@ impl Writer {
         // the failure being reported.
         if let Some(code) = e.close_code()
             && code != CloseCode::ABNORMAL
-            && !self.sent_close
+            && matches!(self.phase, Phase::Open(_))
             && self.queue_close(Some(code), "").is_err()
         {
             self.out.clear();
@@ -782,21 +886,23 @@ impl Writer {
             self.data_end = 0;
             self.pong_at = None;
         }
-        self.failed = true;
+        self.phase.close(ClosedBy::Failed);
         e
     }
 
     fn check_can_send(&self) -> Result<(), WsError> {
-        if self.role == Role::Client && self.masks.is_none() {
+        if matches!(self.endpoint, Endpoint::Client(Masks::Unavailable)) {
             return Err(WsError::RandomUnavailable);
         }
-        if self.failed {
-            return Err(WsError::Refused(CallRefusal::ConnectionFailed));
+        match self.phase {
+            Phase::Open(_) => Ok(()),
+            Phase::Closing(_)
+            | Phase::Closed {
+                by: ClosedBy::PeerClose,
+                ..
+            } => Err(WsError::Refused(CallRefusal::CloseAlreadySent)),
+            Phase::Closed { .. } => Err(WsError::Refused(CallRefusal::ConnectionFailed)),
         }
-        if self.sent_close {
-            return Err(WsError::Refused(CallRefusal::CloseAlreadySent));
-        }
-        Ok(())
     }
 }
 
@@ -851,7 +957,7 @@ pub struct Connection {
 impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connection")
-            .field("role", &self.writer.role)
+            .field("role", &self.writer.endpoint.role())
             .field("state", &self.state())
             .field("buffered_input", &(self.reader.filled - self.reader.pos))
             .field(
@@ -864,14 +970,13 @@ impl fmt::Debug for Connection {
 }
 
 impl Connection {
-    fn with_role(role: Role, masks: Option<MaskGen>) -> Self {
+    fn with_endpoint(endpoint: Endpoint) -> Self {
         Self {
             limits: Limits::new(),
             reader: Reader {
                 input: Vec::new(),
                 pos: 0,
                 filled: 0,
-                eof: false,
                 frame: None,
                 message: None,
                 msg: Vec::new(),
@@ -879,7 +984,6 @@ impl Connection {
                 carry: [0; 4],
                 carry_len: 0,
                 delivered: false,
-                received_close: false,
                 arrived: false,
                 lent: None,
                 bytes_in: 0,
@@ -890,17 +994,14 @@ impl Connection {
                 closes_in: 0,
             },
             writer: Writer {
-                role,
-                masks,
+                endpoint,
+                phase: Phase::Open(InputEnd::Reading),
                 out: Vec::new(),
                 out_pos: 0,
                 pong_at: None,
                 data_end: 0,
                 sending: None,
-                sent_close: false,
-                failed: false,
                 max_output: Limits::DEFAULT_MAX_OUTPUT,
-                timed_out: false,
                 bytes_out: 0,
                 messages_out: 0,
             },
@@ -918,7 +1019,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn server() -> Self {
-        Self::with_role(Role::Server, None)
+        Self::with_endpoint(Endpoint::Server)
     }
 
     /// A client connection whose masking batches come from the caller's
@@ -927,7 +1028,7 @@ impl Connection {
         fill: impl Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync + 'static,
     ) -> Result<Self, WsError> {
         let masks = MaskGen::from_source(Some(std::sync::Arc::new(fill)))?;
-        Ok(Self::with_role(Role::Client, Some(masks)))
+        Ok(Self::with_endpoint(Endpoint::Client(Masks::Ready(masks))))
     }
 
     /// The client end, with masking keys derived from a seed drawn from the
@@ -949,8 +1050,8 @@ impl Connection {
     #[must_use]
     pub fn client() -> Self {
         Self::try_client().unwrap_or_else(|_| {
-            let mut conn = Self::with_role(Role::Client, None);
-            conn.writer.failed = true;
+            let mut conn = Self::with_endpoint(Endpoint::Client(Masks::Unavailable));
+            conn.writer.phase.close(ClosedBy::Failed);
             conn
         })
     }
@@ -972,7 +1073,7 @@ impl Connection {
     /// ```
     pub fn try_client() -> Result<Self, WsError> {
         let masks = MaskGen::from_os().ok_or(WsError::RandomUnavailable)?;
-        Ok(Self::with_role(Role::Client, Some(masks)))
+        Ok(Self::with_endpoint(Endpoint::Client(Masks::Ready(masks))))
     }
 
     /// The client end, with masking keys derived from a 32-byte secret
@@ -992,7 +1093,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn client_with_seed(seed: [u8; 32]) -> Self {
-        Self::with_role(Role::Client, Some(MaskGen::new(seed)))
+        Self::with_endpoint(Endpoint::Client(Masks::Ready(MaskGen::new(seed))))
     }
 
     /// Replaces the limits.
@@ -1035,7 +1136,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn role(&self) -> Role {
-        self.writer.role
+        self.writer.endpoint.role()
     }
 
     /// The closing-handshake state.
@@ -1045,13 +1146,7 @@ impl Connection {
     /// See [`State`].
     #[must_use]
     pub fn state(&self) -> State {
-        if self.writer.failed || self.reader.received_close {
-            State::Closed
-        } else if self.writer.sent_close {
-            State::Closing
-        } else {
-            State::Open
-        }
+        self.writer.phase.state()
     }
 
     /// Whether the connection is [`State::Open`]: neither end has sent a
@@ -1087,7 +1182,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn can_send(&self) -> bool {
-        !self.writer.sent_close && !self.writer.failed && self.writer.sending.is_none()
+        matches!(self.writer.phase, Phase::Open(_)) && self.writer.sending.is_none()
     }
 
     /// Copies as much of `bytes` into the input buffer as fits (at most
@@ -1191,7 +1286,7 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn feed_all(&mut self, bytes: &[u8]) {
-        if self.writer.failed || self.reader.received_close {
+        if self.state() == State::Closed {
             return;
         }
         let taken = self.feed(bytes);
@@ -1245,7 +1340,7 @@ impl Connection {
     /// assert_eq!(conn.poll().unwrap_err(), straumr_ws::WsError::UnexpectedEof);
     /// ```
     pub fn feed_eof(&mut self) {
-        self.reader.eof = true;
+        self.writer.phase.feed_eof();
     }
 
     /// Advances the parser and reports the next message, control frame, or
@@ -1424,7 +1519,7 @@ fn poll_inner<'r>(
         reader.pos = 0;
         reader.filled = 0;
     }
-    if writer.failed || reader.received_close {
+    if writer.phase.state() == State::Closed {
         return Ok(Event::Closed);
     }
     {
@@ -1433,7 +1528,7 @@ fn poll_inner<'r>(
                 let avail = reader.filled - reader.pos;
                 if f.remaining > 0 && avail == 0 {
                     reader.frame = Some(f);
-                    if reader.eof {
+                    if writer.phase.eof() {
                         return Err(writer.fail(WsError::UnexpectedEof));
                     }
                     return Ok(Event::NeedInput);
@@ -1510,7 +1605,7 @@ fn poll_inner<'r>(
             let unread = reader.input.get(reader.pos..reader.filled).unwrap_or(&[]);
             let (header, header_len) = match FrameHeader::decode(unread) {
                 Ok(Some(h)) => h,
-                Ok(None) if reader.eof => return Err(writer.fail(WsError::UnexpectedEof)),
+                Ok(None) if writer.phase.eof() => return Err(writer.fail(WsError::UnexpectedEof)),
                 Ok(None) => return Ok(Event::NeedInput),
                 Err(e) => return Err(writer.fail(e)),
             };
@@ -1519,7 +1614,7 @@ fn poll_inner<'r>(
             if header.rsv != 0 {
                 return Err(writer.fail(WsError::ReservedBits));
             }
-            match (writer.role, header.mask) {
+            match (writer.endpoint.role(), header.mask) {
                 (Role::Server, None) => return Err(writer.fail(WsError::UnmaskedFrame)),
                 (Role::Client, Some(_)) => return Err(writer.fail(WsError::MaskedFrame)),
                 _ => {}
@@ -1534,7 +1629,7 @@ fn poll_inner<'r>(
                 let len = usize::try_from(header.payload_len)
                     .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
                 if available < len {
-                    if reader.eof {
+                    if writer.phase.eof() {
                         return Err(writer.fail(WsError::UnexpectedEof));
                     }
                     return Ok(Event::NeedInput);
@@ -1552,7 +1647,7 @@ fn poll_inner<'r>(
                 match header.opcode {
                     Opcode::Ping => {
                         reader.pings_in = reader.pings_in.saturating_add(1);
-                        if !writer.sent_close {
+                        if matches!(writer.phase, Phase::Open(_)) {
                             writer.queue_pong(payload);
                         }
                         return Ok(Event::Ping(payload));
@@ -1567,13 +1662,13 @@ fn poll_inner<'r>(
                             Ok(frame) => frame,
                             Err(e) => return Err(writer.fail(e)),
                         };
-                        reader.received_close = true;
-                        if !writer.sent_close {
+                        if matches!(writer.phase, Phase::Open(_)) {
                             let echo = writer.queue_close(frame.map(|f| f.code), "");
                             if let Err(e) = echo {
                                 return Err(writer.fail(e));
                             }
                         }
+                        writer.phase.close(ClosedBy::PeerClose);
                         return Ok(Event::Close(frame));
                     }
                 }
@@ -1907,21 +2002,30 @@ impl Connection {
         let writer = &mut self.writer;
         let now = now.max(clock.now);
         clock.now = now;
-        if writer.failed || reader.received_close {
+        if let Phase::Closed {
+            by,
+            transport: TransportEnd::Draining(input),
+        } = writer.phase
+        {
             // Closed, but the transport may still wait on a peer that is
             // not reading our output, or (a client) on the server's EOF:
             // the close timeout bounds that wait. A timer failure started
             // it already; any other starts it now.
-            let waiting = writer.pending() > 0 || (writer.role == Role::Client && !reader.eof);
-            if waiting && !writer.timed_out {
+            if writer.waiting_to_drain(input) {
                 clock
                     .close_sent
                     .get_or_insert_with(|| ClockMillis::new(now));
                 if due(clock.close_sent, clock.close).is_some_and(|d| d <= now) {
-                    writer.timed_out = true;
+                    writer.phase = Phase::Closed {
+                        by,
+                        transport: TransportEnd::TimedOut,
+                    };
                     straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
                 }
             }
+            return Ok(Tick::Nothing);
+        }
+        if matches!(writer.phase, Phase::Closed { .. }) {
             return Ok(Tick::Nothing);
         }
         if reader.arrived || clock.last_rx.is_none() {
@@ -1930,14 +2034,17 @@ impl Connection {
             clock.ping_sent = false;
         }
         let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
-        if writer.sent_close {
+        if matches!(writer.phase, Phase::Closing(_)) {
             clock
                 .close_sent
                 .get_or_insert_with(|| ClockMillis::new(now));
             if is_due(clock.close_sent, clock.close) {
-                writer.timed_out = true;
+                writer.phase = Phase::Closed {
+                    by: ClosedBy::Failed,
+                    transport: TransportEnd::TimedOut,
+                };
                 straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
-                return Err(writer.fail(WsError::CloseTimeout));
+                return Err(WsError::CloseTimeout);
             }
         }
         if is_due(clock.last_rx, clock.idle) {
@@ -1953,7 +2060,10 @@ impl Connection {
                 .get_or_insert_with(|| ClockMillis::new(now)); // the queued 1008
             return Err(writer.fail(WsError::MessageTimeout));
         }
-        if !clock.ping_sent && !writer.sent_close && is_due(clock.last_rx, clock.ping) {
+        if !clock.ping_sent
+            && matches!(writer.phase, Phase::Open(_))
+            && is_due(clock.last_rx, clock.ping)
+        {
             // Marked as sent even when the output is full, so the deadline
             // moves on instead of firing on every tick.
             clock.ping_sent = true;
@@ -1970,7 +2080,7 @@ impl Connection {
     /// application that was slow between two buffered events is not an idle
     /// peer.
     pub(crate) fn check_progress(&mut self, now: Millis) -> Result<(), WsError> {
-        if self.writer.failed || self.reader.received_close {
+        if self.state() == State::Closed {
             return Ok(());
         }
         let now = now.max(self.clock.now);
@@ -2005,22 +2115,22 @@ impl Connection {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Millis> {
         let c = &self.clock;
-        if self.writer.failed || self.reader.received_close {
-            let w = &self.writer;
-            let waiting = w.pending() > 0 || (w.role == Role::Client && !self.reader.eof);
-            if !waiting || w.timed_out {
-                return None;
-            }
-            let since = c.close_sent.map_or(c.now, ClockMillis::millis);
-            return c.close.deadline(since);
+        if let Phase::Closed { transport, .. } = self.writer.phase {
+            return match transport {
+                TransportEnd::Draining(input) if self.writer.waiting_to_drain(input) => {
+                    let since = c.close_sent.map_or(c.now, ClockMillis::millis);
+                    c.close.deadline(since)
+                }
+                _ => None,
+            };
         }
-        let ping = if !c.ping_sent && !self.writer.sent_close {
+        let ping = if !c.ping_sent && matches!(self.writer.phase, Phase::Open(_)) {
             due(c.last_rx, c.ping)
         } else {
             None
         };
         let idle = due(c.last_rx, c.idle);
-        let close = if self.writer.sent_close {
+        let close = if matches!(self.writer.phase, Phase::Closing(_)) {
             let since = c.close_sent.map_or(c.now, ClockMillis::millis);
             c.close.deadline(since)
         } else {
@@ -2075,17 +2185,21 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn should_close_transport(&self) -> bool {
-        // The peer stopped answering our Close: what is still queued will
-        // not be read.
-        if self.writer.timed_out {
-            return true;
-        }
-        if self.state() != State::Closed || self.writer.pending() > 0 {
-            return false;
-        }
-        match self.writer.role {
-            Role::Server => true,
-            Role::Client => self.reader.eof || self.writer.timed_out || self.writer.failed,
+        match self.writer.phase {
+            Phase::Closed {
+                transport: TransportEnd::TimedOut,
+                ..
+            } => true,
+            Phase::Closed {
+                by,
+                transport: TransportEnd::Draining(input),
+            } => {
+                self.writer.pending() == 0
+                    && (self.role() == Role::Server
+                        || matches!(input, InputEnd::Eof)
+                        || !matches!(by, ClosedBy::PeerClose))
+            }
+            _ => false,
         }
     }
 
@@ -2109,9 +2223,7 @@ impl Connection {
     /// stays, since refilling it costs a system call per send.
     #[cfg(feature = "tokio")]
     pub(crate) fn release_buffers(&mut self) {
-        let masks = self.writer.masks.take();
-        self.release_memory();
-        self.writer.masks = masks;
+        self.release_idle_buffers();
     }
 
     /// Frees every buffer that holds no pending bytes: the input buffer when
@@ -2133,6 +2245,13 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn release_memory(&mut self) {
+        self.release_idle_buffers();
+        if let Endpoint::Client(Masks::Ready(masks)) = &mut self.writer.endpoint {
+            masks.release();
+        }
+    }
+
+    fn release_idle_buffers(&mut self) {
         let r = &mut self.reader;
         if r.pos == r.filled {
             free_vec(&mut r.input);
@@ -2154,9 +2273,6 @@ impl Connection {
             w.data_end = 0;
             w.pong_at = None;
         }
-        if let Some(masks) = w.masks.as_mut() {
-            masks.release();
-        }
     }
 
     /// Heap bytes held by this connection's buffers (capacities, not
@@ -2176,7 +2292,10 @@ impl Connection {
             + self.reader.msg.capacity()
             + self.reader.text.capacity()
             + self.writer.out.capacity()
-            + self.writer.masks.as_ref().map_or(0, MaskGen::heap)
+            + match &self.writer.endpoint {
+                Endpoint::Client(Masks::Ready(masks)) => masks.heap(),
+                _ => 0,
+            }
     }
 
     /// Overwrites with zeros every buffered byte (input, reassembly,
