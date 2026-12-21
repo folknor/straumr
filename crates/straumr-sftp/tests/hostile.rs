@@ -724,6 +724,99 @@ fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
 }
 
 #[test]
+fn write_at_checks_the_whole_range_before_sending_any_chunk() {
+    let mut sftp = answering(
+        SessionOptions {
+            chunk_size: std::num::NonZeroU32::MIN,
+            ..quick()
+        },
+        &[],
+        |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                WRITE => {
+                    assert_eq!(r.range(), (u64::MAX - 1, 1));
+                    assert_eq!(r.written(), b"a");
+                    status(r.id, 0)
+                }
+                CLOSE => status(r.id, 0),
+                kind => panic!("request {kind}"),
+            })
+        },
+    );
+    let file = sftp
+        .open(
+            remote("/a"),
+            straumr_sftp::OpenOptions::write(),
+            &Attrs::default(),
+        )
+        .unwrap();
+    sftp.write_at(&file, u64::MAX - 1, b"a").unwrap();
+    assert!(matches!(
+        sftp.write_at(&file, u64::MAX - 1, b"bc"),
+        Err(Error::LimitExceeded(Limit::Offset))
+    ));
+    sftp.close_file(file).unwrap();
+}
+
+#[test]
+fn upload_does_not_queue_an_overflowing_chunk_for_cleanup_to_send() {
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => attrs(r.id, u64::MAX, 1),
+            kind::FSETSTAT | CLOSE => status(r.id, 0),
+            kind => panic!("request {kind}"),
+        })
+    });
+    let mut checkpoint = UploadCheckpoint {
+        path: Some(remote("/a")),
+        offset: u64::MAX,
+        created: true,
+    };
+    assert!(matches!(
+        sftp.upload_with(
+            remote("/a"),
+            &b"x"[..],
+            &UploadOptions::default(),
+            &mut checkpoint
+        ),
+        Err(Error::LimitExceeded(Limit::Offset))
+    ));
+    assert!(sftp.is_usable());
+}
+
+#[test]
+fn a_dropped_file_is_closed_before_the_next_operation() {
+    let mut closed = false;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            CLOSE => {
+                assert!(!closed);
+                assert_eq!(r.field().0, b"h");
+                closed = true;
+                status(r.id, 0)
+            }
+            REMOVE => {
+                assert!(closed);
+                status(r.id, 0)
+            }
+            kind => panic!("request {kind}"),
+        })
+    });
+    let file = sftp
+        .open(
+            remote("/a"),
+            straumr_sftp::OpenOptions::read(),
+            &Attrs::default(),
+        )
+        .unwrap();
+    drop(file);
+    sftp.remove_file(remote("/a")).unwrap();
+}
+
+#[test]
 fn a_file_from_another_session_is_refused() {
     let server = || answering(quick(), &[], file(pattern(10), 10));
     let (mut one, mut two) = (server(), server());

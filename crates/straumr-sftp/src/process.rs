@@ -44,9 +44,8 @@ impl ProcessFailure {
 
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
-        if self.bytes.len() > crate::limits::STDERR_TAIL {
-            self.bytes
-                .drain(..self.bytes.len() - crate::limits::STDERR_TAIL);
+        if self.bytes.len() > STDERR_TAIL {
+            self.bytes.drain(..self.bytes.len() - STDERR_TAIL);
             self.cut = true;
         }
     }
@@ -93,14 +92,14 @@ pub(crate) struct Backoff(Duration);
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self(crate::limits::REAP_BACKOFF_INITIAL)
+        Self(REAP_BACKOFF_INITIAL)
     }
 }
 
 impl Backoff {
     pub(crate) fn next(&mut self) -> Duration {
         let pause = self.0;
-        self.0 = (pause * 2).min(crate::limits::REAP_BACKOFF_MAX);
+        self.0 = (pause * 2).min(REAP_BACKOFF_MAX);
         pause
     }
 }
@@ -136,6 +135,10 @@ pub(crate) fn report_stop_failure(error: &io::Error) {
         kind: error.kind()
     });
 }
+
+pub(crate) const STDERR_TAIL: usize = 16 * 1024;
+const REAP_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
+const REAP_BACKOFF_MAX: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 mod tests {

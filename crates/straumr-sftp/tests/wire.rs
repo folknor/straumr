@@ -221,6 +221,33 @@ fn requests_have_the_layout_of_the_draft() {
 }
 
 #[test]
+fn write_accepts_a_full_packet_and_rejects_one_extra_byte() {
+    let handle = decoded(b"h");
+    let data = vec![0; MAX_PACKET];
+    let fit = MAX_PACKET - 22;
+    let mut out = b"before".to_vec();
+    Request::Write {
+        handle: &handle,
+        offset: 0,
+        data: &data[..fit],
+    }
+    .encode(1, &mut out)
+    .unwrap();
+    assert_eq!(out.len(), 6 + 4 + MAX_PACKET);
+
+    let before = out.clone();
+    let error = Request::Write {
+        handle: &handle,
+        offset: 0,
+        data: &data[..fit + 1],
+    }
+    .encode(2, &mut out)
+    .unwrap_err();
+    assert!(matches!(error, Error::LimitExceeded(Limit::RequestTooLong)));
+    assert_eq!(out, before);
+}
+
+#[test]
 fn a_request_that_is_too_long_leaves_no_trace() {
     let path = RemotePath::new(vec![b'a'; MAX_PACKET]).unwrap();
     let mut out = b"before".to_vec();

@@ -6,8 +6,6 @@
 //! half-written output, the requests that still await a reply, and replies
 //! nobody has collected.
 
-use crate::limits::CLOSE_RESERVE;
-
 use std::collections::HashMap;
 
 use crate::error::{Capability, Error, Limit, Op, Result};
@@ -16,7 +14,16 @@ use crate::wire::{
     StatusCode, protocol,
 };
 
-pub use crate::limits::MAX_OUTSTANDING;
+/// How many requests may await a reply.
+pub const MAX_OUTSTANDING: usize = 1024;
+
+/// How many more may be outstanding to close handles during cleanup.
+pub(crate) const CLOSE_RESERVE: usize = 1024;
+
+/// Compact the consumed prefix when another maximum-size frame would cross this threshold.
+/// Outstanding request slots and the per-frame encoder bound the queued bytes.
+const OUTPUT_COMPACT_AT: usize =
+    MAX_OUTSTANDING * (wire::MAX_PACKET + 4) + CLOSE_RESERVE * (wire::MAX_HANDLE + 13);
 
 /// Names one request of one [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,7 +185,7 @@ impl Session {
 
     fn queue(&mut self, request: &Request<'_>, abandoned: bool) -> Result<RequestId> {
         // Keep consumed bytes from accumulating if writes and requests interleave.
-        if self.output.len() + wire::MAX_PACKET + 4 > crate::limits::OUTPUT_BUFFER {
+        if self.output.len() + wire::MAX_PACKET + 4 > OUTPUT_COMPACT_AT {
             self.output.drain(..self.written);
             self.written = 0;
         }

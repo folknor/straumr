@@ -7,16 +7,16 @@
 //! [`Client::settle`], which closes, removes and waits until the server has
 //! answered everything, so no old request can overlap a new one.
 
-use crate::limits::{MAX_LISTING, OVERHEAD, checked_deadline};
+use crate::types::{DEFAULT_CHUNK, checked_deadline};
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::error::{Capability, Change, Error, Failure, Limit, Op, Result, Timeout, sanitize_line};
-use crate::session::{MAX_OUTSTANDING, RequestId, Session};
+use crate::session::{CLOSE_RESERVE, MAX_OUTSTANDING, RequestId, Session};
 use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
@@ -70,6 +70,12 @@ impl Atomic {
     }
 }
 
+/// Room for everything in a write request besides its data.
+const OVERHEAD: u64 = 1024;
+
+/// Memory one listing may take.
+const MAX_LISTING: usize = 256 * 1024 * 1024;
+
 type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
 
 pub(crate) struct Client<T> {
@@ -78,7 +84,7 @@ pub(crate) struct Client<T> {
     transport: T,
     options: SessionOptions,
     limits: Limits,
-    id: u64,
+    dropped_files: Arc<Mutex<Vec<Handle>>>,
     /// Handles opened by an operation for its own use.
     transient: Vec<Handle>,
     /// The handle of a file being closed, until the close is queued.
@@ -97,7 +103,6 @@ impl<T: Transport> Client<T> {
         deadline: Instant,
         startup: Option<&crate::ssh::Startup>,
     ) -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut client = Self {
             session: Session::new(),
             transport,
@@ -111,7 +116,7 @@ impl<T: Transport> Client<T> {
                     .map_err(|_| Error::RandomUnavailable)
             }),
             limits: Limits::default(),
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            dropped_files: Arc::default(),
             transient: Vec::new(),
             closing: None,
             atomic: None,
@@ -343,10 +348,24 @@ impl<T: Transport> Client<T> {
             }
             self.settle_atomic().await?;
         }
-        while self.session.outstanding() > 0 {
-            self.step().await?;
+        loop {
+            while self.session.outstanding() > 0 {
+                self.step().await?;
+            }
+            {
+                let mut dropped = self
+                    .dropped_files
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for _ in 0..CLOSE_RESERVE {
+                    let Some(handle) = dropped.pop() else { break };
+                    self.session.close_abandoned(&handle)?;
+                }
+            }
+            if self.session.outstanding() == 0 {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// Abandon all requests and close all transient handles.
@@ -655,7 +674,7 @@ impl<T: Transport> Client<T> {
         {
             (_, Reply::Handle(handle)) => Ok(RemoteFile {
                 handle,
-                session: self.id,
+                dropped_files: Some(Arc::downgrade(&self.dropped_files)),
                 path: path.clone(),
             }),
             other => Err(refused(other, path)),
@@ -663,7 +682,11 @@ impl<T: Transport> Client<T> {
     }
 
     fn check_file(&self, file: &RemoteFile) -> Result<()> {
-        if file.session == self.id {
+        if file
+            .dropped_files
+            .as_ref()
+            .is_some_and(|owner| owner.as_ptr() == Arc::as_ptr(&self.dropped_files))
+        {
             Ok(())
         } else {
             Err(Error::ForeignHandle)
@@ -698,12 +721,13 @@ impl<T: Transport> Client<T> {
         self.simple_file(file, Request::Fsync { handle }).await
     }
 
-    pub(crate) async fn close_file(&mut self, file: RemoteFile) -> Result<()> {
+    pub(crate) async fn close_file(&mut self, mut file: RemoteFile) -> Result<()> {
         self.check_file(&file)?;
         // Let go of a file whose own close was dropped, then keep this one
         // where the next operation finds it.
         self.transient
             .extend(self.closing.replace(file.handle.clone()));
+        file.dropped_files = None;
         self.settle_requests().await?;
         self.closing = None;
         let handle = &file.handle;
@@ -750,6 +774,7 @@ impl<T: Transport> Client<T> {
         data: &[u8],
     ) -> Result<()> {
         self.check_file(file)?;
+        advance(offset, data.len() as u64)?;
         self.settle().await?;
         let mut offset = offset;
         for data in data.chunks(self.write_chunk()) {
@@ -760,7 +785,7 @@ impl<T: Transport> Client<T> {
             };
             let reply = self.call(&request).await?;
             ok(reply, &file.path)?;
-            offset = advance(offset, data.len() as u64)?;
+            offset += data.len() as u64;
         }
         Ok(())
     }
@@ -776,7 +801,7 @@ impl<T: Transport> Client<T> {
         let limit = self
             .limits
             .read
-            .unwrap_or(u64::from(crate::limits::DEFAULT_CHUNK))
+            .unwrap_or(u64::from(DEFAULT_CHUNK))
             .min(most);
         // At most MAX_PACKET, so it fits.
         u32::try_from(u64::from(self.options.chunk_size.get()).min(limit)).unwrap_or(u32::MAX)
@@ -788,7 +813,7 @@ impl<T: Transport> Client<T> {
         let limit = self
             .limits
             .write
-            .unwrap_or(u64::from(crate::limits::DEFAULT_CHUNK))
+            .unwrap_or(u64::from(DEFAULT_CHUNK))
             .min(packet);
         usize::try_from(u64::from(self.options.chunk_size.get()).min(limit.max(1)))
             .unwrap_or(usize::MAX)
@@ -1079,13 +1104,14 @@ impl<T: Transport> Client<T> {
                 if filled == 0 {
                     break;
                 }
+                let end = advance(next, filled as u64)?;
                 let id = self.session.request(&Request::Write {
                     handle,
                     offset: next,
                     data: &buf[..filled],
                 })?;
                 writes.push_back((id, filled as u64));
-                next = advance(next, filled as u64)?;
+                next = end;
             }
             let Some((id, len)) = writes.pop_front() else {
                 break;

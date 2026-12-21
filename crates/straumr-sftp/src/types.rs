@@ -16,7 +16,7 @@ pub struct SessionTimeout(Duration);
 impl SessionTimeout {
     /// Validate a configured duration.
     pub fn new(duration: Duration) -> Result<Self> {
-        crate::limits::validate_timeout(duration)?;
+        validate_timeout(duration)?;
         Ok(Self(duration))
     }
 
@@ -56,10 +56,10 @@ pub struct SessionOptions {
 
 impl SessionOptions {
     pub(crate) fn startup_deadline(&self, started: Instant) -> Result<Instant> {
-        crate::limits::deadline(started, self.idle_timeout)?;
-        crate::limits::deadline(started, self.shutdown_timeout)?;
-        crate::limits::deadline(started, self.last_words_timeout)?;
-        crate::limits::deadline(started, self.connect_timeout)
+        deadline(started, self.idle_timeout)?;
+        deadline(started, self.shutdown_timeout)?;
+        deadline(started, self.last_words_timeout)?;
+        deadline(started, self.connect_timeout)
     }
 }
 
@@ -86,9 +86,9 @@ impl Default for SessionOptions {
             idle_timeout: SessionTimeout(Duration::from_secs(60)),
             shutdown_timeout: SessionTimeout(Duration::from_secs(60)),
             last_words_timeout: SessionTimeout(Duration::from_secs(2)),
-            chunk_size: NonZeroU32::new(crate::limits::DEFAULT_CHUNK).unwrap(),
-            window: NonZeroUsize::new(crate::limits::DEFAULT_WINDOW).unwrap(),
-            max_entries: crate::limits::DEFAULT_MAX_ENTRIES,
+            chunk_size: NonZeroU32::new(DEFAULT_CHUNK).unwrap(),
+            window: NonZeroUsize::new(DEFAULT_WINDOW).unwrap(),
+            max_entries: DEFAULT_MAX_ENTRIES,
         }
     }
 }
@@ -311,15 +311,54 @@ pub struct DirEntry {
 
 /// An open remote file. It belongs to the session that opened it.
 ///
-/// Give it back with `close`. Dropping it leaves the file open on the server
-/// until the connection ends.
+/// Use `close_file` to receive the server's close status. Dropping the file
+/// schedules a best-effort close on the owning session's next operation.
 #[derive(Debug)]
-#[must_use = "close the file, or it stays open on the server"]
+#[must_use = "dropping this file schedules it for cleanup"]
 pub struct RemoteFile {
     pub(crate) handle: Handle,
-    pub(crate) session: u64,
+    pub(crate) dropped_files: Option<std::sync::Weak<std::sync::Mutex<Vec<Handle>>>>,
     pub(crate) path: RemotePath,
 }
+
+impl Drop for RemoteFile {
+    fn drop(&mut self) {
+        if let Some(queue) = self
+            .dropped_files
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self.handle.clone());
+        }
+    }
+}
+
+pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
+
+pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
+    if timeout.is_zero() || timeout > MAX_TIMEOUT {
+        return Err(Error::InvalidConfig(
+            "timeouts must be positive and at most one day".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn deadline(start: Instant, timeout: crate::SessionTimeout) -> Result<Instant> {
+    checked_deadline(start, timeout.get())
+        .ok_or_else(|| Error::InvalidConfig("the deadline cannot be represented".into()))
+}
+
+pub(crate) fn checked_deadline(start: Instant, timeout: Duration) -> Option<Instant> {
+    start.checked_add(timeout)
+}
+
+pub(crate) const DEFAULT_CHUNK: u32 = 32 * 1024;
+const DEFAULT_WINDOW: usize = 64;
+const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 
 #[cfg(test)]
 mod tests {

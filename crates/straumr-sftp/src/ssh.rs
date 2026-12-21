@@ -820,7 +820,7 @@ impl HostKeyLog {
         let mut bytes = Vec::new();
         if let Ok(file) = std::fs::File::open(self.0.join("ssh.log")) {
             drop(
-                file.take(crate::limits::STDERR_TAIL as u64)
+                file.take(crate::process::STDERR_TAIL as u64)
                     .read_to_end(&mut bytes),
             );
         }
@@ -985,7 +985,7 @@ mod tests {
     #[test]
     fn a_cut_line_is_dropped() {
         let mut tail = ProcessFailure::default();
-        tail.push(&vec![b'x'; crate::limits::STDERR_TAIL]);
+        tail.push(&vec![b'x'; crate::process::STDERR_TAIL]);
         tail.push(b"\nlast\x1b[2J\n");
         assert_eq!(tail.failure().message, "last\\u{1b}[2J");
     }
@@ -1001,10 +1001,10 @@ mod tests {
         assert!(command.get_args().any(|arg| arg == "ConnectTimeout=2"));
         let start = std::time::Instant::now();
         assert_eq!(
-            crate::limits::deadline(start, SessionTimeout::new(timeout).unwrap()).unwrap() - start,
+            crate::types::deadline(start, SessionTimeout::new(timeout).unwrap()).unwrap() - start,
             timeout
         );
         assert!(SessionTimeout::new(Duration::ZERO).is_err());
-        assert!(SessionTimeout::new(crate::limits::MAX_TIMEOUT + timeout).is_err());
+        assert!(SessionTimeout::new(crate::types::MAX_TIMEOUT + timeout).is_err());
     }
 }

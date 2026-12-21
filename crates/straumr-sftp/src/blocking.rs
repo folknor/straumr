@@ -6,8 +6,6 @@
 //! is up the caller leaves at once; killing the process then frees the
 //! threads. Nobody waits for them.
 
-use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
-
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read, Seek, Write};
@@ -30,6 +28,14 @@ use crate::transport::{Blocking, StepError, Transport, retry};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
+
+/// Received bytes held for the caller before the reader stops reading.
+const RECEIVE_BUFFER: usize = 1024 * 1024;
+
+/// Once this much is held for the writer, the rest stays in the session. A
+/// default window fits, so a caller that blocks in its own source has left nothing
+/// behind.
+const SEND_BUFFER: usize = 4 * 1024 * 1024;
 
 /// What the threads and the caller share. No I/O happens under the lock.
 #[derive(Default)]
@@ -337,15 +343,11 @@ impl Transport for Pipes {
         self.shared.hand_over(&mut state, session);
         let bytes = std::mem::take(&mut state.received);
         let ended = state.read_ended;
-        let failure = state.failure;
         drop(state);
         self.shared.changed.notify_all();
         session.receive(&bytes)?;
         if ended {
-            return Err(Error::Closed(Failure {
-                io: failure,
-                ..Failure::default()
-            }));
+            return Err(Error::Closed(Failure::default()));
         }
         Ok(())
     }

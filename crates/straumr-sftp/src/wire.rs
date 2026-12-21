@@ -13,8 +13,6 @@ use crate::error::{Error, Result, sanitize_line};
 /// The protocol version this crate speaks.
 pub const VERSION: u32 = 3;
 
-use crate::limits::SPARE_DATA;
-pub use crate::limits::{MAX_HANDLE, MAX_PACKET};
 use crate::{Limit, Op, PathPair, RemotePath, SymlinkTarget};
 
 #[doc(hidden)]
@@ -98,6 +96,15 @@ impl OpenOptions {
         Self((self.create().0 & !Self::TRUNCATE) | Self::EXCLUSIVE)
     }
 }
+
+/// The largest message accepted, excluding its four-byte length prefix.
+pub const MAX_PACKET: usize = 256 * 1024;
+
+/// The longest handle the protocol allows.
+pub const MAX_HANDLE: usize = 256;
+
+// Recycle a few large DATA buffers to avoid an allocation per read reply.
+const SPARE_DATA: usize = 4;
 
 /// An opaque, bounded server handle obtained from a decoded [`Reply::Handle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,7 +412,7 @@ impl Attrs {
         self.file_type == Some(FileType::Symlink)
     }
 
-    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut RequestBody<'_>) -> Result<()> {
         let mut flags = 0;
         for (present, flag) in [
             (self.size.is_some(), ATTR_SIZE),
@@ -418,26 +425,26 @@ impl Attrs {
                 flags |= flag;
             }
         }
-        put_u32(out, flags);
+        out.u32(flags)?;
         if let Some(size) = self.size {
-            put_u64(out, size);
+            out.u64(size)?;
         }
         if let Some(Owner { uid, gid }) = self.owner {
-            put_u32(out, uid);
-            put_u32(out, gid);
+            out.u32(uid)?;
+            out.u32(gid)?;
         }
         if let Some(mode) = self.permissions {
-            put_u32(out, mode.bits());
+            out.u32(mode.bits())?;
         }
         if let Some(Times { accessed, modified }) = self.times {
-            put_u32(out, accessed);
-            put_u32(out, modified);
+            out.u32(accessed)?;
+            out.u32(modified)?;
         }
         if !self.extended.0.is_empty() {
-            put_len(out, self.extended.0.len())?;
+            out.length(self.extended.0.len())?;
             for record in self.extended.iter() {
-                put_bytes(out, &record.name)?;
-                put_bytes(out, &record.data)?;
+                out.bytes(&record.name)?;
+                out.bytes(&record.data)?;
             }
         }
         Ok(())
@@ -612,38 +619,36 @@ impl Request<'_> {
     pub fn encode(&self, id: u32, out: &mut Vec<u8>) -> Result<()> {
         let start = out.len();
         put_u32(out, 0);
-        let written = self.encode_body(id, out);
-        let length = out.len() - start - 4;
-        if written.is_err() || length > MAX_PACKET {
+        let mut body = RequestBody {
+            out,
+            remaining: MAX_PACKET,
+        };
+        if let Err(error) = self.encode_body(id, &mut body) {
             out.truncate(start);
-            return written.and(Err(Error::LimitExceeded(Limit::RequestTooLong)));
+            return Err(error);
         }
-        // MAX_PACKET is far below u32::MAX.
-        out[start..start + 4]
-            .copy_from_slice(&u32::try_from(length).unwrap_or(u32::MAX).to_be_bytes());
+        let length = out.len() - start - 4;
+        // RequestBody enforces MAX_PACKET, which fits in the length prefix.
+        let length = u32::try_from(length).unwrap_or(u32::MAX);
+        out[start..start + 4].copy_from_slice(&length.to_be_bytes());
         Ok(())
     }
 
-    fn encode_body(&self, id: u32, out: &mut Vec<u8>) -> Result<()> {
+    fn encode_body(&self, id: u32, out: &mut RequestBody<'_>) -> Result<()> {
         use Request as R;
         if let Some(extension) = self.extension() {
-            out.push(kind::EXTENDED);
-            put_u32(out, id);
-            put_bytes(out, extension.name.as_bytes())?;
+            out.head(kind::EXTENDED, id)?;
+            out.bytes(extension.name.as_bytes())?;
         }
-        let mut head = |kind: u8| {
-            out.push(kind);
-            put_u32(out, id);
-        };
         match *self {
             R::Open {
                 path,
                 options,
                 attrs,
             } => {
-                head(kind::OPEN);
-                put_bytes(out, path.as_bytes())?;
-                put_u32(out, options.0);
+                out.head(kind::OPEN, id)?;
+                out.bytes(path.as_bytes())?;
+                out.u32(options.0)?;
                 attrs.encode(out)
             }
             R::Read {
@@ -651,10 +656,10 @@ impl Request<'_> {
                 offset,
                 len,
             } => {
-                head(kind::READ);
-                put_bytes(out, handle.as_bytes())?;
-                put_u64(out, offset);
-                put_u32(out, len);
+                out.head(kind::READ, id)?;
+                out.bytes(handle.as_bytes())?;
+                out.u64(offset)?;
+                out.u32(len)?;
                 Ok(())
             }
             R::Write {
@@ -662,86 +667,86 @@ impl Request<'_> {
                 offset,
                 data,
             } => {
-                head(kind::WRITE);
-                put_bytes(out, handle.as_bytes())?;
-                put_u64(out, offset);
-                put_bytes(out, data)
+                out.head(kind::WRITE, id)?;
+                out.bytes(handle.as_bytes())?;
+                out.u64(offset)?;
+                out.bytes(data)
             }
             R::SetStat { path, attrs } => {
-                head(kind::SETSTAT);
-                put_bytes(out, path.as_bytes())?;
+                out.head(kind::SETSTAT, id)?;
+                out.bytes(path.as_bytes())?;
                 attrs.encode(out)
             }
             R::FsetStat { handle, attrs } => {
-                head(kind::FSETSTAT);
-                put_bytes(out, handle.as_bytes())?;
+                out.head(kind::FSETSTAT, id)?;
+                out.bytes(handle.as_bytes())?;
                 attrs.encode(out)
             }
             R::Mkdir { path, attrs } => {
-                head(kind::MKDIR);
-                put_bytes(out, path.as_bytes())?;
+                out.head(kind::MKDIR, id)?;
+                out.bytes(path.as_bytes())?;
                 attrs.encode(out)
             }
             R::Close { handle } => {
-                head(kind::CLOSE);
-                put_bytes(out, handle.as_bytes())
+                out.head(kind::CLOSE, id)?;
+                out.bytes(handle.as_bytes())
             }
             R::Lstat { path } => {
-                head(kind::LSTAT);
-                put_bytes(out, path.as_bytes())
+                out.head(kind::LSTAT, id)?;
+                out.bytes(path.as_bytes())
             }
             R::Fstat { handle } => {
-                head(kind::FSTAT);
-                put_bytes(out, handle.as_bytes())
+                out.head(kind::FSTAT, id)?;
+                out.bytes(handle.as_bytes())
             }
             R::OpenDir { path } => {
-                head(kind::OPENDIR);
-                put_bytes(out, path.as_bytes())
+                out.head(kind::OPENDIR, id)?;
+                out.bytes(path.as_bytes())
             }
             R::ReadDir { handle } => {
-                head(kind::READDIR);
-                put_bytes(out, handle.as_bytes())
+                out.head(kind::READDIR, id)?;
+                out.bytes(handle.as_bytes())
             }
             R::Remove { path } => {
-                head(kind::REMOVE);
-                put_bytes(out, path.as_bytes())
+                out.head(kind::REMOVE, id)?;
+                out.bytes(path.as_bytes())
             }
             R::Rmdir { path } => {
-                head(kind::RMDIR);
-                put_bytes(out, path.as_bytes())
+                out.head(kind::RMDIR, id)?;
+                out.bytes(path.as_bytes())
             }
             R::RealPath { path } => {
-                head(kind::REALPATH);
-                put_bytes(out, path.as_bytes())
+                out.head(kind::REALPATH, id)?;
+                out.bytes(path.as_bytes())
             }
             R::Stat { path } => {
-                head(kind::STAT);
-                put_bytes(out, path.as_bytes())
+                out.head(kind::STAT, id)?;
+                out.bytes(path.as_bytes())
             }
             R::ReadLink { path } => {
-                head(kind::READLINK);
-                put_bytes(out, path.as_bytes())
+                out.head(kind::READLINK, id)?;
+                out.bytes(path.as_bytes())
             }
             R::Rename(PathPair { from, to }) => {
-                head(kind::RENAME);
-                put_bytes(out, from.as_bytes())?;
-                put_bytes(out, to.as_bytes())
+                out.head(kind::RENAME, id)?;
+                out.bytes(from.as_bytes())?;
+                out.bytes(to.as_bytes())
             }
             R::Symlink { target, link } => {
-                head(kind::SYMLINK);
-                put_bytes(out, target.as_bytes())?;
-                put_bytes(out, link.as_bytes())
+                out.head(kind::SYMLINK, id)?;
+                out.bytes(target.as_bytes())?;
+                out.bytes(link.as_bytes())
             }
             R::PosixRename(PathPair { from, to }) => {
-                put_bytes(out, from.as_bytes())?;
-                put_bytes(out, to.as_bytes())
+                out.bytes(from.as_bytes())?;
+                out.bytes(to.as_bytes())
             }
             R::HardLink(PathPair { from, to }) => {
-                put_bytes(out, from.as_bytes())?;
-                put_bytes(out, to.as_bytes())
+                out.bytes(from.as_bytes())?;
+                out.bytes(to.as_bytes())
             }
-            R::Fsync { handle } => put_bytes(out, handle.as_bytes()),
-            R::StatVfs { path } => put_bytes(out, path.as_bytes()),
+            R::Fsync { handle } => out.bytes(handle.as_bytes()),
+            R::StatVfs { path } => out.bytes(path.as_bytes()),
             R::Limits => Ok(()),
         }
     }
@@ -1065,18 +1070,47 @@ fn put_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_be_bytes());
+struct RequestBody<'a> {
+    out: &'a mut Vec<u8>,
+    remaining: usize,
 }
 
-fn put_len(out: &mut Vec<u8>, length: usize) -> Result<()> {
-    let length = u32::try_from(length).map_err(|_| Error::LimitExceeded(Limit::RequestTooLong))?;
-    put_u32(out, length);
-    Ok(())
-}
+impl RequestBody<'_> {
+    fn reserve_bytes(&mut self, len: usize) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(len)
+            .ok_or(Error::LimitExceeded(Limit::RequestTooLong))?;
+        Ok(())
+    }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
-    put_len(out, bytes.len())?;
-    out.extend_from_slice(bytes);
-    Ok(())
+    fn head(&mut self, kind: u8, id: u32) -> Result<()> {
+        self.reserve_bytes(5)?;
+        self.out.push(kind);
+        put_u32(self.out, id);
+        Ok(())
+    }
+
+    fn u32(&mut self, value: u32) -> Result<()> {
+        self.reserve_bytes(4)?;
+        put_u32(self.out, value);
+        Ok(())
+    }
+
+    fn u64(&mut self, value: u64) -> Result<()> {
+        self.reserve_bytes(8)?;
+        self.out.extend_from_slice(&value.to_be_bytes());
+        Ok(())
+    }
+
+    fn length(&mut self, len: usize) -> Result<()> {
+        self.u32(u32::try_from(len).map_err(|_| Error::LimitExceeded(Limit::RequestTooLong))?)
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.reserve_bytes(bytes.len())?;
+        self.length(bytes.len())?;
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
 }
