@@ -361,7 +361,7 @@ fn tls_gcm_dispatch() {
         }};
     }
     exchange!(
-        RecordCrypter12::new(AeadKey::Aes128([1; 16]), &[2; 4]),
+        RecordCrypter12::new(AeadKey::Aes128(crate::Zeroizing::new([1; 16])), &[2; 4]),
         crate::tls::ProtocolVersion::TLSv1_2
     );
     exchange!(RecordCrypter::new(

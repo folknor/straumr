@@ -18,9 +18,7 @@ mod parameters;
 mod weierstrass;
 pub mod x25519;
 
-pub use boxed::{
-    BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, BoxedEcdsaSignature,
-};
+pub use boxed::{BoxedEcPublicKey, BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaSignature};
 pub use curves::CurveId;
 pub use ed25519::{Ed25519PrivateKey, Ed25519PublicKey, Ed25519Signature};
 /// Limbs of the widest prime field any curve here uses (P-521), the bound

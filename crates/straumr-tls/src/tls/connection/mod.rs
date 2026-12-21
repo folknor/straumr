@@ -37,7 +37,7 @@ use resumption::{Capture, Evidence};
 
 /// Type-erased RNG the public [`Connection`] hands to its engines: the
 /// caller-supplied [`EntropySource`](super::config::EntropySource), wrapped so
-/// it satisfies the `R: RngCore` bound the per-(version, role) engines are
+/// it satisfies the `R: RngCore + CryptoRng` bound the per-(version, role) engines are
 /// generic over (the public enum itself cannot be generic).
 ///
 /// The protocol engines receive the selected source through their constructors.
@@ -539,6 +539,8 @@ impl Connection {
     /// (the stored session carried a non-zero `max_early_data_size`); any other
     /// engine returns [`Error::InappropriateState`]. See the 0-RTT replay
     /// caveat in the crate docs - early data is replayable.
+    /// A write exceeding the remaining ticket allowance returns
+    /// [`Error::EarlyDataLimit`] without queuing any bytes or spending credit.
     pub fn write_early_data(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.lifecycle != Lifecycle::Open {
             return Err(Error::InappropriateState);
@@ -560,7 +562,7 @@ impl Connection {
             Arc::new(Evidence {
                 issued: capture.issued,
                 verified: capture.verified,
-                chain: self.peer_certificates().to_vec(),
+                chain: self.peer_certificates().cloned(),
                 staple: self.peer_ocsp_response().map(<[u8]>::to_vec),
             })
         };
@@ -741,10 +743,11 @@ impl Connection {
     }
 
     /// The peer's certificate chain (leaf first, DER). A resumed client
-    /// reports the chain of the session it resumed.
-    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+    /// reports the chain of the session it resumed. Returns None when the
+    /// peer has presented no certificate or raw key.
+    pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
         if let Some(e) = self.resumed_evidence() {
-            return &e.chain;
+            return e.chain.as_ref();
         }
         self.engine.negotiated().peer_certificates
     }

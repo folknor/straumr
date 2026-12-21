@@ -197,7 +197,12 @@ impl Identity {
 
     /// The chain as PEM, for a client to trust. Never contains the key.
     pub fn certificate_pem(&self) -> String {
-        let blocks = self.0.cert_chain.iter();
+        let blocks = self
+            .0
+            .cert_chain
+            .as_ref()
+            .into_iter()
+            .flat_map(tls::CertChain::as_slice);
         blocks.map(|der| pem_encode("CERTIFICATE", der)).collect()
     }
 }
@@ -237,7 +242,9 @@ impl Info {
             alpn: conn.alpn_selected().map(<[u8]>::to_vec),
             version: conn.negotiated_version(),
             cipher_suite: conn.negotiated_cipher_suite_name(),
-            client_certificates: conn.peer_certificates().to_vec(),
+            client_certificates: conn
+                .peer_certificates()
+                .map_or_else(Vec::new, |chain| chain.as_slice().to_vec()),
         })
     }
 }
@@ -254,9 +261,14 @@ impl Acceptor {
 
     /// Serve `identity` with other settings, such as `ClientAuth` or versions.
     pub fn with_config(config: &Config, identity: Identity) -> io::Result<Self> {
-        let config = config
-            .to_builder()
-            .identity(identity.0.cert_chain, identity.0.key);
+        let config = config.to_builder().identity(
+            identity
+                .0
+                .cert_chain
+                .map(tls::CertChain::into_vec)
+                .unwrap_or_default(),
+            identity.0.key,
+        );
         Ok(Self(Arc::new(RwLock::new(prepare(config)?))))
     }
 

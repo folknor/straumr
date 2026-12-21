@@ -15,10 +15,9 @@ use super::emsa::{self, RawPrivate, RawPublic};
 use super::private_op::{
     BlindingCache, BoxedRsaCrt, derive_blinding_boxed, derive_crt_boxed, raw_private_blinded_boxed,
 };
-use super::{Error, Mgf1Scheme, Pkcs1Digest, PssSalt, PssShake, PssSpec, ShakeScheme};
+use super::{Error, Pkcs1Digest};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::ConstantTimeEq;
-use crate::hash::Digest;
 use crate::rng::RngCore;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -358,33 +357,6 @@ impl BoxedRsaPublicKey {
         let (mut em, mut expected) = (vec![0u8; self.k], vec![0u8; self.k]);
         emsa::verify_pkcs1v15::<D, _>(self, msg, sig, &mut em, &mut expected)
     }
-
-    pub(crate) fn verify_pss<D: Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).verify(self, msg, sig)
-    }
-    pub(crate) fn verify_pss_with_salt_len<D: Digest>(
-        &self,
-        msg: &[u8],
-        sig: &[u8],
-        len: usize,
-    ) -> Result<(), Error> {
-        PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Exact(len)).verify(self, msg, sig)
-    }
-    pub(crate) fn verify_pss_with_salt_len_mgf<D: Digest, M: Digest>(
-        &self,
-        msg: &[u8],
-        sig: &[u8],
-        len: usize,
-    ) -> Result<(), Error> {
-        PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(len)).verify(self, msg, sig)
-    }
-    pub(crate) fn verify_pss_shake<X: PssShake>(
-        &self,
-        msg: &[u8],
-        sig: &[u8],
-    ) -> Result<(), Error> {
-        PssSpec::<ShakeScheme<X>>::new(PssSalt::Digest).verify(self, msg, sig)
-    }
 }
 
 impl BoxedRsaPrivateKey {
@@ -555,22 +527,6 @@ impl BoxedRsaPrivateKey {
         let salt = crate::rsa::private_op::salt_from(rng).map_err(Error::Entropy)?;
         emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
         Ok(out)
-    }
-
-    pub(crate) fn sign_pss<D: Digest, R: RngCore>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(self, msg, rng)
-    }
-    #[cfg(test)]
-    pub(crate) fn sign_pss_mgf<D: Digest, M: Digest, R: RngCore>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Digest).sign(self, msg, rng)
     }
 }
 

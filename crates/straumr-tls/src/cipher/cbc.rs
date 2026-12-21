@@ -139,10 +139,14 @@ mod tests {
         let iv = from_hex::<16>(IV);
         let mut buf = from_hex::<64>(PLAINTEXT);
 
-        Cbc::new(Aes128::new(&key), &iv).encrypt(&mut buf).unwrap();
+        Cbc::new(Aes128::new(&crate::Zeroizing::new(key)), &iv)
+            .encrypt(&mut buf)
+            .unwrap();
         assert_eq!(buf, from_hex::<64>(CIPHERTEXT));
 
-        Cbc::new(Aes128::new(&key), &iv).decrypt(&mut buf).unwrap();
+        Cbc::new(Aes128::new(&crate::Zeroizing::new(key)), &iv)
+            .decrypt(&mut buf)
+            .unwrap();
         assert_eq!(buf, from_hex::<64>(PLAINTEXT));
     }
 
@@ -157,15 +161,19 @@ mod tests {
         for blocks in 0..=40 {
             let mut buf = pt;
             let data = &mut buf[..16 * blocks];
-            Cbc::new(Aes128::new(&key), &iv).encrypt(data).unwrap();
+            Cbc::new(Aes128::new(&crate::Zeroizing::new(key)), &iv)
+                .encrypt(data)
+                .unwrap();
             let mut ct = [0u8; 16 * 40];
             ct[..16 * blocks].copy_from_slice(data);
-            Cbc::new(Aes128::new(&key), &iv).decrypt(data).unwrap();
+            Cbc::new(Aes128::new(&crate::Zeroizing::new(key)), &iv)
+                .decrypt(data)
+                .unwrap();
             assert_eq!(data, &pt[..16 * blocks], "{blocks} blocks");
 
             // The same ciphertext decrypted in pieces of 1, 17 and the rest.
             data.copy_from_slice(&ct[..16 * blocks]);
-            let mut dec = Cbc::new(Aes128::new(&key), &iv);
+            let mut dec = Cbc::new(Aes128::new(&crate::Zeroizing::new(key)), &iv);
             let (a, rest) = data.split_at_mut(16 * blocks.min(1));
             let (b, c) = rest.split_at_mut(16 * (blocks.saturating_sub(1)).min(17));
             for part in [a, b, c] {
@@ -181,7 +189,7 @@ mod tests {
         let iv = from_hex::<16>(IV);
         let mut buf = [0u8; 20];
         assert_eq!(
-            Cbc::new(Aes128::new(&key), &iv).encrypt(&mut buf),
+            Cbc::new(Aes128::new(&crate::Zeroizing::new(key)), &iv).encrypt(&mut buf),
             Err(InvalidLength)
         );
     }

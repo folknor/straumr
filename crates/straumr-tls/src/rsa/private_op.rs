@@ -492,7 +492,7 @@ pub(super) fn derive_blinder_boxed(
     debug_assert!(cap >= reserved);
     let mut counter: u32 = 0;
     // Key the HMAC once; each chunk continues from a clone of that state.
-    let keyed = HmacSha256::new(blinding_seed);
+    let keyed = HmacSha256::new(crate::hash::HmacKey::new(blinding_seed));
     while blinder_bytes.len() < k_bytes {
         let mut m = keyed.clone();
         m.update(b"r");
@@ -674,7 +674,7 @@ fn garner(
 /// `HMAC-SHA256(seed, "t" ‖ nonce ‖ salt)`, so fresh whenever the salt is
 /// (OS entropy per operation) and unpredictable without the key otherwise.
 fn blind_walk_index(blinding_seed: &[u8; 32], nonce: u32, salt: &[u8; 16]) -> usize {
-    let mut m = HmacSha256::new(blinding_seed);
+    let mut m = HmacSha256::new(crate::hash::HmacKey::new(blinding_seed));
     m.update(b"t");
     m.update(&nonce.to_be_bytes());
     m.update(salt);

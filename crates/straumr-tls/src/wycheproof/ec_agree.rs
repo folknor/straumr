@@ -10,7 +10,7 @@ use super::common::{
 };
 use crate::bignum::BoxedUint;
 use crate::ec::{
-    BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId, Ed25519PublicKey, Ed25519Signature,
+    BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId, Ed25519PublicKey, Ed25519Signature,
     X25519PrivateKey,
 };
 use crate::x509::AnyPublicKey;
@@ -35,7 +35,7 @@ pub fn curve_id(name: &str) -> Option<CurveId> {
 /// (`None` = rejected), then `private * public` must equal `shared`.
 fn ecdh_case<P>(curve: CurveId, case: &Fields, parse: P) -> Outcome
 where
-    P: FnOnce(CurveId, &[u8]) -> Option<BoxedEcdsaPublicKey>,
+    P: FnOnce(CurveId, &[u8]) -> Option<BoxedEcPublicKey>,
 {
     let Some(peer) = parse(curve, &case.hex("public")) else {
         return Outcome::Rejected;
@@ -115,7 +115,7 @@ fn ecdh_ecpoint(file: &TestFile) {
     run_with(file, ecdh_strict, |group, case| {
         let curve = curve_id(group.str("curve")).expect("supported curve");
         ecdh_case(curve, case, |curve, sec1| {
-            BoxedEcdsaPublicKey::from_sec1(curve, sec1).ok()
+            BoxedEcPublicKey::from_sec1(curve, sec1).ok()
         })
     });
 }
@@ -182,7 +182,7 @@ fn ec_prime_order_curves() {
         if case.int("h") != 1 {
             return Outcome::Wrong("cofactor");
         }
-        let Ok(parsed) = BoxedEcdsaPublicKey::from_sec1(curve, &g) else {
+        let Ok(parsed) = BoxedEcPublicKey::from_sec1(curve, &g) else {
             return Outcome::Wrong("generator not on the crate's curve");
         };
         if parsed.to_sec1() != g {
@@ -247,7 +247,8 @@ fn x25519() {
     run_with(&load("x25519"), xdh_strict, |_, case| {
         xdh_case(case, case.hex_array("public"), |pk| {
             let sk = X25519PrivateKey::from_bytes(case.hex_array("private")?);
-            sk.diffie_hellman(pk).ok()
+            sk.diffie_hellman(&crate::ec::x25519::X25519PublicKey::from_bytes(*pk))
+                .ok()
         })
     });
 }
@@ -263,7 +264,8 @@ fn x25519_asn() {
         };
         xdh_case(case, public, |pk| {
             let sk = X25519PrivateKey::from_pkcs8_der(&case.hex("private")).ok()?;
-            sk.diffie_hellman(pk).ok()
+            sk.diffie_hellman(&crate::ec::x25519::X25519PublicKey::from_bytes(*pk))
+                .ok()
         })
     });
 }

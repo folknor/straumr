@@ -11,7 +11,7 @@ use super::*;
 fn local_signer_rsa_follows_the_leaf_spki_form() {
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::tls::signer::{HandshakeSigner, LocalSigner};
-    use crate::x509::{CertSigner, Certificate, DistinguishedName, PssHash, Time, Validity};
+    use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -35,7 +35,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         Time::utc(2034, 1, 1, 0, 0, 0),
     );
     let pss_leaf = Certificate::self_signed_general(
-        &CertSigner::RsaPss(&boxed, PssHash::Sha384),
+        &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha384),
         &name,
         &validity,
         1,
@@ -69,12 +69,12 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         (rsae_leaf.clone(), SignaturePolicy::modern(), 0x0804),
         (
             rsae_leaf.clone(),
-            SignaturePolicy::empty().permit("rsa-pss-rsae-sha384"),
+            SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::PssRsaeSha384),
             0x0805,
         ),
         (
             rsae_leaf,
-            SignaturePolicy::empty().permit("rsa-pss-rsae-sha512"),
+            SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::PssRsaeSha512),
             0x0806,
         ),
     ] {

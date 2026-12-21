@@ -111,6 +111,7 @@ impl From<u8> for Choice {
     }
 }
 
+#[cfg(test)]
 impl From<Choice> for bool {
     /// Converts to a plain [`bool`]. **Not constant time** - use only on values
     /// that are no longer secret.

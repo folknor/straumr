@@ -48,7 +48,10 @@ impl<D: Digest> Prk<D> {
 /// and an optional `salt`. HMAC's key padding makes an empty salt equivalent
 /// to the `HashLen` zero bytes specified by RFC 5869.
 pub fn hkdf_extract<D: Digest>(salt: &[u8], ikm: &[u8]) -> Prk<D> {
-    Prk(Zeroizing::digest(Hmac::<D>::mac(salt, ikm)))
+    Prk(Zeroizing::digest(Hmac::<D>::mac(
+        crate::hash::HmacKey::new(salt),
+        ikm,
+    )))
 }
 
 /// HKDF-Expand: expands a pseudorandom key `prk` into output keying material of
@@ -74,7 +77,7 @@ pub fn try_hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> 
     // Key the HMAC with `prk` once; each T(i) block clones this keyed state
     // rather than re-deriving the ipad/opad key schedule. `prf` holds
     // key-derived state and is wiped on drop.
-    let prf = Hmac::<D>::new(prk.as_bytes());
+    let prf = Hmac::<D>::new(crate::hash::HmacKey::new(prk.as_bytes()));
 
     let mut prev = Zeroizing::digest(D::zeroed_output());
     let mut has_prev = false;

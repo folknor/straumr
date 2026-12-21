@@ -154,7 +154,10 @@ fn server_external_signing_rejects_disjoint_schemes() {
     let client_cfg = Config::builder()
         .rng(alloc::sync::Arc::new(crate::rng::OsRng))
         .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .signature_policy(crate::signature_registry::SignaturePolicy::empty().permit("ed25519"))
+        .signature_policy(
+            crate::signature_registry::SignaturePolicy::empty()
+                .permit(crate::signature_registry::AlgorithmId::Ed25519),
+        )
         .verify_certificates(false)
         .server_name("ext.example")
         .build()

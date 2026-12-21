@@ -305,6 +305,8 @@ pub enum Error {
     ExtendedMasterSecretRequired,
     /// More than 4 MiB of plaintext is waiting for the application.
     PlaintextBufferFull,
+    /// The write exceeds the remaining 0-RTT allowance of the ticket.
+    EarlyDataLimit,
     /// More than 4 MiB of sealed output is waiting to be popped; nothing was
     /// queued, and the connection stays usable once the caller drains it.
     OutputBufferFull,
@@ -379,6 +381,7 @@ impl core::fmt::Display for Error {
             Error::ExtendedMasterSecretRequired => {
                 f.write_str("TLS 1.2 requires Extended Master Secret (RFC 7627)")
             }
+            Error::EarlyDataLimit => f.write_str("TLS early data allowance exceeded"),
             Error::PlaintextBufferFull => f.write_str("TLS plaintext receive buffer full"),
             Error::OutputBufferFull => f.write_str("TLS output buffer full; pop before sending"),
             Error::UnsupportedExportFormat => {
@@ -466,6 +469,7 @@ impl Error {
             | Self::IdentityKeyMismatch
             | Self::UnsupportedSignatureScheme(_)
             | Self::UnsupportedKeyType
+            | Self::EarlyDataLimit
             | Self::PlaintextBufferFull
             | Self::OutputBufferFull
             | Self::UnsupportedExportFormat => A::InternalError,

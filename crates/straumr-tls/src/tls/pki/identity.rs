@@ -3,7 +3,9 @@
 use crate::ident::looks_like_ip_literal;
 use crate::ident::{ReferenceName, strip_trailing_dot};
 use crate::tls::Error;
-use crate::x509::{Certificate, cert::SubjectAltNames};
+#[cfg(test)]
+use crate::x509::Certificate;
+use crate::x509::cert::SubjectAltNames;
 use alloc::string::String;
 use core::net::IpAddr;
 
@@ -22,6 +24,7 @@ pub(crate) fn reference_name(host: &str) -> Result<String, Error> {
 }
 
 /// RFC 9525 uses only SAN identities. A CN cannot substitute for a SAN.
+#[cfg(test)]
 pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
     cert.sans()
         .map_err(|_| Error::BadCertificate)?

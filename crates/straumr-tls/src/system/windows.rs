@@ -64,7 +64,7 @@ impl CertificateVerifier for Verifier {
             return Err(FAILED);
         };
         check(
-            peer.chain,
+            peer.chain.as_slice(),
             name,
             peer.ocsp_response,
             peer.verification_time,

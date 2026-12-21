@@ -69,7 +69,15 @@ fn pki_ticket_revalidates_original_chain() {
         let mut server = tls13_server_cfg(true);
         server.edit(|c| c.min_version = version);
         server.edit(|c| c.max_version = version);
-        let der = server.identity.as_ref().unwrap().cert_chain[0].clone();
+        let der = server
+            .identity
+            .as_ref()
+            .unwrap()
+            .cert_chain
+            .as_ref()
+            .unwrap()
+            .leaf()
+            .to_vec();
         let mut roots = crate::tls::RootCertStore::new();
         roots.add_der(der.clone()).unwrap();
         let mut cfg = Config::builder()
@@ -182,7 +190,17 @@ fn pki_client_credentials_preclude_tickets() {
         server.edit(|c| c.max_version = version);
         let mut roots = RootCertStore::new();
         roots
-            .add_der(server.identity.as_ref().unwrap().cert_chain[0].clone())
+            .add_der(
+                server
+                    .identity
+                    .as_ref()
+                    .unwrap()
+                    .cert_chain
+                    .as_ref()
+                    .unwrap()
+                    .leaf()
+                    .to_vec(),
+            )
             .unwrap();
         let base = || {
             Config::builder()
@@ -399,7 +417,7 @@ fn external_psk_handshakes() {
                     assert_eq!(c.external_psk_identity(), Some(identity));
                     assert_eq!(c.psk_key_exchange_mode(), Some(expect));
                     assert!(!c.resumed(), "an external PSK resumes nothing");
-                    assert!(c.peer_certificates().is_empty());
+                    assert!(c.peer_certificates().is_none());
                     assert_eq!(c.negotiated_group().is_none(), expect == PskKe);
                 }
                 // SHA-384 PSK ⇒ a SHA-384 suite.
@@ -448,7 +466,7 @@ fn external_psk_handshakes() {
     .unwrap();
     drive_and_exchange(&mut client, &mut server);
     assert!(client.external_psk_identity().is_none());
-    assert!(!client.peer_certificates().is_empty());
+    assert!(client.peer_certificates().is_some());
     // ... but a PSK-only server has nothing else to offer it.
     let mut client = Connection::client(
         &tls13_client_builder()
@@ -485,7 +503,16 @@ fn external_psk_handshakes() {
     // PSK (a PSK handshake carries none).
     let mut roots = crate::tls::RootCertStore::new();
     roots
-        .add_der(tls13_server_cfg(false).identity.unwrap().cert_chain[0].clone())
+        .add_der(
+            tls13_server_cfg(false)
+                .identity
+                .unwrap()
+                .cert_chain
+                .as_ref()
+                .unwrap()
+                .leaf()
+                .to_vec(),
+        )
         .unwrap();
     let mut client = Connection::client(
         &tls13_client_builder()

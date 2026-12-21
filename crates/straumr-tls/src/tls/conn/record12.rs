@@ -535,7 +535,8 @@ mod tests {
 
     #[test]
     fn close_notify_at_write_cap_latches_error() {
-        let mut write = RecordCrypter12::new(AeadKey::Aes128([0; 16]), &[0; 4]);
+        let mut write =
+            RecordCrypter12::new(AeadKey::Aes128(crate::Zeroizing::new([0; 16])), &[0; 4]);
         write.set_seq(AeadAlg::Aes128Gcm.max_tls_write_records_per_key());
         let mut records = Records12::new();
         records.write = Some(write.into());

@@ -402,7 +402,7 @@ mod tests {
     }
 
     fn gcm128(key_hex: &str) -> Gcm {
-        Gcm::new(Aes128::new(&from_hex::<16>(key_hex)))
+        Gcm::new(Aes128::new(&crate::Zeroizing::new(from_hex::<16>(key_hex))))
     }
 
     /// Independent serial-software GHASH reference: `X = 0`, then fold each
@@ -453,17 +453,17 @@ mod tests {
             return;
         }
         let key = from_hex::<16>("feffe9928665731c6d6a8f9467308308");
-        let g = Gcm::new(Aes128::new(&key));
+        let g = Gcm::new(Aes128::new(&crate::Zeroizing::new(key)));
         // H = E_K(0¹²⁸) and J0 for a 12-byte nonce, reconstructed as the code does.
         let mut h = [0u8; 16];
-        AesKey::from(Aes128::new(&key)).encrypt_block(&mut h);
+        AesKey::from(Aes128::new(&crate::Zeroizing::new(key))).encrypt_block(&mut h);
         let h = u128::from_be_bytes(h);
         let nonce = from_hex::<12>("cafebabefacedbaddecaf888");
         let mut j0 = [0u8; 16];
         j0[..12].copy_from_slice(&nonce);
         j0[15] = 1;
         let mut ej0 = j0;
-        AesKey::from(Aes128::new(&key)).encrypt_block(&mut ej0);
+        AesKey::from(Aes128::new(&crate::Zeroizing::new(key))).encrypt_block(&mut ej0);
         let ej0 = u128::from_be_bytes(ej0);
 
         // msg lengths 0..=200 span 0..12+ blocks → every group/remainder residue
@@ -501,10 +501,12 @@ mod tests {
         let key128 = from_hex::<16>("feffe9928665731c6d6a8f9467308308");
         let key256 =
             from_hex::<32>("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
-        let fused128 = Gcm::new(Aes128::new(&key128));
-        let plain128 = Gcm::new(Aes128::new_software(&key128));
-        let fused256 = Gcm::new(crate::cipher::Aes256::new(&key256));
-        let plain256 = Gcm::new(crate::cipher::Aes256::new_software(&key256));
+        let fused128 = Gcm::new(Aes128::new(&crate::Zeroizing::new(key128)));
+        let plain128 = Gcm::new(Aes128::new_software(&crate::Zeroizing::new(key128)));
+        let fused256 = Gcm::new(crate::cipher::Aes256::new(&crate::Zeroizing::new(key256)));
+        let plain256 = Gcm::new(crate::cipher::Aes256::new_software(&crate::Zeroizing::new(
+            key256,
+        )));
         let nonce = from_hex::<12>("cafebabefacedbaddecaf888");
 
         let mut lens: Vec<usize> = (0..=300).collect();
@@ -561,7 +563,7 @@ mod tests {
     fn gcm_keeps_key_tier() {
         use crate::cipher::wide_x86::test_cap;
         for tier in test_cap::caps("key expansion") {
-            let key = test_cap::with(tier, || Aes256::new(&[42; 32]));
+            let key = test_cap::with(tier, || Aes256::new(&crate::Zeroizing::new([42; 32])));
             let gcm = test_cap::with(None, || Gcm::new(key));
             assert_eq!(gcm.cipher.wide_tier(), tier);
             assert_eq!(gcm.ghash.clmul().map(|(t, _)| t), tier);
@@ -629,8 +631,13 @@ mod tests {
         fill(9, &mut k);
         for cap in test_cap::caps("gcm kernel") {
             let Some(t) = cap else { continue };
-            run(&AesKey::from(Aes128::new(k[..16].try_into().unwrap())), t);
-            run(&AesKey::from(Aes256::new(&k)), t);
+            run(
+                &AesKey::from(Aes128::new(&crate::Zeroizing::new(
+                    k[..16].try_into().unwrap(),
+                ))),
+                t,
+            );
+            run(&AesKey::from(Aes256::new(&crate::Zeroizing::new(k))), t);
         }
     }
 
@@ -679,12 +686,20 @@ mod tests {
         fill(11, &mut k);
         let k16: [u8; 16] = k[..16].try_into().unwrap();
         // The reference is portable end to end (software AES and GHASH).
-        let s128 = Gcm::new(Aes128::new_software(&k16));
-        let s256 = Gcm::new(Aes256::new_software(&k));
+        let s128 = Gcm::new(Aes128::new_software(&crate::Zeroizing::new(k16)));
+        let s256 = Gcm::new(Aes256::new_software(&crate::Zeroizing::new(k)));
         for cap in test_cap::caps("gcm") {
             test_cap::with(cap, || {
-                run(&Gcm::new(Aes128::new(&k16)), &s128, "AES-128");
-                run(&Gcm::new(Aes256::new(&k)), &s256, "AES-256");
+                run(
+                    &Gcm::new(Aes128::new(&crate::Zeroizing::new(k16))),
+                    &s128,
+                    "AES-128",
+                );
+                run(
+                    &Gcm::new(Aes256::new(&crate::Zeroizing::new(k))),
+                    &s256,
+                    "AES-256",
+                );
             });
         }
     }
@@ -815,8 +830,8 @@ mod tests {
     /// generic path), never against a published answer.
     #[test]
     fn tc15_tc16_aes256() {
-        let g = Gcm::new(crate::cipher::Aes256::new(&from_hex::<32>(
-            "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+        let g = Gcm::new(crate::cipher::Aes256::new(&crate::Zeroizing::new(
+            from_hex::<32>("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"),
         )));
         let nonce = from_hex::<12>("cafebabefacedbaddecaf888");
 

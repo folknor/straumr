@@ -163,7 +163,6 @@ pub(crate) fn algid_oid(der: &[u8]) -> Result<Vec<u64>, Error> {
 mod tests {
     use super::*;
     use crate::der::{encode_context, encode_integer, encode_null, encode_sequence, oid_tlv};
-    use crate::x509::PssHash;
 
     fn pss_algid(params: &[u8]) -> Vec<u8> {
         encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params.to_vec()].concat())
@@ -204,11 +203,11 @@ mod tests {
         assert_eq!(alg.oid(), oid::ID_RSASSA_PSS);
         assert_eq!(
             alg.pss_params(),
-            Some(&PssParams::for_hash(PssHash::Sha384))
+            Some(&PssParams::for_hash(crate::hash::HashId::Sha384))
         );
         assert_eq!(
             alg,
-            SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(PssHash::Sha384))
+            SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(crate::hash::HashId::Sha384))
         );
         // Absent parameters and an empty SEQUENCE both mean the SHA-1
         // defaults: unsupported, not silently SHA-256.

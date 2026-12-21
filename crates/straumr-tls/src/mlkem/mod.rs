@@ -202,7 +202,7 @@ impl Drop for MlKem768DecapsKey {
 
 impl MlKem768EncapsKey {
     /// Encapsulates or reports the entropy source's error.
-    pub fn try_encapsulate<R: RngCore>(
+    pub fn try_encapsulate<R: RngCore + crate::rng::CryptoRng>(
         &self,
         rng: &mut R,
     ) -> Result<(MlKem768Ciphertext, crate::SharedSecret<SHARED_SECRET_BYTES>), crate::rng::RngError>

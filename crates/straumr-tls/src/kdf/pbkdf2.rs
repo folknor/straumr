@@ -72,7 +72,7 @@ pub fn pbkdf2<D: Digest>(
     // `clone()` of this keyed state, which skips re-deriving the ipad/opad
     // key schedule (two extra compressions) on every one of the `iterations`
     // rounds. `prf` holds password-derived state and is wiped on drop.
-    let prf = Hmac::<D>::new(password);
+    let prf = Hmac::<D>::new(crate::hash::HmacKey::new(password));
 
     // The length check above bounds the chunk count by 2^32 - 1, the length
     // of `block_counters()`, so the zip never truncates `out`. (The previous

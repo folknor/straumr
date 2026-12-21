@@ -215,9 +215,9 @@ fn cpu_seals() {
             count as f64 / 64.0 / start.elapsed().as_secs_f64()
         );
     }
-    let aes = Gcm::new(Aes128::new(&[1; 16]));
+    let aes = Gcm::new(Aes128::new(&crate::Zeroizing::new([1; 16])));
     time("AES-128-GCM", |n, a, b| aes.encrypt(Nonce96(*n), a, b));
-    let chacha = ChaCha20Poly1305::new(&[2; 32]);
+    let chacha = ChaCha20Poly1305::new(&crate::Zeroizing::new([2; 32]));
     time("ChaCha20-Poly1305", |n, a, b| {
         chacha.encrypt(Nonce96(*n), a, b)
     });

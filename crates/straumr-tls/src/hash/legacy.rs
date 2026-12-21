@@ -197,7 +197,7 @@ mod tests {
     use crate::test_util::from_hex;
 
     fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
-        let mut mac = Hmac::<Md5>::new(key);
+        let mut mac = Hmac::<Md5>::new(crate::hash::HmacKey::new(key));
         for part in parts {
             mac.update(part);
         }

@@ -620,7 +620,7 @@ impl OcspResponse {
     /// authentication of the response signer.
     pub(crate) fn checked_status(
         &self,
-        leaf: &Certificate,
+        serial: &SerialNumber,
         issuer_name_der: &[u8],
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
@@ -628,7 +628,7 @@ impl OcspResponse {
         let issuer_key_bits = spki_key_bits(issuer_spki_der)?;
         // Locate the SingleResponse for this leaf.
         let single = self
-            .find_response_for_issuer_info(leaf, issuer_name_der, issuer_key_bits)?
+            .find_response_for_issuer_info(serial, issuer_name_der, issuer_key_bits)?
             .ok_or(OcspCheckError::NoMatchingResponse)?;
 
         // RFC 6960 §3.2 requires a stated nextUpdate to be later than now.
@@ -693,7 +693,7 @@ impl OcspResponse {
         // (OpenSSL, Let's Encrypt) compute it. `subject_der()` returns that
         // complete `Name` TLV.
         self.find_response_for_issuer_info(
-            leaf,
+            &leaf.serial_number()?,
             issuer.subject_der()?,
             issuer.subject_public_key_bits()?,
         )
@@ -705,11 +705,10 @@ impl OcspResponse {
     /// certificate.
     fn find_response_for_issuer_info(
         &self,
-        leaf: &Certificate,
+        serial: &SerialNumber,
         issuer_name_tlv: &[u8],
         issuer_key_bits: &[u8],
     ) -> Result<Option<OcspSingleResponse>, Error> {
-        let serial = leaf.serial_number()?;
         for r in self.responses()? {
             let Some((nh, kh)) = hash_pair(&r.hash_alg_oid, issuer_name_tlv, issuer_key_bits)
             else {
@@ -718,7 +717,7 @@ impl OcspResponse {
             if r.issuer_name_hash != nh || r.issuer_key_hash != kh {
                 continue;
             }
-            if r.serial != serial {
+            if &r.serial != serial {
                 continue;
             }
             return Ok(Some(r));
@@ -1459,10 +1458,14 @@ mod tests {
     /// and the full `check_for_cert` path accepts the response.
     #[test]
     fn pss_signed_response_verifies_under_its_parameters() {
-        use crate::x509::{PssHash, PssParams};
+        use crate::x509::PssParams;
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let now = Time::utc(2026, 1, 2, 0, 0, 0);
-        for hash in [PssHash::Sha256, PssHash::Sha384, PssHash::Sha512] {
+        for hash in [
+            crate::hash::HashId::Sha256,
+            crate::hash::HashId::Sha384,
+            crate::hash::HashId::Sha512,
+        ] {
             let signer = CertSigner::RsaPss(&issuer_key, hash);
             let resp = OcspResponseBuilder::good(
                 &leaf,
@@ -1483,7 +1486,8 @@ mod tests {
             resp.verify_signature_with(&issuer_pub).unwrap();
             resp.verify_signature_with_policy(&issuer_pub, &SignaturePolicy::modern())
                 .unwrap();
-            let without = SignaturePolicy::empty().permit("rsa-pkcs1-sha256");
+            let without = SignaturePolicy::empty()
+                .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256);
             assert!(matches!(
                 resp.verify_signature_with_policy(&issuer_pub, &without),
                 Err(OcspCheckError::SignaturePolicy)

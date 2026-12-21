@@ -50,14 +50,8 @@ const MAX_SECRET: usize = 80;
 /// still leave transient stack copies behind.)
 #[derive(Clone)]
 pub(crate) struct Secret {
-    buf: [u8; MAX_SECRET],
+    buf: crate::Zeroizing<[u8; MAX_SECRET]>,
     len: u8,
-}
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        crate::tls::conn::wipe(&mut self.buf);
-    }
 }
 
 impl Secret {
@@ -65,7 +59,7 @@ impl Secret {
     /// long).
     pub(crate) fn new(bytes: &[u8]) -> Self {
         debug_assert!(bytes.len() <= MAX_SECRET);
-        let mut buf = [0u8; MAX_SECRET];
+        let mut buf = crate::Zeroizing::new([0u8; MAX_SECRET]);
         buf[..bytes.len()].copy_from_slice(bytes);
         Secret {
             buf,
@@ -124,7 +118,11 @@ impl HashAlg {
 
     /// Computes a handshake MAC with the negotiated digest.
     pub(crate) fn hmac(self, key: &[u8], message: &[u8]) -> Secret {
-        with_suite_hash!(self, |D| Secret::new(Hmac::<D>::mac(key, message).as_ref()))
+        with_suite_hash!(self, |D| Secret::new(
+            crate::Zeroizing::digest(Hmac::<D>::mac(crate::hash::HmacKey::new(key), message))
+                .bytes
+                .as_ref()
+        ))
     }
 }
 
@@ -180,7 +178,7 @@ pub(crate) fn derive_secret(
     label: &[u8],
     transcript_hash: &[u8],
 ) -> Secret {
-    let mut out = [0u8; MAX_SECRET];
+    let mut out = crate::Zeroizing::new([0u8; MAX_SECRET]);
     let n = alg.output_len();
     expand_label_dyn(alg, secret, label, transcript_hash, &mut out[..n]);
     Secret::new(&out[..n])
@@ -207,7 +205,7 @@ impl KeySchedule {
     /// Starts the schedule at the Early Secret with no PSK
     /// (`HKDF-Extract(0, 0)`).
     pub(crate) fn new(alg: HashAlg) -> Self {
-        let zeros = [0u8; MAX_SECRET];
+        let zeros = crate::Zeroizing::new([0u8; MAX_SECRET]);
         let n = alg.output_len();
         let early = extract(alg, &[], &zeros[..n]);
         KeySchedule { alg, secret: early }
@@ -258,7 +256,7 @@ impl KeySchedule {
     /// then the only secret the traffic keys depend on, which is why this
     /// mode has no forward secrecy.
     pub(crate) fn enter_handshake_psk_only(&mut self) {
-        let zeros = [0u8; MAX_SECRET];
+        let zeros = crate::Zeroizing::new([0u8; MAX_SECRET]);
         let n = self.alg.output_len();
         self.enter_handshake(&zeros[..n]);
     }
@@ -266,7 +264,7 @@ impl KeySchedule {
     /// Advances Handshake → Master Secret (extract with a zero IKM).
     pub(crate) fn enter_master(&mut self) {
         let derived = self.derive_for_next();
-        let zeros = [0u8; MAX_SECRET];
+        let zeros = crate::Zeroizing::new([0u8; MAX_SECRET]);
         let n = self.alg.output_len();
         self.secret = extract(self.alg, derived.as_slice(), &zeros[..n]);
     }
@@ -394,7 +392,7 @@ pub(crate) fn tls_exporter(
     }
     let empty_hash = alg.hash(&[]);
     // Secret_export = HKDF-Expand-Label(EMS, label, Hash(""), Hash.length)
-    let mut export = [0u8; MAX_SECRET];
+    let mut export = crate::Zeroizing::new([0u8; MAX_SECRET]);
     let n = alg.output_len();
     expand_label_dyn(
         alg,
@@ -413,7 +411,7 @@ pub(crate) fn tls_exporter(
 /// traffic secret (RFC 8446 §7.2): `HKDF-Expand-Label(prev, "traffic upd",
 /// "", Hash.length)`. Used by `KeyUpdate` re-keying.
 pub(crate) fn next_traffic_secret(alg: HashAlg, prev: &Secret) -> Secret {
-    let mut next = [0u8; MAX_SECRET];
+    let mut next = crate::Zeroizing::new([0u8; MAX_SECRET]);
     let n = alg.output_len();
     expand_label_dyn(alg, prev.as_slice(), b"traffic upd", &[], &mut next[..n]);
     Secret::new(&next[..n])
@@ -430,7 +428,7 @@ pub(crate) fn traffic_key_iv(alg: HashAlg, secret: &Secret, aead: AeadAlg) -> (A
 
 /// The `finished_key` for a traffic secret (RFC 8446 §4.4.4).
 pub(crate) fn finished_key(alg: HashAlg, secret: &Secret) -> Secret {
-    let mut out = [0u8; MAX_SECRET];
+    let mut out = crate::Zeroizing::new([0u8; MAX_SECRET]);
     let n = alg.output_len();
     expand_label_dyn(alg, secret.as_slice(), b"finished", &[], &mut out[..n]);
     Secret::new(&out[..n])
@@ -457,7 +455,7 @@ pub(crate) fn verify_finished(
     use crate::ct::ConstantTimeEq;
 
     let expected = finished_verify_data(alg, traffic_secret, transcript_hash);
-    if bool::from(expected.as_slice().ct_eq(presented)) {
+    if expected.as_slice().ct_eq(presented).declassify() {
         Ok(())
     } else {
         Err(Error::DecryptError)
@@ -538,14 +536,14 @@ mod tests {
         let (AeadKey::Aes128(skey), siv) = traffic_key_iv(alg, &shts, AeadAlg::Aes128Gcm) else {
             panic!("expected an AES-128 key");
         };
-        assert_eq!(skey, from_hex::<16>("3fce516009c21727d0f2e4e86ee403bc"));
+        assert_eq!(*skey, from_hex::<16>("3fce516009c21727d0f2e4e86ee403bc"));
         assert_eq!(siv, from_hex::<12>("5d313eb2671276ee13000b30"));
 
         // Client handshake key/iv.
         let (AeadKey::Aes128(ckey), civ) = traffic_key_iv(alg, &chts, AeadAlg::Aes128Gcm) else {
             panic!("expected an AES-128 key");
         };
-        assert_eq!(ckey, from_hex::<16>("dbfaa693d1762c5b666af5d950258d01"));
+        assert_eq!(*ckey, from_hex::<16>("dbfaa693d1762c5b666af5d950258d01"));
         assert_eq!(civ, from_hex::<12>("5bd3c71b836e0b76bb73265f"));
 
         // Server finished_key.

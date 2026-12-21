@@ -374,7 +374,9 @@ fn pki_public_hosts() {
         match TlsStream::new(tcp, Connection::client(&cfg).unwrap()) {
             Ok(s) => {
                 assert!(expected.is_none(), "{host}");
-                let leaf = Certificate::parse_der(&s.connection().peer_certificates()[0]).unwrap();
+                let leaf =
+                    Certificate::parse_der(s.connection().peer_certificates().unwrap().leaf())
+                        .unwrap();
                 eprintln!("{host} {:?}", leaf.issuer().unwrap().common_name);
             }
             Err(e) => {

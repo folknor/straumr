@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::p256::fe_from_hex;
-    use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
+    use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
 
@@ -28,11 +28,11 @@ mod tests {
         sec1[33..65].copy_from_slice(&be32(
             "db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac",
         ));
-        let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &sec1).unwrap();
+        let peer = BoxedEcPublicKey::from_sec1(CurveId::P256, &sec1).unwrap();
 
         let z = secret.diffie_hellman(&peer).unwrap();
         assert_eq!(
-            z,
+            z[..],
             be32("46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b")
         );
     }
@@ -44,8 +44,8 @@ mod tests {
             .unwrap()
             .public_key();
         assert_eq!(
-            local.diffie_hellman(&peer),
-            Err(crate::ec::Error::InvalidInput)
+            local.diffie_hellman(&peer).unwrap_err(),
+            crate::ec::Error::InvalidInput
         );
     }
 
@@ -57,8 +57,8 @@ mod tests {
 
         let a_shared = alice.diffie_hellman(&bob.public_key()).unwrap();
         let b_shared = bob.diffie_hellman(&alice.public_key()).unwrap();
-        assert_eq!(a_shared, b_shared);
-        assert_ne!(a_shared, [0u8; 32]);
+        assert_eq!(a_shared[..], b_shared[..]);
+        assert_ne!(a_shared[..], [0u8; 32]);
     }
     /// `to_bytes` is the inverse of `from_bytes` (NIST KAS-ECC-CDH P-256 key
     /// and a generated one), matching the ECDSA key's encoding of the same

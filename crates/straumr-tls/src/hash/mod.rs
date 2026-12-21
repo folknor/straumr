@@ -14,7 +14,7 @@ pub(crate) mod sha512;
 mod sha_hw;
 mod shake;
 
-pub use hmac::{Hmac, HmacSha256};
+pub use hmac::{Hmac, HmacKey, HmacSha256};
 pub use sha1::{Sha1, sha1};
 pub use sha3::{Sha3_256, Sha3_512, sha3_256, sha3_512};
 pub use sha256::{Sha256, sha256};

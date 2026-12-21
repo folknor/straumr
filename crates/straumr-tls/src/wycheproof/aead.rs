@@ -70,8 +70,8 @@ where
 fn gcm_case(group: &Fields, case: &Fields) -> Outcome {
     let key = case.hex("key");
     let gcm = match key.len() {
-        16 => Gcm::new(Aes128::new(&key.try_into().unwrap())),
-        32 => Gcm::new(Aes256::new(&key.try_into().unwrap())),
+        16 => Gcm::new(Aes128::new(&crate::Zeroizing::new(key.try_into().unwrap()))),
+        32 => Gcm::new(Aes256::new(&crate::Zeroizing::new(key.try_into().unwrap()))),
         _ => return Outcome::Rejected,
     };
     assert_eq!(group.int("tagSize"), 128);
@@ -103,7 +103,7 @@ fn chacha20_poly1305() {
         let Some(key) = case.hex_array::<32>("key") else {
             return Outcome::Rejected;
         };
-        let aead = ChaCha20Poly1305::new(&key);
+        let aead = ChaCha20Poly1305::new(&crate::Zeroizing::new(key));
         fixed_aead::<12, 16, _, _>(
             case,
             |n, aad, buf| aead.encrypt(Nonce96(*n), aad, buf).0,

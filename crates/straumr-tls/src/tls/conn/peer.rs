@@ -10,7 +10,7 @@
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
-use crate::tls::pki::{CrlStore, LeafIssuer, RootCertStore, verify_hostname};
+use crate::tls::pki::{CrlStore, LeafIssuer, RootCertStore};
 use crate::x509::{AnyPublicKey, Certificate, Time};
 use alloc::vec::Vec;
 
@@ -25,20 +25,19 @@ pub(crate) struct Trust<'a> {
 
 /// A server chain that passed path validation and the name check.
 pub(crate) struct VerifiedServer {
-    pub(crate) leaf: Certificate,
+    serial: crate::x509::SerialNumber,
     pub(crate) key: AnyPublicKey,
     issuer: LeafIssuer,
 }
 
 /// Validates a server's chain for [`ChainPurpose::Server`] at `time` and
-/// matches its leaf (`chain[0]`, as [`parse_leaf`] read it) against `name`: the one sequence the TLS 1.3 and 1.2
+/// matches its leaf against `name`: the one sequence the TLS 1.3 and 1.2
 /// clients and resumption share. A stapled OCSP response is checked
 /// separately ([`VerifiedServer::check_staple`]), since TLS 1.2 receives it
 /// in a later message.
 pub(crate) fn verify_server(
     trust: &Trust<'_>,
-    chain: &[Vec<u8>],
-    leaf: Certificate,
+    chain: &crate::tls::CertChain,
     name: &str,
     time: &Time,
 ) -> Result<VerifiedServer, Error> {
@@ -49,10 +48,10 @@ pub(crate) fn verify_server(
         trust.policy,
         ChainPurpose::Server,
     )
-    .verify(chain)?;
-    verify_hostname(&leaf, name)?;
+    .verify(chain.as_slice())?;
+    path.verify_hostname(name)?;
     Ok(VerifiedServer {
-        leaf,
+        serial: path.serial().clone(),
         key: path.leaf_key,
         issuer: path.leaf_issuer,
     })
@@ -75,10 +74,10 @@ impl VerifiedServer {
             trust.roots,
             trust.crls,
             &self.issuer,
-            &self.leaf,
+            &self.serial,
             staple,
             trust.policy,
-            Some(time),
+            time,
         )
     }
 }
@@ -91,7 +90,7 @@ impl VerifiedServer {
 pub(crate) fn verify_client(
     roots: &RootCertStore,
     crls: &CrlStore,
-    chain: &[Vec<u8>],
+    chain: &crate::tls::CertChain,
     time: &Time,
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, Error> {
@@ -102,15 +101,14 @@ pub(crate) fn verify_client(
         policy,
         ChainPurpose::Client,
     )
-    .verify(chain)
+    .verify(chain.as_slice())
     .map(|path| path.leaf_key)
 }
 
 /// The peer's leaf, parsed and held to the well-formedness every mode
 /// requires, verified or not.
-pub(crate) fn parse_leaf(chain: &[Vec<u8>]) -> Result<Certificate, Error> {
-    let der = chain.first().ok_or(Error::BadCertificate)?;
-    let leaf = Certificate::from_der(der.clone()).map_err(|_| Error::BadCertificate)?;
+pub(crate) fn parse_leaf(chain: &crate::tls::CertChain) -> Result<Certificate, Error> {
+    let leaf = Certificate::parse_der(chain.leaf()).map_err(|_| Error::BadCertificate)?;
     leaf.check_well_formed()
         .map_err(|_| Error::BadCertificate)?;
     Ok(leaf)
@@ -216,7 +214,7 @@ impl<'a> RawKeyTrust<'a> {
                 matched |= accepted.as_slice().ct_eq(spki);
             }
         }
-        if bool::from(matched) {
+        if matched.declassify() {
             Ok(())
         } else {
             Err(Error::BadCertificate)
@@ -239,7 +237,7 @@ pub(crate) enum PeerRole {
 /// the time the engine resolved with `pki::verification_time`.
 pub(crate) fn run_certificate_verifier(
     verifier: &Option<alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
-    chain: &[Vec<u8>],
+    chain: &crate::tls::CertChain,
     server_name: Option<&str>,
     status: crate::tls::config::ChainStatus,
     role: PeerRole,

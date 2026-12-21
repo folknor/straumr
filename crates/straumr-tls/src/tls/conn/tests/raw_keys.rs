@@ -126,7 +126,10 @@ fn client_raw_public_key_mtls_loopback() {
         "client-RPK mTLS handshake did not complete"
     );
     // The server recovered exactly the client's SPKI as the leaf identity.
-    assert_eq!(server.peer_certificates(), &[client_spki]);
+    assert_eq!(
+        server.peer_certificates().unwrap().as_slice(),
+        &[client_spki]
+    );
 
     client.send_application_data(b"crpk-ping").unwrap();
     let c = client.write_tls();
@@ -438,7 +441,10 @@ fn tls12_server_raw_public_key_loopback() {
     let mut client = ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     try_drive_pair(&mut client, &mut server).unwrap();
-    assert_eq!(client.peer_certificates(), core::slice::from_ref(&spki));
+    assert_eq!(
+        client.peer_certificates().unwrap().as_slice(),
+        core::slice::from_ref(&spki)
+    );
 
     client.send_application_data(b"ping rpk12").unwrap();
     let c = client.write_tls();
@@ -584,7 +590,7 @@ fn tls12_client_raw_public_key_mtls_loopback() {
         server.read_tls(&c);
         server.process_new_packets()?;
         assert_eq!(server.take_received_plaintext(), b"crpk12");
-        Ok(server.peer_certificates().to_vec())
+        Ok(server.peer_certificates().unwrap().as_slice().to_vec())
     }
     let mut ckeygen = HmacDrbg::<Sha256>::new(b"crpk12-key", b"nonce", &[]);
     let client_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut ckeygen).unwrap();
@@ -630,8 +636,8 @@ fn tls12_server_without_a_raw_public_key_refuses_a_raw_key_only_client() {
             ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         try_drive_pair(&mut client, &mut server)?;
-        assert_eq!(client.peer_certificates(), &[der][..]);
-        Ok(client.peer_certificates().to_vec())
+        assert_eq!(client.peer_certificates().unwrap().as_slice(), &[der][..]);
+        Ok(client.peer_certificates().unwrap().as_slice().to_vec())
     }
     let x509_only = CertTypePreference::new(&[CertType::X509]);
     let rpk_first = CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);

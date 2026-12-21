@@ -233,9 +233,9 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
 
     let no_eddsa = || {
         SignaturePolicy::empty()
-            .permit("ecdsa-with-sha256")
-            .permit("ecdsa-secp256r1-sha256")
-            .permit("rsa-pss-rsae-sha256")
+            .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
+            .permit(crate::signature_registry::AlgorithmId::EcdsaP256Sha256)
+            .permit(crate::signature_registry::AlgorithmId::PssRsaeSha256)
     };
     let mut crng_seed = HmacDrbg::<Sha256>::new(b"unsuitable-client-key", b"nonce", &[]);
     let client_key = Ed25519PrivateKey::generate(&mut crng_seed);
@@ -284,7 +284,7 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
         } else {
             r.unwrap();
             assert!(!client.is_handshaking() && !server.is_handshaking());
-            assert!(server.peer_certificates().is_empty());
+            assert!(server.peer_certificates().is_none());
             assert_eq!(server.peer_signature_scheme(), None);
         }
     }

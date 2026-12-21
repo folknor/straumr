@@ -585,13 +585,13 @@ mod tests {
             fill(16, &mut k16);
             fill(32, &mut k32);
             $body(
-                &AesKey::from(Aes128::new(&k16)),
-                &AesKey::from(Aes128::new_software(&k16)),
+                &AesKey::from(Aes128::new(&crate::Zeroizing::new(k16))),
+                &AesKey::from(Aes128::new_software(&crate::Zeroizing::new(k16))),
                 "AES-128",
             );
             $body(
-                &AesKey::from(Aes256::new(&k32)),
-                &AesKey::from(Aes256::new_software(&k32)),
+                &AesKey::from(Aes256::new(&crate::Zeroizing::new(k32))),
+                &AesKey::from(Aes256::new_software(&crate::Zeroizing::new(k32))),
                 "AES-256",
             );
         }};

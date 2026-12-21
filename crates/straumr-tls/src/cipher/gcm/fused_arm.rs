@@ -144,7 +144,7 @@ mod tests {
             return;
         }
         // An AES-128 schedule: never read, the length check fires first.
-        let rk = crate::cipher::Aes128::new(&[0; 16]);
+        let rk = crate::cipher::Aes128::new(&crate::Zeroizing::new([0; 16]));
         let hpow = [0u128; 8];
         for len in [16usize, 64, 127, 129, 256 + 16] {
             let mut buf = std::vec![0u8; len];

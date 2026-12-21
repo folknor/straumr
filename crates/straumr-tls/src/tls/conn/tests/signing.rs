@@ -76,7 +76,7 @@ fn server12_refuses_keys_without_a_tls12_signature_scheme() {
         let algo = crate::signature_registry::find_by_tls_scheme(*scheme)
             .unwrap_or_else(|| panic!("{scheme:?} offered but unknown to the registry"));
         assert!(
-            policy.permits_algorithm(algo),
+            policy.permits(crate::signature_registry::Use::Handshake, algo, None),
             "{scheme:?} offered but not permitted by SignaturePolicy::modern()"
         );
     }
@@ -151,7 +151,7 @@ fn tls12_eddsa_identities_both_ends() {
             Some(SignatureScheme::ED25519)
         );
         assert_eq!(server.peer_signature_scheme(), Some(client_scheme));
-        assert_eq!(server.peer_certificates().len(), 1);
+        assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
 
         client.send_application_data(b"eddsa12-ping").unwrap();
         let c = client.write_tls();

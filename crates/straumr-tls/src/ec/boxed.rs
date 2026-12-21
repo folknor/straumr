@@ -32,9 +32,9 @@ pub(super) fn der_magnitude_len(body: &[u8]) -> usize {
     }
 }
 
-/// A runtime-curve ECDSA public key (an affine point on its curve).
+/// A validated affine point for ECDSA verification or ECDH.
 #[derive(Clone, Debug)]
-pub struct BoxedEcdsaPublicKey {
+pub struct BoxedEcPublicKey {
     curve: CurveId,
     x: BoxedUint,
     y: BoxedUint,
@@ -115,12 +115,12 @@ fn random_scalar<R: RngCore>(
     Err(RngError::RetryLimitExceeded)
 }
 
-fn derive_public_key(curve: CurveId, d: &BoxedUint) -> BoxedEcdsaPublicKey {
+fn derive_public_key(curve: CurveId, d: &BoxedUint) -> BoxedEcPublicKey {
     let (x, y) = with_curve!(curve, |c| ecdsa::public_key(c, d));
-    BoxedEcdsaPublicKey { curve, x, y }
+    BoxedEcPublicKey { curve, x, y }
 }
 
-impl BoxedEcdsaPublicKey {
+impl BoxedEcPublicKey {
     /// Parses a SEC1 point on `curve`, accepting both the uncompressed form
     /// (`0x04 || X || Y`, `1 + 2·field_len` bytes) and the **compressed** form
     /// (`0x02`/`0x03 || X`, `1 + field_len` bytes), where the tag's low bit is
@@ -132,7 +132,7 @@ impl BoxedEcdsaPublicKey {
     /// or an abscissa with no square root. All supported curves have cofactor one.
     pub fn from_sec1(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
         let (x, y) = with_curve!(curve, |c| ecdsa::decode(c, bytes))?;
-        Ok(BoxedEcdsaPublicKey { curve, x, y })
+        Ok(BoxedEcPublicKey { curve, x, y })
     }
 
     /// Encodes the key as an uncompressed SEC1 point (`0x04 || X || Y`).
@@ -219,7 +219,7 @@ impl BoxedEcdsaPrivateKey {
     }
 
     /// Derives the public key `d * G`.
-    pub fn public_key(&self) -> BoxedEcdsaPublicKey {
+    pub fn public_key(&self) -> BoxedEcPublicKey {
         derive_public_key(self.curve, &self.d)
     }
 
@@ -397,7 +397,7 @@ fn check_embedded_public_key(
 }
 
 fn check_public_point(key: &BoxedEcdsaPrivateKey, bits: &[u8]) -> Result<(), Error> {
-    let embedded = BoxedEcdsaPublicKey::from_sec1(key.curve, bits)?;
+    let embedded = BoxedEcPublicKey::from_sec1(key.curve, bits)?;
     // Compare the canonical uncompressed encodings, so a compressed embedded
     // key matches the derived one.
     if embedded.to_sec1() != key.public_key().to_sec1() {
@@ -631,7 +631,7 @@ impl From<BoxedEcdsaPrivateKey> for BoxedEcdhPrivateKey {
 impl BoxedEcdhPrivateKey {
     /// Generates a new ECDH private key on `curve` from `rng`.
     ///
-    /// `rng` SHOULD be a cryptographically secure CSPRNG (see [`CryptoRng`]).
+    /// `rng` must be a cryptographically secure CSPRNG (see [`CryptoRng`]).
     /// The bound is left at [`RngCore`] only so the TLS handshake
     /// layers can thread a single shared RNG type through ephemeral
     /// key-share generation; production callers should pass `OsRng` or an
@@ -639,7 +639,10 @@ impl BoxedEcdhPrivateKey {
     ///
     /// Returns the entropy source's error on failure.
     /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
-    pub fn try_generate<R: RngCore>(curve: CurveId, rng: &mut R) -> Result<Self, RngError> {
+    pub fn try_generate<R: RngCore + CryptoRng>(
+        curve: CurveId,
+        rng: &mut R,
+    ) -> Result<Self, RngError> {
         let n = with_curve!(curve, |c| c.order());
         let d = random_scalar(curve, &n, rng)?;
         Ok(Self { curve, d })
@@ -691,13 +694,16 @@ impl BoxedEcdhPrivateKey {
     }
 
     /// The public key `d * G` to send to the peer.
-    pub fn public_key(&self) -> BoxedEcdsaPublicKey {
+    pub fn public_key(&self) -> BoxedEcPublicKey {
         derive_public_key(self.curve, &self.d)
     }
 
     /// The ECDH shared secret with `peer`: the affine x-coordinate of
     /// `d * peer`, big-endian, `field_len` bytes.
-    pub fn diffie_hellman(&self, peer: &BoxedEcdsaPublicKey) -> Result<Vec<u8>, Error> {
+    pub fn diffie_hellman(
+        &self,
+        peer: &BoxedEcPublicKey,
+    ) -> Result<crate::Zeroizing<Vec<u8>>, Error> {
         if peer.curve != self.curve {
             return Err(Error::InvalidInput);
         }
@@ -882,13 +888,13 @@ mod tests {
                 let y_odd = uncompressed[1 + 2 * flen - 1] & 1;
                 let mut compressed = alloc::vec![0x02 | y_odd];
                 compressed.extend_from_slice(x);
-                let parsed = BoxedEcdsaPublicKey::from_sec1(curve, &compressed).unwrap();
+                let parsed = BoxedEcPublicKey::from_sec1(curve, &compressed).unwrap();
                 assert_eq!(parsed.to_sec1(), uncompressed);
             }
         }
         // A bad tag / length is rejected.
-        assert!(BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &[0x05; 33]).is_err());
-        assert!(BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &[0x02; 10]).is_err());
+        assert!(BoxedEcPublicKey::from_sec1(CurveId::P256, &[0x05; 33]).is_err());
+        assert!(BoxedEcPublicKey::from_sec1(CurveId::P256, &[0x02; 10]).is_err());
     }
 
     #[test]
@@ -1063,7 +1069,7 @@ x2dqVh/sT12MnE=\n\
         let b = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let ab = a.diffie_hellman(&b.public_key()).unwrap();
         let ba = b.diffie_hellman(&a.public_key()).unwrap();
-        assert_eq!(ab, ba);
+        assert_eq!(ab[..], ba[..]);
     }
 
     #[test]
@@ -1173,13 +1179,13 @@ x2dqVh/sT12MnE=\n\
                 let sk = BoxedEcdsaPrivateKey::from_bytes(curve, &d.to_be_bytes(32)).unwrap();
                 let pk = sk.public_key();
                 let (x, y) = ecdsa::public_key(&P256_ENGINE, &sk.d);
-                let pk_generic = BoxedEcdsaPublicKey { curve, x, y };
+                let pk_generic = BoxedEcPublicKey { curve, x, y };
                 assert_eq!(pk.to_sec1(), pk_generic.to_sec1(), "{curve:?} public key");
 
                 let dh = BoxedEcdhPrivateKey::from(sk.clone());
                 assert_eq!(
-                    dh.diffie_hellman(&peer).unwrap(),
-                    ecdsa::ecdh(&P256_ENGINE, &dh.d, &peer.x, &peer.y).unwrap(),
+                    dh.diffie_hellman(&peer).unwrap()[..],
+                    ecdsa::ecdh(&P256_ENGINE, &dh.d, &peer.x, &peer.y).unwrap()[..],
                     "{curve:?} ECDH"
                 );
 

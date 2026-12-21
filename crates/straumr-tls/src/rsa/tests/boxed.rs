@@ -268,28 +268,34 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
 }
 
 /// BN-5: an even public exponent can never be coprime to φ(n), so
-/// `generate` must refuse it up front instead of looping forever.
+/// `try_generate` must refuse it up front instead of looping forever.
 #[test]
-#[should_panic(expected = "e must be odd")]
-fn generate_panics_on_even_exponent() {
+fn try_generate_rejects_even_exponent() {
     let mut r = HmacDrbg::<Sha256>::new(b"boxed-keygen-bad-e", b"nonce", &[]);
-    let _ = BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(2), &mut r, 4);
+    assert_eq!(
+        crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(2), &mut r, 4).err(),
+        Some(Error::InvalidKey)
+    );
 }
 
 /// BN-5: `e = 1` gives `d = 1` (the identity map); refused.
 #[test]
-#[should_panic(expected = "e must be odd")]
-fn generate_panics_on_unit_exponent() {
+fn try_generate_rejects_unit_exponent() {
     let mut r = HmacDrbg::<Sha256>::new(b"boxed-keygen-bad-e", b"nonce", &[]);
-    let _ = BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(1), &mut r, 4);
+    assert_eq!(
+        crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(1), &mut r, 4).err(),
+        Some(Error::InvalidKey)
+    );
 }
 
 /// BN-5: `bits = 2` used to underflow inside the prime generator.
 #[test]
-#[should_panic(expected = "bits must be >= 256")]
-fn generate_panics_on_tiny_modulus() {
+fn try_generate_rejects_tiny_modulus() {
     let mut r = HmacDrbg::<Sha256>::new(b"boxed-keygen-bad-bits", b"nonce", &[]);
-    let _ = BoxedRsaPrivateKey::generate(2, BoxedUint::from_u64(65537), &mut r, 4);
+    assert_eq!(
+        crate::rsa::fixtures::try_generate(2, BoxedUint::from_u64(65537), &mut r, 4).err(),
+        Some(Error::InvalidLength)
+    );
 }
 
 /// The CRT fast path must be bit-for-bit identical to the plain
@@ -1277,15 +1283,13 @@ fn generate_accepts_odd_and_small_sizes() {
     }
 }
 
-/// Standard even sizes draw exactly as before the odd-size split: the
-/// same DRBG seed yields the same key through `generate` and
-/// `try_generate`.
+/// Identical DRBG seeds reproduce the same fixture.
 #[test]
-fn try_generate_matches_generate_and_rejects_out_of_range() {
+fn try_generate_is_reproducible_and_rejects_out_of_range() {
     let e = BoxedUint::from_u64(65537);
     let mut r1 = HmacDrbg::<Sha256>::new(b"rsa-try-keygen", b"nonce", &[]);
     let mut r2 = HmacDrbg::<Sha256>::new(b"rsa-try-keygen", b"nonce", &[]);
-    let a = BoxedRsaPrivateKey::generate(1024, e.clone(), &mut r1, 0);
+    let a = crate::rsa::fixtures::try_generate(1024, e.clone(), &mut r1, 0).unwrap();
     let b = crate::rsa::fixtures::try_generate(1024, e.clone(), &mut r2, 0).unwrap();
     assert_eq!(a.modulus(), b.modulus());
     assert_eq!(a.private_exponent(), b.private_exponent());

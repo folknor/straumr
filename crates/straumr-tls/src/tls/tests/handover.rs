@@ -303,7 +303,10 @@ fn client_certificate_is_carried() {
         let scheme = s.peer_signature_scheme();
         assert!(scheme.is_some());
         let mut s = hand_over(s, &server_cfg);
-        assert_eq!(s.peer_certificates(), core::slice::from_ref(&cder));
+        assert_eq!(
+            s.peer_certificates().unwrap().as_slice(),
+            core::slice::from_ref(&cder)
+        );
         assert_eq!(s.peer_signature_scheme(), scheme);
         assert_eq!(echo(&mut c, &mut s, b"authenticated"), b"authenticated");
     }

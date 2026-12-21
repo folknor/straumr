@@ -147,16 +147,16 @@ impl Default for EngineCommon {
 #[derive(Clone)]
 pub(crate) struct EngineIdentity {
     /// Certificate chain (leaf first), DER-encoded.
-    pub(crate) chain: Vec<Vec<u8>>,
+    chain: Option<crate::tls::CertChain>,
     /// Signing key paired with the leaf certificate.
     pub(crate) key: SigningKey,
     pub(crate) form: LeafRsaForm,
 }
 
 impl EngineIdentity {
-    pub(crate) fn from_key(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
+    pub(crate) fn from_key(chain: Option<crate::tls::CertChain>, key: SigningKey) -> Self {
         Self {
-            form: key.leaf_form(&chain),
+            form: key.leaf_form(chain.as_ref().map_or(&[], crate::tls::CertChain::as_slice)),
             chain,
             key,
         }
@@ -164,22 +164,25 @@ impl EngineIdentity {
 
     #[cfg(test)]
     pub(crate) fn with_rsa(chain: Vec<Vec<u8>>, key: BoxedRsaPrivateKey) -> Self {
-        Self::from_key(chain, SigningKey::Rsa(key))
+        Self::from_key(crate::tls::CertChain::new(chain), SigningKey::Rsa(key))
     }
 
     #[cfg(test)]
     pub(crate) fn with_ecdsa(chain: Vec<Vec<u8>>, key: BoxedEcdsaPrivateKey) -> Self {
-        Self::from_key(chain, SigningKey::Ecdsa(key))
+        Self::from_key(crate::tls::CertChain::new(chain), SigningKey::Ecdsa(key))
     }
 
     #[cfg(test)]
     pub(crate) fn with_ed25519(chain: Vec<Vec<u8>>, key: Ed25519PrivateKey) -> Self {
-        Self::from_key(chain, SigningKey::Ed25519(key))
+        Self::from_key(crate::tls::CertChain::new(chain), SigningKey::Ed25519(key))
     }
 
     #[cfg(test)]
     pub(crate) fn with_external(chain: Vec<Vec<u8>>, schemes: Vec<SignatureScheme>) -> Self {
-        Self::from_key(chain, SigningKey::External { schemes })
+        Self::from_key(
+            crate::tls::CertChain::new(chain),
+            SigningKey::External { schemes },
+        )
     }
 
     /// No overlap with the CertificateRequest means an empty Certificate.
@@ -191,9 +194,11 @@ impl EngineIdentity {
             .negotiate(ProtocolVersion::TLSv1_3, self.form, offered)
     }
 
-    /// Access for the TLS 1.2 client (uses the same struct for mTLS).
+    /// Entries to send, empty for an identity without certificates.
     pub(crate) fn chain(&self) -> &[Vec<u8>] {
-        &self.chain
+        self.chain
+            .as_ref()
+            .map_or(&[], crate::tls::CertChain::as_slice)
     }
 
     /// Access for the TLS 1.2 client.

@@ -78,8 +78,13 @@ impl OcspResponse {
         issuer: &Certificate,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<OcspCertStatus, OcspCheckError> {
-        self.check_staple(leaf, issuer.subject_der()?, issuer.spki_der()?, opts)
-            .map(|verified| verified.status)
+        self.check_staple(
+            &leaf.serial_number()?,
+            issuer.subject_der()?,
+            issuer.spki_der()?,
+            opts,
+        )
+        .map(|verified| verified.status)
     }
 
     /// [`check_for_cert_with_options`](Self::check_for_cert_with_options)
@@ -106,7 +111,12 @@ impl OcspResponse {
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        let checked = self.check_staple(leaf, issuer_name_der, issuer_spki_der, opts)?;
+        let checked = self.check_staple(
+            &leaf.serial_number()?,
+            issuer_name_der,
+            issuer_spki_der,
+            opts,
+        )?;
         let signer = match checked.responder {
             None => OcspSigner::Issuer,
             Some(cert) => OcspSigner::Delegated(cert.into_certificate()),
@@ -119,7 +129,7 @@ impl OcspResponse {
 
     fn check_staple(
         &self,
-        leaf: &Certificate,
+        serial: &crate::x509::SerialNumber,
         issuer_name_der: &[u8],
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
@@ -181,7 +191,7 @@ impl OcspResponse {
                 None
             };
 
-        let status = self.checked_status(leaf, issuer_name_der, issuer_spki_der, opts)?;
+        let status = self.checked_status(serial, issuer_name_der, issuer_spki_der, opts)?;
         Ok(CheckedStaple {
             status,
             responder,
@@ -227,23 +237,29 @@ impl OcspResponse {
 fn check_stapled_ocsp(
     store: &RootCertStore,
     chain: &[Vec<u8>],
-    leaf: &Certificate,
     ocsp_der: &[u8],
     policy: &SignaturePolicy,
     now: &Time,
 ) -> Result<(), Error> {
     use super::search::{ChainPurpose, CheckTime, Verifier};
     let crls = CrlStore::new();
-    let issuer = Verifier::new(
+    let verified = Verifier::new(
         store,
         &crls,
         CheckTime::At(now),
         policy,
         ChainPurpose::Server,
     )
-    .verify(chain)?
-    .leaf_issuer;
-    check_stapled_ocsp_for_issuer(store, &crls, &issuer, leaf, ocsp_der, policy, Some(now))
+    .verify(chain)?;
+    check_stapled_ocsp_for_issuer(
+        store,
+        &crls,
+        &verified.leaf_issuer,
+        verified.serial(),
+        ocsp_der,
+        policy,
+        now,
+    )
 }
 
 /// Bind the staple to the path selected with the caller's CRLs.
@@ -266,17 +282,16 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
     store: &RootCertStore,
     crls: &super::CrlStore,
     issuer: &super::verify::LeafIssuer,
-    leaf: &Certificate,
+    serial: &crate::x509::SerialNumber,
     ocsp_der: &[u8],
     policy: &SignaturePolicy,
-    now: Option<&Time>,
+    now: &Time,
 ) -> Result<(), Error> {
-    let now = now.ok_or(Error::NoVerificationTime)?;
     let invalid = |_| Error::OcspResponseInvalid;
     let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(invalid)?;
     let verified = resp
         .check_staple(
-            leaf,
+            serial,
             &issuer.identity.name_der,
             &issuer.identity.spki_der,
             &OcspCheckOptions::new(policy, now),
@@ -511,14 +526,14 @@ mod ocsp_tests {
         .unwrap();
 
         let staple = good_staple(&p.leaf, &p.bogus, &CertSigner::Rsa(&p.bogus_key));
-        let r = check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, &now());
+        let r = check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now());
         assert_eq!(r, Err(Error::OcspResponseInvalid));
 
         // Same forged issuer, but a `revoked` row from the real CA is what
         // the attacker is hiding: the genuine staple is still honoured when
         // presented.
         let staple = revoked_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
-        let r = check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, &now());
+        let r = check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now());
         assert_eq!(r, Err(Error::CertificateRevoked));
     }
 
@@ -532,12 +547,12 @@ mod ocsp_tests {
         let policy = SignaturePolicy::modern();
         let staple = good_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
         for chain in [vec![der(&p.leaf), der(&p.root)], vec![der(&p.leaf)]] {
-            check_stapled_ocsp(&p.store, &chain, &p.leaf, &staple, &policy, &now()).unwrap();
+            check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now()).unwrap();
         }
         // ...and a `revoked` root-signed staple is honoured on the
         // single-cert chain too.
         let staple = revoked_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
-        let r = check_stapled_ocsp(&p.store, &[der(&p.leaf)], &p.leaf, &staple, &policy, &now());
+        let r = check_stapled_ocsp(&p.store, &[der(&p.leaf)], &staple, &policy, &now());
         assert_eq!(r, Err(Error::CertificateRevoked));
     }
 
@@ -596,10 +611,10 @@ mod ocsp_tests {
         );
 
         let staple = good_staple(&leaf, &intermediate, &CertSigner::Rsa(&int_key));
-        check_stapled_ocsp(&p.store, &chain, &leaf, &staple, &policy, &now()).unwrap();
+        check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now()).unwrap();
 
         let staple = good_staple(&leaf, &p.root, &CertSigner::Rsa(&p.root_key));
-        let r = check_stapled_ocsp(&p.store, &chain, &leaf, &staple, &policy, &now());
+        let r = check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now());
         assert_eq!(r, Err(Error::OcspResponseInvalid));
     }
 
@@ -647,7 +662,7 @@ mod ocsp_tests {
         let direct = staple(&CertSigner::Rsa(&p.root_key));
         let chain = vec![der(&p.leaf)];
         let run = |store: &RootCertStore, ocsp: &[u8]| {
-            check_stapled_ocsp(store, &chain, &p.leaf, ocsp, &policy, &now())
+            check_stapled_ocsp(store, &chain, ocsp, &policy, &now())
         };
         run(&p.store, &delegated).unwrap();
         run(&p.store, &direct).unwrap();
@@ -710,10 +725,10 @@ mod ocsp_tests {
                 &p.store,
                 crls,
                 &verified.leaf_issuer,
-                &p.leaf,
+                verified.serial(),
                 staple.to_der(),
                 &policy,
-                Some(&now()),
+                &now(),
             )
         };
         check(&store).unwrap();
@@ -806,10 +821,10 @@ mod ocsp_tests {
                 &p.store,
                 crls,
                 &issuer,
-                &p.leaf,
+                &p.leaf.serial_number().unwrap(),
                 ocsp,
                 &policy,
-                Some(&now()),
+                &now(),
             )
         };
 
@@ -1504,7 +1519,8 @@ mod tests {
         );
 
         // Sanity: under an explicit SHA-1 opt-in, the same CRL revokes the leaf.
-        let with_sha1 = SignaturePolicy::modern().permit("rsa-pkcs1-sha1");
+        let with_sha1 =
+            SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
         assert!(matches!(
             Verifier::new(
                 &store,

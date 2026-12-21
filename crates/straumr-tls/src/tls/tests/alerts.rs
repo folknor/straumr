@@ -47,7 +47,7 @@ fn injected_close_notify_before_handshake_never_completes() {
         );
         assert!(!c.is_handshake_complete(), "{name}");
         assert!(!c.received_close_notify(), "{name}");
-        assert!(c.peer_certificates().is_empty(), "{name}");
+        assert!(c.peer_certificates().is_none(), "{name}");
         // A caller that ignores the error must not be told all is well.
         assert!(c.drive().is_err(), "{name}");
         assert!(c.send(b"secret").is_err(), "{name}");

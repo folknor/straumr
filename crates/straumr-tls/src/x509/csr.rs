@@ -554,11 +554,15 @@ mod tests {
     #[test]
     fn pss_signed_csr_verifies_under_its_parameters() {
         use crate::rsa::BoxedRsaPrivateKey;
-        use crate::x509::{AnyPublicKey, PssHash, PssParams, PssRestriction};
+        use crate::x509::{AnyPublicKey, PssParams, PssRestriction};
         let key =
             BoxedRsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
                 .unwrap();
-        for hash in [PssHash::Sha256, PssHash::Sha384, PssHash::Sha512] {
+        for hash in [
+            crate::hash::HashId::Sha256,
+            crate::hash::HashId::Sha384,
+            crate::hash::HashId::Sha512,
+        ] {
             let signer = CertSigner::RsaPss(&key, hash);
             let csr = CertificationRequest::create(
                 &signer,

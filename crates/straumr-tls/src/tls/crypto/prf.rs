@@ -21,29 +21,22 @@
 
 use super::schedule::{HashAlg, with_suite_hash};
 use crate::hash::{Digest, Hmac};
+use crate::tls::secret::MasterSecret;
 
 /// Runs `P_hash` for one digest `D`, writing exactly `out.len()` bytes.
 ///
 /// `P_hash(secret, seed) = HMAC(secret, A(1) || seed) || HMAC(secret,
 /// A(2) || seed) || ...` where `A(0) = seed`, `A(i) = HMAC(secret, A(i-1))`.
 fn p_hash_impl<D: Digest>(secret: &[u8], seed: &[u8], out: &mut [u8]) {
-    // A(1) = HMAC(secret, seed)
-    let mut a = Hmac::<D>::new(secret).chain(seed).finalize();
-    let mut written = 0usize;
-    while written < out.len() {
-        // HMAC(secret, A(i) || seed) gives one block of output.
-        let block = Hmac::<D>::new(secret)
-            .chain(a.as_ref())
-            .chain(seed)
-            .finalize();
-        let take = (out.len() - written).min(block.as_ref().len());
-        out[written..written + take].copy_from_slice(&block.as_ref()[..take]);
-        written += take;
-        if written >= out.len() {
-            break;
+    let mac = Hmac::<D>::new(crate::hash::HmacKey::new(secret));
+    let mut a = crate::Zeroizing::digest(mac.mac_parts(&[seed]));
+    let mut chunks = out.chunks_mut(D::OUTPUT_LEN).peekable();
+    while let Some(chunk) = chunks.next() {
+        let block = crate::Zeroizing::digest(mac.mac_parts(&[a.bytes.as_ref(), seed]));
+        chunk.copy_from_slice(&block.bytes.as_ref()[..chunk.len()]);
+        if chunks.peek().is_some() {
+            a = crate::Zeroizing::digest(mac.mac_parts(&[a.bytes.as_ref()]));
         }
-        // A(i+1) = HMAC(secret, A(i))
-        a = Hmac::<D>::new(secret).chain(a.as_ref()).finalize();
     }
 }
 
@@ -77,19 +70,17 @@ pub(crate) fn prf(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out: 
 /// ```
 ///
 /// This is the classic derivation; extended master secret (RFC 7627) is a
-/// separate computation and is not implemented here.
+/// separate computation in [`extended_master_secret`].
 pub(crate) fn master_secret(
     hash: HashAlg,
     premaster: &[u8],
     client_random: &[u8; 32],
     server_random: &[u8; 32],
-) -> [u8; 48] {
+) -> MasterSecret {
     let mut seed = [0u8; 64];
     seed[..32].copy_from_slice(client_random);
     seed[32..].copy_from_slice(server_random);
-    let mut out = [0u8; 48];
-    prf(hash, premaster, b"master secret", &seed, &mut out);
-    out
+    MasterSecret::derive(|out| prf(hash, premaster, b"master secret", &seed, out))
 }
 
 /// RFC 7627 §4 - Extended Master Secret derivation.
@@ -107,16 +98,16 @@ pub(crate) fn extended_master_secret(
     hash: HashAlg,
     premaster: &[u8],
     session_hash: &[u8],
-) -> [u8; 48] {
-    let mut out = [0u8; 48];
-    prf(
-        hash,
-        premaster,
-        b"extended master secret",
-        session_hash,
-        &mut out,
-    );
-    out
+) -> MasterSecret {
+    MasterSecret::derive(|out| {
+        prf(
+            hash,
+            premaster,
+            b"extended master secret",
+            session_hash,
+            out,
+        );
+    })
 }
 
 /// Derives the `key_block` (RFC 5246 §6.3):
@@ -219,7 +210,7 @@ pub(crate) fn verify_finished(
 ) -> Result<(), crate::tls::Error> {
     use crate::ct::ConstantTimeEq;
     let expected = finished_verify_data(hash, master, label, transcript_hash);
-    if bool::from(expected.as_slice().ct_eq(body)) {
+    if expected.as_slice().ct_eq(body).declassify() {
         Ok(())
     } else {
         Err(crate::tls::Error::HandshakeFailure)
@@ -241,7 +232,7 @@ mod tests {
         let ms1 = master_secret(HashAlg::Sha256, &premaster, &cr, &sr);
         let ms2 = master_secret(HashAlg::Sha256, &premaster, &cr, &sr);
         assert_eq!(ms1, ms2, "master_secret must be deterministic");
-        assert_eq!(ms1.len(), 48);
+        assert_eq!(ms1.bytes().len(), 48);
 
         // Different premaster -> different secret.
         let other_pm = [0x43u8; 48];
@@ -269,7 +260,7 @@ mod tests {
         let ems1 = extended_master_secret(HashAlg::Sha256, &premaster, &session_hash);
         let ems2 = extended_master_secret(HashAlg::Sha256, &premaster, &session_hash);
         assert_eq!(ems1, ems2, "EMS must be deterministic");
-        assert_eq!(ems1.len(), 48);
+        assert_eq!(ems1.bytes().len(), 48);
 
         // A different session_hash flips the output.
         let mut other = session_hash;

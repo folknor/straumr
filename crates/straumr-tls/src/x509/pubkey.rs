@@ -9,45 +9,19 @@ use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, oid_tlv, parse_oid,
     pem_decode, pem_encode, tag,
 };
-use crate::ec::{BoxedEcdsaPublicKey, CurveId, Ed25519PublicKey, X25519PublicKey};
+use crate::ec::{BoxedEcPublicKey, CurveId, Ed25519PublicKey, X25519PublicKey};
+use crate::hash::HashId;
 use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
 
 const SPKI_LABEL: &str = "PUBLIC KEY";
 
-/// The digest an RSA-PSS key restriction names (RFC 4055 §3.1
-/// `hashAlgorithm` / MGF1 hash). Only the SHA-2 digests the signature
-/// registry can verify PSS under are representable; an `id-RSASSA-PSS` SPKI
-/// restricting its key to any other digest (SHA-1 - the DER default -
-/// SHA-224, SHA-512/256, SHA-3, ...) is [`Error::UnsupportedAlgorithm`] at
-/// parse time rather than a key that can never verify anything.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PssHash {
-    /// SHA-256 (`id-sha256`).
-    Sha256,
-    /// SHA-384 (`id-sha384`).
-    Sha384,
-    /// SHA-512 (`id-sha512`).
-    Sha512,
-}
-
-impl PssHash {
+impl HashId {
     /// The digest's `AlgorithmIdentifier` OID arcs.
-    pub fn oid(self) -> &'static [u64] {
+    pub const fn oid(self) -> &'static [u64] {
         match self {
-            PssHash::Sha256 => oid::ID_SHA256,
-            PssHash::Sha384 => oid::ID_SHA384,
-            PssHash::Sha512 => oid::ID_SHA512,
-        }
-    }
-
-    /// The digest output length in octets - the salt length the TLS 1.3 /
-    /// X.509 PSS profile pairs with it.
-    pub fn output_len(self) -> u32 {
-        match self {
-            PssHash::Sha256 => 32,
-            PssHash::Sha384 => 48,
-            PssHash::Sha512 => 64,
+            HashId::Sha256 => oid::ID_SHA256,
+            HashId::Sha384 => oid::ID_SHA384,
+            HashId::Sha512 => oid::ID_SHA512,
         }
     }
 
@@ -55,21 +29,21 @@ impl PssHash {
     /// that verifies PSS signatures over this digest (MGF1 with the same
     /// digest by default; under `verify_with_params` the MGF1 digest and
     /// the salt length are the signature's).
-    pub fn registry_id(self) -> &'static str {
+    pub fn registry_id(self) -> crate::signature_registry::AlgorithmId {
         match self {
-            PssHash::Sha256 => "rsa-pss-pss-sha256",
-            PssHash::Sha384 => "rsa-pss-pss-sha384",
-            PssHash::Sha512 => "rsa-pss-pss-sha512",
+            HashId::Sha256 => crate::signature_registry::AlgorithmId::PssPssSha256,
+            HashId::Sha384 => crate::signature_registry::AlgorithmId::PssPssSha384,
+            HashId::Sha512 => crate::signature_registry::AlgorithmId::PssPssSha512,
         }
     }
 
     fn from_oid(arcs: &[u64]) -> Option<Self> {
         if arcs == oid::ID_SHA256 {
-            Some(PssHash::Sha256)
+            Some(HashId::Sha256)
         } else if arcs == oid::ID_SHA384 {
-            Some(PssHash::Sha384)
+            Some(HashId::Sha384)
         } else if arcs == oid::ID_SHA512 {
-            Some(PssHash::Sha512)
+            Some(HashId::Sha512)
         } else {
             None
         }
@@ -81,14 +55,10 @@ impl PssHash {
 ///
 /// The parser only produces values the registry could verify under:
 /// `trailer_field` is always 1 (RFC 4055 requires it), and `hash` /
-/// `mgf1_hash` are one of the [`PssHash`] digests. `mgf1_hash != hash` is
-/// representable - the restriction is preserved faithfully - but no
-/// registry entry implements MGF1 over a digest other than the message
-/// digest, so such a key verifies nothing ([`Error::UnsupportedAlgorithm`])
-/// rather than something else. Any `salt_len` is representable and
-/// honoured: a signature's own `RSASSA-PSS-params` name the salt length the
-/// registry verifies with, and a key's restriction only bounds it from
-/// below (RFC 4055 §3.3).
+/// `mgf1_hash` are SHA-2 digests. X.509 signatures may specify distinct
+/// digests. TLS signing requires both to match the scheme. The registry
+/// checks the exact salt length on a signature and the minimum on the
+/// issuer key (RFC 4055 §3.3).
 ///
 /// The same structure describes the parameters of an `id-RSASSA-PSS`
 /// *signature* `AlgorithmIdentifier`
@@ -97,9 +67,9 @@ impl PssHash {
 #[non_exhaustive]
 pub struct PssParams {
     /// `hashAlgorithm`.
-    pub hash: PssHash,
+    pub hash: HashId,
     /// The digest `maskGenAlgorithm` (always MGF1) is parameterised with.
-    pub mgf1_hash: PssHash,
+    pub mgf1_hash: HashId,
     /// `saltLength`, in octets.
     pub salt_len: u32,
     /// `trailerField`; always 1 (`0xBC`).
@@ -109,11 +79,11 @@ pub struct PssParams {
 impl PssParams {
     /// The TLS 1.3 / X.509 profile for `hash`: MGF1 with the same digest and
     /// a salt as long as the digest output.
-    pub fn for_hash(hash: PssHash) -> Self {
+    pub fn for_hash(hash: HashId) -> Self {
         PssParams {
             hash,
             mgf1_hash: hash,
-            salt_len: hash.output_len(),
+            salt_len: u32::try_from(hash.output_len()).expect("SHA-2 digest length fits u32"),
             trailer_field: 1,
         }
     }
@@ -142,7 +112,7 @@ pub enum PssRestriction {
 impl PssRestriction {
     /// The restriction that pins the key to the TLS 1.3 / X.509 profile for
     /// `hash` ([`PssParams::for_hash`]).
-    pub fn for_hash(hash: PssHash) -> Self {
+    pub fn for_hash(hash: HashId) -> Self {
         PssRestriction::Restricted(PssParams::for_hash(hash))
     }
 
@@ -150,7 +120,7 @@ impl PssRestriction {
     /// over `hash`, salt = digest length) is permitted under this
     /// restriction - [`permits_params`](Self::permits_params) of
     /// [`PssParams::for_hash`].
-    pub fn permits(&self, hash: PssHash) -> bool {
+    pub fn permits(&self, hash: HashId) -> bool {
         self.permits_params(&PssParams::for_hash(hash))
     }
 
@@ -168,14 +138,6 @@ impl PssRestriction {
                     && k.trailer_field == params.trailer_field
                     && params.salt_len >= k.salt_len
             }
-        }
-    }
-
-    /// The digest the key is pinned to, or `None` when unrestricted.
-    pub fn hash(&self) -> Option<PssHash> {
-        match self {
-            PssRestriction::Unrestricted => None,
-            PssRestriction::Restricted(p) => Some(p.hash),
         }
     }
 
@@ -250,7 +212,7 @@ impl PssRestriction {
             PssRestriction::Unrestricted => Vec::new(),
             PssRestriction::Restricted(p) => {
                 let mut body = Vec::new();
-                // hashAlgorithm: a `PssHash` is never the SHA-1 default.
+                // hashAlgorithm: a `HashId` is never the SHA-1 default.
                 let hash = encode_sequence(&oid_tlv(p.hash.oid()));
                 body.extend_from_slice(&encode_context(0, &hash));
                 let mgf1_hash = encode_sequence(&oid_tlv(p.mgf1_hash.oid()));
@@ -272,8 +234,8 @@ impl PssRestriction {
 
 /// Decodes one digest `AlgorithmIdentifier` (`SEQUENCE { OID, NULL
 /// OPTIONAL }`, both encodings accepted per RFC 4055 §2.1) into a
-/// [`PssHash`], refusing any other digest as unsupported.
-fn decode_hash_algid(der: &[u8]) -> Result<PssHash, Error> {
+/// [`HashId`], refusing any other digest as unsupported.
+fn decode_hash_algid(der: &[u8]) -> Result<HashId, Error> {
     let mut r = Reader::new(der);
     let mut h = r.read_sequence()?;
     let arcs = parse_oid(h.read_oid()?)?;
@@ -282,7 +244,7 @@ fn decode_hash_algid(der: &[u8]) -> Result<PssHash, Error> {
     }
     h.finish()?;
     r.finish()?;
-    PssHash::from_oid(arcs.as_slice()).ok_or(Error::UnsupportedAlgorithm)
+    HashId::from_oid(arcs.as_slice()).ok_or(Error::UnsupportedAlgorithm)
 }
 
 /// Decodes the content octets of a non-negative DER INTEGER into a `u32`
@@ -317,7 +279,7 @@ pub enum AnyPublicKey {
     /// and RSA encryption.
     RsaPss(BoxedRsaPublicKey, PssRestriction),
     /// An ECDSA public key on one of the supported curves.
-    Ecdsa(BoxedEcdsaPublicKey),
+    Ecdsa(BoxedEcPublicKey),
     /// An Ed25519 public key.
     Ed25519(Ed25519PublicKey),
     /// An X25519 key-agreement public key.
@@ -437,7 +399,7 @@ impl AnyPublicKey {
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
             Ok(AnyPublicKey::Ecdsa(
-                BoxedEcdsaPublicKey::from_sec1(curve, key_bits).map_err(Error::Ec)?,
+                BoxedEcPublicKey::from_sec1(curve, key_bits).map_err(Error::Ec)?,
             ))
         } else if alg.as_slice() == oid::ID_ED25519 {
             // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
@@ -528,7 +490,7 @@ impl AnyPublicKey {
     /// the trailer field is 1 (the only one RFC 4055 allows), and - for a
     /// restricted [`RsaPss`](Self::RsaPss) key - provided the parameters
     /// are compatible with the key's ([`PssRestriction::permits_params`]).
-    /// The MGF1 digest may be any [`PssHash`], equal to the message digest
+    /// The MGF1 digest may be any [`HashId`], equal to the message digest
     /// or not (RFC 8017 §8.1); the entry verifies with whichever the
     /// parameters name.
     /// An identifier without parameters ([`SignatureAlgorithmIdentifier::from_oid`])
@@ -555,7 +517,7 @@ impl AnyPublicKey {
             {
                 return None;
             }
-            return find_by_id(p.hash.registry_id());
+            return Some(find_by_id(p.hash.registry_id()));
         }
         if let AnyPublicKey::RsaPss(_, restriction) = self {
             // RFC 4055 §1.2: the key MUST only be used with RSASSA-PSS. The
@@ -787,12 +749,12 @@ mod tests {
         let key = boxed_rsa_a();
         for restriction in [
             PssRestriction::Unrestricted,
-            PssRestriction::for_hash(PssHash::Sha256),
-            PssRestriction::for_hash(PssHash::Sha384),
-            PssRestriction::for_hash(PssHash::Sha512),
+            PssRestriction::for_hash(HashId::Sha256),
+            PssRestriction::for_hash(HashId::Sha384),
+            PssRestriction::for_hash(HashId::Sha512),
             PssRestriction::Restricted(PssParams {
-                hash: PssHash::Sha256,
-                mgf1_hash: PssHash::Sha384,
+                hash: HashId::Sha256,
+                mgf1_hash: HashId::Sha384,
                 salt_len: 20,
                 trailer_field: 1,
             }),
@@ -909,35 +871,67 @@ mod tests {
             .unwrap();
         let pkcs1 = sk.sign_pkcs1v15::<Sha256>(b"hi").unwrap();
         let key = boxed_rsa_a();
-        let alg256 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(PssHash::Sha256));
-        let alg384 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(PssHash::Sha384));
+        let alg256 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(HashId::Sha256));
+        let alg384 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(HashId::Sha384));
         let alg256_salt20 = SignatureAlgorithmIdentifier::rsa_pss(PssParams {
-            hash: PssHash::Sha256,
-            mgf1_hash: PssHash::Sha256,
+            hash: HashId::Sha256,
+            mgf1_hash: HashId::Sha256,
             salt_len: 20,
             trailer_field: 1,
         });
         let bare = SignatureAlgorithmIdentifier::from_oid(oid::ID_RSASSA_PSS);
 
         let unrestricted = AnyPublicKey::RsaPss(key.clone(), PssRestriction::Unrestricted);
-        let r256 = AnyPublicKey::RsaPss(key.clone(), PssRestriction::for_hash(PssHash::Sha256));
-        let r384 = AnyPublicKey::RsaPss(key.clone(), PssRestriction::for_hash(PssHash::Sha384));
+        let r256 = AnyPublicKey::RsaPss(key.clone(), PssRestriction::for_hash(HashId::Sha256));
+        let r384 = AnyPublicKey::RsaPss(key.clone(), PssRestriction::for_hash(HashId::Sha384));
         let plain = AnyPublicKey::Rsa(key.clone());
 
         // Dispatch follows the signature's parameters, gated by the key's
         // restriction.
         for (k, alg, id) in [
-            (&unrestricted, &alg256, Some("rsa-pss-pss-sha256")),
-            (&unrestricted, &alg384, Some("rsa-pss-pss-sha384")),
-            (&unrestricted, &alg256_salt20, Some("rsa-pss-pss-sha256")),
-            (&r256, &alg256, Some("rsa-pss-pss-sha256")),
+            (
+                &unrestricted,
+                &alg256,
+                Some(crate::signature_registry::AlgorithmId::PssPssSha256),
+            ),
+            (
+                &unrestricted,
+                &alg384,
+                Some(crate::signature_registry::AlgorithmId::PssPssSha384),
+            ),
+            (
+                &unrestricted,
+                &alg256_salt20,
+                Some(crate::signature_registry::AlgorithmId::PssPssSha256),
+            ),
+            (
+                &r256,
+                &alg256,
+                Some(crate::signature_registry::AlgorithmId::PssPssSha256),
+            ),
             (&r256, &alg384, None),
             (&r256, &alg256_salt20, None),
-            (&r384, &alg384, Some("rsa-pss-pss-sha384")),
+            (
+                &r384,
+                &alg384,
+                Some(crate::signature_registry::AlgorithmId::PssPssSha384),
+            ),
             (&r384, &alg256, None),
-            (&plain, &alg256, Some("rsa-pss-pss-sha256")),
-            (&plain, &alg384, Some("rsa-pss-pss-sha384")),
-            (&plain, &alg256_salt20, Some("rsa-pss-pss-sha256")),
+            (
+                &plain,
+                &alg256,
+                Some(crate::signature_registry::AlgorithmId::PssPssSha256),
+            ),
+            (
+                &plain,
+                &alg384,
+                Some(crate::signature_registry::AlgorithmId::PssPssSha384),
+            ),
+            (
+                &plain,
+                &alg256_salt20,
+                Some(crate::signature_registry::AlgorithmId::PssPssSha256),
+            ),
             // No parameters = SHA-1 defaults: nothing implements them.
             (&unrestricted, &bare, None),
             (&r256, &bare, None),
@@ -995,8 +989,8 @@ mod tests {
         let salt20_key = AnyPublicKey::RsaPss(
             key.clone(),
             PssRestriction::Restricted(PssParams {
-                hash: PssHash::Sha256,
-                mgf1_hash: PssHash::Sha256,
+                hash: HashId::Sha256,
+                mgf1_hash: HashId::Sha256,
                 salt_len: 20,
                 trailer_field: 1,
             }),
@@ -1006,8 +1000,8 @@ mod tests {
             .verify(&alg256_salt20, b"hi", &pss256_salt20)
             .unwrap();
         let alg256_salt16 = SignatureAlgorithmIdentifier::rsa_pss(PssParams {
-            hash: PssHash::Sha256,
-            mgf1_hash: PssHash::Sha256,
+            hash: HashId::Sha256,
+            mgf1_hash: HashId::Sha256,
             salt_len: 16,
             trailer_field: 1,
         });
@@ -1020,8 +1014,8 @@ mod tests {
         // made with that pair succeeds, under the plain, the unrestricted
         // and the matching restricted key alike.
         let odd_params = PssParams {
-            hash: PssHash::Sha256,
-            mgf1_hash: PssHash::Sha384,
+            hash: HashId::Sha256,
+            mgf1_hash: HashId::Sha384,
             salt_len: 32,
             trailer_field: 1,
         };
@@ -1035,7 +1029,7 @@ mod tests {
         for k in [&plain, &unrestricted, &odd] {
             assert_eq!(
                 k.signature_algorithm(&odd_alg).unwrap().id(),
-                "rsa-pss-pss-sha256"
+                crate::signature_registry::AlgorithmId::PssPssSha256
             );
             k.verify(&odd_alg, b"hi", &pss256_mgf384).unwrap();
             assert!(k.verify(&odd_alg, b"hi", &pss256).is_err());
@@ -1052,7 +1046,7 @@ mod tests {
         plain.verify(&alg384, b"hi", &pss384).unwrap();
         assert_eq!(
             plain.signature_algorithm(&pkcs1_alg).unwrap().id(),
-            "rsa-pkcs1-sha256"
+            crate::signature_registry::AlgorithmId::Pkcs1Sha256
         );
     }
 }

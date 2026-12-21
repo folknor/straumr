@@ -12,7 +12,7 @@ use super::common::{Engine13, drive13};
 use super::record13::{ConnectionCore, TrafficSecrets};
 use super::resume::client::{SessionScope, SessionVersion};
 use super::{PskOutcome, StoredSession};
-use crate::ec::x25519::X25519PrivateKey;
+use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
 use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 use crate::tls::{CertType, SupportedCipherSuite};
 
@@ -136,6 +136,7 @@ impl ClientConfig {
 enum EarlyData {
     None,
     Offered {
+        remaining: u32,
         suite: CipherSuite,
         limit: Option<crate::tls::RecordSizeLimit>,
     },
@@ -284,7 +285,7 @@ pub struct ClientConnection {
     /// `exporter_master_secret` for [`Self::tls_exporter`] (RFC 8446 §7.5).
     exporter_secret: Option<Secret>,
 
-    cert_chain: Vec<Vec<u8>>,
+    cert_chain: Option<crate::tls::CertChain>,
     /// Per-connection CRL store populated from the leaf's stapled
     /// `CRL_RESPONSE` extension. Empty when the server doesn't staple.
     stapled_crls: crate::tls::pki::CrlStore,
@@ -461,8 +462,8 @@ impl ClientConnection {
 
     /// The peer's certificate chain in wire order (DER), leaf first. Empty until
     /// the server's `Certificate` message has been received.
-    pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.cert_chain
+    pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
+        self.cert_chain.as_ref()
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified
@@ -670,7 +671,7 @@ impl ClientConnection {
     /// [`ClientConfig::cipher_suites`] restriction excludes every TLS 1.3
     /// suite - failing closed at construction instead of silently widening
     /// the offer back to the defaults.
-    pub fn new<R: RngCore>(
+    pub fn new<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
         server_name: &str,
         rng: &mut R,
@@ -686,7 +687,7 @@ impl ClientConnection {
     }
 
     #[cfg(test)]
-    pub(crate) fn new_with_offer<R: RngCore>(
+    pub(crate) fn new_with_offer<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
         server_name: &str,
         rng: &mut R,
@@ -705,7 +706,7 @@ impl ClientConnection {
     /// [`new_with_offer`] (share for every offered group, or the default
     /// shares for the default offer).
     #[cfg(test)]
-    pub(crate) fn new_with_offer_partial_shares<R: RngCore>(
+    pub(crate) fn new_with_offer_partial_shares<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
         server_name: &str,
         rng: &mut R,
@@ -717,7 +718,7 @@ impl ClientConnection {
             .expect("ClientConnection::new_with_offer_partial_shares: could not build ClientHello")
     }
 
-    fn new_with_offer_inner<R: RngCore>(
+    fn new_with_offer_inner<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
         server_name: &str,
         rng: &mut R,
@@ -838,7 +839,7 @@ impl ClientConnection {
 
             hs: None,
             exporter_secret: None,
-            cert_chain: Vec::new(),
+            cert_chain: None,
             stapled_crls: crate::tls::pki::CrlStore::new(),
             peer_ocsp_response: None,
             negotiated_server_cert_type: CertType::X509, // X.509 default per RFC 7250.
@@ -894,11 +895,12 @@ impl ClientConnection {
         if let Some(session) = conn.config.session.as_ref() {
             // 0-RTT is keyed under the suite that issued the ticket, so it
             // can only be offered when that suite is still in our offer.
-            if session.max_early_data_size.is_some()
+            if let Some(max) = session.max_early_data_size
                 && let Some(id) = session.cipher_suite
                 && effective_suites.contains(&id.params().suite)
             {
                 conn.early = EarlyData::Offered {
+                    remaining: max.get(),
                     suite: id.params().suite,
                     limit: session.early_record_limit,
                 };
@@ -1312,13 +1314,18 @@ impl ClientConnection {
     /// Application protocols that send 0-RTT data should treat it as
     /// idempotent (e.g. GET requests without side effects).
     pub fn write_early_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        let EarlyData::Offered { limit, .. } = self.early else {
+        let EarlyData::Offered {
+            limit, remaining, ..
+        } = &mut self.early
+        else {
             return Err(Error::InappropriateState);
         };
         if self.state != State::WaitServerHello || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
         }
-        self.core.send_early_data(data, limit);
+        let count = u32::try_from(data.len()).map_err(|_| Error::EarlyDataLimit)?;
+        *remaining = remaining.checked_sub(count).ok_or(Error::EarlyDataLimit)?;
+        self.core.send_early_data(data, *limit);
         Ok(())
     }
 
@@ -1678,7 +1685,7 @@ impl ClientConnection {
         // (Field by field: `selected_psk` still borrows `psk_offered`.)
         self.ec_eph = None;
         self.mlkem = None;
-        super::wipe(&mut self.mlkem_seeds[..]);
+        crate::Zeroize::zeroize(&mut self.mlkem_seeds[..]);
 
         let mut ks = match selected_psk {
             Some(offered) => {
@@ -1901,37 +1908,33 @@ impl ClientConnection {
         match group {
             NamedGroup::X25519 => {
                 let peer: [u8; 32] = server_pub.try_into().map_err(|_| Error::Decode)?;
+                let peer = X25519PublicKey::from_bytes(peer);
                 // RFC 8446 §7.4.2: reject the all-zero (small-order) DH output.
-                let mut shared = eph
+                let shared = eph
                     .x25519
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
                 let secret = Secret::new(&shared);
-                // The raw ECDHE output is copied into `Secret` (zeroizing);
-                // scrub the transient stack copy.
-                super::wipe(&mut shared);
                 Ok(secret)
             }
             NamedGroup::SECP256R1 => {
                 // Uncompressed form only (RFC 8446 §4.2.8.2).
                 let peer = kex::peer_point(CurveId::P256, server_pub)?;
-                let mut shared = eph
+                let shared = eph
                     .p256
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
                 let secret = Secret::new(&shared);
-                super::wipe(&mut shared);
                 Ok(secret)
             }
             NamedGroup::SECP384R1 => {
                 // Uncompressed form only (RFC 8446 §4.2.8.2).
                 let peer = kex::peer_point(CurveId::P384, server_pub)?;
-                let mut shared = eph
+                let shared = eph
                     .p384
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
                 let secret = Secret::new(&shared);
-                super::wipe(&mut shared);
                 Ok(secret)
             }
             NamedGroup::X25519MLKEM768 => {
@@ -1944,25 +1947,21 @@ impl ClientConnection {
                 let peer: [u8; 32] = server_pub[CIPHERTEXT_BYTES..]
                     .try_into()
                     .map_err(|_| Error::Decode)?;
+                let peer = X25519PublicKey::from_bytes(peer);
                 let dk = self.mlkem.as_ref().ok_or(Error::IllegalParameter)?;
-                let mut ml_ss = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
+                let ml_ss = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
                 // RFC 8446 §7.4.2: reject the all-zero X25519 contribution.
                 // The ML-KEM contribution remains pristine even if X25519 is
                 // small-order, but TLS 1.3 mandates aborting either way.
-                let mut x_ss = eph
+                let x_ss = eph
                     .x25519
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
                 // Combined secret: ML-KEM shared secret first, then X25519.
-                let mut combined = [0u8; 64];
+                let mut combined = crate::Zeroizing::new([0u8; 64]);
                 combined[..32].copy_from_slice(&ml_ss);
                 combined[32..].copy_from_slice(&x_ss);
-                let secret = Secret::new(&combined);
-                // Scrub the transient stack copies of the raw shared secrets;
-                // `Secret` keeps its own zeroizing copy.
-                super::wipe(&mut combined);
-                super::wipe(&mut ml_ss);
-                super::wipe(&mut x_ss);
+                let secret = Secret::new(&combined[..]);
                 Ok(secret)
             }
             _ => Err(Error::HandshakeFailure),
@@ -1993,7 +1992,7 @@ impl ClientConnection {
                 d.try_into().expect("32-byte seed"),
                 z.try_into().expect("32-byte seed"),
             );
-            super::wipe(&mut seeds[..64]);
+            crate::Zeroize::zeroize(&mut seeds[..64]);
             dk
         })
     }
@@ -2012,7 +2011,7 @@ impl ClientConnection {
         if self.ec_eph.is_none() {
             return;
         }
-        let mut x25519_pub: Option<[u8; 32]> = None;
+        let mut x25519_pub: Option<X25519PublicKey> = None;
         for &g in groups {
             if (!share_only.is_empty() && !share_only.contains(&g))
                 || self.key_shares.iter().any(|(k, _)| *k == g)
@@ -2022,6 +2021,7 @@ impl ClientConnection {
             let share = match g {
                 NamedGroup::X25519 => x25519_pub
                     .get_or_insert_with(|| self.eph().x25519.public_key())
+                    .as_bytes()
                     .to_vec(),
                 NamedGroup::SECP256R1 => self.eph().p256.public_key().to_sec1(),
                 NamedGroup::SECP384R1 => self.eph().p384.public_key().to_sec1(),
@@ -2030,7 +2030,7 @@ impl ClientConnection {
                     // key.
                     let x = *x25519_pub.get_or_insert_with(|| self.eph().x25519.public_key());
                     let mut share = self.mlkem768().encapsulation_key().to_bytes().to_vec();
-                    share.extend_from_slice(&x);
+                    share.extend_from_slice(x.as_bytes());
                     share
                 }
                 _ => continue,
@@ -2300,7 +2300,7 @@ impl ClientConnection {
             }
             self.stapled_crls = crate::tls::pki::CrlStore::new();
             self.peer_ocsp_response = None;
-            self.cert_chain = entries.into_chain();
+            self.cert_chain = crate::tls::CertChain::new(entries.into_chain());
             self.core.transcript.update(raw);
             self.state = State::WaitCertificateVerify;
             return Ok(());
@@ -2331,7 +2331,7 @@ impl ClientConnection {
         }
         self.stapled_crls = stapled;
         self.peer_ocsp_response = stapled_ocsp;
-        self.cert_chain = entries.into_chain();
+        self.cert_chain = crate::tls::CertChain::new(entries.into_chain());
         self.core.transcript.update(raw);
         self.state = State::WaitCertificateVerify;
         Ok(())
@@ -2366,6 +2366,7 @@ impl ClientConnection {
             return Err(Error::IllegalParameter);
         }
 
+        let chain = self.cert_chain.as_ref().ok_or(Error::BadCertificate)?;
         // RFC 7250 §4.2: when RawPublicKey is the negotiated server-cert
         // type, the leaf "Certificate" body is a bare `SubjectPublicKeyInfo`
         // DER. There is no X.509 chain to validate; trust is established by
@@ -2373,7 +2374,7 @@ impl ClientConnection {
         // (constant-time compare). Hostname and OCSP/CRL checks don't
         // apply.
         if self.negotiated_server_cert_type == CertType::RawPublicKey {
-            let spki = self.cert_chain.first().ok_or(Error::BadCertificate)?;
+            let spki = chain.leaf();
             let leaf_key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
             // The allowlist decision is shared with the TLS 1.2 engine
             // (`RawKeyTrust`): a configured pin is always
@@ -2399,9 +2400,6 @@ impl ClientConnection {
             return Ok(());
         }
 
-        // Always reject a malformed leaf certificate, regardless of policy.
-        let leaf = super::peer::parse_leaf(&self.cert_chain)?;
-
         // Recover the leaf key, verifying the chain, validity, and host name
         // unless the configuration disables certificate verification. The
         // signature policy applies to every chain signature.
@@ -2409,32 +2407,31 @@ impl ClientConnection {
             self.config.common.verification_time.as_ref(),
             &*self.config.common.clock,
         );
-        let leaf_key = if self.config.common.chain_status
-            == crate::tls::config::ChainStatus::Verified
-        {
-            let now = now.as_ref().map_err(Clone::clone)?;
-            // The peer's stapled CRLs count beside the configured ones.
-            let crls = self.config.common.crls.merged_with(&self.stapled_crls);
-            let trust = super::peer::Trust {
-                roots: &self.config.common.roots,
-                crls: &crls,
-                policy: &self.config.common.signature_policy,
+        let leaf_key =
+            if self.config.common.chain_status == crate::tls::config::ChainStatus::Verified {
+                let now = now.as_ref().map_err(Clone::clone)?;
+                // The peer's stapled CRLs count beside the configured ones.
+                let crls = self.config.common.crls.merged_with(&self.stapled_crls);
+                let trust = super::peer::Trust {
+                    roots: &self.config.common.roots,
+                    crls: &crls,
+                    policy: &self.config.common.signature_policy,
+                };
+                let verified = super::peer::verify_server(&trust, chain, &self.server_name, now)?;
+                // RFC 6066 §8 / RFC 6960: a stapled OCSP response is only
+                // meaningful once the chain is trusted.
+                if let Some(ocsp) = self.peer_ocsp_response.as_deref() {
+                    verified.check_staple(&trust, ocsp, now)?;
+                }
+                verified.key
+            } else {
+                let leaf = super::peer::parse_leaf(chain)?;
+                let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
+                super::peer::peer_key(spki, &self.config.common.signature_policy)?
             };
-            let verified =
-                super::peer::verify_server(&trust, &self.cert_chain, leaf, &self.server_name, now)?;
-            // RFC 6066 §8 / RFC 6960: a stapled OCSP response is only
-            // meaningful once the chain is trusted.
-            if let Some(ocsp) = self.peer_ocsp_response.as_deref() {
-                verified.check_staple(&trust, ocsp, now)?;
-            }
-            verified.key
-        } else {
-            let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
-            super::peer::peer_key(spki, &self.config.common.signature_policy)?
-        };
         super::peer::run_certificate_verifier(
             &self.config.common.client_verifier,
-            &self.cert_chain,
+            chain,
             Some(&self.server_name),
             self.config.common.chain_status,
             super::peer::PeerRole::Server,
@@ -2679,7 +2676,7 @@ impl ClientConnection {
                         with_len_u16(list, |_| {});
                     }
                 } else if let Some(cc) = self.config.common.identity.as_deref() {
-                    for cert in &cc.chain {
+                    for cert in cc.chain() {
                         with_len_u24(list, |c| c.extend_from_slice(cert));
                         with_len_u16(list, |_| {});
                     }
@@ -3230,7 +3227,7 @@ mod tests {
             let mut rng = HmacDrbg::<Sha256>::new(b"no-clock-13", b"nonce", &[]);
             let mut client = ClientConnection::new(config, "loopback.example", &mut rng).unwrap();
             client.core.transcript.set_alg(HashAlg::Sha256);
-            client.cert_chain = alloc::vec![der.clone()];
+            client.cert_chain = crate::tls::CertChain::new(alloc::vec![der.clone()]);
             client.state = State::WaitCertificateVerify;
             // CertificateVerify { ecdsa_secp256r1_sha256, 256 zero bytes }:
             // a scheme that cannot match the RSA leaf, so a chain that

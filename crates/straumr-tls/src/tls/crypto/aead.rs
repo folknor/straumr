@@ -24,24 +24,24 @@ use alloc::vec::Vec;
 
 /// An unexpanded record key, wiped after the cipher absorbs it.
 pub(crate) enum AeadKey {
-    Aes128([u8; 16]),
-    Aes256([u8; 32]),
-    ChaCha20Poly1305([u8; 32]),
+    Aes128(crate::Zeroizing<[u8; 16]>),
+    Aes256(crate::Zeroizing<[u8; 32]>),
+    ChaCha20Poly1305(crate::Zeroizing<[u8; 32]>),
 }
 
 impl AeadKey {
     pub(crate) fn new(alg: AeadAlg) -> Self {
         match alg {
-            AeadAlg::Aes128Gcm => Self::Aes128([0; 16]),
-            AeadAlg::Aes256Gcm => Self::Aes256([0; 32]),
-            AeadAlg::ChaCha20Poly1305 => Self::ChaCha20Poly1305([0; 32]),
+            AeadAlg::Aes128Gcm => Self::Aes128(crate::Zeroizing::new([0; 16])),
+            AeadAlg::Aes256Gcm => Self::Aes256(crate::Zeroizing::new([0; 32])),
+            AeadAlg::ChaCha20Poly1305 => Self::ChaCha20Poly1305(crate::Zeroizing::new([0; 32])),
         }
     }
 
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         match self {
-            Self::Aes128(key) => key,
-            Self::Aes256(key) | Self::ChaCha20Poly1305(key) => key,
+            Self::Aes128(key) => &mut key[..],
+            Self::Aes256(key) | Self::ChaCha20Poly1305(key) => &mut key[..],
         }
     }
 
@@ -51,12 +51,6 @@ impl AeadKey {
             Self::Aes256(_) => AeadAlg::Aes256Gcm,
             Self::ChaCha20Poly1305(_) => AeadAlg::ChaCha20Poly1305,
         }
-    }
-}
-
-impl Drop for AeadKey {
-    fn drop(&mut self) {
-        wipe(self.bytes_mut());
     }
 }
 
@@ -326,14 +320,8 @@ impl Drop for RecordCrypter {
     /// `KeyUpdate`, which drops the superseded crypter). The AEAD's own
     /// expanded key schedule is owned by `crate::cipher` and wiped there.
     fn drop(&mut self) {
-        wipe(&mut self.iv);
+        crate::Zeroize::zeroize(&mut self.iv);
     }
-}
-
-/// Best-effort zeroing of a key buffer with the crate's volatile
-/// [`zeroize`](crate::zeroize) stores, which are not elided.
-fn wipe(buf: &mut [u8]) {
-    crate::tls::conn::wipe(buf);
 }
 
 /// Scans `buf` front-to-back in constant time and returns
@@ -484,7 +472,7 @@ mod tests {
             cur_end = usize::conditional_select(&(i + 1), &cur_end, nonzero);
             found_any |= nonzero;
         }
-        if !bool::from(found_any) {
+        if !found_any.declassify() {
             return Err(Error::PeerMisbehaved);
         }
         Ok((cur_byte, cur_end - 1))

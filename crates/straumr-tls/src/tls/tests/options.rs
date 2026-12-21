@@ -42,7 +42,7 @@ fn ecdsa_key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
 /// A deterministic RSA key of `bits`.
 fn rsa_key(seed: &[u8], bits: usize) -> BoxedRsaPrivateKey {
     let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
-    BoxedRsaPrivateKey::generate(bits, BoxedUint::from_u64(65537), &mut rng, 16)
+    crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng, 16).unwrap()
 }
 
 /// Self-signed leaf for [`HOST`] over `signer`, as DER.
@@ -671,7 +671,7 @@ impl crate::tls::CertificateVerifier for Recorder {
     )]
     fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
         self.seen.lock().unwrap().push((
-            peer.chain.to_vec(),
+            peer.chain.as_slice().to_vec(),
             peer.server_name.map(alloc::string::ToString::to_string),
             peer.verified,
             peer.peer_is_server,
@@ -836,7 +836,7 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
         client.drive().unwrap();
         server.feed(&client.pop().unwrap()).unwrap();
         client.feed(&server.pop().unwrap()).unwrap();
-        assert_eq!(client.peer_certificates(), &chain[..]);
+        assert_eq!(client.peer_certificates().unwrap().as_slice(), &chain[..]);
         // TLS 1.3: the client is done; TLS 1.2: it awaits the server's
         // Finished. Either way its last flight is queued but not yet sent.
         client

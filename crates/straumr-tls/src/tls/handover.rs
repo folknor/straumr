@@ -168,7 +168,7 @@ pub(crate) struct Established {
     pub(crate) alpn: Option<Vec<u8>>,
     pub(crate) server_name: Option<String>,
     pub(crate) group: Option<u16>,
-    pub(crate) peer_certificates: Vec<Vec<u8>>,
+    pub(crate) peer_certificates: Option<crate::tls::CertChain>,
     pub(crate) peer_signature_scheme: Option<SignatureScheme>,
     /// The peer's `record_size_limit`, bounding what we send.
     pub(crate) peer_record_size_limit: Option<crate::tls::RecordSizeLimit>,
@@ -254,7 +254,11 @@ impl Established {
         if let Some(g) = self.group {
             f(T_GROUP, &g.to_be_bytes());
         }
-        for c in &self.peer_certificates {
+        for c in self
+            .peer_certificates
+            .as_ref()
+            .map_or(&[][..], crate::tls::CertChain::as_slice)
+        {
             f(T_PEER_CERT, c);
         }
         if let Some(s) = self.peer_signature_scheme {
@@ -583,7 +587,9 @@ impl<'a> RawFields<'a> {
             alpn: self.alpn.map(<[u8]>::to_vec),
             server_name,
             group: opt_u16(self.group)?,
-            peer_certificates: self.peer_certs.iter().map(|c| c.to_vec()).collect(),
+            peer_certificates: crate::tls::CertChain::new(
+                self.peer_certs.iter().map(|c| c.to_vec()).collect(),
+            ),
             peer_signature_scheme: opt_u16(self.peer_sig_scheme)?.map(SignatureScheme),
             peer_record_size_limit: opt_u16(self.peer_record_limit)?
                 .map(crate::tls::RecordSizeLimit::new)

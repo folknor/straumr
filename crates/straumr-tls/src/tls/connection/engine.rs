@@ -32,7 +32,7 @@ pub(super) struct Negotiated<'a> {
     pub(super) cipher_suite: Option<SupportedCipherSuite>,
     pub(super) group: Option<super::super::codec::NamedGroup>,
     pub(super) alpn: Option<&'a [u8]>,
-    pub(super) peer_certificates: &'a [Vec<u8>],
+    pub(super) peer_certificates: Option<&'a crate::tls::CertChain>,
     pub(super) peer_signature_scheme: Option<SignatureScheme>,
     pub(super) hello_retry_request: bool,
     pub(super) psk_mode: Option<PskKeyExchangeMode>,

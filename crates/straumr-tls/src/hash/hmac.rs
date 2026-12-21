@@ -15,6 +15,28 @@ use crate::ct::{Choice, ConstantTimeEq};
 const IPAD: u8 = 0x36;
 const OPAD: u8 = 0x5c;
 
+/// An HMAC key normalized to the block size of digest D. Its storage
+/// stays guarded while both keyed digest states are initialized.
+pub struct HmacKey<D: Digest>(crate::Zeroizing<crate::zeroize::DigestBuffer<D::Block>>);
+
+impl<D: Digest> crate::ZeroizeOnDrop for HmacKey<D> {}
+
+impl<D: Digest> HmacKey<D> {
+    /// Reduce a long key with D and zero-pad to a full block.
+    pub fn new(key: &[u8]) -> Self {
+        let mut block = crate::Zeroizing::digest(D::zeroed_block());
+        let buf = block.bytes.as_mut();
+        if key.len() > buf.len() {
+            let hashed = crate::Zeroizing::digest(D::digest(key));
+            let h = hashed.bytes.as_ref();
+            buf[..h.len()].copy_from_slice(h);
+        } else {
+            buf[..key.len()].copy_from_slice(key);
+        }
+        Self(block)
+    }
+}
+
 /// HMAC keyed with a hash function `D`.
 ///
 /// `HMAC(K, m) = H((K' ^ opad) || H((K' ^ ipad) || m))`, where `K'` is the key
@@ -22,9 +44,9 @@ const OPAD: u8 = 0x5c;
 /// zero-padded.
 ///
 /// ```
-/// use straumr_tls::hash::HmacSha256;
-/// let tag = HmacSha256::mac(b"key", b"message");
-/// assert!(bool::from(HmacSha256::new(b"key").chain(b"message").verify(&tag)));
+/// use straumr_tls::hash::{HmacKey, HmacSha256};
+/// let tag = HmacSha256::mac(HmacKey::new(b"key"), b"message");
+/// assert!(HmacSha256::new(HmacKey::new(b"key")).chain(b"message").verify(&tag).declassify());
 /// ```
 #[derive(Clone)]
 pub struct Hmac<D: Digest> {
@@ -36,44 +58,22 @@ pub struct Hmac<D: Digest> {
 
 impl<D: Digest> Hmac<D> {
     /// Creates an HMAC instance keyed with `key`.
-    pub fn new(key: &[u8]) -> Self {
-        // Reduce the key to a single zero-padded block.
-        let mut block = D::zeroed_block();
-        let buf = block.as_mut();
-        if key.len() > buf.len() {
-            // `H(key)` *is* the effective HMAC key for a long key; wipe this
-            // copy once it has been folded into the block (which is wiped
-            // below).
-            let mut hashed = D::digest(key);
-            let h = hashed.as_ref();
-            buf[..h.len()].copy_from_slice(h);
-            crate::zeroize::Zeroize::zeroize(hashed.as_mut());
-        } else {
-            buf[..key.len()].copy_from_slice(key);
-        }
-
-        let mut ipad_block = block;
-        let mut opad_block = block;
-        for b in ipad_block.as_mut() {
+    pub fn new(mut key: HmacKey<D>) -> Self {
+        let mut mac = Self {
+            inner: D::new(),
+            outer: D::new(),
+        };
+        // Both pads are key-equivalent. Reuse the guarded block in place.
+        let pad = key.0.bytes.as_mut();
+        for b in &mut *pad {
             *b ^= IPAD;
         }
-        for b in opad_block.as_mut() {
-            *b ^= OPAD;
+        mac.inner.update(pad);
+        for b in &mut *pad {
+            *b ^= IPAD ^ OPAD;
         }
-
-        let mut inner = D::new();
-        inner.update(ipad_block.as_ref());
-        let mut outer = D::new();
-        outer.update(opad_block.as_ref());
-
-        // K' and both pad blocks are trivially key-equivalent - `K' ^ ipad` is
-        // one XOR away from K' - so leaving them in the constructor's stack
-        // frame would defeat the careful `Drop` on `inner`/`outer` below.
-        crate::zeroize::Zeroize::zeroize(block.as_mut());
-        crate::zeroize::Zeroize::zeroize(ipad_block.as_mut());
-        crate::zeroize::Zeroize::zeroize(opad_block.as_mut());
-
-        Hmac { inner, outer }
+        mac.outer.update(pad);
+        mac
     }
 
     /// Feeds `data` into the MAC. May be called any number of times.
@@ -101,13 +101,10 @@ impl<D: Digest> Hmac<D> {
         }
         // Extract the hashers rather than moving them out of `self`, which the
         // `Drop` impl forbids; the leftover fresh hashers are wiped on drop.
-        let mut inner = core::mem::replace(&mut self.inner, D::new()).finalize();
-        let mut outer = core::mem::replace(&mut self.outer, D::new());
-        outer.update(inner.as_ref());
-        // The inner digest is keyed intermediate state (H(K ^ ipad || m)),
-        // not the tag; wipe it once it has been folded into the outer hash.
-        crate::zeroize::Zeroize::zeroize(inner.as_mut());
-        outer.finalize()
+        let inner =
+            crate::Zeroizing::digest(core::mem::replace(&mut self.inner, D::new()).finalize());
+        self.outer.update(inner.bytes.as_ref());
+        core::mem::replace(&mut self.outer, D::new()).finalize()
     }
 
     /// Consumes the MAC and checks it against `expected` in constant time.
@@ -117,17 +114,13 @@ impl<D: Digest> Hmac<D> {
     /// `==`.
     #[inline]
     pub fn verify(self, expected: &[u8]) -> Choice {
-        let mut tag = self.finalize();
-        let ok = tag.as_ref().ct_eq(expected);
-        // The recomputed tag is exactly what a forger wants; don't let it
-        // drop in the clear.
-        crate::zeroize::Zeroize::zeroize(tag.as_mut());
-        ok
+        let tag = crate::Zeroizing::digest(self.finalize());
+        tag.bytes.as_ref().ct_eq(expected)
     }
 
     /// Computes the tag for `data` under `key` in one call.
     #[inline]
-    pub fn mac(key: &[u8], data: &[u8]) -> D::Output {
+    pub fn mac(key: HmacKey<D>, data: &[u8]) -> D::Output {
         let mut h = Self::new(key);
         h.update(data);
         h.finalize()
@@ -190,18 +183,17 @@ pub(super) fn hmac_iterate_with<H, const B: usize>(
 ) where
     H: Copy + crate::zeroize::Zeroize,
 {
-    use crate::zeroize::Zeroize;
     let n = u.len();
-    let mut block = [0u8; B];
+    let mut block = crate::Zeroizing::new([0u8; B]);
     block[..n].copy_from_slice(u);
     block[n] = 0x80;
     block[B - len_field.len()..].copy_from_slice(len_field);
-    let mut h = *inner_h;
+    let mut h = crate::Zeroizing::new(*inner_h);
     for _ in 0..rounds {
-        h = *inner_h;
+        *h = *inner_h;
         compress(&mut h, &block);
         out(&h, &mut block[..n]);
-        h = *outer_h;
+        *h = *outer_h;
         compress(&mut h, &block);
         out(&h, &mut block[..n]);
         for (a, b) in acc.iter_mut().zip(&block[..n]) {
@@ -209,8 +201,6 @@ pub(super) fn hmac_iterate_with<H, const B: usize>(
         }
     }
     u.copy_from_slice(&block[..n]);
-    block.zeroize();
-    h.zeroize();
 }
 
 /// The shared raw-compression path behind the [`Digest::hmac_short`] fast
@@ -238,12 +228,11 @@ pub(super) fn hmac_short_with<H, const B: usize, const N: usize>(
 where
     H: Copy + crate::zeroize::Zeroize,
 {
-    use crate::zeroize::Zeroize;
     let total = buffered.len() + parts.iter().map(|p| p.len()).sum::<usize>();
     if total > max_msg || N > max_msg {
         return None;
     }
-    let mut block = [0u8; B];
+    let mut block = crate::Zeroizing::new([0u8; B]);
     block[..buffered.len()].copy_from_slice(buffered);
     let mut off = buffered.len();
     for part in parts {
@@ -252,7 +241,7 @@ where
     }
     block[total] = 0x80;
     put_len(((B + total) * 8) as u64, &mut block);
-    let mut h = *inner_h;
+    let mut h = crate::Zeroizing::new(*inner_h);
     compress(&mut h, &block);
 
     // The inner digest over its own padding, under the outer state.
@@ -260,13 +249,11 @@ where
     block[N..].fill(0);
     block[N] = 0x80;
     put_len(((B + N) * 8) as u64, &mut block);
-    h = *outer_h;
+    *h = *outer_h;
     compress(&mut h, &block);
     let mut tag = [0u8; N];
     out(&h, &mut tag);
 
-    block.zeroize();
-    h.zeroize();
     Some(tag)
 }
 
@@ -294,7 +281,7 @@ mod tests {
         fn check<D: Digest>() {
             let long_key = [0x5au8; 200];
             for key in [&b"pw"[..], &long_key[..]] {
-                let mac = Hmac::<D>::new(key);
+                let mac = Hmac::<D>::new(HmacKey::new(key));
                 for rounds in [0u32, 1, 2, 7] {
                     let mut u = mac.clone().chain(b"salt\0\0\0\x01").finalize();
                     let (mut acc, mut u_ref) = (u, u);
@@ -316,7 +303,7 @@ mod tests {
                 }
             }
             // A state that is not right after the pad block must be refused.
-            let mut mac = Hmac::<D>::new(b"k");
+            let mut mac = Hmac::<D>::new(HmacKey::new(b"k"));
             mac.update(b"x");
             let (mut u, mut acc) = (D::zeroed_output(), D::zeroed_output());
             assert!(!D::hmac_iterate(
@@ -368,7 +355,7 @@ mod tests {
             let long_key = [0x5au8; 200];
             let max = D::BLOCK_LEN - if D::BLOCK_LEN == 128 { 17 } else { 9 };
             for key in [&b"pw"[..], &long_key[..]] {
-                let mac = Hmac::<D>::new(key);
+                let mac = Hmac::<D>::new(HmacKey::new(key));
                 for len in 0..=D::BLOCK_LEN + 1 {
                     let want = reference::<D>(key, &msg[..len]);
                     // Everything streamed into the inner hasher, then `finalize`.
@@ -419,18 +406,18 @@ mod tests {
         let key = [0x0bu8; 20];
         let data = b"Hi There";
         assert_eq!(
-            HmacSha256::mac(&key, data),
+            HmacSha256::mac(HmacKey::new(&key), data),
             from_hex::<32>("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
         );
         assert_eq!(
-            Hmac::<crate::hash::Sha384>::mac(&key, data),
+            Hmac::<crate::hash::Sha384>::mac(HmacKey::new(&key), data),
             from_hex::<48>(
                 "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59c\
                  faea9ea9076ede7f4af152e8b2fa9cb6"
             )
         );
         assert_eq!(
-            Hmac::<crate::hash::Sha512>::mac(&key, data),
+            Hmac::<crate::hash::Sha512>::mac(HmacKey::new(&key), data),
             from_hex::<64>(
                 "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde\
                  daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
@@ -444,11 +431,11 @@ mod tests {
         let key = b"Jefe";
         let data = b"what do ya want for nothing?";
         assert_eq!(
-            HmacSha256::mac(key, data),
+            HmacSha256::mac(HmacKey::new(key), data),
             from_hex::<32>("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
         );
         assert_eq!(
-            Hmac::<crate::hash::Sha512>::mac(key, data),
+            Hmac::<crate::hash::Sha512>::mac(HmacKey::new(key), data),
             from_hex::<64>(
                 "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea250554\
                  9758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
@@ -462,7 +449,7 @@ mod tests {
         let key = [0xaau8; 131];
         let data = b"Test Using Larger Than Block-Size Key - Hash Key First";
         assert_eq!(
-            HmacSha256::mac(&key, data),
+            HmacSha256::mac(HmacKey::new(&key), data),
             from_hex::<32>("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
         );
     }
@@ -471,8 +458,8 @@ mod tests {
     fn streaming_matches_oneshot() {
         let key = b"secret key";
         let msg = b"The quick brown fox jumps over the lazy dog";
-        let oneshot = HmacSha256::mac(key, msg);
-        let mut h = HmacSha256::new(key);
+        let oneshot = HmacSha256::mac(HmacKey::new(key), msg);
+        let mut h = HmacSha256::new(HmacKey::new(key));
         for &byte in msg {
             h.update(&[byte]);
         }
@@ -483,16 +470,22 @@ mod tests {
     fn verify_constant_time() {
         let key = b"k";
         let msg = b"data";
-        let tag = HmacSha256::mac(key, msg);
-        assert!(bool::from(HmacSha256::new(key).chain(msg).verify(&tag)));
+        let tag = HmacSha256::mac(HmacKey::new(key), msg);
+        assert!(bool::from(
+            HmacSha256::new(HmacKey::new(key)).chain(msg).verify(&tag)
+        ));
 
         // A flipped bit must fail.
         let mut bad = tag;
         bad[0] ^= 1;
-        assert!(!bool::from(HmacSha256::new(key).chain(msg).verify(&bad)));
+        assert!(!bool::from(
+            HmacSha256::new(HmacKey::new(key)).chain(msg).verify(&bad)
+        ));
         // Wrong length must fail.
         assert!(!bool::from(
-            HmacSha256::new(key).chain(msg).verify(&tag[..31])
+            HmacSha256::new(HmacKey::new(key))
+                .chain(msg)
+                .verify(&tag[..31])
         ));
     }
 
@@ -500,17 +493,17 @@ mod tests {
     fn verify_rejects_short_and_long_tags() {
         let key = b"k";
         let msg = b"data";
-        let tag = HmacSha256::mac(key, msg);
+        let tag = HmacSha256::mac(HmacKey::new(key), msg);
 
         // The full-length tag verifies through the trait path.
-        let m = HmacSha256::new(key).chain(msg);
+        let m = HmacSha256::new(HmacKey::new(key)).chain(msg);
         assert!(bool::from(m.verify(&tag)));
 
         // A truncated tag must be rejected via the trait path: the default
         // `Hmac::verify` is length-strict for fixed-output MACs, so checking
         // only a prefix of the tag cannot forge a match.
         for trunc in [16usize, 24, 31] {
-            let m = HmacSha256::new(key).chain(msg);
+            let m = HmacSha256::new(HmacKey::new(key)).chain(msg);
             assert!(
                 !bool::from(m.verify(&tag[..trunc])),
                 "truncated tag of len {trunc} was accepted"
@@ -520,7 +513,7 @@ mod tests {
         // A trailing-zero-padded over-length tag must also fail.
         let mut over = [0u8; 40];
         over[..tag.len()].copy_from_slice(&tag);
-        let m = HmacSha256::new(key).chain(msg);
+        let m = HmacSha256::new(HmacKey::new(key)).chain(msg);
         assert!(!bool::from(m.verify(&over)));
     }
 }

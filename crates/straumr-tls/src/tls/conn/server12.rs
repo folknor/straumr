@@ -47,7 +47,7 @@ use crate::tls::{CertType, SupportedCipherSuite};
 
 #[cfg(test)]
 use crate::ec::BoxedEcdsaPrivateKey;
-use crate::ec::x25519::X25519PrivateKey;
+use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
 use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 
 use crate::rng::RngCore;
@@ -109,7 +109,10 @@ impl ServerConfig12 {
     pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         Self::from_common(
             Arc::default(),
-            Arc::new(crate::tls::opts::EngineIdentity::from_key(cert_chain, key)),
+            Arc::new(crate::tls::opts::EngineIdentity::from_key(
+                crate::tls::CertChain::new(cert_chain),
+                key,
+            )),
         )
     }
     pub(crate) fn from_common(
@@ -201,7 +204,7 @@ enum State {
 }
 
 /// A TLS 1.2 server connection.
-pub struct ServerConnection12<R: RngCore> {
+pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     config: alloc::sync::Arc<ServerConfig12>,
     rng: R,
     state: State,
@@ -240,7 +243,7 @@ pub struct ServerConnection12<R: RngCore> {
 
     /// mTLS: the client's certificate chain (leaf first) after parsing its
     /// `Certificate` message. Empty if the client offered no cert.
-    client_cert_chain: Vec<Vec<u8>>,
+    client_cert_chain: Option<crate::tls::CertChain>,
     /// mTLS: the client's leaf public key, recovered from the chain. `None`
     /// when the chain is empty.
     client_leaf_key: Option<AnyPublicKey>,
@@ -303,7 +306,7 @@ pub struct ServerConnection12<R: RngCore> {
 
 // The master secret lives in `session`, which scrubs it on drop.
 
-impl<R: RngCore> ServerConnection12<R> {
+impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     /// Creates a server awaiting a `ClientHello`. `rng` supplies the server
     /// random, the ephemeral key share, and (for RSA-PSS) the salt.
     /// The configuration is shared, unchanged, by every connection built
@@ -327,7 +330,7 @@ impl<R: RngCore> ServerConnection12<R> {
             peer_offered_reneg_info: false,
             peer_formats: false,
             peer_offered_record_size_limit: false,
-            client_cert_chain: Vec::new(),
+            client_cert_chain: None,
             client_leaf_key: None,
             ske_scheme: None,
             cert_request_schemes: Vec::new(),
@@ -347,8 +350,8 @@ impl<R: RngCore> ServerConnection12<R> {
         }
     }
 
-    pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.client_cert_chain
+    pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
+        self.client_cert_chain.as_ref()
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified
@@ -824,7 +827,8 @@ impl<R: RngCore> ServerConnection12<R> {
             self.resumed = true;
             // Resumption carries the issuing handshake's client identity
             // forward: restore the leaf so `peer_certificates()` reflects it.
-            self.client_cert_chain = rs.client_leaf.iter().cloned().collect();
+            self.client_cert_chain =
+                crate::tls::CertChain::new(rs.client_leaf.iter().cloned().collect());
 
             if let Some(kl) = self.config.common.key_log.as_ref() {
                 kl.log("CLIENT_RANDOM", &ch.random, rs.master_secret.bytes());
@@ -1171,7 +1175,7 @@ impl<R: RngCore> ServerConnection12<R> {
         let mut msg = alloc::vec![hs_type::CERTIFICATE];
         with_len_u24(&mut msg, |b| {
             with_len_u24(b, |list| {
-                for cert in &self.config.identity.chain {
+                for cert in self.config.identity.chain() {
                     with_len_u24(list, |c| c.extend_from_slice(cert));
                 }
             });
@@ -1251,28 +1255,28 @@ impl<R: RngCore> ServerConnection12<R> {
             .client_auth
             .as_ref()
             .ok_or(Error::InappropriateState)?;
-        if chain.is_empty() {
+        let Some(chain) = crate::tls::CertChain::new(chain) else {
             if policy.required {
                 return Err(Error::CertificateRequired);
             }
             self.transcript.update(raw);
-            self.client_cert_chain.clear();
+            self.client_cert_chain = None;
             self.client_leaf_key = None;
             self.state = State::WaitClientKeyExchange;
             return Ok(());
-        }
+        };
         if rpk {
             // RFC 7250 §4.4 leaves trust in a client raw key to the
             // application - here the configured allowlist, checked through
             // the helper the TLS 1.3 engine uses. Negotiation never selects
             // `RawPublicKey` with an empty allowlist, so `verify` is
             // unconditionally on.
-            let spki = &chain[0];
+            let spki = chain.leaf();
             super::peer::RawKeyTrust::pins(&self.config.common.expected_client_raw_public_keys)
                 .check(spki)?;
             let leaf_key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
             self.transcript.update(raw);
-            self.client_cert_chain = chain;
+            self.client_cert_chain = Some(chain);
             self.client_leaf_key = Some(leaf_key);
             self.state = State::WaitClientKeyExchange;
             return Ok(());
@@ -1301,7 +1305,7 @@ impl<R: RngCore> ServerConnection12<R> {
             Some(&now),
         )?;
         self.transcript.update(raw);
-        self.client_cert_chain = chain;
+        self.client_cert_chain = Some(chain);
         self.client_leaf_key = Some(leaf_key);
         self.state = State::WaitClientKeyExchange;
         Ok(())
@@ -1377,7 +1381,7 @@ impl<R: RngCore> ServerConnection12<R> {
         let point: Vec<u8> = match group {
             NamedGroup::X25519 => {
                 let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
-                let pk = sk.public_key().to_vec();
+                let pk = sk.public_key().as_bytes().to_vec();
                 self.x25519 = Some(sk);
                 pk
             }
@@ -1443,14 +1447,16 @@ impl<R: RngCore> ServerConnection12<R> {
         let suite = hello.suite;
 
         // Complete ECDHE and derive the premaster.
-        let premaster: Vec<u8> = match group {
+        let premaster: crate::Zeroizing<Vec<u8>> = match group {
             NamedGroup::X25519 => {
                 let sk = self.x25519.as_ref().ok_or(Error::InappropriateState)?;
                 let peer: [u8; 32] = cke.point.as_slice().try_into().map_err(|_| Error::Decode)?;
+                let peer = X25519PublicKey::from_bytes(peer);
                 // RFC 7748 §6.1: reject the all-zero (small-order) DH output.
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?
                     .to_vec()
+                    .into()
             }
             NamedGroup::SECP256R1 => {
                 let sk = self.p256.as_ref().ok_or(Error::InappropriateState)?;
@@ -1475,17 +1481,16 @@ impl<R: RngCore> ServerConnection12<R> {
         self.transcript.update(raw);
         let cr = hello.client_random;
         let sr = hello.server_random;
-        let mut premaster = premaster;
-        let master = crate::tls::secret::MasterSecret::from(if self.ems_negotiated {
+        let master = if self.ems_negotiated {
             let sh = self.transcript.current_hash();
             self.ems_session_hash = Some(sh.as_slice().to_vec());
             extended_master_secret(suite.hash, &premaster, sh.as_slice())
         } else {
             master_secret(suite.hash, &premaster, &cr, &sr)
-        });
+        };
         // The raw ECDHE premaster is no longer needed once the master secret is
         // derived; scrub it so it does not linger in freed memory.
-        super::wipe(&mut premaster);
+        drop(premaster);
         if let Some(kl) = self.config.common.key_log.as_ref() {
             kl.log("CLIENT_RANDOM", &cr, master.bytes());
         }
@@ -1644,7 +1649,10 @@ impl<R: RngCore> ServerConnection12<R> {
         // `<0..2^16-1>` too, and a leaf that fits the plaintext's `leaf_len`
         // but pushes `nonce ‖ plaintext ‖ tag` past 65 535 bytes would trip
         // the record encoder's length assertion.
-        let client_leaf = self.client_cert_chain.first().cloned();
+        let client_leaf = self
+            .client_cert_chain
+            .as_ref()
+            .map(|chain| chain.leaf().to_vec());
         let alpn_len = self.alpn_negotiated.as_ref().map_or(0, Vec::len);
         let ticket = if client_leaf
             .as_ref()
@@ -1720,7 +1728,7 @@ fn apply_downgrade_sentinel(sr: &mut [u8; 32]) {
     sr[24..].copy_from_slice(&SENTINEL);
 }
 
-impl<R: RngCore> Engine12 for ServerConnection12<R> {
+impl<R: RngCore + crate::rng::CryptoRng> Engine12 for ServerConnection12<R> {
     fn records(&mut self) -> &mut Records12 {
         &mut self.rec
     }
@@ -1759,7 +1767,7 @@ impl<R: RngCore> Engine12 for ServerConnection12<R> {
 
 /// Established-state export / import (live process handover, see
 /// `crate::tls::handover`).
-impl<R: RngCore> ServerConnection12<R> {
+impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     pub(crate) fn export_established(&self) -> Result<crate::tls::handover::Established, Error> {
         use crate::tls::handover::{Established, Tls12Detail, VersionDetail};
         if self.state != State::Connected {
@@ -1889,8 +1897,9 @@ mod tests {
             BoxedRsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
                 .unwrap();
         let mut pss = ServerConfig12::with_rsa(Vec::new(), key);
-        Arc::make_mut(&mut pss.identity).form =
-            LeafRsaForm::RsaPss(Some(crate::x509::PssHash::Sha256));
+        Arc::make_mut(&mut pss.identity).form = LeafRsaForm::RsaPss(
+            crate::x509::PssRestriction::for_hash(crate::hash::HashId::Sha256),
+        );
         assert!(matches!(
             pss.signature_scheme(&s(&[0x0401, 0x0804])),
             Err(Error::HandshakeFailure)
@@ -2413,7 +2422,7 @@ mod tests {
         let (body, raw) = encode_client_certificate_12(&cert_der);
         s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw)
             .expect("in-window client cert should be accepted");
-        assert_eq!(s.client_cert_chain.len(), 1);
+        assert_eq!(s.client_cert_chain.as_ref().unwrap().as_slice().len(), 1);
         assert!(s.client_leaf_key.is_some());
         assert_eq!(s.state, State::WaitClientKeyExchange);
     }
@@ -2516,7 +2525,8 @@ mod tests {
         // plaintext's `leaf_len`): used to panic in the NST encoder.
         let max_leaf = Ticket12Plaintext::max_client_leaf_len(0);
         assert!(max_leaf < Ticket12Plaintext::MAX_CLIENT_LEAF_LEN);
-        engine.client_cert_chain = alloc::vec![alloc::vec![0x30u8; max_leaf + 1]];
+        engine.client_cert_chain =
+            crate::tls::CertChain::new(alloc::vec![alloc::vec![0x30u8; max_leaf + 1]]);
         assert_eq!(
             nst_ticket_len(&mut engine),
             0,
@@ -2528,7 +2538,8 @@ mod tests {
                 .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new([0x44u8; 32])))
                 .configure(|opts| opts.verification_time = Some(now.clone())),
         );
-        engine.client_cert_chain = alloc::vec![alloc::vec![0x30u8; max_leaf]];
+        engine.client_cert_chain =
+            crate::tls::CertChain::new(alloc::vec![alloc::vec![0x30u8; max_leaf]]);
         assert_eq!(
             nst_ticket_len(&mut engine),
             0,
@@ -2547,7 +2558,8 @@ mod tests {
                     })
                     .configure(|opts| opts.verification_time = Some(now.clone())),
             );
-            engine.client_cert_chain = alloc::vec![alloc::vec![0x30u8; leaf]];
+            engine.client_cert_chain =
+                crate::tls::CertChain::new(alloc::vec![alloc::vec![0x30u8; leaf]]);
             assert_eq!(nst_ticket_len(&mut engine), expect, "leaf of {leaf} bytes");
         }
     }
@@ -2627,7 +2639,8 @@ mod tests {
             client_leaf: None,
         };
         // Sealed under the raw configured key, as the old code did.
-        let legacy_ticket = seal_ticket(&mut engine.rng, &key, plain.encode()).unwrap();
+        let legacy_ticket =
+            seal_ticket(&mut engine.rng, &crate::Zeroizing::new(key), plain.encode()).unwrap();
         let mut server = ticket_engine(cfg());
         assert!(server.try_resume(&legacy_ticket, &[TICKET_SUITE]).is_none());
     }
@@ -2943,7 +2956,7 @@ mod tests {
             let mut comp = alloc::vec![0x02 | (unc[unc.len() - 1] & 1)];
             comp.extend_from_slice(&unc[1..1 + flen]);
             assert!(
-                crate::ec::BoxedEcdsaPublicKey::from_sec1(curve, &comp).is_ok(),
+                crate::ec::BoxedEcPublicKey::from_sec1(curve, &comp).is_ok(),
                 "fixture: the compressed form decodes in from_sec1"
             );
             assert!(matches!(

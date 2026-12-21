@@ -27,13 +27,13 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
     };
     let (signer, pem) = match &key {
         SigningKey::Rsa(k) if kind.starts_with("pss") => {
-            use straumr_tls::{der::*, x509::PssHash};
+            use straumr_tls::{der::*, hash::HashId};
             let signer = CertSigner::RsaPss(
                 k,
                 match kind {
-                    "pss256" => PssHash::Sha256,
-                    "pss384" => PssHash::Sha384,
-                    "pss512" => PssHash::Sha512,
+                    "pss256" => HashId::Sha256,
+                    "pss384" => HashId::Sha384,
+                    "pss512" => HashId::Sha512,
                     _ => unreachable!(),
                 },
             );

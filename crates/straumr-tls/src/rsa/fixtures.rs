@@ -1,20 +1,16 @@
-//! Test keys, raw primitive checks and non-profile PSS parameters.
+//! Test keys, raw primitive checks and generation.
 use super::key::{
     public_exponent_shape, validate_crt_consistency, validate_private_components,
     validate_private_exponent, validate_public_params,
 };
 use super::private_op::raw_private_checked_boxed;
-use super::{
-    BoxedRsaPrivateKey, Error, Mgf1Scheme, PssSalt, PssShake, PssSpec, RsaPolicy, ShakeScheme, emsa,
-};
+use super::{BoxedRsaPrivateKey, Error, RsaPolicy, emsa};
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeEq;
-use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngCore};
 use alloc::{vec, vec::Vec};
 
-/// Smallest modulus [`BoxedRsaPrivateKey::generate`] /
-/// [`try_generate`] produce and
+/// Smallest modulus [`try_generate`] produces and
 /// [`from_crt_components`] accepts:
 /// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
 ///
@@ -70,7 +66,7 @@ pub(super) fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<
 /// CRT values and recompute them) plus a comparison of the supplied CRT
 /// values against the recomputed ones:
 /// * `n` of 256 to 16384 bits (the keygen floor - lower than the
-///   1024-bit parse floor - so any key [`generate`](BoxedRsaPrivateKey::generate)
+///   1024-bit parse floor - so any key [`try_generate`]
 ///   makes can be rebuilt here);
 /// * `e` odd, `3 ≤ e < n`, `e < 2^256`; `1 ≤ d < n`;
 /// * `p`, `q` odd, `> 1`, distinct, and `p · q = n`;
@@ -193,97 +189,7 @@ pub(super) fn from_pkcs8_pem_encrypted(
     BoxedRsaPrivateKey::from_pkcs8_der(&inner)
 }
 
-impl BoxedRsaPrivateKey {
-    /// Generates a runtime-sized RSA key pair with a `bits`-bit modulus and
-    /// public exponent `e` (commonly 65537). The primes are `⌈bits/2⌉` and
-    /// `⌊bits/2⌋` bits (equal for an even `bits`), each with its top two bits
-    /// set, so `n` has exactly `bits` bits for odd sizes too. `rounds` is the
-    /// Miller-Rabin count per candidate; it is clamped *up* to a
-    /// size-appropriate floor (FIPS 186-5 Table B.1; see
-    /// `prime::min_mr_rounds`), so passing 0 cannot yield a composite factor.
-    ///
-    /// Sizes below 2048 bits are insecure and supported for legacy interop
-    /// only. [`try_generate`] is the fallible form, and
-    /// also caps `bits` at the size the parsers accept back.
-    ///
-    /// # Panics
-    /// Panics on parameters that can never yield a usable key rather than
-    /// looping forever or producing a broken one:
-    /// * `bits < 256` - see `MIN_RSA_KEYGEN_BITS` for why that floor;
-    /// * `e < 3`, `e` even, `e ≥ 2^256` or `e ≥ 2^(bits − 1)` - an even `e`
-    ///   is never coprime to `φ(n)` (the loop would spin forever), `e = 1`
-    ///   makes `d = 1` (encryption is the identity), FIPS 186-5 §A.1.1
-    ///   bounds `e` below `2^256`, and `e` must stay below `n`.
-    ///
-    /// # Side channels
-    /// Key generation is shaped independently of the secret material it
-    /// produces: `d = e⁻¹ mod φ(n)` comes from the fixed-trip-count
-    /// [`inv_mod_ct_boxed`](crate::bignum::test_support::ct_inverse::inv_mod_ct_boxed), and the
-    /// primality test of the candidate that becomes `p` or `q` uses no
-    /// division instruction and a fixed number of squarings per Miller-Rabin
-    /// round. What remains observable is public by nature: how many
-    /// candidates were rejected, and whether the `|p − q|` / coprimality
-    /// checks forced a redraw. Still generate keys somewhere an attacker
-    /// cannot take power measurements. Every *use* of the key stays on the
-    /// constant-time ladders; `qInv` for the PKCS#1 export comes from the
-    /// constant-time CRT precomputation.
-    ///
-    /// `rng` must be a cryptographically secure CSPRNG (see [`CryptoRng`]).
-    pub(crate) fn generate<R: RngCore + CryptoRng>(
-        bits: usize,
-        e: BoxedUint,
-        rng: &mut R,
-        rounds: usize,
-    ) -> Self {
-        assert!(
-            bits >= MIN_RSA_KEYGEN_BITS,
-            "RSA key generation: bits must be >= {MIN_RSA_KEYGEN_BITS} (got {bits})"
-        );
-        assert!(
-            keygen_exponent_ok(bits, &e),
-            "RSA key generation: e must be odd, >= 3, < 2^256 and < 2^(bits - 1)"
-        );
-        generate_unchecked(bits, e, rng, rounds)
-    }
-
-    /// Signs `msg` with RSA-PSS using an explicit salt length (in octets).
-    /// `salt_len == 0` is permitted; the maximum is bounded by the modulus
-    /// size (`Error::MessageTooLong` otherwise).
-    pub(crate) fn sign_pss_with_salt_len<D: Digest, R: RngCore>(
-        &self,
-        msg: &[u8],
-        salt_len: usize,
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        self.sign_pss_with_salt_len_mgf::<D, D, R>(msg, salt_len, rng)
-    }
-
-    /// [`sign_pss_with_salt_len`](Self::sign_pss_with_salt_len) with a
-    /// distinct MGF1 hash `M` (RFC 8017 §8.1 allows it to differ from the
-    /// message hash `D`). The common case is `M == D`, which is
-    /// [`sign_pss_with_salt_len`](Self::sign_pss_with_salt_len).
-    pub(crate) fn sign_pss_with_salt_len_mgf<D: Digest, M: Digest, R: RngCore>(
-        &self,
-        msg: &[u8],
-        salt_len: usize,
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(salt_len)).sign(self, msg, rng)
-    }
-
-    /// Signs `msg` with RSASSA-PSS-SHAKE (RFC 8702): `X` (SHAKE128 or
-    /// SHAKE256) is the hash and the mask generation function, the salt is
-    /// `X::OUTPUT_LEN` octets (the RFC 8702 §3.1 profile).
-    pub(crate) fn sign_pss_shake<X: PssShake, R: RngCore>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        PssSpec::<ShakeScheme<X>>::new(PssSalt::Digest).sign(self, msg, rng)
-    }
-}
-
-/// Fallible [`generate`](BoxedRsaPrivateKey::generate): any `bits` in
+/// Generate a test key with any modulus size in
 /// `256..=16384` (odd sizes included), returning an error instead of
 /// panicking on out-of-range parameters.
 ///
@@ -307,10 +213,7 @@ pub(crate) fn try_generate<R: RngCore + CryptoRng>(
     Ok(generate_unchecked(bits, e, rng, rounds))
 }
 
-/// The key-generation loop proper, for parameters [`generate`] /
-/// [`try_generate`] have already checked.
-///
-/// [`generate`]: BoxedRsaPrivateKey::generate
+/// Key-generation loop after parameter checks.
 fn generate_unchecked<R: RngCore + CryptoRng>(
     bits: usize,
     e: BoxedUint,

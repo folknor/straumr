@@ -71,18 +71,18 @@ macro_rules! schedule {
         }
 
         impl $name {
-            pub(crate) fn new(key: &[u8; $bytes]) -> Self {
+            pub(crate) fn new(key: &crate::Zeroizing<[u8; $bytes]>) -> Self {
                 Self::expand(key, detect_backend())
             }
 
             #[cfg(test)]
-            pub(crate) fn new_software(key: &[u8; $bytes]) -> Self {
+            pub(crate) fn new_software(key: &crate::Zeroizing<[u8; $bytes]>) -> Self {
                 Self::expand(key, Backend::Software)
             }
 
-            fn expand(key: &[u8; $bytes], backend: Backend) -> Self {
+            fn expand(key: &crate::Zeroizing<[u8; $bytes]>, backend: Backend) -> Self {
                 let mut keys = crate::Zeroizing::new([[0; 16]; $nr + 1]);
-                key_expansion(backend, key, keys.as_flattened_mut());
+                key_expansion(backend, &key[..], keys.as_flattened_mut());
                 Self { keys, backend }
             }
         }
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "encrypt_blocks needs whole blocks")]
     fn encrypt_blocks_rejects_partial_block() {
-        let cipher = AesKey::from(Aes128::new(&[0u8; 16]));
+        let cipher = AesKey::from(Aes128::new(&crate::Zeroizing::new([0u8; 16])));
         let mut buf = [0u8; 24];
         cipher.encrypt_blocks(&mut buf);
     }
@@ -316,7 +316,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "decrypt_blocks needs whole blocks")]
     fn decrypt_blocks_rejects_partial_block() {
-        let cipher = AesKey::from(Aes256::new(&[0u8; 32]));
+        let cipher = AesKey::from(Aes256::new(&crate::Zeroizing::new([0u8; 32])));
         let mut buf = [0u8; 40];
         cipher.decrypt_blocks(&mut buf);
     }
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn fips197_aes128() {
         let key = from_hex::<16>("000102030405060708090a0b0c0d0e0f");
-        let cipher = AesKey::from(Aes128::new(&key));
+        let cipher = AesKey::from(Aes128::new(&crate::Zeroizing::new(key)));
         let mut block = from_hex::<16>("00112233445566778899aabbccddeeff");
         cipher.encrypt_block(&mut block);
         assert_eq!(block, from_hex::<16>("69c4e0d86a7b0430d8cdb78070b4c55a"));
@@ -336,7 +336,7 @@ mod tests {
     fn fips197_aes256() {
         let key =
             from_hex::<32>("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let cipher = AesKey::from(Aes256::new(&key));
+        let cipher = AesKey::from(Aes256::new(&crate::Zeroizing::new(key)));
         let mut block = from_hex::<16>("00112233445566778899aabbccddeeff");
         cipher.encrypt_block(&mut block);
         assert_eq!(block, from_hex::<16>("8ea2b7ca516745bfeafc49904b496089"));
@@ -368,8 +368,8 @@ mod tests {
             ($ty:ident, $kb:literal) => {{
                 let mut key = [0u8; $kb];
                 fill(0xA5A5_0000 + $kb, &mut key);
-                let hw = AesKey::from($ty::new(&key));
-                let sw = AesKey::from($ty::new_software(&key));
+                let hw = AesKey::from($ty::new(&crate::Zeroizing::new(key)));
+                let sw = AesKey::from($ty::new_software(&crate::Zeroizing::new(key)));
 
                 // Single block.
                 let mut a = [0u8; 16];
@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn roundtrip_all_byte_values() {
         let key = from_hex::<16>("2b7e151628aed2a6abf7158809cf4f3c");
-        let cipher = AesKey::from(Aes128::new(&key));
+        let cipher = AesKey::from(Aes128::new(&crate::Zeroizing::new(key)));
         for v in 0u16..=255 {
             let original = [v as u8; 16];
             let mut block = original;

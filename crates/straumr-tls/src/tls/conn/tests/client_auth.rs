@@ -10,7 +10,6 @@ use super::*;
 fn rsa_client_certificates_under_mtls() {
     use crate::test_util::rsa_test_key_b;
     use crate::tls::opts::EngineIdentity;
-    use crate::x509::PssHash;
 
     let client_key = rsa_test_key_b();
     let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
@@ -21,7 +20,7 @@ fn rsa_client_certificates_under_mtls() {
     );
     let rsae_cert = Certificate::self_signed(&client_key, &name, &validity, 1, false).unwrap();
     let pss384_cert = Certificate::self_signed_general(
-        &CertSigner::RsaPss(&boxed, PssHash::Sha384),
+        &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha384),
         &name,
         &validity,
         2,
@@ -54,7 +53,7 @@ fn rsa_client_certificates_under_mtls() {
         let mut server = ServerConnection::new(server_config, srng);
         drive_pair(&mut client, &mut server);
         assert!(!client.is_handshaking() && !server.is_handshaking());
-        assert_eq!(server.peer_certificates().len(), 1);
+        assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
         client.send_application_data(b"mtls-rsa-ping").unwrap();
         let c = client.write_tls();
         server.read_tls(&c);
@@ -120,7 +119,7 @@ fn mtls_required_round_trip() {
     assert!(!client.is_handshaking() && !server.is_handshaking());
 
     // The server has the client's leaf cert in its peer-certificates view.
-    assert_eq!(server.peer_certificates().len(), 1);
+    assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
 
     // App data flows both ways.
     client.send_application_data(b"mtls-ping").unwrap();
@@ -255,7 +254,7 @@ fn mtls_optional_no_cert() {
 
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
-    assert!(server.peer_certificates().is_empty());
+    assert!(server.peer_certificates().is_none());
 }
 
 // ----- mTLS (commit 5) -----
@@ -316,7 +315,7 @@ fn tls12_mtls_required_roundtrip() {
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
     // Server learned the client's leaf cert.
-    assert_eq!(server.peer_certificates().len(), 1);
+    assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
 
     // App data both ways under mTLS.
     client.send_application_data(b"mtls12-ping").unwrap();
@@ -365,10 +364,10 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
     let mut server_roots = RootCertStore::new();
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let no_pss = SignaturePolicy::empty()
-        .permit("rsa-pkcs1-sha256")
-        .permit("rsa-pkcs1-sha384")
-        .permit("ecdsa-with-sha256")
-        .permit("ecdsa-secp256r1-sha256");
+        .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256)
+        .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha384)
+        .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
+        .permit(crate::signature_registry::AlgorithmId::EcdsaP256Sha256);
     let server_config = server_config
         .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true)))
         .configure(|opts| opts.signature_policy = no_pss)
@@ -386,7 +385,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
         server.peer_signature_scheme(),
         Some(crate::signature_registry::SignatureScheme::RSA_PKCS1_SHA256)
     );
-    assert_eq!(server.peer_certificates().len(), 1);
+    assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
 }
 
 /// mTLS with `required = false`: client has a cert and presents it - same
@@ -438,7 +437,7 @@ fn tls12_mtls_optional_with_cert() {
 
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
-    assert_eq!(server.peer_certificates().len(), 1);
+    assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
 }
 
 /// mTLS with `required = false` and a client that has no cert: the client
@@ -468,7 +467,7 @@ fn tls12_mtls_optional_without_cert() {
 
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
-    assert!(server.peer_certificates().is_empty());
+    assert!(server.peer_certificates().is_none());
 }
 
 /// mTLS with `required = true`: client has no cert, sends an empty
@@ -596,7 +595,7 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
 fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
     use crate::tls::codec::SignatureScheme;
     use crate::tls::opts::EngineIdentity;
-    use crate::x509::{CertSigner, PssHash};
+    use crate::x509::CertSigner;
 
     let client_key = crate::test_util::rsa_test_key_b();
     let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
@@ -610,7 +609,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         .to_der()
         .to_vec();
     let pss_cert = Certificate::self_signed_general(
-        &CertSigner::RsaPss(&boxed, PssHash::Sha256),
+        &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha256),
         &name,
         &validity,
         2,

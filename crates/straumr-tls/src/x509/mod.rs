@@ -43,7 +43,7 @@ pub use ocsp::{
     VerifiedStaple,
 };
 pub use privkey::{AnyPrivateKey, Pkcs8ReadOptions};
-pub use pubkey::{AnyPublicKey, PssHash, PssParams, PssRestriction};
+pub use pubkey::{AnyPublicKey, PssParams, PssRestriction};
 pub use sct::{CtLog, MAX_SCTS, Sct, SctVerification, SctVersion};
 pub use serial::SerialNumber;
 pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};

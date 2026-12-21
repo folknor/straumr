@@ -92,7 +92,7 @@ impl<D: Digest> HmacDrbg<D> {
             *b = 0x01;
         }
         let mut drbg = HmacDrbg {
-            keyed: Hmac::new(k.bytes.as_ref()),
+            keyed: Hmac::new(crate::hash::HmacKey::new(k.bytes.as_ref())),
             v,
             reseed_counter: 1,
         };
@@ -121,7 +121,7 @@ impl<D: Digest> HmacDrbg<D> {
         let end = 2 + provided.len();
         parts[2..end].copy_from_slice(provided);
         let k = Zeroizing::digest(self.keyed.mac_parts(&parts[..end]));
-        self.keyed = Hmac::new(k.bytes.as_ref());
+        self.keyed = Hmac::new(crate::hash::HmacKey::new(k.bytes.as_ref()));
         self.v.bytes = self.mac_v();
     }
 
@@ -309,7 +309,7 @@ mod tests {
         }
         impl<D: Digest> Ref<D> {
             fn hmac(&self, parts: &[&[u8]]) -> D::Output {
-                let mut m = Hmac::<D>::new(self.k.as_ref());
+                let mut m = Hmac::<D>::new(crate::hash::HmacKey::new(self.k.as_ref()));
                 for p in parts {
                     m.update(p);
                 }
@@ -479,14 +479,14 @@ mod tests {
                 if sep == 1 && provided.iter().all(|p| p.is_empty()) {
                     break;
                 }
-                let mut mac = Hmac::<Sha256>::new(&self.k);
+                let mut mac = Hmac::<Sha256>::new(crate::hash::HmacKey::new(&self.k));
                 mac.update(&self.v);
                 mac.update(&[sep]);
                 for p in provided {
                     mac.update(p);
                 }
                 self.k = mac.finalize();
-                self.v = Hmac::<Sha256>::mac(&self.k, &self.v);
+                self.v = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(&self.k), &self.v);
             }
         }
 
@@ -495,7 +495,7 @@ mod tests {
                 self.update(&[additional]);
             }
             for chunk in out.chunks_mut(32) {
-                self.v = Hmac::<Sha256>::mac(&self.k, &self.v);
+                self.v = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(&self.k), &self.v);
                 chunk.copy_from_slice(&self.v[..chunk.len()]);
             }
             self.update(&[additional]);

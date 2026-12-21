@@ -4,7 +4,7 @@
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use alloc::vec::Vec;
 
-use super::{AnyPublicKey, Error, PssHash, PssRestriction, algorithm_identifier, oid};
+use super::{AnyPublicKey, Error, PssRestriction, algorithm_identifier, oid};
 use crate::der::{encode_sequence, oid_tlv};
 use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
 use crate::hash::{Digest, HashId, Sha256, Sha384, Sha512};
@@ -45,7 +45,7 @@ pub enum CertSigner<'a> {
     /// that refuses PKCS#1 v1.5.
     ///
     /// [`PssParams::for_hash`]: super::PssParams::for_hash
-    RsaPss(&'a BoxedRsaPrivateKey, PssHash),
+    RsaPss(&'a BoxedRsaPrivateKey, HashId),
     /// An ECDSA signing key.
     Ecdsa(&'a BoxedEcdsaPrivateKey),
 
@@ -136,17 +136,17 @@ impl SignatureAlgId {
     }
 
     /// The PSS digest of the three `RsaPss*` variants, `None` otherwise.
-    fn pss_hash(self) -> Option<PssHash> {
+    fn pss_hash(self) -> Option<HashId> {
         match self {
-            SignatureAlgId::RsaPssSha256 => Some(PssHash::Sha256),
-            SignatureAlgId::RsaPssSha384 => Some(PssHash::Sha384),
-            SignatureAlgId::RsaPssSha512 => Some(PssHash::Sha512),
+            SignatureAlgId::RsaPssSha256 => Some(HashId::Sha256),
+            SignatureAlgId::RsaPssSha384 => Some(HashId::Sha384),
+            SignatureAlgId::RsaPssSha512 => Some(HashId::Sha512),
             _ => None,
         }
     }
 }
 
-fn rsassa_pss_algid(hash: PssHash) -> Vec<u8> {
+fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
     let params = PssRestriction::for_hash(hash).encode_params();
     encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params].concat())
 }
@@ -193,9 +193,9 @@ impl CertSigner<'_> {
         match self {
             CertSigner::Rsa(k) => Ok(k.sign_pkcs1v15::<Sha256>(tbs)?),
             CertSigner::RsaPss(k, hash) => match hash {
-                PssHash::Sha256 => sign_pss_deterministic::<Sha256>(k, tbs),
-                PssHash::Sha384 => sign_pss_deterministic::<Sha384>(k, tbs),
-                PssHash::Sha512 => sign_pss_deterministic::<Sha512>(k, tbs),
+                HashId::Sha256 => sign_pss_deterministic::<Sha256>(k, tbs),
+                HashId::Sha384 => sign_pss_deterministic::<Sha384>(k, tbs),
+                HashId::Sha512 => sign_pss_deterministic::<Sha512>(k, tbs),
             },
             CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Ec)?.to_der()),
             // Ed25519 is PureEdDSA: the raw 64-byte R‖S over the message itself.

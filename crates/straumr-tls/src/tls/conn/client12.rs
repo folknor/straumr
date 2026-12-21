@@ -42,8 +42,8 @@ use super::resume::client::{SessionScope, SessionVersion};
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
 use crate::tls::{CertType, SupportedCipherSuite};
 
-use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
+use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
+use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
 use crate::tls::SigningKey;
 
 use crate::rng::RngCore;
@@ -218,7 +218,7 @@ fn drop_unusable_session(config: &mut ClientConfig12, server_name: &str) {
 }
 
 /// Parses a peer's ECDHE public value as an **uncompressed** SEC1 point on
-/// `curve`. `BoxedEcdsaPublicKey::from_sec1` also decodes the compressed
+/// `curve`. `BoxedEcPublicKey::from_sec1` also decodes the compressed
 /// forms (`0x02`/`0x03`), which the protocol does not allow: RFC 8422
 /// §5.4.1 deprecates every point format but `uncompressed` (the only one we
 /// advertise in `ec_point_formats`), and RFC 8446 §4.2.8.2 defines `UncompressedPointRepresentation` only. Pin the form and
@@ -227,11 +227,11 @@ fn drop_unusable_session(config: &mut ClientConfig12, server_name: &str) {
 pub(crate) fn peer_uncompressed_point(
     curve: CurveId,
     bytes: &[u8],
-) -> Result<BoxedEcdsaPublicKey, Error> {
+) -> Result<BoxedEcPublicKey, Error> {
     if bytes.len() != 1 + 2 * curve.field_len() || bytes[0] != 0x04 {
         return Err(Error::IllegalParameter);
     }
-    BoxedEcdsaPublicKey::from_sec1(curve, bytes).map_err(|_| Error::Decode)
+    BoxedEcPublicKey::from_sec1(curve, bytes).map_err(|_| Error::Decode)
 }
 
 /// Whether the leaf's public key is compatible with `kind` (matches what the
@@ -262,7 +262,7 @@ pub(super) fn check_signing_curve(
     let named = match curve {
         CurveId::P256 => NamedGroup::SECP256R1,
         CurveId::P384 => NamedGroup::SECP384R1,
-        CurveId::P521 => NamedGroup(25),
+        CurveId::P521 => NamedGroup::SECP521R1,
     };
     if groups.contains(&named) {
         Ok(())
@@ -337,7 +337,7 @@ pub struct ClientConnection12 {
     session: Session12,
 
     /// Peer certificate chain (leaf first), populated from `Certificate`.
-    cert_chain: Vec<Vec<u8>>,
+    cert_chain: Option<crate::tls::CertChain>,
     /// Peer leaf public key, extracted from the leaf cert (verified or raw).
     leaf_key: Option<AnyPublicKey>,
     verified_server: Option<super::peer::VerifiedServer>,
@@ -428,7 +428,7 @@ impl ClientConnection12 {
     /// [`ClientConfig12::cipher_suites`] restriction excludes every suite
     /// this engine supports - failing closed at construction instead of
     /// silently widening the offer back to the defaults.
-    pub fn new<R: RngCore>(
+    pub fn new<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: &str,
         rng: &mut R,
@@ -445,7 +445,7 @@ impl ClientConnection12 {
 
     /// Test shorthand for [`Self::try_new_with_offer`] that panics on error.
     #[cfg(test)]
-    pub(crate) fn new_with_offer<R: RngCore>(
+    pub(crate) fn new_with_offer<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: &str,
         rng: &mut R,
@@ -460,7 +460,7 @@ impl ClientConnection12 {
     /// key-exchange-group offer. The given suites are filtered to those we
     /// recognise; unknown codepoints are silently dropped. Fails with
     /// `HandshakeFailure` when the ClientHello cannot be encoded.
-    pub(crate) fn try_new_with_offer<R: RngCore>(
+    pub(crate) fn try_new_with_offer<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: &str,
         rng: &mut R,
@@ -517,7 +517,7 @@ impl ClientConnection12 {
             offered_groups: groups.to_vec(),
             session: Session12::Unnegotiated,
 
-            cert_chain: Vec::new(),
+            cert_chain: None,
             leaf_key: None,
             verified_server: None,
             peer_signature_scheme: None,
@@ -566,7 +566,7 @@ impl ClientConnection12 {
     /// curves (the 1.2 ECDHE keys never appear in the ClientHello, so they need
     /// not match anything sent). Extended Master Secret is treated as offered -
     /// the hybrid ClientHello always carries it.
-    pub(crate) fn adopt_sent_client_hello<R: RngCore>(
+    pub(crate) fn adopt_sent_client_hello<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: &str,
         sent_ch: &[u8],
@@ -644,7 +644,7 @@ impl ClientConnection12 {
             offered_groups: groups,
             session: Session12::Unnegotiated,
 
-            cert_chain: Vec::new(),
+            cert_chain: None,
             leaf_key: None,
             verified_server: None,
             peer_signature_scheme: None,
@@ -812,8 +812,8 @@ impl ClientConnection12 {
         self.visible_suite().map(|_| self.rec.version())
     }
 
-    pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.cert_chain
+    pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
+        self.cert_chain.as_ref()
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified
@@ -1449,36 +1449,35 @@ impl ClientConnection12 {
                 &self.config.common.expected_raw_public_keys,
             )
             .check(&spki)?;
-            (alloc::vec![spki], key)
+            (
+                crate::tls::CertChain::new(alloc::vec![spki]).ok_or(Error::BadCertificate)?,
+                key,
+            )
         } else {
             let chain = CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain();
-            if chain.is_empty() {
-                return Err(Error::BadCertificate);
-            }
+            let chain = crate::tls::CertChain::new(chain).ok_or(Error::BadCertificate)?;
 
-            // Reject malformed leaves regardless of policy.
-            let leaf = super::peer::parse_leaf(&chain)?;
-
-            let key =
-                if self.config.common.chain_status == crate::tls::config::ChainStatus::Verified {
-                    let now = crate::tls::pki::verification_time(
-                        self.config.common.verification_time.as_ref(),
-                        &*self.config.common.clock,
-                    )?;
-                    let trust = super::peer::Trust {
-                        roots: &self.config.common.roots,
-                        crls: &self.config.common.crls,
-                        policy: &self.config.common.signature_policy,
-                    };
-                    let verified =
-                        super::peer::verify_server(&trust, &chain, leaf, &self.server_name, &now)?;
-                    let key = verified.key.clone();
-                    self.verified_server = Some(verified);
-                    key
-                } else {
-                    let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
-                    super::peer::peer_key(spki, &self.config.common.signature_policy)?
+            let key = if self.config.common.chain_status
+                == crate::tls::config::ChainStatus::Verified
+            {
+                let now = crate::tls::pki::verification_time(
+                    self.config.common.verification_time.as_ref(),
+                    &*self.config.common.clock,
+                )?;
+                let trust = super::peer::Trust {
+                    roots: &self.config.common.roots,
+                    crls: &self.config.common.crls,
+                    policy: &self.config.common.signature_policy,
                 };
+                let verified = super::peer::verify_server(&trust, &chain, &self.server_name, &now)?;
+                let key = verified.key.clone();
+                self.verified_server = Some(verified);
+                key
+            } else {
+                let leaf = super::peer::parse_leaf(&chain)?;
+                let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
+                super::peer::peer_key(spki, &self.config.common.signature_policy)?
+            };
             (chain, key)
         };
 
@@ -1495,7 +1494,7 @@ impl ClientConnection12 {
             check_signing_curve(key.curve(), &self.offered_groups)?;
         }
 
-        self.cert_chain = chain;
+        self.cert_chain = Some(chain);
         self.leaf_key = Some(leaf_key);
         self.transcript.update(raw);
         // RFC 6066 §8: when the server echoed `status_request` in SH it owes
@@ -1519,7 +1518,7 @@ impl ClientConnection12 {
         );
         super::peer::run_certificate_verifier(
             &self.config.common.client_verifier,
-            &self.cert_chain,
+            self.cert_chain.as_ref().ok_or(Error::BadCertificate)?,
             Some(&self.server_name),
             self.config.common.chain_status,
             super::peer::PeerRole::Server,
@@ -1723,15 +1722,14 @@ impl ClientConnection12 {
         // depends on whether both peers offered/echoed EMS.
         let cr = hello.client_random;
         let sr = hello.server_random;
-        let mut premaster = premaster;
-        let master = crate::tls::secret::MasterSecret::from(match &session_hash {
+        let master = match &session_hash {
             Some(session_hash) => extended_master_secret(suite.hash, &premaster, session_hash),
             None => master_secret(suite.hash, &premaster, &cr, &sr),
-        });
+        };
         self.ems_session_hash = session_hash;
         // The raw ECDHE premaster is no longer needed once the master secret is
         // derived; scrub it so it does not linger in freed memory.
-        super::wipe(&mut premaster);
+        drop(premaster);
 
         if let Some(kl) = self.config.common.key_log.as_ref() {
             kl.log("CLIENT_RANDOM", &cr, master.bytes());
@@ -1978,16 +1976,24 @@ impl ClientConnection12 {
 
     /// Builds the ECDHE shared secret with the server. Returns
     /// `(premaster, our_public_point)`.
-    fn ecdhe(&self, group: NamedGroup, peer_point: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    fn ecdhe(
+        &self,
+        group: NamedGroup,
+        peer_point: &[u8],
+    ) -> Result<(crate::Zeroizing<Vec<u8>>, Vec<u8>), Error> {
         match group {
             NamedGroup::X25519 => {
                 let peer: [u8; 32] = peer_point.try_into().map_err(|_| Error::Decode)?;
+                let peer = X25519PublicKey::from_bytes(peer);
                 // RFC 8446 §7.4.2 / RFC 7748 §6.1: small-order peer rejection.
                 let ss = self
                     .x25519
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
-                Ok((ss.to_vec(), self.x25519.public_key().to_vec()))
+                Ok((
+                    ss.to_vec().into(),
+                    self.x25519.public_key().as_bytes().to_vec(),
+                ))
             }
             NamedGroup::SECP256R1 => {
                 let peer = peer_uncompressed_point(CurveId::P256, peer_point)?;

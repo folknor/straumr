@@ -121,6 +121,7 @@ impl<'a> CertFields<'a> {
 }
 
 impl Certificate {
+    #[cfg(test)]
     pub(crate) fn sans(&self) -> Result<SubjectAltNames<'_>, Error> {
         let mut san = SubjectAltNames::default();
         self.walk_extensions(|id, critical, value| {

@@ -208,13 +208,10 @@ impl Drop for X25519PrivateKey {
 impl ZeroizeOnDrop for X25519PrivateKey {}
 
 impl X25519PrivateKey {
-    #[cfg(test)]
-    pub(crate) fn generate<R: RngCore + crate::rng::CryptoRng>(rng: &mut R) -> Self {
-        Self::try_generate(rng).expect("key generation entropy failed")
-    }
-
     /// Generates a private key or returns the entropy source's error.
-    pub fn try_generate<R: RngCore>(rng: &mut R) -> Result<Self, crate::rng::RngError> {
+    pub fn try_generate<R: RngCore + crate::rng::CryptoRng>(
+        rng: &mut R,
+    ) -> Result<Self, crate::rng::RngError> {
         let mut key = Self { scalar: [0; 32] };
         rng.try_fill_bytes(&mut key.scalar)?;
         Ok(key)
@@ -234,8 +231,8 @@ impl X25519PrivateKey {
     }
 
     /// The public key `X25519(scalar, 9)` to send to the peer.
-    pub fn public_key(&self) -> [u8; 32] {
-        x25519_base(&self.scalar)
+    pub fn public_key(&self) -> X25519PublicKey {
+        X25519PublicKey(x25519_base(&self.scalar))
     }
 
     /// The shared secret with `peer`'s public key. Returns
@@ -245,11 +242,11 @@ impl X25519PrivateKey {
     ///
     /// The zero-check is constant time: the candidate output is materialised
     /// regardless and compared with [`ConstantTimeEq`].
-    pub fn diffie_hellman(&self, peer: &[u8; 32]) -> Result<crate::SharedSecret<32>, X25519Error> {
-        let out = crate::SharedSecret(crate::Zeroizing::new(x25519(
-            self,
-            &X25519PublicKey::from_bytes(*peer),
-        )));
+    pub fn diffie_hellman(
+        &self,
+        peer: &X25519PublicKey,
+    ) -> Result<crate::SharedSecret<32>, X25519Error> {
+        let out = crate::SharedSecret(crate::Zeroizing::new(x25519(self, peer)));
         // Public: with a clamped scalar the output is zero iff the (public)
         // peer point has small order, and the verdict is returned anyway.
         if out.0.ct_eq(&[0u8; 32]).declassify() {
@@ -312,7 +309,10 @@ impl X25519PrivateKey {
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, crate::der::Error> {
         let key = Self::from_bytes(*info.curve_private_key(X25519_OID)?);
-        if info.public_key.is_some_and(|bits| bits != key.public_key()) {
+        if info
+            .public_key
+            .is_some_and(|bits| bits != key.public_key().as_bytes())
+        {
             return Err(crate::der::Error::Malformed);
         }
         Ok(key)
@@ -442,7 +442,7 @@ mod tests {
         let algid = encode_sequence(&oid_tlv(X25519_OID));
         let privkey = encode_octet_string(&encode_octet_string(&scalar));
         let mut pub_bitstring = alloc::vec![0u8]; // 0 unused bits
-        pub_bitstring.extend_from_slice(&pub_enc);
+        pub_bitstring.extend_from_slice(pub_enc.as_bytes());
         let mut pubkey_field = alloc::vec![0x81u8];
         pubkey_field.push(pub_bitstring.len() as u8);
         pubkey_field.extend_from_slice(&pub_bitstring);
@@ -574,11 +574,11 @@ mod tests {
         ));
 
         assert_eq!(
-            a.public_key(),
+            a.public_key().to_bytes(),
             hex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
         );
         assert_eq!(
-            b.public_key(),
+            b.public_key().to_bytes(),
             hex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
         );
 
@@ -665,7 +665,7 @@ mod tests {
             // Every entry is low-order, `u = 1` included: it is the order-4
             // point (`2·(1, v) = (0, 0)`), and a clamped scalar is a multiple
             // of 8, so the product is the identity and the output is zero.
-            let r = sk.diffie_hellman(bad);
+            let r = sk.diffie_hellman(&X25519PublicKey::from_bytes(*bad));
             assert_eq!(r.unwrap_err(), X25519Error::SmallOrderPeer, "vector {i}");
             assert_eq!(
                 x25519(&sk, &X25519PublicKey::from_bytes(*bad)),

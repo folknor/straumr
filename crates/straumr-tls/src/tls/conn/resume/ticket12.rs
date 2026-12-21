@@ -205,14 +205,17 @@ impl Ticket12Plaintext {
 /// 800-38D §8.3).
 pub(crate) fn seal_ticket<R: RngCore>(
     rng: &mut R,
-    key: &[u8; 32],
+    key: &crate::Zeroizing<[u8; 32]>,
     plain: Vec<u8>,
 ) -> Result<Vec<u8>, crate::tls::Error> {
     super::server::seal(rng, key, TICKET12_AAD, Zeroizing::new(plain))
 }
 
 /// Authenticate under the TLS 1.2 domain before decoding.
-pub(crate) fn open_ticket(key: &[u8; 32], ticket: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn open_ticket(
+    key: &crate::Zeroizing<[u8; 32]>,
+    ticket: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
     super::server::open(key, TICKET12_AAD, ticket)
 }
 
@@ -367,7 +370,7 @@ mod tests {
     #[test]
     fn open_ticket_rejects_tls13_aad() {
         use crate::cipher::{Aes256, Gcm, Nonce96};
-        let key = [0x42u8; 32];
+        let key = crate::Zeroizing::new([0x42u8; 32]);
         let nonce = [7u8; 12];
         let gcm = Gcm::new(Aes256::new(&key));
         let mut buf = b"payload".to_vec();
@@ -392,7 +395,7 @@ mod tests {
     #[test]
     fn seal_open_roundtrip() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ticket12", b"nonce", &[]);
-        let key = [0x42u8; 32];
+        let key = crate::Zeroizing::new([0x42u8; 32]);
         let plain = b"the quick brown fox jumps over the lazy dog";
         let ticket = seal_ticket(&mut rng, &key, plain.to_vec()).unwrap();
         assert!(ticket.len() > NONCE_LEN + TAG_LEN);
@@ -403,7 +406,7 @@ mod tests {
     #[test]
     fn open_ticket_rejects_tampering() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ticket12-tamper", b"nonce", &[]);
-        let key = [0x42u8; 32];
+        let key = crate::Zeroizing::new([0x42u8; 32]);
         let plain = b"payload";
         let mut ticket = seal_ticket(&mut rng, &key, plain.to_vec()).unwrap();
         // Flip a byte inside the ciphertext.
@@ -414,7 +417,7 @@ mod tests {
 
     #[test]
     fn open_ticket_rejects_short() {
-        let key = [0u8; 32];
+        let key = crate::Zeroizing::new([0u8; 32]);
         assert!(open_ticket(&key, &[]).is_none());
         assert!(open_ticket(&key, &[0u8; 12]).is_none());
     }

@@ -77,7 +77,7 @@ pub enum SigningKey {
 #[non_exhaustive]
 pub struct Identity {
     /// DER-encoded certificate chain, leaf first.
-    pub cert_chain: Vec<Vec<u8>>,
+    pub cert_chain: Option<super::CertChain>,
     /// Signing key matching the leaf certificate.
     pub key: SigningKey,
 }
@@ -106,7 +106,10 @@ impl Identity {
     /// [`check_key_matches_leaf`](Self::check_key_matches_leaf) (or build via
     /// [`ConfigBuilder::try_identity`]) to verify the key belongs to the leaf.
     pub fn new(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        Self { cert_chain, key }
+        Self {
+            cert_chain: super::CertChain::new(cert_chain),
+            key,
+        }
     }
 
     /// Verify that the signing key is the key the leaf certificate certifies.
@@ -128,7 +131,13 @@ impl Identity {
     /// [`ConfigBuilder::try_private_key`]).
     pub fn check_key_matches_leaf(&self) -> Result<(), super::Error> {
         match self.key.public_key() {
-            Some(pk) => leaf_certifies(&self.cert_chain, &pk),
+            Some(pk) => leaf_certifies(
+                self.cert_chain
+                    .as_ref()
+                    .ok_or(super::Error::BadCertificate)?
+                    .leaf(),
+                &pk,
+            ),
             None => Ok(()),
         }
     }
@@ -136,8 +145,7 @@ impl Identity {
 
 /// Shared body of [`Identity::check_key_matches_leaf`] and
 /// [`ConfigBuilder::try_private_key`]: does `chain[0]` certify `key`?
-fn leaf_certifies(chain: &[Vec<u8>], key: &crate::x509::AnyPublicKey) -> Result<(), super::Error> {
-    let leaf_der = chain.first().ok_or(super::Error::BadCertificate)?;
+fn leaf_certifies(leaf_der: &[u8], key: &crate::x509::AnyPublicKey) -> Result<(), super::Error> {
     let leaf =
         crate::x509::Certificate::parse_der(leaf_der).map_err(|_| super::Error::BadCertificate)?;
     match leaf.subject_public_key_matches(key) {
@@ -589,7 +597,7 @@ pub trait CertificateVerifier: Send + Sync {
 #[non_exhaustive]
 pub struct PeerCertificates<'a> {
     /// The peer's chain as received, DER, leaf first.
-    pub chain: &'a [Vec<u8>],
+    pub chain: &'a super::CertChain,
     /// Client role: the name the server certificate is checked against
     /// ([`Config::server_name`], or the ECH public name when the server
     /// rejected ECH). `None` on the server role.
@@ -902,7 +910,11 @@ impl VersionPlan {
         {
             return Err(ConfigError::ExternalSigningRequiresTls13);
         }
-        let leaf = id.key.leaf_form(&id.cert_chain);
+        let leaf = id.key.leaf_form(
+            id.cert_chain
+                .as_ref()
+                .map_or(&[], super::CertChain::as_slice),
+        );
         let supports = |v| !id.key.schemes(v, Some(leaf)).is_empty();
         if (self.usable != Versions::Tls13 && !supports(ProtocolVersion::TLSv1_2))
             || (self.usable != Versions::Tls12 && !supports(ProtocolVersion::TLSv1_3))
@@ -1076,7 +1088,7 @@ impl ConfigBuilder {
     pub fn identity(self, chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         self.install_identity(
             Identity {
-                cert_chain: chain,
+                cert_chain: super::CertChain::new(chain),
                 key,
             },
             None,
@@ -1126,7 +1138,7 @@ impl ConfigBuilder {
     pub fn try_identity(self, chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, super::Error> {
         let identity = Identity::new(chain, key);
         identity.check_key_matches_leaf()?;
-        Ok(self.identity(identity.cert_chain, identity.key))
+        Ok(self.install_identity(identity, None))
     }
     /// Install a cert chain + a transparent pluggable [`HandshakeSigner`](super::HandshakeSigner)
     /// (TPM/HSM or in-process via [`LocalSigner`][super::LocalSigner]).
@@ -1147,7 +1159,7 @@ impl ConfigBuilder {
         key: Arc<dyn super::signer::HandshakeSigner>,
     ) -> Self {
         let identity = Identity {
-            cert_chain: chain,
+            cert_chain: super::CertChain::new(chain),
             key: SigningKey::External {
                 schemes: key.schemes(),
             },
@@ -1179,7 +1191,10 @@ impl ConfigBuilder {
                 &crate::rsa::RsaPolicy::LEGACY,
             )
             .map_err(|_| super::Error::Decode)?;
-            leaf_certifies(&chain, &declared)?;
+            leaf_certifies(
+                chain.first().ok_or(super::Error::BadCertificate)?,
+                &declared,
+            )?;
         }
         Ok(self.private_key(chain, key))
     }

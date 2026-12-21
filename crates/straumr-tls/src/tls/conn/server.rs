@@ -28,7 +28,7 @@ use super::resume::ticket13::{
 use super::resume::ticket13::{TicketPlaintext, decrypt_ticket, seal_ticket13};
 #[cfg(test)]
 use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
-use crate::ec::x25519::X25519PrivateKey;
+use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
 use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 #[cfg(test)]
 use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
@@ -264,7 +264,10 @@ impl ServerConfig {
     pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         Self::from_common(
             Arc::default(),
-            Arc::new(crate::tls::opts::EngineIdentity::from_key(cert_chain, key)),
+            Arc::new(crate::tls::opts::EngineIdentity::from_key(
+                crate::tls::CertChain::new(cert_chain),
+                key,
+            )),
         )
     }
     pub(crate) fn from_common(
@@ -548,7 +551,7 @@ struct PendingServerFlight {
 }
 
 /// A TLS 1.3 server connection.
-pub struct ServerConnection<R: RngCore> {
+pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     core: ConnectionCore,
     config: alloc::sync::Arc<ServerConfig>,
     rng: R,
@@ -600,7 +603,7 @@ pub struct ServerConnection<R: RngCore> {
     pending_flight: Option<PendingServerFlight>,
     /// mTLS: the client's certificate chain (leaf first) after parsing its
     /// `Certificate` message. Empty if the client offered no cert.
-    client_cert_chain: Vec<Vec<u8>>,
+    client_cert_chain: Option<crate::tls::CertChain>,
     /// mTLS: the client's leaf public key, recovered from the chain.
     client_leaf_key: Option<crate::x509::AnyPublicKey>,
     /// The `SignatureScheme` the peer's handshake signature carried and
@@ -645,7 +648,7 @@ pub struct ServerConnection<R: RngCore> {
     early_data_offered: bool,
 }
 
-impl<R: RngCore> ServerConnection<R> {
+impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     /// Creates a server awaiting a `ClientHello`. `rng` supplies the server
     /// random, the ephemeral key share, and (for RSA) the PSS salt.
     /// The configuration is shared, unchanged, by every connection built
@@ -673,7 +676,7 @@ impl<R: RngCore> ServerConnection<R> {
             early_data_accepted: false,
             #[cfg(test)]
             suppress_server_cert_type_echo: false,
-            client_cert_chain: Vec::new(),
+            client_cert_chain: None,
             client_leaf_key: None,
             peer_signature_scheme: None,
             resumed_client_auth_secs: None,
@@ -772,8 +775,8 @@ impl<R: RngCore> ServerConnection<R> {
     /// The peer's certificate chain in wire order (DER), leaf first. Empty
     /// before the client's `Certificate` message arrives (and on connections
     /// where the server did not request client authentication).
-    pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.client_cert_chain
+    pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
+        self.client_cert_chain.as_ref()
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified
@@ -1835,7 +1838,7 @@ impl<R: RngCore> ServerConnection<R> {
         if let Some(s) = psk_state.as_ref()
             && let Some(leaf) = s.client_leaf.as_ref()
         {
-            self.client_cert_chain = alloc::vec![leaf.clone()];
+            self.client_cert_chain = crate::tls::CertChain::new(alloc::vec![leaf.clone()]);
             self.resumed_client_auth_secs = Some(s.client_auth_secs);
         }
         if psk_state.is_none() {
@@ -1994,26 +1997,23 @@ impl<R: RngCore> ServerConnection<R> {
             NamedGroup::X25519 => {
                 let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
                 let peer: [u8; 32] = client_pub.try_into().map_err(|_| Error::Decode)?;
+                let peer = X25519PublicKey::from_bytes(peer);
                 // RFC 8446 §7.4.2: reject the all-zero (small-order) DH output.
-                let mut shared = sk
+                let shared = sk
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
                 let secret = Secret::new(&shared);
-                // The raw ECDHE output is copied into `Secret` (zeroizing);
-                // scrub the transient stack copy.
-                super::wipe(&mut shared);
-                Ok((sk.public_key().to_vec(), secret))
+                Ok((sk.public_key().as_bytes().to_vec(), secret))
             }
             NamedGroup::SECP256R1 => {
                 let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut self.rng)
                     .map_err(Error::Entropy)?;
                 // Uncompressed form only (RFC 8446 §4.2.8.2).
                 let peer = kex::peer_point(CurveId::P256, client_pub)?;
-                let mut shared = sk
+                let shared = sk
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
                 let secret = Secret::new(&shared);
-                super::wipe(&mut shared);
                 Ok((sk.public_key().to_sec1(), secret))
             }
             NamedGroup::SECP384R1 => {
@@ -2021,11 +2021,10 @@ impl<R: RngCore> ServerConnection<R> {
                     .map_err(Error::Entropy)?;
                 // Uncompressed form only (RFC 8446 §4.2.8.2).
                 let peer = kex::peer_point(CurveId::P384, client_pub)?;
-                let mut shared = sk
+                let shared = sk
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
                 let secret = Secret::new(&shared);
-                super::wipe(&mut shared);
                 Ok((sk.public_key().to_sec1(), secret))
             }
             NamedGroup::X25519MLKEM768 => {
@@ -2038,6 +2037,7 @@ impl<R: RngCore> ServerConnection<R> {
                 let peer: [u8; 32] = client_pub[ENCAPS_KEY_BYTES..]
                     .try_into()
                     .map_err(|_| Error::Decode)?;
+                let peer = X25519PublicKey::from_bytes(peer);
 
                 // FIPS 203 §7.2: validate the peer's encapsulation key
                 // before any cryptographic operation on it. An attacker who
@@ -2045,29 +2045,24 @@ impl<R: RngCore> ServerConnection<R> {
                 // encapsulator's noise polynomials.
                 let validated_ek = MlKem768EncapsKey::from_bytes_validated(ek)
                     .map_err(|_| Error::IllegalParameter)?;
-                let (ct, mut ml_ss) = validated_ek
+                let (ct, ml_ss) = validated_ek
                     .try_encapsulate(&mut self.rng)
                     .map_err(Error::Entropy)?;
                 let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
                 // RFC 8446 §7.4.2: reject the all-zero X25519 contribution
                 // even though the ML-KEM half is independently secure.
-                let mut x_ss = sk
+                let x_ss = sk
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
 
                 // Server share: ML-KEM ciphertext ‖ X25519 key.
                 let mut share = ct.to_bytes().to_vec();
-                share.extend_from_slice(&sk.public_key());
+                share.extend_from_slice(sk.public_key().as_bytes());
                 // Combined secret: ML-KEM shared secret first, then X25519.
-                let mut combined = [0u8; 64];
+                let mut combined = crate::Zeroizing::new([0u8; 64]);
                 combined[..32].copy_from_slice(&ml_ss);
                 combined[32..].copy_from_slice(&x_ss);
-                let secret = Secret::new(&combined);
-                // Scrub the transient stack copies of the raw shared secrets;
-                // `Secret` keeps its own zeroizing copy.
-                super::wipe(&mut combined);
-                super::wipe(&mut ml_ss);
-                super::wipe(&mut x_ss);
+                let secret = Secret::new(&combined[..]);
                 Ok((share, secret))
             }
             _ => Err(Error::HandshakeFailure),
@@ -2162,7 +2157,7 @@ impl<R: RngCore> ServerConnection<R> {
         with_len_u24(&mut msg, |b| {
             b.push(0); // certificate_request_context: empty
             with_len_u24(b, |list| {
-                for (i, cert) in self.config.identity.chain.iter().enumerate() {
+                for (i, cert) in self.config.identity.chain().iter().enumerate() {
                     with_len_u24(list, |c| c.extend_from_slice(cert));
                     // Per-certificate extensions: only the leaf (i == 0)
                     // ever carries any. Two opt-in extensions today: the
@@ -2256,25 +2251,25 @@ impl<R: RngCore> ServerConnection<R> {
             .client_auth
             .as_ref()
             .ok_or(Error::InappropriateState)?;
-        if chain.is_empty() {
+        let Some(chain) = crate::tls::CertChain::new(chain) else {
             if policy.required {
                 return Err(Error::CertificateRequired);
             }
             // Allowed: skip CertificateVerify, head straight to client Finished.
-            self.client_cert_chain.clear();
+            self.client_cert_chain = None;
             self.client_leaf_key = None;
             self.state = State::WaitClientFinished;
             return Ok(());
-        }
+        };
         // RFC 7250 §4.4: when raw_public_key was negotiated for the client
         // direction, the single CertificateEntry body is a bare SPKI DER and
         // PKI / chain validation does not apply. The application is
         // responsible for trust establishment over the recovered leaf key.
         if self.negotiated_client_cert_type == CertType::RawPublicKey {
-            if chain.len() != 1 {
+            if chain.as_slice().len() != 1 {
                 return Err(Error::BadCertificate);
             }
-            let spki = &chain[0];
+            let spki = chain.leaf();
             // RFC 7250 §4.4 leaves trust establishment to the application -
             // for a server that means the configured allowlist, since there
             // is no chain and no PKI behind a raw key. Without a match any
@@ -2288,13 +2283,13 @@ impl<R: RngCore> ServerConnection<R> {
                 .expected_client_raw_public_keys
                 .iter()
                 .any(|allowed| {
-                    allowed.len() == spki.len() && bool::from(allowed.as_slice().ct_eq(spki))
+                    allowed.len() == spki.len() && allowed.as_slice().ct_eq(spki).declassify()
                 });
             if !trusted {
                 return Err(Error::BadCertificate);
             }
             let leaf_key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
-            self.client_cert_chain = chain;
+            self.client_cert_chain = Some(chain);
             self.client_leaf_key = Some(leaf_key);
             self.state = State::WaitClientCertVerify;
             return Ok(());
@@ -2323,7 +2318,7 @@ impl<R: RngCore> ServerConnection<R> {
             None,
             Some(&now),
         )?;
-        self.client_cert_chain = chain;
+        self.client_cert_chain = Some(chain);
         self.client_leaf_key = Some(leaf_key);
         self.state = State::WaitClientCertVerify;
         Ok(())
@@ -2485,7 +2480,10 @@ impl<R: RngCore> ServerConnection<R> {
         // authenticated to an mTLS-required listener and (b) restore
         // `peer_certificates()`.
         let alpn = self.alpn_negotiated.as_ref();
-        let client_leaf = self.client_cert_chain.first();
+        let client_leaf = self
+            .client_cert_chain
+            .as_ref()
+            .map(crate::tls::CertChain::leaf);
         // When the client was authenticated, when was its leaf actually
         // verified? On a full handshake: now. On a PSK-resumed handshake the
         // leaf was restored from the presented ticket, which recorded the
@@ -2507,7 +2505,7 @@ impl<R: RngCore> ServerConnection<R> {
             creation_secs: creation,
             age_add: ticket_age_add,
             suite: Some(suite.id),
-            client_leaf: client_leaf.cloned(),
+            client_leaf: client_leaf.map(<[u8]>::to_vec),
             client_auth_secs,
             peer_addr: None,
             record_limit: self.core.record_size_limits().1,
@@ -2564,7 +2562,7 @@ impl<R: RngCore> ServerConnection<R> {
 /// certificates (end-entity first). Mirrors the client-side helper.
 /// Established-state export / import (live process handover, see
 /// `crate::tls::handover`).
-impl<R: RngCore> ServerConnection<R> {
+impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     /// Snapshots a connected, quiescent TLS 1.3 server for handover.
     /// `InappropriateState` unless the handshake completed, neither side has
     /// closed, and the record layer is at a clean boundary (see
@@ -2684,7 +2682,7 @@ impl<R: RngCore> ServerConnection<R> {
     }
 }
 
-impl<R: RngCore> Engine13 for ServerConnection<R> {
+impl<R: RngCore + crate::rng::CryptoRng> Engine13 for ServerConnection<R> {
     fn core(&mut self) -> &mut ConnectionCore {
         &mut self.core
     }
@@ -2756,7 +2754,7 @@ struct AcceptedPsk {
     client_auth_secs: u64,
 }
 
-impl<R: RngCore> ServerConnection<R> {
+impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     fn tickets(&self) -> TicketPolicy<'_> {
         TicketPolicy {
             domain: TicketDomain::Tls13,
@@ -2892,7 +2890,7 @@ impl<R: RngCore> ServerConnection<R> {
             // only the binder check below involves the key.
             if let Some(ext_psk) = external_psks
                 .iter()
-                .find(|p| bool::from(p.identity().ct_eq(ticket.as_slice())))
+                .find(|p| p.identity().ct_eq(ticket.as_slice()).declassify())
             {
                 let hash = ext_psk.hash();
                 let expected = psk_binder(
@@ -2906,7 +2904,7 @@ impl<R: RngCore> ServerConnection<R> {
                 // not validate, the server MUST abort the handshake."
                 let presented = binders.get(idx).ok_or(Error::DecryptError)?;
                 if presented.len() != hash.output_len()
-                    || !bool::from(expected.as_slice().ct_eq(presented.as_slice()))
+                    || !expected.as_slice().ct_eq(presented.as_slice()).declassify()
                 {
                     return Err(Error::DecryptError);
                 }
@@ -2962,7 +2960,7 @@ impl<R: RngCore> ServerConnection<R> {
             let expected = psk_binder(hash, &psk, b"res binder", transcript_prefix, truncated);
             let presented = binders.get(idx).ok_or(Error::DecryptError)?;
             if presented.len() != hash_len
-                || !bool::from(expected.as_slice().ct_eq(presented.as_slice()))
+                || !expected.as_slice().ct_eq(presented.as_slice()).declassify()
             {
                 return Err(Error::DecryptError);
             }
@@ -3017,6 +3015,7 @@ mod tests {
         data: Vec<u8>,
         pos: usize,
     }
+    impl crate::rng::CryptoRng for ScriptedRng {}
     impl RngCore for ScriptedRng {
         fn fill_bytes(&mut self, dest: &mut [u8]) {
             for b in dest.iter_mut() {
@@ -3128,7 +3127,7 @@ mod tests {
     #[test]
     fn provide_signature_cannot_revive_a_closed_connection() {
         let client_hello = from_hex_vec(include_str!("../../../testdata/rfc8448_client_hello.hex"));
-        let chain = test_server_config().identity.chain.clone();
+        let chain = test_server_config().identity.chain().to_vec();
         // rsa_pss_rsae_sha256, which the RFC 8448 ClientHello offers.
         let cfg =
             ServerConfig::with_external(chain, alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256]);
@@ -3228,7 +3227,7 @@ mod tests {
         plain.extend_from_slice(alpn);
         plain.push(0); // not client-authenticated
         let nonce = [0x42u8; 12];
-        let gcm = Gcm::new(Aes256::new(key));
+        let gcm = Gcm::new(Aes256::new(&crate::Zeroizing::new(*key)));
         let mut buf = plain;
         let tag = gcm.encrypt(Nonce96(nonce), aad, &mut buf);
         let mut wire = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
@@ -3244,7 +3243,7 @@ mod tests {
     /// no-SNI ticket open under a name.
     #[test]
     fn ticket_is_bound_to_issuing_sni() {
-        let key = [0x5bu8; 32];
+        let key = crate::Zeroizing::new([0x5bu8; 32]);
         let now = TEST_TICKET_NOW;
         let named = synth_ticket_with_aad(
             &key,
@@ -3312,7 +3311,7 @@ mod tests {
     #[test]
     fn ticket_records_issuing_cipher_suite() {
         use crate::cipher::{Aes256, Gcm};
-        let key = [0x5au8; 32];
+        let key = crate::Zeroizing::new([0x5au8; 32]);
         let now = TEST_TICKET_NOW;
 
         // Legacy layout: decodes, but carries no suite.
@@ -3365,7 +3364,7 @@ mod tests {
     /// plaintext happens to parse.
     #[test]
     fn decrypt_ticket_rejects_cross_format_and_legacy_tickets() {
-        let key = [0x5au8; 32];
+        let key = crate::Zeroizing::new([0x5au8; 32]);
         let now = TEST_TICKET_NOW;
         assert!(
             super::decrypt_ticket(
@@ -3429,7 +3428,7 @@ mod tests {
     /// dropped - matching the TLS 1.2 `try_resume` fallback.
     #[test]
     fn decrypt_ticket_rejects_expired() {
-        let key = [0x5au8; 32];
+        let key = crate::Zeroizing::new([0x5au8; 32]);
         let creation: u64 = 1_700_000_000; // arbitrary past anchor
         let now: u64 = creation + 365 * 24 * 3600; // one year later
 
@@ -3910,7 +3909,7 @@ mod tests {
         let res_bk = ks.binder_key(b"res binder");
         let fk = finished_key(HashAlg::Sha256, &res_bk);
         let th = HashAlg::Sha256.hash(truncated);
-        real_binder = Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice())
+        real_binder = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(fk.as_slice()), th.as_slice())
             .as_ref()
             .to_vec();
 
@@ -4047,7 +4046,7 @@ mod tests {
         let (body, raw) = encode_client_certificate_13(&cert_der);
         s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw)
             .expect("in-window client cert should be accepted");
-        assert_eq!(s.client_cert_chain.len(), 1);
+        assert_eq!(s.client_cert_chain.as_ref().unwrap().as_slice().len(), 1);
         assert!(s.client_leaf_key.is_some());
         assert!(s.state == State::WaitClientCertVerify);
     }
@@ -4093,7 +4092,7 @@ mod tests {
         let res_bk = ks.binder_key(b"res binder");
         let fk = finished_key(HashAlg::Sha256, &res_bk);
         let th = HashAlg::Sha256.hash(truncated);
-        let binder = Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice())
+        let binder = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(fk.as_slice()), th.as_slice())
             .as_ref()
             .to_vec();
         assemble(&binder)
@@ -4306,7 +4305,7 @@ mod tests {
         plain.extend_from_slice(leaf);
         plain.extend_from_slice(&client_auth_secs.to_be_bytes());
         let nonce = [0x42u8; 12];
-        let gcm = Gcm::new(Aes256::new(key));
+        let gcm = Gcm::new(Aes256::new(&crate::Zeroizing::new(*key)));
         let mut buf = plain;
         let tag = gcm.encrypt(Nonce96(nonce), super::TICKET13_AAD, &mut buf);
         let mut wire = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
@@ -4441,7 +4440,8 @@ mod tests {
             );
             server.suite = crate::tls::crypto::lookup_suite(CipherSuite::AES_128_GCM_SHA256);
             server.rms = Some(Secret::new(&[0x11u8; 32]));
-            server.client_cert_chain = alloc::vec![alloc::vec![0x30u8; leaf_len]];
+            server.client_cert_chain =
+                crate::tls::CertChain::new(alloc::vec![alloc::vec![0x30u8; leaf_len]]);
             server.pending_nst = true;
             server.emit_session_ticket().unwrap();
             assert!(!server.pending_nst);
@@ -4489,7 +4489,7 @@ mod tests {
             );
             server.suite = crate::tls::crypto::lookup_suite(CipherSuite::AES_128_GCM_SHA256);
             server.rms = Some(Secret::new(&[0x11u8; 32]));
-            server.client_cert_chain = alloc::vec![leaf.clone()];
+            server.client_cert_chain = crate::tls::CertChain::new(alloc::vec![leaf.clone()]);
             if psk_used {
                 server.psk = PskOutcome::Resumed {
                     mode: PskKeyExchangeMode::PskDheKe,
@@ -4528,7 +4528,7 @@ mod tests {
 
         // Enforcement: a brand-new ticket whose identity was verified more
         // than one lifetime (+ skew) ago is refused; within it, accepted.
-        let seal = [0x47u8; 32];
+        let seal = crate::Zeroizing::new([0x47u8; 32]);
         let stale_auth = TEST_TICKET_NOW - lifetime as u64 - 61;
         let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, stale_auth);
         assert!(
@@ -4692,7 +4692,11 @@ mod tests {
         let mut server =
             ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"pref-s", b"nonce", &[]));
         let mut crng = HmacDrbg::<Sha256>::new(b"pref-c", b"nonce", &[]);
-        let x25519_share = X25519PrivateKey::generate(&mut crng).public_key().to_vec();
+        let x25519_share = X25519PrivateKey::try_generate(&mut crng)
+            .unwrap()
+            .public_key()
+            .as_bytes()
+            .to_vec();
         let ch1 = ClientHello {
             legacy_version: 0x0303,
             random: [0x44; 32],

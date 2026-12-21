@@ -904,7 +904,7 @@ mod tests {
     /// the same identifier.
     #[test]
     fn pss_signed_crl_verifies_under_its_parameters() {
-        use crate::x509::{PssHash, PssParams, PssRestriction, SignatureAlgorithmIdentifier};
+        use crate::x509::{PssParams, PssRestriction, SignatureAlgorithmIdentifier};
         let key = rsa_a();
         let dn = issuer_dn();
         let build = || {
@@ -918,9 +918,9 @@ mod tests {
         };
         let rsa_form = AnyPublicKey::Rsa(key.public_key());
         for (hash, alg_id) in [
-            (PssHash::Sha256, SignatureAlgId::RsaPssSha256),
-            (PssHash::Sha384, SignatureAlgId::RsaPssSha384),
-            (PssHash::Sha512, SignatureAlgId::RsaPssSha512),
+            (crate::hash::HashId::Sha256, SignatureAlgId::RsaPssSha256),
+            (crate::hash::HashId::Sha384, SignatureAlgId::RsaPssSha384),
+            (crate::hash::HashId::Sha512, SignatureAlgId::RsaPssSha512),
         ] {
             let signer = CertSigner::RsaPss(&key, hash);
             let crl = build().sign(&signer).unwrap();
@@ -938,10 +938,10 @@ mod tests {
             ))
             .unwrap();
             // A key restricted to another digest refuses it.
-            let other = if hash == PssHash::Sha512 {
-                PssHash::Sha256
+            let other = if hash == crate::hash::HashId::Sha512 {
+                crate::hash::HashId::Sha256
             } else {
-                PssHash::Sha512
+                crate::hash::HashId::Sha512
             };
             assert_eq!(
                 crl.verify_signature_with(&AnyPublicKey::RsaPss(

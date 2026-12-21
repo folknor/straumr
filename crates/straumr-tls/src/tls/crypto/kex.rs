@@ -1,5 +1,5 @@
 //! Uncompressed NIST ECDHE point validation for TLS.
-use crate::ec::{BoxedEcdsaPublicKey, CurveId};
+use crate::ec::{BoxedEcPublicKey, CurveId};
 use crate::tls::Error;
 /// Length of an uncompressed SEC1 point on `curve`: `0x04 ‖ X ‖ Y`.
 fn point_len(curve: CurveId) -> usize {
@@ -8,13 +8,13 @@ fn point_len(curve: CurveId) -> usize {
 
 /// Parses a peer's ECDHE share as an uncompressed point on `curve`
 /// (RFC 8446 §4.2.8.2), validating it as described in the module docs.
-pub(crate) fn peer_point(curve: CurveId, bytes: &[u8]) -> Result<BoxedEcdsaPublicKey, Error> {
+pub(crate) fn peer_point(curve: CurveId, bytes: &[u8]) -> Result<BoxedEcPublicKey, Error> {
     // `from_sec1` also decodes the compressed forms (`0x02`/`0x03`), which
     // TLS 1.3 does not allow: pin the form and the length first.
     if bytes.len() != point_len(curve) || bytes[0] != 0x04 {
         return Err(Error::IllegalParameter);
     }
-    BoxedEcdsaPublicKey::from_sec1(curve, bytes).map_err(|_| Error::IllegalParameter)
+    BoxedEcPublicKey::from_sec1(curve, bytes).map_err(|_| Error::IllegalParameter)
 }
 
 #[cfg(test)]
@@ -22,11 +22,7 @@ mod tests {
     use super::*;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
-    use crate::{
-        ec::BoxedEcdhPrivateKey,
-        rng::RngCore,
-        tls::{conn::wipe, crypto::Secret},
-    };
+    use crate::{ec::BoxedEcdhPrivateKey, rng::RngCore, tls::crypto::Secret};
     use alloc::vec::Vec;
 
     fn rng(tag: &[u8]) -> HmacDrbg<Sha256> {
@@ -42,8 +38,11 @@ mod tests {
     }
 
     /// `sk · peer`: the x-coordinate of the shared point, `field_len` bytes
-    /// (RFC 8446 §7.4.2). The caller owns - and wipes - the returned buffer.
-    fn ecdh(sk: &BoxedEcdhPrivateKey, peer: &BoxedEcdsaPublicKey) -> Result<Vec<u8>, Error> {
+    /// (RFC 8446 §7.4.2). The returned buffer wipes itself on drop.
+    fn ecdh(
+        sk: &BoxedEcdhPrivateKey,
+        peer: &BoxedEcPublicKey,
+    ) -> Result<crate::Zeroizing<Vec<u8>>, Error> {
         // Only the identity fails here, which a validated point on a
         // prime-order curve and a scalar in `[1, n-1]` cannot produce.
         sk.diffie_hellman(peer).map_err(|_| Error::IllegalParameter)
@@ -56,16 +55,15 @@ mod tests {
         server_share: &[u8],
     ) -> Result<Secret, Error> {
         let peer = peer_point(sk.curve(), server_share)?;
-        let mut shared = ecdh(sk, &peer)?;
+        let shared = ecdh(sk, &peer)?;
         let secret = Secret::new(&shared);
-        wipe(&mut shared);
         Ok(secret)
     }
 
     /// Server side of a plain ECDHE group served by the boxed curves
     /// (secp521r1): validates the client's share, draws an ephemeral key and
     /// returns `(server share, shared secret)`.
-    pub(crate) fn ecdhe_server<R: RngCore>(
+    pub(crate) fn ecdhe_server<R: RngCore + crate::rng::CryptoRng>(
         curve: CurveId,
         rng: &mut R,
         client_share: &[u8],
@@ -74,9 +72,8 @@ mod tests {
         // check, not a key generation.
         let peer = peer_point(curve, client_share)?;
         let sk = BoxedEcdhPrivateKey::try_generate(curve, rng).map_err(Error::Entropy)?;
-        let mut shared = ecdh(&sk, &peer)?;
+        let shared = ecdh(&sk, &peer)?;
         let secret = Secret::new(&shared);
-        wipe(&mut shared);
         Ok((sk.public_key().to_sec1(), secret))
     }
 

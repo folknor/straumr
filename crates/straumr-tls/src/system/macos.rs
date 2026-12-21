@@ -114,7 +114,7 @@ impl CertificateVerifier for Verifier {
     }
 
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-        crate::tls::pki::check_chain_size(peer.chain).map_err(|_| FAILED)?;
+        crate::tls::pki::check_chain_size(peer.chain.as_slice()).map_err(|_| FAILED)?;
         let name = peer
             .server_name
             .filter(|name| peer.peer_is_server && !name.is_empty())
@@ -126,8 +126,8 @@ impl CertificateVerifier for Verifier {
             .filter(|secs| *secs <= 253_402_300_799)
             .map(|secs| secs as f64)
             .ok_or(FAILED)?;
-        let (leaf, intermediates) = peer.chain.split_first().ok_or(FAILED)?;
-        let mut certs = Vec::with_capacity(peer.chain.len());
+        let (leaf, intermediates) = peer.chain.as_slice().split_first().ok_or(FAILED)?;
+        let mut certs = Vec::with_capacity(peer.chain.as_slice().len());
         certs.push(certificate(leaf)?);
         certs.extend(intermediates.iter().filter_map(|der| certificate(der).ok()));
         let certs = Owned::certificate_array(&certs)?;

@@ -18,9 +18,12 @@ fn hmac_case<D: Digest>(group: &Fields, case: &Fields) -> Outcome {
     let msg = case.hex("msg");
     let tag = case.hex("tag");
     let tag_len = usize::try_from(group.int("tagSize")).unwrap() / 8;
-    let full = Hmac::<D>::mac(&key, &msg);
+    let full = Hmac::<D>::mac(crate::hash::HmacKey::new(&key), &msg);
     let full = full.as_ref();
-    let verified = Hmac::<D>::new(&key).chain(&msg).verify(&tag).declassify();
+    let verified = Hmac::<D>::new(crate::hash::HmacKey::new(&key))
+        .chain(&msg)
+        .verify(&tag)
+        .declassify();
     if tag.len() != tag_len || tag.len() > full.len() {
         assert!(
             !verified,
@@ -276,7 +279,7 @@ macro_rules! pbes2_tests {
                 $(
                     pbes2_pkcs8_check($prf, case);
                 )?
-                pbes2_case::<$digest, $n>(|k| <$cipher>::new(k).into(), case)
+                pbes2_case::<$digest, $n>(|k| <$cipher>::new(&crate::Zeroizing::new(*k)).into(), case)
             });
         }
     )*};
@@ -323,8 +326,16 @@ fn aes_cbc_pkcs5() {
     check("aes_cbc_pkcs5", |g, c| {
         let key = c.hex("key");
         match key.len() {
-            16 => cbc_case(Aes128::new(&key.try_into().unwrap()).into(), g, c),
-            32 => cbc_case(Aes256::new(&key.try_into().unwrap()).into(), g, c),
+            16 => cbc_case(
+                Aes128::new(&crate::Zeroizing::new(key.try_into().unwrap())).into(),
+                g,
+                c,
+            ),
+            32 => cbc_case(
+                Aes256::new(&crate::Zeroizing::new(key.try_into().unwrap())).into(),
+                g,
+                c,
+            ),
             _ => Outcome::Rejected,
         }
     });

@@ -189,7 +189,7 @@ impl TicketPlaintext {
 /// 800-38D §8.3).
 pub(crate) fn seal_ticket13<R: RngCore>(
     rng: &mut R,
-    key: &[u8; 32],
+    key: &crate::Zeroizing<[u8; 32]>,
     sni: Option<&str>,
     plain: &TicketPlaintext,
 ) -> Result<Vec<u8>, Error> {
@@ -215,7 +215,7 @@ pub(crate) fn seal_ticket13<R: RngCore>(
 /// opens when it matches the one it was issued under (see
 /// [`ticket13_aad`]).
 pub(crate) fn decrypt_ticket(
-    key: &[u8; 32],
+    key: &crate::Zeroizing<[u8; 32]>,
     sni: Option<&str>,
     ticket: &[u8],
     now_secs: u64,

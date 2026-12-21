@@ -139,12 +139,5 @@ pub(crate) fn choose_suite<T: Copy>(
     }
 }
 
-/// Best-effort wipe of a secret buffer via [`crate::zeroize::Zeroize`]
-/// (volatile stores plus a compiler fence, so the writes are not elided as
-/// dead stores). Used for transient handshake buffers.
-pub(crate) fn wipe(buf: &mut [u8]) {
-    crate::zeroize::Zeroize::zeroize(buf);
-}
-
 #[cfg(test)]
 mod tests;

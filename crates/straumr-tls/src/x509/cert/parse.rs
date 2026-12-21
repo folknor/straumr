@@ -1301,7 +1301,7 @@ mod tests {
     /// key, and vice versa; a different RSA key never matches either form.
     #[test]
     fn subject_public_key_matches_across_rsa_forms() {
-        use crate::x509::{AnyPublicKey, CertSigner, DistinguishedName, PssHash, PssRestriction};
+        use crate::x509::{AnyPublicKey, CertSigner, DistinguishedName, PssRestriction};
         let key_a = rsa_test_key_a();
         let key_b = rsa_test_key_b();
         let name = DistinguishedName::common_name("forms.example");
@@ -1310,7 +1310,7 @@ mod tests {
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
         let pss_cert = Certificate::self_signed_general(
-            &CertSigner::RsaPss(&key_a, PssHash::Sha256),
+            &CertSigner::RsaPss(&key_a, crate::hash::HashId::Sha256),
             &name,
             &validity,
             1,
@@ -1330,7 +1330,7 @@ mod tests {
         let a_rsa = AnyPublicKey::Rsa(key_a.public_key());
         let a_pss = AnyPublicKey::RsaPss(
             key_a.public_key(),
-            PssRestriction::for_hash(PssHash::Sha384),
+            PssRestriction::for_hash(crate::hash::HashId::Sha384),
         );
         let b_rsa = AnyPublicKey::Rsa(key_b.public_key());
         for cert in [&pss_cert, &rsa_cert] {
@@ -1343,7 +1343,7 @@ mod tests {
         // compared as canonical SPKIs and differ.
         let a_pss256 = AnyPublicKey::RsaPss(
             key_a.public_key(),
-            PssRestriction::for_hash(PssHash::Sha256),
+            PssRestriction::for_hash(crate::hash::HashId::Sha256),
         );
         assert!(pss_cert.subject_public_key_matches(&a_pss256).unwrap());
         assert!(!pss_cert.subject_public_key_matches(&a_pss).unwrap());
@@ -1636,7 +1636,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         use crate::rng::HmacDrbg;
         use crate::signature_registry::SignaturePolicy;
         use crate::x509::{
-            AnyPublicKey, CertSigner, PssHash, PssParams, PssRestriction, SignatureAlgId,
+            AnyPublicKey, CertSigner, PssParams, PssRestriction, SignatureAlgId,
             SignatureAlgorithmIdentifier,
         };
         let ca_key = rsa_test_key_a();
@@ -1648,18 +1648,18 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let policy = SignaturePolicy::modern();
         for (hash, id, alg_id) in [
             (
-                PssHash::Sha256,
-                "rsa-pss-pss-sha256",
+                crate::hash::HashId::Sha256,
+                crate::signature_registry::AlgorithmId::PssPssSha256,
                 SignatureAlgId::RsaPssSha256,
             ),
             (
-                PssHash::Sha384,
-                "rsa-pss-pss-sha384",
+                crate::hash::HashId::Sha384,
+                crate::signature_registry::AlgorithmId::PssPssSha384,
                 SignatureAlgId::RsaPssSha384,
             ),
             (
-                PssHash::Sha512,
-                "rsa-pss-pss-sha512",
+                crate::hash::HashId::Sha512,
+                crate::signature_registry::AlgorithmId::PssPssSha512,
                 SignatureAlgId::RsaPssSha512,
             ),
         ] {
@@ -1684,7 +1684,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             leaf.verify_signature_with(&ca_rsa).unwrap();
             let algo = ca_rsa.signature_algorithm(&alg).unwrap();
             assert_eq!(algo.id(), id);
-            assert!(policy.permits(algo, &ca_rsa));
+            assert!(policy.permits(crate::signature_registry::Use::Chain, algo, Some(&ca_rsa)));
             // The PSS forms of the issuer key: unrestricted and pinned to
             // the signature's parameter set accept, pinned elsewhere refuses.
             leaf.verify_signature_with(&AnyPublicKey::RsaPss(
@@ -1697,10 +1697,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 PssRestriction::for_hash(hash),
             ))
             .unwrap();
-            let other = if hash == PssHash::Sha256 {
-                PssHash::Sha384
+            let other = if hash == crate::hash::HashId::Sha256 {
+                crate::hash::HashId::Sha384
             } else {
-                PssHash::Sha256
+                crate::hash::HashId::Sha256
             };
             assert_eq!(
                 leaf.verify_signature_with(&AnyPublicKey::RsaPss(
@@ -1724,21 +1724,12 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                     .unwrap();
             let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-external", b"n", &[]);
             let sig = match hash {
-                PssHash::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(
-                    &ca_key,
-                    prepared.tbs(),
-                    &mut rng,
-                ),
-                PssHash::Sha384 => PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest).sign(
-                    &ca_key,
-                    prepared.tbs(),
-                    &mut rng,
-                ),
-                PssHash::Sha512 => PssSpec::<Mgf1Scheme<Sha512>>::new(PssSalt::Digest).sign(
-                    &ca_key,
-                    prepared.tbs(),
-                    &mut rng,
-                ),
+                crate::hash::HashId::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+                    .sign(&ca_key, prepared.tbs(), &mut rng),
+                crate::hash::HashId::Sha384 => PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
+                    .sign(&ca_key, prepared.tbs(), &mut rng),
+                crate::hash::HashId::Sha512 => PssSpec::<Mgf1Scheme<Sha512>>::new(PssSalt::Digest)
+                    .sign(&ca_key, prepared.tbs(), &mut rng),
             }
             .unwrap();
             let external = prepared.finish(&sig);
@@ -1755,11 +1746,11 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     fn pss_params_must_match_between_tbs_and_outer_algid() {
         use crate::hash::Sha384;
         use crate::rng::HmacDrbg;
-        use crate::x509::{PssHash, PssParams};
+        use crate::x509::PssParams;
         let key = rsa_test_key_a();
         let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-mismatch", b"n", &[]);
-        let inner = pss_algid(PssParams::for_hash(PssHash::Sha256));
-        let outer = pss_algid(PssParams::for_hash(PssHash::Sha384));
+        let inner = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha256));
+        let outer = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha384));
         let cert = assemble_rsa_cert(&inner, &outer, |tbs| {
             PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
                 .sign(&key, tbs, &mut rng)
@@ -1773,7 +1764,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .pss_params()
                 .unwrap()
                 .hash,
-            PssHash::Sha384
+            crate::hash::HashId::Sha384
         );
         assert!(matches!(
             cert.check_signature_algid_consistent(),
@@ -1800,13 +1791,13 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     #[test]
     fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
         use crate::rng::HmacDrbg;
-        use crate::x509::{AnyPublicKey, PssHash, PssParams, PssRestriction};
+        use crate::x509::{AnyPublicKey, PssParams, PssRestriction};
         let key = rsa_test_key_a();
         let pk = key.public_key();
         let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-salt", b"n", &[]);
         let salt = |salt_len| PssParams {
-            hash: PssHash::Sha256,
-            mgf1_hash: PssHash::Sha256,
+            hash: crate::hash::HashId::Sha256,
+            mgf1_hash: crate::hash::HashId::Sha256,
             salt_len,
             trailer_field: 1,
         };
@@ -1832,7 +1823,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .unwrap();
         }
         for restriction in [
-            PssRestriction::for_hash(PssHash::Sha256),
+            PssRestriction::for_hash(crate::hash::HashId::Sha256),
             PssRestriction::Restricted(salt(21)),
         ] {
             assert_eq!(
@@ -1901,10 +1892,9 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// same parameters.
     #[test]
     fn openssl_pss_sha384_fixtures_verify() {
-        use crate::x509::{
-            AnyPublicKey, PssHash, PssParams, PssRestriction, SignatureAlgorithmIdentifier,
-        };
-        let want = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(PssHash::Sha384));
+        use crate::x509::{AnyPublicKey, PssParams, PssRestriction, SignatureAlgorithmIdentifier};
+        let want =
+            SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(crate::hash::HashId::Sha384));
         let rsae =
             Certificate::from_pem(include_str!("../../../testdata/rsa_pss_sha384_openssl.pem"))
                 .unwrap();
@@ -1917,7 +1907,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let pss_key = pss.subject_public_key().unwrap();
         assert!(matches!(
             &pss_key,
-            AnyPublicKey::RsaPss(_, r) if *r == PssRestriction::for_hash(PssHash::Sha384)
+            AnyPublicKey::RsaPss(_, r) if *r == PssRestriction::for_hash(crate::hash::HashId::Sha384)
         ));
         for (cert, key) in [(&rsae, &rsae_key), (&pss, &pss_key)] {
             assert_eq!(cert.signature_algorithm().unwrap(), want);
@@ -1925,7 +1915,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             cert.verify_signature_with(key).unwrap();
             assert_eq!(
                 key.signature_algorithm(&want).unwrap().id(),
-                "rsa-pss-pss-sha384"
+                crate::signature_registry::AlgorithmId::PssPssSha384
             );
             let mut der = cert.to_der().to_vec();
             let i = der.len() / 2;
@@ -3452,7 +3442,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // A policy that does not whitelist the algorithm still refuses it,
         // whatever the key size.
         let narrow = SignaturePolicy::empty()
-            .permit("ed25519")
+            .permit(crate::signature_registry::AlgorithmId::Ed25519)
             .with_min_rsa_bits(512);
         assert_eq!(
             cert.verify_signature_with_policy(&key, &narrow),

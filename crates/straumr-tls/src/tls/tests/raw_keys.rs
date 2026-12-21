@@ -14,7 +14,10 @@ fn pinned_raw_public_key_authenticates_over_tls12() {
     try_drive_pair(&mut client, &mut server).unwrap();
     assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
     assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
-    assert_eq!(client.peer_certificates(), core::slice::from_ref(&spki));
+    assert_eq!(
+        client.peer_certificates().unwrap().as_slice(),
+        core::slice::from_ref(&spki)
+    );
     for peer in [&client, &server] {
         assert_eq!(
             peer.negotiated_server_cert_type(),
@@ -51,7 +54,10 @@ fn pinned_raw_public_key_still_negotiates_tls13_when_available() {
     try_drive_pair(&mut client, &mut server).unwrap();
     assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
     assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
-    assert_eq!(client.peer_certificates(), core::slice::from_ref(&spki));
+    assert_eq!(
+        client.peer_certificates().unwrap().as_slice(),
+        core::slice::from_ref(&spki)
+    );
     for peer in [&client, &server] {
         assert_eq!(
             peer.negotiated_server_cert_type(),

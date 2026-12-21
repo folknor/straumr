@@ -173,14 +173,16 @@ pub(super) fn ecdh<const L: usize, C: CurveArith<L>>(
     d: &BoxedUint,
     x: &BoxedUint,
     y: &BoxedUint,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let (mut sx, mut sy) = c
         .point_mul(&Zeroizing::new(narrow(d)), &narrow(x), &narrow(y))
         .ok_or(Error::InvalidInput)?;
     let out = octets(&sx);
     sx.zeroize();
     sy.zeroize();
-    Ok(out[MAX_BYTES - C::Params::P_BITS.div_ceil(8)..].to_vec())
+    Ok(Zeroizing::new(
+        out[MAX_BYTES - C::Params::P_BITS.div_ceil(8)..].to_vec(),
+    ))
 }
 
 pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
@@ -235,8 +237,7 @@ pub(super) fn verify<const L: usize, C: CurveArith<L>>(
 mod tests {
     use crate::bignum::BoxedUint;
     use crate::ec::{
-        BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, BoxedEcdsaSignature as Signature, CurveId,
-        Error,
+        BoxedEcPublicKey, BoxedEcdsaPrivateKey, BoxedEcdsaSignature as Signature, CurveId, Error,
         p256::{P256, fe_from_hex},
     };
     const CURVE: CurveId = CurveId::P256;
@@ -405,9 +406,7 @@ mod tests {
         // SEC1 public-key round-trip (validates on-curve check too).
         let sec1 = pk.to_sec1();
         assert_eq!(
-            BoxedEcdsaPublicKey::from_sec1(CURVE, &sec1)
-                .unwrap()
-                .to_sec1(),
+            BoxedEcPublicKey::from_sec1(CURVE, &sec1).unwrap().to_sec1(),
             sec1
         );
 
@@ -420,7 +419,7 @@ mod tests {
         let mut sec1 = priv_key().public_key().to_sec1();
         sec1[64] ^= 1; // perturb Y
         assert_eq!(
-            BoxedEcdsaPublicKey::from_sec1(CURVE, &sec1).unwrap_err(),
+            BoxedEcPublicKey::from_sec1(CURVE, &sec1).unwrap_err(),
             Error::InvalidInput
         );
     }
@@ -429,7 +428,7 @@ mod tests {
     /// paths (`mul_generator` + `scalar_mul`) - the exact computation
     /// `verify_prehash` performed before the variable-time double-scalar
     /// path was introduced.
-    fn verify_ct_reference(pk: &BoxedEcdsaPublicKey, prehash: &[u8], sig: &Signature) -> bool {
+    fn verify_ct_reference(pk: &BoxedEcPublicKey, prehash: &[u8], sig: &Signature) -> bool {
         let curve = P256::new();
         let n = P256::order();
         let fq = P256::order_modulus();

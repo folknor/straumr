@@ -960,7 +960,7 @@ fn tls13_no_auth_ticket_does_not_resume_on_mtls_required_listener() {
         cert_der.clone(),
         b"c4-13-1",
     );
-    assert!(server.peer_certificates().is_empty());
+    assert!(server.peer_certificates().is_none());
     let session = client.take_session().expect("ticket issued");
 
     let mtls_server = |tag: &[u8]| {
@@ -1010,7 +1010,10 @@ fn tls13_no_auth_ticket_does_not_resume_on_mtls_required_listener() {
     try_drive_pair(&mut client3, &mut server3).unwrap();
     assert!(!client3.is_handshaking() && !server3.is_handshaking());
     assert!(!server3.psk_used() && !client3.psk_accepted());
-    assert_eq!(server3.peer_certificates(), &[client_cert_der.clone()][..]);
+    assert_eq!(
+        server3.peer_certificates().unwrap().as_slice(),
+        &[client_cert_der.clone()][..]
+    );
 }
 
 /// TLS-CORE-4(c) - TLS 1.3: a ticket from a client-authenticated
@@ -1057,7 +1060,10 @@ fn tls13_mtls_ticket_resumes_and_restores_peer_certificates() {
         HmacDrbg::<Sha256>::new(b"c4-13m-1", b"s", &[]),
     );
     try_drive_pair(&mut client, &mut server).unwrap();
-    assert_eq!(server.peer_certificates(), &[client_cert_der.clone()][..]);
+    assert_eq!(
+        server.peer_certificates().unwrap().as_slice(),
+        &[client_cert_der.clone()][..]
+    );
     let session = client.take_session().expect("ticket issued");
 
     // Phase 2: resume on another mTLS-required listener.
@@ -1081,7 +1087,7 @@ fn tls13_mtls_ticket_resumes_and_restores_peer_certificates() {
     try_drive_pair(&mut client2, &mut server2).unwrap();
     assert!(server2.psk_used() && client2.psk_accepted(), "must resume");
     assert_eq!(
-        server2.peer_certificates(),
+        server2.peer_certificates().unwrap().as_slice(),
         &[client_cert_der][..],
         "the issuing handshake's client identity is restored"
     );
@@ -1150,7 +1156,10 @@ fn tls12_no_auth_ticket_does_not_resume_on_mtls_required_listener() {
     let mut client3 = client_with(b"c4-12-3", Some(cc));
     try_drive_pair(&mut client3, &mut server3).unwrap();
     assert!(!server3.did_resume() && !client3.did_resume());
-    assert_eq!(server3.peer_certificates(), &[client_cert_der][..]);
+    assert_eq!(
+        server3.peer_certificates().unwrap().as_slice(),
+        &[client_cert_der][..]
+    );
 }
 
 /// TLS-CORE-4(c) - TLS 1.2 twin of
@@ -1192,13 +1201,16 @@ fn tls12_mtls_ticket_resumes_and_restores_peer_certificates() {
 
     let (mut client, server) = run(b"c4-12m-1", None);
     assert!(!server.did_resume());
-    assert_eq!(server.peer_certificates(), &[client_cert_der.clone()][..]);
+    assert_eq!(
+        server.peer_certificates().unwrap().as_slice(),
+        &[client_cert_der.clone()][..]
+    );
     let session = client.take_session().expect("ticket issued");
 
     let (client2, server2) = run(b"c4-12m-2", Some(session));
     assert!(server2.did_resume() && client2.did_resume(), "must resume");
     assert_eq!(
-        server2.peer_certificates(),
+        server2.peer_certificates().unwrap().as_slice(),
         &[client_cert_der][..],
         "the issuing handshake's client identity is restored"
     );
@@ -1275,7 +1287,7 @@ fn hrr_ch2_with_ch2_only_binder_is_rejected() {
     let ks = KeySchedule::with_psk(HashAlg::Sha256, &psk);
     let fk = finished_key(HashAlg::Sha256, &ks.binder_key(b"res binder"));
     let th = HashAlg::Sha256.hash(&ch2_rec[msg_start..truncated_len]);
-    let old_binder = Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice());
+    let old_binder = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(fk.as_slice()), th.as_slice());
     let n = ch2_rec.len();
     assert_ne!(
         &ch2_rec[n - 32..],
@@ -1344,7 +1356,7 @@ fn server_echoes_the_index_of_the_selected_psk_identity() {
     let ks = KeySchedule::with_psk(HashAlg::Sha256, &psk);
     let fk = finished_key(HashAlg::Sha256, &ks.binder_key(b"res binder"));
     let th = HashAlg::Sha256.hash(&msg[..truncated_len]);
-    let binder = Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice());
+    let binder = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(fk.as_slice()), th.as_slice());
     let n = msg.len();
     msg[n - 32..].copy_from_slice(binder.as_ref());
     let mut rec = alloc::vec![0x16u8, 0x03, 0x03];

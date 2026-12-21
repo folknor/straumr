@@ -341,6 +341,11 @@ fn server_rejects_excess_early_data() {
         core::num::NonZeroU32::new(BUDGET)
     );
 
+    // A dishonest peer ignores the advertised allowance. Change only
+    // its local view, leaving the authenticated ticket untouched.
+    let mut session = session;
+    session.max_early_data_size = core::num::NonZeroU32::new(2 * BUDGET);
+
     // Phase 2: client offers 0-RTT and sends 200 bytes - over the
     // server's 100-byte limit. The server must terminate the
     // handshake with `unexpected_message`.
@@ -408,6 +413,33 @@ fn server_accepts_early_data_exactly_at_budget() {
     drive_pair(&mut client, &mut server);
     let session = client.take_session().expect("ticket");
 
+    // An excess write queues nothing and leaves the full balance available.
+    for split in [0, 17] {
+        let mut peer = ClientConnection::new_with_offer(
+            client_config(RootCertStore::new()).with_session(session.clone()),
+            "loopback.example",
+            &mut crng,
+            &[CipherSuite::AES_128_GCM_SHA256],
+            &[NamedGroup::X25519],
+        );
+        let data = [1; BUDGET as usize + 1];
+        if split != 0 {
+            peer.write_early_data(&data[..split]).unwrap();
+        }
+        let _ = peer.write_tls();
+        assert_eq!(
+            peer.write_early_data(&data[split..]),
+            Err(crate::tls::Error::EarlyDataLimit)
+        );
+        assert!(peer.write_tls().is_empty());
+        peer.write_early_data(&data[split..BUDGET as usize])
+            .unwrap();
+        assert_eq!(
+            peer.write_early_data(&[1]),
+            Err(crate::tls::Error::EarlyDataLimit)
+        );
+    }
+
     // Phase 2: send exactly BUDGET bytes.
     let (server_config2, cert_der2) = rsa_server();
     let _ = cert_der2;
@@ -426,7 +458,8 @@ fn server_accepts_early_data_exactly_at_budget() {
     let mut server2 = ServerConnection::new(server_config2, srng2);
 
     let payload = alloc::vec![0x11u8; BUDGET as usize];
-    client2.write_early_data(&payload).unwrap();
+    client2.write_early_data(&payload[..17]).unwrap();
+    client2.write_early_data(&payload[17..]).unwrap();
     drive_pair(&mut client2, &mut server2);
     assert!(!client2.is_handshaking() && !server2.is_handshaking());
     assert!(server2.early_data_accepted());

@@ -3,6 +3,35 @@
 use crate::x509::limits::VERIFY_LIMITS;
 use error::{Limit, PathError};
 
+/// A nonempty TLS certificate list in presentation order, leaf first.
+/// Entries are the original DER bytes. With raw public keys the sole entry
+/// is the SPKI. Construction asserts no trust or path ordering beyond that
+/// supplied by the sender. Path validation produces its own selected path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertChain(alloc::vec::Vec<alloc::vec::Vec<u8>>);
+
+impl CertChain {
+    /// An empty Certificate message means no chain was presented.
+    pub fn new(entries: alloc::vec::Vec<alloc::vec::Vec<u8>>) -> Option<Self> {
+        (!entries.is_empty()).then_some(Self(entries))
+    }
+
+    /// The leaf certificate or raw public key.
+    pub fn leaf(&self) -> &[u8] {
+        &self.0[0]
+    }
+
+    /// All entries, including the leaf.
+    pub fn as_slice(&self) -> &[alloc::vec::Vec<u8>] {
+        &self.0
+    }
+
+    /// Recover the original entries without copying them.
+    pub fn into_vec(self) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+        self.0
+    }
+}
+
 mod crls;
 mod error;
 mod identity;
@@ -19,7 +48,9 @@ mod verify;
 pub use crls::CrlStore;
 pub use error::StoreError;
 pub use identity::is_public_suffix;
-pub(crate) use identity::{is_ip_literal, reference_name, verify_hostname};
+#[cfg(test)]
+pub(crate) use identity::verify_hostname;
+pub(crate) use identity::{is_ip_literal, reference_name};
 #[allow(unused_imports)]
 pub(crate) use revocation::check_stapled_ocsp_for_issuer;
 pub(crate) use verify::LeafIssuer;
@@ -53,6 +84,15 @@ pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Path
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn certificate_list_preserves_presentation_order() {
+        assert!(CertChain::new(vec![]).is_none());
+        let entries = vec![vec![3], vec![1], vec![2]];
+        let chain = CertChain::new(entries.clone()).unwrap();
+        assert_eq!(chain.leaf(), &[3]);
+        assert_eq!(chain.into_vec(), entries);
+    }
 
     #[test]
     fn peer_pool_bounds_are_inclusive() {

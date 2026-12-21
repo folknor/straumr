@@ -29,9 +29,7 @@ impl super::super::CertificateVerifier for Platform {
     }
     fn check(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), Error> {
         let bad = Error::CertificateRejected(AlertDescription::BadCertificate);
-        let Some(leaf) = peer.chain.first() else {
-            return Err(bad);
-        };
+        let leaf = peer.chain.leaf();
         let Some(name) = peer.server_name else {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
             return Err(bad);
@@ -43,7 +41,7 @@ impl super::super::CertificateVerifier for Platform {
         self.0.verify(peer).map_err(|alert| {
             // The alert cannot say it, so look at the certificate.
             if alert == AlertDescription::UnknownCa
-                && crate::x509::Certificate::from_der(leaf.clone())
+                && crate::x509::Certificate::parse_der(leaf)
                     .is_ok_and(|c| super::super::pki::is_self_signed(&c, &self.1))
             {
                 Error::SelfSignedCertificate
@@ -244,7 +242,7 @@ fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig,
         // A PSK-only server can never select a certificate signature scheme.
         None if !cfg.external_psks.is_empty() => {
             Arc::new(crate::tls::opts::EngineIdentity::from_key(
-                Vec::new(),
+                None,
                 crate::tls::SigningKey::External {
                     schemes: Vec::new(),
                 },

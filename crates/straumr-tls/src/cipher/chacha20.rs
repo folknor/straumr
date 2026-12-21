@@ -101,7 +101,7 @@ impl ZeroizeOnDrop for ChaCha20 {}
 
 impl ChaCha20 {
     /// Creates a ChaCha20 cipher from a 32-byte key.
-    pub fn new(key: &[u8; 32]) -> Self {
+    pub fn new(key: &Zeroizing<[u8; 32]>) -> Self {
         let mut k = Zeroizing::new([0u32; 8]);
         for (word, chunk) in k.iter_mut().zip(key.chunks_exact(4)) {
             *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -1019,7 +1019,7 @@ mod tests {
         }
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(3));
-        let c = ChaCha20::new(&key);
+        let c = ChaCha20::new(&crate::Zeroizing::new(key));
         for len in (0usize..=1024).chain([1500, 4096 + 7, 65536 + 33]) {
             for &ctr in &[0u32, 1, 100, u32::MAX - 20] {
                 if (ctr as u64) + (len.div_ceil(64) as u64) > u64::from(u32::MAX) + 1 {
@@ -1062,7 +1062,7 @@ mod tests {
         let key =
             from_hex::<32>("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
         let nonce = from_hex::<12>("000000090000004a00000000");
-        let c = ChaCha20::new(&key);
+        let c = ChaCha20::new(&crate::Zeroizing::new(key));
         let block = c.block(&nonce, 1);
         assert_eq!(
             block,
@@ -1082,7 +1082,7 @@ mod tests {
         let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you \
 only one tip for the future, sunscreen would be it.";
         let mut buf = plaintext.to_vec();
-        ChaCha20::new(&key).apply_keystream(&nonce, 1, &mut buf);
+        ChaCha20::new(&crate::Zeroizing::new(key)).apply_keystream(&nonce, 1, &mut buf);
         let expected = from_hex::<114>(
             "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b\
              f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8\
@@ -1092,7 +1092,7 @@ only one tip for the future, sunscreen would be it.";
         assert_eq!(buf, expected);
 
         // Keystream is its own inverse: re-applying recovers the plaintext.
-        ChaCha20::new(&key).apply_keystream(&nonce, 1, &mut buf);
+        ChaCha20::new(&crate::Zeroizing::new(key)).apply_keystream(&nonce, 1, &mut buf);
         assert_eq!(buf, plaintext);
     }
 
@@ -1113,7 +1113,7 @@ only one tip for the future, sunscreen would be it.";
         let (key, nonce, msg) = xcheck_inputs();
         let n12: [u8; 12] = nonce[..12].try_into().unwrap();
         let mut buf = msg;
-        ChaCha20::new(&key)
+        ChaCha20::new(&crate::Zeroizing::new(key))
             .try_apply_keystream(&n12, 7, &mut buf)
             .unwrap();
         assert_eq!(
@@ -1134,7 +1134,7 @@ only one tip for the future, sunscreen would be it.";
     fn ietf_overflow() {
         let (key, nonce, msg) = xcheck_inputs();
         let n12: [u8; 12] = nonce[..12].try_into().unwrap();
-        let c = ChaCha20::new(&key);
+        let c = ChaCha20::new(&crate::Zeroizing::new(key));
 
         // The last block of the 32-bit range is fine ...
         let mut buf = [0u8; 64];
@@ -1181,7 +1181,7 @@ only one tip for the future, sunscreen would be it.";
         }
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(3));
-        let c = ChaCha20::new(&key);
+        let c = ChaCha20::new(&crate::Zeroizing::new(key));
         // Every length up to 1100 bytes (partial blocks, partial 8- and
         // 16-block passes, and the AVX-512 kernel's hand-off of tails of at
         // most 512 bytes to the AVX2 kernel), then multi-pass buffers.

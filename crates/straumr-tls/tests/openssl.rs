@@ -284,7 +284,10 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 assert!(tls.take_session().is_none());
             }
             if case == Case::Mutual || (!server && second) {
-                assert_eq!(tls.connection().peer_certificates()[0], cert.to_der());
+                assert_eq!(
+                    tls.connection().peer_certificates().unwrap().leaf(),
+                    cert.to_der()
+                );
             }
             if case == Case::Retry {
                 assert!(tls.connection().hello_retry_request_used());

@@ -33,12 +33,12 @@ use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 /// should zeroize it after handing it over (or fill a `Secret32` directly via
 /// [`as_mut_bytes`](Self::as_mut_bytes)).
 #[derive(Clone)]
-pub struct Secret32([u8; 32]);
+pub struct Secret32(crate::Zeroizing<[u8; 32]>);
 
 impl Secret32 {
     /// Wraps `bytes`. Equivalent to `Secret32::from(bytes)`.
     pub const fn new(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self(crate::Zeroizing::new(bytes))
     }
 
     /// An all-zero secret to be filled in place through
@@ -53,7 +53,7 @@ impl Secret32 {
     /// OsRng.fill_bytes(secret.as_mut_bytes());
     /// ```
     pub const fn zeroed() -> Self {
-        Self([0u8; 32])
+        Self::new([0u8; 32])
     }
 
     /// Borrows the secret bytes.
@@ -69,7 +69,7 @@ impl Secret32 {
 
 impl From<[u8; 32]> for Secret32 {
     fn from(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self(crate::Zeroizing::new(bytes))
     }
 }
 
@@ -85,12 +85,6 @@ impl Zeroize for Secret32 {
     }
 }
 
-impl Drop for Secret32 {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
 impl ZeroizeOnDrop for Secret32 {}
 
 impl ConstantTimeEq for Secret32 {
@@ -102,7 +96,7 @@ impl ConstantTimeEq for Secret32 {
 impl PartialEq for Secret32 {
     /// Constant-time comparison (see [`ConstantTimeEq`]).
     fn eq(&self, other: &Self) -> bool {
-        self.ct_eq(other).into()
+        self.ct_eq(other).declassify()
     }
 }
 
@@ -126,6 +120,12 @@ impl From<[u8; 48]> for MasterSecret {
     }
 }
 impl MasterSecret {
+    pub(crate) fn derive(fill: impl FnOnce(&mut [u8; 48])) -> Self {
+        let mut secret = Self::from([0; 48]);
+        fill(&mut secret.0);
+        secret
+    }
+
     pub(crate) fn bytes(&self) -> &[u8; 48] {
         &self.0
     }

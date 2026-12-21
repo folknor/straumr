@@ -260,7 +260,7 @@ impl<T: AsMut<[u8]>> Zeroizing<DigestBuffer<T>> {
 impl<Z: Zeroize> Zeroizing<Z> {
     /// Wraps `value` so it is wiped on drop.
     #[inline]
-    pub fn new(value: Z) -> Self {
+    pub const fn new(value: Z) -> Self {
         Zeroizing(value)
     }
 }

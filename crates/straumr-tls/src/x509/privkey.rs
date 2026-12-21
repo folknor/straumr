@@ -234,11 +234,11 @@ mod tests {
             AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new())
         };
         assert!(matches!(
-            check(Vec::new(), key.public_key()),
+            check(Vec::new(), key.public_key().to_bytes()),
             Ok(AnyPrivateKey::X25519(_))
         ));
         assert!(matches!(
-            check(encode_null(), key.public_key()),
+            check(encode_null(), key.public_key().to_bytes()),
             Err(Error::Malformed)
         ));
         assert!(matches!(check(Vec::new(), [0; 32]), Err(Error::Malformed)));

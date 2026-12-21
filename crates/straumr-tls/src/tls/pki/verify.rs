@@ -99,6 +99,10 @@ pub(crate) struct VerifiedChain<'a> {
 }
 
 impl VerifiedChain<'_> {
+    pub(crate) fn serial(&self) -> &crate::x509::SerialNumber {
+        &self.leaf.serial
+    }
+
     /// Authenticate the service against the SANs of the selected leaf.
     pub(crate) fn verify_hostname(&self, name: &str) -> Result<(), Error> {
         self.leaf.san.verify_hostname(name)
@@ -917,7 +921,8 @@ mod tests {
             Err(Error::BadCertificate)
         ));
         // Opt-in permits.
-        let with_sha1 = SignaturePolicy::modern().permit("rsa-pkcs1-sha1");
+        let with_sha1 =
+            SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
         Verifier::new(
             &store,
             &CrlStore::new(),
@@ -969,7 +974,8 @@ mod tests {
         let mut store = RootCertStore::new();
         assert!(store.add_der(mismatched.to_der().to_vec()).is_err());
 
-        let with_sha1 = SignaturePolicy::modern().permit("rsa-pkcs1-sha1");
+        let with_sha1 =
+            SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
         assert!(matches!(
             Verifier::new(
                 &store,
@@ -1003,7 +1009,8 @@ mod tests {
 
         // The cert is `sha256WithRSAEncryption`. A policy that permits only
         // ed25519 must reject it; the default policy must accept it.
-        let ed_only = SignaturePolicy::empty().permit("ed25519");
+        let ed_only =
+            SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::Ed25519);
         assert!(matches!(
             Verifier::new(
                 &store,
@@ -1965,7 +1972,7 @@ mod tests {
     #[test]
     fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
         use crate::rsa::BoxedRsaPrivateKey;
-        use crate::x509::{AnyPublicKey, CertSigner, PssHash};
+        use crate::x509::{AnyPublicKey, CertSigner};
 
         let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
         let int_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
@@ -1993,7 +2000,7 @@ mod tests {
             AnyPublicKey::Rsa(_)
         ));
         let int = Certificate::issue_general(
-            &CertSigner::RsaPss(&ca_key, PssHash::Sha384),
+            &CertSigner::RsaPss(&ca_key, crate::hash::HashId::Sha384),
             &ca_name,
             &int_name,
             &AnyPublicKey::Rsa(int_key.public_key()),
@@ -2004,7 +2011,7 @@ mod tests {
         )
         .unwrap();
         let leaf = Certificate::issue_general(
-            &CertSigner::RsaPss(&int_key, PssHash::Sha512),
+            &CertSigner::RsaPss(&int_key, crate::hash::HashId::Sha512),
             &int_name,
             &leaf_name,
             &AnyPublicKey::Ecdsa(leaf_key.public_key()),
@@ -2032,9 +2039,9 @@ mod tests {
         // Gated as `rsa-pss-pss-sha384` / `-sha512`: a policy with only the
         // SHA-256 entry refuses the chain.
         let sha256_only = SignaturePolicy::empty()
-            .permit("ecdsa-with-sha256")
-            .permit("rsa-pkcs1-sha256")
-            .permit("rsa-pss-pss-sha256");
+            .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
+            .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256)
+            .permit(crate::signature_registry::AlgorithmId::PssPssSha256);
         assert!(matches!(
             Verifier::new(
                 &store,
@@ -2047,8 +2054,8 @@ mod tests {
             Err(Error::BadCertificate)
         ));
         let with_both = sha256_only
-            .permit("rsa-pss-pss-sha384")
-            .permit("rsa-pss-pss-sha512");
+            .permit(crate::signature_registry::AlgorithmId::PssPssSha384)
+            .permit(crate::signature_registry::AlgorithmId::PssPssSha512);
         Verifier::new(
             &store,
             &CrlStore::new(),
@@ -2069,7 +2076,7 @@ mod tests {
     #[test]
     fn pss_restricted_ca_chain_validates_under_modern_policy() {
         use crate::rsa::BoxedRsaPrivateKey;
-        use crate::x509::{AnyPublicKey, CertSigner, PssHash, PssRestriction};
+        use crate::x509::{AnyPublicKey, CertSigner, PssRestriction};
 
         let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
         let int_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
@@ -2077,8 +2084,8 @@ mod tests {
         let leaf_key =
             crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
                 .unwrap();
-        let ca_signer = CertSigner::RsaPss(&ca_key, PssHash::Sha256);
-        let int_signer = CertSigner::RsaPss(&int_key, PssHash::Sha256);
+        let ca_signer = CertSigner::RsaPss(&ca_key, crate::hash::HashId::Sha256);
+        let int_signer = CertSigner::RsaPss(&int_key, crate::hash::HashId::Sha256);
         let ca_name = DistinguishedName::common_name("pss-root");
         let int_name = DistinguishedName::common_name("pss-int");
         let leaf_name = DistinguishedName::common_name("pss-leaf");
@@ -2090,7 +2097,7 @@ mod tests {
         // certificate's own signature is `id-RSASSA-PSS`.
         assert!(matches!(
             root.subject_public_key().unwrap(),
-            AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(PssHash::Sha256)
+            AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(crate::hash::HashId::Sha256)
         ));
         assert_eq!(
             root.signature_algorithm_oid().unwrap().as_slice(),
@@ -2137,9 +2144,9 @@ mod tests {
         // The chain's signatures are gated as `rsa-pss-pss-sha256`, which a
         // policy without it refuses.
         let no_pss = SignaturePolicy::empty()
-            .permit("ecdsa-with-sha256")
-            .permit("rsa-pkcs1-sha256")
-            .permit("rsa-pss-rsae-sha256");
+            .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
+            .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256)
+            .permit(crate::signature_registry::AlgorithmId::PssRsaeSha256);
         assert!(matches!(
             Verifier::new(
                 &store,
@@ -2187,7 +2194,7 @@ mod tests {
         // pinned to SHA-384 refuses the SHA-256 PSS signature on the leaf.
         let ca_sha384 = AnyPublicKey::RsaPss(
             ca_key.public_key(),
-            PssRestriction::for_hash(PssHash::Sha384),
+            PssRestriction::for_hash(crate::hash::HashId::Sha384),
         );
         let leaf_direct = Certificate::issue_general(
             &ca_signer,

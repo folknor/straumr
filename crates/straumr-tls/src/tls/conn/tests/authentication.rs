@@ -11,20 +11,19 @@ use super::*;
 #[test]
 fn rsa_pss_spki_server_negotiates_rsa_pss_pss_schemes() {
     use crate::tls::codec::SignatureScheme;
-    use crate::x509::PssHash;
     let cases = [
         (rsa_server(), SignatureScheme::RSA_PSS_RSAE_SHA256),
         (rsa_pss_server(None), SignatureScheme::RSA_PSS_PSS_SHA256),
         (
-            rsa_pss_server(Some(PssHash::Sha256)),
+            rsa_pss_server(Some(crate::hash::HashId::Sha256)),
             SignatureScheme::RSA_PSS_PSS_SHA256,
         ),
         (
-            rsa_pss_server(Some(PssHash::Sha384)),
+            rsa_pss_server(Some(crate::hash::HashId::Sha384)),
             SignatureScheme::RSA_PSS_PSS_SHA384,
         ),
         (
-            rsa_pss_server(Some(PssHash::Sha512)),
+            rsa_pss_server(Some(crate::hash::HashId::Sha512)),
             SignatureScheme::RSA_PSS_PSS_SHA512,
         ),
     ];
@@ -334,7 +333,6 @@ fn stapled_ocsp_expired_rejected() {
 /// PSS-form key - an `rsa_pss_rsae_*` signature would be refused there.
 #[test]
 fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
-    use crate::x509::PssHash;
     let key = rsa_test_key_a();
     let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
@@ -343,7 +341,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
         Time::utc(2034, 1, 1, 0, 0, 0),
     );
     let cert = Certificate::self_signed_general(
-        &CertSigner::RsaPss(&boxed, PssHash::Sha384),
+        &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha384),
         &name,
         &validity,
         1,
@@ -447,7 +445,7 @@ fn tls12_stapled_ocsp_revoked() {
 /// An RSA server config whose leaf certifies the key as `id-RSASSA-PSS`
 /// (RFC 4055): pinned to `hash` when `Some`, unrestricted when `None`.
 /// Plus the certificate DER.
-fn rsa_pss_server(hash: Option<crate::x509::PssHash>) -> (ServerConfig, Vec<u8>) {
+fn rsa_pss_server(hash: Option<crate::hash::HashId>) -> (ServerConfig, Vec<u8>) {
     use crate::x509::{AnyPublicKey, PssRestriction};
     let key = rsa_test_key_a();
     let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
@@ -469,7 +467,7 @@ fn rsa_pss_server(hash: Option<crate::x509::PssHash>) -> (ServerConfig, Vec<u8>)
         // PSS-form anchor key refuses PKCS#1 v1.5) over the unrestricted
         // PSS form of the key.
         None => Certificate::issue_general(
-            &CertSigner::RsaPss(&boxed, crate::x509::PssHash::Sha256),
+            &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha256),
             &name,
             &name,
             &AnyPublicKey::RsaPss(boxed.public_key(), PssRestriction::Unrestricted),

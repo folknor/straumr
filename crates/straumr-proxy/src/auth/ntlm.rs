@@ -7,7 +7,7 @@ use crate::{
 use straumr_tls::{
     Zeroizing,
     hash::{
-        Digest, Hmac,
+        Digest, Hmac, HmacKey,
         legacy::{Md4, Md5},
     },
     rng::OsRng,
@@ -15,7 +15,7 @@ use straumr_tls::{
 };
 
 fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
-    let mut mac = Hmac::<Md5>::new(key);
+    let mut mac = Hmac::<Md5>::new(HmacKey::new(key));
     for part in parts {
         mac.update(part);
     }

@@ -84,6 +84,8 @@ u16_id!(
         /// secp384r1 (NIST P-384). Slower than the other curves we
         /// support, so offered after X25519 and SECP256R1 by default.
         SECP384R1 = 0x0018,
+        /// P-521 certificate curve. This does not enable P-521 key exchange.
+        SECP521R1 = 0x0019,
         /// x25519.
         X25519 = 0x001d,
         /// X25519MLKEM768 hybrid (draft-ietf-tls-ecdhe-mlkem): ML-KEM-768

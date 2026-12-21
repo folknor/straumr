@@ -63,7 +63,7 @@ impl TicketPolicy<'_> {
     /// Listeners sharing key material but trusting different roots must
     /// fall back to a full handshake. Keep the original domain separators.
     pub fn seal_key(&self) -> Option<Zeroizing<[u8; 32]>> {
-        let mut mac = Hmac::<Sha256>::new(self.key?);
+        let mut mac = Hmac::<Sha256>::new(crate::hash::HmacKey::new(self.key?));
         mac.update(match self.domain {
             TicketDomain::Tls12(_) => b"purecrypto tls12 ticket client-auth binding v1",
             TicketDomain::Tls13 => b"purecrypto tls13 ticket client-auth binding v1",
@@ -136,7 +136,7 @@ pub(super) const TAG_LEN: usize = AeadTag::LEN;
 /// data. Keep the serialized secret in a wiping buffer even on RNG failure.
 pub(super) fn seal<R: RngCore>(
     rng: &mut R,
-    key: &[u8; 32],
+    key: &crate::Zeroizing<[u8; 32]>,
     aad: &[u8],
     mut buf: Zeroizing<Vec<u8>>,
 ) -> Result<Vec<u8>, crate::tls::Error> {
@@ -153,7 +153,11 @@ pub(super) fn seal<R: RngCore>(
 }
 
 /// Wipe the decrypted copy on every exit, including a failed decode.
-pub(super) fn open(key: &[u8; 32], aad: &[u8], ticket: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub(super) fn open(
+    key: &crate::Zeroizing<[u8; 32]>,
+    aad: &[u8],
+    ticket: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
     if ticket.len() < NONCE_LEN + TAG_LEN {
         return None;
     }

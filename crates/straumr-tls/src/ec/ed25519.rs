@@ -685,9 +685,12 @@ mod tests {
 
         let scalar = [0x44u8; 32];
         let sk = x25519::X25519PrivateKey::from_bytes(scalar);
-        check(x25519::X25519_OID, &scalar, &sk.public_key(), &|d| {
-            x25519::X25519PrivateKey::from_pkcs8_der(d).is_ok()
-        });
+        check(
+            x25519::X25519_OID,
+            &scalar,
+            sk.public_key().as_bytes(),
+            &|d| x25519::X25519PrivateKey::from_pkcs8_der(d).is_ok(),
+        );
     }
 
     /// F7: the privateKey OCTET STRING holds exactly the CurvePrivateKey

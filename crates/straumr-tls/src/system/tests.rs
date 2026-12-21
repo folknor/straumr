@@ -362,7 +362,7 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
         );
         verifier
             .verify(&PeerCertificates {
-                chain,
+                chain: &crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?,
                 server_name: Some(name),
                 verified: false,
                 peer_is_server: true,

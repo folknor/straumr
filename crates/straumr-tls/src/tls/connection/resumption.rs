@@ -28,7 +28,7 @@ pub struct ResumptionSession(pub(super) ResumptionSessionKind, pub(super) Arc<Ev
 pub(super) struct Evidence {
     pub(super) issued: u64,
     pub(super) verified: crate::tls::config::ChainStatus,
-    pub(super) chain: Vec<Vec<u8>>,
+    pub(super) chain: Option<crate::tls::CertChain>,
     pub(super) staple: Option<Vec<u8>>,
 }
 
@@ -68,12 +68,10 @@ impl ResumptionSession {
             crls: &config.crls,
             policy: &config.signature_policy,
         };
-        let chain = &evidence.chain;
-        let Ok(leaf) = super::super::conn::peer::parse_leaf(chain) else {
+        let Some(chain) = &evidence.chain else {
             return false;
         };
-        let Ok(verified) =
-            super::super::conn::peer::verify_server(&trust, chain, leaf, name, &time)
+        let Ok(verified) = super::super::conn::peer::verify_server(&trust, chain, name, &time)
         else {
             return false;
         };
