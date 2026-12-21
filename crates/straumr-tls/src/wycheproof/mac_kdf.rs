@@ -1,6 +1,6 @@
 use super::common::{Fields, Outcome, check, check_eq, load, run};
 use crate::{
-    cipher::{Aes128, Aes256, BlockCipher, Cbc},
+    cipher::{Aes128, Aes256, AesKey, Cbc},
     hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},
     kdf::{hkdf_extract, pbkdf2, try_hkdf_expand},
 };
@@ -178,10 +178,7 @@ fn pkcs7_unpad(buf: &[u8]) -> Option<&[u8]> {
 /// One `PbeTest` case: derive an `N`-byte AES key with PBKDF2-HMAC-`D`,
 /// then decrypt `ct` (must unpad to `msg`) and re-encrypt `msg` (must give
 /// `ct`).
-fn pbes2_case<D: Digest, C: BlockCipher, const N: usize>(
-    new: fn(&[u8; N]) -> C,
-    case: &Fields,
-) -> Outcome {
+fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fields) -> Outcome {
     let Some(iv) = case.hex_array::<16>("iv") else {
         return Outcome::Rejected;
     };
@@ -279,7 +276,7 @@ macro_rules! pbes2_tests {
                 $(
                     pbes2_pkcs8_check($prf, case);
                 )?
-                pbes2_case::<$digest, $cipher, $n>(<$cipher>::new, case)
+                pbes2_case::<$digest, $n>(|k| <$cipher>::new(k).into(), case)
             });
         }
     )*};
@@ -298,7 +295,7 @@ pbes2_tests! {
     pbes2_hmacsha512_aes_256 => Sha512, Aes256, 32, pkcs8 &[1, 2, 840, 113549, 2, 11];
 }
 
-fn cbc_case<C: BlockCipher + Clone>(cipher: C, _: &Fields, case: &Fields) -> Outcome {
+fn cbc_case(cipher: AesKey, _: &Fields, case: &Fields) -> Outcome {
     let Some(iv) = case.hex_array::<16>("iv") else {
         return Outcome::Rejected;
     };
@@ -326,8 +323,8 @@ fn aes_cbc_pkcs5() {
     check("aes_cbc_pkcs5", |g, c| {
         let key = c.hex("key");
         match key.len() {
-            16 => cbc_case(Aes128::new(&key.try_into().unwrap()), g, c),
-            32 => cbc_case(Aes256::new(&key.try_into().unwrap()), g, c),
+            16 => cbc_case(Aes128::new(&key.try_into().unwrap()).into(), g, c),
+            32 => cbc_case(Aes256::new(&key.try_into().unwrap()).into(), g, c),
             _ => Outcome::Rejected,
         }
     });

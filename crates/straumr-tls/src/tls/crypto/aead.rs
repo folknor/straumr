@@ -61,17 +61,19 @@ impl Drop for AeadKey {
 }
 
 /// The record-protection AEAD, keyed for the negotiated suite.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep the expanded schedule inline and avoid another allocation per record key"
+)]
 pub(crate) enum Aead {
-    Aes128(Gcm<Aes128>),
-    Aes256(Gcm<Aes256>),
+    AesGcm(Gcm),
     ChaCha20Poly1305(ChaCha20Poly1305),
 }
 
 impl Aead {
     pub(crate) fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> AeadTag {
         match self {
-            Aead::Aes128(g) => g.encrypt(Nonce96(*nonce), aad, buf),
-            Aead::Aes256(g) => g.encrypt(Nonce96(*nonce), aad, buf),
+            Aead::AesGcm(g) => g.encrypt(Nonce96(*nonce), aad, buf),
             Aead::ChaCha20Poly1305(c) => c.encrypt(Nonce96(*nonce), aad, buf),
         }
     }
@@ -84,16 +86,15 @@ impl Aead {
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
         match self {
-            Aead::Aes128(g) => g.try_decrypt(Nonce96(*nonce), aad, buf, tag),
-            Aead::Aes256(g) => g.try_decrypt(Nonce96(*nonce), aad, buf, tag),
+            Aead::AesGcm(g) => g.try_decrypt(Nonce96(*nonce), aad, buf, tag),
             Aead::ChaCha20Poly1305(c) => c.try_decrypt(Nonce96(*nonce), aad, buf, tag),
         }
     }
 
     pub(crate) fn from_key(key: &AeadKey) -> Self {
         match key {
-            AeadKey::Aes128(key) => Self::Aes128(Gcm::new(Aes128::new(key))),
-            AeadKey::Aes256(key) => Self::Aes256(Gcm::new(Aes256::new(key))),
+            AeadKey::Aes128(key) => Self::AesGcm(Gcm::new(Aes128::new(key))),
+            AeadKey::Aes256(key) => Self::AesGcm(Gcm::new(Aes256::new(key))),
             AeadKey::ChaCha20Poly1305(key) => Self::ChaCha20Poly1305(ChaCha20Poly1305::new(key)),
         }
     }

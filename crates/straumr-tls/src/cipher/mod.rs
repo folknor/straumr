@@ -1,23 +1,20 @@
 //! Record protection and key storage primitives.
 
-pub(crate) mod aes;
+mod aes;
 mod cbc;
 mod chacha20;
 mod chacha20poly1305;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) mod clmul;
 mod gcm;
+mod ghash;
 mod poly1305;
-pub use aes::{Aes128, Aes256};
+#[cfg(target_arch = "x86_64")]
+mod wide_x86;
+#[cfg(test)]
+pub(crate) use aes::AesKey;
+pub(crate) use aes::{Aes128, Aes256};
 pub use cbc::Cbc;
 pub use chacha20poly1305::ChaCha20Poly1305;
-pub use gcm::{Aes256Gcm, Gcm};
-pub(crate) mod sealed {
-    /// Keeps [`BlockCipher`](super::BlockCipher) closed to this crate's own
-    /// AES types, so no foreign code ever runs inside an AEAD open.
-    pub trait Sealed {}
-}
-
+pub use gcm::Gcm;
 /// Undoes an in-place transform of `region` unless [`commit`](Self::commit)
 /// is called: the one rule every stitched AEAD open follows.
 ///
@@ -29,7 +26,7 @@ pub(crate) mod sealed {
 /// re-applies the keystream and the caller sees the ciphertext again.
 ///
 /// `restore` must not unwind. It runs on unwind paths, so a panic in it
-/// would abort; the opens pass only in-crate keystream code (sealed AES CTR,
+/// would abort; the opens pass only in-crate keystream code (AES CTR,
 /// ChaCha20) whose checks hold by construction for a length the open already
 /// validated.
 pub(crate) struct Rollback<'a, F: FnMut(&mut [u8])> {
@@ -97,102 +94,6 @@ mod rollback_tests {
         }));
         assert!(caught.is_err());
         assert_eq!(shared, orig, "unwind restores");
-    }
-}
-
-/// A block cipher: a keyed, invertible permutation on fixed-size blocks.
-///
-/// Sealed: only this crate's [`Aes128`] and [`Aes256`] implement it. The
-/// AEAD modes run its methods inside the window where a buffer holds
-/// unauthenticated plaintext, and trust its hardware schedule, so they
-/// accept no implementation they have not audited.
-pub trait BlockCipher: sealed::Sealed {
-    /// Encrypts one block in place.
-    fn encrypt_block(&self, block: &mut [u8; 16]);
-
-    /// Decrypts one block in place.
-    fn decrypt_block(&self, block: &mut [u8; 16]);
-
-    /// Applies the forward permutation to each consecutive 16-byte block of
-    /// `blocks`, treating the blocks as independent (no chaining). `blocks.len()`
-    /// must be a multiple of 16.
-    ///
-    /// The default loops over [`encrypt_block`](Self::encrypt_block); hardware
-    /// backends (e.g. AES-NI / ARMv8-AES) override this to pipeline several
-    /// blocks at once. This is the batched primitive that counter-style modes
-    /// (CTR, GCM, GCM-SIV, OFB) build on - they prepare the counter blocks and
-    /// XOR the result, so all counter arithmetic stays in the mode. Like the
-    /// single-block path it is constant-time.
-    ///
-    /// # Panics
-    /// If `blocks.len()` is not a multiple of 16. (A trailing partial block
-    /// would otherwise be skipped and handed back as plaintext - a silent
-    /// failure in release builds, so the precondition is checked
-    /// unconditionally.)
-    fn encrypt_blocks(&self, blocks: &mut [u8]) {
-        assert!(
-            blocks.len().is_multiple_of(16),
-            "encrypt_blocks needs whole blocks"
-        );
-        for chunk in blocks.chunks_exact_mut(16) {
-            let block: &mut [u8; 16] = chunk.try_into().expect("16-byte chunk");
-            self.encrypt_block(block);
-        }
-    }
-
-    /// Applies the inverse permutation to each consecutive 16-byte block of
-    /// `blocks` independently (no chaining). `blocks.len()` must be a multiple
-    /// of 16. Default loops over [`decrypt_block`](Self::decrypt_block);
-    /// hardware backends override to pipeline. Constant-time.
-    ///
-    /// # Panics
-    /// If `blocks.len()` is not a multiple of 16 (see
-    /// [`encrypt_blocks`](Self::encrypt_blocks)).
-    fn decrypt_blocks(&self, blocks: &mut [u8]) {
-        assert!(
-            blocks.len().is_multiple_of(16),
-            "decrypt_blocks needs whole blocks"
-        );
-        for chunk in blocks.chunks_exact_mut(16) {
-            let block: &mut [u8; 16] = chunk.try_into().expect("16-byte chunk");
-            self.decrypt_block(block);
-        }
-    }
-
-    /// Internal hook for the stitched AES-CTR ⊕ GHASH bulk path in GCM: when
-    /// the cipher is AES running on a hardware backend, returns the FIPS-197
-    /// round-key schedule bytes and the round count so the mode can drive the
-    /// AES pipeline and the carryless multiplier in a single fused loop.
-    /// `None` (the default, and the only sensible answer for anything that is
-    /// not hardware-backed AES) selects the generic two-pass path.
-    ///
-    /// The answer is still not trusted, sealed or not: the mode validates that the round count is
-    /// one of AES's 10/14 and that the slice really holds
-    /// `16 * (nr + 1)` bytes, and independently re-checks that the CPU
-    /// implements the AES instruction-set extension, falling back to the
-    /// generic path otherwise. A schedule that is not the genuine FIPS-197
-    /// one therefore cannot cause unsoundness - it just yields wrong
-    /// ciphertext, or is ignored.
-    #[doc(hidden)]
-    fn hw_aes_schedule(&self) -> Option<(&[u8], usize)> {
-        None
-    }
-
-    /// Internal hook for [`Cbc`] encryption of whole `blocks` in place with
-    /// chaining block `chain` (updated to the last ciphertext block).
-    /// Returns `false`, touching nothing, without a dedicated kernel.
-    #[doc(hidden)]
-    fn cbc_encrypt_hook(&self, chain: &mut [u8; 16], blocks: &mut [u8]) -> bool {
-        let _ = (chain, blocks);
-        false
-    }
-
-    /// Internal hook for [`Cbc`] decryption; as
-    /// [`cbc_encrypt_hook`](Self::cbc_encrypt_hook).
-    #[doc(hidden)]
-    fn cbc_decrypt_hook(&self, chain: &mut [u8; 16], blocks: &mut [u8]) -> bool {
-        let _ = (chain, blocks);
-        false
     }
 }
 

@@ -1,5 +1,5 @@
 use super::common::{Fields, Outcome, check, check_eq};
-use crate::cipher::{AeadTag, Aes128, Aes256, BlockCipher, ChaCha20Poly1305, Gcm, Nonce96};
+use crate::cipher::{AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
 use std::prelude::rust_2021::*;
 /// Runs one `AeadTest` case through an AEAD given closures for encrypt /
 /// decrypt. `enc` returns the tag (`None` when the mode refuses the
@@ -67,21 +67,13 @@ where
     )
 }
 
-/// Keys a block cipher chosen by the case's key length and hands it to
-/// `$f(cipher, group, case)`; a key length none of the listed constructors
-/// take is [`Outcome::Rejected`].
-macro_rules! keyed {
-    ($group:expr, $case:expr, $f:ident; $($len:literal => $ty:ty),+ $(,)?) => {{
-        let key: Vec<u8> = $case.hex("key");
-        match key.len() {
-            $($len => $f(<$ty>::new(&key.try_into().unwrap()), $group, $case),)+
-            _ => Outcome::Rejected,
-        }
-    }};
-}
-
-fn gcm_with<C: BlockCipher>(cipher: C, group: &Fields, case: &Fields) -> Outcome {
-    let gcm = Gcm::new(cipher);
+fn gcm_case(group: &Fields, case: &Fields) -> Outcome {
+    let key = case.hex("key");
+    let gcm = match key.len() {
+        16 => Gcm::new(Aes128::new(&key.try_into().unwrap())),
+        32 => Gcm::new(Aes256::new(&key.try_into().unwrap())),
+        _ => return Outcome::Rejected,
+    };
     assert_eq!(group.int("tagSize"), 128);
     aead_case(
         case,
@@ -102,10 +94,7 @@ fn gcm_with<C: BlockCipher>(cipher: C, group: &Fields, case: &Fields) -> Outcome
 
 #[test]
 fn aes_gcm() {
-    check(
-        "aes_gcm",
-        |group, case| keyed!(group, case, gcm_with; 16 => Aes128, 32 => Aes256),
-    );
+    check("aes_gcm", gcm_case);
 }
 
 #[test]

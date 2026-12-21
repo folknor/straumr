@@ -11,7 +11,7 @@
 )]
 
 use super::{CryptoRng, RngCore};
-use crate::cipher::{Aes256, BlockCipher};
+use crate::cipher::{Aes256, AesKey};
 
 /// NIST PQC KAT deterministic generator (AES-256 CTR_DRBG, no derivation
 /// function, no reseeding), as in the reference `rng.c`.
@@ -41,7 +41,7 @@ impl NistKatDrbg {
     }
 
     fn update(&mut self, provided: Option<&[u8; 48]>) {
-        let aes = Aes256::new(&self.key);
+        let aes = AesKey::from(Aes256::new(&self.key));
         let mut temp = [0u8; 48];
         for chunk in temp.chunks_exact_mut(16) {
             self.increment_v();
@@ -64,7 +64,7 @@ impl RngCore for NistKatDrbg {
     /// must request bytes in exactly the same call pattern as the reference
     /// implementation to reproduce its outputs.
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        let aes = Aes256::new(&self.key);
+        let aes = AesKey::from(Aes256::new(&self.key));
         for chunk in dest.chunks_mut(16) {
             self.increment_v();
             let mut block = self.v;

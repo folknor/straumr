@@ -1,6 +1,6 @@
 //! AES (FIPS-197) block cipher, constant-time.
 //!
-//! Supports 128-, and 256-bit keys. The state is held as 16 bytes in
+//! Supports 128- and 256-bit keys. The state is held as 16 bytes in
 //! column-major order (`state[4*col + row]`), matching FIPS-197. All
 //! transforms are branchless and table-free, so encryption time does not
 //! depend on key or data values.
@@ -9,202 +9,212 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-pub(crate) mod gf;
-
 #[cfg(target_arch = "aarch64")]
-mod aes_arm;
+pub(super) mod arm;
+mod gf;
+mod soft;
 #[cfg(target_arch = "x86_64")]
-mod aesni;
+pub(super) mod x86;
 #[cfg(target_arch = "x86_64")]
-pub(crate) mod wide_x86;
+use super::wide_x86::{self, Tier};
+#[cfg(target_arch = "aarch64")]
+use arm as hardware;
+#[cfg(target_arch = "x86_64")]
+use x86 as hardware;
 
-use super::BlockCipher;
-use gf::sub_words;
-
-/// Which implementation a keyed AES instance dispatches to. Chosen once at
-/// construction from a cached runtime CPU-feature probe; the software path is
-/// the table-free constant-time fallback used everywhere a hardware AES
-/// extension is absent.
 #[derive(Clone, Copy)]
-enum AesBackend {
+enum Backend {
     Software,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    Hardware,
+    Hardware {
+        #[cfg(target_arch = "x86_64")]
+        wide: Option<Tier>,
+    },
 }
 
-/// Probes for a hardware AES extension. Both detection macros cache their
-/// result internally, so this is cheap to call per `Aes*::new()`.
-#[inline]
-fn detect_backend() -> AesBackend {
+// The only hardware constructor. cpu::aes also checks SSE2 on x86 and
+// NEON on Arm. Pin the wide tier here for all modes using this key.
+fn detect_backend() -> Backend {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::cpu::aes() {
+        return Backend::Hardware {
+            #[cfg(target_arch = "x86_64")]
+            wide: wide_x86::tier(),
+        };
+    }
+    Backend::Software
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Only the two fixed arrays below implement this. Each key is a whole
+/// block and the same constant sets the array length and the round count.
+pub(super) trait Schedule: sealed::Sealed {
+    const NR: usize;
+    fn keys(&self) -> &[[u8; 16]];
+}
+
+#[derive(Clone)]
+pub(crate) enum AesKey {
+    K128(Aes128),
+    K256(Aes256),
+}
+
+macro_rules! schedule {
+    ($name:ident, $variant:ident, $bytes:literal, $nr:literal) => {
+        #[derive(Clone)]
+        pub(crate) struct $name {
+            keys: [[u8; 16]; $nr + 1],
+            backend: Backend,
+        }
+
+        impl $name {
+            pub(crate) fn new(key: &[u8; $bytes]) -> Self {
+                Self::expand(key, detect_backend())
+            }
+
+            #[cfg(test)]
+            pub(crate) fn new_software(key: &[u8; $bytes]) -> Self {
+                Self::expand(key, Backend::Software)
+            }
+
+            fn expand(key: &[u8; $bytes], backend: Backend) -> Self {
+                let mut keys = [[0; 16]; $nr + 1];
+                key_expansion(backend, key, keys.as_flattened_mut());
+                Self { keys, backend }
+            }
+        }
+
+        impl sealed::Sealed for $name {}
+        impl Schedule for $name {
+            const NR: usize = $nr;
+            fn keys(&self) -> &[[u8; 16]] {
+                &self.keys
+            }
+        }
+
+        impl From<$name> for AesKey {
+            fn from(schedule: $name) -> Self {
+                Self::$variant(schedule)
+            }
+        }
+
+        impl Drop for $name {
+            fn drop(&mut self) {
+                crate::zeroize::Zeroize::zeroize(self.keys.as_flattened_mut());
+            }
+        }
+        impl crate::zeroize::ZeroizeOnDrop for $name {}
+    };
+}
+schedule!(Aes128, K128, 16, 10);
+schedule!(Aes256, K256, 32, 14);
+impl crate::zeroize::ZeroizeOnDrop for AesKey {}
+
+// Match once at a kernel boundary. The body is monomorphised separately
+// for each schedule, including inside target-feature entry points.
+macro_rules! with_schedule {
+    ($key:expr, |$s:ident| $body:expr) => {
+        match $key {
+            $crate::cipher::aes::AesKey::K128($s) => $body,
+            $crate::cipher::aes::AesKey::K256($s) => $body,
+        }
+    };
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) use with_schedule;
+
+impl AesKey {
     #[cfg(target_arch = "x86_64")]
-    {
-        if crate::cpu::aes() {
-            return AesBackend::Hardware;
+    pub(super) fn wide_tier(&self) -> Option<Tier> {
+        match with_schedule!(self, |s| s.backend) {
+            Backend::Software => None,
+            Backend::Hardware { wide } => wide,
         }
     }
+
     #[cfg(target_arch = "aarch64")]
-    {
-        if crate::cpu::aes() {
-            return AesBackend::Hardware;
+    pub(super) fn hardware(&self) -> bool {
+        matches!(
+            with_schedule!(self, |s| s.backend),
+            Backend::Hardware { .. }
+        )
+    }
+
+    #[inline]
+    pub(crate) fn encrypt_block(&self, block: &mut [u8; 16]) {
+        with_schedule!(self, |s| crypt_block::<_, false>(s.backend, s, block));
+    }
+
+    #[cfg(test)]
+    fn decrypt_block(&self, block: &mut [u8; 16]) {
+        with_schedule!(self, |s| crypt_block::<_, true>(s.backend, s, block));
+    }
+
+    #[inline]
+    pub(super) fn encrypt_blocks(&self, blocks: &mut [u8]) {
+        assert!(
+            blocks.len().is_multiple_of(16),
+            "encrypt_blocks needs whole blocks"
+        );
+        with_schedule!(self, |s| crypt_blocks::<_, false>(s.backend, s, blocks));
+    }
+
+    #[inline]
+    pub(super) fn decrypt_blocks(&self, blocks: &mut [u8]) {
+        assert!(
+            blocks.len().is_multiple_of(16),
+            "decrypt_blocks needs whole blocks"
+        );
+        with_schedule!(self, |s| crypt_blocks::<_, true>(s.backend, s, blocks));
+    }
+}
+
+#[inline]
+#[allow(unsafe_code)]
+fn crypt_block<S: Schedule, const DEC: bool>(backend: Backend, s: &S, block: &mut [u8; 16]) {
+    match backend {
+        Backend::Software => {
+            if DEC {
+                soft::decrypt(s, block);
+            } else {
+                soft::encrypt(s, block);
+            }
         }
-    }
-    AesBackend::Software
-}
-
-// The four dispatch helpers route a keyed operation to the active backend. The
-// `Hardware` arms are reached only after `detect_backend` confirmed the
-// extension, satisfying the `#[target_feature]` safety contract. The round
-// count is a const generic so each `Aes*` variant gets its own fully unrolled
-// hardware kernels (the software path takes it as a value).
-#[inline]
-#[allow(unsafe_code)]
-fn dispatch_encrypt_block<const NR: usize>(backend: AesBackend, rk: &[u8], block: &mut [u8; 16]) {
-    assert!(matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1));
-    match backend {
-        AesBackend::Software => encrypt(rk, NR, block),
-        #[cfg(target_arch = "x86_64")]
-        AesBackend::Hardware => unsafe { aesni::encrypt_block(rk, NR, block) },
-        #[cfg(target_arch = "aarch64")]
-        AesBackend::Hardware => unsafe { aes_arm::encrypt_block::<NR>(rk, block) },
-    }
-}
-
-#[inline]
-#[allow(unsafe_code)]
-fn dispatch_decrypt_block<const NR: usize>(backend: AesBackend, rk: &[u8], block: &mut [u8; 16]) {
-    assert!(matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1));
-    match backend {
-        AesBackend::Software => decrypt(rk, NR, block),
-        #[cfg(target_arch = "x86_64")]
-        AesBackend::Hardware => unsafe { aesni::decrypt_block(rk, NR, block) },
-        #[cfg(target_arch = "aarch64")]
-        AesBackend::Hardware => unsafe { aes_arm::decrypt_block::<NR>(rk, block) },
-    }
-}
-
-#[inline]
-#[allow(unsafe_code)]
-fn dispatch_encrypt_blocks<const NR: usize>(backend: AesBackend, rk: &[u8], blocks: &mut [u8]) {
-    assert!(matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1));
-    match backend {
-        AesBackend::Software => crypt_blocks_soft::<false>(rk, NR, blocks),
-        #[cfg(target_arch = "x86_64")]
-        AesBackend::Hardware => match wide_x86::tier() {
-            Some(t) => wide_x86::ecb::<NR, false>(t, rk, blocks),
-            None => unsafe { aesni::encrypt_blocks(rk, NR, blocks) },
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        // SAFETY: detect_backend confirmed hardware AES for this key.
+        Backend::Hardware { .. } => unsafe {
+            if DEC {
+                hardware::decrypt_block(s, block);
+            } else {
+                hardware::encrypt_block(s, block);
+            }
         },
-        #[cfg(target_arch = "aarch64")]
-        AesBackend::Hardware => unsafe { aes_arm::encrypt_blocks::<NR>(rk, blocks) },
     }
 }
 
 #[inline]
 #[allow(unsafe_code)]
-fn dispatch_decrypt_blocks<const NR: usize>(backend: AesBackend, rk: &[u8], blocks: &mut [u8]) {
-    assert!(matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1));
+fn crypt_blocks<S: Schedule, const DEC: bool>(backend: Backend, s: &S, blocks: &mut [u8]) {
     match backend {
-        AesBackend::Software => crypt_blocks_soft::<true>(rk, NR, blocks),
-        #[cfg(target_arch = "x86_64")]
-        AesBackend::Hardware => match wide_x86::tier() {
-            Some(t) => wide_x86::ecb::<NR, true>(t, rk, blocks),
-            None => unsafe { aesni::decrypt_blocks(rk, NR, blocks) },
+        Backend::Software => soft::crypt_blocks::<S, DEC>(s, blocks),
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        // SAFETY: detect_backend confirmed AES and the optional wide tier.
+        // Both callers checked for a whole number of blocks.
+        Backend::Hardware { .. } => unsafe {
+            #[cfg(target_arch = "x86_64")]
+            if let Backend::Hardware { wide: Some(t) } = backend {
+                return x86::ecb::<S, DEC>(t, s, blocks);
+            }
+            if DEC {
+                hardware::decrypt_blocks(s, blocks);
+            } else {
+                hardware::encrypt_blocks(s, blocks);
+            }
         },
-        #[cfg(target_arch = "aarch64")]
-        AesBackend::Hardware => unsafe { aes_arm::decrypt_blocks::<NR>(rk, blocks) },
     }
-}
-
-// --- Software backend --------------------------------------------------------
-//
-// The state is one little-endian `u128` per block (byte `4·col + row` at bits
-// `8·(4·col + row)`), so ShiftRows, MixColumns and AddRoundKey are a handful of
-// whole-state shifts, masks and XORs. SubBytes goes through the bitsliced
-// S-box in [`gf`], two blocks per evaluation when a batch allows it.
-
-/// Bytes of row 0 (state bytes 0, 4, 8, 12); row `r` is this shifted by `8r`.
-const ROW0: u128 = 0x0000_00ff_0000_00ff_0000_00ff_0000_00ff;
-/// The low bit of every byte lane.
-const LSB: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
-/// The low bit of every 32-bit column.
-const EVERY_COLUMN: u128 = 0x0000_0001_0000_0001_0000_0001_0000_0001;
-
-/// Loads round key `i` as a state word.
-#[inline(always)]
-fn round_key(rk: &[u8], i: usize) -> u128 {
-    u128::from_le_bytes(
-        rk[16 * i..16 * i + 16]
-            .try_into()
-            .expect("16-byte round key"),
-    )
-}
-
-/// SubBytes (`inv == false`) or InvSubBytes on one or two states.
-#[inline(always)]
-fn sub_layer(s: &mut [u128], inv: bool) {
-    debug_assert!(s.len() <= 2);
-    let mut w = [0u64; 4];
-    for (pair, &x) in w.chunks_exact_mut(2).zip(s.iter()) {
-        pair[0] = x as u64;
-        pair[1] = (x >> 64) as u64;
-    }
-    sub_words(&mut w, inv);
-    for (pair, x) in w.chunks_exact(2).zip(s.iter_mut()) {
-        *x = pair[0] as u128 | (pair[1] as u128) << 64;
-    }
-}
-
-/// ShiftRows: row `r` moves left by `r` columns, i.e. byte `4c + r` takes
-/// byte `4(c + r) + r`, which is a rotation of the whole state by `32r` bits.
-#[inline(always)]
-fn shift_rows(s: u128) -> u128 {
-    (s & ROW0)
-        | (s.rotate_right(32) & ROW0 << 8)
-        | (s.rotate_right(64) & ROW0 << 16)
-        | (s.rotate_right(96) & ROW0 << 24)
-}
-
-/// Inverse of [`shift_rows`].
-#[inline(always)]
-fn inv_shift_rows(s: u128) -> u128 {
-    (s & ROW0)
-        | (s.rotate_left(32) & ROW0 << 8)
-        | (s.rotate_left(64) & ROW0 << 16)
-        | (s.rotate_left(96) & ROW0 << 24)
-}
-
-/// `xtime` (multiplication by `x` mod `0x11b`) on every byte lane. The
-/// reduction is a shift-XOR of each lane's carried-out top bit: branch-free
-/// and multiplier-free.
-#[inline(always)]
-fn xtime(x: u128) -> u128 {
-    let hi = (x >> 7) & LSB;
-    ((x & (LSB * 0x7f)) << 1) ^ hi ^ (hi << 1) ^ (hi << 3) ^ (hi << 4)
-}
-
-/// Rotates every column by `k` bytes: byte `r` of each column takes byte
-/// `r + k` of the same column.
-#[inline(always)]
-fn rot_columns<const K: u32>(s: u128) -> u128 {
-    // The low `32 - 8k` bits of every column: the right shift fills them from
-    // the same column, the left shift fills the rest.
-    let low = ((u32::MAX >> (8 * K)) as u128) * EVERY_COLUMN;
-    ((s >> (8 * K)) & low) | ((s << (32 - 8 * K)) & !low)
-}
-
-/// MixColumns: `out_r = 2·a_r ⊕ 3·a_{r+1} ⊕ a_{r+2} ⊕ a_{r+3}`
-/// `= 2·(a_r ⊕ a_{r+1}) ⊕ a_{r+1} ⊕ (a_{r+2} ⊕ a_{r+3})` in every column.
-#[inline(always)]
-fn mix_columns(s: u128) -> u128 {
-    let r1 = rot_columns::<1>(s);
-    let t = s ^ r1;
-    xtime(t) ^ r1 ^ rot_columns::<2>(t)
-}
-
-/// InvMixColumns = MixColumns ∘ (`a_r ⊕= 4·(a_r ⊕ a_{r+2})`), the
-/// factorisation of the inverse matrix from *The Design of Rijndael*.
-#[inline(always)]
-fn inv_mix_columns(s: u128) -> u128 {
-    mix_columns(s ^ xtime(xtime(s ^ rot_columns::<2>(s))))
 }
 
 /// SubWord: the S-box on the four bytes of a key-schedule word, on the
@@ -212,30 +222,28 @@ fn inv_mix_columns(s: u128) -> u128 {
 /// circuit with the spare lanes zero).
 #[inline]
 #[allow(unsafe_code)]
-fn sub_word(backend: AesBackend, w: [u8; 4]) -> [u8; 4] {
-    match backend {
-        AesBackend::Software => {}
-        #[cfg(target_arch = "x86_64")]
-        AesBackend::Hardware => return unsafe { aesni::sub_word(w) },
-        #[cfg(target_arch = "aarch64")]
-        AesBackend::Hardware => return unsafe { aes_arm::sub_word(w) },
+fn sub_word(backend: Backend, w: [u8; 4]) -> [u8; 4] {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if matches!(backend, Backend::Hardware { .. }) {
+        // SAFETY: detect_backend confirmed hardware AES.
+        return unsafe { hardware::sub_word(w) };
     }
+    let _ = backend;
     let mut s = [u32::from_le_bytes(w) as u128];
-    sub_layer(&mut s, false);
+    soft::sub_layer(&mut s, false);
     let out = (s[0] as u32).to_le_bytes();
     crate::zeroize::Zeroize::zeroize(&mut s);
     out
 }
 
-/// Expands `key` (`nk` 32-bit words) into `out`, the round-key bytes for `nr`
-/// rounds (`16 * (nr + 1)` bytes). The control flow depends only on the public
-/// key length, not on key contents.
+/// Expand the key into one 16-byte block per round plus the initial key.
 ///
 /// Word-oriented (FIPS-197 §5.2 as written): the schedule is built as
 /// little-endian `u32` words - RotWord is a rotate, the XORs are one word
 /// each - and serialised once at the end, instead of byte loops per word.
-fn key_expansion(backend: AesBackend, key: &[u8], nk: usize, nr: usize, out: &mut [u8]) {
-    let total_words = 4 * (nr + 1);
+fn key_expansion(backend: Backend, key: &[u8], out: &mut [u8]) {
+    let nk = key.len() / 4;
+    let total_words = out.len() / 4;
     // At most 60 words (AES-256: 4 × 15).
     let mut w = [0u32; 60];
     for (wi, k) in w.iter_mut().zip(key.chunks_exact(4)) {
@@ -266,93 +274,10 @@ fn key_expansion(backend: AesBackend, key: &[u8], nk: usize, nr: usize, out: &mu
     crate::zeroize::Zeroize::zeroize(&mut w);
 }
 
-/// Encrypts one or two states with the expanded round keys. SubBytes is
-/// a byte-wise map and ShiftRows a byte permutation, so they commute; the
-/// S-box layer runs first so both states share one bitsliced evaluation.
-fn encrypt_n(rk: &[u8], nr: usize, s: &mut [u128]) {
-    let k = round_key(rk, 0);
-    s.iter_mut().for_each(|x| *x ^= k);
-    for round in 1..nr {
-        sub_layer(s, false);
-        let k = round_key(rk, round);
-        s.iter_mut()
-            .for_each(|x| *x = mix_columns(shift_rows(*x)) ^ k);
-    }
-    sub_layer(s, false);
-    let k = round_key(rk, nr);
-    s.iter_mut().for_each(|x| *x = shift_rows(*x) ^ k);
-}
-
-/// Decrypts one or two states (FIPS-197 inverse cipher).
-fn decrypt_n(rk: &[u8], nr: usize, s: &mut [u128]) {
-    let k = round_key(rk, nr);
-    s.iter_mut().for_each(|x| *x ^= k);
-    for round in (1..nr).rev() {
-        sub_layer(s, true);
-        let k = round_key(rk, round);
-        s.iter_mut()
-            .for_each(|x| *x = inv_mix_columns(inv_shift_rows(*x) ^ k));
-    }
-    sub_layer(s, true);
-    let k = round_key(rk, 0);
-    s.iter_mut().for_each(|x| *x = inv_shift_rows(*x) ^ k);
-}
-
-/// Encrypts one block using the expanded round keys.
-fn encrypt(rk: &[u8], nr: usize, block: &mut [u8; 16]) {
-    let mut s = [u128::from_le_bytes(*block)];
-    encrypt_n(rk, nr, &mut s);
-    *block = s[0].to_le_bytes();
-}
-
-/// Decrypts one block using the expanded round keys.
-fn decrypt(rk: &[u8], nr: usize, block: &mut [u8; 16]) {
-    let mut s = [u128::from_le_bytes(*block)];
-    decrypt_n(rk, nr, &mut s);
-    *block = s[0].to_le_bytes();
-}
-
-/// Applies the software cipher to every 16-byte block of `blocks`, two at a
-/// time (one bitsliced S-box evaluation covers both), then the odd one.
-fn crypt_blocks_soft<const INV: bool>(rk: &[u8], nr: usize, blocks: &mut [u8]) {
-    let mut pairs = blocks.chunks_exact_mut(32);
-    for pair in &mut pairs {
-        let (a, b) = pair.split_at_mut(16);
-        let mut s = [
-            u128::from_le_bytes((&*a).try_into().expect("16-byte block")),
-            u128::from_le_bytes((&*b).try_into().expect("16-byte block")),
-        ];
-        if INV {
-            decrypt_n(rk, nr, &mut s);
-        } else {
-            encrypt_n(rk, nr, &mut s);
-        }
-        a.copy_from_slice(&s[0].to_le_bytes());
-        b.copy_from_slice(&s[1].to_le_bytes());
-    }
-    for block in pairs.into_remainder().chunks_exact_mut(16) {
-        let b: &mut [u8; 16] = block.try_into().expect("16-byte chunk");
-        if INV {
-            decrypt(rk, nr, b);
-        } else {
-            encrypt(rk, nr, b);
-        }
-    }
-}
-
-#[cfg(test)]
-/// Table-free constant-time AES round: `MixColumns(ShiftRows(SubBytes(state)))`
-/// ⊕ `round_key`, the AESENC primitive (the software arm of [`AesRounds::round`]).
-fn aes_round_soft(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
-    let mut s = [u128::from_le_bytes(state)];
-    sub_layer(&mut s, false);
-    (mix_columns(shift_rows(s[0])) ^ u128::from_le_bytes(round_key)).to_le_bytes()
-}
-
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct AesRounds {
-    backend: AesBackend,
+    backend: Backend,
 }
 
 #[cfg(test)]
@@ -370,159 +295,25 @@ impl AesRounds {
     #[allow(unsafe_code)]
     pub(crate) fn round(self, state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
         match self.backend {
-            AesBackend::Software => aes_round_soft(state, round_key),
-            #[cfg(target_arch = "x86_64")]
-            AesBackend::Hardware => unsafe { aesni::aes_round(state, round_key) },
-            #[cfg(target_arch = "aarch64")]
-            AesBackend::Hardware => unsafe { aes_arm::aes_round(state, round_key) },
+            Backend::Software => soft::aes_round_soft(state, round_key),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Backend::Hardware { .. } => unsafe { hardware::aes_round(state, round_key) },
         }
     }
 }
-/// Defines an AES variant with a given key size, key-word count, round count,
-/// and round-key buffer length.
-macro_rules! aes_variant {
-    ($(#[$meta:meta])* $name:ident, $key_bytes:literal, $nk:literal, $nr:literal, $rk_len:literal) => {
-        $(#[$meta])*
-        #[derive(Clone)]
-        pub struct $name {
-            rk: [u8; $rk_len],
-            backend: AesBackend,
-        }
-
-        impl $name {
-            /// Creates a cipher instance from the given key, expanding the key
-            /// schedule. The fastest available backend (hardware AES extension
-            /// when present, otherwise the constant-time software path) is
-            /// selected once here.
-            pub fn new(key: &[u8; $key_bytes]) -> Self {
-                let mut rk = [0u8; $rk_len];
-                let backend = detect_backend();
-                key_expansion(backend, key, $nk, $nr, &mut rk);
-                $name { rk, backend }
-            }
-
-            /// Forces the constant-time software backend, regardless of CPU
-            /// support. Test-only: used to differentially check a hardware
-            /// backend against the reference software path.
-            #[cfg(test)]
-            pub(crate) fn new_software(key: &[u8; $key_bytes]) -> Self {
-                let mut rk = [0u8; $rk_len];
-                key_expansion(AesBackend::Software, key, $nk, $nr, &mut rk);
-                $name { rk, backend: AesBackend::Software }
-            }
-        }
-
-        impl crate::cipher::sealed::Sealed for $name {}
-
-        impl BlockCipher for $name {
-
-            #[inline]
-            fn encrypt_block(&self, block: &mut [u8; 16]) {
-                dispatch_encrypt_block::<$nr>(self.backend, &self.rk, block);
-            }
-
-            #[inline]
-            fn decrypt_block(&self, block: &mut [u8; 16]) {
-                dispatch_decrypt_block::<$nr>(self.backend, &self.rk, block);
-            }
-
-            #[inline]
-            fn encrypt_blocks(&self, blocks: &mut [u8]) {
-                // Hard check (see the trait docs): every backend walks
-                // `chunks_exact_mut(16)` and would silently leave a trailing
-                // partial block unencrypted.
-                assert!(
-                    blocks.len().is_multiple_of(16),
-                    "encrypt_blocks needs whole blocks"
-                );
-                dispatch_encrypt_blocks::<$nr>(self.backend, &self.rk, blocks);
-            }
-
-            #[inline]
-            fn decrypt_blocks(&self, blocks: &mut [u8]) {
-                assert!(
-                    blocks.len().is_multiple_of(16),
-                    "decrypt_blocks needs whole blocks"
-                );
-                dispatch_decrypt_blocks::<$nr>(self.backend, &self.rk, blocks);
-            }
-
-            // Exposes the round-key schedule to the GCM fused CTR+GHASH loop,
-            // but only when the hardware AES backend is active (the fused loop
-            // is built on the AES instruction-set extensions).
-            #[doc(hidden)]
-            fn hw_aes_schedule(&self) -> Option<(&[u8], usize)> {
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                if matches!(self.backend, AesBackend::Hardware) {
-                    return Some((&self.rk[..], $nr));
-                }
-                None
-            }
-
-
-            #[doc(hidden)]
-            fn cbc_encrypt_hook(&self, chain: &mut [u8; 16], blocks: &mut [u8]) -> bool {
-                #[cfg(target_arch = "x86_64")]
-                if let (AesBackend::Hardware, Some(t)) = (self.backend, wide_x86::tier()) {
-                    wide_x86::cbc_encrypt::<$nr>(t, &self.rk, chain, blocks);
-                    return true;
-                }
-                let _ = (chain, blocks);
-                false
-            }
-
-            #[doc(hidden)]
-            fn cbc_decrypt_hook(&self, chain: &mut [u8; 16], blocks: &mut [u8]) -> bool {
-                #[cfg(target_arch = "x86_64")]
-                if let (AesBackend::Hardware, Some(t)) = (self.backend, wide_x86::tier()) {
-                    wide_x86::cbc_decrypt::<$nr>(t, &self.rk, chain, blocks);
-                    return true;
-                }
-                let _ = (chain, blocks);
-                false
-            }
-        }
-
-        impl Drop for $name {
-            fn drop(&mut self) {
-                // Best-effort wipe of the expanded key material, through
-                // `Zeroize` (volatile stores plus a compiler fence).
-                crate::zeroize::Zeroize::zeroize(&mut self.rk);
-            }
-        }
-
-        impl crate::zeroize::ZeroizeOnDrop for $name {}
-    };
-}
-
-aes_variant!(
-    /// AES with a 128-bit key (10 rounds).
-    Aes128,
-    16,
-    4,
-    10,
-    176
-);
-aes_variant!(
-    /// AES with a 256-bit key (14 rounds).
-    Aes256,
-    32,
-    8,
-    14,
-    240
-);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::from_hex;
+    use soft::{aes_round_soft, inv_mix_columns, inv_shift_rows, sub_layer};
 
     /// A buffer that is not a whole number of blocks is rejected outright
     /// (in release builds too) instead of having its tail skipped.
     #[test]
     #[should_panic(expected = "encrypt_blocks needs whole blocks")]
     fn encrypt_blocks_rejects_partial_block() {
-        let cipher = Aes128::new(&[0u8; 16]);
+        let cipher = AesKey::from(Aes128::new(&[0u8; 16]));
         let mut buf = [0u8; 24];
         cipher.encrypt_blocks(&mut buf);
     }
@@ -530,7 +321,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "decrypt_blocks needs whole blocks")]
     fn decrypt_blocks_rejects_partial_block() {
-        let cipher = Aes256::new(&[0u8; 32]);
+        let cipher = AesKey::from(Aes256::new(&[0u8; 32]));
         let mut buf = [0u8; 40];
         cipher.decrypt_blocks(&mut buf);
     }
@@ -538,7 +329,7 @@ mod tests {
     #[test]
     fn fips197_aes128() {
         let key = from_hex::<16>("000102030405060708090a0b0c0d0e0f");
-        let cipher = Aes128::new(&key);
+        let cipher = AesKey::from(Aes128::new(&key));
         let mut block = from_hex::<16>("00112233445566778899aabbccddeeff");
         cipher.encrypt_block(&mut block);
         assert_eq!(block, from_hex::<16>("69c4e0d86a7b0430d8cdb78070b4c55a"));
@@ -550,7 +341,7 @@ mod tests {
     fn fips197_aes256() {
         let key =
             from_hex::<32>("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let cipher = Aes256::new(&key);
+        let cipher = AesKey::from(Aes256::new(&key));
         let mut block = from_hex::<16>("00112233445566778899aabbccddeeff");
         cipher.encrypt_block(&mut block);
         assert_eq!(block, from_hex::<16>("8ea2b7ca516745bfeafc49904b496089"));
@@ -582,8 +373,8 @@ mod tests {
             ($ty:ident, $kb:literal) => {{
                 let mut key = [0u8; $kb];
                 fill(0xA5A5_0000 + $kb, &mut key);
-                let hw = $ty::new(&key);
-                let sw = $ty::new_software(&key);
+                let hw = AesKey::from($ty::new(&key));
+                let sw = AesKey::from($ty::new_software(&key));
 
                 // Single block.
                 let mut a = [0u8; 16];
@@ -695,7 +486,7 @@ mod tests {
                 let w = (0x9e37_79b9u32.rotate_left(x) & !(0xff << (8 * lane)) | x << (8 * lane))
                     .to_le_bytes();
                 let expect: [u8; 4] = core::array::from_fn(|i| gf::sub_byte(w[i]));
-                assert_eq!(sub_word(AesBackend::Software, w), expect, "sw {w:02x?}");
+                assert_eq!(sub_word(Backend::Software, w), expect, "sw {w:02x?}");
                 assert_eq!(sub_word(hw, w), expect, "hw {w:02x?}");
             }
         }
@@ -720,7 +511,7 @@ mod tests {
     #[test]
     fn roundtrip_all_byte_values() {
         let key = from_hex::<16>("2b7e151628aed2a6abf7158809cf4f3c");
-        let cipher = Aes128::new(&key);
+        let cipher = AesKey::from(Aes128::new(&key));
         for v in 0u16..=255 {
             let original = [v as u8; 16];
             let mut block = original;

@@ -41,7 +41,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::cipher::{AeadTag, Aes256, Aes256Gcm, Cbc, Nonce96};
+use crate::cipher::{AeadTag, Aes256, Cbc, Gcm, Nonce96};
 use crate::der::{
     Reader, encode_integer, encode_octet_string, encode_sequence, oid_tlv, parse_oid, pem_decode,
     pem_encode,
@@ -275,7 +275,7 @@ pub fn encrypt(
         CipherChoice::Aes256Gcm => {
             let mut iv = [0u8; 12];
             rng.fill_bytes(&mut iv);
-            let gcm = Aes256Gcm::new(Aes256::new(&key));
+            let gcm = Gcm::new(Aes256::new(&key));
             let mut buf = pkcs8_der.to_vec();
             let tag = gcm.encrypt(Nonce96(iv), &[], &mut buf);
             buf.extend_from_slice(&tag.0);
@@ -375,7 +375,7 @@ pub fn decrypt_with_limits(
             let tag = AeadTag(tag.try_into().map_err(|_| Error::Decryption)?);
             let mut key = [0u8; 32];
             derive_key(password, &salt, &kdf, &mut key)?;
-            let gcm = Aes256Gcm::new(Aes256::new(&key));
+            let gcm = Gcm::new(Aes256::new(&key));
             crate::zeroize::Zeroize::zeroize(&mut key[..]);
             gcm.try_decrypt(nonce, &[], &mut buf, &tag)
                 .map_err(|_| Error::Decryption)?;

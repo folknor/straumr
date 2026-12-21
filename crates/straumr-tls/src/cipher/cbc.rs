@@ -9,22 +9,27 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::{BlockCipher, InvalidLength};
+#[cfg(target_arch = "x86_64")]
+use super::aes::{with_schedule, x86};
+use super::{InvalidLength, aes::AesKey};
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// CBC-mode wrapper around a block cipher.
+/// AES-CBC with a running chaining value.
 #[derive(Clone)]
-pub struct Cbc<C: BlockCipher> {
-    cipher: C,
+pub struct Cbc {
+    cipher: AesKey,
     /// Chaining value: the previous ciphertext block (IV initially).
     chain: [u8; 16],
 }
 
-impl<C: BlockCipher> Cbc<C> {
+impl Cbc {
     /// Creates a CBC context from `cipher` and a 16-byte IV.
     #[inline]
-    pub fn new(cipher: C, iv: &[u8; 16]) -> Self {
-        Cbc { cipher, chain: *iv }
+    pub fn new(cipher: impl Into<AesKey>, iv: &[u8; 16]) -> Self {
+        Cbc {
+            cipher: cipher.into(),
+            chain: *iv,
+        }
     }
 
     /// Encrypts `data` in place. May be called repeatedly to continue the
@@ -37,9 +42,13 @@ impl<C: BlockCipher> Cbc<C> {
         if !data.len().is_multiple_of(16) {
             return Err(InvalidLength);
         }
-        // The cipher's own CBC kernel when it has one (AES-NI: schedule in
-        // registers, no per-block dispatch).
-        if self.cipher.cbc_encrypt_hook(&mut self.chain, data) {
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        if self.cipher.wide_tier().is_some() {
+            // SAFETY: the key captured a supported tier and data consists of whole blocks.
+            with_schedule!(&self.cipher, |s| unsafe {
+                x86::cbc_encrypt(s, &mut self.chain, data);
+            });
             return Ok(());
         }
         let (blocks, _) = data.as_chunks_mut::<16>();
@@ -63,9 +72,13 @@ impl<C: BlockCipher> Cbc<C> {
         if !data.len().is_multiple_of(16) {
             return Err(InvalidLength);
         }
-        // The cipher's own CBC kernel when it has one (AES-NI/VAES: blocks
-        // decrypted several vectors at a time, chaining XOR in registers).
-        if self.cipher.cbc_decrypt_hook(&mut self.chain, data) {
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        if let Some(t) = self.cipher.wide_tier() {
+            // SAFETY: the key captured a supported tier and data consists of whole blocks.
+            with_schedule!(&self.cipher, |s| unsafe {
+                x86::cbc_decrypt(t, s, &mut self.chain, data);
+            });
             return Ok(());
         }
         // Unlike encryption, CBC decryption is parallel: every block's
@@ -90,7 +103,7 @@ impl<C: BlockCipher> Cbc<C> {
     }
 }
 
-impl<C: BlockCipher> Drop for Cbc<C> {
+impl Drop for Cbc {
     fn drop(&mut self) {
         // Best-effort wipe of the residual chaining block, through
         // `Zeroize` (volatile stores plus a compiler fence, so LLVM cannot
@@ -100,7 +113,7 @@ impl<C: BlockCipher> Drop for Cbc<C> {
     }
 }
 
-impl<C: BlockCipher> ZeroizeOnDrop for Cbc<C> {}
+impl ZeroizeOnDrop for Cbc {}
 
 #[cfg(test)]
 mod tests {
