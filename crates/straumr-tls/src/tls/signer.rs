@@ -37,8 +37,7 @@ use super::error::Error;
 /// Install one on a [`Config`](super::Config) with
 /// [`ConfigBuilder::private_key`](super::ConfigBuilder::private_key). The engine
 /// calls [`start_sign`](Self::start_sign) when the handshake reaches the
-/// identity signature (TLS 1.3 / DTLS 1.3 `CertificateVerify`, or DTLS 1.2
-/// `ServerKeyExchange`) and pumps the returned [`SignOp`] to completion.
+/// identity signature (the TLS 1.3 `CertificateVerify`) and pumps the returned [`SignOp`] to completion.
 ///
 /// `&self` (not `&mut self`) so one key can be shared across connections behind
 /// an `Arc`; per-signature state lives in the [`SignOp`] returned by
@@ -111,7 +110,7 @@ pub enum SignProgress {
     Pending,
     /// The signature is ready: the raw `signatureValue` bytes for the
     /// negotiated scheme (e.g. an ECDSA `Ecdsa-Sig-Value` DER `SEQUENCE`, or
-    /// RSA-PSS / EdDSA / ML-DSA raw bytes).
+    /// RSA-PSS / EdDSA raw bytes).
     Done(Vec<u8>),
 }
 
@@ -271,7 +270,7 @@ pub struct LocalSigner {
 
 impl LocalSigner {
     /// Wrap an in-process [`SigningKey`]. Intended for the in-process variants
-    /// (`Rsa`/`Ecdsa`/`Ed25519`/`Ed448`/`MlDsa*`); wrapping
+    /// (`Rsa`/`Ecdsa`/`Ed25519`); wrapping
     /// [`SigningKey::External`](super::config::SigningKey::External) is a
     /// misuse and fails at sign time.
     pub fn new(key: SigningKey) -> Self {
@@ -294,9 +293,9 @@ impl HandshakeSigner for LocalSigner {
                 SignatureScheme::RSA_PSS_PSS_SHA384.0,
                 SignatureScheme::RSA_PSS_PSS_SHA512.0,
             ],
-            // A key with no IANA scheme (ECDSA on secp256k1 / SM2)
-            // advertises nothing, so the handshake fails at negotiation
-            // rather than producing a signature the peer must reject.
+            // A key with no IANA scheme advertises nothing, so the
+            // handshake fails at negotiation rather than producing a
+            // signature the peer must reject.
             _ => super::crypto::signature_scheme_for(&self.key.to_server_key_13())
                 .map(|s| alloc::vec![s.0])
                 .unwrap_or_default(),

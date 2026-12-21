@@ -160,8 +160,8 @@ impl ClientCertConfig {
     ///
     /// Narrows [`Self::signature_scheme_for`]: RFC 8446 §4.4.3 forbids
     /// `rsa_pkcs1_*` in a 1.3 `CertificateVerify` (an external signer must
-    /// not be asked for one), and a key with no IANA scheme at all (ECDSA on
-    /// secp256k1 / SM2) has nothing to sign under.
+    /// not be asked for one), and a key with no IANA scheme at all has
+    /// nothing to sign under.
     fn tls13_signature_scheme(&self) -> Option<SignatureScheme> {
         match &self.key {
             ClientKey::External { schemes } => schemes.iter().copied().find(|s| !s.is_rsa_pkcs1()),
@@ -196,7 +196,7 @@ impl ClientCertConfig {
 
     /// Internal helper shared with the TLS 1.2 client: the IANA-blessed
     /// signature scheme for a given [`ClientKey`], or `None` for a key that
-    /// has none (ECDSA on secp256k1 / SM2). Same code points as the server
+    /// has none. Same code points as the server
     /// side (the registry is shared); the RFC 8734 Brainpool code points are
     /// TLS 1.3 only, which the 1.2 client checks with
     /// `SignatureScheme::is_brainpool_tls13`.
@@ -246,11 +246,8 @@ pub(crate) struct ClientConfig {
     /// Intended for tests and pinned-key scenarios.
     pub verify_certificates: bool,
     /// The time used for validity-period checks. Defaults (`None`) to the
-    /// system clock under the `std` feature; set it explicitly for `no_std`
-    /// targets or for reproducible verification. A `no_std` build has no
-    /// clock: with [`Self::verify_certificates`] on and this left `None`,
-    /// server certificate verification fails with `BadCertificate` rather
-    /// than skipping the validity checks.
+    /// configured clock; when that has no wall time, certificate
+    /// verification fails closed. Set it for reproducible verification.
     pub verification_time: Option<Time>,
     pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
     /// ALPN protocols to offer (RFC 7301), in preference order. Empty
@@ -605,10 +602,7 @@ pub(crate) const DEFAULT_SHARE_GROUPS: [NamedGroup; 3] = [
     NamedGroup::SECP256R1,
 ];
 
-/// Every group the TLS 1.3 / DTLS 1.3 engines implement: the
-/// [`DEFAULT_GROUPS`], then the RFC 7919 FFDHE groups, which are only used
-/// when a [`ClientConfig::groups`] (server: `groups`) list names them -
-/// see [`crate::tls::NamedGroup::FFDHE`].
+/// Every group the TLS 1.3 engines implement.
 pub(crate) const SUPPORTED_GROUPS: [NamedGroup; 4] = [
     NamedGroup::X25519MLKEM768,
     NamedGroup::X25519,
@@ -721,10 +715,9 @@ pub struct ClientConnection {
     /// suites in SH. `None` when no HRR was seen.
     hrr_selected_suite: Option<CipherSuite>,
 
-    suite: Option<SuiteParams>,
-    ks: Option<KeySchedule>,
-    client_hs_secret: Option<Secret>,
-    server_hs_secret: Option<Secret>,
+    /// What the ServerHello settles, set together: the suite, the key
+    /// schedule and both handshake traffic secrets.
+    hs: Option<HandshakeKeys>,
 
     /// Current write-side (`client_application_traffic_secret_N`) - stepped by
     /// each outgoing `KeyUpdate`.
@@ -935,7 +928,7 @@ impl ClientConnection {
     /// `TLS_AES_128_GCM_SHA256`), available once the `ServerHello` has been
     /// processed.
     pub fn negotiated_cipher_suite(&self) -> Option<u16> {
-        self.suite.map(|s| s.suite.0)
+        self.suite().map(|s| s.suite.0)
     }
 
     /// The IANA name of the negotiated cipher suite, if known.
@@ -950,7 +943,7 @@ impl ClientConnection {
     /// The negotiated protocol version string (always `"TLSv1.3"` here),
     /// available once the `ServerHello` has been processed.
     pub fn protocol_version(&self) -> Option<&'static str> {
-        self.suite.map(|_| "TLSv1.3")
+        self.suite().map(|_| "TLSv1.3")
     }
 
     /// The peer's certificate chain in wire order (DER), leaf first. Empty until
@@ -1083,17 +1076,17 @@ impl ClientConnection {
     /// The negotiated client_handshake_traffic_secret, available after
     /// `ServerHello` is processed. Intended for keylogfile output.
     pub fn client_handshake_traffic_secret(&self) -> Option<Vec<u8>> {
-        self.client_hs_secret
+        self.hs
             .as_ref()
-            .map(|s| s.as_slice().to_vec())
+            .map(|h| h.client_secret.as_slice().to_vec())
     }
 
     /// The negotiated server_handshake_traffic_secret. See
     /// `client_handshake_traffic_secret`.
     pub fn server_handshake_traffic_secret(&self) -> Option<Vec<u8>> {
-        self.server_hs_secret
+        self.hs
             .as_ref()
-            .map(|s| s.as_slice().to_vec())
+            .map(|h| h.server_secret.as_slice().to_vec())
     }
 
     /// `client_application_traffic_secret_0`, available after the handshake
@@ -1133,8 +1126,29 @@ impl ClientConnection {
             .exporter_secret
             .as_ref()
             .ok_or(Error::InappropriateState)?;
-        let suite = self.suite.ok_or(Error::InappropriateState)?;
+        let suite = self.suite().ok_or(Error::InappropriateState)?;
         tls_exporter(suite.hash, ems, label, context, out)
+    }
+}
+
+/// What a TLS 1.3 ServerHello settles, kept together so the suite never
+/// exists without the key schedule and handshake secrets derived under it.
+pub(super) struct HandshakeKeys {
+    pub(super) suite: SuiteParams,
+    pub(super) ks: KeySchedule,
+    pub(super) client_secret: Secret,
+    pub(super) server_secret: Secret,
+}
+
+impl ClientConnection {
+    /// The negotiated suite, once the ServerHello is in.
+    fn suite(&self) -> Option<SuiteParams> {
+        self.hs.as_ref().map(|h| h.suite)
+    }
+
+    /// The ServerHello's keys, for a handler that runs after it.
+    fn handshake_keys(&mut self) -> Result<&mut HandshakeKeys, Error> {
+        self.hs.as_mut().ok_or(Error::InappropriateState)
     }
 }
 
@@ -1385,10 +1399,7 @@ impl ClientConnection {
 
             hrr_selected_group: None,
             hrr_selected_suite: None,
-            suite: None,
-            ks: None,
-            client_hs_secret: None,
-            server_hs_secret: None,
+            hs: None,
             client_app_secret: None,
             server_app_secret: None,
             exporter_secret: None,
@@ -1569,9 +1580,8 @@ impl ClientConnection {
         ech_override: Option<&[u8]>,
         hrr_transcript: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
-        // Without the `ech` feature there's no place where we'd consult
-        // `ech_override`; mark it as deliberately unused so the rest of
-        // this function is identical across feature combinations.
+        // Nothing consults `ech_override` (the crate does not implement
+        // ECH); mark it as deliberately unused.
         let _ = ech_override;
         // draft-ietf-tls-esni-22 §6.1: ClientHelloInner "MUST NOT offer to
         // negotiate TLS 1.2 or below" - only the outer hello may carry the
@@ -2007,7 +2017,7 @@ impl ClientConnection {
                 }
                 Ok(Some(Incoming::Alert(alert))) => {
                     if alert.description == AlertDescription::UserCanceled {
-                        if let Err(e) = self.core.budget.control() {
+                        if let Err(e) = self.core.io.budget.control() {
                             self.core.send_alert(alert_for(&e));
                             self.close();
                             return Err(e);
@@ -2098,7 +2108,7 @@ impl ClientConnection {
     fn on_post_handshake(&mut self, msg_type: u8, body: &[u8]) -> Result<(), Error> {
         match msg_type {
             hs_type::NEW_SESSION_TICKET => {
-                self.core.budget.control()?;
+                self.core.io.budget.control()?;
                 let nst = NstWire::decode(body)?;
                 let received = ReceivedSessionTicket::from_wire(nst.clone())?;
                 self.last_ticket = Some(received.clone());
@@ -2120,7 +2130,7 @@ impl ClientConnection {
                 // Derive the PSK and build a StoredSession ready for the next
                 // connection. Requires `resumption_master_secret` (set when our
                 // Finished completed) and the negotiated suite hash.
-                if let (Some(rms), Some(suite)) = (self.rms.as_ref(), self.suite) {
+                if let (Some(rms), Some(suite)) = (self.rms.as_ref(), self.suite()) {
                     let hash_len = suite.hash.output_len();
                     let mut psk = Zeroizing::new(alloc::vec![0u8; hash_len]);
                     psk_from_resumption(suite.hash, rms, &nst.ticket_nonce, &mut psk);
@@ -2156,7 +2166,7 @@ impl ClientConnection {
     pub(crate) fn handle_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
         let ku = KeyUpdate::decode(body)?;
         if ku.request_update {
-            self.core.budget.control()?;
+            self.core.io.budget.control()?;
         }
         // Flood guard (see `MAX_CONSECUTIVE_KEY_UPDATES`): a KeyUpdate that
         // was the only record under the key it retires extends the
@@ -2169,7 +2179,7 @@ impl ClientConnection {
             return Err(Error::PeerMisbehaved);
         }
         self.peer_key_updates = self.peer_key_updates.saturating_add(1);
-        let suite = self.suite.ok_or(Error::IllegalParameter)?;
+        let suite = self.suite().ok_or(Error::IllegalParameter)?;
 
         // Read side: derive next server_app_secret and re-key.
         let prev = self
@@ -2194,7 +2204,7 @@ impl ClientConnection {
     /// Emits a `KeyUpdate` and steps the write side. If `request_peer_update`
     /// is set, the peer will respond with its own `KeyUpdate(not_requested)`.
     fn send_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
-        let suite = self.suite.ok_or(Error::InappropriateState)?;
+        let suite = self.suite().ok_or(Error::InappropriateState)?;
         let ku = KeyUpdate {
             request_update: request_peer_update,
         };
@@ -2231,10 +2241,6 @@ impl ClientConnection {
         if msg_type != hs_type::SERVER_HELLO {
             return Err(Error::UnexpectedMessage);
         }
-        // A hello that also offered the TLS 1.0/1.1 CBC suites (`offer_legacy`)
-        // accepts a pre-1.2 `server_version`, which only ever leads to the
-        // downgrade below; every other hello keeps the strict 0x0303 check.
-
         let (sh, legacy_selected) = (ServerHello::decode(body)?, false);
         if is_hello_retry_request(&sh.random) {
             self.core.require_handshake_boundary()?;
@@ -2456,7 +2462,7 @@ impl ClientConnection {
         };
         // The key exchange is complete (or, under `psk_ke`, not used): drop
         // every ephemeral key-exchange secret - the (EC)DHE and ML-KEM
-        // private keys (zeroized on drop), the FFDHE keys, and the seeds
+        // private keys (zeroized on drop) and the seeds
         // they were derived from. No later message needs them, and keeping
         // them for the connection's lifetime only widens the window in
         // which a memory disclosure could recover the handshake secret.
@@ -2529,10 +2535,12 @@ impl ClientConnection {
             self.core.emit_ccs(); // middlebox compatibility
         }
 
-        self.suite = Some(suite);
-        self.ks = Some(ks);
-        self.client_hs_secret = Some(chts);
-        self.server_hs_secret = Some(shts);
+        self.hs = Some(HandshakeKeys {
+            suite,
+            ks,
+            client_secret: chts,
+            server_secret: shts,
+        });
         self.state = State::WaitEncryptedExtensions;
         Ok(())
     }
@@ -2997,7 +3005,7 @@ impl ClientConnection {
                     // under the stored session's cipher suite. A server
                     // that accepts them while negotiating a different
                     // (even hash-compatible) suite cannot have read them.
-                    if self.suite.map(|s| s.suite) != self.early_data_suite {
+                    if self.suite().map(|s| s.suite) != self.early_data_suite {
                         return Err(Error::IllegalParameter);
                     }
                     early_data_in_ee = true;
@@ -3074,7 +3082,7 @@ impl ClientConnection {
         //     over CH..SH..EE, which does NOT include EOED yet). Then emit
         //     EOED under the early key and install the handshake write key.
         if self.early_data_offered {
-            let suite = self.suite.expect("suite set");
+            let suite = self.handshake_keys()?.suite;
             if early_data_in_ee {
                 self.early_data_accepted = true;
                 // Defer EOED + handshake-key install until on_finished.
@@ -3348,8 +3356,9 @@ impl ClientConnection {
         if msg_type != hs_type::FINISHED {
             return Err(Error::UnexpectedMessage);
         }
-        let suite = self.suite.expect("suite set");
-        let shts = self.server_hs_secret.as_ref().expect("server hs secret");
+        let hs = self.hs.as_mut().ok_or(Error::InappropriateState)?;
+        let suite = hs.suite;
+        let shts = &hs.server_secret;
 
         // Verify the server Finished over Hash(CH..CertificateVerify) - or,
         // under PSK, Hash(CH..EE).
@@ -3381,7 +3390,7 @@ impl ClientConnection {
         // computation. Borrow ks just long enough to compute, then drop so
         // we can call other &mut self methods below.
         let (cats, sats, ems) = {
-            let ks = self.ks.as_mut().expect("key schedule");
+            let ks = &mut hs.ks;
             ks.enter_master();
             let th_app = self.core.transcript.current_hash();
             let cats = ks.client_application_traffic_secret(th_app.as_slice());
@@ -3465,7 +3474,8 @@ impl ClientConnection {
     ) -> Result<(), Error> {
         // Our Finished, over the handshake context up to (and including, for
         // 0-RTT) EndOfEarlyData - i.e. the current transcript hash here.
-        let chts = self.client_hs_secret.as_ref().expect("client hs secret");
+        let hs = self.hs.as_mut().ok_or(Error::InappropriateState)?;
+        let chts = &hs.client_secret;
         let th_for_cfin = self.core.transcript.current_hash();
         let verify_data = finished_verify_data(suite.hash, chts, th_for_cfin.as_slice());
         let finished = build_finished(verify_data.as_slice());
@@ -3476,10 +3486,7 @@ impl ClientConnection {
         // nonce)`; we stash RMS now so that any NewSessionTicket that arrives
         // post-handshake can derive its PSK from this final transcript.
         let th_rms = self.core.transcript.current_hash();
-        let rms = {
-            let ks = self.ks.as_mut().expect("key schedule");
-            ks.resumption_master_secret(th_rms.as_slice())
-        };
+        let rms = hs.ks.resumption_master_secret(th_rms.as_slice());
         self.rms = Some(rms);
 
         {
@@ -3608,7 +3615,7 @@ impl ClientConnection {
         let th = self.core.transcript.current_hash();
         let content = certificate_verify_content(false, th.as_slice());
         // No RNG is threaded through the client state machine: the shared
-        // signer derives the PSS salt and signs ML-DSA deterministically.
+        // signer derives the PSS salt deterministically.
         let signature = crate::tls::crypto::sign::sign_client_certificate_verify(
             &cc.key,
             scheme,
@@ -4650,8 +4657,12 @@ mod tests {
             let _ = client.write_tls();
             // Just enough handshake state for `finish_client_flight` to run.
             client.core.transcript.set_alg(HashAlg::Sha256);
-            client.ks = Some(KeySchedule::new(HashAlg::Sha256));
-            client.client_hs_secret = Some(Secret::new(&[0x44; 32]));
+            client.hs = Some(HandshakeKeys {
+                suite: lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap(),
+                ks: KeySchedule::new(HashAlg::Sha256),
+                client_secret: Secret::new(&[0x44; 32]),
+                server_secret: Secret::new(&[0x55; 32]),
+            });
             client.state = State::AwaitingCertVerifySignature;
             client.pending_flight = Some(PendingClientFlight {
                 scheme: SignatureScheme(0x0403),
@@ -4805,7 +4816,12 @@ mod tests {
         // Park the engine where post-handshake messages are processed and
         // give it what a completed handshake would have left behind.
         client.state = State::Connected;
-        client.suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256);
+        client.hs = Some(HandshakeKeys {
+            suite: lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap(),
+            ks: KeySchedule::new(HashAlg::Sha256),
+            client_secret: Secret::new(&[0x44; 32]),
+            server_secret: Secret::new(&[0x55; 32]),
+        });
         client.rms = Some(Secret::new(&[0x11u8; 32]));
 
         client

@@ -201,6 +201,14 @@ impl SignerWait {
 }
 impl<S: Read + Write> TlsStream<S> {
     /// Complete the handshake, flushing all flights before returning.
+    ///
+    /// The handshake has no deadline of its own: it blocks in the
+    /// transport's `read` and `write`, which a generic `Read + Write` gives
+    /// this driver no way to interrupt. Bound it on the transport before the
+    /// call (`TcpStream::set_read_timeout` / `set_write_timeout`, or a
+    /// wrapper that fails after a deadline); a timeout surfaces as that
+    /// I/O error and fails the stream. Callers with an overall budget, such
+    /// as the HTTP connectors, use the asynchronous stream instead.
     pub fn new(io: S, conn: Connection) -> io::Result<Self> {
         let mut s = Self::start(io, conn);
         let mut signer = SignerWait::default();

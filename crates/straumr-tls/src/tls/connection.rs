@@ -469,9 +469,9 @@ impl ServerConnectionAuto {
             self.resolved = Some(ResolvedServer::Tls13(c));
             r
         } else {
-            // Client offered no TLS 1.3: build the 1.2 (or legacy) engine. A key
-            // that cannot sign TLS 1.2 suites (ML-DSA) makes the build fail;
-            // surface that as `handshake_failure`.
+            // Client offered no TLS 1.3: build the 1.2 engine. A key that
+            // cannot sign TLS 1.2 suites makes the build fail; surface that
+            // as `handshake_failure`.
             let config = tls12.map_err(|_| Error::HandshakeFailure)?;
             let mut c = Box::new(super::conn::ServerConnection12::new(config, rng));
             c.read_tls(&buffered);
@@ -1377,13 +1377,12 @@ impl Connection {
     }
 
     /// Exports keying material bound to this connection (RFC 8446 §7.5 for
-    /// TLS 1.3, RFC 5705 for TLS 1.2 / DTLS). `label` and `context` namespace
+    /// TLS 1.3, RFC 5705 for TLS 1.2). `label` and `context` namespace
     /// the output; `out` is filled with `out.len()` bytes derived from the
     /// connection's master/exporter secret. Available once the handshake has
-    /// completed on every TLS and DTLS engine; an error is returned if called
-    /// too early.
+    /// completed; an error is returned if called too early.
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        // RFC 5705 (TLS 1.2 / DTLS 1.2) distinguishes "no context" from an
+        // RFC 5705 (TLS 1.2) distinguishes "no context" from an
         // empty context; RFC 8446 (TLS 1.3) always carries a context value.
         // Unify on `&[u8]` where empty means "no context", matching the 1.3
         // empty-context behaviour across versions.
@@ -1524,23 +1523,9 @@ impl Connection {
     }
 
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /
-    /// RFC 5246 §7.2.1; a protected record on DTLS). The alert is queued
-    /// for [`pop`](Self::pop); nothing more can be sent afterwards, but the
-    /// peer's records - its answering close_notify above all - are still
-    /// read.
-    ///
-    /// DTLS, while [`handshake_flight_pending`](Self::handshake_flight_pending):
-    /// the peer may not have completed the handshake yet, and a
-    /// close_notify reaching it there makes that handshake fail. A DTLS
-    /// 1.3 client therefore *holds* the alert while its Finished is
-    /// unacknowledged, keeps retransmitting the Finished (RFC 9147 §5.8.1)
-    /// and queues the alert by itself once the server's ACK arrives (or
-    /// the retransmission budget is spent) - keep driving the connection
-    /// until `handshake_flight_pending` is `false`, then send what `pop`
-    /// returns. The servers, which have no such event to wait for, queue
-    /// one more copy of their final flight (DTLS 1.2: ChangeCipherSpec +
-    /// Finished, RFC 6347 §4.2.4; DTLS 1.3: the ACK of the client's
-    /// Finished, RFC 9147 §7.1) ahead of the alert.
+    /// RFC 5246 §7.2.1). The alert is queued for [`pop`](Self::pop);
+    /// nothing more can be sent afterwards, but the peer's records - its
+    /// answering close_notify above all - are still read.
     pub fn close(&mut self) -> Result<(), Error> {
         match &mut self.inner {
             Engine::ClientTls13(c) => c.send_close_notify(),
@@ -1549,9 +1534,6 @@ impl Connection {
             Engine::ServerTls12(c) => c.send_close_notify(),
             Engine::ServerTlsAuto(c) => c.close(),
             Engine::ClientTlsAuto(c) => c.close(),
-            // The DTLS engines queue the alert as one protected record (an
-            // error before the handshake completes: there are no keys to
-            // protect it with, and a plaintext alert is spoofable).
         }
         Ok(())
     }
@@ -1577,10 +1559,6 @@ impl Connection {
     /// instead. To have the alert chosen during the handshake, before the
     /// handshake completes, install a
     /// [`CertificateVerifier`](super::CertificateVerifier).
-    ///
-    /// # Errors
-    /// [`Error::InappropriateState`] on a DTLS connection, whose engines do
-    /// not send caller-chosen alerts.
     ///
     /// [`BadCertificate`]: AlertDescription::BadCertificate
     /// [`CertificateExpired`]: AlertDescription::CertificateExpired
@@ -1641,10 +1619,6 @@ impl Connection {
     /// the RFC 8446 §6.1 / RFC 5246 §7.2.1 closure alert. Callers using
     /// EOF-delimited application framing should treat that as a
     /// truncation attack and reject the data.
-    ///
-    /// On DTLS the alert arrives in a protected record, so `true` here is
-    /// an authenticated end of session; a datagram transport has no EOF,
-    /// so `false` only means no closure alert has been seen (yet).
     pub fn received_close_notify(&self) -> bool {
         match &self.inner {
             Engine::ClientTls13(c) => c.received_close_notify(),
@@ -1712,8 +1686,7 @@ impl Connection {
 
     /// Server-side: the SNI host_name the client offered in the ClientHello
     /// `server_name` extension (RFC 6066 §3). `None` for client engines,
-    /// for DTLS engines (no SNI plumbing yet), or when the peer omitted the
-    /// extension. Available once the ClientHello has been processed.
+    /// or when the peer omitted the extension. Available once the ClientHello has been processed.
     pub fn peer_server_name(&self) -> Option<&str> {
         match &self.inner {
             Engine::ServerTls13(c) => c.peer_server_name(),
@@ -1847,10 +1820,8 @@ impl Connection {
         }
     }
 
-    /// `true` when a (D)TLS 1.3 HelloRetryRequest was part of this
-    /// handshake (received, on a client; sent, on a server) - RFC 8446
-    /// §4.1.4. On DTLS 1.3 that is the usual case: the server's stateless
-    /// cookie exchange rides on one (RFC 9147 §5.1).
+    /// `true` when a TLS 1.3 HelloRetryRequest was part of this handshake
+    /// (received, on a client; sent, on a server) - RFC 8446 §4.1.4.
     pub fn hello_retry_request_used(&self) -> bool {
         if let Some(c) = self.tls13_client() {
             c.hello_retry_request_seen()
@@ -1989,7 +1960,7 @@ impl Connection {
     /// negotiated `server_certificate_type` on a client, the negotiated
     /// `client_certificate_type` on a server. `false` when the peer sent
     /// X.509, sent nothing (a resumed handshake, an anonymous client) or
-    /// on TLS 1.2 / DTLS.
+    /// on TLS 1.2.
     pub fn peer_raw_public_key(&self) -> bool {
         const RAW_PUBLIC_KEY: u8 = super::codec::cert_type::RAW_PUBLIC_KEY;
         if let Some(c) = self.tls13_client() {
@@ -2071,7 +2042,7 @@ fn cipher_suite_name(id: u16) -> &'static str {
         0xC030 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
         0xCCA8 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
         0xCCA9 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
-        // Opt-in legacy CBC suites (tls-legacy).
+        // Legacy CBC suites: named for the peer's offer, never negotiated.
         0x000A => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
         0x002F => "TLS_RSA_WITH_AES_128_CBC_SHA",
         0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
@@ -2563,13 +2534,9 @@ pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerCon
 }
 
 /// Every cipher suite the TLS 1.2 server engine can negotiate: the AEAD
-/// suites, then (with `tls-legacy`) the CBC suites of the legacy versions.
+/// suites.
 fn tls12_server_suites() -> Vec<super::codec::CipherSuite> {
-    #[allow(unused_mut)]
-    let mut suites: Vec<super::codec::CipherSuite> =
-        super::conn::SUITES_12.iter().map(|s| s.suite).collect();
-
-    suites
+    super::conn::SUITES_12.iter().map(|s| s.suite).collect()
 }
 
 /// Whether a [`Config::cipher_suites`] restriction leaves the server a
@@ -4321,7 +4288,7 @@ mod tests {
     /// Auto server with an **Ed25519** leaf serves a TLS 1.3 client and a
     /// 1.2-only client alike: RFC 8422 §2.2 puts EdDSA under the
     /// `ECDHE_ECDSA` suites, and the 1.2 engine signs the
-    /// `ServerKeyExchange` with `ed25519` (0x0807). Ed448 likewise.
+    /// `ServerKeyExchange` with `ed25519` (0x0807).
     #[test]
     fn auto_server_eddsa_serves_tls13_and_tls12() {
         let mut rng = HmacDrbg::<Sha256>::new(b"tls-auto-eddsa", b"nonce", &[]);
@@ -4691,14 +4658,6 @@ mod tests {
         assert_eq!(ce, se);
     }
 
-    // RFC 6347 §4.2.1 / RFC 9147 §5.1: the cookie exchange is the DoS-
-    // amplification mitigation. A server that intends to require it but
-    // forgot to wire a cookie secret used to silently downgrade to "no
-    // cookies" - the AND-combine of `require_cookie && cookie_secret`.
-
-    // Fail-closed: refuse to construct the engine.
-    // Exercises the DTLS engine paths.
-
     /// A non-empty `cipher_suites` restriction that excludes every suite the
     /// configured version supports must refuse construction. The old
     /// behaviour silently fell back to the engine's full default set, so a
@@ -4805,8 +4764,8 @@ mod tests {
 
     /// Before any wire bytes are exchanged the suite is undetermined on
     /// every engine variant. (Once the handshake progresses far enough
-    /// the existing per-engine loopback tests in `tls::conn::mod` /
-    /// `dtls::*` verify the positive case.)
+    /// the per-engine loopback tests in `tls::conn` verify the positive
+    /// case.)
     #[test]
     fn negotiated_cipher_suite_is_none_before_handshake() {
         let mut rng = HmacDrbg::<Sha256>::new(b"suite-none", b"nonce", &[]);

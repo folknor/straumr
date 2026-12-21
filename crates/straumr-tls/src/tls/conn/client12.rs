@@ -29,19 +29,12 @@
 //! signal - the server echoes it iff it accepted the ticket; without a ticket
 //! the `session_id` is empty and the server's echo is ignored.
 //!
-//! # Record-layer note
+//! # Record layer
 //!
-//! The shared [`super::common::ConnectionCore`] hardcodes TLS 1.3 record
-//! protection (AAD with `ApplicationData` outer + `TLSInnerPlaintext` byte).
-//! Rather than parameterize it, we keep our own `inbuf`/`outbuf`/`hs_pending`
-//! buffers and run record framing inline with a pair of
-//! [`crate::tls::crypto::aead12::RecordCrypter12`] instances. This isolates
-//! the two protocol paths cleanly.
+//! Records go through [`Records12`], shared with the TLS 1.2 server, over the
+//! same [`super::common::RecordBuffers`] the TLS 1.3 core uses; the alert and
+//! close rules run in [`record12::drive`].
 
-use super::super::codec::{
-    MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments, is_legal_record_version, read_record_with_max,
-    write_record,
-};
 use super::client::ClientCertConfig;
 use super::client::ClientKey;
 #[cfg(test)]
@@ -70,13 +63,13 @@ use crate::tls::crypto::prf::{
     extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
 };
 
-use crate::tls::crypto::record_prot::RecordProtection;
+use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 use crate::tls::crypto::sign::{is_tls12_signature_scheme, key_fits_ecdhe_ecdsa};
 
 use crate::tls::crypto::{AeadAlg, Transcript, verify_signature_tls12};
 use crate::tls::keylog::KeyLog;
 use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls_verified, verify_hostname};
-use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
+use crate::tls::{AlertDescription, ContentType, Error, ProtocolVersion};
 use crate::x509::{AnyPublicKey, Certificate, Time};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -100,11 +93,8 @@ pub(crate) struct ClientConfig12 {
     /// and pinned-key scenarios.
     pub verify_certificates: bool,
     /// The time used for validity-period checks. Defaults (`None`) to the
-    /// system clock under the `std` feature; set it explicitly for `no_std`
-    /// targets or for reproducible verification. A `no_std` build has no
-    /// clock: with [`Self::verify_certificates`] on and this left `None`,
-    /// server certificate verification fails with `BadCertificate` rather
-    /// than skipping the validity checks.
+    /// configured clock; when that has no wall time, certificate
+    /// verification fails closed. Set it for reproducible verification.
     pub verification_time: Option<Time>,
     pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
     /// ALPN protocols to offer (RFC 7301), in preference order. Empty
@@ -160,13 +150,6 @@ pub(crate) struct ClientConfig12 {
     /// `handshake_failure`, preventing the triple-handshake family of
     /// cross-protocol attacks. Set to `false` only to interoperate with
     /// servers that predate RFC 7627.
-    ///
-    /// RFC 7627 covers every TLS version from 1.0 up, so the requirement is
-    /// enforced identically on the opt-in `tls-legacy` TLS 1.0/1.1 path
-    /// (the session hash is then `MD5 || SHA-1` and the derivation uses the
-    /// version's PRF, §3/§4). SSL 3.0 has no extended master secret at all:
-    /// with the default an SSL 3.0 handshake is refused, and opting into
-    /// SSL 3.0 requires `require_ems = false` on both peers.
     pub require_ems: bool,
 
     /// RFC 7250 §3 `server_certificate_type` preference list offered in the
@@ -505,9 +488,6 @@ fn drop_unusable_session(config: &mut ClientConfig12, server_name: &str) {
 
 /// Whether the cipher-suite's signature half is RSA or ECDSA - drives which
 /// server-cert key types are acceptable.
-///
-/// Exposed at `pub(crate)` so the DTLS 1.2 client/server (`src/dtls/`) can
-/// reuse the same suite-selection surface as the TLS 1.2 layer.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum SigKind {
     Rsa,
@@ -515,9 +495,6 @@ pub(crate) enum SigKind {
 }
 
 /// Parameters of a single TLS 1.2 AEAD-ECDHE cipher suite.
-///
-/// Exposed at `pub(crate)` so the DTLS 1.2 client/server can drive the same
-/// 6-suite negotiation matrix without re-declaring the table.
 #[derive(Copy, Clone)]
 pub(crate) struct SuiteParams12 {
     pub(crate) suite: CipherSuite,
@@ -540,8 +517,6 @@ pub(crate) struct SuiteParams12 {
 ///   is the dominant choice in modern stacks, ChaCha20 is the no-AES-NI
 ///   fallback, and AES-256 is rarely preferred when AES-128 satisfies the
 ///   security target.
-///
-/// Exposed at `pub(crate)` so the DTLS 1.2 client/server share this table.
 pub(crate) const SUITES_12: [SuiteParams12; 6] = [
     SuiteParams12 {
         suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
@@ -591,8 +566,7 @@ pub(crate) const SUITES_12: [SuiteParams12; 6] = [
 /// `curve`. `BoxedEcdsaPublicKey::from_sec1` also decodes the compressed
 /// forms (`0x02`/`0x03`), which the protocol does not allow: RFC 8422
 /// §5.4.1 deprecates every point format but `uncompressed` (the only one we
-/// advertise in `ec_point_formats`), and RFC 8446 §4.2.8.2 (what DTLS 1.3
-/// follows) defines `UncompressedPointRepresentation` only. Pin the form and
+/// advertise in `ec_point_formats`), and RFC 8446 §4.2.8.2 defines `UncompressedPointRepresentation` only. Pin the form and
 /// the length first (`illegal_parameter`); an off-curve point is a decode
 /// error, as before.
 pub(crate) fn peer_uncompressed_point(
@@ -606,23 +580,8 @@ pub(crate) fn peer_uncompressed_point(
 }
 
 /// Looks up the parameters for a wire suite, if it's one we offer.
-///
-/// Exposed at `pub(crate)` so the DTLS 1.2 client/server can pin a suite
-/// from the peer's ServerHello / ClientHello using the same table.
 pub(crate) fn lookup_suite_12(s: CipherSuite) -> Option<SuiteParams12> {
     SUITES_12.iter().copied().find(|p| p.suite == s)
-}
-
-/// The largest plaintext fragment a TLS 1.2 record we send may carry: the
-/// protocol's 2¹⁴ (RFC 5246 §6.2.1), lowered to the peer's
-/// `record_size_limit` when it advertised one (RFC 8449 §4 - for TLS 1.2 the
-/// limit is the plaintext fragment length itself; a value above the protocol
-/// maximum, which a peer may legally send, is simply capped).
-pub(crate) fn record_fragment_cap(peer_limit: Option<u16>) -> usize {
-    use crate::tls::codec::MAX_PLAINTEXT_FRAGMENT;
-    peer_limit.map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
-        usize::from(l).min(MAX_PLAINTEXT_FRAGMENT)
-    })
 }
 
 /// Whether the leaf's public key is compatible with `kind` (matches what the
@@ -637,10 +596,9 @@ fn key_matches_sig_kind(key: &AnyPublicKey, kind: SigKind) -> bool {
         // RFC 8422 §2.2 / §5.3: an `ECDHE_ECDSA` suite is authenticated by
         // "an ECDSA- or EdDSA-capable public key".
         (_, SigKind::Ecdsa) => key_fits_ecdhe_ecdsa(key),
-        // An ML-DSA leaf fits no TLS 1.2 suite: nothing specifies it for
-        // that version (draft-ietf-tls-mldsa is TLS 1.3 only). Reject
-        // explicitly so the connection visibly fails rather than
-        // misinterpreting the leaf later.
+        // Any other pairing fits no suite: reject explicitly so the
+        // connection visibly fails rather than misinterpreting the leaf
+        // later.
         _ => false,
     }
 }
@@ -698,15 +656,9 @@ pub struct ClientConnection12 {
     config: ClientConfig12,
     server_name: String,
     state: State,
-    /// True once the peer's close_notify alert has been processed. Lets
-    /// callers distinguish a graceful TLS shutdown from an abrupt
-    /// transport close (truncation attack) - `state` alone can't, since
-    /// failure paths also park the connection in [`State::Closed`].
-    received_close_notify: bool,
-    /// True once we have queued our own `close_notify`. RFC 5246 §7.2.1 /
-    /// RFC 8446 §6.1: the sender MUST NOT send more data afterwards, so
-    /// [`Self::send_application_data`] refuses once this is set.
-    sent_close_notify: bool,
+    /// The record layer: buffers, both directions' keys, the CCS window and
+    /// both close_notify flags.
+    rec: Records12,
     /// True once we have answered a post-handshake `HelloRequest` with a
     /// warning `no_renegotiation` alert. We reply once per connection and
     /// silently ignore any further prompts, so a server streaming them
@@ -718,29 +670,8 @@ pub struct ClientConnection12 {
     /// `!is_handshaking()` - is never set by a pre-completion failure or alert.
     handshake_completed: bool,
 
-    /// Inbound TLS bytes to parse into records.
-    inbuf: Vec<u8>,
-    /// Read cursor into `inbuf`: bytes before it have been consumed. Records
-    /// are parsed at this offset and the buffer is compacted ONCE per
-    /// `process_new_packets` call, instead of draining from the front per
-    /// record (which is quadratic in the number of buffered records).
-    in_off: usize,
-    /// Outbound TLS bytes ready to send.
-    outbuf: Vec<u8>,
-    /// Reassembly buffer for handshake messages spanning records.
-    hs_pending: super::common::HandshakeReassembly,
-    /// Decrypted application data awaiting the application.
-    app_in: Vec<u8>,
-    budget: super::common::ReceiveBudget,
     /// Buffered handshake transcript hash (RFC 5246 §7.4.9).
     transcript: Transcript,
-    /// `true` while ChangeCipherSpec is allowed (between CH and the server's
-    /// Finished). Closed once we transition to `Connected`.
-    ccs_window_open: bool,
-    /// Set when the server's ChangeCipherSpec has been processed. A second
-    /// CCS in the same handshake direction is a protocol violation (RFC 5246
-    /// §7.1 allows exactly one).
-    ccs_received: bool,
 
     /// Ephemeral X25519 private key (used when the server picks X25519).
     x25519: X25519PrivateKey,
@@ -749,20 +680,16 @@ pub struct ClientConnection12 {
     /// Ephemeral P-384 ECDH private key (used when the server picks SECP384R1).
     p384: BoxedEcdhPrivateKey,
 
-    /// Our handshake randoms (sent in CH, echoed by SH).
+    /// Our random, sent in the ClientHello.
     client_random: Random,
-    server_random: Option<Random>,
     /// Our offered suites (preference order).
     offered_suites: Vec<CipherSuite>,
     /// Our offered groups.
     offered_groups: Vec<NamedGroup>,
 
-    /// Negotiated record-layer protocol version (set on SH). Defaults to
-    /// TLS 1.2; lowered to TLS 1.0/1.1 only on the opt-in legacy path. Threaded
-    /// into record framing and (for CBC suites) the record MAC.
-    negotiated_version: ProtocolVersion,
-    /// Negotiated suite parameters (set on SH).
-    suite: Option<SuiteParams12>,
+    /// The suite and randoms (set on SH), then the master secret derived
+    /// from the ECDHE premaster + randoms or recovered from a stored session.
+    session: Session12,
 
     /// Peer certificate chain (leaf first), populated from `Certificate`.
     cert_chain: Vec<Vec<u8>>,
@@ -782,28 +709,6 @@ pub struct ClientConnection12 {
     peer_share: Option<(NamedGroup, Vec<u8>)>,
     /// Negotiated ALPN, if any.
     alpn_negotiated: Option<Vec<u8>>,
-    /// The server's `record_size_limit` (RFC 8449), bounding the plaintext
-    /// fragment of every protected record we send it.
-    peer_record_size_limit: Option<u16>,
-    /// Our own `record_size_limit`, once the server echoed the extension:
-    /// enforced on every record the server sends under the negotiated keys
-    /// (RFC 8449 §4 - a larger record is a fatal `record_overflow`).
-    inbound_record_size_limit: Option<u16>,
-
-    /// 48-byte master secret derived from the ECDHE premaster + randoms (or
-    /// recovered from a stored session under resumption).
-    master: Option<[u8; 48]>,
-    /// Record-protection state once `client_crypter` is installed.
-    client_crypter: Option<RecordProtection>,
-    /// Record-protection state for inbound records once the server's CCS has
-    /// been received.
-    server_crypter: Option<RecordProtection>,
-    /// Park the inbound crypter here until the server's CCS arrives. A
-    /// plaintext `NewSessionTicket` (fresh handshake) or server `[NST]CCS
-    /// Finished` (resumed handshake) may come before that CCS, so we must
-    /// not install the read key early or the NST decode would be misread as
-    /// encrypted bytes.
-    pending_server_crypter: Option<RecordProtection>,
 
     /// mTLS: set to `true` after we see a server `CertificateRequest`.
     /// Drives whether we emit our own `Certificate` (+ CertificateVerify) in
@@ -870,18 +775,7 @@ pub struct ClientConnection12 {
     negotiated_client_cert_type: u8,
 }
 
-// Unlike the TLS 1.3 schedule (whose secrets are consumed as the handshake
-// ratchets forward), the TLS 1.2 master secret lives for the whole
-// connection - it feeds resumption, exporters and Finished verification.
-// Scrub it on drop so it does not linger in freed memory (the crate's
-// volatile `zeroize` stores).
-impl Drop for ClientConnection12 {
-    fn drop(&mut self) {
-        if let Some(m) = self.master.as_mut() {
-            super::wipe(m);
-        }
-    }
-}
+// The master secret lives in `session`, which scrubs it on drop.
 
 impl ClientConnection12 {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
@@ -889,21 +783,14 @@ impl ClientConnection12 {
     /// all six AEAD-ECDHE suites and both supported groups.
     ///
     /// Errors with [`ConfigError::NoUsableCipherSuites`](crate::tls::ConfigError::NoUsableCipherSuites) when a non-empty
-    /// [`ClientConfig12::cipher_suites`] restriction excludes every suite the
-    /// configured version range supports (AEAD table for ≥ 1.2 plus the
-    /// `tls-legacy` CBC table below 1.2) - failing closed at construction
-    /// instead of silently widening the offer back to the defaults. A
-    /// restriction matching only one side of the range simply leaves the
-    /// other versions un-negotiable.
+    /// [`ClientConfig12::cipher_suites`] restriction excludes every suite
+    /// this engine supports - failing closed at construction instead of
+    /// silently widening the offer back to the defaults.
     pub fn new<R: RngCore>(
         config: ClientConfig12,
         server_name: &str,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        // Modern AEAD suites are offered when the client tops out at TLS 1.2
-        // (always, unless `tls-legacy` lowered the max); the deprecated CBC
-        // suites are appended when the floor was lowered below 1.2.
-
         let suites: Vec<CipherSuite> = SUITES_12.iter().map(|p| p.suite).collect();
         // Apply the optional caller cipher-suite restriction (curl --ciphers).
         let suites = super::select_offered_suites(&config.cipher_suites, &suites)?;
@@ -964,10 +851,7 @@ impl ClientConnection12 {
             })
             .transpose()?;
 
-        // RFC 7627 applies to every TLS version from 1.0 up, so the
-        // ClientHello always carries `extended_master_secret` - on the
-        // opt-in legacy path too. (An SSL 3.0 peer ignores it: the extension
-        // is undefined there and never negotiated.)
+        // The ClientHello always carries `extended_master_secret` (RFC 7627).
         let offers_ems = true;
         let offered_sig_schemes = config.tls12_signature_schemes();
         let mut conn = ClientConnection12 {
@@ -978,28 +862,17 @@ impl ClientConnection12 {
             config,
             server_name: String::from(server_name),
             state: State::WaitServerHello,
-            received_close_notify: false,
-            sent_close_notify: false,
+            rec: Records12::new(),
             hello_request_warned: false,
             handshake_completed: false,
-            inbuf: Vec::new(),
-            in_off: 0,
-            outbuf: Vec::new(),
-            hs_pending: Default::default(),
-            app_in: Vec::new(),
-            budget: super::common::ReceiveBudget::default(),
             transcript: Transcript::new(),
-            ccs_window_open: true,
-            ccs_received: false,
             x25519,
             p256,
             p384,
             client_random: random,
-            server_random: None,
             offered_suites: offered_suites.clone(),
             offered_groups: groups.to_vec(),
-            negotiated_version: ProtocolVersion::TLSv1_2,
-            suite: None,
+            session: Session12::Unnegotiated,
 
             cert_chain: Vec::new(),
             leaf_key: None,
@@ -1008,12 +881,6 @@ impl ClientConnection12 {
             offered_sig_schemes,
             peer_share: None,
             alpn_negotiated: None,
-            peer_record_size_limit: None,
-            inbound_record_size_limit: None,
-            master: None,
-            client_crypter: None,
-            server_crypter: None,
-            pending_server_crypter: None,
             cert_request_received: false,
             client_cert_scheme: None,
             received_ticket: None,
@@ -1040,7 +907,7 @@ impl ClientConnection12 {
         // `Transcript` buffers the bytes and applies the hash on demand once
         // `set_alg` is called (when we process SH).
         conn.transcript.update(&hello);
-        conn.write_plain_record(ContentType::Handshake, &hello);
+        conn.rec.emit_plain(ContentType::Handshake, &hello);
         Ok(conn)
     }
 
@@ -1122,28 +989,18 @@ impl ClientConnection12 {
             config,
             server_name: String::from(server_name),
             state: State::WaitServerHello,
-            received_close_notify: false,
-            sent_close_notify: false,
+            // Nothing queued: the 1.3 engine already sent the ClientHello.
+            rec: Records12::new(),
             hello_request_warned: false,
             handshake_completed: false,
-            inbuf: Vec::new(),
-            in_off: 0,
-            outbuf: Vec::new(), // ClientHello already sent by the 1.3 engine.
-            hs_pending: Default::default(),
-            app_in: Vec::new(),
-            budget: super::common::ReceiveBudget::default(),
             transcript: Transcript::new(),
-            ccs_window_open: true,
-            ccs_received: false,
             x25519,
             p256,
             p384,
             client_random,
-            server_random: None,
             offered_suites,
             offered_groups: groups,
-            negotiated_version: ProtocolVersion::TLSv1_2,
-            suite: None,
+            session: Session12::Unnegotiated,
 
             cert_chain: Vec::new(),
             leaf_key: None,
@@ -1152,12 +1009,6 @@ impl ClientConnection12 {
             offered_sig_schemes,
             peer_share: None,
             alpn_negotiated: None,
-            peer_record_size_limit: None,
-            inbound_record_size_limit: None,
-            master: None,
-            client_crypter: None,
-            server_crypter: None,
-            pending_server_crypter: None,
             cert_request_received: false,
             client_cert_scheme: None,
             received_ticket: None,
@@ -1292,7 +1143,7 @@ impl ClientConnection12 {
     }
 
     fn visible_suite(&self) -> Option<SuiteParams12> {
-        self.suite
+        self.session.hello().map(|h| h.suite)
     }
 
     /// The ECDHE group of the key exchange, once `ServerKeyExchange` fixed
@@ -1301,8 +1152,7 @@ impl ClientConnection12 {
         self.peer_share.as_ref().map(|(g, _)| *g)
     }
 
-    /// Protocol version string (`"TLSv1.2"`, or `"TLSv1.1"`/`"TLSv1.0"` on the
-    /// opt-in legacy path) once a SH has been processed.
+    /// Protocol version string (`"TLSv1.2"`) once a SH has been processed.
     #[expect(
         dead_code,
         reason = "engine accessors the public Connection answers on its own"
@@ -1315,7 +1165,7 @@ impl ClientConnection12 {
     /// ServerHello is processed). `None` while still in the initial state.
     /// Always `TLSv1_2` on the modern path; the real legacy version otherwise.
     pub(crate) fn negotiated_protocol_version(&self) -> Option<ProtocolVersion> {
-        self.visible_suite().map(|_| self.negotiated_version)
+        self.visible_suite().map(|_| self.rec.version())
     }
 
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
@@ -1356,20 +1206,19 @@ impl ClientConnection12 {
         )
     )]
     pub fn master_secret(&self) -> Option<[u8; 48]> {
-        self.master
+        self.session.master()
     }
 
     pub fn take_session(&mut self) -> Option<StoredSession12> {
         if !self.handshake_completed || !self.ems_negotiated {
             return None;
         }
-        let suite = self.suite?;
-        let master = self.master?;
+        let (hello, master) = self.session.keyed().ok()?;
         let (ticket, received_at) = self.received_ticket.take()?;
         Some(StoredSession12 {
             ticket,
             master_secret: master,
-            cipher_suite: suite.suite.0,
+            cipher_suite: hello.suite.suite.0,
             alpn: self.alpn_negotiated.clone(),
             received_at: Some(received_at),
             ems_used: self.ems_negotiated,
@@ -1427,43 +1276,44 @@ impl ClientConnection12 {
         if !self.handshake_completed || !self.ems_negotiated {
             return Err(Error::InappropriateState);
         }
-        let (master, suite, cr, sr) = (
-            self.master.as_ref(),
-            self.suite,
-            self.client_random,
-            self.server_random,
+        let (h, mut master) = self.session.keyed()?;
+        tls12_exporter(
+            h.suite.hash,
+            &master,
+            label,
+            &h.client_random,
+            &h.server_random,
+            context,
+            out,
         );
-        let master = master.ok_or(Error::InappropriateState)?;
-        let suite = suite.ok_or(Error::InappropriateState)?;
-        let sr = sr.ok_or(Error::InappropriateState)?;
-        tls12_exporter(suite.hash, master, label, &cr, &sr, context, out);
+        super::wipe(&mut master);
         Ok(())
     }
 
     /// Feeds received TLS bytes into the input buffer.
     pub fn read_tls(&mut self, bytes: &[u8]) {
-        self.inbuf.extend_from_slice(bytes);
+        self.rec.io.feed(bytes);
     }
 
     /// Removes and returns all bytes queued for transmission.
     pub fn write_tls(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.outbuf)
+        self.rec.io.write_tls()
     }
 
     /// [`write_tls`](Self::write_tls) appending to `out`; returns the count.
     /// Into an empty `out` the buffers trade places, so nothing allocates.
     pub fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
-        super::common::drain_into(&mut self.outbuf, out)
+        self.rec.io.write_tls_into(out)
     }
 
     /// Whether there are bytes queued for transmission.
     pub fn wants_write(&self) -> bool {
-        !self.outbuf.is_empty()
+        self.rec.io.wants_write()
     }
 
     /// Bytes queued for transmission and not yet drained.
     pub(crate) fn pending_output(&self) -> usize {
-        self.outbuf.len()
+        self.rec.io.pending_output()
     }
 
     /// Whether the handshake is still in progress.
@@ -1485,29 +1335,16 @@ impl ClientConnection12 {
     /// without a graceful shutdown - for EOF-delimited application
     /// protocols that is a truncation attack indicator (RFC 5246 §7.2.1).
     pub fn received_close_notify(&self) -> bool {
-        self.received_close_notify
+        self.rec.received_close_notify()
     }
 
+    /// Queues application data, refused before the handshake completes and
+    /// after our `close_notify`.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.sent_close_notify {
-            return Err(Error::InappropriateState);
-        }
         if self.state != State::Connected {
             return Err(Error::InappropriateState);
         }
-        // Fragment to at most 2^14 bytes per record (RFC 5246 §6.2.1), or
-        // to the server's `record_size_limit` when it sent one (RFC 8449 §4:
-        // in TLS 1.2 the limit is the plaintext fragment length itself).
-        let cap = record_fragment_cap(self.peer_record_size_limit);
-        let count = data.len().div_ceil(cap).max(1);
-        self.client_crypter
-            .as_ref()
-            .ok_or(Error::InappropriateState)?
-            .check_application_capacity(count)?;
-        for chunk in fragments(data, cap) {
-            self.emit_encrypted(ContentType::ApplicationData, chunk)?;
-        }
-        Ok(())
+        self.rec.send_application_data(data)
     }
 
     /// Test hook: emits one protected `application_data` record carrying all
@@ -1519,29 +1356,19 @@ impl ClientConnection12 {
         &mut self,
         data: &[u8],
     ) -> Result<(), Error> {
-        self.emit_encrypted(ContentType::ApplicationData, data)
-    }
-
-    /// RFC 8449 §4: a protected record whose plaintext exceeds the
-    /// `record_size_limit` we advertised (and the server echoed) is a fatal
-    /// `record_overflow`.
-    fn check_inbound_record_size_limit(&self, plaintext_len: usize) -> Result<(), Error> {
-        match self.inbound_record_size_limit {
-            Some(limit) if plaintext_len > usize::from(limit) => Err(Error::RecordOverflow),
-            _ => Ok(()),
-        }
+        self.rec.emit_encrypted(ContentType::ApplicationData, data)
     }
 
     /// Removes and returns any received application plaintext.
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.app_in)
+        self.rec.io.take_received()
     }
 
     /// [`take_received_plaintext`](Self::take_received_plaintext) appending
     /// to `out`; returns the count. Into an empty `out` the buffers trade
     /// places, so nothing allocates.
     pub fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        super::common::drain_into(&mut self.app_in, out)
+        self.rec.io.take_received_into(out)
     }
 
     /// Queues a `close_notify` warning alert. Idempotent: a second call is a
@@ -1549,18 +1376,13 @@ impl ClientConnection12 {
     /// (RFC 5246 §7.2.1); the read side stays open for the peer's own
     /// `close_notify` and any data it sends before it.
     pub fn send_close_notify(&mut self) {
-        if self.sent_close_notify {
-            return;
-        }
-        self.sent_close_notify = true;
-        let body = [1u8, AlertDescription::CloseNotify.as_u8()]; // level = warning
-        drop(self.emit_alert(&body));
+        self.rec.send_close_notify();
     }
 
     /// Queues a fatal alert with `description` and closes the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
-        drop(self.emit_alert(&[2u8, description.as_u8()])); // level = fatal
+        drop(self.rec.emit_alert(&[2u8, description.as_u8()])); // level = fatal
         self.close();
     }
 
@@ -1568,320 +1390,55 @@ impl ClientConnection12 {
         self.state = State::Closed;
     }
 
-    /// Processes all buffered records, advancing the handshake. On a protocol
-    /// error it queues a fatal alert and returns the error.
-    ///
-    /// Once the peer's `close_notify` has been processed, everything received
-    /// after it - records coalesced behind the alert or fed later - is
-    /// discarded unread (RFC 5246 §7.2.1 ends the read side; RFC 8446 §6.1
-    /// spells out "MUST be ignored", which the TLS 1.3 engines already do)
-    /// rather than failing the cleanly closed connection with a fatal alert.
+    /// Processes all buffered records, advancing the handshake; see
+    /// [`record12::drive`].
     pub fn process_new_packets(&mut self) -> Result<(), Error> {
-        if self.received_close_notify {
-            self.discard_input();
-            return Ok(());
-        }
-        let r = self.process_buffered_records();
-        if self.received_close_notify {
-            self.discard_input();
-            return r;
-        }
-        // One compaction per call (see `in_off`), on both the success and
-        // the error path.
-        if self.in_off != 0 {
-            self.inbuf.drain(..self.in_off);
-            self.in_off = 0;
-        }
-        r
+        record12::drive(self)
+    }
+}
+
+impl Engine12 for ClientConnection12 {
+    fn records(&mut self) -> &mut Records12 {
+        &mut self.rec
     }
 
-    /// Drops every received byte not yet handed to the state machine (see
-    /// [`Self::process_new_packets`]).
-    fn discard_input(&mut self) {
-        self.inbuf.clear();
-        self.in_off = 0;
-        self.hs_pending.clear();
-    }
-
-    /// Drains every complete buffered record, advancing the state machine.
-    /// The inbound read cursor is compacted by the caller.
-    fn process_buffered_records(&mut self) -> Result<(), Error> {
-        loop {
-            match self.next_message() {
-                Ok(Some(Incoming::Handshake(msg))) => {
-                    if let Err(e) = self.handle_handshake(&msg) {
-                        self.fail(&e);
-                        return Err(e);
-                    }
-                }
-                Ok(Some(Incoming::ApplicationData)) => {
-                    if !self.app_data_readable() {
-                        let e = Error::UnexpectedMessage;
-                        self.fail(&e);
-                        return Err(e);
-                    }
-                }
-                Ok(Some(Incoming::Alert(alert))) => {
-                    if let Err(e) = self.budget.control() {
-                        self.fail(&e);
-                        return Err(e);
-                    }
-                    // RFC 5246 §7.2.1: in TLS 1.2 only a subset of alerts are
-                    // fatal. `close_notify` ends the connection cleanly;
-                    // `user_canceled` and `no_renegotiation` are warning-level
-                    // and we accept (logging via the consumer) rather than
-                    // tear the connection down.
-                    match alert.description {
-                        // A close_notify before the handshake completed is
-                        // not a graceful shutdown: the peer was never
-                        // authenticated (and a plaintext alert is trivially
-                        // injectable). Fail the handshake hard so no caller
-                        // mistakes the closed engine for a completed one.
-                        AlertDescription::CloseNotify if !self.handshake_completed => {
-                            self.close();
-                            self.ccs_window_open = false;
-                            return Err(Error::AlertReceived(AlertDescription::CloseNotify));
-                        }
-                        AlertDescription::CloseNotify => {
-                            self.received_close_notify = true;
-                            self.close();
-                            return Ok(());
-                        }
-                        // Only at warning level: RFC 5246 §7.2.2 makes every
-                        // fatal-level alert fatal, whatever its description.
-                        AlertDescription::UserCanceled | AlertDescription::NoRenegotiation
-                            if !alert.fatal =>
-                        {
-                            // Non-fatal warning - stay connected.
-                            continue;
-                        }
-                        _ => {
-                            // Any other alert (fatal, or a warning we do not
-                            // recognise as benign) ends the connection: park
-                            // the engine in `Closed` so no further records
-                            // are processed and writes are refused
-                            // (RFC 5246 §7.2.2), matching the TLS 1.3 core.
-                            self.close();
-                            self.ccs_window_open = false;
-                            return Err(Error::AlertReceived(alert.description));
-                        }
-                    }
-                }
-                Ok(None) => return Ok(()),
-                Err(e) => {
-                    self.fail(&e);
-                    return Err(e);
-                }
-            }
-        }
-    }
-
-    fn fail(&mut self, error: &Error) {
-        let body = [2u8, alert_for(error).as_u8()]; // level = fatal
-        drop(self.emit_alert(&body));
-        self.close();
-    }
-
-    fn write_plain_record(&mut self, ct: ContentType, payload: &[u8]) {
-        for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            drop(write_record(
-                &mut self.outbuf,
-                ct,
-                self.negotiated_version,
-                chunk,
-            ));
-        }
-    }
-
-    /// Encrypts `payload` under the installed `client_crypter` and frames it.
-    /// Returns `Err(InappropriateState)` if write keys aren't installed yet.
-    fn emit_encrypted(&mut self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
-        let version = self.negotiated_version;
-        let crypter = self
-            .client_crypter
-            .as_mut()
-            .ok_or(Error::InappropriateState)?;
-        crypter.encrypt_into(ct, version, payload, &mut self.outbuf)
-    }
-
-    /// Queues an alert (plaintext if keys aren't installed yet, encrypted
-    /// otherwise).
-    fn emit_alert(&mut self, body: &[u8; 2]) -> Result<(), Error> {
-        // RFC 5246 §7.2.1: nothing follows our own close_notify.
-        if self.sent_close_notify && *body != [1, AlertDescription::CloseNotify.as_u8()] {
-            return Ok(());
-        }
-        if self.client_crypter.is_some() {
-            self.emit_encrypted(ContentType::Alert, body)
-        } else {
-            self.write_plain_record(ContentType::Alert, body);
-            Ok(())
-        }
-    }
-
-    /// Ceiling on an inbound record's fragment length: `2^14 + 2048` once a
-    /// CBC suite's read key is installed (RFC 5246 §6.2.3 - IV, MAC and up
-    /// to 256 bytes of padding on a full fragment), `2^14 + 256` for AEAD
-    /// suites and for the plaintext records before the server's CCS.
-    fn inbound_fragment_cap(&self) -> usize {
-        self.server_crypter.as_ref().map_or(
-            crate::tls::codec::MAX_FRAGMENT,
-            super::super::crypto::record_prot::RecordProtection::max_fragment_len,
-        )
-    }
-
-    /// Pulls the next decoded message from the inbound buffer, or `Ok(None)`
-    /// if more bytes are needed.
-    fn next_message(&mut self) -> Result<Option<Incoming>, Error> {
-        loop {
-            // A complete buffered handshake message takes priority.
-            if let Some(msg) = self.pop_handshake() {
-                return Ok(Some(Incoming::Handshake(msg)));
-            }
-
-            let max_fragment = self.inbound_fragment_cap();
-            let Some(ParsedRecord {
-                content_type,
-                version,
-                fragment: _,
-                len,
-            }) = read_record_with_max(&self.inbuf[self.in_off..], max_fragment)?
-            else {
-                return Ok(None);
-            };
-            // A peer may send a legacy alert before selecting a version.
-            let valid = if self.state == State::WaitServerHello {
-                if content_type == ContentType::Alert {
-                    version >> 8 == 3
-                } else {
-                    is_legal_record_version(version)
-                }
+    fn inbound(&self) -> Inbound {
+        Inbound {
+            version: if self.state == State::WaitServerHello {
+                VersionRule::ServerFirstFlight
             } else {
-                version == 0x0303
-            };
-            if !valid {
-                return Err(Error::UnsupportedVersion);
-            }
-            // Snapshot the 5-byte header for the decrypt AAD before we drain.
-            let mut header = [0u8; 5];
-            header.copy_from_slice(&self.inbuf[self.in_off..self.in_off + 5]);
-            // The fragment stays in `inbuf` (at `frag`) and is decrypted
-            // there, in place; the read cursor moves past it now, so an
-            // error below leaves nothing to re-read.
-            let frag = self.in_off + 5..self.in_off + len;
-            self.in_off += len;
-
-            match content_type {
-                ContentType::ChangeCipherSpec => {
-                    if !self.ccs_window_open {
-                        return Err(Error::UnexpectedMessage);
-                    }
-                    if self.inbuf[frag] != [0x01] {
-                        return Err(Error::UnexpectedMessage);
-                    }
-                    // RFC 5246 §7.1: exactly one CCS per direction. A second
-                    // CCS here is a protocol violation regardless of state.
-                    if self.ccs_received {
-                        return Err(Error::UnexpectedMessage);
-                    }
-                    // RFC 5246 §6.2.1: handshake messages MUST NOT span a
-                    // change of cipher spec. Anything still in the
-                    // reassembly buffer was read in plaintext; it must not
-                    // be completed by (or consumed alongside) bytes read
-                    // under the new key.
-                    if !self.hs_pending.is_empty() {
-                        return Err(Error::UnexpectedMessage);
-                    }
-                    // Both fresh and resumed paths park the inbound crypter
-                    // in `pending_server_crypter`; the server's CCS arrives
-                    // AFTER any plaintext `NewSessionTicket`, so we only
-                    // install the read key once we see the CCS.
-                    match self.state {
-                        State::WaitServerFinished | State::WaitResumedServerFinished => {
-                            let crypter = self
-                                .pending_server_crypter
-                                .take()
-                                .ok_or(Error::UnexpectedMessage)?;
-                            self.server_crypter = Some(crypter);
-                        }
-                        _ => return Err(Error::UnexpectedMessage),
-                    }
-                    self.ccs_received = true;
-                    continue;
-                }
-                ContentType::Handshake => {
-                    // Handshake bytes are plaintext until the server's CCS
-                    // arrives (the server's first encrypted record is its
-                    // Finished). After that they're encrypted under
-                    // `server_crypter` and reach us via ApplicationData
-                    // record type? No - in TLS 1.2 the record header keeps
-                    // its real content type (`Handshake`) even when the
-                    // fragment is encrypted. So we need to branch on whether
-                    // a server crypter is installed.
-                    let plain = if let Some(c) = self.server_crypter.as_mut() {
-                        let (_ct, r) =
-                            c.decrypt_in_place(&header, &mut self.inbuf[frag.clone()])?;
-                        self.check_inbound_record_size_limit(r.len())?;
-                        frag.start + r.start..frag.start + r.end
-                    } else {
-                        frag.clone()
-                    };
-                    // RFC 5246 §6.2.1 / RFC 8446 §5.1: zero-length handshake
-                    // fragments MUST NOT be sent, protected or not - the
-                    // rule the 1.3 core enforces in `ConnectionCore`.
-                    if plain.is_empty() {
-                        return Err(Error::UnexpectedMessage);
-                    }
-                    self.budget.handshake_fragment();
-                    self.append_handshake_range(plain)?;
-                }
-                ContentType::ApplicationData => {
-                    let c = self
-                        .server_crypter
-                        .as_mut()
-                        .ok_or(Error::UnexpectedMessage)?;
-                    let (_ct, r) = c.decrypt_in_place(&header, &mut self.inbuf[frag.clone()])?;
-                    self.check_inbound_record_size_limit(r.len())?;
-                    if !self.app_data_readable() {
-                        return Err(Error::UnexpectedMessage);
-                    }
-                    self.budget.account(self.app_in.len(), r.len())?;
-                    self.app_in
-                        .extend_from_slice(&self.inbuf[frag.start + r.start..frag.start + r.end]);
-                    return Ok(Some(Incoming::ApplicationData));
-                }
-                ContentType::Alert => {
-                    let payload = if let Some(c) = self.server_crypter.as_mut() {
-                        let (_ct, r) =
-                            c.decrypt_in_place(&header, &mut self.inbuf[frag.clone()])?;
-                        self.check_inbound_record_size_limit(r.len())?;
-                        frag.start + r.start..frag.start + r.end
-                    } else {
-                        frag.clone()
-                    };
-                    return Ok(Some(parse_alert(&self.inbuf[payload])?));
-                }
-                _ => return Err(Error::UnexpectedMessage),
-            }
+                VersionRule::Negotiated
+            },
+            awaiting_finished: matches!(
+                self.state,
+                State::WaitServerFinished | State::WaitResumedServerFinished
+            ),
+            connected: self.state == State::Connected,
         }
     }
 
-    /// Appends the handshake bytes at `r` in `inbuf` (a record decrypted in
-    /// place, so the copy into the reassembly buffer is the only one).
-    fn append_handshake_range(&mut self, r: core::ops::Range<usize>) -> Result<(), Error> {
-        self.hs_pending.push(&self.inbuf[r])
-    }
-
-    /// Removes one complete handshake message (header + body) from the
-    /// reassembly buffer, if present.
-    fn pop_handshake(&mut self) -> Option<Vec<u8>> {
-        self.hs_pending.pop()
+    fn handshake_completed(&self) -> bool {
+        self.handshake_completed
     }
 
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        ClientConnection12::handle_handshake(self, msg)
+    }
+
+    fn alert_for(error: &Error) -> AlertDescription {
+        alert_for(error)
+    }
+
+    fn close(&mut self) {
+        ClientConnection12::close(self);
+    }
+}
+
+impl ClientConnection12 {
+    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
         let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
-        self.budget.control()?;
+        self.rec.io.budget.control()?;
 
         // RFC 5246 §7.4.1.1 excludes HelloRequest from the transcript.
         if self.state == State::Closed {
@@ -1900,7 +1457,7 @@ impl ClientConnection12 {
             if !self.hello_request_warned {
                 self.hello_request_warned = true;
                 let alert = [1u8, AlertDescription::NoRenegotiation.as_u8()]; // level = warning
-                self.emit_alert(&alert)?;
+                self.rec.emit_alert(&alert)?;
             }
             return Ok(());
         }
@@ -1917,10 +1474,6 @@ impl ClientConnection12 {
             State::Connected => Err(Error::UnexpectedMessage),
             State::Closed => Err(Error::UnexpectedMessage),
         }
-    }
-
-    fn app_data_readable(&self) -> bool {
-        self.state == State::Connected
     }
 
     /// Whether the ClientHello carries `server_certificate_type` (RFC 7250
@@ -2097,8 +1650,8 @@ impl ClientConnection12 {
                 .config
                 .record_size_limit
                 .ok_or(Error::UnsupportedExtension)?;
-            self.peer_record_size_limit = Some(limit);
-            self.inbound_record_size_limit = Some(ours);
+            self.rec.peer_record_size_limit = Some(limit);
+            self.rec.inbound_record_size_limit = Some(ours);
         }
         // RFC 6066 §8: server commits to sending a `CertificateStatus`
         // handshake message right after `Certificate` iff it echoes an empty
@@ -2155,8 +1708,11 @@ impl ClientConnection12 {
         self.transcript.set_alg(suite.hash);
         self.transcript.update(raw);
 
-        self.suite = Some(suite);
-        self.server_random = Some(sh.random);
+        self.session = Session12::Hello(Hello12 {
+            suite,
+            client_random: self.client_random,
+            server_random: sh.random,
+        });
 
         if server_resumed {
             // The echo is only ever generated for a stored session, so this
@@ -2185,7 +1741,7 @@ impl ClientConnection12 {
             // SKE, no CKE.
             let cr = self.client_random;
             let sr = sh.random;
-            self.master = Some(stored.master_secret);
+            self.session.derive(stored.master_secret)?;
             self.resumed = true;
 
             if let Some(kl) = self.config.key_log.as_ref() {
@@ -2203,7 +1759,7 @@ impl ClientConnection12 {
                 &sr,
                 &cr,
             );
-            self.pending_server_crypter = Some(server_crypter.into());
+            self.rec.stage_read(server_crypter.into());
             self.state = State::WaitResumedServerFinished;
         } else {
             self.state = State::WaitCertificate;
@@ -2269,7 +1825,7 @@ impl ClientConnection12 {
         };
 
         // The leaf's key family must match the suite's signature half.
-        let suite = self.suite.expect("suite set in on_server_hello");
+        let suite = self.session.negotiated()?.suite;
         if !key_matches_sig_kind(&leaf_key, suite.sig_kind) {
             return Err(Error::HandshakeFailure);
         }
@@ -2321,7 +1877,7 @@ impl ClientConnection12 {
         ct: ContentType,
         payload: &[u8],
     ) -> Result<(), Error> {
-        self.emit_encrypted(ct, payload)
+        self.rec.emit_encrypted(ct, payload)
     }
 
     /// Verify the staple against the issuer retained from path validation.
@@ -2422,9 +1978,13 @@ impl ClientConnection12 {
 
         // Verify the SKE signature: `signed_message(cr, sr, group, point)`
         // signed under the leaf key per scheme `ske.scheme`.
-        let cr = self.client_random;
-        let sr = self.server_random.expect("server_random set");
-        let msg = signed_message(&cr, &sr, ske.group, &ske.point);
+        let hello = self.session.negotiated()?;
+        let msg = signed_message(
+            &hello.client_random,
+            &hello.server_random,
+            ske.group,
+            &ske.point,
+        );
         let leaf_key = self
             .leaf_key
             .as_ref()
@@ -2488,7 +2048,8 @@ impl ClientConnection12 {
         // mTLS: if the server asked for a client cert, we MUST emit our
         // Certificate FIRST (RFC 5246 §7.3) - feed it into the transcript
         // before the CKE so the EMS session_hash includes it.
-        let suite = self.suite.expect("suite set");
+        let hello = self.session.negotiated()?;
+        let suite = hello.suite;
         let presented = self.cert_request_received && self.send_client_certificate();
 
         // Emit ClientKeyExchange.
@@ -2497,25 +2058,21 @@ impl ClientConnection12 {
         // Snapshot the EMS session_hash AFTER feeding CKE (and any earlier
         // client `Certificate`) into the transcript; this is exactly
         // `Hash(CH..CKE)`.
-        if self.ems_negotiated {
-            self.ems_session_hash = Some(self.transcript.current_hash().as_slice().to_vec());
-        }
-        self.write_plain_record(ContentType::Handshake, &cke);
+        let session_hash = self
+            .ems_negotiated
+            .then(|| self.transcript.current_hash().as_slice().to_vec());
+        self.rec.emit_plain(ContentType::Handshake, &cke);
 
         // Derive master_secret. RFC 7627 §4 vs RFC 5246 §8.1 - the choice
         // depends on whether both peers offered/echoed EMS.
-        let cr = self.client_random;
-        let sr = self.server_random.expect("server_random set");
+        let cr = hello.client_random;
+        let sr = hello.server_random;
         let mut premaster = premaster;
-        let master = if self.ems_negotiated {
-            let session_hash = self
-                .ems_session_hash
-                .as_ref()
-                .expect("EMS session_hash snapshot taken just above");
-            extended_master_secret(suite.hash, &premaster, session_hash)
-        } else {
-            master_secret(suite.hash, &premaster, &cr, &sr)
+        let mut master = match &session_hash {
+            Some(session_hash) => extended_master_secret(suite.hash, &premaster, session_hash),
+            None => master_secret(suite.hash, &premaster, &cr, &sr),
         };
+        self.ems_session_hash = session_hash;
         // The raw ECDHE premaster is no longer needed once the master secret is
         // derived; scrub it so it does not linger in freed memory.
         super::wipe(&mut premaster);
@@ -2538,18 +2095,15 @@ impl ClientConnection12 {
             self.send_client_certificate_verify()?;
         }
 
-        // Emit ChangeCipherSpec (plaintext, outside the transcript).
-        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01]);
-
-        // Install the client crypter - subsequent outbound records are
-        // encrypted (starting with our Finished).
-        self.client_crypter = Some(client_crypter.into());
+        // Emit ChangeCipherSpec (plaintext, outside the transcript) and
+        // protect everything after it, starting with our Finished.
+        self.rec.change_write_key(client_crypter.into());
         // Park the server crypter; we install it on the server's CCS. The
         // server's NewSessionTicket (if any) arrives BEFORE its CCS as a
         // plaintext handshake message, so we must not pre-install the
         // inbound crypter or NST decoding would corrupt it.
-        self.pending_server_crypter = Some(server_crypter.into());
-        self.master = Some(master);
+        self.rec.stage_read(server_crypter.into());
+        self.session.derive(master)?;
 
         // Compute and emit our Finished.
         let th = self.transcript.current_hash();
@@ -2559,7 +2113,8 @@ impl ClientConnection12 {
         // Transcript update BEFORE encrypting - the server's Finished
         // verify_data is over `Hash(CH..client_Finished)`.
         self.transcript.update(&finished);
-        self.emit_encrypted(ContentType::Handshake, &finished)?;
+        super::wipe(&mut master);
+        self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
 
         self.state = State::WaitServerFinished;
         Ok(())
@@ -2574,10 +2129,8 @@ impl ClientConnection12 {
     /// `Ok(None)` when our identity is not "suitable" (§7.4.6): an empty
     /// `Certificate` follows, and the server decides whether that is fatal.
     ///
-    /// A key that has no TLS 1.2 scheme at all - ECDSA on secp256k1 / SM2
-    /// (no code point), Brainpool (RFC 8734: TLS 1.3 only), ML-DSA (not
-    /// specified for TLS 1.2) - is a configuration error rather than a
-    /// mismatch with this server: [`Error::UnsupportedKeyType`].
+    /// A key that has no TLS 1.2 scheme at all is a configuration error
+    /// rather than a mismatch with this server: [`Error::UnsupportedKeyType`].
     fn suitable_client_cert_scheme(
         &self,
         cr: &CertificateRequest12,
@@ -2641,7 +2194,7 @@ impl ClientConnection12 {
             (msg, client_cert.is_some())
         };
         self.transcript.update(&msg);
-        self.write_plain_record(ContentType::Handshake, &msg);
+        self.rec.emit_plain(ContentType::Handshake, &msg);
         presented
     }
 
@@ -2675,7 +2228,7 @@ impl ClientConnection12 {
             with_len_u16(b, |s| s.extend_from_slice(&signature));
         });
         self.transcript.update(&msg);
-        self.write_plain_record(ContentType::Handshake, &msg);
+        self.rec.emit_plain(ContentType::Handshake, &msg);
         Ok(())
     }
 
@@ -2721,11 +2274,11 @@ impl ClientConnection12 {
         if body.len() != 12 {
             return Err(Error::Decode);
         }
-        if self.server_crypter.is_none() || !self.ccs_received {
+        if !self.rec.peer_keys_active() {
             return Err(Error::UnexpectedMessage);
         }
-        let suite = self.suite.expect("suite set");
-        let master = self.master.expect("master set");
+        let (hello, master) = self.session.keyed()?;
+        let suite = hello.suite;
 
         // verify_data is computed over the transcript BEFORE this message is
         // appended - exactly what the server signed.
@@ -2741,20 +2294,17 @@ impl ClientConnection12 {
         // client's final flight comes AFTER the server's Finished on a
         // resumed handshake.
         if self.state == State::WaitResumedServerFinished {
-            self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01]);
             // Re-derive the client crypter from the same master_secret +
             // randoms we computed in `on_server_hello`.
-            let cr = self.client_random;
-            let sr = self.server_random.expect("server_random set");
             let (client_crypter, _server_crypter) = RecordCrypter12::derive_pair(
                 suite.hash,
                 suite.aead,
                 suite.key_len,
                 &master,
-                &sr,
-                &cr,
+                &hello.server_random,
+                &hello.client_random,
             );
-            self.client_crypter = Some(client_crypter.into());
+            self.rec.change_write_key(client_crypter.into());
 
             // Our Finished, signed over Hash(CH..server_Finished).
             let th_cf = self.transcript.current_hash();
@@ -2762,16 +2312,16 @@ impl ClientConnection12 {
                 finished_verify_data(suite.hash, &master, b"client finished", th_cf.as_slice());
             let finished = build_finished(&verify_data);
             self.transcript.update(&finished);
-            self.emit_encrypted(ContentType::Handshake, &finished)?;
+            self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
         }
 
         // The local copy of the master secret derived above is no longer
-        // needed; the canonical copy in `self.master` is scrubbed on drop.
+        // needed; the canonical copy in `self.session` is scrubbed on drop.
         let mut master = master;
         super::wipe(&mut master);
 
         // No more ChangeCipherSpec allowed.
-        self.ccs_window_open = false;
+        self.rec.close_ccs_window();
         self.state = State::Connected;
         self.handshake_completed = true;
         Ok(())
@@ -2819,23 +2369,6 @@ pub(crate) const GROUPS_12: [NamedGroup; 3] = [
     NamedGroup::SECP256R1,
     NamedGroup::SECP384R1,
 ];
-
-/// One decoded inbound message.
-enum Incoming {
-    Handshake(Vec<u8>),
-    ApplicationData,
-    Alert(Alert),
-}
-
-fn parse_alert(body: &[u8]) -> Result<Incoming, Error> {
-    if body.len() != 2 || !matches!(body[0], 1 | 2) {
-        return Err(Error::Decode);
-    }
-    Ok(Incoming::Alert(Alert {
-        fatal: body[0] == 2,
-        description: AlertDescription::from_u8(body[1]),
-    }))
-}
 
 /// Parses a TLS 1.2 `Certificate` message body (RFC 5246 §7.4.2): a single
 /// `certificate_list<0..2^24-1>` of `ASN.1Cert<1..2^24-1>`. No per-cert
@@ -2928,6 +2461,17 @@ mod tests {
     use super::*;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
+
+    /// Settles a hello on `c` as its ServerHello would, without one.
+    fn test_hello(c: &mut ClientConnection12) -> SuiteParams12 {
+        let suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256).unwrap();
+        c.session = Session12::Hello(Hello12 {
+            suite,
+            client_random: c.client_random,
+            server_random: [0u8; 32],
+        });
+        suite
+    }
     use crate::tls::codec::{ClientHello, ExtensionType, hs_type, read_record};
 
     /// The first emitted bytes are a TLS 1.2 ClientHello carrying our six
@@ -3387,9 +2931,9 @@ mod tests {
         // whatever the outcome, the consumed prefix is dropped and the
         // partial record is kept for the next call.
         drop(c.process_new_packets());
-        assert_eq!(c.in_off, 0, "the read cursor is reset by compaction");
+        assert_eq!(c.rec.io.in_off, 0, "the read cursor is reset by compaction");
         assert_eq!(
-            c.inbuf.len(),
+            c.rec.io.inbuf.len(),
             partial.len(),
             "only the incomplete trailing record stays buffered"
         );
@@ -3451,10 +2995,10 @@ mod tests {
         // Move the engine to where the server's Finished is expected.
         c.state = State::WaitServerFinished;
         c.ems_negotiated = true;
-        c.suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-        c.master = Some([0u8; 48]);
-        c.transcript.set_alg(c.suite.expect("suite set").hash);
-        assert!(c.server_crypter.is_none());
+        let suite = test_hello(&mut c);
+        c.session.derive([0u8; 48]).unwrap();
+        c.transcript.set_alg(suite.hash);
+        assert!(!c.rec.peer_keys_active());
 
         let mut msg = alloc::vec![hs_type::FINISHED, 0, 0, 12];
         msg.extend_from_slice(&[0u8; 12]);
@@ -3492,9 +3036,9 @@ mod tests {
         let _ = c.write_tls();
         c.state = State::WaitServerFinished;
         c.ems_negotiated = true;
-        c.suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-        c.master = Some([0u8; 48]);
-        c.transcript.set_alg(c.suite.expect("suite set").hash);
+        let suite = test_hello(&mut c);
+        c.session.derive([0u8; 48]).unwrap();
+        c.transcript.set_alg(suite.hash);
 
         // NewSessionTicket { lifetime_hint = 3600, ticket = 0xEE * 16 }.
         let mut body = 3600u32.to_be_bytes().to_vec();
@@ -3574,8 +3118,8 @@ mod tests {
             let mut c = ClientConnection12::new(config, "loopback.example", &mut rng).unwrap();
             let _ = c.write_tls();
             c.state = State::WaitCertificate;
-            c.suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-            c.transcript.set_alg(c.suite.expect("suite set").hash);
+            let suite = test_hello(&mut c);
+            c.transcript.set_alg(suite.hash);
             let entry_len = u32::try_from(der.len()).unwrap();
             let list_len = entry_len + 3;
             let mut body = list_len.to_be_bytes()[1..].to_vec();
@@ -3682,9 +3226,9 @@ mod tests {
         let _ = c.write_tls();
         c.state = State::WaitServerFinished;
         c.ems_negotiated = true;
-        c.suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-        c.master = Some([0u8; 48]);
-        c.transcript.set_alg(c.suite.expect("suite set").hash);
+        let suite = test_hello(&mut c);
+        c.session.derive([0u8; 48]).unwrap();
+        c.transcript.set_alg(suite.hash);
 
         let ticket_len = 65535usize;
         let mut body = 3600u32.to_be_bytes().to_vec();

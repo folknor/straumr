@@ -97,20 +97,85 @@ pub(crate) enum Incoming {
     Alert(Alert),
 }
 
+/// The byte side of the record layer, the same for every engine: received
+/// bytes not yet parsed, bytes queued for the wire, handshake bytes waiting
+/// for the rest of their message, decrypted application data waiting for the
+/// application, and the quiet-peer budget. [`ConnectionCore`] (TLS 1.3) and
+/// `Records12` (TLS 1.2) each own one and differ only in how a record is
+/// protected and what a record type means.
+#[derive(Default)]
+pub(crate) struct RecordBuffers {
+    pub(super) inbuf: Vec<u8>,
+    /// Read cursor into `inbuf`: the bytes before it are consumed records.
+    /// Records are parsed (and decrypted in place) at the cursor and the
+    /// consumed prefix is dropped by [`Self::compact`], so a burst of
+    /// records costs one memmove rather than one per record.
+    pub(super) in_off: usize,
+    pub(super) outbuf: Vec<u8>,
+    /// Reassembly buffer for handshake-message bytes spanning records.
+    pub(super) hs_pending: HandshakeReassembly,
+    /// Decrypted application data awaiting the application.
+    pub(super) app_in: Vec<u8>,
+    pub(super) budget: ReceiveBudget,
+}
+
+impl RecordBuffers {
+    /// Appends received bytes behind the unread ones.
+    pub(super) fn feed(&mut self, bytes: &[u8]) {
+        self.inbuf.extend_from_slice(bytes);
+    }
+
+    /// Drops the consumed prefix of `inbuf`.
+    pub(super) fn compact(&mut self) {
+        if self.in_off > 0 {
+            self.inbuf.drain(..self.in_off);
+            self.in_off = 0;
+        }
+    }
+
+    /// Drops every received byte not yet handed to the state machine.
+    pub(super) fn discard_input(&mut self) {
+        self.inbuf.clear();
+        self.in_off = 0;
+        self.hs_pending.clear();
+    }
+
+    pub(super) fn write_tls(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.outbuf)
+    }
+
+    pub(super) fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+        drain_into(&mut self.outbuf, out)
+    }
+
+    pub(super) fn wants_write(&self) -> bool {
+        !self.outbuf.is_empty()
+    }
+
+    pub(super) fn pending_output(&self) -> usize {
+        self.outbuf.len()
+    }
+
+    pub(super) fn take_received(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.app_in)
+    }
+
+    pub(super) fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        drain_into(&mut self.app_in, out)
+    }
+
+    /// Nothing half-read, half-written or undelivered.
+    pub(super) fn is_drained(&self) -> bool {
+        self.in_off == self.inbuf.len()
+            && self.hs_pending.is_empty()
+            && self.outbuf.is_empty()
+            && self.app_in.is_empty()
+    }
+}
+
 /// The shared record-layer / transcript / buffering core.
 pub(crate) struct ConnectionCore {
-    inbuf: Vec<u8>,
-    /// Read cursor into `inbuf`: the bytes before it are consumed records.
-    /// Records are parsed (and decrypted in place) at the cursor; the
-    /// consumed prefix is dropped when more input arrives, so a burst of
-    /// records costs one memmove rather than one per record.
-    in_off: usize,
-    outbuf: Vec<u8>,
-    /// Reassembly buffer for handshake-message bytes spanning records.
-    hs_pending: HandshakeReassembly,
-    /// Decrypted application data awaiting the application.
-    app_in: Vec<u8>,
-    pub(super) budget: ReceiveBudget,
+    pub(super) io: RecordBuffers,
     /// Decrypted 0-RTT early data awaiting the application, kept strictly
     /// separate from `app_in`: early data is replayable by an active
     /// attacker (RFC 8446 §8 / appendix E.5), so applications must be able
@@ -179,12 +244,7 @@ pub(crate) struct ConnectionCore {
 impl ConnectionCore {
     pub(crate) fn new() -> Self {
         ConnectionCore {
-            inbuf: Vec::new(),
-            in_off: 0,
-            outbuf: Vec::new(),
-            hs_pending: HandshakeReassembly::default(),
-            app_in: Vec::new(),
-            budget: ReceiveBudget::default(),
+            io: RecordBuffers::default(),
             early_in: Vec::new(),
             early_data_routing: false,
             read: None,
@@ -235,10 +295,7 @@ impl ConnectionCore {
         self.read.is_some()
             && self.write.is_some()
             && self.app_data_allowed
-            && self.in_off == self.inbuf.len()
-            && self.hs_pending.is_empty()
-            && self.outbuf.is_empty()
-            && self.app_in.is_empty()
+            && self.io.is_drained()
             && self.early_in.is_empty()
             && !self.early_data_routing
             && !self.sent_close_notify
@@ -338,11 +395,8 @@ impl ConnectionCore {
 
     /// Feeds received TLS bytes into the input buffer.
     pub(crate) fn read_tls(&mut self, bytes: &[u8]) {
-        if self.in_off > 0 {
-            self.inbuf.drain(..self.in_off);
-            self.in_off = 0;
-        }
-        self.inbuf.extend_from_slice(bytes);
+        self.io.compact();
+        self.io.feed(bytes);
     }
 
     /// Drops every received byte not yet handed to the state machine.
@@ -351,29 +405,27 @@ impl ConnectionCore {
     /// `close_notify` has been processed, so records coalesced behind it
     /// (or fed later) are neither decrypted nor delivered.
     pub(crate) fn discard_input(&mut self) {
-        self.inbuf.clear();
-        self.in_off = 0;
-        self.hs_pending.clear();
+        self.io.discard_input();
     }
 
     /// Removes and returns all bytes queued for transmission.
     pub(crate) fn write_tls(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.outbuf)
+        self.io.write_tls()
     }
 
     /// [`write_tls`](Self::write_tls) appending to `out`, by [`drain_into`].
     pub(crate) fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
-        drain_into(&mut self.outbuf, out)
+        self.io.write_tls_into(out)
     }
 
     /// Whether there are bytes queued for transmission.
     pub(crate) fn wants_write(&self) -> bool {
-        !self.outbuf.is_empty()
+        self.io.wants_write()
     }
 
     /// Bytes queued for transmission and not yet drained.
     pub(crate) fn pending_output(&self) -> usize {
-        self.outbuf.len()
+        self.io.pending_output()
     }
 
     /// Installs the inbound (read) record-protection keys.
@@ -397,7 +449,7 @@ impl ConnectionCore {
 
     /// A message immediately preceding a key change ends its record.
     pub(super) fn require_handshake_boundary(&self) -> Result<(), Error> {
-        if self.hs_pending.is_empty() {
+        if self.io.hs_pending.is_empty() {
             Ok(())
         } else {
             Err(Error::UnexpectedMessage)
@@ -421,13 +473,13 @@ impl ConnectionCore {
     /// early data - that is quarantined in its own buffer (see
     /// [`Self::take_early_data`]).
     pub(crate) fn take_received(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.app_in)
+        self.io.take_received()
     }
 
     /// [`take_received`](Self::take_received) appending to `out`, by
     /// [`drain_into`].
     pub(crate) fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        drain_into(&mut self.app_in, out)
+        self.io.take_received_into(out)
     }
 
     /// Drains any received (accepted) 0-RTT early-data plaintext. The bytes
@@ -446,7 +498,7 @@ impl ConnectionCore {
     /// Updates the transcript with a handshake message and frames it for
     /// sending (encrypted if write keys are installed, else as plaintext).
     /// A message longer than one record's plaintext cap - a certificate
-    /// chain of a few ML-DSA certificates runs past 2¹⁴ bytes - spans as
+    /// chain of a few large certificates runs past 2¹⁴ bytes - spans as
     /// many records as it takes (RFC 8446 §5.1); the peer reassembles.
     ///
     /// Once the transcript is sealed (see `Transcript::seal`, called at the
@@ -461,7 +513,7 @@ impl ConnectionCore {
     }
 
     fn append_handshake_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.hs_pending.push(bytes)
+        self.io.hs_pending.push(bytes)
     }
 
     /// Sends a (plaintext) ChangeCipherSpec for middlebox compatibility.
@@ -565,7 +617,7 @@ impl ConnectionCore {
     /// already bounded it (see [`Self::emit_record`]).
     fn emit_one_record(&mut self, ct: ContentType, payload: &[u8]) {
         match &mut self.write {
-            Some(crypter) => match crypter.encrypt_into(ct, payload, &mut self.outbuf) {
+            Some(crypter) => match crypter.encrypt_into(ct, payload, &mut self.io.outbuf) {
                 Ok(()) => {}
                 Err(e) => {
                     // The only failures here are `TooManyRecords` (the
@@ -590,7 +642,7 @@ impl ConnectionCore {
     /// [`Self::outbound_fragment_cap`] never is; should it ever happen the
     /// failure latches like a protection failure rather than vanishing.
     fn emit_plaintext_record(&mut self, ct: ContentType, payload: &[u8]) {
-        if let Err(e) = write_record(&mut self.outbuf, ct, ProtocolVersion::TLSv1_2, payload) {
+        if let Err(e) = write_record(&mut self.io.outbuf, ct, ProtocolVersion::TLSv1_2, payload) {
             self.write_error.get_or_insert(e);
         }
     }
@@ -612,7 +664,7 @@ impl ConnectionCore {
                 version: _,
                 fragment,
                 len,
-            }) = read_record(&self.inbuf[self.in_off..])?
+            }) = read_record(&self.io.inbuf[self.io.in_off..])?
             else {
                 return Ok(None);
             };
@@ -627,9 +679,9 @@ impl ConnectionCore {
             {
                 return Err(Error::RecordOverflow);
             }
-            let frag_start = self.in_off + 5;
+            let frag_start = self.io.in_off + 5;
             let frag_end = frag_start + fragment.len();
-            self.in_off += len;
+            self.io.in_off += len;
 
             // RFC 8446 §5.1: "Handshake messages MUST NOT be interleaved
             // with other record types. That is, if a handshake message is
@@ -640,7 +692,7 @@ impl ConnectionCore {
             // (an alert, a middlebox CCS) is a protocol violation.
             // Protected records are checked on their inner type in
             // `dispatch_inner`.
-            if !self.hs_pending.is_empty()
+            if !self.io.hs_pending.is_empty()
                 && !matches!(
                     content_type,
                     ContentType::Handshake | ContentType::ApplicationData
@@ -652,14 +704,14 @@ impl ConnectionCore {
             // The fragment is processed (and, if protected, decrypted) in
             // place. `inbuf` is moved out for the call so the record can be
             // borrowed mutably alongside `self`; nothing below reads it.
-            let mut inbuf = core::mem::take(&mut self.inbuf);
+            let mut inbuf = core::mem::take(&mut self.io.inbuf);
             let mut header = [0; 5];
             header.copy_from_slice(&inbuf[frag_start - 5..frag_start]);
             let r = self.process_record(content_type, &header, &mut inbuf[frag_start..frag_end]);
-            self.inbuf = inbuf;
-            if self.in_off == self.inbuf.len() {
-                self.inbuf.clear();
-                self.in_off = 0;
+            self.io.inbuf = inbuf;
+            if self.io.in_off == self.io.inbuf.len() {
+                self.io.inbuf.clear();
+                self.io.in_off = 0;
             }
             if let Some(msg) = r? {
                 return Ok(Some(msg));
@@ -680,7 +732,7 @@ impl ConnectionCore {
                 // RFC 8446 §5: must be exactly `[0x01]`, and only inside
                 // the middlebox-compat window. Reject anything else as
                 // `unexpected_message`.
-                self.budget.control()?;
+                self.io.budget.control()?;
                 if !self.ccs_window_open || *fragment != [0x01] {
                     return Err(Error::UnexpectedMessage);
                 }
@@ -791,7 +843,7 @@ impl ConnectionCore {
         // only partly received, the next record must continue it. Without
         // this an application-data or alert record slipped between the
         // fragments was delivered as if the message boundary were intact.
-        if !self.hs_pending.is_empty() && inner_ct != ContentType::Handshake {
+        if !self.io.hs_pending.is_empty() && inner_ct != ContentType::Handshake {
             return Err(Error::UnexpectedMessage);
         }
         match inner_ct {
@@ -799,20 +851,21 @@ impl ConnectionCore {
                 if content.is_empty() {
                     return Err(Error::UnexpectedMessage);
                 }
-                self.budget.handshake_fragment();
+                self.io.budget.handshake_fragment();
                 self.append_handshake_bytes(content)?;
                 Ok(None)
             }
             ContentType::ApplicationData => {
                 let plaintext_len = content.len();
-                self.budget
-                    .account(self.app_in.len() + self.early_in.len(), plaintext_len)?;
+                self.io
+                    .budget
+                    .account(self.io.app_in.len() + self.early_in.len(), plaintext_len)?;
                 if self.early_data_routing {
                     // Replayable 0-RTT bytes: quarantine away from `app_in`
                     // so `take_received` never mixes them with 1-RTT data.
                     self.early_in.extend_from_slice(content);
                 } else if self.app_data_allowed {
-                    self.app_in.extend_from_slice(content);
+                    self.io.app_in.extend_from_slice(content);
                 }
                 // Otherwise the handshake has not completed: the peer is not
                 // yet authenticated, so the plaintext is dropped rather than
@@ -834,7 +887,7 @@ impl ConnectionCore {
     /// Removes one complete handshake message (header + body) from the
     /// reassembly buffer, if present.
     fn pop_handshake(&mut self) -> Option<Vec<u8>> {
-        self.hs_pending.pop()
+        self.io.hs_pending.pop()
     }
 }
 
@@ -892,8 +945,8 @@ pub(crate) struct CertificateRequest13 {
     pub(crate) signature_algorithms: Vec<super::super::codec::SignatureScheme>,
 }
 
-/// Parses a (D)TLS 1.3 `CertificateRequest` body received during the
-/// handshake (RFC 8446 §4.3.2). Shared by the TLS and DTLS 1.3 clients.
+/// Parses a TLS 1.3 `CertificateRequest` body received during the
+/// handshake (RFC 8446 §4.3.2).
 ///
 /// `certificate_request_context` MUST be empty in handshake authentication
 /// (a non-empty one belongs to post-handshake authentication, which no

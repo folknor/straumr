@@ -178,11 +178,10 @@ impl ReplayWindow {
 
 /// The server's signing key, used to sign the `CertificateVerify`.
 ///
-/// The PQ variants (`MlDsa*`) carry their full key material inline. Since
-/// this enum exists once per `ServerConfig` (effectively per server
-/// instance), the variant-size disparity flagged by `clippy::
-/// large_enum_variant` is a non-issue - boxing would add a heap
-/// indirection on every signing call without meaningful savings.
+/// This enum exists once per `ServerConfig` (effectively per server
+/// instance), so any variant-size disparity `clippy::large_enum_variant`
+/// flags is a non-issue - boxing would add a heap indirection on every
+/// signing call without meaningful savings.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ServerKey {
     /// An RSA key certified as `rsaEncryption`; signs with
@@ -197,8 +196,6 @@ pub(crate) enum ServerKey {
     Ecdsa(BoxedEcdsaPrivateKey),
     /// An Ed25519 key; signs with `ed25519`.
     Ed25519(Ed25519PrivateKey),
-    /// An Ed448 key; signs with `ed448`.
-
     /// An external key: signing is performed out-of-band by the caller. The
     /// handshake suspends at `CertificateVerify` and resumes once the caller
     /// supplies the signature. `schemes` are the IANA `SignatureScheme` code
@@ -289,9 +286,8 @@ pub(crate) struct ServerConfig {
     crls: crate::tls::pki::CrlStore,
     /// Clock used to enforce the `notBefore`/`notAfter` validity period of
     /// client certificates under mTLS. `None` (the default) falls back to the
-    /// system clock under the `std` feature; under `no_std` with no configured
-    /// time every client certificate is rejected (`bad_certificate`) rather
-    /// than accepted with its validity period unchecked. Set explicitly via
+    /// configured clock; when that has no wall time, every client
+    /// certificate is rejected. Set explicitly via
     /// [`ServerConfig::with_verification_time`].
     verification_time: Option<crate::x509::Time>,
     pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
@@ -741,8 +737,8 @@ impl ServerConfig {
         // must not be taken up on it: an external signer would be asked for a
         // PKCS#1 v1.5 signature the peer is required to reject.
         //
-        // A key with no IANA scheme at all (ECDSA on secp256k1 / SM2 -
-        // `signature_scheme_for` is `None`) cannot produce a signature any
+        // A key with no IANA scheme at all (`signature_scheme_for` is
+        // `None`) cannot produce a signature any
         // conformant peer verifies, so there is nothing to negotiate.
         match &self.key {
             // The RSAE preference list starts with the three PSS schemes.
@@ -884,6 +880,16 @@ mod retry_tests {
     }
 }
 
+/// What checking the client's Finished needs, derived together at the end
+/// of our flight: the suite, the client handshake and application traffic
+/// secrets, and the schedule the resumption secret comes from.
+struct ClientFinishKeys {
+    suite: SuiteParams,
+    handshake_secret: Secret,
+    application_secret: Secret,
+    ks: KeySchedule,
+}
+
 /// State stashed while the server flight is suspended awaiting an external
 /// `CertificateVerify` signature (see [`ServerKey::External`]). Holds the bytes
 /// the caller must sign plus everything `finish_server_flight` needs once the
@@ -923,7 +929,9 @@ pub struct ServerConnection<R: RngCore> {
     handshake_completed: bool,
 
     suite: Option<SuiteParams>,
-    client_hs_secret: Option<Secret>,
+    /// What checking the client's Finished needs, set together once our
+    /// flight is out and consumed by that check.
+    client_finish: Option<ClientFinishKeys>,
     client_app_secret: Option<Secret>,
     /// Current write-side (`server_application_traffic_secret_N`); stepped
     /// by each outgoing `KeyUpdate`.
@@ -962,10 +970,6 @@ pub struct ServerConnection<R: RngCore> {
     /// `resumption_master_secret`, computed at the client's Finished. Seed
     /// for ticket PSKs.
     rms: Option<Secret>,
-    /// Key schedule retained between `on_client_hello` and `on_client_finished`
-    /// so we can derive `resumption_master_secret` once the client Finished
-    /// transcript hash is known.
-    ks: Option<KeySchedule>,
     /// True if we accepted 0-RTT on this handshake (peer offered early_data
     /// in CH AND policy allows). Drives the early-read-key install and EOED
     /// expectation.
@@ -991,8 +995,9 @@ pub struct ServerConnection<R: RngCore> {
     /// (EndOfEarlyData has been received).
     early_data_remaining: Option<u32>,
     /// When 0-RTT is accepted, the client-handshake-traffic secret is stashed
-    /// here and installed as the read key only after EndOfEarlyData arrives.
-    deferred_chts: Option<Secret>,
+    /// here, with the suite it keys, and installed as the read key only
+    /// after EndOfEarlyData arrives.
+    deferred_chts: Option<(SuiteParams, Secret)>,
     /// Signature scheme negotiated for our `CertificateVerify` (the key's fixed
     /// scheme, or - for an external key - the first advertised scheme the
     /// client also offered). Set while processing the ClientHello.
@@ -1078,7 +1083,7 @@ impl<R: RngCore> ServerConnection<R> {
             negotiated_sig_scheme: None,
             pending_flight: None,
             suite: None,
-            client_hs_secret: None,
+            client_finish: None,
             client_app_secret: None,
             server_app_secret: None,
             exporter_secret: None,
@@ -1093,7 +1098,6 @@ impl<R: RngCore> ServerConnection<R> {
             #[cfg(test)]
             test_ticket_time: None,
             rms: None,
-            ks: None,
             early_data_accepted: false,
             consecutive_key_updates: 0,
             #[cfg(test)]
@@ -1601,7 +1605,7 @@ impl<R: RngCore> ServerConnection<R> {
                 }
                 Ok(Some(Incoming::Alert(alert))) => {
                     if alert.description == AlertDescription::UserCanceled {
-                        if let Err(e) = self.core.budget.control() {
+                        if let Err(e) = self.core.io.budget.control() {
                             self.core.send_alert(alert_for(&e));
                             self.close();
                             return Err(e);
@@ -1667,13 +1671,11 @@ impl<R: RngCore> ServerConnection<R> {
                 }
                 if msg_type == hs_type::END_OF_EARLY_DATA
                     && self.early_data_accepted
-                    && self.deferred_chts.is_some()
+                    && let Some((suite, chts)) = self.deferred_chts.take()
                 {
                     if !body.is_empty() {
                         return Err(Error::IllegalParameter);
                     }
-                    let suite = self.suite.expect("suite set");
-                    let chts = self.deferred_chts.take().expect("deferred chts");
                     self.core.set_read(suite.crypter(&chts))?;
                     // The early-data read key is gone; application records
                     // from here on are 1-RTT-bound and go to the regular
@@ -1719,7 +1721,7 @@ impl<R: RngCore> ServerConnection<R> {
     fn handle_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
         let ku = KeyUpdate::decode(body)?;
         if ku.request_update {
-            self.core.budget.control()?;
+            self.core.io.budget.control()?;
         }
         // Flood guard: a KeyUpdate that was the only record under the key it
         // retires extends the back-to-back run; any other traffic under that
@@ -1994,9 +1996,11 @@ impl<R: RngCore> ServerConnection<R> {
         // hash-compatible one) would key it wrong, so refuse 0-RTT unless
         // the negotiated suite is exactly the ticket's. A legacy ticket that
         // records no suite is never 0-RTT eligible.
-        if accept_early && psk_state.as_ref().and_then(|s| s.suite) != Some(suite.suite) {
-            accept_early = false;
-        }
+        // From here on 0-RTT is the PSK that admits it, so the early keys
+        // can only be derived from a PSK that exists.
+        let mut early_psk = psk_state
+            .as_ref()
+            .filter(|s| accept_early && s.suite == Some(suite.suite));
 
         // Require TLS 1.3.
         let sv = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS)
@@ -2123,11 +2127,10 @@ impl<R: RngCore> ServerConnection<R> {
         // here. A mismatch refuses 0-RTT only - the 1-RTT resumption
         // handshake continues normally (§4.2.10 prescribes rejection,
         // not an abort).
-        if accept_early {
-            let ticket_alpn = psk_state.as_ref().expect("psk_state set").alpn.as_slice();
-            if ticket_alpn != self.alpn_negotiated.as_deref().unwrap_or(&[]) {
-                accept_early = false;
-            }
+        if let Some(s) = early_psk
+            && s.alpn.as_slice() != self.alpn_negotiated.as_deref().unwrap_or(&[])
+        {
+            early_psk = None;
         }
 
         // record_size_limit: parse the peer's advertisement. RFC 8449 §4: a
@@ -2314,8 +2317,8 @@ impl<R: RngCore> ServerConnection<R> {
         // install it as the read key so subsequent 0-RTT application data
         // records decrypt under the early key. This must happen before SH
         // is emitted so the early secret is bound to CH alone.
-        let cets_for_read: Option<Secret> = if accept_early {
-            let psk = &psk_state.as_ref().expect("psk_state set").psk;
+        let cets_for_read: Option<Secret> = if let Some(s) = early_psk {
+            let psk = &s.psk;
             let early_ks = KeySchedule::with_psk(suite.hash, psk);
             let th_ch = self.core.transcript.current_hash();
             let cets = early_ks.client_early_traffic_secret(th_ch.as_slice());
@@ -2492,7 +2495,7 @@ impl<R: RngCore> ServerConnection<R> {
         {
             self.core.set_write(suite.crypter(&shts));
             if self.early_data_accepted {
-                self.deferred_chts = Some(chts.clone());
+                self.deferred_chts = Some((suite, chts.clone()));
             } else {
                 self.core.set_read(suite.crypter(&chts))?;
             }
@@ -2610,12 +2613,16 @@ impl<R: RngCore> ServerConnection<R> {
         }
 
         self.suite = Some(suite);
-        self.client_hs_secret = Some(chts);
-        self.client_app_secret = Some(cats);
-        self.server_app_secret = Some(sats);
         // Retain the schedule (now sitting at master) so we can derive RMS
         // when the client's Finished arrives.
-        self.ks = Some(ks);
+        self.client_finish = Some(ClientFinishKeys {
+            suite,
+            handshake_secret: chts,
+            application_secret: cats.clone(),
+            ks,
+        });
+        self.client_app_secret = Some(cats);
+        self.server_app_secret = Some(sats);
         #[cfg(test)]
         {
             self.server_hs_secret = Some(shts);
@@ -3074,27 +3081,27 @@ impl<R: RngCore> ServerConnection<R> {
         if msg_type != hs_type::FINISHED {
             return Err(Error::UnexpectedMessage);
         }
-        let suite = self.suite.expect("suite set");
-        let chts = self.client_hs_secret.as_ref().expect("client hs secret");
+        // Taken, not borrowed: nothing after this message needs them, and a
+        // failure here ends the connection.
+        let keys = self.client_finish.take().ok_or(Error::InappropriateState)?;
+        let suite = keys.suite;
 
         // RFC 8446 §4.4.4: an incorrect Finished MUST terminate the
         // connection with `decrypt_error`.
         let th = self.core.transcript.current_hash();
-        let expected = finished_verify_data(suite.hash, chts, th.as_slice());
+        let expected = finished_verify_data(suite.hash, &keys.handshake_secret, th.as_slice());
         if !bool::from(expected.as_slice().ct_eq(body)) {
             return Err(Error::DecryptError);
         }
         self.core.transcript.update(raw);
 
         // Derive resumption_master_secret over Hash(CH..client Finished).
-        if let Some(ks) = self.ks.as_ref() {
-            let th_rms = self.core.transcript.current_hash();
-            self.rms = Some(ks.resumption_master_secret(th_rms.as_slice()));
-        }
+        let th_rms = self.core.transcript.current_hash();
+        self.rms = Some(keys.ks.resumption_master_secret(th_rms.as_slice()));
 
         {
-            let cats = self.client_app_secret.as_ref().expect("client app secret");
-            self.core.set_read(suite.crypter(cats))?;
+            self.core
+                .set_read(suite.crypter(&keys.application_secret))?;
             // RFC 8449 §4: the limit we echoed in EncryptedExtensions binds
             // the client's records from the application-traffic keys onward.
             if self.peer_offered_record_size_limit
@@ -3153,11 +3160,11 @@ impl<R: RngCore> ServerConnection<R> {
             self.pending_nst = false;
             return Ok(());
         };
-        let suite = self.suite.expect("suite set");
-
-        // resumption_master_secret over Hash(CH..client Finished); set on
-        // on_client_finished.
-        let rms = self.rms.as_ref().expect("rms set").clone();
+        // The suite and resumption_master_secret over Hash(CH..client
+        // Finished), set on on_client_finished.
+        let (Some(suite), Some(rms)) = (self.suite, self.rms.clone()) else {
+            return Err(Error::InappropriateState);
+        };
 
         // ticket_nonce: 4 random bytes is enough (RFC: <1..255>).
         let mut ticket_nonce = [0u8; 4];
@@ -3899,12 +3906,8 @@ const TICKET13_FORMAT_SUITE: u8 = 0x14;
 /// chain of resumptions would never re-check the identity again.
 const TICKET13_FORMAT_AUTH: u8 = 0x15;
 /// Like [`TICKET13_FORMAT_AUTH`] plus, at the very end, the transport
-/// address the ticket was issued to (`peer_addr_len u8 ‖ peer_addr`). Only
-/// the DTLS 1.3 server mints this layout: RFC 9147 §5.1 lets a server skip
-/// the cookie exchange on resumption "when the IP address matches one
-/// associated with the PSK", and the address recorded here is what that
-/// match is made against. The TLS engines never record an address (a TLS
-/// ticket never opens at a DTLS server anyway - the AADs differ).
+/// address the ticket was issued to (`peer_addr_len u8 ‖ peer_addr`). The
+/// TLS engines record no address; the codec keeps the layout readable.
 pub(crate) const TICKET13_FORMAT_ADDR: u8 = 0x16;
 
 /// Decoded ticket payload: the original PSK plus the ALPN protocol that was
@@ -3933,11 +3936,8 @@ pub(crate) const TICKET13_FORMAT_ADDR: u8 = 0x16;
 ///                         // format >= TICKET13_FORMAT_AUTH; unix seconds of
 ///                         // the full handshake that verified `leaf`
 /// peer_addr_len   u8      // present iff format == TICKET13_FORMAT_ADDR
-/// peer_addr       peer_addr_len bytes (DTLS: the client's transport address)
+/// peer_addr       peer_addr_len bytes (the client's transport address)
 /// ```
-///
-/// Shared with the DTLS 1.3 server, which seals the same layout under its
-/// own associated data (`dtls::ticket::TICKET_DTLS13_AAD`).
 pub(crate) struct TicketPlaintext {
     /// The resumption PSK the ticket carries, wiped on drop.
     pub(crate) psk: crate::zeroize::Zeroizing<Vec<u8>>,
@@ -4035,10 +4035,9 @@ impl TicketPlaintext {
 }
 
 /// Seals a ticket plaintext under `key`: `nonce(12) ‖ AES-256-GCM(key,
-/// nonce, plain) ‖ tag(16)`, bound to `aad` - the protocol's own associated
-/// data ([`TICKET13_AAD`] for TLS 1.3, the DTLS 1.3 server's for DTLS), so
-/// a ticket minted by one engine never opens at the other even though
-/// `Config::ticket_key` feeds both. The serialised plaintext (which holds
+/// nonce, plain) ‖ tag(16)`, bound to `aad` ([`TICKET13_AAD`] for TLS 1.3),
+/// so a ticket minted for one format never opens as another even though
+/// `Config::ticket_key` feeds them all. The serialised plaintext (which holds
 /// the PSK) wipes itself on the way out.
 ///
 /// Random 96-bit nonces bound the key's lifetime: the caller must rotate
@@ -4109,7 +4108,7 @@ fn decrypt_ticket(
 /// presenting the ticket under a different name - or with/without SNI when
 /// the issuing one was the other way - fails to open it and simply runs a
 /// full handshake. Binding the name into the AEAD instead of the plaintext
-/// leaves the layout shared with DTLS 1.3 untouched; tickets sealed before
+/// leaves the plaintext layout untouched; tickets sealed before
 /// the binding (under the bare AAD) still resume only when no SNI was sent.
 fn ticket13_aad(sni: Option<&str>) -> Vec<u8> {
     let mut aad = TICKET13_AAD.to_vec();
@@ -4122,8 +4121,7 @@ fn ticket13_aad(sni: Option<&str>) -> Vec<u8> {
     aad
 }
 
-/// [`decrypt_ticket`] under an explicit associated-data string: the DTLS
-/// 1.3 server opens its tickets with this, under its own AAD. Every check
+/// [`decrypt_ticket`] under an explicit associated-data string. Every check
 /// documented there applies unchanged.
 pub(crate) fn open_ticket13(
     key: &[u8; 32],

@@ -3,6 +3,7 @@
 mod client;
 mod client12;
 mod common;
+mod record12;
 mod server;
 mod server12;
 #[cfg(test)]
@@ -18,42 +19,20 @@ pub(crate) use client::{
     ReceivedSessionTicket, SUPPORTED_GROUPS, StoredSession, select_offered_groups,
 };
 // The signing key behind a client identity: `tls::crypto::sign` signs the
-// client `CertificateVerify` of every engine with it, and the DTLS clients
-// tell an external key from an in-process one.
+// client `CertificateVerify` of every engine with it.
 pub(crate) use client::ClientKey;
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
 pub(crate) use client12::StoredSession12;
 // The buffer hand-over behind `Connection::pop_into` and `recv_into`.
 pub(crate) use common::drain_into;
-// The handshake-message ceiling: RFC 8879 §5 wants the same limit on a
-// decompressed Certificate as on a plain one, and the DTLS 1.2 engines cap
-// their plaintext handshake reassembly at it.
-// Re-exported for the DTLS 1.2 client / server, which drive suite negotiation
-// from the same 6-entry SUITES_12 table as the TLS 1.2 layer.
-#[allow(unused_imports)]
-pub(crate) use client12::{GROUPS_12, SUITES_12, SigKind, SuiteParams12, lookup_suite_12};
+// The TLS 1.2 suite and group tables, for the version-spanning connection.
+pub(crate) use client12::{GROUPS_12, SUITES_12, lookup_suite_12};
 pub use server::ReplayWindow;
-#[allow(unused_imports)]
 pub(crate) use server::ServerConnection;
 pub(crate) use server::{ServerConfig, ServerKey};
 pub(crate) use server12::ServerConfig12;
 pub(crate) use server12::ServerConnection12;
-// The client-certificate policies and the `Certificate` decoders of both
-// versions, shared with the DTLS servers (mutual authentication).
-#[allow(unused_imports)]
-pub(crate) use client12::parse_certificate_list_12;
-#[allow(unused_imports)]
-pub(crate) use common::parse_certificate_request_13;
-#[allow(unused_imports)]
-pub(crate) use server::parse_certificate_list as parse_certificate_list_server;
-#[allow(unused_imports)]
-pub(crate) use server12::ClientAuthPolicy12;
-// The ticket formats, shared with the DTLS engines: each seals the same
-// plaintext layout under its own associated data, so a ticket minted for one
-// protocol never opens at another.
-
-// Fuzz-only re-exports of crate-private decoders; see `tls::fuzz`.
 
 use crate::tls::codec::CipherSuite;
 use alloc::vec::Vec;
@@ -67,9 +46,8 @@ use alloc::vec::Vec;
 ///
 /// Fail-closed: if the intersection is empty the restriction excludes
 /// everything this engine could ever offer - `supported` already spans every
-/// protocol version the engine is configured to negotiate (the TLS 1.2
-/// engine merges its AEAD and `tls-legacy` CBC tables per min/max version),
-/// so an empty intersection means no enabled version has anything left.
+/// protocol version the engine is configured to negotiate, so an empty
+/// intersection means no enabled version has anything left.
 /// That surfaces as [`ConfigError::NoUsableCipherSuites`](crate::tls::ConfigError::NoUsableCipherSuites) instead of silently
 /// widening the offer back to the full set: a typo'd suite ID must not
 /// re-enable suites the caller deliberately disabled. A restriction that
@@ -125,8 +103,7 @@ pub(crate) fn choose_suite<T: Copy>(
 
 /// Best-effort wipe of a secret buffer via [`crate::zeroize::Zeroize`]
 /// (volatile stores plus a compiler fence, so the writes are not elided as
-/// dead stores). Used by the TLS and DTLS 1.2 engines to scrub master-secret
-/// copies on drop.
+/// dead stores). Used by the TLS 1.2 engines to scrub master-secret copies.
 pub(crate) fn wipe(buf: &mut [u8]) {
     crate::zeroize::Zeroize::zeroize(buf);
 }
@@ -187,11 +164,8 @@ mod select_suites_tests {
 
 /// Client-config fixtures shared by the loopback and audit-regression tests.
 ///
-/// The test certificates are valid 2024-01-01 .. 2034-01-01. Without the
-/// `std` feature there is no clock, and a verifying client with no
-/// `verification_time` fails closed (`NoVerificationTime`), so the fixtures pin
-/// a time inside that window. Under `std` this matches what the system
-/// clock would give, and keeps the runs reproducible. Tests exercising a
+/// The test certificates are valid 2024-01-01 .. 2034-01-01. The fixtures
+/// pin a time inside that window, which keeps the runs reproducible. Tests exercising a
 /// different time (expired chains, CRL windows) still override the field.
 /// mTLS servers fail closed the same way, so the tests that verify a client
 /// certificate pin the server with `.with_verification_time(fixture_time())`.
@@ -1497,7 +1471,7 @@ mod loopback_tests {
     }
 
     /// The client drops its ephemeral key-exchange secrets (EC keys,
-    /// ML-KEM keys, FFDHE keys and their seeds) once the ServerHello's key
+    /// ML-KEM keys and their seeds) once the ServerHello's key
     /// agreement is done, rather than holding them for the connection's
     /// lifetime.
     #[test]
@@ -4759,12 +4733,9 @@ mod tls12_loopback_tests {
         )
     }
 
-    /// RFC 8734 §2: the Brainpool signature schemes are TLS 1.3 only, and
-    /// secp256k1 / SM2 have no scheme at all, so a TLS 1.2 server configured
-    /// with such a key refuses the ClientHello with a clear
-    /// `UnsupportedKeyType` instead of signing `ServerKeyExchange` under a
-    /// NIST code point the client would reject. The 1.2 client also never
-    /// offers the Brainpool code points.
+    /// RFC 8734 §2: the Brainpool signature schemes are TLS 1.3 only, so
+    /// neither list offers them; the 1.2 list is the 1.3 one's 1.2-defined
+    /// subset plus the PKCS#1 v1.5 pairs.
     #[test]
     fn server12_refuses_keys_without_a_tls12_signature_scheme() {
         use crate::tls::codec::SignatureScheme;
@@ -5671,8 +5642,7 @@ mod tls12_loopback_tests {
         assert_eq!(client.take_received_plaintext(), b"mtls12-pong");
     }
 
-    /// An EdDSA self-signed server config (`ed448 = false`: Ed25519) plus
-    /// its certificate DER.
+    /// An Ed25519 self-signed server config plus its certificate DER.
     fn eddsa_server12() -> (ServerConfig12, Vec<u8>) {
         use crate::ec::Ed25519PrivateKey;
         let mut rng = HmacDrbg::<Sha256>::new(b"loopback-eddsa12-key", b"nonce", &[]);
@@ -5761,9 +5731,9 @@ mod tls12_loopback_tests {
         false
     }
 
-    /// RFC 8422 §2.2 / §5.4: an Ed25519 or Ed448 server identity
-    /// authenticates the `ECDHE_ECDSA` suites, its `ServerKeyExchange`
-    /// signed PureEdDSA under `ed25519` / `ed448`; under mTLS an EdDSA
+    /// RFC 8422 §2.2 / §5.4: an Ed25519 server identity authenticates the
+    /// `ECDHE_ECDSA` suites, its `ServerKeyExchange` signed PureEdDSA under
+    /// `ed25519`; under mTLS an EdDSA
     /// client identity signs its `CertificateVerify` the same way (§5.8),
     /// requested by `ecdsa_sign` (§5.5). Both directions exchange data.
     #[test]
@@ -5964,8 +5934,7 @@ mod tls12_loopback_tests {
     /// its list carries neither `ed25519` nor `ed448` - is not "suitable"
     /// (RFC 5246 §7.4.6): the client sends an empty `Certificate`, which the
     /// server refuses with `certificate_required` when it requires one and
-    /// accepts otherwise. An ML-DSA identity has no TLS 1.2 scheme at all
-    /// and is a configuration error (`UnsupportedKeyType`) instead.
+    /// accepts otherwise.
     #[test]
     fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
         use super::ClientCertConfig;

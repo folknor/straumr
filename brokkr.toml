@@ -178,6 +178,17 @@ region = "code"
 test_code = "skip"
 message = "add the codepoint to the codec's u16_id! table and use its name"
 
+# Handshake state the engines derive in one step is held in one type
+# (`Session12`, `HandshakeKeys`, `ClientFinishKeys`), so no handler unwraps a
+# field on the promise that an earlier handler set it.
+[[textlint]]
+name = "tls-engine-no-expect-set"
+pattern = '\.expect\("[^"]*\bset\b[^"]*"\)'
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "keep state derived together in one type and fail with an Error, not a panic on call order"
+
 [manifest]
 lints_workspace_required = true
 

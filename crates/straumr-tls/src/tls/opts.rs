@@ -1,7 +1,7 @@
 //! [`Config`] taken apart into the option groups the engine builders consume.
 //!
-//! `tls::Config` is one struct for every protocol (TLS 1.2 / 1.3, DTLS 1.2 /
-//! 1.3) and both roles, but each engine has its own config type, so a
+//! `tls::Config` is one struct for both protocol versions (TLS 1.2 / 1.3)
+//! and both roles, but each engine has its own config type, so a
 //! hand-written builder per engine translates the shared `Config` into it.
 //! Those builders used to drift: an option added to `Config` and wired into
 //! one engine was silently ignored by the others. [`Config::parts`] is the
@@ -15,9 +15,7 @@
 //! A field belongs to exactly one group:
 //!
 //! * [`CommonOpts`] - consumed by every (protocol, role) builder;
-//! * [`ClientOpts`] / [`ServerOpts`] - consumed by the builders of that role;
-//! * [`DtlsOpts`] - consumed by the DTLS builders (documented inert under
-//!   TLS, so their builders do not look at it).
+//! * [`ClientOpts`] / [`ServerOpts`] - consumed by the builders of that role.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

@@ -197,8 +197,7 @@ impl RecordCrypter {
     /// Returns `Err(TooManyRecords)` once the per-key record cap is hit and
     /// `Err(RecordOverflow)` if `content` would exceed the `2^14` plaintext
     /// fragment limit (RFC 8446 §5.1). The engines use
-    /// [`Self::encrypt_into`]; this wrapper serves the tests and the
-    /// Valgrind hooks.
+    /// [`Self::encrypt_into`]; this wrapper serves the tests.
     #[cfg(test)]
     pub(crate) fn encrypt(
         &mut self,
@@ -249,8 +248,7 @@ impl RecordCrypter {
     /// (used as AEAD additional data) and `fragment` is the encrypted record
     /// (ciphertext followed by the 16-byte tag). Returns the true content type
     /// and the recovered content (padding stripped). The engines use
-    /// [`Self::decrypt_in_place`]; this wrapper serves the tests and the
-    /// Valgrind hooks.
+    /// [`Self::decrypt_in_place`]; this wrapper serves the tests.
     #[cfg(test)]
     pub(crate) fn decrypt(
         &mut self,
@@ -431,7 +429,7 @@ pub(crate) fn ct_find_last_nonzero(buf: &[u8]) -> Result<(u8, usize), Error> {
         cur_end = usize::conditional_select(&(base + i + 1), &cur_end, nonzero);
         found_any |= nonzero;
     }
-    // Declassified (Valgrind harness): an all-zero inner plaintext is a
+    // Declassified (a review marker; it compiles to nothing): an all-zero inner plaintext is a
     // protocol violation answered with an alert, so whether one was found
     // is public.
     if !found_any.declassify() {
@@ -439,7 +437,7 @@ pub(crate) fn ct_find_last_nonzero(buf: &[u8]) -> Result<(u8, usize), Error> {
     }
     // `cur_end` is the index immediately after the content-type byte;
     // truncating to `cur_end - 1` drops the type byte and the padding.
-    // Declassified (Valgrind harness): the true content type and length are
+    // Declassified: the true content type and length are
     // this function's outputs - the engine dispatches on the type and every
     // later step (handshake parsing, delivery to the application) is shaped
     // by the length. What must not leak is the time taken to *find* them,

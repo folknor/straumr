@@ -95,8 +95,7 @@ pub(crate) const MAX_CONSECUTIVE_KEY_UPDATES: u32 = 64;
 /// fragments can grow `hs_pending` without bound and pin memory.
 ///
 /// 128 KiB comfortably covers a real-world chain (4-5 X.509 certs of a few
-/// kilobytes each, an ML-DSA-87 signature at ~4.6 KiB, a hybrid ML-KEM
-/// keyshare blob) with margin to spare, and is far below what an oversized
+/// kilobytes each, a hybrid ML-KEM keyshare blob) with margin to spare, and is far below what an oversized
 /// handshake message could justify.
 pub(crate) const MAX_HANDSHAKE_REASSEMBLY: usize = 128 * 1024;
 

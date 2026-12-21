@@ -25,7 +25,7 @@ pub(crate) mod hs_type {
     pub(crate) const CERTIFICATE: u8 = 11;
     /// `server_key_exchange` (RFC 5246 §7.4.3). TLS 1.2 only.
     pub(crate) const SERVER_KEY_EXCHANGE: u8 = 12;
-    /// `certificate_status` (RFC 6066 §8). TLS 1.2 / DTLS 1.2 only - emitted
+    /// `certificate_status` (RFC 6066 §8). TLS 1.2 only - emitted
     /// by the server immediately after `Certificate` when the client offered
     /// `status_request` and the server has an OCSP staple. Body:
     /// `CertificateStatus = { status_type u8 ‖ response<u24> }`

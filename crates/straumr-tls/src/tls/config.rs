@@ -26,10 +26,8 @@ use super::conn::ReplayWindow;
 /// `pub type ServerKey = SigningKey;` alias for one
 /// release.
 ///
-/// The PQ variants (`MlDsa*`) carry their full key material inline. Since
-/// this enum is held once per [`Config`] (effectively per endpoint), the
-/// variant-size disparity flagged by `clippy::large_enum_variant` is a
-/// non-issue.
+/// This enum is held once per [`Config`] (effectively per endpoint), so any
+/// variant-size disparity `clippy::large_enum_variant` flags is a non-issue.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 #[non_exhaustive]
@@ -234,10 +232,7 @@ pub struct Config {
     /// applied to the peer's certificates and handshake signature. The
     /// default ([`SignaturePolicy::modern`]) refuses RSA keys under 2048 bits;
     /// [`ConfigBuilder::min_rsa_key_bits`] lowers that floor for legacy
-    /// peers on this `Config` only. It governs keys that *sign*; the leaf
-    /// key of a TLS 1.2 static-RSA key exchange (`tls-legacy`) signs
-    /// nothing and is held to `min(floor, 1024)` bits instead - see
-    /// [`ConfigBuilder::min_rsa_key_bits`].
+    /// peers on this `Config` only. It governs keys that *sign*.
     pub(crate) signature_policy: SignaturePolicy,
 
     // ---- Client-side ----
@@ -415,8 +410,8 @@ pub struct Config {
     pub(crate) key_log: Option<Arc<dyn KeyLog>>,
 
     /// Optional entropy source for all randomness this endpoint draws (server
-    /// random, ephemeral (EC)DHE / ML-KEM key shares, RSA-PSS salts, ML-DSA
-    /// hedging, session-ticket nonces). Shared (`Arc`) across every
+    /// random, ephemeral ECDHE / ML-KEM key shares, RSA-PSS salts,
+    /// session-ticket nonces). Shared (`Arc`) across every
     /// connection built from this `Config`.
     ///
     /// Defaults to the platform entropy source where available. Install a
@@ -1432,10 +1427,9 @@ impl SigningKey {
     }
 
     /// Construct a TLS 1.2 server config from this key + chain.
-    /// Returns `None` for keys TLS 1.2 doesn't support: ML-DSA (no
-    /// specification defines it for that version) and external signers
-    /// (the TLS 1.2 engine has no suspend/resume path). Ed25519 / Ed448
-    /// go with the `ECDHE_ECDSA` suites (RFC 8422 §2.2).
+    /// Returns `None` for external signers (the TLS 1.2 engine has no
+    /// suspend/resume path). Ed25519 goes with the `ECDHE_ECDSA` suites
+    /// (RFC 8422 §2.2).
     pub(crate) fn try_into_server_config_12(
         &self,
         chain: Vec<Vec<u8>>,
@@ -1531,10 +1525,8 @@ mod tests {
         );
     }
 
-    /// `try_identity` refuses an ECDSA key on a curve with no IANA TLS
-    /// signature scheme (secp256k1, SM2) at configuration time - signing
-    /// under a NIST code point would only fail on the peer - and accepts
-    /// the NIST and Brainpool curves (RFC 8446 / RFC 8734 code points).
+    /// `try_identity` accepts an ECDSA key on every curve the crate
+    /// implements (P-256, P-384, P-521), each with its RFC 8446 code point.
     #[test]
     fn try_identity_accepts_nist_signing_keys() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};

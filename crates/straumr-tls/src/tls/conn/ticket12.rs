@@ -221,9 +221,8 @@ pub(crate) fn seal_ticket<R: RngCore>(
     seal_ticket_with_aad(rng, key, TICKET12_AAD, plain)
 }
 
-/// [`seal_ticket`] under an explicit associated-data string: the DTLS 1.2
-/// server seals the same plaintext layout under its own AAD, so a DTLS
-/// ticket never opens at a TLS listener sharing the key, nor the reverse.
+/// [`seal_ticket`] under an explicit associated-data string, so a ticket
+/// sealed for one purpose never opens as another under a shared key.
 pub(crate) fn seal_ticket_with_aad<R: RngCore>(
     rng: &mut R,
     key: &[u8; 32],

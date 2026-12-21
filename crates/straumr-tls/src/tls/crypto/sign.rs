@@ -45,14 +45,10 @@ pub(crate) fn certificate_verify_content(server: bool, transcript_hash: &[u8]) -
 }
 
 /// The IANA [`SignatureScheme`] an ECDSA key on `curve` signs a TLS 1.3
-/// `CertificateVerify` under, or `None` when no code point exists.
-///
-/// The `ecdsa_secp*` schemes (RFC 8446 §4.2.3) each name one NIST curve, and
-/// RFC 8734 allocates `ecdsa_brainpoolP*r1tls13_sha*` for the three
-/// Brainpool curves. secp256k1 and SM2 have no IANA assignment: a key on
-/// either cannot produce a signature any conformant peer verifies, so the
-/// engines refuse such an identity (`Error::UnsupportedKeyType`) instead of
-/// signing under a NIST code point the peer is required to reject.
+/// `CertificateVerify` under. The `ecdsa_secp*` schemes (RFC 8446 §4.2.3)
+/// each name one NIST curve, and those are the only curves the crate signs
+/// on; the `Option` keeps the callers' refusal path
+/// (`Error::UnsupportedKeyType`) for a curve without one.
 pub(crate) fn tls_signature_scheme_for_curve(curve: CurveId) -> Option<SignatureScheme> {
     match curve {
         CurveId::P256 => Some(SignatureScheme::ECDSA_SECP256R1_SHA256),
@@ -111,7 +107,7 @@ pub(crate) fn sign_rsa_pss<R: RngCore>(
     })
 }
 
-/// A (D)TLS 1.2 server's (or client's) preference among the schemes an RSA
+/// A TLS 1.2 server's (or client's) preference among the schemes an RSA
 /// key certified as `rsaEncryption` can sign a `ServerKeyExchange` /
 /// `CertificateVerify` under: RSASSA-PSS first (RFC 8446 §4.2.3 defines the
 /// `rsa_pss_rsae_*` schemes for TLS 1.2 too), then RSASSA-PKCS1-v1_5 - the
@@ -133,7 +129,7 @@ pub(crate) const TLS12_RSA_SCHEME_PREFERENCE: [SignatureScheme; 6] = [
 /// The first scheme of [`TLS12_RSA_SCHEME_PREFERENCE`] the peer `offered`,
 /// or `None` when it offered none of them (the caller answers
 /// `handshake_failure`, or - for a client's certificate - withholds it).
-/// For (D)TLS 1.2 only; TLS 1.3 signs RSA-PSS and nothing else.
+/// For TLS 1.2 only; TLS 1.3 signs RSA-PSS and nothing else.
 ///
 /// The engines call [`tls12_rsa_scheme_for`], which also drops schemes the
 /// key is too small to sign; this key-independent form is kept for tests.
@@ -174,7 +170,7 @@ pub(crate) fn tls12_rsa_scheme_for(
         })
 }
 
-/// Signs `content` with an `rsaEncryption` RSA key for a (D)TLS 1.2
+/// Signs `content` with an `rsaEncryption` RSA key for a TLS 1.2
 /// handshake signature under `scheme` - one of the RSA-PSS schemes (see
 /// [`sign_rsa_pss`]) or `rsa_pkcs1_sha{256,384,512}` (RSASSA-PKCS1-v1_5
 /// with a DigestInfo over that hash, RFC 5246 §4.7). PKCS#1 v1.5 signatures
@@ -268,8 +264,7 @@ pub(crate) fn leaf_permits_scheme(form: LeafRsaForm, scheme: SignatureScheme) ->
 }
 
 /// The IANA-blessed [`SignatureScheme`] code for the given [`ServerKey`], or
-/// `None` for a key that has none (ECDSA on secp256k1 / SM2, see
-/// [`tls_signature_scheme_for_curve`]).
+/// `None` for a key that has none (see [`tls_signature_scheme_for_curve`]).
 pub(crate) fn signature_scheme_for(key: &ServerKey) -> Option<SignatureScheme> {
     Some(match key {
         ServerKey::Rsa(_) => SignatureScheme::RSA_PSS_RSAE_SHA256,
@@ -287,13 +282,11 @@ pub(crate) fn signature_scheme_for(key: &ServerKey) -> Option<SignatureScheme> {
     })
 }
 
-/// Signs `content` for a TLS 1.3 / DTLS 1.3 `CertificateVerify` using
-/// `key`, returning the (scheme, signature_bytes) tuple. Dispatches over
-/// every supported key type - RSA-PSS (`rsa_pss_rsae_sha256` for an
-/// `rsaEncryption` leaf, `rsa_pss_pss_*` for an `id-RSASSA-PSS` one), ECDSA
-/// (NIST and Brainpool curves), Ed25519, Ed448, ML-DSA-44/65/87. A key with
-/// no IANA scheme (ECDSA on secp256k1 / SM2) is
-/// [`Error::UnsupportedKeyType`].
+/// Signs `content` for a TLS 1.3 `CertificateVerify` using `key`, returning
+/// the (scheme, signature_bytes) tuple. Dispatches over every supported key
+/// type - RSA-PSS (`rsa_pss_rsae_sha256` for an `rsaEncryption` leaf,
+/// `rsa_pss_pss_*` for an `id-RSASSA-PSS` one), ECDSA on the NIST curves,
+/// Ed25519. A key with no IANA scheme is [`Error::UnsupportedKeyType`].
 pub(crate) fn sign_certificate_verify<R: RngCore>(
     key: &ServerKey,
     content: &[u8],
@@ -313,9 +306,6 @@ pub(crate) fn sign_certificate_verify<R: RngCore>(
             sig.to_der(curve)
         }
         ServerKey::Ed25519(k) => k.sign(content).to_bytes().to_vec(),
-        // ML-DSA: raw FIPS 204 signature bytes; no DER wrapping. Hedged
-        // with the supplied RNG.
-
         // External keys never reach the in-process sign path: the engine
         // suspends the handshake and the caller supplies the signature. This
         // arm is defensive only.
@@ -324,7 +314,7 @@ pub(crate) fn sign_certificate_verify<R: RngCore>(
     Ok((scheme, signature))
 }
 
-/// The `supported_signature_algorithms` a (D)TLS 1.2 server lists in its
+/// The `supported_signature_algorithms` a TLS 1.2 server lists in its
 /// `CertificateRequest` (RFC 5246 §7.4.4): every TLS scheme of every
 /// registry algorithm `policy` permits, in registry order, keeping only the
 /// schemes TLS 1.2 defines ([`is_tls12_signature_scheme`]): the RFC 8734
@@ -356,7 +346,7 @@ pub(crate) fn tls12_certificate_request_schemes(policy: &SignaturePolicy) -> Vec
 /// Signs `content` with a client identity's in-process `key` under `scheme`,
 /// for the client `CertificateVerify` of every engine: the context-bound
 /// transcript hash of (D)TLS 1.3 (RFC 8446 §4.4.3), the raw handshake
-/// messages of (D)TLS 1.2 (RFC 5246 §7.4.8) - each primitive hashes its
+/// messages of TLS 1.2 (RFC 5246 §7.4.8) - each primitive hashes its
 /// input itself.
 ///
 /// The caller selects a scheme allowed by the CertificateRequest and
@@ -428,7 +418,7 @@ pub(crate) fn verify_signature(
     )
 }
 
-/// Whether `scheme` is defined as a (D)TLS 1.2 handshake signature, i.e. may
+/// Whether `scheme` is defined as a TLS 1.2 handshake signature, i.e. may
 /// appear in a `ServerKeyExchange` or a `CertificateVerify` of that version:
 ///
 /// * the RFC 5246 §7.4.1.4.1 `SignatureAndHashAlgorithm` pairs over RSA
@@ -454,7 +444,7 @@ pub(crate) fn is_tls12_signature_scheme(scheme: SignatureScheme) -> bool {
     }
 }
 
-/// The registry entry a (D)TLS 1.2 handshake signature under `scheme` is
+/// The registry entry a TLS 1.2 handshake signature under `scheme` is
 /// verified with, or `None` for a scheme that version does not define or the
 /// registry cannot verify.
 ///
@@ -465,9 +455,9 @@ pub(crate) fn is_tls12_signature_scheme(scheme: SignatureScheme) -> bool {
 /// meanings (RFC 8446 §4.2.3, which also says a TLS 1.3 implementation
 /// negotiating 1.2 "MUST behave in accordance with the requirements of
 /// [RFC5246]"), so the ECDSA schemes go to the OID-keyed any-curve entries.
-/// The EdDSA schemes mean the same thing in both versions - PureEdDSA over
-/// the signed bytes, Ed448 with the empty context (RFC 8422 §5.10) - and so
-/// do the RSA ones.
+/// The EdDSA scheme means the same thing in both versions - PureEdDSA over
+/// the signed bytes (RFC 8422 §5.10) - and so do the RSA ones; `ed448` has
+/// no registry entry here, so it verifies nothing.
 fn tls12_registry_entry(scheme: SignatureScheme) -> Option<&'static dyn SignatureAlgorithm> {
     if !is_tls12_signature_scheme(scheme) {
         return None;
@@ -484,7 +474,7 @@ fn tls12_registry_entry(scheme: SignatureScheme) -> Option<&'static dyn Signatur
     }
 }
 
-/// [`verify_signature`] under (D)TLS 1.2 rules: `scheme` must be one that
+/// [`verify_signature`] under TLS 1.2 rules: `scheme` must be one that
 /// version defines ([`is_tls12_signature_scheme`]; anything else -
 /// Brainpool-TLS-1.3, ML-DSA, unknown - is [`Error::PeerMisbehaved`], i.e.
 /// `illegal_parameter`), the ECDSA schemes are hash/signature pairs valid
@@ -518,7 +508,7 @@ pub(crate) fn verify_signature_tls12(
     )
 }
 
-/// Whether a leaf key of this type can authenticate a (D)TLS 1.2
+/// Whether a leaf key of this type can authenticate a TLS 1.2
 /// `ECDHE_ECDSA` cipher suite: RFC 8422 §2.2 / §5.3 - "the certificate MUST
 /// contain an ECDSA- or EdDSA-capable public key".
 pub(crate) fn key_fits_ecdhe_ecdsa(key: &AnyPublicKey) -> bool {
@@ -597,7 +587,7 @@ mod tests {
         let p256 = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
         let p384 = BoxedEcdsaPrivateKey::generate(CurveId::P384, &mut rng);
         let p521 = BoxedEcdsaPrivateKey::generate(CurveId::P521, &mut rng);
-        // (D)TLS 1.2: `(sha256, ecdsa)` is a hash/signature pair, valid
+        // TLS 1.2: `(sha256, ecdsa)` is a hash/signature pair, valid
         // under any curve the policy admits; TLS 1.3 pins the curve.
         {
             let msg = b"ServerKeyExchange params";
@@ -640,9 +630,7 @@ mod tests {
         }
         let ed25519 = Ed25519PrivateKey::generate(&mut rng);
 
-        // Only pushed to under `mldsa`.
-        #[allow(unused_mut)]
-        let mut cases: Vec<(ServerKey, AnyPublicKey, SignatureScheme)> = alloc::vec![
+        let cases: Vec<(ServerKey, AnyPublicKey, SignatureScheme)> = alloc::vec![
             (
                 ServerKey::Rsa(rsa.clone()),
                 AnyPublicKey::Rsa(rsa.public_key()),
@@ -1089,7 +1077,7 @@ mod tests {
         ));
     }
 
-    /// The (D)TLS 1.2 scheme set (`is_tls12_signature_scheme`): the RFC
+    /// The TLS 1.2 scheme set (`is_tls12_signature_scheme`): the RFC
     /// 5246 §7.4.1.4.1 RSA / ECDSA pairs, the RFC 8446 §4.2.3 RSA-PSS
     /// schemes, and RFC 8422 §5.1.3's `ed25519` / `ed448` - and nothing
     /// else: no RFC 8734 Brainpool (TLS 1.3 only), no ML-DSA (unspecified
@@ -1158,7 +1146,7 @@ mod tests {
         assert!(!tls12.contains(&SignatureScheme(0x0808)));
     }
 
-    /// The (D)TLS 1.2 RSA scheme choice (RFC 5246 §7.4.1.4.1, RFC 8446
+    /// The TLS 1.2 RSA scheme choice (RFC 5246 §7.4.1.4.1, RFC 8446
     /// §4.2.3): RSA-PSS when the peer offers it, else PKCS#1 v1.5 in digest
     /// order, else nothing; and a PKCS#1 v1.5 signature made for it
     /// verifies under the 1.2 verifier and the default policy (which admits
@@ -1271,9 +1259,8 @@ mod tests {
         );
     }
 
-    /// RFC 8422 §5.4 / §5.8 / §5.10 in the 1.2 verifier: `ed25519` /
-    /// `ed448` are PureEdDSA over the signed bytes (Ed448 with the empty
-    /// context), the same signature TLS 1.3 verifies; a scheme that does
+    /// RFC 8422 §5.4 / §5.8 / §5.10 in the 1.2 verifier: `ed25519` is
+    /// PureEdDSA over the signed bytes, the same signature TLS 1.3 verifies; a scheme that does
     /// not fit the key (RFC 8422 §5.9: EdDSA keys "MUST NOT be used with
     /// ECDSA", and the reverse) or that TLS 1.2 does not define (ML-DSA)
     /// is `PeerMisbehaved` (`illegal_parameter`); a signature of the wrong
@@ -1303,7 +1290,7 @@ mod tests {
         }
 
         // Scheme / key mismatches: an ECDSA code point over an EdDSA key
-        // and the reverse, ed25519 over an Ed448 key.
+        // and the reverse, and RSA-PSS over an EdDSA key.
         for (scheme, key, sig) in [
             (SignatureScheme::ECDSA_SECP256R1_SHA256, &k25519, &s25519),
             (SignatureScheme::ED25519, &kp256, &sp256),

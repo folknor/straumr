@@ -41,8 +41,8 @@ u16_id!(
         /// value standing for an empty `renegotiation_info`, never a suite.
         EMPTY_RENEGOTIATION_INFO_SCSV = 0x00FF,
 
-        // --- Legacy CBC suites (SSLv3 / TLS 1.0 / 1.1; `tls-legacy` only).
-        // Deprecated (RFC 8996); for interop with old devices. ---
+        // --- Legacy CBC suites (SSLv3 / TLS 1.0 / 1.1, deprecated by RFC
+        // 8996). Named only; no engine negotiates them. ---
         /// TLS_RSA_WITH_3DES_EDE_CBC_SHA (static RSA, 3DES-CBC, HMAC-SHA1).
         #[expect(dead_code)]
         TLS_RSA_WITH_3DES_EDE_CBC_SHA = 0x000A,
@@ -180,8 +180,8 @@ impl SignatureScheme {
     /// Whether this scheme is one of the RFC 8734 Brainpool code points,
     /// which are defined for TLS 1.3 only: RFC 8734 §2 says they "MUST NOT be
     /// used in TLS 1.2" (whose `signature_algorithms` are (hash, signature)
-    /// pairs with no Brainpool assignment), so the TLS 1.2 / DTLS 1.2 engines
-    /// refuse to sign or negotiate under them.
+    /// pairs with no Brainpool assignment), so the TLS 1.2 engines refuse to
+    /// negotiate under them.
     pub(crate) fn is_brainpool_tls13(self) -> bool {
         matches!(
             self,
@@ -281,13 +281,6 @@ u16_id!(
         SERVER_CERTIFICATE_TYPE = 0x0014,
         /// key_share.
         KEY_SHARE = 0x0033,
-        /// connection_id (RFC 9146 §3; DTLS only - RFC 9147 §9 carries it
-        /// into DTLS 1.3). Body: `opaque cid<0..2^8-1>`, the connection ID
-        /// the sender wants to RECEIVE in the peer's protected records; an
-        /// empty one means "I will send with a CID but do not need one".
-        /// Offered in the ClientHello, answered in the ServerHello.
-        #[expect(dead_code)]
-        CONNECTION_ID = 0x0036,
         /// renegotiation_info (RFC 5746). In TLS 1.2 ClientHello/ServerHello,
         /// an empty body advertises support for secure renegotiation.
         RENEGOTIATION_INFO = 0xff01,
