@@ -1,10 +1,7 @@
 //! K-PKE - the IND-CPA public-key scheme underlying ML-KEM (FIPS 203 §5).
 //!
-//! This layer is parameterized over the FIPS 203 set constants
-//! (`K`, `ETA1`, `ETA2`, `DU`, `DV`) as const generics; the macro in
-//! [`super`] instantiates one monomorphization per ML-KEM set. All keys,
-//! ciphertexts and intermediate buffers are passed as slices sized at
-//! the call site by the per-set wrapper - allocation-free.
+//! The ML-KEM-768 parameter set determines the lengths of the key and
+//! ciphertext slices and the fixed-size stack buffers.
 //!
 //! Operations are constant time in the secret key and message; the only
 //! data-dependent branching is the rejection sampling of the public matrix
@@ -18,6 +15,7 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
+use super::MlKem768;
 use super::poly::{self, N, Poly};
 use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
 use crate::zeroize::Zeroize;
@@ -26,15 +24,6 @@ use crate::zeroize::Zeroize;
 pub(crate) const POLYBYTES: usize = 384;
 /// SHAKE128 rate, the matrix-XOF squeeze block (divisible by 3).
 const XOF_BLOCK: usize = 168;
-
-/// Bytes per compressed `u` polynomial: `32·DU`.
-pub(crate) const fn du_bytes(du: usize) -> usize {
-    32 * du
-}
-/// Bytes per compressed `v` polynomial: `32·DV`.
-pub(crate) const fn dv_bytes(dv: usize) -> usize {
-    32 * dv
-}
 
 /// Rejection-samples one matrix entry from `SHAKE128(seed ‖ x ‖ y)`.
 fn gen_matrix_entry(seed: &[u8; 32], x: u8, y: u8, out: &mut Poly) {
@@ -256,18 +245,14 @@ fn basemul_acc<const K: usize>(a: &[Poly; K], b: &[Poly; K]) -> Poly {
 
 /// K-PKE.KeyGen (FIPS 203 Algorithm 13). Writes `ek_PKE` to `ek` and
 /// `dk_PKE` to `dk`; sizes must be `POLYBYTES·K + 32` and `POLYBYTES·K`.
-pub(crate) fn keygen<const K: usize, const ETA1: usize>(
-    d: &[u8; 32],
-    ek: &mut [u8],
-    dk: &mut [u8],
-) {
-    debug_assert_eq!(ek.len(), POLYBYTES * K + 32);
-    debug_assert_eq!(dk.len(), POLYBYTES * K);
+pub(crate) fn keygen(d: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
+    debug_assert_eq!(ek.len(), MlKem768::ENCAPS_KEY_BYTES);
+    debug_assert_eq!(dk.len(), MlKem768::PKE_SECRET_BYTES);
 
     // (ρ, σ) ← G(d ‖ k).
     let mut g_in = [0u8; 33];
     g_in[..32].copy_from_slice(d);
-    g_in[32] = K as u8;
+    g_in[32] = MlKem768::K as u8;
     let mut g = crate::hash::sha3_512(&g_in);
     let mut rho = [0u8; 32];
     rho.copy_from_slice(&g[..32]);
@@ -277,32 +262,32 @@ pub(crate) fn keygen<const K: usize, const ETA1: usize>(
     let mut sigma32 = [0u8; 32];
     sigma32.copy_from_slice(&g[32..]);
 
-    let a = gen_matrix::<K>(&rho, false);
+    let a = gen_matrix::<{ MlKem768::K }>(&rho, false);
 
     // s ‖ e is one run of 2K nonce-indexed PRF_η₁ streams; sampling them
     // through a single flat slice lets `fill_noise` batch across the s/e
     // boundary (e.g. one 4-way group for K = 2, one plus two scalar for K = 3).
-    let mut se = [[Poly::zero(); K]; 2];
-    fill_noise::<ETA1>(&sigma32, 0, se.as_flattened_mut());
+    let mut se = [[Poly::zero(); MlKem768::K]; 2];
+    fill_noise::<{ MlKem768::ETA1 }>(&sigma32, 0, se.as_flattened_mut());
     let [mut s, mut e] = se;
-    vec_ntt::<K>(&mut s);
-    vec_ntt::<K>(&mut e);
+    vec_ntt(&mut s);
+    vec_ntt(&mut e);
 
     // t̂ = Â ∘ ŝ + ê.
-    let mut t: [Poly; K] = [Poly::zero(); K];
-    for i in 0..K {
-        t[i] = basemul_acc::<K>(&a[i], &s);
+    let mut t = [Poly::zero(); MlKem768::K];
+    for i in 0..MlKem768::K {
+        t[i] = basemul_acc(&a[i], &s);
         t[i].to_mont();
         t[i].add(&e[i]);
         t[i].reduce();
     }
 
-    for i in 0..K {
+    for i in 0..MlKem768::K {
         ek[i * POLYBYTES..(i + 1) * POLYBYTES].copy_from_slice(&poly::to_bytes(&t[i]));
     }
-    ek[POLYBYTES * K..].copy_from_slice(&rho);
+    ek[MlKem768::PKE_SECRET_BYTES..].copy_from_slice(&rho);
 
-    for i in 0..K {
+    for i in 0..MlKem768::K {
         dk[i * POLYBYTES..(i + 1) * POLYBYTES].copy_from_slice(&poly::to_bytes(&s[i]));
     }
 
@@ -322,68 +307,61 @@ pub(crate) fn keygen<const K: usize, const ETA1: usize>(
 }
 
 /// K-PKE.Encrypt (FIPS 203 Algorithm 14). Writes the ciphertext into `ct`.
-/// Sizes: `ek.len() = POLYBYTES·K + 32`; `ct.len() = du_bytes(DU)·K + dv_bytes(DV)`.
-pub(crate) fn encrypt<
-    const K: usize,
-    const ETA1: usize,
-    const ETA2: usize,
-    const DU: usize,
-    const DV: usize,
->(
-    ek: &[u8],
-    m: &[u8; 32],
-    coins: &[u8; 32],
-    ct: &mut [u8],
-) {
-    debug_assert_eq!(ek.len(), POLYBYTES * K + 32);
-    debug_assert_eq!(ct.len(), du_bytes(DU) * K + dv_bytes(DV));
+/// Sizes follow the ML-KEM-768 parameter set.
+pub(crate) fn encrypt(ek: &[u8], m: &[u8; 32], coins: &[u8; 32], ct: &mut [u8]) {
+    debug_assert_eq!(ek.len(), MlKem768::ENCAPS_KEY_BYTES);
+    debug_assert_eq!(ct.len(), MlKem768::CIPHERTEXT_BYTES);
 
-    let mut t: [Poly; K] = [Poly::zero(); K];
-    for i in 0..K {
+    let mut t = [Poly::zero(); MlKem768::K];
+    for i in 0..MlKem768::K {
         t[i] = poly::from_bytes(&ek[i * POLYBYTES..(i + 1) * POLYBYTES]);
     }
     let mut rho = [0u8; 32];
-    rho.copy_from_slice(&ek[POLYBYTES * K..]);
+    rho.copy_from_slice(&ek[MlKem768::PKE_SECRET_BYTES..]);
 
     let mut mu = poly::from_msg(m);
-    let at = gen_matrix::<K>(&rho, true);
+    let at = gen_matrix::<{ MlKem768::K }>(&rho, true);
 
     // r̂ uses PRF_η₁ (nonces 0..K); e₁ ‖ e₂ is one run of K+1 PRF_η₂ streams
     // (nonces K..2K+1), sampled through a flat slice so `fill_noise` can
     // batch across the e₁/e₂ boundary (a full 4-way group for K = 3).
-    let mut sp: [Poly; K] = [Poly::zero(); K];
-    fill_noise::<ETA1>(coins, 0, &mut sp);
-    let mut ep_epp = [[Poly::zero(); K]; 2];
-    fill_noise::<ETA2>(coins, K as u8, &mut ep_epp.as_flattened_mut()[..K + 1]);
+    let mut sp = [Poly::zero(); MlKem768::K];
+    fill_noise::<{ MlKem768::ETA1 }>(coins, 0, &mut sp);
+    let mut ep_epp = [[Poly::zero(); MlKem768::K]; 2];
+    fill_noise::<{ MlKem768::ETA2 }>(
+        coins,
+        MlKem768::K as u8,
+        &mut ep_epp.as_flattened_mut()[..MlKem768::K + 1],
+    );
     let mut ep = ep_epp[0];
     let mut epp = ep_epp[1][0];
 
-    vec_ntt::<K>(&mut sp);
+    vec_ntt(&mut sp);
 
     // u = NTT⁻¹(Âᵀ ∘ r̂) + e₁.
-    let mut u: [Poly; K] = [Poly::zero(); K];
-    for i in 0..K {
-        u[i] = basemul_acc::<K>(&at[i], &sp);
+    let mut u = [Poly::zero(); MlKem768::K];
+    for i in 0..MlKem768::K {
+        u[i] = basemul_acc(&at[i], &sp);
     }
-    vec_inv_ntt::<K>(&mut u);
-    for i in 0..K {
+    vec_inv_ntt(&mut u);
+    for i in 0..MlKem768::K {
         u[i].add(&ep[i]);
         u[i].reduce();
     }
 
     // v = NTT⁻¹(t̂ᵀ ∘ r̂) + e₂ + μ.
-    let mut v = basemul_acc::<K>(&t, &sp);
+    let mut v = basemul_acc(&t, &sp);
     v.inv_ntt();
     v.add(&epp);
     v.add(&mu);
     v.reduce();
 
-    let du_b = du_bytes(DU);
-    let dv_b = dv_bytes(DV);
-    for i in 0..K {
-        poly::compress::<DU>(&u[i], &mut ct[i * du_b..(i + 1) * du_b]);
+    let du_b = MlKem768::U_POLY_BYTES;
+    let dv_b = MlKem768::V_POLY_BYTES;
+    for i in 0..MlKem768::K {
+        poly::compress::<{ MlKem768::DU }>(&u[i], &mut ct[i * du_b..(i + 1) * du_b]);
     }
-    poly::compress::<DV>(&v, &mut ct[du_b * K..du_b * K + dv_b]);
+    poly::compress::<{ MlKem768::DV }>(&v, &mut ct[du_b * MlKem768::K..du_b * MlKem768::K + dv_b]);
 
     // Wipe the encryption randomness (`r̂`, `e₁`, `e₂` - with the ciphertext
     // they reveal the message) and the message polynomial `μ`; `u`/`v` are
@@ -398,31 +376,31 @@ pub(crate) fn encrypt<
 }
 
 /// K-PKE.Decrypt (FIPS 203 Algorithm 15). Returns the recovered message.
-/// Sizes: `dk.len() = POLYBYTES·K`; `ct.len() = du_bytes(DU)·K + dv_bytes(DV)`.
-pub(crate) fn decrypt<const K: usize, const DU: usize, const DV: usize>(
-    dk: &[u8],
-    ct: &[u8],
-) -> [u8; 32] {
-    debug_assert_eq!(dk.len(), POLYBYTES * K);
-    debug_assert_eq!(ct.len(), du_bytes(DU) * K + dv_bytes(DV));
+/// Sizes follow the ML-KEM-768 parameter set.
+pub(crate) fn decrypt(dk: &[u8], ct: &[u8]) -> [u8; 32] {
+    debug_assert_eq!(dk.len(), MlKem768::PKE_SECRET_BYTES);
+    debug_assert_eq!(ct.len(), MlKem768::CIPHERTEXT_BYTES);
 
-    let du_b = du_bytes(DU);
-    let dv_b = dv_bytes(DV);
+    let du_b = MlKem768::U_POLY_BYTES;
+    let dv_b = MlKem768::V_POLY_BYTES;
 
-    let mut u: [Poly; K] = [Poly::zero(); K];
-    for i in 0..K {
-        poly::decompress::<DU>(&ct[i * du_b..(i + 1) * du_b], &mut u[i]);
+    let mut u = [Poly::zero(); MlKem768::K];
+    for i in 0..MlKem768::K {
+        poly::decompress::<{ MlKem768::DU }>(&ct[i * du_b..(i + 1) * du_b], &mut u[i]);
     }
     let mut v = Poly::zero();
-    poly::decompress::<DV>(&ct[du_b * K..du_b * K + dv_b], &mut v);
+    poly::decompress::<{ MlKem768::DV }>(
+        &ct[du_b * MlKem768::K..du_b * MlKem768::K + dv_b],
+        &mut v,
+    );
 
-    let mut s: [Poly; K] = [Poly::zero(); K];
-    for i in 0..K {
+    let mut s = [Poly::zero(); MlKem768::K];
+    for i in 0..MlKem768::K {
         s[i] = poly::from_bytes(&dk[i * POLYBYTES..(i + 1) * POLYBYTES]);
     }
 
-    vec_ntt::<K>(&mut u);
-    let mut w = basemul_acc::<K>(&s, &u);
+    vec_ntt(&mut u);
+    let mut w = basemul_acc(&s, &u);
     w.inv_ntt();
 
     let mut m_poly = Poly::zero();
@@ -454,12 +432,7 @@ fn wipe_polys(v: &mut [Poly]) {
 mod tests {
     use super::*;
 
-    const K_TEST: usize = 3;
-    const ETA1_TEST: usize = 2;
-    const ETA2_TEST: usize = 2;
-    const DU_TEST: usize = 10;
-    const DV_TEST: usize = 4;
-    const POLY: usize = POLYBYTES; // alias
+    const K_TEST: usize = MlKem768::K;
 
     #[test]
     fn minimal_cancellation() {
@@ -579,11 +552,11 @@ mod tests {
         let d = [7u8; 32];
         let m = [0x42u8; 32];
         let coins = [0x11u8; 32];
-        let mut ek = [0u8; POLY * K_TEST + 32];
-        let mut dk = [0u8; POLY * K_TEST];
-        keygen::<K_TEST, ETA1_TEST>(&d, &mut ek, &mut dk);
-        let mut ct = [0u8; du_bytes(DU_TEST) * K_TEST + dv_bytes(DV_TEST)];
-        encrypt::<K_TEST, ETA1_TEST, ETA2_TEST, DU_TEST, DV_TEST>(&ek, &m, &coins, &mut ct);
-        assert_eq!(decrypt::<K_TEST, DU_TEST, DV_TEST>(&dk, &ct), m);
+        let mut ek = [0u8; MlKem768::ENCAPS_KEY_BYTES];
+        let mut dk = [0u8; MlKem768::PKE_SECRET_BYTES];
+        keygen(&d, &mut ek, &mut dk);
+        let mut ct = [0u8; MlKem768::CIPHERTEXT_BYTES];
+        encrypt(&ek, &m, &coins, &mut ct);
+        assert_eq!(decrypt(&dk, &ct), m);
     }
 }

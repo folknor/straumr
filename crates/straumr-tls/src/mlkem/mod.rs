@@ -27,6 +27,24 @@ pub(crate) mod indcpa;
 pub(crate) mod kem;
 pub(crate) mod poly;
 
+// ML-KEM-768 parameters and their derived wire sizes. Keeping the set
+// concrete allows fixed stack arrays on stable Rust.
+struct MlKem768;
+
+impl MlKem768 {
+    const K: usize = 3;
+    const ETA1: usize = 2;
+    const ETA2: usize = 2;
+    const DU: usize = 10;
+    const DV: usize = 4;
+    const PKE_SECRET_BYTES: usize = indcpa::POLYBYTES * Self::K;
+    const ENCAPS_KEY_BYTES: usize = Self::PKE_SECRET_BYTES + 32;
+    const DECAPS_KEY_BYTES: usize = Self::PKE_SECRET_BYTES + Self::ENCAPS_KEY_BYTES + 64;
+    const U_POLY_BYTES: usize = 32 * Self::DU;
+    const V_POLY_BYTES: usize = 32 * Self::DV;
+    const CIPHERTEXT_BYTES: usize = Self::U_POLY_BYTES * Self::K + Self::V_POLY_BYTES;
+}
+
 /// Returned by the per-variant `EncapsKey::from_bytes_validated` constructor
 /// when the supplied encapsulation-key bytes contain off-modulus coefficients
 /// (FIPS 203 §7.2 "Encapsulation key check" failure).
@@ -44,11 +62,11 @@ impl core::error::Error for EncapsKeyCheckError {}
 use crate::rng::RngCore;
 
 /// Size in bytes of an ML-KEM-768 encapsulation key (kept for back-compat).
-pub const ENCAPS_KEY_BYTES: usize = kem::ek_bytes(3);
+pub const ENCAPS_KEY_BYTES: usize = MlKem768::ENCAPS_KEY_BYTES;
 /// Size in bytes of an ML-KEM-768 decapsulation key (kept for back-compat).
-pub const DECAPS_KEY_BYTES: usize = kem::dk_bytes(3);
+pub const DECAPS_KEY_BYTES: usize = MlKem768::DECAPS_KEY_BYTES;
 /// Size in bytes of an ML-KEM-768 ciphertext (kept for back-compat).
-pub const CIPHERTEXT_BYTES: usize = kem::ct_bytes(3, 10, 4);
+pub const CIPHERTEXT_BYTES: usize = MlKem768::CIPHERTEXT_BYTES;
 /// Size in bytes of a shared secret (same across all ML-KEM sets).
 pub const SHARED_SECRET_BYTES: usize = 32;
 
@@ -119,9 +137,9 @@ impl MlKem768DecapsKey {
     pub fn from_seeds(d: &[u8; 32], z: &[u8; 32]) -> (MlKem768DecapsKey, MlKem768EncapsKey) {
         let mut ek = [0u8; ENCAPS_KEY_BYTES];
         let mut dk = [0u8; DECAPS_KEY_BYTES];
-        kem::keygen::<3, 2>(d, z, &mut ek, &mut dk);
+        kem::keygen(d, z, &mut ek, &mut dk);
         // keygen just wrote H(ek) into dk, right after ek.
-        let pke_dk = 384 * 3;
+        let pke_dk = MlKem768::PKE_SECRET_BYTES;
         let mut hek = [0u8; 32];
         hek.copy_from_slice(&dk[pke_dk + ENCAPS_KEY_BYTES..pke_dk + ENCAPS_KEY_BYTES + 32]);
         (MlKem768DecapsKey(dk), MlKem768EncapsKey(ek, hek))
@@ -129,7 +147,7 @@ impl MlKem768DecapsKey {
 
     /// The matching encapsulation key.
     pub fn encapsulation_key(&self) -> MlKem768EncapsKey {
-        let pke_dk = 384 * 3;
+        let pke_dk = MlKem768::PKE_SECRET_BYTES;
         let mut ek = [0u8; ENCAPS_KEY_BYTES];
         ek.copy_from_slice(&self.0[pke_dk..pke_dk + ENCAPS_KEY_BYTES]);
         // Hashed afresh rather than copied from dk: an expanded dk
@@ -142,7 +160,7 @@ impl MlKem768DecapsKey {
     /// rejection), not an error - the difference is unobservable to
     /// the sender.
     pub fn decapsulate(&self, ct: &MlKem768Ciphertext) -> [u8; SHARED_SECRET_BYTES] {
-        kem::decaps::<3, 2, 2, 10, 4>(&self.0, &ct.0)
+        kem::decaps(&self.0, &ct.0)
     }
 
     /// Restores a decapsulation key from its byte encoding.
@@ -170,7 +188,7 @@ impl MlKem768DecapsKey {
         bytes: [u8; DECAPS_KEY_BYTES],
     ) -> Result<Self, crate::mlkem::EncapsKeyCheckError> {
         use crate::hash::Digest;
-        let pke_dk = 384 * 3;
+        let pke_dk = MlKem768::PKE_SECRET_BYTES;
         let ek_start = pke_dk;
         let ek_end = ek_start + ENCAPS_KEY_BYTES;
         // H(ek) is the 32-byte SHA3-256 hash placed right after
@@ -254,7 +272,7 @@ impl MlKem768EncapsKey {
         m: &[u8; 32],
     ) -> (MlKem768Ciphertext, [u8; SHARED_SECRET_BYTES]) {
         let mut ct = [0u8; CIPHERTEXT_BYTES];
-        let ss = kem::encaps::<3, 2, 2, 10, 4>(&self.0, &self.1, m, &mut ct);
+        let ss = kem::encaps(&self.0, &self.1, m, &mut ct);
         (MlKem768Ciphertext(ct), ss)
     }
 
@@ -288,8 +306,7 @@ impl MlKem768EncapsKey {
     }
 
     fn check_modulus(bytes: &[u8]) -> Result<(), EncapsKeyCheckError> {
-        const POLY_BYTES: usize = 384;
-        for chunk in bytes[..POLY_BYTES * 3].chunks_exact(POLY_BYTES) {
+        for chunk in bytes[..MlKem768::PKE_SECRET_BYTES].chunks_exact(indcpa::POLYBYTES) {
             if !crate::mlkem::poly::is_canonical(chunk) {
                 return Err(crate::mlkem::EncapsKeyCheckError);
             }
@@ -553,7 +570,7 @@ mod tests {
 
         let (dk, _) = MlKem768DecapsKey::generate(&mut rng);
         let mut bad = dk.to_bytes();
-        let pke_dk = 384 * 3;
+        let pke_dk = MlKem768::PKE_SECRET_BYTES;
         // Force the first 12-bit coefficient of the embedded ek to
         // 0xFFF = 4095 ≥ q = 3329, then fix up the stored H(ek) so
         // the §7.3 hash check alone would pass.
