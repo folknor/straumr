@@ -114,25 +114,13 @@ impl<D: Digest> HmacDrbg<D> {
         // pieces reach here (entropy, nonce, personalization). With empty
         // provided input - every `generate` without additional input - the
         // message is `V ‖ sep`, one block, so this is the short path too.
-        debug_assert!(provided.len() <= 3);
         let sep = [sep];
         let mut parts: [&[u8]; 5] = [&[]; 5];
         parts[0] = self.v.as_ref();
         parts[1] = &sep;
-        let n = provided.len().min(3);
-        parts[2..2 + n].copy_from_slice(&provided[..n]);
-        let mut k = if provided.len() <= 3 {
-            self.keyed.mac_parts(&parts[..2 + n])
-        } else {
-            let mut mac = self.keyed.clone();
-            for p in &parts[..2] {
-                mac.update(p);
-            }
-            for p in provided {
-                mac.update(p);
-            }
-            mac.finalize()
-        };
+        let end = 2 + provided.len();
+        parts[2..end].copy_from_slice(provided);
+        let mut k = self.keyed.mac_parts(&parts[..end]);
         self.keyed = Hmac::new(k.as_ref());
         crate::zeroize::Zeroize::zeroize(k.as_mut());
         self.v = self.mac_v();
@@ -148,17 +136,14 @@ impl<D: Digest> HmacDrbg<D> {
         }
     }
 
-    #[cfg(test)]
     /// Reseeds with fresh `entropy` and optional `additional` input.
     ///
+    /// For production use, supply enough fresh entropy to meet the intended
+    /// security strength, typically by drawing from [`OsRng`][super::OsRng].
+    /// The caller is responsible for the quality and amount of entropy.
+    ///
     /// # Panics
-    /// Panics if `entropy` is empty, matching [`new`](Self::new): SP 800-90A
-    /// §9.2 requires a reseed to take fresh entropy input, and an empty one
-    /// silently turns the reseed into a no-op that also resets the reseed
-    /// counter - so a caller that believes it re-seeded (e.g. after `fork(2)`)
-    /// keeps drawing the parent's stream while the `2^48` guard is pushed back
-    /// out of reach. Pass at least the generator's security strength in bytes;
-    /// `additional` input alone is not entropy.
+    /// Panics if `entropy` is empty, matching [`new`](Self::new).
     pub fn reseed(&mut self, entropy: &[u8], additional: &[u8]) {
         assert!(
             !entropy.is_empty(),
@@ -429,9 +414,7 @@ mod tests {
         let _ = HmacDrbg::<Sha256>::new(b"", b"nonce", b"pers");
     }
 
-    /// ...and at reseed, where an empty input used to be accepted: it left the
-    /// state on the old (possibly forked / exhausted) stream while resetting
-    /// the reseed counter, so the caller believed it had re-seeded.
+    /// Additional input cannot replace the required reseed entropy.
     #[test]
     #[should_panic(expected = "non-empty entropy")]
     fn empty_reseed_entropy_rejected() {
