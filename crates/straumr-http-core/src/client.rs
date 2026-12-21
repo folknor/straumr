@@ -1,20 +1,69 @@
 //! The client side of an HTTP/1.1 connection, without I/O.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
     body::{Decoder, Encoder, Step, push_framing},
     buffer::Buffer,
     error::HttpError,
-    head::{HeadKind, HeadScanner, Headers, Scan, drop_forbidden_trailers},
+    head::{
+        Field, HeadKind, HeadScanner, Headers, Scan, drop_forbidden_trailers, protocol_matches,
+    },
     limits::{Limits, MAX_PIPELINE_DEPTH},
     message::{OutBody, check_trailers, push_last_chunk_with_trailers},
     method::Method,
     request::Request,
-    response::{Asked, ResponseHead, ResponseInfo, interpret_response, switches_to_offered},
-    scan::find_byte,
+    response::{Asked, ResponseHead, ResponseInfo, interpret_response},
+    scan::{find_byte, list_elements},
     server::Progress,
 };
+
+/// The validated protocols offered by the outstanding request.
+#[derive(Debug, Default)]
+struct UpgradeOffer(Vec<Box<[u8]>>);
+
+impl UpgradeOffer {
+    fn set_from(&mut self, request: &Request) {
+        self.0.clear();
+        if request.upgrade {
+            // Only Request::upgrade can add these fields, and it validates each token.
+            self.0.extend(request.upgrade_offers().map(Box::from));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether a `101` switches only to protocols the request offered: the
+    /// response's `Upgrade` fields name at least one protocol, and every one of
+    /// them matches a protocol in the request offer.
+    /// Names compare ASCII case-insensitively; a bare name matches a versioned
+    /// one either way (`websocket` and `websocket/13`).
+    fn switches_to_offered(&self, head: &[u8], fields: &[Field]) -> bool {
+        let mut named = false;
+        for field in fields {
+            if !field.name.get(head).eq_ignore_ascii_case(b"upgrade") {
+                continue;
+            }
+            for chosen in list_elements(field.value.get(head)) {
+                named = true;
+                let offered = self
+                    .0
+                    .iter()
+                    .any(|o| protocol_matches(chosen, o) || protocol_matches(o, chosen));
+                if !offered {
+                    return false;
+                }
+            }
+        }
+        named
+    }
+}
 
 /// The error for sending a body the server declined (a final status in
 /// answer to `Expect: 100-continue`).
@@ -313,10 +362,7 @@ pub struct ClientConn {
     decoder: Decoder,
     info: ResponseInfo,
     asked: Asked,
-    upgrade_asked: bool,
-    /// The protocols the outstanding upgrade request offered, comma
-    /// separated; a `101` may switch only to these.
-    upgrade_offer: Vec<u8>,
+    upgrade_offer: UpgradeOffer,
     state: State,
     req: ReqWrite,
     keep_alive: bool,
@@ -478,8 +524,7 @@ impl ClientConn {
                 head: false,
                 connect: false,
             },
-            upgrade_asked: false,
-            upgrade_offer: Vec::new(),
+            upgrade_offer: UpgradeOffer::default(),
             state: State::Idle,
             req: ReqWrite::Sent,
             keep_alive: true,
@@ -655,16 +700,7 @@ impl ClientConn {
             head: method == Method::Head,
             connect: method == Method::Connect,
         };
-        self.upgrade_asked = request.upgrade;
-        if request.upgrade {
-            self.upgrade_offer.clear();
-            for offer in request.upgrade_offers() {
-                if !self.upgrade_offer.is_empty() {
-                    self.upgrade_offer.push(b',');
-                }
-                self.upgrade_offer.extend_from_slice(offer);
-            }
-        }
+        self.upgrade_offer.set_from(request);
         self.keep_alive = !request.close;
         self.idempotent = method.is_idempotent();
         self.req_chunked = matches!(request.body, OutBody::Chunked);
@@ -728,7 +764,7 @@ impl ClientConn {
         self.queued -= 1;
         self.asked = next.asked;
         self.keep_alive = !next.close;
-        self.upgrade_asked = false;
+        self.upgrade_offer.clear();
         self.idempotent = true;
         self.req_chunked = false;
         self.waiting_continue = false;
@@ -811,7 +847,7 @@ impl ClientConn {
                     && self.idempotent
                     && self.req == ReqWrite::Sent
                     && !self.closing()
-                    && !self.upgrade_asked
+                    && self.upgrade_offer.is_empty()
                     && !self.asked.connect
                     && !self.waiting_continue
                     && !self.body_refused
@@ -844,7 +880,7 @@ impl ClientConn {
         self.decoder = Decoder::new();
         self.info = ResponseInfo::EMPTY;
         self.asked = NO_QUEUED.asked;
-        self.upgrade_asked = false;
+        self.upgrade_offer.clear();
         self.state = State::Idle;
         self.req = ReqWrite::Sent;
         self.keep_alive = true;
@@ -1107,13 +1143,10 @@ impl ClientConn {
             let switched = if status == 101 {
                 // RFC 9110 section 7.8: a 101 names the protocols it switches
                 // to, and only to ones the request offered.
-                let offered = self.upgrade_asked
-                    && info.upgrade_field
-                    && switches_to_offered(
-                        self.buf.from(start),
-                        &self.scanner.fields,
-                        &self.upgrade_offer,
-                    );
+                let offered = info.upgrade_field
+                    && self
+                        .upgrade_offer
+                        .switches_to_offered(self.buf.from(start), &self.scanner.fields);
                 if !offered {
                     return Err(self.fail(HttpError::UnexpectedUpgrade));
                 }

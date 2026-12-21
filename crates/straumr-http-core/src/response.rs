@@ -9,36 +9,14 @@ use crate::{
     head::{
         BodyFraming, Field, FieldScanPolicy, FieldSpan, HeadKind, HeaderValues, Headers, LineScan,
         ListElements, Scan, SliceSink, Span, Version, find_header, header_values, list_values,
-        parse_version, protocol_matches, scan_fields, transfer_framing,
+        parse_version, scan_fields, transfer_framing,
     },
     limits::Limits,
     method::Method,
     raw::{Parsed, RawHead, head_len},
-    scan::{is_reason, list_elements},
+    scan::is_reason,
 };
 
-/// Whether a `101` switches only to protocols the request offered: the
-/// response's `Upgrade` fields name at least one protocol, and every one of
-/// them matches an element of `offer` (the request's `Upgrade` value).
-/// Names compare ASCII case-insensitively; a bare name matches a versioned
-/// one either way (`websocket` and `websocket/13`).
-pub(crate) fn switches_to_offered(head: &[u8], fields: &[Field], offer: &[u8]) -> bool {
-    let mut named = false;
-    for field in fields {
-        if !field.name.get(head).eq_ignore_ascii_case(b"upgrade") {
-            continue;
-        }
-        for chosen in list_elements(field.value.get(head)) {
-            named = true;
-            let offered = list_elements(offer)
-                .any(|o| protocol_matches(chosen, o) || protocol_matches(o, chosen));
-            if !offered {
-                return false;
-            }
-        }
-    }
-    named
-}
 /// Everything learned from a response head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResponseInfo {
