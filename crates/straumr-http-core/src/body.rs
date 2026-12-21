@@ -376,7 +376,9 @@ pub(crate) enum Encoder {
     Chunked,
     /// HTTP/1.0 peer and unknown length: raw bytes, end by closing.
     CloseDelimited,
-    /// The body is not sent (HEAD, or a bodiless status): bytes are dropped.
+    /// A client request with no body to send: bytes are dropped. (A server
+    /// answer without content never streams: it completes at its head.)
+    #[cfg(feature = "client")]
     Discard,
 }
 
@@ -405,6 +407,7 @@ impl Encoder {
                 }
             }
             Self::CloseDelimited => out.put(data),
+            #[cfg(feature = "client")]
             Self::Discard => {}
         }
         Ok(())

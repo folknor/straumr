@@ -64,12 +64,21 @@ proptest! {
         let plan = split.respond_head_only(&r, &mut got);
 
         match (full, plan) {
-            (Ok(()), Ok(plan)) => {
+            (Ok(full), Ok(plan)) => {
+                let head = request == 1;
                 match plan {
                     BodyPlan::Raw => got.extend_from_slice(r.body_bytes().expect("full body")),
-                    BodyPlan::None => prop_assert!(kind <= 1, "None for a streamed body"),
-                    BodyPlan::Stream => prop_assert!(kind >= 2, "Stream for a full body"),
+                    BodyPlan::None => {
+                        prop_assert!(kind <= 1 || head, "None for a streamed GET body");
+                    }
+                    BodyPlan::Stream => {
+                        prop_assert!(kind >= 2 && !head, "Stream for a full or HEAD body");
+                    }
                 }
+                // The buffered call has already written a full body, so
+                // only a stream is left for its caller.
+                let left = if plan == BodyPlan::Raw { BodyPlan::None } else { plan };
+                prop_assert_eq!(full, left);
                 prop_assert_eq!(&got, &expected);
                 if plan != BodyPlan::Stream {
                     prop_assert_eq!(after(&mut split), after(&mut whole));
@@ -103,6 +112,19 @@ fn test_head_only_plans() {
         Ok(BodyPlan::None)
     );
     assert!(out.ends_with(b"content-length: 10000\r\n\r\n"));
+
+    // HEAD with a streamed body: framing announced, nothing to produce.
+    for r in [
+        Response::new(200).chunked(),
+        Response::new(200).content_length(7),
+    ] {
+        let mut conn = ready(REQUESTS[1]);
+        assert_eq!(
+            conn.respond_head_only(&r, &mut Vec::new()),
+            Ok(BodyPlan::None)
+        );
+        assert!(!conn.response_carries_content(200));
+    }
 
     // Empty body, 204, and a streamed body.
     for (r, plan) in [

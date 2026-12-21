@@ -13,7 +13,7 @@ mod common;
 
 use common::{Ev, drive_client, drive_server, server_error};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, HttpError, Limits, Progress, Request, Response,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpError, Limits, Progress, Request, Response,
     ServerConn, ServerEvent,
 };
 
@@ -829,7 +829,7 @@ fn test_client_refuses_to_offer_h2c() {
 /// the connection in HTTP, able to send a normal response.
 #[test]
 fn test_switching_protocols_must_name_an_offered_protocol() {
-    fn answer(offer: &str, protocol: &str) -> (Result<(), HttpError>, ServerConn) {
+    fn answer(offer: &str, protocol: &str) -> (Result<BodyPlan, HttpError>, ServerConn) {
         let mut conn = ServerConn::new();
         let input =
             format!("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: {offer}\r\n\r\n");

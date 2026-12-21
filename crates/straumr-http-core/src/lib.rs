@@ -17,7 +17,9 @@
 //! loop {
 //!     match conn.poll()? {
 //!         ServerEvent::Request(head) => assert_eq!(head.path(), "/hello"),
-//!         ServerEvent::RequestEnd => conn.respond(&Response::text(200, "hi"), &mut out)?,
+//!         ServerEvent::RequestEnd => {
+//!             conn.respond(&Response::text(200, "hi"), &mut out)?;
+//!         }
 //!         ServerEvent::NeedInput => break,
 //!         other => panic!("{other:?}"),
 //!     }

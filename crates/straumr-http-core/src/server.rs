@@ -200,7 +200,9 @@ pub enum Progress {
 /// loop {
 ///     match conn.poll().unwrap() {
 ///         ServerEvent::Request(req) => paths.push(req.path().to_string()),
-///         ServerEvent::RequestEnd => conn.respond(&Response::text(200, "ok"), &mut out).unwrap(),
+///         ServerEvent::RequestEnd => {
+///             conn.respond(&Response::text(200, "ok"), &mut out).unwrap();
+///         }
 ///         ServerEvent::NeedInput => break,
 ///         other => panic!("{other:?}"),
 ///     }
@@ -678,9 +680,14 @@ impl ServerConn {
 
     /// Writes `response` for the current request into `out`.
     ///
-    /// With a full body the response is complete. With a streamed body
-    /// ([`Response::chunked`], [`Response::content_length`]) follow with
-    /// [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
+    /// The returned [`BodyPlan`] says what is left: [`BodyPlan::None`] when
+    /// `out` holds the whole response (a full body, or any answer without
+    /// content: `HEAD`, 1xx, 204, 304, an upgrade), and [`BodyPlan::Stream`]
+    /// for a streamed body ([`Response::chunked`],
+    /// [`Response::content_length`]) that still has content to send: follow
+    /// with [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
+    /// For `HEAD` a streamed body's framing fields are written but the plan
+    /// is `None`, and body calls are refused.
     /// Started before the request body was read, either kind is the last
     /// thing on the connection: to use the body, read it first.
     /// After a parse error, one response may still be sent; it is marked
@@ -713,7 +720,11 @@ impl ServerConn {
     /// assert!(out.windows(17).any(|w| w == b"content-length: 5"));
     /// assert!(out.ends_with(b"\r\n\r\n"));
     /// ```
-    pub fn respond(&mut self, response: &Response, out: &mut Vec<u8>) -> Result<(), HttpError> {
+    pub fn respond(
+        &mut self,
+        response: &Response,
+        out: &mut Vec<u8>,
+    ) -> Result<BodyPlan, HttpError> {
         self.respond_dated(response, None, out)
     }
 
@@ -746,7 +757,7 @@ impl ServerConn {
         response: &Response,
         date: &HttpDate,
         out: &mut Vec<u8>,
-    ) -> Result<(), HttpError> {
+    ) -> Result<BodyPlan, HttpError> {
         self.respond_dated(response, Some(date.as_bytes()), out)
     }
 
@@ -758,8 +769,9 @@ impl ServerConn {
     ///
     /// - [`BodyPlan::Raw`]: send the body bytes, exactly as they are, right
     ///   after the head; the response already counts as sent.
-    /// - [`BodyPlan::None`]: nothing (an empty body, `HEAD`, 204, 304, a
-    ///   tunnel).
+    /// - [`BodyPlan::None`]: nothing (an empty body, `HEAD` whatever body
+    ///   the response declares, 1xx, 204, 304, a tunnel); the response is
+    ///   complete.
     /// - [`BodyPlan::Stream`]: a streamed response; continue with
     ///   [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
     ///
@@ -926,8 +938,9 @@ impl ServerConn {
             }
     }
 
-    /// The number of responses completed on this connection (full-body
-    /// responses when written, streamed ones at `end_body`), so a driver can
+    /// The number of responses completed on this connection (when the head
+    /// is written, unless its plan is [`BodyPlan::Stream`], and then at
+    /// `end_body`), so a driver can
     /// cap requests per connection.
     ///
     /// # Examples
@@ -1148,14 +1161,51 @@ impl ServerConn {
         response: &Response,
         date: Option<&[u8]>,
         out: &mut O,
-    ) -> Result<(), HttpError> {
+    ) -> Result<BodyPlan, HttpError> {
         let plan = self.start_response(response, date, out)?;
-        if plan == BodyPlan::Raw
-            && let OutBody::Full(body) = &response.body
-        {
-            out.put(body);
+        if plan == BodyPlan::Raw {
+            if let OutBody::Full(body) = &response.body {
+                out.put(body);
+            }
+            // The body is in `out`: nothing is left for the caller.
+            return Ok(BodyPlan::None);
         }
-        Ok(())
+        Ok(plan)
+    }
+
+    /// Whether an answer with `status` to the current request carries
+    /// content after its head: false for `HEAD` (including a request whose
+    /// head failed but whose request line says `HEAD`), 1xx, 204, 304, and
+    /// a 2xx to `CONNECT`. The same rule
+    /// [`respond_head_only`](Self::respond_head_only) applies when it picks
+    /// its [`BodyPlan`]; drivers ask it before the head is written, for
+    /// example to check that a declared empty body really is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{ServerConn, ServerEvent};
+    ///
+    /// let mut conn = ServerConn::new();
+    /// let _ = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
+    /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
+    /// assert!(!conn.response_carries_content(200));
+    /// ```
+    #[must_use]
+    pub fn response_carries_content(&self, status: u16) -> bool {
+        crate::status_allows_body(status, self.answer_method())
+    }
+
+    /// The method a response answers: the request's, or for a failed head
+    /// `HEAD` when its request line says so and `GET` otherwise.
+    fn answer_method(&self) -> Method {
+        if self.state != ReqState::Failed {
+            self.info.method
+        } else if self.request_line_is_head() {
+            Method::Head
+        } else {
+            Method::Get
+        }
     }
 
     /// Validates and writes a response head, and moves the connection to
@@ -1195,17 +1245,14 @@ impl ServerConn {
                 "an upgrade protocol needs status 101",
             ));
         }
-        let (method, version) = if failed {
-            // An answer to `HEAD` carries no content (RFC 9110 section
-            // 9.3.2); anything else, or no request line yet, is a `GET`.
-            let method = if self.request_line_is_head() {
-                Method::Head
-            } else {
-                Method::Get
-            };
-            (method, Version::Http11)
+        // An answer to `HEAD` carries no content (RFC 9110 section 9.3.2);
+        // after a failed head, anything else, or no request line yet, is a
+        // `GET`.
+        let method = self.answer_method();
+        let version = if failed {
+            Version::Http11
         } else {
-            (self.info.method, self.info.version)
+            self.info.version
         };
         let bodiless = (100..200).contains(&status) || status == 204 || status == 304;
         let tunnel = is_tunnel(method, status);
@@ -1233,9 +1280,9 @@ impl ServerConn {
             || !self.keep_alive
             || !self.allow_keep_alive
             || !self.body_read();
-        let head_only = method == Method::Head || bodiless || tunnel;
+        let head_only = !crate::status_allows_body(status, method);
         self.resp_chunked = body == OutgoingBody::Chunked;
-        let (mut encoder, declared) = match body {
+        let (encoder, declared) = match body {
             OutgoingBody::Empty => (Encoder::Length { remaining: 0 }, Some(0)),
             OutgoingBody::Full(n) | OutgoingBody::Length(n) => {
                 (Encoder::Length { remaining: n }, Some(n))
@@ -1266,24 +1313,24 @@ impl ServerConn {
         spec.write_fields(out);
         out.put(b"\r\n");
 
-        if head_only {
-            encoder = Encoder::Discard;
-        }
         self.keep_alive = !close;
+        // The engine alone decides whether content follows the head. An
+        // answer without content (HEAD, 1xx, 204, 304, a tunnel) keeps the
+        // framing fields it declared and is complete here, so no driver runs
+        // a body producer for it, and body calls after it are refused like
+        // after any finished response.
         let plan = match body {
-            OutgoingBody::Empty | OutgoingBody::Full(_) => {
-                self.resp = RespState::Sent;
-                self.requests_served += 1;
-                match body {
-                    OutgoingBody::Full(n) if n > 0 && !head_only => BodyPlan::Raw,
-                    _ => BodyPlan::None,
-                }
-            }
-            OutgoingBody::Length(_) | OutgoingBody::Chunked => {
-                self.resp = RespState::Streaming(encoder);
-                BodyPlan::Stream
-            }
+            _ if head_only => BodyPlan::None,
+            OutgoingBody::Empty | OutgoingBody::Full(0) => BodyPlan::None,
+            OutgoingBody::Full(_) => BodyPlan::Raw,
+            OutgoingBody::Length(_) | OutgoingBody::Chunked => BodyPlan::Stream,
         };
+        if plan == BodyPlan::Stream {
+            self.resp = RespState::Streaming(encoder);
+        } else {
+            self.resp = RespState::Sent;
+            self.requests_served += 1;
+        }
         if tunnel {
             self.state = ReqState::Upgraded;
         } else if failed {
@@ -1397,8 +1444,8 @@ impl ServerConn {
         Ok(())
     }
 
-    /// Writes body bytes of a streamed response into `out`. For a `HEAD`
-    /// request the bytes are dropped.
+    /// Writes body bytes of a streamed response into `out`: only after a
+    /// [`BodyPlan::Stream`] (never for `HEAD`).
     ///
     /// # Errors
     ///
@@ -1455,8 +1502,8 @@ impl ServerConn {
     ///
     /// Trailers are optional metadata a recipient may discard (RFC 9110
     /// section 6.5), so when the body could not be chunked (an HTTP/1.0
-    /// client forced a close-delimited body) or is not sent at all (`HEAD`),
-    /// they are dropped with it and the call still succeeds: the handler
+    /// client forced a close-delimited body), they are dropped with it and
+    /// the call still succeeds: the handler
     /// does not need to know which framing the client forced.
     ///
     /// # Errors

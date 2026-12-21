@@ -173,9 +173,6 @@ impl Reply {
             return stream.shutdown(Shutdown::Write);
         };
         let date = crate::clock::date((config.wall_time)());
-        let head_only = conn
-            .request()
-            .is_some_and(|head| head.method() == crate::Method::Head);
         let mut out = Vec::new();
         let plan = match conn.respond_head_dated(&response, Some(&date), &mut out) {
             Ok(plan) => plan,
@@ -190,13 +187,11 @@ impl Reply {
             }
         };
         stream.write_all(&out)?;
-        if head_only {
-            return Ok(());
-        }
+        // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
             BodyPlan::Raw => vec![response.body_bytes().unwrap_or_default()],
             BodyPlan::Stream => self.chunks.iter().map(Vec::as_slice).collect(),
-            _ => return Ok(()),
+            BodyPlan::None => return Ok(()),
         };
         let mut remaining = self.cut_off;
         for chunk in chunks {

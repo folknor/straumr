@@ -14,8 +14,8 @@ mod common;
 
 use common::{Ev, Opts, drive_server_opts, split};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, HttpError, Limits, Request, Response, ServerConn,
-    ServerEvent,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpError, Limits, Request, Response,
+    ServerConn, ServerEvent,
 };
 
 const REPORT: Opts = Opts {
@@ -145,7 +145,9 @@ fn test_server_trailers_response_at_trailers_event_keeps_alive() {
     let mut out = Vec::new();
     loop {
         match conn.poll().unwrap() {
-            ServerEvent::Trailers(_) => conn.respond(&Response::new(204), &mut out).unwrap(),
+            ServerEvent::Trailers(_) => {
+                conn.respond(&Response::new(204), &mut out).unwrap();
+            }
             ServerEvent::RequestEnd => break,
             _ => {}
         }
@@ -383,28 +385,55 @@ fn test_trailers_on_content_length_body_are_refused() {
 }
 
 /// FR-35: trailers are dropped with the body for an HTTP/1.0 client (close
-/// delimited) and for `HEAD`, but are still validated, so the same call
-/// fails the same way whatever framing the client forced.
+/// delimited), but are still validated, so the same call fails the same way
+/// whatever framing the client forced.
 #[test]
-fn test_server_trailers_dropped_for_http10_and_head_but_validated() {
-    for request in [
-        &b"GET / HTTP/1.0\r\n\r\n"[..],
-        b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+fn test_server_trailers_dropped_for_http10_but_validated() {
+    let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.0\r\n\r\n");
+    let plan = conn
+        .respond(&Response::new(200).chunked(), &mut out)
+        .unwrap();
+    assert_eq!(plan, BodyPlan::Stream);
+    let head_len = out.len();
+    conn.send_body(b"data", &mut out).unwrap();
+    assert_eq!(
+        conn.end_body_with_trailers(&[("set-cookie", b"a=1")], &mut out),
+        Err(HttpError::TrailerNotAllowed)
+    );
+    conn.end_body_with_trailers(&[("x-sum", b"9")], &mut out)
+        .unwrap();
+    assert!(!out.windows(5).any(|w| w == b"x-sum"));
+    // Nothing chunk-shaped follows the head.
+    assert!(!out[head_len..].windows(3).any(|w| w == b"0\r\n"));
+}
+
+/// A streamed answer to `HEAD` keeps its framing field but is complete at
+/// the head: the plan is `None`, and body or trailer calls are refused like
+/// after any finished response, so no driver produces the body.
+#[test]
+fn test_server_head_streamed_answer_is_complete_at_head() {
+    for response in [
+        Response::new(200).chunked(),
+        Response::new(200).content_length(4),
     ] {
-        let (mut conn, mut out) = streaming_server(request);
-        conn.respond(&Response::new(200).chunked(), &mut out)
-            .unwrap();
-        let head_len = out.len();
-        conn.send_body(b"data", &mut out).unwrap();
-        assert_eq!(
-            conn.end_body_with_trailers(&[("set-cookie", b"a=1")], &mut out),
-            Err(HttpError::TrailerNotAllowed)
+        let (mut conn, mut out) = streaming_server(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert_eq!(conn.respond(&response, &mut out), Ok(BodyPlan::None));
+        assert!(out.ends_with(b"\r\n\r\n"));
+        assert!(
+            out.windows(17).any(|w| w == b"transfer-encoding")
+                || out.windows(17).any(|w| w == b"content-length: 4")
         );
-        conn.end_body_with_trailers(&[("x-sum", b"9")], &mut out)
-            .unwrap();
-        assert!(!out.windows(5).any(|w| w == b"x-sum"), "{request:?}");
-        // Nothing chunk-shaped follows the head.
-        assert!(!out[head_len..].windows(3).any(|w| w == b"0\r\n"));
+        assert_eq!(conn.requests_served(), 1);
+        let head_len = out.len();
+        assert!(matches!(
+            conn.send_body(b"data", &mut out),
+            Err(HttpError::InvalidState(_))
+        ));
+        assert!(matches!(
+            conn.end_body_with_trailers(&[("x-sum", b"9")], &mut out),
+            Err(HttpError::InvalidState(_))
+        ));
+        assert_eq!(out.len(), head_len);
     }
 }
 

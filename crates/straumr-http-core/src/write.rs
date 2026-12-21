@@ -126,8 +126,10 @@ pub enum OutgoingBody {
 // one is a change they have to make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BodyPlan {
-    /// The response is complete: there is no body to send (an empty body, a
-    /// `HEAD` request, a status without a body, or an upgrade).
+    /// The response is complete: there is no body left to send (an empty
+    /// body, a `HEAD` request whatever body the response declares, a status
+    /// without a body, an upgrade, or a full body the buffered `respond`
+    /// calls already wrote into the output).
     None,
     /// Write the [`OutgoingBody::Full`] bytes as they are, right after the
     /// head; the connection already counts the response as complete.
@@ -291,7 +293,8 @@ impl ServerConn {
 
     /// [`respond`](Self::respond) into any [`Output`], with an optional
     /// `date` as in [`respond_with_date`](Self::respond_with_date). A full
-    /// body is written after the head; a streamed one continues with
+    /// body is written after the head; after a [`BodyPlan::Stream`] the
+    /// body continues with
     /// [`send_body_into`](Self::send_body_into) and
     /// [`end_body_into`](Self::end_body_into).
     ///
@@ -333,7 +336,7 @@ impl ServerConn {
         response: &Response,
         date: Option<&HttpDate>,
         out: &mut O,
-    ) -> Result<(), HttpError> {
+    ) -> Result<BodyPlan, HttpError> {
         self.respond_dated(response, date.map(|d| &d.as_bytes()[..]), out)
     }
 

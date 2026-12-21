@@ -65,7 +65,7 @@ pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, Htt
 }
 
 /// Validates outgoing trailer fields without writing them. Also used for a
-/// body whose trailers are dropped (HTTP/1.0 close-delimited, `HEAD`), so a
+/// body whose trailers are dropped (HTTP/1.0 close-delimited), so a
 /// call fails the same way whatever framing the peer forced.
 pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), HttpError> {
     for &(name, value) in trailers {
@@ -308,7 +308,8 @@ impl Response {
     }
 
     /// Streams the body with chunked encoding: after
-    /// [`ServerConn::respond`](crate::ServerConn::respond), send data with
+    /// [`ServerConn::respond`](crate::ServerConn::respond) returns
+    /// [`BodyPlan::Stream`](crate::BodyPlan::Stream), send data with
     /// [`ServerConn::send_body`](crate::ServerConn::send_body) and end it
     /// with [`ServerConn::end_body`](crate::ServerConn::end_body). For an
     /// HTTP/1.0 client the connection falls back to closing the connection

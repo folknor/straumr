@@ -539,7 +539,6 @@ async fn answer(
     c: &mut ServerConn,
     cfg: Config,
     mut reply: Reply,
-    head: bool,
     old: bool,
     upgrade: bool,
     bufs: &mut Out,
@@ -559,8 +558,9 @@ async fn answer(
         response_failed(info, io::ErrorKind::InvalidInput);
         reply = crate::invalid_response().into();
     }
-    // For length zero the head itself completes the download.
-    if !head
+    // For length zero the head itself completes the download. The engine
+    // says whether content follows (not for HEAD, 204, 304 or a tunnel).
+    if c.response_carries_content(reply.response.status())
         && reply.response.outgoing_body() == crate::OutgoingBody::Length(0)
         && let Err(error) = expect_eof(w, reply.source.as_mut().unwrap(), workers, info).await
     {
@@ -589,11 +589,7 @@ async fn answer(
             }
         }
         BodyPlan::Stream => {
-            if !head
-                && !c.length_reached()
-                && w.inline()
-                && matches!(reply.source, Some(Source::Push(_)))
-            {
+            if !c.length_reached() && w.inline() && matches!(reply.source, Some(Source::Push(_))) {
                 let Some(Source::Push(producer)) = reply.source.take() else {
                     unreachable!()
                 };
@@ -612,7 +608,7 @@ async fn answer(
                 };
                 producer(&mut sink)?;
                 sink.finish()?;
-            } else if !head && !c.length_reached() {
+            } else if !c.length_reached() {
                 let buf = &mut bufs.block;
                 buf.resize(BLOCK, 0);
                 let source = reply.source.as_mut().unwrap();
@@ -721,7 +717,6 @@ pub(crate) async fn drive(
                                 app.decorate(Response::new(408).close().into()),
                                 false,
                                 false,
-                                false,
                                 &mut bufs,
                                 &info,
                                 &app.workers,
@@ -741,7 +736,6 @@ pub(crate) async fn drive(
                         app.decorate(response.into()),
                         false,
                         false,
-                        false,
                         &mut bufs,
                         &info,
                         &app.workers,
@@ -759,7 +753,6 @@ pub(crate) async fn drive(
         }
         let h = head.view();
         let old = h.version() == Version::Http10;
-        let is_head = h.method() == crate::Method::Head;
         let mut req = Request::new(head, vec![]);
         req.info = info.clone();
         #[cfg(feature = "tokio")]
@@ -785,7 +778,6 @@ pub(crate) async fn drive(
             &mut c,
             cfg,
             reply,
-            is_head,
             old,
             upgrade,
             &mut bufs,
