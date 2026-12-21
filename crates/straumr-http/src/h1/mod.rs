@@ -1,12 +1,12 @@
 //! The sans-IO HTTP/1.1 engine: straumr-http-core, with its client side.
 
 pub use straumr_http_core::{
-    BodyFraming, BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, ClientLeniency,
-    DateCache, FieldSpan, H2_PREFACE, HeadFacts, HeaderValues, Headers, HttpDate, HttpError,
-    Limits, ListElements, Method, MethodSet, OutgoingBody, Output, OwnedRequestHead, Parsed,
-    ParsedRequest, ParsedResponse, Progress, RawHead, Request, RequestHead, Response, ResponseHead,
-    ResponseHeadRef, ServerConn, ServerEvent, Span, StatusClass, TargetForm, Version, grammar,
-    is_h2_preface, is_hop_by_hop, is_tunnel, parse_request_head, parse_response_head,
+    BodyFraming, BodyPlan, BodyToken, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent,
+    ClientLeniency, DateCache, FieldSpan, H2_PREFACE, HeadFacts, HeaderValues, Headers, HttpDate,
+    HttpError, Limits, ListElements, Method, MethodSet, OutgoingBody, Output, OwnedRequestHead,
+    Parsed, ParsedRequest, ParsedResponse, Progress, RawHead, Request, RequestHead, Response,
+    ResponseHead, ResponseHeadRef, ServerConn, ServerEvent, Span, StatusClass, TargetForm, Version,
+    grammar, is_h2_preface, is_hop_by_hop, is_tunnel, parse_request_head, parse_response_head,
     reason_phrase, status, status_allows_body, status_class,
 };
 

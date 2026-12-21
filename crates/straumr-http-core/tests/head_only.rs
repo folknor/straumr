@@ -71,18 +71,25 @@ proptest! {
                     BodyPlan::None => {
                         prop_assert!(kind <= 1 || head, "None for a streamed GET body");
                     }
-                    BodyPlan::Stream => {
+                    BodyPlan::Stream(_) => {
                         prop_assert!(kind >= 2 && !head, "Stream for a full or HEAD body");
                     }
                 }
                 // The buffered call has already written a full body, so
                 // only a stream is left for its caller.
                 let left = if plan == BodyPlan::Raw { BodyPlan::None } else { plan };
-                prop_assert_eq!(full, left);
-                prop_assert_eq!(&got, &expected);
-                if plan != BodyPlan::Stream {
-                    prop_assert_eq!(after(&mut split), after(&mut whole));
+                if let BodyPlan::Stream(token) = left {
+                    let BodyPlan::Stream(other) = full else { panic!("expected stream") };
+                    prop_assert_ne!(token, other);
+                    split.send_body(token, &body, &mut got).unwrap();
+                    whole.send_body(other, &body, &mut expected).unwrap();
+                    split.end_body(token, &mut got).unwrap();
+                    whole.end_body(other, &mut expected).unwrap();
+                } else {
+                    prop_assert_eq!(full, left);
                 }
+                prop_assert_eq!(&got, &expected);
+                prop_assert_eq!(after(&mut split), after(&mut whole));
             }
             (Err(a), Err(b)) => {
                 prop_assert_eq!(a, b);
@@ -130,11 +137,14 @@ fn test_head_only_plans() {
     for (r, plan) in [
         (Response::new(200), BodyPlan::None),
         (Response::new(204), BodyPlan::None),
-        (Response::new(200).chunked(), BodyPlan::Stream),
     ] {
         let mut conn = ready(REQUESTS[0]);
         assert_eq!(conn.respond_head_only(&r, &mut Vec::new()), Ok(plan));
     }
+    assert!(matches!(
+        ready(REQUESTS[0]).respond_head_only(&Response::new(200).chunked(), &mut Vec::new()),
+        Ok(BodyPlan::Stream(_))
+    ));
 }
 
 #[test]

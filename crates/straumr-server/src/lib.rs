@@ -40,7 +40,7 @@ extern crate alloc;
 // The HTTP/1.1 message layer, grammar, and sans-IO engine are
 // straumr-http-core's, shared with the client; this crate adds the drivers.
 pub use straumr_http_core::{
-    BodyFraming, BodyPlan, ChunkStep, ChunkedDecoder, DateCache, FieldSpan, HeadFacts,
+    BodyFraming, BodyPlan, BodyToken, ChunkStep, ChunkedDecoder, DateCache, FieldSpan, HeadFacts,
     HeaderValues, Headers, HttpDate, HttpError, InvalidLimit, Limits, ListElements, Method,
     MethodSet, OutgoingBody, Output, OwnedRequestHead, Parsed, ParsedRequest, Progress, RawHead,
     RequestHead, Response, ResponseHeadRef, ServerConn, ServerEvent, Span, StatusClass, TargetForm,

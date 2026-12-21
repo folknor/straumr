@@ -21,7 +21,7 @@ mod common;
 use common::{Ev, drive_client, drive_server, split};
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyFraming, ClientConn, Limits, Request, Response, ServerConn, ServerEvent,
+    BodyFraming, BodyPlan, ClientConn, Limits, Request, Response, ServerConn, ServerEvent,
 };
 
 const RESERVED: &[&str] = &[
@@ -182,14 +182,15 @@ proptest! {
             BodyMode::Length(_) => response.content_length(body.len() as u64),
         };
         let mut wire = Vec::new();
-        server.respond(&response, &mut wire).unwrap();
+        let plan = server.respond(&response, &mut wire).unwrap();
         match &mode {
             BodyMode::Full => {}
             BodyMode::Chunked(c) | BodyMode::Length(c) => {
+                let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
                 for piece in pieces(&body, c) {
-                    server.send_body(piece, &mut wire).unwrap();
+                    server.send_body(token, piece, &mut wire).unwrap();
                 }
-                server.end_body(&mut wire).unwrap();
+                server.end_body(token, &mut wire).unwrap();
             }
         }
 
@@ -636,11 +637,11 @@ proptest! {
         let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
         let mut wire = Vec::new();
-        server.respond(&Response::new(200).chunked(), &mut wire).unwrap();
+        let BodyPlan::Stream(token) = server.respond(&Response::new(200).chunked(), &mut wire).unwrap() else { panic!("expected stream") };
         for piece in pieces(&body, &chunks) {
-            server.send_body(piece, &mut wire).unwrap();
+            server.send_body(token, piece, &mut wire).unwrap();
         }
-        server.end_body_with_trailers(&as_pairs(&trailers), &mut wire).unwrap();
+        server.end_body_with_trailers(token, &as_pairs(&trailers), &mut wire).unwrap();
         let opts = common::Opts { report_trailers: true, report_informational: false };
         let request = Request::get("/").header("host", "a");
         let events = common::drive_client_opts(&request, &split(&wire, &cuts), Limits::new(), opts);

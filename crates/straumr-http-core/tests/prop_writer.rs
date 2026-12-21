@@ -157,21 +157,22 @@ proptest! {
                 out_b.extend_from_slice(bytes);
 
         }
-        if rb == Ok(BodyPlan::Stream) {
+        if let Ok(BodyPlan::Stream(token_b)) = rb {
+            let Ok(BodyPlan::Stream(token_a)) = ra else { panic!("expected stream") };
             match &body {
                 Body::Length(bytes) => {
-                    a.send_body(bytes, &mut out_a).unwrap();
-                    b.send_body_into(bytes, &mut out_b).unwrap();
+                    a.send_body(token_a, bytes, &mut out_a).unwrap();
+                    b.send_body(token_b, bytes, &mut out_b).unwrap();
                 }
                 Body::Chunked(chunks) => {
                     for c in chunks {
-                        a.send_body(c, &mut out_a).unwrap();
-                        b.send_body_into(c, &mut out_b).unwrap();
+                        a.send_body(token_a, c, &mut out_a).unwrap();
+                        b.send_body(token_b, c, &mut out_b).unwrap();
                     }
                 }
                 _ => {}
             }
-            prop_assert_eq!(a.end_body(&mut out_a), b.end_body_into(&[], &mut out_b));
+            prop_assert_eq!(a.end_body(token_a, &mut out_a), b.end_body_with_trailers(token_b, &[], &mut out_b));
         }
         prop_assert_eq!(&out_a, &out_b);
         prop_assert_eq!(after(&mut a), after(&mut b));

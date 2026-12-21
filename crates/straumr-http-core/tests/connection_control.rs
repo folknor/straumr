@@ -8,8 +8,9 @@ mod common;
 
 use common::{Ev, drive_server};
 use straumr_http_core::{
-    ClientConn, ClientEvent, DateCache, HttpDate, HttpError, Limits, Method, OutgoingBody,
-    Progress, Request, Response, ResponseHeadRef, ServerConn, ServerEvent, status_allows_body,
+    BodyPlan, ClientConn, ClientEvent, DateCache, HttpDate, HttpError, Limits, Method,
+    OutgoingBody, Progress, Request, Response, ResponseHeadRef, ServerConn, ServerEvent,
+    status_allows_body,
 };
 
 fn at_request_end(conn: &mut ServerConn) {
@@ -47,12 +48,16 @@ fn test_server_set_keep_alive_false_mid_stream_ends_after_the_response() {
         conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     let mut out = Vec::new();
-    conn.respond(&Response::new(200).chunked(), &mut out)
-        .unwrap();
+    let BodyPlan::Stream(token) = conn
+        .respond(&Response::new(200).chunked(), &mut out)
+        .unwrap()
+    else {
+        panic!("expected stream")
+    };
     assert!(!closes(&out));
     conn.set_keep_alive(false);
-    conn.send_body(b"x", &mut out).unwrap();
-    conn.end_body(&mut out).unwrap();
+    conn.send_body(token, b"x", &mut out).unwrap();
+    conn.end_body(token, &mut out).unwrap();
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
 }
 
@@ -92,11 +97,15 @@ fn test_server_requests_served_counts_completed_responses() {
     conn.respond(&Response::new(204), &mut out).unwrap();
     assert_eq!(conn.requests_served(), 1);
     at_request_end(&mut conn);
-    conn.respond(&Response::new(200).content_length(1), &mut out)
-        .unwrap();
+    let BodyPlan::Stream(token) = conn
+        .respond(&Response::new(200).content_length(1), &mut out)
+        .unwrap()
+    else {
+        panic!("expected stream")
+    };
     assert_eq!(conn.requests_served(), 1);
-    conn.send_body(b"x", &mut out).unwrap();
-    conn.end_body(&mut out).unwrap();
+    conn.send_body(token, b"x", &mut out).unwrap();
+    conn.end_body(token, &mut out).unwrap();
     assert_eq!(conn.requests_served(), 2);
     let err = conn.poll().unwrap_err();
     assert_eq!(err, HttpError::MissingHost);
@@ -132,10 +141,14 @@ fn test_server_progress_follows_each_phase() {
         conn.poll().unwrap(),
         ServerEvent::AwaitingResponse
     ));
-    conn.respond(&Response::new(200).chunked(), &mut out)
-        .unwrap();
+    let BodyPlan::Stream(token) = conn
+        .respond(&Response::new(200).chunked(), &mut out)
+        .unwrap()
+    else {
+        panic!("expected stream")
+    };
     assert_eq!(conn.progress(), Progress::WritingBody);
-    conn.end_body(&mut out).unwrap();
+    conn.end_body(token, &mut out).unwrap();
     assert_eq!(conn.progress(), Progress::Idle);
     // Idle keep-alive time is not a request.
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));

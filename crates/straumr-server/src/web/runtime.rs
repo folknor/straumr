@@ -29,7 +29,7 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, Peer, Source, Threads, Upgraded,
+    App, Config, ContextInfo, Peer, Source, Threads, Upgrade, Upgraded,
     drive::{self, Wire},
 };
 use crate::{
@@ -148,6 +148,7 @@ struct Socket<'a, S> {
     cfg: Config,
     stop: watch::Receiver<bool>,
     idle_registration: &'a IdleRegistration,
+    can_upgrade: bool,
     idle: bool,
     head: bool,
     id: u64,
@@ -270,6 +271,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         )
         .await
     }
+    fn takes(&self, upgrade: &Upgrade) -> bool {
+        self.can_upgrade && matches!(upgrade, Upgrade::State(_))
+    }
     fn runtime(&self) -> Option<tokio::runtime::Handle> {
         Some(tokio::runtime::Handle::current())
     }
@@ -293,7 +297,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: Config,
     mut info: ContextInfo,
     idle_registration: &IdleRegistration,
-    upgrade: bool,
+    can_upgrade: bool,
     threads: &Threads,
 ) -> io::Result<Option<Upgraded<S>>> {
     info.clock = Some(cfg.clock);
@@ -303,12 +307,13 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         cfg,
         stop: info.shutdown.clone().unwrap_or(rx),
         idle_registration,
+        can_upgrade,
         idle: false,
         head: true,
         id: info.id,
         listener: info.listener,
     };
-    let result = drive::drive(&mut wire, app, cfg, info.clone(), upgrade, threads).await?;
+    let result = drive::drive(&mut wire, app, cfg, info.clone(), true, threads).await?;
     Ok(result.map(|(leftover, upgrade)| Upgraded {
         stream: wire.stream,
         leftover,

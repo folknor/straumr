@@ -61,6 +61,47 @@ async fn slow_reader_silence_and_truncation() {
     }
 }
 #[tokio::test(flavor = "current_thread")]
+async fn rejects_undeliverable_handoffs_before_switching() {
+    const SWITCH: &[u8] =
+        b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let mut app = App::default();
+    app.route("GET", "/", 0, |_| async {
+        Reply::upgrade(Response::switching_protocols("websocket"), ())
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    peer.write_all(SWITCH).await.unwrap();
+    let mut out = Vec::new();
+    timeout(Duration::from_secs(1), peer.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 500"));
+
+    // Direct callers can take state, but cannot run a blocking takeover.
+    let mut app = App::default();
+    app.route("GET", "/", 0, |_| async {
+        Reply::takeover(Response::switching_protocols("websocket"), |_| {
+            panic!("wrong driver")
+        })
+    });
+    let (s, mut peer) = tokio::io::duplex(1024);
+    peer.write_all(SWITCH).await.unwrap();
+    let up = runtime::serve_connection(s, &app, Config::default(), ContextInfo::default())
+        .await
+        .unwrap();
+    assert!(up.is_none());
+    out.clear();
+    peer.read_to_end(&mut out).await.unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 500"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn shutdown_during_upload_and_upgrade() {
     for ws in [false, true] {
         let mut app = App::default();

@@ -295,17 +295,21 @@ fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
     for &name in FORBIDDEN {
         for spelled in [name.to_string(), name.to_ascii_uppercase()] {
             let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-            conn.respond(&Response::new(200).chunked(), &mut out)
-                .unwrap();
-            conn.send_body(b"x", &mut out).unwrap();
+            let BodyPlan::Stream(token) = conn
+                .respond(&Response::new(200).chunked(), &mut out)
+                .unwrap()
+            else {
+                panic!("expected stream")
+            };
+            conn.send_body(token, b"x", &mut out).unwrap();
             let before = out.len();
             assert_eq!(
-                conn.end_body_with_trailers(&[("x-ok", b"1"), (&spelled, b"v")], &mut out),
+                conn.end_body_with_trailers(token, &[("x-ok", b"1"), (&spelled, b"v")], &mut out),
                 Err(HttpError::TrailerNotAllowed),
                 "{spelled}"
             );
             assert_eq!(out.len(), before, "{spelled}: bytes written on refusal");
-            conn.end_body_with_trailers(&[("x-ok", b"1")], &mut out)
+            conn.end_body_with_trailers(token, &[("x-ok", b"1")], &mut out)
                 .unwrap();
             assert!(out.ends_with(b"0\r\nx-ok: 1\r\n\r\n"));
         }
@@ -340,10 +344,14 @@ fn test_server_trailers_invalid_fields_are_refused() {
         ("x", b"nul\x00", HttpError::InvalidHeaderValue),
     ] {
         let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-        conn.respond(&Response::new(200).chunked(), &mut out)
-            .unwrap();
+        let BodyPlan::Stream(token) = conn
+            .respond(&Response::new(200).chunked(), &mut out)
+            .unwrap()
+        else {
+            panic!("expected stream")
+        };
         assert_eq!(
-            conn.end_body_with_trailers(&[(name, value)], &mut out),
+            conn.end_body_with_trailers(token, &[(name, value)], &mut out),
             Err(err),
             "{name:?} {value:?}"
         );
@@ -355,17 +363,21 @@ fn test_server_trailers_invalid_fields_are_refused() {
 #[test]
 fn test_trailers_on_content_length_body_are_refused() {
     let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    conn.respond(&Response::new(200).content_length(2), &mut out)
-        .unwrap();
-    conn.send_body(b"ok", &mut out).unwrap();
+    let BodyPlan::Stream(token) = conn
+        .respond(&Response::new(200).content_length(2), &mut out)
+        .unwrap()
+    else {
+        panic!("expected stream")
+    };
+    conn.send_body(token, b"ok", &mut out).unwrap();
     let before = out.clone();
     assert_eq!(
-        conn.end_body_with_trailers(&[("x", b"1")], &mut out),
+        conn.end_body_with_trailers(token, &[("x", b"1")], &mut out),
         Err(HttpError::TrailerNotAllowed)
     );
     assert_eq!(conn.requests_served(), 0);
     assert_eq!(out, before);
-    conn.end_body_with_trailers(&[], &mut out).unwrap();
+    conn.end_body_with_trailers(token, &[], &mut out).unwrap();
     assert_eq!(conn.requests_served(), 1);
 
     let mut client = ClientConn::new();
@@ -393,14 +405,16 @@ fn test_server_trailers_dropped_for_http10_but_validated() {
     let plan = conn
         .respond(&Response::new(200).chunked(), &mut out)
         .unwrap();
-    assert_eq!(plan, BodyPlan::Stream);
+    let BodyPlan::Stream(token) = plan else {
+        panic!("expected stream")
+    };
     let head_len = out.len();
-    conn.send_body(b"data", &mut out).unwrap();
+    conn.send_body(token, b"data", &mut out).unwrap();
     assert_eq!(
-        conn.end_body_with_trailers(&[("set-cookie", b"a=1")], &mut out),
+        conn.end_body_with_trailers(token, &[("set-cookie", b"a=1")], &mut out),
         Err(HttpError::TrailerNotAllowed)
     );
-    conn.end_body_with_trailers(&[("x-sum", b"9")], &mut out)
+    conn.end_body_with_trailers(token, &[("x-sum", b"9")], &mut out)
         .unwrap();
     assert!(!out.windows(5).any(|w| w == b"x-sum"));
     // Nothing chunk-shaped follows the head.
@@ -412,6 +426,13 @@ fn test_server_trailers_dropped_for_http10_but_validated() {
 /// after any finished response, so no driver produces the body.
 #[test]
 fn test_server_head_streamed_answer_is_complete_at_head() {
+    let (mut other, mut buf) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let BodyPlan::Stream(token) = other
+        .respond(&Response::new(200).chunked(), &mut buf)
+        .unwrap()
+    else {
+        panic!("expected stream")
+    };
     for response in [
         Response::new(200).chunked(),
         Response::new(200).content_length(4),
@@ -426,11 +447,11 @@ fn test_server_head_streamed_answer_is_complete_at_head() {
         assert_eq!(conn.requests_served(), 1);
         let head_len = out.len();
         assert!(matches!(
-            conn.send_body(b"data", &mut out),
+            conn.send_body(token, b"data", &mut out),
             Err(HttpError::InvalidState(_))
         ));
         assert!(matches!(
-            conn.end_body_with_trailers(&[("x-sum", b"9")], &mut out),
+            conn.end_body_with_trailers(token, &[("x-sum", b"9")], &mut out),
             Err(HttpError::InvalidState(_))
         ));
         assert_eq!(out.len(), head_len);

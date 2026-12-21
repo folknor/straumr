@@ -79,7 +79,7 @@ pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse
 pub use request::Request;
 #[cfg(feature = "client")]
 pub use response::{ParsedResponse, ResponseHead, parse_response_head};
-pub use server::{Progress, ServerConn, ServerEvent, is_tunnel};
+pub use server::{BodyToken, Progress, ServerConn, ServerEvent, is_tunnel};
 pub use status::{StatusClass, reason_phrase, status_allows_body, status_class};
 pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
 

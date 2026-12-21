@@ -190,7 +190,7 @@ impl Reply {
         // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
             BodyPlan::Raw => vec![response.body_bytes().unwrap_or_default()],
-            BodyPlan::Stream => self.chunks.iter().map(Vec::as_slice).collect(),
+            BodyPlan::Stream(_) => self.chunks.iter().map(Vec::as_slice).collect(),
             BodyPlan::None => return Ok(()),
         };
         let mut remaining = self.cut_off;
@@ -198,9 +198,10 @@ impl Reply {
             let data = &chunk[..chunk.len().min(remaining.unwrap_or(usize::MAX))];
             if !data.is_empty() {
                 thread::sleep(self.chunk_delay);
-                if plan == BodyPlan::Stream {
+                if let BodyPlan::Stream(token) = plan {
                     out.clear();
-                    conn.send_body(data, &mut out).map_err(io::Error::other)?;
+                    conn.send_body(token, data, &mut out)
+                        .map_err(io::Error::other)?;
                     stream.write_all(&out)?;
                 } else {
                     stream.write_all(data)?;
@@ -213,9 +214,11 @@ impl Reply {
                 }
             }
         }
-        if plan == BodyPlan::Stream && remaining != Some(0) {
+        if let BodyPlan::Stream(token) = plan
+            && remaining != Some(0)
+        {
             out.clear();
-            conn.end_body(&mut out).map_err(io::Error::other)?;
+            conn.end_body(token, &mut out).map_err(io::Error::other)?;
             stream.write_all(&out)?;
         }
         Ok(())

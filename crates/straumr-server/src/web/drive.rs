@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    BodyPlan, Limits, Progress, ServerConn, ServerEvent, Version,
+    BodyPlan, BodyToken, Limits, Progress, ServerConn, ServerEvent, Version,
     blocking::{Deadline, HeadErrors, Stream, adapter::Socket},
 };
 use futures_lite::future::{block_on, or};
@@ -35,7 +35,8 @@ pub struct Config {
     pub linger_timeout: Duration,
     pub linger_bytes: usize,
     pub keep_alive: bool,
-    /// Tokio source silence budget. Send heartbeats more often than this.
+    /// Per-read silence budget for Tokio response sources and asynchronous
+    /// sources on the blocking server. Send heartbeats more often than this.
     pub silence: Duration,
 }
 impl Default for Config {
@@ -125,7 +126,8 @@ pub(crate) trait Wire {
     fn inline(&self) -> bool {
         false
     }
-    /// Check the handoff kind before committing a switching response.
+    /// Whether this driver can deliver this kind of handoff. Check before
+    /// committing a switching response.
     /// The HTTP engine separately checks the request and response headers.
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::State(_))
@@ -427,6 +429,7 @@ type TaskOrBorrow<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
 struct Sink<'a, W> {
     w: &'a mut W,
     c: &'a mut ServerConn,
+    token: BodyToken,
     cfg: Config,
     buf: Vec<u8>,
     out: Vec<u8>,
@@ -443,7 +446,7 @@ impl<W: Wire> Sink<'_, W> {
         }
         self.out.clear();
         self.c
-            .send_body(&self.buf, &mut self.out)
+            .send_body(self.token, &self.buf, &mut self.out)
             .map_err(io::Error::other)?;
         block_on(
             self.w
@@ -550,26 +553,25 @@ fn response_failed(info: &ContextInfo, kind: io::ErrorKind) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn answer(
     w: &mut impl Wire,
     c: &mut ServerConn,
     cfg: Config,
     mut reply: Reply,
-    old: bool,
-    upgrade: bool,
     bufs: &mut Out,
     run: &Run<'_>,
 ) -> io::Result<Option<Upgrade>> {
     let info = run.info;
-    if old && reply.response.outgoing_body() == crate::OutgoingBody::Chunked {
+    let request = c.request();
+    if request.is_some_and(|h| h.version() == Version::Http10)
+        && reply.response.outgoing_body() == crate::OutgoingBody::Chunked
+    {
         reply = Response::new(505).close().into();
     }
-    let tunnel = c
-        .request()
-        .is_some_and(|h| straumr_http_core::is_tunnel(h.method(), reply.response.status()));
+    let tunnel =
+        request.is_some_and(|h| straumr_http_core::is_tunnel(h.method(), reply.response.status()));
     if tunnel != reply.upgrade.is_some()
-        || (tunnel && !(upgrade && reply.upgrade.as_ref().is_some_and(|u| w.takes(u))))
+        || reply.upgrade.as_ref().is_some_and(|u| !w.takes(u))
         || (reply.response.body_bytes().is_none() != reply.source.is_some())
     {
         response_failed(info, io::ErrorKind::InvalidInput);
@@ -605,7 +607,7 @@ async fn answer(
                 w.write(part, cfg.budget(cfg.write_timeout)).await?;
             }
         }
-        BodyPlan::Stream => {
+        BodyPlan::Stream(token) => {
             if !c.length_reached() && w.inline() && matches!(reply.source, Some(Source::Push(_))) {
                 let Some(Source::Push(producer)) = reply.source.take() else {
                     unreachable!()
@@ -617,6 +619,7 @@ async fn answer(
                 let mut sink = Sink {
                     w: &mut *w,
                     c: &mut *c,
+                    token,
                     cfg,
                     buf: Vec::new(),
                     out: Vec::new(),
@@ -637,7 +640,8 @@ async fn answer(
                         break;
                     }
                     out.clear();
-                    c.send_body(&buf[..n], out).map_err(io::Error::other)?;
+                    c.send_body(token, &buf[..n], out)
+                        .map_err(io::Error::other)?;
                     // Once Content-Length bytes are on the wire there is no
                     // way to signal a late source error. Hold the final block.
                     let last = c.length_reached();
@@ -651,7 +655,7 @@ async fn answer(
                 }
             }
             out.clear();
-            c.end_body(out).map_err(io::Error::other)?;
+            c.end_body(token, out).map_err(io::Error::other)?;
             if !out.is_empty() {
                 w.write(out, cfg.budget(cfg.write_timeout)).await?;
             }
@@ -665,7 +669,7 @@ pub(crate) async fn drive(
     app: &App,
     cfg: Config,
     mut info: ContextInfo,
-    upgrade: bool,
+    return_upgrade: bool,
     threads: &Threads,
 ) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
     info.clock = Some(cfg.clock);
@@ -740,8 +744,6 @@ pub(crate) async fn drive(
                                 &mut c,
                                 cfg,
                                 app.decorate(Response::new(408).close().into()),
-                                false,
-                                false,
                                 &mut bufs,
                                 &run,
                             )
@@ -758,8 +760,6 @@ pub(crate) async fn drive(
                         &mut c,
                         cfg,
                         app.decorate(response.into()),
-                        false,
-                        false,
                         &mut bufs,
                         &run,
                     )
@@ -774,8 +774,6 @@ pub(crate) async fn drive(
             w.close(false).await?;
             return Ok(None);
         }
-        let h = head.view();
-        let old = h.version() == Version::Http10;
         let mut req = Request::new(head, vec![]);
         req.info = info.clone();
         req.threads = Some(threads.clone());
@@ -797,7 +795,15 @@ pub(crate) async fn drive(
         if w.stopping() {
             c.set_keep_alive(false);
         }
-        let state = Box::pin(answer(w, &mut c, cfg, reply, old, upgrade, &mut bufs, &run)).await?;
+        // App::exchange returns only HTTP bytes. Its caller cannot take
+        // ownership of a switched stream.
+        let reply = if !return_upgrade && reply.upgrade.is_some() {
+            response_failed(&info, io::ErrorKind::InvalidInput);
+            crate::invalid_response().into()
+        } else {
+            reply
+        };
+        let state = Box::pin(answer(w, &mut c, cfg, reply, &mut bufs, &run)).await?;
         // answer retains a handoff only when the wire supports it and the
         // HTTP engine accepted the switching response.
         debug_assert_eq!(c.is_upgraded(), state.is_some());

@@ -15,8 +15,8 @@ mod common;
 
 use common::{Ev, drive_client, drive_server, server_error};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, HttpError, Limits, Request, Response, ServerConn,
-    ServerEvent, Version,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpError, Limits, Request, Response,
+    ServerConn, ServerEvent, Version,
 };
 
 struct Row {
@@ -872,8 +872,12 @@ const ROWS: &[Row] = &[
             let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
             while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
             let mut out = Vec::new();
-            conn.respond(&Response::new(200).chunked(), &mut out)
-                .map_err(|e| format!("{e:?}"))?;
+            let BodyPlan::Stream(token) = conn
+                .respond(&Response::new(200).chunked(), &mut out)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("expected a streamed response".into());
+            };
             let refused = [
                 "content-length",
                 "host",
@@ -883,7 +887,7 @@ const ROWS: &[Row] = &[
             ]
             .iter()
             .all(|n| {
-                conn.end_body_with_trailers(&[(n, b"v")], &mut out)
+                conn.end_body_with_trailers(token, &[(n, b"v")], &mut out)
                     == Err(HttpError::TrailerNotAllowed)
             });
             ensure(refused, "a forbidden trailer field was sent")

@@ -121,10 +121,42 @@ enum ReqState {
     Closed,
 }
 
+/// Identifies one streamed response. Use the token returned in
+/// [`BodyPlan::Stream`] for every write and for the end of that body.
+/// A successful end or a connection reset invalidates all copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BodyToken(u64);
+
+impl BodyToken {
+    // A connection can move, be reset, or be replaced by another with
+    // the same request count. Issue IDs only for streamed responses and
+    // refuse exhaustion before writing the head. Never recycle an ID.
+    fn issue() -> Result<Self, HttpError> {
+        const EXHAUSTED: HttpError = HttpError::InvalidState("response token space exhausted");
+        #[cfg(target_has_atomic = "64")]
+        {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map(Self)
+                .map_err(|_| EXHAUSTED)
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            use std::sync::{Mutex, PoisonError};
+            static NEXT: Mutex<u64> = Mutex::new(0);
+            let mut next = NEXT.lock().unwrap_or_else(PoisonError::into_inner);
+            let token = Self(*next);
+            *next = next.checked_add(1).ok_or(EXHAUSTED)?;
+            Ok(token)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RespState {
     Idle,
-    Streaming(Encoder),
+    Streaming(BodyToken, Encoder),
     Sent,
 }
 
@@ -224,9 +256,6 @@ pub struct ServerConn {
     continue_sent: bool,
     /// A body byte of the current request was delivered.
     body_seen: bool,
-    /// The response being streamed was declared chunked (trailers allowed,
-    /// even if an HTTP/1.0 client forced a close-delimited body).
-    resp_chunked: bool,
     report_trailers: bool,
     requests_served: u64,
     /// The connection has not yet shown whether it starts with the HTTP/2
@@ -276,7 +305,7 @@ impl ServerConn {
     pub fn length_reached(&self) -> bool {
         matches!(
             self.resp,
-            RespState::Streaming(Encoder::Length { remaining: 0 })
+            RespState::Streaming(_, Encoder::Length { remaining: 0 })
         )
     }
 
@@ -349,7 +378,6 @@ impl ServerConn {
             allow_keep_alive: true,
             continue_sent: false,
             body_seen: false,
-            resp_chunked: false,
             report_trailers: false,
             requests_served: 0,
             preface_undecided: true,
@@ -471,7 +499,7 @@ impl ServerConn {
                 // to frame the next request.
                 ReqState::Body if !self.decoder.is_read() => match self.resp {
                     RespState::Idle => return self.poll_body(),
-                    RespState::Streaming(_) => return Ok(ServerEvent::AwaitingResponse),
+                    RespState::Streaming(..) => return Ok(ServerEvent::AwaitingResponse),
                     RespState::Sent => {
                         self.state = ReqState::Closed;
                         return Ok(ServerEvent::Closed);
@@ -489,7 +517,7 @@ impl ServerConn {
                     self.next_exchange();
                 }
                 ReqState::Upgraded => return Ok(ServerEvent::Upgraded),
-                ReqState::Closed if matches!(self.resp, RespState::Streaming(_)) => {
+                ReqState::Closed if matches!(self.resp, RespState::Streaming(..)) => {
                     return Ok(ServerEvent::AwaitingResponse);
                 }
                 ReqState::Failed | ReqState::Closed => return Ok(ServerEvent::Closed),
@@ -684,8 +712,8 @@ impl ServerConn {
     /// `out` holds the whole response (a full body, or any answer without
     /// content: `HEAD`, 1xx, 204, 304, an upgrade), and [`BodyPlan::Stream`]
     /// for a streamed body ([`Response::chunked`],
-    /// [`Response::content_length`]) that still has content to send: follow
-    /// with [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
+    /// [`Response::content_length`]) that still has content to send. Pass
+    /// its token to [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
     /// For `HEAD` a streamed body's framing fields are written but the plan
     /// is `None`, and body calls are refused.
     /// Started before the request body was read, either kind is the last
@@ -967,7 +995,7 @@ impl ServerConn {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{Progress, Response, ServerConn, ServerEvent};
+    /// use straumr_http_core::{BodyPlan, Progress, Response, ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nab");
@@ -978,14 +1006,15 @@ impl ServerConn {
     /// let _ = conn.feed(b"cd");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// assert_eq!(conn.progress(), Progress::AwaitingResponse);
-    /// conn.respond(&Response::new(200).chunked(), &mut Vec::new()).unwrap();
+    /// let plan = conn.respond(&Response::new(200).chunked(), &mut Vec::new()).unwrap();
+    /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// assert_eq!(conn.progress(), Progress::WritingBody);
-    /// conn.end_body(&mut Vec::new()).unwrap();
+    /// conn.end_body(token, &mut Vec::new()).unwrap();
     /// assert_eq!(conn.progress(), Progress::Idle);
     /// ```
     #[must_use]
     pub fn progress(&self) -> Progress {
-        if matches!(self.resp, RespState::Streaming(_)) {
+        if matches!(self.resp, RespState::Streaming(..)) {
             return Progress::WritingBody;
         }
         match self.state {
@@ -1075,7 +1104,6 @@ impl ServerConn {
         self.allow_keep_alive = true;
         self.continue_sent = false;
         self.body_seen = false;
-        self.resp_chunked = false;
         self.requests_served = 0;
         self.preface_undecided = true;
     }
@@ -1281,7 +1309,6 @@ impl ServerConn {
             || !self.allow_keep_alive
             || !self.body_read();
         let head_only = !crate::status_allows_body(status, method);
-        self.resp_chunked = body == OutgoingBody::Chunked;
         let (encoder, declared) = match body {
             OutgoingBody::Empty => (Encoder::Length { remaining: 0 }, Some(0)),
             OutgoingBody::Full(n) | OutgoingBody::Length(n) => {
@@ -1292,6 +1319,20 @@ impl ServerConn {
                 (Encoder::CloseDelimited, None)
             }
             OutgoingBody::Chunked => (Encoder::Chunked, None),
+        };
+
+        // The engine alone decides whether content follows the head. An
+        // answer without content (HEAD, 1xx, 204, 304, a tunnel) keeps the
+        // framing fields it declared and is complete here, so no driver runs
+        // a body producer for it, and body calls after it are refused like
+        // after any finished response.
+        let plan = match body {
+            _ if head_only => BodyPlan::None,
+            OutgoingBody::Empty | OutgoingBody::Full(0) => BodyPlan::None,
+            OutgoingBody::Full(_) => BodyPlan::Raw,
+            OutgoingBody::Length(_) | OutgoingBody::Chunked => {
+                BodyPlan::Stream(BodyToken::issue()?)
+            }
         };
 
         write_status_line(out, status);
@@ -1314,19 +1355,8 @@ impl ServerConn {
         out.put(b"\r\n");
 
         self.keep_alive = !close;
-        // The engine alone decides whether content follows the head. An
-        // answer without content (HEAD, 1xx, 204, 304, a tunnel) keeps the
-        // framing fields it declared and is complete here, so no driver runs
-        // a body producer for it, and body calls after it are refused like
-        // after any finished response.
-        let plan = match body {
-            _ if head_only => BodyPlan::None,
-            OutgoingBody::Empty | OutgoingBody::Full(0) => BodyPlan::None,
-            OutgoingBody::Full(_) => BodyPlan::Raw,
-            OutgoingBody::Length(_) | OutgoingBody::Chunked => BodyPlan::Stream,
-        };
-        if plan == BodyPlan::Stream {
-            self.resp = RespState::Streaming(encoder);
+        if let BodyPlan::Stream(token) = plan {
+            self.resp = RespState::Streaming(token, encoder);
         } else {
             self.resp = RespState::Sent;
             self.requests_served += 1;
@@ -1351,44 +1381,13 @@ impl ServerConn {
                 .starts_with(b"HEAD ")
     }
 
-    /// Body bytes of a streamed response, into any output.
-    pub(crate) fn stream_body<O: Output + ?Sized>(
-        &mut self,
-        data: &[u8],
-        out: &mut O,
-    ) -> Result<(), HttpError> {
+    fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, HttpError> {
         match &mut self.resp {
-            RespState::Streaming(encoder) => encoder.write(data, out),
-            _ => Err(HttpError::InvalidState("no streamed response in progress")),
+            RespState::Streaming(active, encoder) if *active == token => Ok(encoder),
+            _ => Err(HttpError::InvalidState(
+                "no matching streamed response in progress",
+            )),
         }
-    }
-
-    /// The end of a streamed response, with optional trailers, into any
-    /// output.
-    pub(crate) fn finish_body<O: Output + ?Sized>(
-        &mut self,
-        trailers: &[(&str, &[u8])],
-        out: &mut O,
-    ) -> Result<(), HttpError> {
-        let RespState::Streaming(encoder) = &mut self.resp else {
-            return Err(HttpError::InvalidState("no streamed response in progress"));
-        };
-        if !trailers.is_empty() && !self.resp_chunked {
-            return Err(HttpError::TrailerNotAllowed);
-        }
-        match encoder {
-            Encoder::Chunked => push_last_chunk_with_trailers(out, trailers)?,
-            _ => {
-                check_trailers(trailers)?;
-                encoder.finish(out)?;
-            }
-        }
-        if *encoder == Encoder::CloseDelimited {
-            self.keep_alive = false;
-        }
-        self.resp = RespState::Sent;
-        self.requests_served += 1;
-        Ok(())
     }
 
     /// Writes `HTTP/1.1 100 Continue` into `out`: the answer to
@@ -1450,25 +1449,31 @@ impl ServerConn {
     /// # Errors
     ///
     /// [`HttpError::BodyLengthMismatch`] past the declared
-    /// [`Response::content_length`]; [`HttpError::InvalidState`] when no
-    /// streamed response is in progress.
+    /// [`Response::content_length`], or [`HttpError::InvalidState`] when
+    /// `token` does not identify the active stream.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{Response, ServerConn, ServerEvent};
+    /// use straumr_http_core::{BodyPlan, Response, ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET /log HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// conn.respond(&Response::new(200).chunked(), &mut out).unwrap();
-    /// conn.send_body(b"line 1\n", &mut out).unwrap();
-    /// conn.end_body(&mut out).unwrap();
+    /// let plan = conn.respond(&Response::new(200).chunked(), &mut out).unwrap();
+    /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
+    /// conn.send_body(token, b"line 1\n", &mut out).unwrap();
+    /// conn.end_body(token, &mut out).unwrap();
     /// assert!(out.ends_with(b"7\r\nline 1\n\r\n0\r\n\r\n"));
     /// ```
-    pub fn send_body(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), HttpError> {
-        self.stream_body(data, out)
+    pub fn send_body<O: Output + ?Sized>(
+        &mut self,
+        token: BodyToken,
+        data: &[u8],
+        out: &mut O,
+    ) -> Result<(), HttpError> {
+        self.encoder(token)?.write(data, out)
     }
 
     /// Ends a streamed response body (the last chunk for chunked encoding).
@@ -1476,24 +1481,29 @@ impl ServerConn {
     /// # Errors
     ///
     /// [`HttpError::BodyLengthMismatch`] when fewer bytes than the declared
-    /// length were sent; [`HttpError::InvalidState`] when no streamed
-    /// response is in progress.
+    /// length were sent, or [`HttpError::InvalidState`] when `token` does
+    /// not identify the active stream. A failed end leaves it active.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{HttpError, Response, ServerConn, ServerEvent};
+    /// use straumr_http_core::{BodyPlan, HttpError, Response, ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// conn.respond(&Response::new(200).content_length(3), &mut out).unwrap();
-    /// conn.send_body(b"ab", &mut out).unwrap();
-    /// assert_eq!(conn.end_body(&mut out), Err(HttpError::BodyLengthMismatch));
+    /// let plan = conn.respond(&Response::new(200).content_length(3), &mut out).unwrap();
+    /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
+    /// conn.send_body(token, b"ab", &mut out).unwrap();
+    /// assert_eq!(conn.end_body(token, &mut out), Err(HttpError::BodyLengthMismatch));
     /// ```
-    pub fn end_body(&mut self, out: &mut Vec<u8>) -> Result<(), HttpError> {
-        self.end_body_with_trailers(&[], out)
+    pub fn end_body<O: Output + ?Sized>(
+        &mut self,
+        token: BodyToken,
+        out: &mut O,
+    ) -> Result<(), HttpError> {
+        self.end_body_with_trailers(token, &[], out)
     }
 
     /// Ends a streamed chunked body with a trailer section: the last chunk,
@@ -1520,28 +1530,46 @@ impl ServerConn {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{HttpError, Response, ServerConn, ServerEvent};
+    /// use straumr_http_core::{BodyPlan, HttpError, Response, ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET /data HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// conn.respond(&Response::new(200).chunked(), &mut out)?;
-    /// conn.send_body(b"rows", &mut out)?;
+    /// let plan = conn.respond(&Response::new(200).chunked(), &mut out)?;
+    /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
+    /// conn.send_body(token, b"rows", &mut out)?;
     /// assert_eq!(
-    ///     conn.end_body_with_trailers(&[("content-type", b"text/csv")], &mut out),
+    ///     conn.end_body_with_trailers(token, &[("content-type", b"text/csv")], &mut out),
     ///     Err(HttpError::TrailerNotAllowed)
     /// );
-    /// conn.end_body_with_trailers(&[("server-timing", b"db;dur=53")], &mut out)?;
+    /// conn.end_body_with_trailers(token, &[("server-timing", b"db;dur=53")], &mut out)?;
     /// assert!(out.ends_with(b"4\r\nrows\r\n0\r\nserver-timing: db;dur=53\r\n\r\n"));
     /// # Ok::<(), straumr_http_core::HttpError>(())
     /// ```
-    pub fn end_body_with_trailers(
+    pub fn end_body_with_trailers<O: Output + ?Sized>(
         &mut self,
+        token: BodyToken,
         trailers: &[(&str, &[u8])],
-        out: &mut Vec<u8>,
+        out: &mut O,
     ) -> Result<(), HttpError> {
-        self.finish_body(trailers, out)
+        let encoder = self.encoder(token)?;
+        if !trailers.is_empty() && !matches!(encoder, Encoder::Chunked | Encoder::CloseDelimited) {
+            return Err(HttpError::TrailerNotAllowed);
+        }
+        match encoder {
+            Encoder::Chunked => push_last_chunk_with_trailers(out, trailers)?,
+            _ => {
+                check_trailers(trailers)?;
+                encoder.finish(out)?;
+            }
+        }
+        if *encoder == Encoder::CloseDelimited {
+            self.keep_alive = false;
+        }
+        self.resp = RespState::Sent;
+        self.requests_served += 1;
+        Ok(())
     }
 }
 
@@ -1701,8 +1729,12 @@ mod tests {
             let _taken = conn.feed(head.as_bytes());
             assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
             let mut out = Vec::new();
-            conn.respond(&Response::new(413).content_length(2), &mut out)
-                .unwrap();
+            let BodyPlan::Stream(token) = conn
+                .respond(&Response::new(413).content_length(2), &mut out)
+                .unwrap()
+            else {
+                panic!("expected stream")
+            };
             assert!(out.windows(17).any(|w| w == b"connection: close"));
             if rest == "eof" {
                 conn.feed_eof();
@@ -1712,12 +1744,15 @@ mod tests {
             assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
             assert_eq!(conn.progress(), Progress::WritingBody);
             assert_eq!(conn.request().map(|r| r.path()), Some("/up"));
-            conn.send_body(b"n", &mut out).unwrap();
+            conn.send_body(token, b"n", &mut out).unwrap();
             // A refused end leaves the response unfinished.
-            assert_eq!(conn.end_body(&mut out), Err(HttpError::BodyLengthMismatch));
+            assert_eq!(
+                conn.end_body(token, &mut out),
+                Err(HttpError::BodyLengthMismatch)
+            );
             assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
-            conn.send_body(b"o", &mut out).unwrap();
-            conn.end_body(&mut out).unwrap();
+            conn.send_body(token, b"o", &mut out).unwrap();
+            conn.end_body(token, &mut out).unwrap();
             assert!(out.ends_with(b"\r\n\r\nno"));
             assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
             assert_eq!(conn.progress(), Progress::Closed);
@@ -1735,10 +1770,14 @@ mod tests {
         assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
         assert!(matches!(conn.poll(), Ok(ServerEvent::Body(b"x"))));
         let mut out = Vec::new();
-        conn.respond(&Response::new(200).chunked(), &mut out)
-            .unwrap();
+        let BodyPlan::Stream(token) = conn
+            .respond(&Response::new(200).chunked(), &mut out)
+            .unwrap()
+        else {
+            panic!("expected stream")
+        };
         assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
-        conn.end_body(&mut out).unwrap();
+        conn.end_body(token, &mut out).unwrap();
         assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
     }
 
@@ -1758,11 +1797,15 @@ mod tests {
                 let _ = conn.poll().unwrap();
             }
             let mut out = Vec::new();
-            conn.respond(&Response::new(200).chunked(), &mut out)
-                .unwrap();
+            let BodyPlan::Stream(token) = conn
+                .respond(&Response::new(200).chunked(), &mut out)
+                .unwrap()
+            else {
+                panic!("expected stream")
+            };
             assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
             assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
-            conn.end_body(&mut out).unwrap();
+            conn.end_body(token, &mut out).unwrap();
             assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
         }
     }
@@ -1773,10 +1816,14 @@ mod tests {
         let _taken = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n");
         assert_eq!(conn.poll().unwrap_err(), HttpError::ObsFold);
         let mut out = Vec::new();
-        conn.respond(&Response::new(400).chunked(), &mut out)
-            .unwrap();
+        let BodyPlan::Stream(token) = conn
+            .respond(&Response::new(400).chunked(), &mut out)
+            .unwrap()
+        else {
+            panic!("expected stream")
+        };
         assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
-        conn.end_body(&mut out).unwrap();
+        conn.end_body(token, &mut out).unwrap();
         assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
     }
 
@@ -1965,17 +2012,18 @@ mod tests {
     #[test]
     fn test_state_errors() {
         let mut conn = ServerConn::new();
+        let token = BodyToken::issue().unwrap();
         let mut out = Vec::new();
         assert!(matches!(
             conn.respond(&Response::new(200), &mut out),
             Err(HttpError::InvalidState(_))
         ));
         assert!(matches!(
-            conn.send_body(b"x", &mut out),
+            conn.send_body(token, b"x", &mut out),
             Err(HttpError::InvalidState(_))
         ));
         assert!(matches!(
-            conn.end_body(&mut out),
+            conn.end_body(token, &mut out),
             Err(HttpError::InvalidState(_))
         ));
         let _taken = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -2016,10 +2064,14 @@ mod tests {
         let _taken = conn.feed(b"GET / HTTP/1.0\r\n\r\n");
         assert_eq!(events(&mut conn), vec!["req /", "end"]);
         let mut out = Vec::new();
-        conn.respond(&Response::new(200).chunked(), &mut out)
-            .unwrap();
-        conn.send_body(b"abc", &mut out).unwrap();
-        conn.end_body(&mut out).unwrap();
+        let BodyPlan::Stream(token) = conn
+            .respond(&Response::new(200).chunked(), &mut out)
+            .unwrap()
+        else {
+            panic!("expected stream")
+        };
+        conn.send_body(token, b"abc", &mut out).unwrap();
+        conn.end_body(token, &mut out).unwrap();
         assert!(out.ends_with(b"\r\n\r\nabc"));
         assert!(!out.windows(17).any(|w| w == b"transfer-encoding"));
         assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
