@@ -2,7 +2,7 @@
 //! and AEAD.
 
 use super::schedule::HashAlg;
-use crate::tls::codec::CipherSuite;
+use crate::tls::{ProtocolVersion, codec::CipherSuite};
 
 /// The record-protection AEAD of a cipher suite. The key length alone does not
 /// identify it - AES-256-GCM and ChaCha20-Poly1305 both take a 32-byte key - so
@@ -38,16 +38,26 @@ impl AeadAlg {
     }
 }
 
-/// The parameters of a supported TLS 1.3 cipher suite.
+/// The TLS 1.2 suite's authentication family.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SigKind {
+    Ecdsa,
+    Rsa,
+}
+
+/// The parameters of a supported TLS cipher suite.
 #[derive(Copy, Clone)]
 pub(crate) struct SuiteParams {
     /// The wire identifier.
     pub(crate) suite: CipherSuite,
     /// The handshake/HKDF hash.
     pub(crate) hash: HashAlg,
-    /// The AEAD key length in bytes (16 for AES-128, 32 for AES-256/ChaCha20).
     /// The record-protection AEAD.
     pub(crate) aead: AeadAlg,
+    /// The TLS 1.2 authentication family, when fixed by the suite.
+    pub(crate) sig_kind: Option<SigKind>,
+    /// The IANA suite name.
+    pub(crate) name: &'static str,
 }
 
 impl SuiteParams {
@@ -59,31 +69,142 @@ impl SuiteParams {
     }
 }
 
-/// The suites we support, in descending preference order.
-pub(crate) const SUPPORTED: [SuiteParams; 3] = [
-    SuiteParams {
-        suite: CipherSuite::AES_128_GCM_SHA256,
-        hash: HashAlg::Sha256,
-        aead: AeadAlg::Aes128Gcm,
-    },
-    SuiteParams {
-        suite: CipherSuite::AES_256_GCM_SHA384,
-        hash: HashAlg::Sha384,
-        aead: AeadAlg::Aes256Gcm,
-    },
-    SuiteParams {
-        suite: CipherSuite::CHACHA20_POLY1305_SHA256,
-        hash: HashAlg::Sha256,
-        aead: AeadAlg::ChaCha20Poly1305,
-    },
-];
+macro_rules! implemented_suites {
+    ($($variant:ident => ($wire:ident, $hash:ident, $aead:ident, $sig:expr, $name:literal)),+ $(,)?) => {
+        /// A cipher suite implemented by the TLS engines.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum SupportedCipherSuite {
+            $(#[doc = $name]
+            $variant,)+
+        }
 
-/// Looks up the parameters for a wire suite, if supported.
-pub(crate) fn lookup(suite: CipherSuite) -> Option<SuiteParams> {
-    SUPPORTED.iter().copied().find(|s| s.suite == suite)
+        impl SupportedCipherSuite {
+            /// All implemented suites, grouped by version and in preference order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// Recognizes an implemented suite by wire code point.
+            pub fn from_codepoint(codepoint: u16) -> Option<Self> {
+                match CipherSuite(codepoint) {
+                    $(CipherSuite::$wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            /// The TLS cipher suite code point.
+            #[cfg_attr(not(test), expect(dead_code, reason = "public configuration migration belongs to the engines"))]
+            pub fn codepoint(self) -> u16 {
+                self.params().suite.0
+            }
+
+            /// The IANA registry name.
+            #[cfg_attr(not(test), expect(dead_code, reason = "suite name lookup still lives in the connection adaptor"))]
+            pub fn name(self) -> &'static str {
+                self.params().name
+            }
+
+            /// The TLS version that negotiates this suite.
+            #[cfg_attr(not(test), expect(dead_code, reason = "public configuration migration belongs to the engines"))]
+            pub fn version(self) -> ProtocolVersion {
+                self.params().version()
+            }
+
+            pub(crate) fn params(self) -> SuiteParams {
+                SUITES[self as usize]
+            }
+        }
+
+        const SUITES: [SuiteParams; SupportedCipherSuite::ALL.len()] = [
+            $(SuiteParams {
+                suite: CipherSuite::$wire,
+                hash: HashAlg::$hash,
+                aead: AeadAlg::$aead,
+                sig_kind: $sig,
+                name: $name,
+            },)+
+        ];
+    };
 }
 
-/// The supported suites in descending preference order.
+implemented_suites! {
+    Aes128GcmSha256 => (AES_128_GCM_SHA256, Sha256, Aes128Gcm, None, "TLS_AES_128_GCM_SHA256"),
+    Aes256GcmSha384 => (AES_256_GCM_SHA384, Sha384, Aes256Gcm, None, "TLS_AES_256_GCM_SHA384"),
+    ChaCha20Poly1305Sha256 => (CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, None, "TLS_CHACHA20_POLY1305_SHA256"),
+    EcdheEcdsaAes128GcmSha256 => (TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, Sha256, Aes128Gcm, Some(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
+    EcdheRsaAes128GcmSha256 => (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, Sha256, Aes128Gcm, Some(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"),
+    EcdheEcdsaChaCha20Poly1305Sha256 => (TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, Some(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
+    EcdheRsaChaCha20Poly1305Sha256 => (TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, Some(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
+    EcdheEcdsaAes256GcmSha384 => (TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, Sha384, Aes256Gcm, Some(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"),
+    EcdheRsaAes256GcmSha384 => (TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, Sha384, Aes256Gcm, Some(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
+}
+
+impl core::fmt::Debug for SuiteParams {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl SuiteParams {
+    pub(crate) const fn version(self) -> ProtocolVersion {
+        if self.sig_kind.is_some() {
+            ProtocolVersion::TLSv1_2
+        } else {
+            ProtocolVersion::TLSv1_3
+        }
+    }
+}
+
+/// Registry lookup for any implemented suite.
+pub(crate) fn lookup_any(suite: CipherSuite) -> Option<SuiteParams> {
+    SupportedCipherSuite::from_codepoint(suite.0).map(SupportedCipherSuite::params)
+}
+
+/// Looks up the parameters for a TLS 1.3 wire suite.
+pub(crate) fn lookup(suite: CipherSuite) -> Option<SuiteParams> {
+    lookup_any(suite).filter(|params| params.version() == ProtocolVersion::TLSv1_3)
+}
+
+/// The supported suites for a version in descending preference order.
+pub(crate) fn supported_for(version: ProtocolVersion) -> &'static [SuiteParams] {
+    let split = SUITES.partition_point(|params| params.sig_kind.is_none());
+    match version {
+        ProtocolVersion::TLSv1_3 => &SUITES[..split],
+        ProtocolVersion::TLSv1_2 => &SUITES[split..],
+        _ => &[],
+    }
+}
+
+/// The supported TLS 1.3 suites in descending preference order.
 pub(crate) fn supported() -> &'static [SuiteParams] {
-    &SUPPORTED
+    supported_for(ProtocolVersion::TLSv1_3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn implemented_suites_round_trip_and_partition_by_version() {
+        for &suite in SupportedCipherSuite::ALL {
+            assert_eq!(
+                SupportedCipherSuite::from_codepoint(suite.codepoint()),
+                Some(suite)
+            );
+            let params = lookup_any(CipherSuite(suite.codepoint())).unwrap();
+            assert_eq!(params.name, suite.name());
+            assert!(
+                supported_for(suite.version())
+                    .iter()
+                    .any(|row| row.suite == params.suite)
+            );
+            assert_eq!(
+                lookup(params.suite).is_some(),
+                suite.version() == ProtocolVersion::TLSv1_3
+            );
+        }
+        assert_eq!(supported_for(ProtocolVersion::TLSv1_2).len(), 6);
+        assert_eq!(supported_for(ProtocolVersion::TLSv1_3).len(), 3);
+        assert_eq!(SupportedCipherSuite::from_codepoint(0x002f), None);
+        assert_eq!(SupportedCipherSuite::from_codepoint(0x00ff), None);
+    }
 }

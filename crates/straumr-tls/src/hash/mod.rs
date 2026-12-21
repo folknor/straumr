@@ -21,6 +21,44 @@ pub use sha256::{Sha256, sha256};
 pub use sha512::{Sha384, Sha512, sha384, sha512};
 pub use shake::{Shake128, Shake256, shake128, shake256};
 
+/// Identity of a SHA-2 digest used by the TLS and signature registries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashId {
+    /// SHA-256.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+/// Associates a concrete digest with its registry identity.
+pub trait IdentifiedDigest: Digest {
+    /// The registry identity of this digest.
+    const ID: HashId;
+}
+
+macro_rules! sha2_identities {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            impl IdentifiedDigest for $name {
+                const ID: HashId = HashId::$name;
+            }
+        )+
+
+        impl HashId {
+            /// Digest output length in bytes.
+            pub const fn output_len(self) -> usize {
+                match self {
+                    $(Self::$name => $name::OUTPUT_LEN,)+
+                }
+            }
+        }
+    };
+}
+
+sha2_identities!(Sha256, Sha384, Sha512);
+
 /// A cryptographic hash function with an incremental (streaming) interface.
 ///
 /// Feed data with repeated [`update`](Digest::update) calls, then consume the

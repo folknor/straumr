@@ -350,8 +350,7 @@ pub(crate) fn tls12_certificate_request_schemes(policy: &SignaturePolicy) -> Vec
         if !policy.permits_algorithm(*algo) {
             continue;
         }
-        for &scheme in algo.tls_schemes() {
-            let s = SignatureScheme(scheme);
+        for &s in algo.tls_schemes() {
             if is_tls12_signature_scheme(s) && !out.contains(&s) {
                 out.push(s);
             }

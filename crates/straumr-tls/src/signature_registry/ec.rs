@@ -29,6 +29,7 @@
 use super::SignatureAlgorithm;
 use crate::ec::{BoxedEcdsaPublicKey, BoxedEcdsaSignature, CurveId, Ed25519Signature};
 use crate::hash::{Sha256, Sha384, Sha512};
+use crate::tls::codec::SignatureScheme;
 use crate::x509::{AnyPublicKey, Error, oid};
 
 /// The ECDSA key inside `key` - on `curve` when one is named, on any
@@ -66,7 +67,7 @@ macro_rules! any_curve_ecdsa_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> &'static str { $id }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
-            fn tls_schemes(&self) -> &'static [u16] { &[] }
+            fn tls_schemes(&self) -> &'static [SignatureScheme] { &[] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 verify_ecdsa_key::<$digest>(ecdsa_key(key, None)?, message, signature)
             }
@@ -115,7 +116,7 @@ macro_rules! strict_ecdsa_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> &'static str { $id }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[] }
-            fn tls_schemes(&self) -> &'static [u16] { $tls_schemes }
+            fn tls_schemes(&self) -> &'static [SignatureScheme] { $tls_schemes }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 verify_ecdsa_key::<$digest>(ecdsa_key(key, Some($curve))?, message, signature)
             }
@@ -129,7 +130,7 @@ strict_ecdsa_entry!(
     "ecdsa-secp256r1-sha256",
     CurveId::P256,
     Sha256,
-    &[0x0403]
+    &[SignatureScheme::ECDSA_SECP256R1_SHA256]
 );
 strict_ecdsa_entry!(
     /// `ecdsa_secp384r1_sha384` - P-384 + SHA-384. TLS scheme `0x0503`.
@@ -137,7 +138,7 @@ strict_ecdsa_entry!(
     "ecdsa-secp384r1-sha384",
     CurveId::P384,
     Sha384,
-    &[0x0503]
+    &[SignatureScheme::ECDSA_SECP384R1_SHA384]
 );
 strict_ecdsa_entry!(
     /// `ecdsa_secp521r1_sha512` - P-521 + SHA-512. TLS scheme `0x0603`.
@@ -145,7 +146,7 @@ strict_ecdsa_entry!(
     "ecdsa-secp521r1-sha512",
     CurveId::P521,
     Sha512,
-    &[0x0603]
+    &[SignatureScheme::ECDSA_SECP521R1_SHA512]
 );
 
 // Cross-hash pairs - no TLS scheme; opt-in via policy.
@@ -210,8 +211,8 @@ impl SignatureAlgorithm for Ed25519 {
     fn x509_oids(&self) -> &'static [&'static [u64]] {
         &[oid::ID_ED25519]
     }
-    fn tls_schemes(&self) -> &'static [u16] {
-        &[0x0807]
+    fn tls_schemes(&self) -> &'static [SignatureScheme] {
+        &[SignatureScheme::ED25519]
     }
     fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
         let AnyPublicKey::Ed25519(key) = key else {

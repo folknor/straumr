@@ -19,8 +19,8 @@
 //! secret derivation, `key_block` expansion (writing the read/write keys and
 //! salts for `RecordCrypter12`), and Finished `verify_data`.
 
-use super::schedule::HashAlg;
-use crate::hash::{Digest, Hmac, Sha256, Sha384};
+use super::schedule::{HashAlg, with_suite_hash};
+use crate::hash::{Digest, Hmac};
 
 /// Runs `P_hash` for one digest `D`, writing exactly `out.len()` bytes.
 ///
@@ -50,10 +50,7 @@ fn p_hash_impl<D: Digest>(secret: &[u8], seed: &[u8], out: &mut [u8]) {
 /// `P_hash(secret, seed)` dispatched on the negotiated hash, writing exactly
 /// `out.len()` bytes.
 pub(crate) fn p_hash(hash: HashAlg, secret: &[u8], seed: &[u8], out: &mut [u8]) {
-    match hash {
-        HashAlg::Sha256 => p_hash_impl::<Sha256>(secret, seed, out),
-        HashAlg::Sha384 => p_hash_impl::<Sha384>(secret, seed, out),
-    }
+    with_suite_hash!(hash, |D| p_hash_impl::<D>(secret, seed, out));
 }
 
 /// `PRF(secret, label, seed) = P_hash(secret, label || seed)` (RFC 5246 §5).

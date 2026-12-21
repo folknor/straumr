@@ -17,7 +17,9 @@
 
 use super::SignatureAlgorithm;
 use crate::hash::{Digest, Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
+use crate::hash::{HashId, IdentifiedDigest};
 use crate::rsa::{BoxedRsaPublicKey, PssShake};
+use crate::tls::codec::SignatureScheme;
 use crate::x509::{AnyPublicKey, Error, PssHash, PssParams, PssRestriction, SignatureParams, oid};
 
 /// Which RSA key forms an entry accepts, and how it checks an
@@ -133,7 +135,7 @@ macro_rules! rsa_pkcs1_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> &'static str { $id }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
-            fn tls_schemes(&self) -> &'static [u16] { $tls }
+            fn tls_schemes(&self) -> &'static [SignatureScheme] { $tls }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 let key = rsa_key(key, KeyUse::Pkcs1)?;
                 key.verify_pkcs1v15::<$digest>(message, signature).map_err(Error::Rsa)
@@ -147,14 +149,20 @@ macro_rules! rsa_pkcs1_entry {
 /// salt under `verify_with_params`; `$rsae` restricts the entry to
 /// `rsaEncryption` SPKIs.
 macro_rules! rsa_pss_entry {
-    ($(#[$m:meta])* $name:ident, $id:expr, $tls:expr, $digest:ty, $pss_hash:expr, $rsae:expr) => {
+    ($(#[$m:meta])* $name:ident, $id:expr, $tls:expr, $digest:ty, $rsae:expr) => {
         $(#[$m])*
         pub(crate) struct $name;
 
         impl $name {
+            const HASH: PssHash = match <$digest as IdentifiedDigest>::ID {
+                HashId::Sha256 => PssHash::Sha256,
+                HashId::Sha384 => PssHash::Sha384,
+                HashId::Sha512 => PssHash::Sha512,
+            };
+
             fn key_use(mgf1_hash: PssHash, salt_len: u32) -> KeyUse {
                 KeyUse::Pss {
-                    hash: $pss_hash,
+                    hash: Self::HASH,
                     mgf1_hash,
                     salt_len,
                     rsa_encryption_only: $rsae,
@@ -165,9 +173,9 @@ macro_rules! rsa_pss_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> &'static str { $id }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[] }
-            fn tls_schemes(&self) -> &'static [u16] { $tls }
+            fn tls_schemes(&self) -> &'static [SignatureScheme] { $tls }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
-                let key = rsa_key(key, Self::key_use($pss_hash, $pss_hash.output_len()))?;
+                let key = rsa_key(key, Self::key_use(Self::HASH, Self::HASH.output_len()))?;
                 key.verify_pss::<$digest>(message, signature).map_err(Error::Rsa)
             }
             fn verify_with_params(
@@ -184,11 +192,11 @@ macro_rules! rsa_pss_entry {
                 // The message digest must be the entry's and the trailer
                 // field 1 (RFC 4055 §3.1); the MGF1 digest and the salt
                 // length are the signature's.
-                if p.hash != $pss_hash || p.trailer_field != 1 {
+                if p.hash != Self::HASH || p.trailer_field != 1 {
                     return Err(Error::UnsupportedAlgorithm);
                 }
                 let key = rsa_key(key, Self::key_use(p.mgf1_hash, p.salt_len))?;
-                verify_pss_with_params::<$digest>(key, $pss_hash, message, signature, &p)
+                verify_pss_with_params::<$digest>(key, Self::HASH, message, signature, &p)
             }
         }
     };
@@ -211,7 +219,7 @@ rsa_pkcs1_entry!(
     Pkcs1Sha256,
     "rsa-pkcs1-sha256",
     oid::SHA256_WITH_RSA,
-    &[0x0401],
+    &[SignatureScheme::RSA_PKCS1_SHA256],
     Sha256
 );
 rsa_pkcs1_entry!(
@@ -220,7 +228,7 @@ rsa_pkcs1_entry!(
     Pkcs1Sha384,
     "rsa-pkcs1-sha384",
     oid::SHA384_WITH_RSA,
-    &[0x0501],
+    &[SignatureScheme::RSA_PKCS1_SHA384],
     Sha384
 );
 rsa_pkcs1_entry!(
@@ -249,27 +257,24 @@ rsa_pss_entry!(
     /// `rsaEncryption` SPKI key. TLS scheme `0x0804`; no X.509 OID.
     PssRsaeSha256,
     "rsa-pss-rsae-sha256",
-    &[0x0804],
+    &[SignatureScheme::RSA_PSS_RSAE_SHA256],
     Sha256,
-    PssHash::Sha256,
     true
 );
 rsa_pss_entry!(
     /// `rsa_pss_rsae_sha384`. TLS scheme `0x0805`; no X.509 OID.
     PssRsaeSha384,
     "rsa-pss-rsae-sha384",
-    &[0x0805],
+    &[SignatureScheme::RSA_PSS_RSAE_SHA384],
     Sha384,
-    PssHash::Sha384,
     true
 );
 rsa_pss_entry!(
     /// `rsa_pss_rsae_sha512`. TLS scheme `0x0806`; no X.509 OID.
     PssRsaeSha512,
     "rsa-pss-rsae-sha512",
-    &[0x0806],
+    &[SignatureScheme::RSA_PSS_RSAE_SHA512],
     Sha512,
-    PssHash::Sha512,
     true
 );
 
@@ -300,9 +305,8 @@ rsa_pss_entry!(
     /// TLS scheme `rsa_pss_pss_sha256` (`0x0809`).
     PssPssSha256,
     "rsa-pss-pss-sha256",
-    &[0x0809],
+    &[SignatureScheme::RSA_PSS_PSS_SHA256],
     Sha256,
-    PssHash::Sha256,
     false
 );
 rsa_pss_entry!(
@@ -311,9 +315,8 @@ rsa_pss_entry!(
     /// `rsa_pss_pss_sha384` (`0x080A`).
     PssPssSha384,
     "rsa-pss-pss-sha384",
-    &[0x080A],
+    &[SignatureScheme::RSA_PSS_PSS_SHA384],
     Sha384,
-    PssHash::Sha384,
     false
 );
 rsa_pss_entry!(
@@ -322,9 +325,8 @@ rsa_pss_entry!(
     /// `rsa_pss_pss_sha512` (`0x080B`).
     PssPssSha512,
     "rsa-pss-pss-sha512",
-    &[0x080B],
+    &[SignatureScheme::RSA_PSS_PSS_SHA512],
     Sha512,
-    PssHash::Sha512,
     false
 );
 
@@ -341,7 +343,7 @@ macro_rules! rsa_pss_shake_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> &'static str { $id }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
-            fn tls_schemes(&self) -> &'static [u16] { &[] }
+            fn tls_schemes(&self) -> &'static [SignatureScheme] { &[] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 let key = rsa_key(key, KeyUse::PssShake)?;
                 key.verify_pss_shake::<$xof>(message, signature).map_err(Error::Rsa)
@@ -926,8 +928,8 @@ mod tests {
         let a384 = find_by_id("rsa-pss-pss-sha384").unwrap();
         let a512 = find_by_id("rsa-pss-pss-sha512").unwrap();
         assert!(a384.x509_oids().is_empty() && a512.x509_oids().is_empty());
-        assert_eq!(a384.tls_schemes(), &[0x080A]);
-        assert_eq!(a512.tls_schemes(), &[0x080B]);
+        assert_eq!(a384.tls_schemes(), &[SignatureScheme::RSA_PSS_PSS_SHA384]);
+        assert_eq!(a512.tls_schemes(), &[SignatureScheme::RSA_PSS_PSS_SHA512]);
 
         let r384 = pss_spki(Some(pss_params(oid::ID_SHA384, oid::ID_SHA384, 48)));
         let r512 = pss_spki(Some(pss_params(oid::ID_SHA512, oid::ID_SHA512, 64)));

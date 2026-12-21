@@ -45,6 +45,7 @@
 mod ec;
 mod rsa;
 
+pub use crate::tls::codec::SignatureScheme;
 use crate::x509::{AnyPublicKey, Error, SignatureParams};
 
 pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
@@ -66,7 +67,7 @@ pub trait SignatureAlgorithm: Sync + 'static {
     /// TLS 1.3 `SignatureScheme` code points (RFC 8446 §4.2.3) for this
     /// entry. May be empty (e.g. the OID-keyed ECDSA entries, only used in
     /// chains).
-    fn tls_schemes(&self) -> &'static [u16];
+    fn tls_schemes(&self) -> &'static [SignatureScheme];
 
     /// Verifies `signature` over `message` under `key`, with the entry's
     /// default parameters - for the RSA-PSS entries, the TLS 1.3 profile
@@ -162,7 +163,7 @@ pub fn find_by_oid(oid: &[u64]) -> Option<&'static dyn SignatureAlgorithm> {
 pub fn find_by_tls_scheme(scheme: u16) -> Option<&'static dyn SignatureAlgorithm> {
     for algo in ALGORITHMS {
         for entry in algo.tls_schemes() {
-            if *entry == scheme {
+            if *entry == SignatureScheme(scheme) {
                 return Some(*algo);
             }
         }
@@ -243,28 +244,30 @@ mod policy {
         /// also use RSA PKCS#1 with SHA-512. The default key floors are
         /// 2048 bits for RSA and 256 bits for the ECDSA group order.
         pub fn modern() -> Self {
-            let permitted_ids = [
-                "rsa-pkcs1-sha256",
-                "rsa-pkcs1-sha384",
-                "rsa-pss-rsae-sha256",
-                "rsa-pss-rsae-sha384",
-                "rsa-pss-rsae-sha512",
-                "rsa-pss-pss-sha256",
-                "rsa-pss-pss-sha384",
-                "rsa-pss-pss-sha512",
-                // X.509-chain dispatch entries (OID-keyed; any supported curve).
-                // The matched-pair entries below pin the curve for TLS 1.3
-                // CertificateVerify (one per IANA scheme code point).
-                "ecdsa-with-sha256",
-                "ecdsa-with-sha384",
-                "ecdsa-with-sha512",
-                "ecdsa-secp256r1-sha256",
-                "ecdsa-secp384r1-sha384",
-                "ecdsa-secp521r1-sha512",
-                "ed25519",
+            use super::{ec, rsa};
+            let permitted: &[&dyn SignatureAlgorithm] = &[
+                &rsa::Pkcs1Sha256,
+                &rsa::Pkcs1Sha384,
+                &rsa::PssRsaeSha256,
+                &rsa::PssRsaeSha384,
+                &rsa::PssRsaeSha512,
+                &rsa::PssPssSha256,
+                &rsa::PssPssSha384,
+                &rsa::PssPssSha512,
+                &ec::EcdsaSha256AnyCurve,
+                &ec::EcdsaSha384AnyCurve,
+                &ec::EcdsaSha512AnyCurve,
+                &ec::EcdsaP256Sha256,
+                &ec::EcdsaP384Sha384,
+                &ec::EcdsaP521Sha512,
+                &ec::Ed25519,
             ];
-            let mut policy = permitted_ids.into_iter().fold(Self::empty(), Self::permit);
-            policy.insert(super::rsa::Pkcs1Sha512.id(), Use::Chain);
+            let mut policy = Self::empty();
+            for algo in permitted {
+                policy.insert(algo.id(), Use::Handshake);
+                policy.insert(algo.id(), Use::Chain);
+            }
+            policy.insert(rsa::Pkcs1Sha512.id(), Use::Chain);
             policy
         }
 
@@ -459,7 +462,7 @@ mod tests {
                 oids.push(oid);
                 assert_eq!(find_by_oid(oid).unwrap().id(), id, "OID {oid:?}");
             }
-            for &scheme in algo.tls_schemes() {
+            for &SignatureScheme(scheme) in algo.tls_schemes() {
                 assert!(
                     !schemes.contains(&scheme),
                     "{id}: duplicate TLS scheme {scheme:#06x}"

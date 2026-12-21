@@ -92,61 +92,77 @@ u16_id!(
     }
 );
 
-u16_id!(
-    /// A signature scheme (RFC 8446 §4.2.3).
-    SignatureScheme {
-        /// rsa_pkcs1_sha256 (RFC 8446 §4.4.3 forbids in `CertificateVerify`,
-        /// retained for the wire-level rejection check in [`Self::is_rsa_pkcs1`]).
-        RSA_PKCS1_SHA256 = 0x0401,
-        /// ecdsa_secp256r1_sha256.
-        ECDSA_SECP256R1_SHA256 = 0x0403,
-        /// rsa_pkcs1_sha384 (same rationale as `RSA_PKCS1_SHA256`).
-        RSA_PKCS1_SHA384 = 0x0501,
-        /// rsa_pkcs1_sha512 (same rationale).
-        RSA_PKCS1_SHA512 = 0x0601,
-        /// ecdsa_secp384r1_sha384.
-        ECDSA_SECP384R1_SHA384 = 0x0503,
-        /// ecdsa_secp521r1_sha512.
-        ECDSA_SECP521R1_SHA512 = 0x0603,
-        /// ed25519 (PureEdDSA).
-        ED25519 = 0x0807,
-        /// rsa_pss_rsae_sha256.
-        RSA_PSS_RSAE_SHA256 = 0x0804,
-        /// rsa_pss_rsae_sha384.
-        RSA_PSS_RSAE_SHA384 = 0x0805,
-        /// rsa_pss_rsae_sha512.
-        RSA_PSS_RSAE_SHA512 = 0x0806,
-        /// rsa_pss_pss_sha256 (RFC 8446 §4.2.3): RSASSA-PSS under a key the
-        /// certificate carries as `id-RSASSA-PSS` (RFC 4055), where the
-        /// `rsa_pss_rsae_*` schemes require an `rsaEncryption` SPKI.
-        RSA_PSS_PSS_SHA256 = 0x0809,
-        /// rsa_pss_pss_sha384.
-        RSA_PSS_PSS_SHA384 = 0x080A,
-        /// rsa_pss_pss_sha512.
-        RSA_PSS_PSS_SHA512 = 0x080B,
-        /// ecdsa_brainpoolP256r1tls13_sha256 (RFC 8734). TLS 1.3 only: RFC
-        /// 8734 §2 forbids these code points in TLS 1.2 `signature_algorithms`.
-        #[cfg_attr(not(test), expect(dead_code))]
-        ECDSA_BRAINPOOLP256R1TLS13_SHA256 = 0x081A,
-        /// ecdsa_brainpoolP384r1tls13_sha384 (RFC 8734). TLS 1.3 only.
-        #[cfg_attr(not(test), expect(dead_code))]
-        ECDSA_BRAINPOOLP384R1TLS13_SHA384 = 0x081B,
-        /// ecdsa_brainpoolP512r1tls13_sha512 (RFC 8734). TLS 1.3 only.
-        #[cfg_attr(not(test), expect(dead_code))]
-        ECDSA_BRAINPOOLP512R1TLS13_SHA512 = 0x081C,
-        /// ml-dsa-44 (draft-ietf-tls-mldsa). The TLS 1.3 wire format for
-        /// these schemes carries the raw ML-DSA signature bytes in the
-        /// `CertificateVerify` body (no DER wrapping).
-        #[cfg_attr(not(test), expect(dead_code))]
-        MLDSA44 = 0x0904,
-        /// ml-dsa-65 (draft-ietf-tls-mldsa).
-        #[cfg_attr(not(test), expect(dead_code))]
-        MLDSA65 = 0x0905,
-        /// ml-dsa-87 (draft-ietf-tls-mldsa).
-        #[cfg_attr(not(test), expect(dead_code))]
-        MLDSA87 = 0x0906,
-    }
-);
+impl NamedGroup {
+    /// Default TLS 1.3 preference, including all implemented TLS 1.3 groups.
+    #[allow(
+        dead_code,
+        reason = "engine group negotiation still owns its preference lists"
+    )]
+    pub(crate) const TLS13: [Self; 4] = [
+        Self::X25519MLKEM768,
+        Self::X25519,
+        Self::SECP256R1,
+        Self::SECP384R1,
+    ];
+
+    /// Default TLS 1.2 preference, in the TLS 1.3 order without the hybrid.
+    #[allow(
+        dead_code,
+        reason = "engine group negotiation still owns its preference lists"
+    )]
+    pub(crate) const TLS12: [Self; 3] = [Self::TLS13[1], Self::TLS13[2], Self::TLS13[3]];
+}
+
+/// A TLS signature scheme code point (RFC 8446 §4.2.3).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct SignatureScheme(pub u16);
+
+impl SignatureScheme {
+    /// rsa_pkcs1_sha256 (RFC 8446 §4.4.3 forbids in `CertificateVerify`,
+    /// retained for the wire-level rejection check in [`Self::is_rsa_pkcs1`]).
+    pub const RSA_PKCS1_SHA256: Self = Self(0x0401);
+    /// ecdsa_secp256r1_sha256.
+    pub const ECDSA_SECP256R1_SHA256: Self = Self(0x0403);
+    /// rsa_pkcs1_sha384 (same rationale as `RSA_PKCS1_SHA256`).
+    pub const RSA_PKCS1_SHA384: Self = Self(0x0501);
+    /// rsa_pkcs1_sha512 (same rationale).
+    pub const RSA_PKCS1_SHA512: Self = Self(0x0601);
+    /// ecdsa_secp384r1_sha384.
+    pub const ECDSA_SECP384R1_SHA384: Self = Self(0x0503);
+    /// ecdsa_secp521r1_sha512.
+    pub const ECDSA_SECP521R1_SHA512: Self = Self(0x0603);
+    /// ed25519 (PureEdDSA).
+    pub const ED25519: Self = Self(0x0807);
+    /// rsa_pss_rsae_sha256.
+    pub const RSA_PSS_RSAE_SHA256: Self = Self(0x0804);
+    /// rsa_pss_rsae_sha384.
+    pub const RSA_PSS_RSAE_SHA384: Self = Self(0x0805);
+    /// rsa_pss_rsae_sha512.
+    pub const RSA_PSS_RSAE_SHA512: Self = Self(0x0806);
+    /// rsa_pss_pss_sha256 (RFC 8446 §4.2.3): RSASSA-PSS under a key the
+    /// certificate carries as `id-RSASSA-PSS` (RFC 4055), where the
+    /// `rsa_pss_rsae_*` schemes require an `rsaEncryption` SPKI.
+    pub const RSA_PSS_PSS_SHA256: Self = Self(0x0809);
+    /// rsa_pss_pss_sha384.
+    pub const RSA_PSS_PSS_SHA384: Self = Self(0x080A);
+    /// rsa_pss_pss_sha512.
+    pub const RSA_PSS_PSS_SHA512: Self = Self(0x080B);
+    /// ecdsa_brainpoolP256r1tls13_sha256 (RFC 8734). TLS 1.3 only: RFC
+    /// 8734 §2 forbids these code points in TLS 1.2 `signature_algorithms`.
+    pub const ECDSA_BRAINPOOLP256R1TLS13_SHA256: Self = Self(0x081A);
+    /// ecdsa_brainpoolP384r1tls13_sha384 (RFC 8734). TLS 1.3 only.
+    pub const ECDSA_BRAINPOOLP384R1TLS13_SHA384: Self = Self(0x081B);
+    /// ecdsa_brainpoolP512r1tls13_sha512 (RFC 8734). TLS 1.3 only.
+    pub const ECDSA_BRAINPOOLP512R1TLS13_SHA512: Self = Self(0x081C);
+    /// ml-dsa-44 (draft-ietf-tls-mldsa). The TLS 1.3 wire format for
+    /// these schemes carries the raw ML-DSA signature bytes in the
+    /// `CertificateVerify` body (no DER wrapping).
+    pub const MLDSA44: Self = Self(0x0904);
+    /// ml-dsa-65 (draft-ietf-tls-mldsa).
+    pub const MLDSA65: Self = Self(0x0905);
+    /// ml-dsa-87 (draft-ietf-tls-mldsa).
+    pub const MLDSA87: Self = Self(0x0906);
+}
 
 impl SignatureScheme {
     /// Whether this scheme is one of the `rsa_pkcs1_*` family (high byte
@@ -194,6 +210,97 @@ impl SignatureScheme {
     }
 }
 
+/// Certificate types implemented by the TLS engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CertType {
+    /// A DER-encoded X.509 certificate chain.
+    #[default]
+    X509 = 0,
+    /// A bare DER-encoded SubjectPublicKeyInfo.
+    RawPublicKey = 2,
+}
+
+impl CertType {
+    /// The TLS certificate type code point.
+    pub const fn codepoint(self) -> u8 {
+        self as u8
+    }
+
+    /// Recognizes certificate types supported locally.
+    #[allow(
+        dead_code,
+        reason = "the codec preserves unknown offers for engine negotiation"
+    )]
+    pub const fn from_codepoint(codepoint: u8) -> Option<Self> {
+        match codepoint {
+            cert_type::X509 => Some(Self::X509),
+            cert_type::RAW_PUBLIC_KEY => Some(Self::RawPublicKey),
+            _ => None,
+        }
+    }
+}
+
+/// An ordered, nonempty list of supported certificate types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "engine configuration still owns certificate preference storage"
+)]
+pub struct CertTypePreference(alloc::vec::Vec<CertType>);
+
+#[allow(
+    dead_code,
+    reason = "engine configuration still owns certificate preference storage"
+)]
+impl CertTypePreference {
+    /// Copies the preferences, defaulting to X.509 when the slice is empty.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "engine configuration still owns certificate preference storage"
+        )
+    )]
+    pub fn new(types: &[CertType]) -> Self {
+        if types.is_empty() {
+            Self::default()
+        } else {
+            Self(types.to_vec())
+        }
+    }
+
+    /// The certificate types in preference order.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "engine configuration still owns certificate preference storage"
+        )
+    )]
+    pub fn as_slice(&self) -> &[CertType] {
+        &self.0
+    }
+
+    /// Whether this preference permits only X.509 certificates.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "engine configuration still owns certificate preference storage"
+        )
+    )]
+    pub fn is_x509_only(&self) -> bool {
+        self.0.iter().all(|ty| *ty == CertType::X509)
+    }
+}
+
+impl Default for CertTypePreference {
+    fn default() -> Self {
+        Self(alloc::vec![CertType::X509])
+    }
+}
+
 /// IANA `TLS Certificate Types` (RFC 7250 §3). The value is the single byte
 /// carried in the `client_certificate_type` / `server_certificate_type`
 /// extension lists and, on the server's reply in EncryptedExtensions, as
@@ -201,13 +308,13 @@ impl SignatureScheme {
 pub(crate) mod cert_type {
     /// `X509 = 0` (RFC 7250 §3) - the default. The TLS 1.3 `Certificate`
     /// message carries DER-encoded X.509 certificates, as in RFC 8446 §4.4.2.
-    pub(crate) const X509: u8 = 0;
+    pub(crate) const X509: u8 = super::CertType::X509.codepoint();
     /// `RawPublicKey = 2` (RFC 7250 §3). The TLS 1.3 `Certificate` message
     /// carries a single CertificateEntry whose body is the bare
     /// `SubjectPublicKeyInfo` DER, with no surrounding X.509 cert and no
     /// chain. Trust is established out-of-band (a pre-provisioned key, an
     /// allowlist of accepted SPKIs, or DANE).
-    pub(crate) const RAW_PUBLIC_KEY: u8 = 2;
+    pub(crate) const RAW_PUBLIC_KEY: u8 = super::CertType::RawPublicKey.codepoint();
 }
 
 u16_id!(
@@ -306,3 +413,28 @@ u16_id!(
         ECH_OUTER_EXTENSIONS = 0xfd00,
     }
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificate_preferences_default_to_x509() {
+        let defaults = CertTypePreference::new(&[]);
+        assert_eq!(defaults.as_slice(), &[CertType::X509]);
+        assert!(defaults.is_x509_only());
+
+        let mixed = CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
+        assert!(!mixed.is_x509_only());
+        for &ty in mixed.as_slice() {
+            assert_eq!(CertType::from_codepoint(ty.codepoint()), Some(ty));
+        }
+        assert_eq!(CertType::from_codepoint(1), None);
+    }
+
+    #[test]
+    fn tls12_groups_exclude_the_tls13_hybrid() {
+        assert_eq!(NamedGroup::TLS13[0], NamedGroup::X25519MLKEM768);
+        assert_eq!(NamedGroup::TLS12, NamedGroup::TLS13[1..]);
+    }
+}

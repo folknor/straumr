@@ -25,7 +25,7 @@
 //! a single type holds either a 32- or 48-byte secret.
 
 use super::{aead::AeadKey, suite::AeadAlg};
-use crate::hash::{Digest, Hmac, Sha256, Sha384};
+use crate::hash::{Digest, HashId, Hmac, IdentifiedDigest};
 use crate::kdf::{Prk, hkdf_expand, hkdf_extract};
 use crate::tls::Error;
 use alloc::vec::Vec;
@@ -88,21 +88,43 @@ pub enum HashAlg {
     Sha384,
 }
 
+// Keep the TLS suite hash set separate from the broader signature hash set.
+macro_rules! with_suite_hash {
+    ($alg:expr, |$digest:ident| $body:expr) => {
+        match $alg {
+            HashAlg::Sha256 => {
+                type $digest = $crate::hash::Sha256;
+                $body
+            }
+            HashAlg::Sha384 => {
+                type $digest = $crate::hash::Sha384;
+                $body
+            }
+        }
+    };
+}
+
+pub(super) use with_suite_hash;
+
 impl HashAlg {
+    /// The SHA-2 registry identity of this suite hash.
+    pub fn id(self) -> HashId {
+        with_suite_hash!(self, |D| D::ID)
+    }
+
     /// The digest output length in bytes.
     pub(crate) fn output_len(self) -> usize {
-        match self {
-            HashAlg::Sha256 => 32,
-            HashAlg::Sha384 => 48,
-        }
+        self.id().output_len()
     }
 
     /// `Transcript-Hash(messages)` for the given bytes.
     pub(crate) fn hash(self, messages: &[u8]) -> Secret {
-        match self {
-            HashAlg::Sha256 => Secret::new(Sha256::digest(messages).as_ref()),
-            HashAlg::Sha384 => Secret::new(Sha384::digest(messages).as_ref()),
-        }
+        with_suite_hash!(self, |D| Secret::new(D::digest(messages).as_ref()))
+    }
+
+    /// Computes a handshake MAC with the negotiated digest.
+    pub(crate) fn hmac(self, key: &[u8], message: &[u8]) -> Secret {
+        with_suite_hash!(self, |D| Secret::new(Hmac::<D>::mac(key, message).as_ref()))
     }
 }
 
@@ -147,10 +169,7 @@ pub(crate) fn expand_label_dyn(
     context: &[u8],
     out: &mut [u8],
 ) {
-    match alg {
-        HashAlg::Sha256 => expand_label::<Sha256>(secret, label, context, out),
-        HashAlg::Sha384 => expand_label::<Sha384>(secret, label, context, out),
-    }
+    with_suite_hash!(alg, |D| expand_label::<D>(secret, label, context, out));
 }
 
 /// `Derive-Secret(secret, label, transcript_hash)` - an HKDF-Expand-Label whose
@@ -169,10 +188,9 @@ pub(crate) fn derive_secret(
 
 /// `HKDF-Extract(salt, ikm)` dispatched on the negotiated hash.
 pub(crate) fn extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Secret {
-    match alg {
-        HashAlg::Sha256 => Secret::new(hkdf_extract::<Sha256>(salt, ikm).as_bytes()),
-        HashAlg::Sha384 => Secret::new(hkdf_extract::<Sha384>(salt, ikm).as_bytes()),
-    }
+    with_suite_hash!(alg, |D| Secret::new(
+        hkdf_extract::<D>(salt, ikm).as_bytes()
+    ))
 }
 
 /// The TLS 1.3 key schedule, carried through the handshake.
@@ -414,13 +432,27 @@ pub(crate) fn finished_verify_data(
     transcript_hash: &[u8],
 ) -> Secret {
     let fk = finished_key(alg, traffic_secret);
-    match alg {
-        HashAlg::Sha256 => {
-            Secret::new(Hmac::<Sha256>::mac(fk.as_slice(), transcript_hash).as_ref())
-        }
-        HashAlg::Sha384 => {
-            Secret::new(Hmac::<Sha384>::mac(fk.as_slice(), transcript_hash).as_ref())
-        }
+    alg.hmac(fk.as_slice(), transcript_hash)
+}
+
+/// Verifies a TLS 1.3 Finished MAC using the handshake traffic secret.
+#[allow(
+    dead_code,
+    reason = "Finished consumption belongs to the handshake engines"
+)]
+pub(crate) fn verify_finished(
+    alg: HashAlg,
+    traffic_secret: &Secret,
+    transcript_hash: &[u8],
+    presented: &[u8],
+) -> Result<(), Error> {
+    use crate::ct::ConstantTimeEq;
+
+    let expected = finished_verify_data(alg, traffic_secret, transcript_hash);
+    if bool::from(expected.as_slice().ct_eq(presented)) {
+        Ok(())
+    } else {
+        Err(Error::DecryptError)
     }
 }
 
@@ -428,6 +460,34 @@ pub(crate) fn finished_verify_data(
 mod tests {
     use super::*;
     use crate::test_util::from_hex;
+
+    #[test]
+    fn finished_rejects_wrong_contents_and_length() {
+        for alg in [HashAlg::Sha256, HashAlg::Sha384] {
+            let traffic_secret = alg.hash(b"handshake traffic");
+            let transcript = alg.hash(b"handshake transcript");
+            let transcript = transcript.as_slice();
+            let expected = finished_verify_data(alg, &traffic_secret, transcript);
+            let expected = expected.as_slice();
+
+            assert!(verify_finished(alg, &traffic_secret, transcript, expected).is_ok());
+            assert!(matches!(
+                verify_finished(
+                    alg,
+                    &traffic_secret,
+                    transcript,
+                    &expected[..expected.len() - 1]
+                ),
+                Err(Error::DecryptError)
+            ));
+            let mut altered = expected.to_vec();
+            altered[0] ^= 1;
+            assert!(matches!(
+                verify_finished(alg, &traffic_secret, transcript, &altered),
+                Err(Error::DecryptError)
+            ));
+        }
+    }
 
     // RFC 8448 §3 "Simple 1-RTT Handshake" key-schedule trace (SHA-256 /
     // TLS_AES_128_GCM_SHA256).

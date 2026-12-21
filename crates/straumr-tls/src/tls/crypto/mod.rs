@@ -25,11 +25,13 @@ pub use schedule::HashAlg;
 #[allow(unused_imports)]
 pub(crate) use schedule::{
     KeySchedule, Secret, binder_finished_key, expand_label_dyn, extract, finished_verify_data,
-    next_traffic_secret, psk_from_resumption, tls_exporter,
+    next_traffic_secret, psk_from_resumption, tls_exporter, verify_finished,
 };
 #[allow(unused_imports)]
 pub(crate) use sign::{certificate_verify_content, verify_signature, verify_signature_tls12};
 #[allow(unused_imports)]
 pub(crate) use suite::{
-    AeadAlg, SuiteParams, lookup as lookup_suite, supported as supported_suites,
+    AeadAlg, SigKind, SuiteParams, SupportedCipherSuite, lookup as lookup_suite,
+    lookup_any as lookup_any_suite, supported as supported_suites,
+    supported_for as supported_suites_for,
 };
