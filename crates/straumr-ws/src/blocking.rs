@@ -72,11 +72,10 @@ use std::{
 
 use crate::{
     close::CloseCode,
-    conn::{Connection, GiveUp, Polled, State},
-    ending::Ending,
-    error::{Error, WsError, again, is_timeout},
+    conn::{Connection, Polled},
+    ending::{Attempts, Driver, ReadFeedback, Request, Step},
+    error::{Error, WsError, is_timeout},
     handshake::{ClientHandshake, HeadReader, ServerHandshake},
-    keepalive::{Millis, Tick},
     message::{Message, Received},
     policy::{AcceptPolicy, Acceptor},
 };
@@ -425,30 +424,15 @@ fn connect_handshake<S: Read + Write>(
 /// See the [module](self) and [`WebSocket::from_upgraded`].
 pub struct WebSocket<S> {
     stream: S,
-    connection: Connection,
+    driver: Driver,
     start: Instant,
     clock: Box<dyn Fn() -> Instant + Send + Sync>,
-    /// Why writing stopped. It stays: nothing is written after it.
-    write_failed: Option<io::Error>,
-    /// Why the echo of the peer's Close did not leave, until it is reported.
-    unreported: Option<Error>,
-    /// The peer's Close, until its echo is written.
-    held: Option<Message>,
-    ending: Ending,
-    /// The stream took bytes it was not yet asked to flush.
-    unflushed: bool,
-    /// A timeout found while a message was being delivered.
-    overdue: Option<WsError>,
-    /// Bytes were read since the last tick.
-    unticked: bool,
-    /// The stream failed: nothing more is read or written.
-    dead: bool,
 }
 
 impl<S> fmt::Debug for WebSocket<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebSocket")
-            .field("connection", &self.connection)
+            .field("connection", &self.driver.conn)
             .finish_non_exhaustive()
     }
 }
@@ -480,27 +464,15 @@ impl<S: Read + Write> WebSocket<S> {
     pub fn from_upgraded_with_clock(
         stream: S,
         leftover: &[u8],
-        mut connection: Connection,
+        connection: Connection,
         clock: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> Self {
-        // Starts the idle clock; nothing can be due yet.
-        let _idle_tick = connection.on_time(Millis(0));
-        connection.feed_all(leftover);
-        let ending = Ending::new(connection.limits().close_search());
         Self {
             stream,
-            connection,
+            driver: Driver::new(connection, leftover),
             start: clock(),
             // budget: fixed: one clock handle
             clock: Box::new(clock),
-            write_failed: None,
-            unreported: None,
-            held: None,
-            ending,
-            unflushed: false,
-            overdue: None,
-            unticked: false,
-            dead: false,
         }
     }
 
@@ -508,45 +480,49 @@ impl<S: Read + Write> WebSocket<S> {
         (self.clock)().saturating_duration_since(self.start)
     }
 
-    /// Starts the deadline once the connection is no longer open, whoever
-    /// ended it.
-    fn watch(&mut self) {
-        if self.connection.state() != State::Open {
-            self.connection.start_ending(self.elapsed());
-        }
-    }
-
-    fn expired(&self) -> bool {
-        self.connection.ending_expired(self.elapsed())
-    }
-
-    /// What to report for `e`: the write that failed first, if one did.
-    fn failure(&mut self, e: WsError) -> Error {
-        match &self.write_failed {
-            Some(first) => {
-                self.connection.give_up(GiveUp::Transport);
-                self.dead = true;
-                Error::Io(again(first))
+    fn pump<T>(
+        &mut self,
+        mut turn: Attempts,
+        mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Step<T>,
+    ) -> Result<T, Error> {
+        loop {
+            let now = self.elapsed();
+            match step(&mut self.driver, now, &mut turn) {
+                Ok(result) => return result,
+                Err(Request::Write) => {
+                    let result = self.stream.write(self.driver.conn.output());
+                    self.driver.wrote(self.elapsed(), &mut turn, result);
+                }
+                Err(Request::Flush) => {
+                    let result = self.stream.flush();
+                    self.driver.flushed(self.elapsed(), &mut turn, result);
+                }
+                Err(Request::Read {
+                    max,
+                    discard: false,
+                }) => {
+                    let buf = self.driver.conn.read_buf();
+                    let size = max.map_or(buf.len(), |limit| limit.min(buf.len()));
+                    let result = match self.stream.read(&mut buf[..size]) {
+                        Ok(0) => ReadFeedback::Eof,
+                        Ok(n) => {
+                            self.driver.conn.commit(n);
+                            ReadFeedback::Bytes(n)
+                        }
+                        Err(e) if is_timeout(&e) => ReadFeedback::Timeout(e),
+                        Err(e) => ReadFeedback::Failed(e),
+                    };
+                    self.driver
+                        .read(self.elapsed(), &mut turn, max.is_some(), result);
+                }
+                Err(Request::Shutdown | Request::Read { discard: true, .. }) => {
+                    unreachable!("caller owns blocking teardown")
+                }
+                Err(Request::Wait(at)) => {
+                    unreachable!("blocking I/O returned without a result before {at:?}")
+                }
             }
-            None => Error::Protocol(e),
         }
-    }
-
-    /// The peer did not answer this end's Close in time.
-    fn timed_out(&mut self) -> Error {
-        self.connection.give_up(GiveUp::CloseTimeout);
-        self.dead = true;
-        WsError::CloseTimeout.into()
-    }
-
-    /// Ticks the timers after a read; an expiry is written and returned. A
-    /// failure to write is found again by whoever writes next.
-    fn tick(&mut self, now: Duration) -> Result<(), Error> {
-        let result = self.connection.tick(now);
-        if !matches!(result, Ok(Tick::Nothing)) {
-            drop(self.flush());
-        }
-        result.map(drop).map_err(Error::Protocol)
     }
 
     /// Reads until a message, Ping, Pong, or Close arrives. Pings are
@@ -597,156 +573,26 @@ impl<S: Read + Write> WebSocket<S> {
     fn receive<T>(
         &mut self,
         mut poll_message: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
-        wrap_close: impl FnOnce(Message) -> T,
+        wrap_close: impl Fn(Message) -> T,
     ) -> Result<T, Error> {
-        if let Some(e) = self.overdue.take() {
-            drop(self.flush());
-            return Err(self.failure(e));
+        let message = self.pump(Attempts::blocking(), |driver, now, turn| {
+            driver.receive(now, turn, &mut poll_message, &wrap_close)
+        })?;
+        // Automatic replies are best effort. A write failure stays in the
+        // driver, and cannot take back a message already delivered.
+        if self.driver.conn.buffered_output() > 0 {
+            drop(self.pump(Attempts::blocking(), Driver::drain));
         }
-        loop {
-            if self.held.is_some() {
-                return self.deliver_close().map(wrap_close);
-            }
-            self.watch();
-            let late = self.expired();
-            // The close search discards data, so it must leave the caller's buffer alone.
-            let polled = if late {
-                self.connection.poll_close_search()
-            } else {
-                poll_message(&mut self.connection)
-            };
-            match polled {
-                Ok(Polled::Close(message)) => {
-                    self.held = Some(message);
-                    continue;
-                }
-                Ok(Polled::Discarded) => continue,
-                Ok(Polled::Message(message)) => {
-                    // An unfinished message may be overdue behind this one.
-                    // The connection fails now; the caller hears of it next.
-                    self.overdue = self.connection.check_progress(self.elapsed()).err();
-                    // The Pong. A failure waits until what was received has
-                    // been delivered, a timeout leaves it queued.
-                    if self.connection.buffered_output() > 0 {
-                        drop(self.flush());
-                    }
-                    return Ok(message);
-                }
-                Ok(Polled::Closed) => {
-                    if self.dead {
-                        return Err(Error::Closed);
-                    }
-                    if let Some(e) = self.unreported.take() {
-                        self.dead = true;
-                        return Err(e);
-                    }
-                    // A failure was told already: that its Close did not
-                    // leave either is no news. A timeout can be retried.
-                    return Err(match self.flush() {
-                        Err(e) if e.is_timeout() => e,
-                        _ => Error::Closed,
-                    });
-                }
-                Ok(Polled::NeedInput) => {}
-                Err(e) => {
-                    // Asked first: the Close this failure queues may fail too,
-                    // and that is no news.
-                    let e = self.failure(e);
-                    drop(self.flush());
-                    return Err(e);
-                }
-            }
-            if self.dead {
-                return Err(Error::Closed);
-            }
-            if let Some(e) = &self.write_failed {
-                self.connection.give_up(GiveUp::Transport);
-                self.dead = true;
-                return Err(Error::Io(again(e)));
-            }
-            // The last turn's flush may have met the deadline.
-            let now = self.elapsed();
-            let late = late || self.connection.ending_expired(now);
-            if late && self.ending.exhausted() {
-                return Err(self.timed_out());
-            }
-            // Ticked once for each read, after its bytes were parsed, and
-            // never just because the caller came back: one that was slow is
-            // not an idle peer, and what it missed is still in the stream.
-            // Past the deadline the search has its own bound, and a frame that
-            // is overdue may stand in front of the Close.
-            if core::mem::take(&mut self.unticked) && !late {
-                self.tick(now)?;
-            }
-            // Two ends that both wait to write get nowhere: what cannot be
-            // written yet waits, and the read goes on.
-            if !late {
-                match self.flush() {
-                    Err(e) if e.is_timeout() => {}
-                    // It failed, or the deadline passed: that is looked at
-                    // above.
-                    Err(_) => continue,
-                    Ok(()) => {}
-                }
-            }
-            let buf = self.connection.read_buf();
-            let read_len = if late {
-                buf.len().min(self.ending.remaining())
-            } else {
-                buf.len()
-            };
-            match self.stream.read(&mut buf[..read_len]) {
-                Ok(0) => self.connection.feed_eof(),
-                Ok(n) => {
-                    self.connection.commit(n);
-                    self.unticked = true;
-                    if late {
-                        self.ending.searched(n);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    if late {
-                        self.ending.searched(0);
-                    }
-                }
-                Err(e) if is_timeout(&e) => {
-                    let now = self.elapsed();
-                    if self.connection.ending_expired(now) {
-                        return Err(self.timed_out());
-                    }
-                    self.tick(now)?;
-                    return Err(Error::Io(e));
-                }
-                Err(e) => {
-                    self.connection.start_ending(self.elapsed());
-                    self.connection.give_up(GiveUp::Transport);
-                    self.dead = true;
-                    return Err(Error::Io(e));
-                }
-            }
-        }
+        Ok(message)
     }
 
-    /// Returns the peer's Close once the echo is written, so that a caller
-    /// may drop the stream when it sees it. Why it could not be written comes
-    /// from the next read. Timeouts are the caller's to retry, up to the
-    /// deadline.
-    fn deliver_close(&mut self) -> Result<Message, Error> {
-        match self.flush() {
-            Err(e) if e.is_timeout() => return Err(e),
-            result => self.unreported = result.err(),
-        }
-        self.held.take().ok_or(Error::Closed)
-    }
-
-    /// Writes what a send queued. One that was refused because the connection
-    /// is closing is [`Error::Closed`].
-    fn sent(&mut self, queued: Result<(), WsError>) -> Result<(), Error> {
-        // Also for one that was refused: a Close may have been queued on the
-        // connection itself.
-        self.watch();
-        queued.map_err(Error::refused)?;
-        self.flush()
+    fn queue(
+        &mut self,
+        send: impl FnOnce(&mut Connection) -> Result<(), WsError>,
+    ) -> Result<(), Error> {
+        self.driver.sendable(self.elapsed())?;
+        send(&mut self.driver.conn).map_err(Error::refused)?;
+        self.pump(Attempts::blocking(), Driver::drain)
     }
 
     /// Sends a text message.
@@ -768,8 +614,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn send_text(&mut self, text: &str) -> Result<(), Error> {
-        let queued = self.connection.send_text(text);
-        self.sent(queued)
+        self.queue(|conn| conn.send_text(text))
     }
 
     /// Sends a binary message.
@@ -790,8 +635,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
-        let queued = self.connection.send_binary(data);
-        self.sent(queued)
+        self.queue(|conn| conn.send_binary(data))
     }
 
     /// Sets the keepalive and timeout rules of the connection (see
@@ -810,7 +654,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// ```
     #[must_use]
     pub fn with_keepalive(mut self, keepalive: crate::Keepalive) -> Self {
-        self.connection = self.connection.with_keepalive(keepalive);
+        self.driver.conn = self.driver.conn.with_keepalive(keepalive);
         self
     }
 
@@ -824,8 +668,7 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// See the [module](self).
     pub fn send(&mut self, message: &Message) -> Result<(), Error> {
-        let queued = self.connection.send(message);
-        self.sent(queued)
+        self.queue(|conn| conn.send(message))
     }
 
     /// Sends a Ping.
@@ -846,8 +689,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
-        let queued = self.connection.send_ping(payload);
-        self.sent(queued)
+        self.queue(|conn| conn.send_ping(payload))
     }
 
     /// Starts the closing handshake. Complete it with
@@ -870,8 +712,10 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error> {
-        let queued = self.connection.close(code, reason);
-        self.sent(queued)
+        self.driver.sendable(self.elapsed())?;
+        self.pump(Attempts::blocking(), |driver, now, turn| {
+            driver.close(now, turn, code, reason)
+        })
     }
 
     /// Completes the closing handshake, starting it with
@@ -900,16 +744,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn finish(&mut self) -> Result<(), Error> {
-        if self.connection.state() == State::Open && !self.dead {
-            self.close(CloseCode::NORMAL, "")?;
-        }
-        loop {
-            match self.read() {
-                Ok(_) => {}
-                Err(Error::Closed) => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
+        self.pump(Attempts::blocking(), Driver::finish)
     }
 
     /// Writes everything queued and flushes the stream.
@@ -926,57 +761,7 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// See [`send_text`](Self::send_text).
     pub fn flush(&mut self) -> Result<(), Error> {
-        self.watch();
-        if let Some(e) = &self.write_failed {
-            if self.connection.state() == State::Closed {
-                self.connection.give_up(GiveUp::Transport);
-            }
-            return Err(Error::Io(again(e)));
-        }
-        if self.dead {
-            return Err(Error::Closed);
-        }
-        loop {
-            let queued = self.connection.buffered_output() > 0;
-            if self.expired() {
-                self.connection.expire_transport();
-                if queued || self.unflushed {
-                    return Err(WsError::CloseTimeout.into());
-                }
-                return Ok(());
-            }
-            let result = if queued {
-                match self.stream.write(self.connection.output()) {
-                    Ok(0) => Err(io::ErrorKind::WriteZero.into()),
-                    Ok(n) => {
-                        self.connection.advance_output(n);
-                        self.unflushed = true;
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                self.stream.flush()
-            };
-            match result {
-                Ok(()) if queued => {}
-                Ok(()) => {
-                    self.unflushed = false;
-                    return Ok(());
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    if !is_timeout(&e) {
-                        self.write_failed = Some(again(&e));
-                        self.connection.start_ending(self.elapsed());
-                        if self.connection.state() == State::Closed {
-                            self.connection.give_up(GiveUp::Transport);
-                        }
-                    }
-                    return Err(Error::Io(e));
-                }
-            }
-        }
+        self.pump(Attempts::explicit_flush(), Driver::drain)
     }
 }
 
@@ -994,7 +779,7 @@ impl<S> WebSocket<S> {
     /// ```
     #[must_use]
     pub fn connection(&self) -> &Connection {
-        &self.connection
+        &self.driver.conn
     }
 
     /// The connection, mutably, for example to send a fragmented message:
@@ -1012,7 +797,7 @@ impl<S> WebSocket<S> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn connection_mut(&mut self) -> &mut Connection {
-        &mut self.connection
+        &mut self.driver.conn
     }
 
     /// The stream.

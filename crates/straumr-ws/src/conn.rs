@@ -2012,6 +2012,17 @@ impl Connection {
         self.tick(Duration::from_millis(now.0))
     }
 
+    /// Establish the idle baseline without judging the peer. Even a zero
+    /// timeout has to let the driver poll buffered input before it ticks.
+    pub(crate) fn start_driver(&mut self) {
+        self.clock
+            .last_rx
+            .get_or_insert(ClockMillis::new(self.clock.now));
+        if !self.is_open() {
+            self.start_ending(Duration::ZERO);
+        }
+    }
+
     /// Drivers keep the fractional millisecond for a failure on this tick.
     /// They check expiry against the same sample before calling this, so
     /// the parser stays live for their late search.

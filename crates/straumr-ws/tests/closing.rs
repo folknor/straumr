@@ -4,8 +4,8 @@
 
 mod common;
 
-use common::{Ev, client_frame, close_payload, decode_frames, drive, server_frame};
-use straumr_ws::{CloseCode, Connection, Event, State, WsError, frame::Opcode};
+use common::{Ev, client_frame, close_payload, decode_frames, drive, raw, server_frame};
+use straumr_ws::{CloseCode, Connection, Event, Limits, State, WsError, frame::Opcode};
 
 #[test]
 fn test_close_server_initiated_completes() {
@@ -189,4 +189,59 @@ fn test_failure_reported_once_then_closed() {
         server.send_text("x"),
         Err(WsError::Refused(straumr_ws::CallRefusal::ConnectionFailed))
     ));
+}
+
+#[test]
+fn protocol_failures_emit_their_close_code() {
+    let small = Limits::new().with_max_frame(1000).with_max_message(2500);
+    let over = [
+        client_frame(0x2, false, &[0; 1000]),
+        client_frame(0x0, false, &[0; 1000]),
+        client_frame(0x0, true, &[0; 501]),
+    ]
+    .concat();
+    let cases: [(Vec<u8>, WsError, u16); 11] = [
+        (server_frame(0x1, true, b"x"), WsError::UnmaskedFrame, 1002),
+        (raw(0xC1, true, b"x"), WsError::ReservedBits, 1002),
+        (raw(0x83, true, b"x"), WsError::ReservedOpcode, 1002),
+        (
+            client_frame(0x9, false, b"x"),
+            WsError::FragmentedControl,
+            1002,
+        ),
+        (
+            client_frame(0x0, true, b"x"),
+            WsError::UnexpectedContinuation,
+            1002,
+        ),
+        (client_frame(0x1, true, b"\xff"), WsError::InvalidUtf8, 1007),
+        (
+            client_frame(0x2, true, &[0; 1001]),
+            WsError::FrameTooLarge,
+            1009,
+        ),
+        (
+            [client_frame(0x2, false, b"x"), client_frame(0x2, true, b"")].concat(),
+            WsError::ExpectedContinuation,
+            1002,
+        ),
+        (
+            client_frame(0x8, true, &[0x03, 0xed]),
+            WsError::InvalidCloseCode,
+            1002,
+        ),
+        (over, WsError::MessageTooLarge, 1009),
+        (
+            client_frame(0x8, true, &[3]),
+            WsError::InvalidClosePayload,
+            1002,
+        ),
+    ];
+    for (wire, error, code) in cases {
+        let mut conn = Connection::server().with_limits(small);
+        let (events, out) = drive(&mut conn, &[&wire], false);
+        assert_eq!(events, [Ev::Err(error)]);
+        assert_eq!(out, server_frame(0x8, true, &code.to_be_bytes()));
+        assert_eq!(conn.state(), State::Closed);
+    }
 }

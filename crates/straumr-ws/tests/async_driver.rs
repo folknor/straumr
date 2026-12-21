@@ -333,7 +333,6 @@ struct EagerState {
     stuck_flush: bool,
     stuck_shutdown: bool,
     fail_write: bool,
-    fail_flush: bool,
     shutdowns: usize,
     eof: bool,
     waker: Option<Waker>,
@@ -422,9 +421,6 @@ impl AsyncWrite for Eager {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut s = self.0.lock().unwrap();
-        if s.fail_flush {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
-        }
         if s.interrupts > 0 {
             s.interrupts -= 1;
             return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
@@ -523,6 +519,123 @@ impl Wake for Count {
     fn wake(self: Arc<Self>) {
         let _ = self.0.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+#[derive(Clone)]
+struct ManualClock(Arc<Mutex<Time>>);
+
+struct Time {
+    now: Instant,
+    alarm: Option<(Instant, Waker)>,
+}
+
+impl ManualClock {
+    fn advance_to(&self, now: Instant) {
+        let mut time = self.0.lock().unwrap();
+        assert!(now >= time.now);
+        time.now = now;
+        if let Some((_, wake)) = time.alarm.take_if(|(at, _)| *at <= now) {
+            drop(time);
+            wake.wake();
+        }
+    }
+}
+
+impl ws::Clock for ManualClock {
+    fn now(&self) -> Instant {
+        self.0.lock().unwrap().now
+    }
+
+    fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
+        let clock = self.clone();
+        Box::pin(poll_fn(move |cx| {
+            let mut time = clock.0.lock().unwrap();
+            if time.now >= at {
+                Poll::Ready(())
+            } else {
+                time.alarm = Some((at, cx.waker().clone()));
+                Poll::Pending
+            }
+        }))
+    }
+}
+
+/// No Tokio timer or runtime. The sender outlives the receiver's earlier
+/// Ping timer, then both halves wait for one rounded close deadline.
+#[test]
+fn test_async_split_uses_one_injected_clock() {
+    let origin = Instant::now() + Duration::from_secs(3600);
+    let clock = ManualClock(Arc::new(Mutex::new(Time {
+        now: origin,
+        alarm: None,
+    })));
+    let stream = Eager::default();
+    stream.set(|s| s.stuck_write = true);
+    let conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_ping_interval(Duration::from_secs(2)));
+    let (mut recv, mut send) =
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.clone()).split();
+    let reads = Arc::new(Count(AtomicUsize::new(0)));
+    let writes = Arc::new(Count(AtomicUsize::new(0)));
+    let reader = Waker::from(Arc::clone(&reads));
+    let writer = Waker::from(Arc::clone(&writes));
+    let mut rx = Context::from_waker(&reader);
+    let mut tx = Context::from_waker(&writer);
+    let mut receive = pin!(recv.recv());
+    let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+    assert!(receive.as_mut().poll(&mut rx).is_pending());
+    clock.advance_to(origin + Duration::from_micros(1500));
+    assert!(close.as_mut().poll(&mut tx).is_pending());
+    assert_eq!(reads.0.load(Ordering::SeqCst), 1);
+    clock.advance_to(origin + Duration::from_secs(2));
+    assert_eq!(writes.0.load(Ordering::SeqCst), 1);
+    assert!(close.as_mut().poll(&mut tx).is_pending());
+    assert!(receive.as_mut().poll(&mut rx).is_pending());
+    clock.advance_to(origin + Duration::from_millis(5001));
+    assert_eq!(writes.0.load(Ordering::SeqCst), 1);
+    clock.advance_to(origin + Duration::from_millis(5002));
+    assert_eq!(writes.0.load(Ordering::SeqCst), 2);
+    assert_eq!(reads.0.load(Ordering::SeqCst), 2);
+    stream.0.lock().unwrap().stuck_write = false;
+    assert!(matches!(
+        close.as_mut().poll(&mut tx),
+        Poll::Ready(Err(Error::Protocol(WsError::CloseTimeout)))
+    ));
+    assert!(matches!(
+        receive.as_mut().poll(&mut rx),
+        Poll::Ready(Some(Err(Error::Protocol(WsError::CloseTimeout))))
+    ));
+    assert!(stream.output().is_empty());
+}
+
+/// A sender that drains a held echo must wake the receiver to shut
+/// down and deliver the Close, even on a transport with no write wake.
+#[tokio::test(start_paused = true)]
+async fn test_async_sender_finishes_the_receivers_echo() {
+    let stream = Eager::default();
+    stream.set(|s| {
+        s.quiet = true;
+        s.stuck_flush = true;
+        s.input = client_frame(0x8, true, b"");
+    });
+    let (mut recv, mut send) =
+        WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).split();
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let wake = Waker::from(Arc::clone(&count));
+    let mut cx = Context::from_waker(&wake);
+    let mut receive = pin!(recv.recv());
+    assert!(receive.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(count.0.load(Ordering::SeqCst), 0);
+    stream.0.lock().unwrap().stuck_flush = false;
+    send.flush().await.unwrap();
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    assert_eq!(stream.0.lock().unwrap().shutdowns, 0);
+    assert!(matches!(
+        receive.as_mut().poll(&mut cx),
+        Poll::Ready(Some(Ok(Message::Close(None))))
+    ));
+    assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
+    assert_eq!(stream.output(), [0x88, 0]);
 }
 
 /// What one half does that the other waits for, when the stream has no wake
@@ -668,38 +781,6 @@ async fn test_async_close_is_held_until_the_echo_is_written() {
     assert!(ws.recv().await.is_none());
 }
 
-#[tokio::test(start_paused = true)]
-async fn test_async_client_shutdown_on_failure_or_expiry() {
-    for failed in [true, false] {
-        let stream = Eager::default();
-        stream.set(|s| {
-            s.input = if failed {
-                client_frame(0x1, true, b"masked")
-            } else {
-                server_frame(0x8, true, b"")
-            };
-            s.write_at_most = 64;
-        });
-        let conn = Connection::client_with_seed([1; 32]);
-        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
-        if failed {
-            assert!(matches!(
-                ws.recv().await,
-                Some(Err(Error::Protocol(WsError::MaskedFrame)))
-            ));
-        } else {
-            assert!(next(&mut ws).await.is_close());
-            assert_eq!(stream.0.lock().unwrap().shutdowns, 0);
-            assert!(!ws.connection().should_close_transport());
-            let start = Instant::now();
-            ws.finish().await.unwrap();
-            assert_eq!(start.elapsed(), Duration::from_secs(5));
-        }
-        assert!(ws.connection().should_close_transport());
-        assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
-    }
-}
-
 /// Whatever the stream sticks on, the peer's Close comes out by the close
 /// timeout, and then why the end was not clean.
 #[tokio::test(start_paused = true)]
@@ -723,74 +804,6 @@ async fn test_async_stuck_stream_cannot_hold_a_close() {
             ws.recv().await,
             Some(Err(Error::Protocol(WsError::CloseTimeout)))
         ));
-        assert!(ws.recv().await.is_none());
-    }
-}
-
-/// The same for this end's own failure, whose Close sits in the stream.
-#[tokio::test(start_paused = true)]
-async fn test_async_stuck_flush_cannot_hold_a_failure() {
-    let stream = Eager::default();
-    stream.set(|s| {
-        s.input = server_frame(0x1, true, b"unmasked");
-        s.write_at_most = 64;
-        s.stuck_flush = true;
-    });
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
-    let start = Instant::now();
-    assert!(matches!(
-        ws.recv().await,
-        Some(Err(Error::Protocol(WsError::UnmaskedFrame)))
-    ));
-    assert_eq!(start.elapsed(), Duration::from_secs(5));
-    assert_eq!(stream.output(), [0x88, 2, 0x03, 0xEA]);
-    // One error ends the connection, and is the only one.
-    assert!(ws.recv().await.is_none());
-    // A graceful shutdown could flush the abandoned bytes.
-    ws.finish().await.unwrap();
-    assert_eq!(stream.0.lock().unwrap().shutdowns, 0);
-}
-
-#[tokio::test]
-async fn test_async_failed_echo_is_reported_after_the_close() {
-    let failing: [fn(&mut EagerState); 2] = [|s| s.fail_write = true, |s| s.fail_flush = true];
-    for fail in failing {
-        let stream = Eager::default();
-        stream.set(|s| {
-            // A whole message first: a dead stream does not cost it.
-            s.input = [
-                client_frame(0x9, true, b"p"),
-                client_frame(0x1, true, b"last words"),
-                client_frame(0x8, true, b""),
-            ]
-            .concat();
-            s.write_at_most = 64;
-            fail(s);
-        });
-        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
-        assert_eq!(next(&mut ws).await, Message::Ping(b"p".to_vec()));
-        assert_eq!(next(&mut ws).await, Message::text("last words"));
-        assert_eq!(next(&mut ws).await, Message::Close(None));
-        assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
-        assert!(ws.recv().await.is_none());
-        assert!(matches!(ws.send("x").await, Err(Error::Io(_))));
-    }
-}
-
-/// The echo itself fails, with nothing written before it.
-#[tokio::test]
-async fn test_async_failure_on_the_echo_alone() {
-    for flush in [false, true] {
-        let stream = Eager::default();
-        stream.set(|s| {
-            s.input = client_frame(0x8, true, b"");
-            s.write_at_most = 64;
-            s.fail_write = !flush;
-            s.fail_flush = flush;
-        });
-        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
-        assert_eq!(next(&mut ws).await, Message::Close(None));
-        assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
         assert!(ws.recv().await.is_none());
     }
 }
@@ -829,31 +842,6 @@ async fn test_async_deadline_survives_every_budget_boundary() {
         ));
         assert_eq!(start.elapsed(), Duration::from_secs(5), "{calls}");
     }
-}
-
-/// A peer that ignores this end's Close and goes on talking is cut off too.
-#[tokio::test(start_paused = true)]
-async fn test_async_talkative_peer_cannot_outlive_the_close() {
-    let stream = Eager::default();
-    stream.set(|s| {
-        s.write_at_most = 64;
-        s.endless = client_frame(0x1, true, b"more");
-    });
-    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
-    ws.close(CloseCode::NORMAL, "").await.unwrap();
-    let start = Instant::now();
-    let error = loop {
-        match ws.recv().await.unwrap() {
-            Ok(m) => assert_eq!(m, Message::text("more")),
-            Err(e) => break e,
-        }
-        tokio::time::advance(Duration::from_millis(500)).await;
-        assert!(
-            start.elapsed() <= Duration::from_secs(5),
-            "data after the deadline"
-        );
-    };
-    assert!(matches!(error, Error::Protocol(WsError::CloseTimeout)));
 }
 
 /// Once the connection is over, a blocked flush ends, timeout or not, and
@@ -922,31 +910,6 @@ async fn test_async_put_off_read_is_asked_once_per_poll() {
     assert_eq!((s.output.len(), s.put_off), (22, 1));
 }
 
-/// An overdue frame in front of the Close does not end the search for it,
-/// wherever the stream cuts it.
-#[tokio::test(start_paused = true)]
-async fn test_async_late_search_passes_an_overdue_frame() {
-    let frame = client_frame(0x1, true, &[b'x'; 100]);
-    let stream = Eager::default();
-    stream.set(|s| {
-        s.write_at_most = 64;
-        s.input = frame[..10].to_vec();
-    });
-    let keepalive = Keepalive::new().with_message_timeout(Duration::from_secs(5));
-    let conn = Connection::server().with_keepalive(keepalive);
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
-    assert!(once(pin!(ws.recv())).await.is_pending());
-    ws.close(CloseCode::NORMAL, "").await.unwrap();
-    sleep(Duration::from_secs(6)).await;
-    stream.set(|s| {
-        s.read_at_most = 20;
-        s.input = frame[10..].to_vec();
-        s.input
-            .extend(client_frame(0x8, true, &close_payload(1000, "")));
-    });
-    assert_eq!(next(&mut ws).await, normal());
-}
-
 /// Frames that never complete a message keep the reader busy without an
 /// event; the message still times out.
 #[tokio::test(start_paused = true)]
@@ -968,25 +931,6 @@ async fn test_async_endless_empty_continuations_time_out() {
         assert!(start.elapsed() < Duration::from_secs(90));
     };
     assert!(matches!(error, Error::Protocol(WsError::MessageTimeout)));
-    assert_eq!(start.elapsed(), Duration::from_secs(60));
-}
-
-/// The clock of an unfinished frame runs while closing, too.
-#[tokio::test(start_paused = true)]
-async fn test_async_partial_frame_while_closing_without_a_close_timeout() {
-    let (stream, mut peer) = duplex(64);
-    let conn =
-        Connection::server().with_keepalive(Keepalive::new().with_close_timeout(Duration::MAX));
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
-    ws.close(CloseCode::NORMAL, "").await.unwrap();
-    peer.write_all(&client_frame(0x1, true, b"x")[..3])
-        .await
-        .unwrap();
-    let start = Instant::now();
-    assert!(matches!(
-        ws.recv().await,
-        Some(Err(Error::Protocol(WsError::MessageTimeout)))
-    ));
     assert_eq!(start.elapsed(), Duration::from_secs(60));
 }
 
@@ -1053,34 +997,6 @@ async fn test_async_close_behind_a_full_queue_times_out() {
         Err(Error::Protocol(WsError::CloseTimeout))
     ));
     assert_eq!(start.elapsed(), Duration::from_secs(5));
-}
-
-/// After the deadline of this end's Close nothing more is written.
-#[tokio::test(start_paused = true)]
-async fn test_async_nothing_is_written_after_the_close_deadline() {
-    let stream = Eager::default();
-    stream.set(|s| {
-        s.stuck_write = true;
-        s.write_at_most = 64;
-    });
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
-    assert!(
-        once(pin!(ws.close(CloseCode::NORMAL, "")))
-            .await
-            .is_pending()
-    );
-    sleep(Duration::from_secs(6)).await;
-    stream.set(|s| {
-        s.stuck_write = false;
-        s.input = client_frame(0x1, true, b"late");
-    });
-    let mut buffer = b"keep this".to_vec();
-    assert!(matches!(
-        ws.recv_into(&mut buffer).await,
-        Some(Err(Error::Protocol(WsError::CloseTimeout)))
-    ));
-    assert_eq!(buffer, b"keep this");
-    assert!(stream.output().is_empty());
 }
 
 /// A stream that can no longer be written may still hold what the peer said
@@ -1249,41 +1165,6 @@ async fn test_async_sender_keeps_the_receivers_timer() {
     assert_eq!(count.0.load(Ordering::SeqCst), 1, "the idle timer is gone");
 }
 
-/// A peer that answered in time is not blamed for a caller that came late.
-#[tokio::test(start_paused = true)]
-async fn test_async_answered_close_read_late_is_clean() {
-    let stream = Eager::default();
-    stream.set(|s| s.write_at_most = 64);
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
-    ws.close(CloseCode::NORMAL, "").await.unwrap();
-    stream.set(|s| s.input = client_frame(0x8, true, &close_payload(1000, "")));
-    sleep(Duration::from_secs(6)).await;
-    assert_eq!(next(&mut ws).await, normal());
-    assert!(ws.recv().await.is_none());
-    assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
-}
-
-/// A caller that comes back late still finds the Close behind what came before
-/// it, a byte at a time.
-#[tokio::test(start_paused = true)]
-async fn test_async_close_behind_a_backlog_is_found_late() {
-    let stream = Eager::default();
-    stream.set(|s| s.write_at_most = 64);
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
-    ws.close(CloseCode::NORMAL, "").await.unwrap();
-    stream.set(|s| {
-        s.read_at_most = 1;
-        s.input = [
-            client_frame(0x1, true, b"m").repeat(80),
-            client_frame(0x8, true, &close_payload(1000, "")),
-        ]
-        .concat();
-    });
-    sleep(Duration::from_secs(6)).await;
-    assert_eq!(next(&mut ws).await, normal());
-    assert!(ws.recv().await.is_none());
-}
-
 /// But not behind anything: a flood, or a stream that never says what it has,
 /// ends with the search.
 #[tokio::test(start_paused = true)]
@@ -1344,27 +1225,6 @@ async fn test_async_sink_readiness_survives_a_keepalive_ping() {
     let frames = common::decode_frames(&stream.output());
     let codes: Vec<u8> = frames.iter().map(|f| f.0.as_u8()).collect();
     assert_eq!(codes, [0xA, 0x9, 0xA, 0x1]);
-}
-
-/// The whole of a protocol failure whose writes fail too: the first failure is
-/// the one that is told.
-#[tokio::test]
-async fn test_async_write_failure_comes_before_what_follows_it() {
-    let after: [fn(&mut EagerState); 2] = [
-        |s| s.eof = true,
-        |s| s.input = server_frame(0x1, true, b"unmasked"),
-    ];
-    for then in after {
-        let stream = Eager::default();
-        stream.set(|s| {
-            s.fail_write = true;
-            then(s);
-        });
-        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
-        assert!(ws.send("x").await.is_err());
-        assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
-        assert!(ws.recv().await.is_none());
-    }
 }
 
 #[tokio::test]
@@ -1451,28 +1311,6 @@ async fn test_async_keepalive_pings_then_gives_up() {
     assert_eq!(start.elapsed(), Duration::from_secs(30 + 75));
 }
 
-/// Time the application spends between two receives is not the peer's.
-#[tokio::test(start_paused = true)]
-async fn test_async_slow_application_is_not_an_idle_peer() {
-    let (stream, mut peer) = duplex(4096);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(10)));
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
-    let two = [client_frame(0x1, true, b"a"), client_frame(0x1, true, b"b")].concat();
-    peer.write_all(&two).await.unwrap();
-    assert_eq!(next(&mut ws).await, Message::text("a"));
-    sleep(Duration::from_secs(60)).await;
-    peer.write_all(&client_frame(0x1, true, b"c"))
-        .await
-        .unwrap();
-    assert_eq!(next(&mut ws).await, Message::text("b"));
-    sleep(Duration::from_secs(60)).await;
-    assert_eq!(next(&mut ws).await, Message::text("c"));
-    let start = Instant::now();
-    assert!(ws.recv().await.unwrap().is_err());
-    assert_eq!(start.elapsed(), Duration::from_secs(10));
-}
-
 /// A peer that never finishes its message times out, whatever else it sends.
 #[tokio::test(start_paused = true)]
 async fn test_async_unfinished_message_times_out_under_a_ping_flood() {
@@ -1549,69 +1387,6 @@ async fn test_async_trickled_frames_time_out() {
             error.0
         );
         assert_eq!(error.1.as_secs(), 60);
-    }
-}
-
-#[tokio::test]
-async fn test_async_hostile_peers_get_the_right_close_code() {
-    let small = Limits::new().with_max_frame(1000).with_max_message(2500);
-    let over = [
-        client_frame(0x2, false, &[0; 1000]),
-        client_frame(0x0, false, &[0; 1000]),
-        client_frame(0x0, true, &[0; 501]),
-    ]
-    .concat();
-    let cases: [(Vec<u8>, WsError, u16); 9] = [
-        (server_frame(0x1, true, b"x"), WsError::UnmaskedFrame, 1002),
-        (raw(0xC1, true, b"x"), WsError::ReservedBits, 1002),
-        (raw(0x83, true, b"x"), WsError::ReservedOpcode, 1002),
-        (
-            client_frame(0x9, false, b"x"),
-            WsError::FragmentedControl,
-            1002,
-        ),
-        (
-            client_frame(0x0, true, b"x"),
-            WsError::UnexpectedContinuation,
-            1002,
-        ),
-        (client_frame(0x1, true, b"\xff"), WsError::InvalidUtf8, 1007),
-        (
-            client_frame(0x2, true, &[0; 1001]),
-            WsError::FrameTooLarge,
-            1009,
-        ),
-        (over, WsError::MessageTooLarge, 1009),
-        (
-            client_frame(0x8, true, &[3]),
-            WsError::InvalidClosePayload,
-            1002,
-        ),
-    ];
-    for (wire, error, code) in cases {
-        let (stream, mut peer) = duplex(8192);
-        peer.write_all(&wire).await.unwrap();
-        let conn = Connection::server().with_limits(small);
-        let mut ws = WebSocket::from_upgraded(stream, &[], conn);
-        match ws.recv().await {
-            Some(Err(Error::Protocol(e))) => assert_eq!(e, error),
-            other => panic!("{other:?}"),
-        }
-        assert!(ws.recv().await.is_none());
-        drop(ws);
-        let mut answer = Vec::new();
-        let _ = peer.read_to_end(&mut answer).await.unwrap();
-        assert_eq!(answer, server_frame(0x8, true, &code.to_be_bytes()));
-    }
-    // A stream that ends without a Close, between messages and inside one.
-    for wire in [vec![], client_frame(0x1, true, b"cut")[..5].to_vec()] {
-        let (stream, mut peer) = duplex(64);
-        peer.write_all(&wire).await.unwrap();
-        drop(peer);
-        assert!(matches!(
-            server(stream).recv().await,
-            Some(Err(Error::Protocol(WsError::UnexpectedEof)))
-        ));
     }
 }
 

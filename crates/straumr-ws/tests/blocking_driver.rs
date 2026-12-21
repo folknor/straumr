@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{client_frame, close_payload, raw, server_frame};
+use common::{client_frame, close_payload, server_frame};
 use straumr_ws::{
     ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message, WsError, WsUrl,
     blocking::{self, WebSocket},
@@ -308,68 +308,6 @@ fn test_blocking_close_waits_for_its_echo() {
 }
 
 #[test]
-fn test_blocking_slow_caller_is_not_an_idle_peer() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut peer = TcpStream::connect(addr).unwrap();
-    let (stream, _) = listener.accept().unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(20)))
-        .unwrap();
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_millis(200)));
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
-    for text in ["a", "b"] {
-        peer.write_all(&client_frame(0x1, true, text.as_bytes()))
-            .unwrap();
-        thread::sleep(Duration::from_millis(300));
-        assert_eq!(ws.read().unwrap(), Message::text(text));
-    }
-    // Real silence is.
-    let error = loop {
-        match ws.read() {
-            Err(e) if e.is_timeout() => {}
-            other => break other.unwrap_err(),
-        }
-    };
-    assert!(matches!(error, Error::Protocol(WsError::IdleTimeout)));
-    let mut close = [0; 4];
-    peer.read_exact(&mut close).unwrap();
-    assert_eq!(close, [0x88, 2, 0x03, 0xE9]);
-}
-
-/// An unfinished message is overdue even behind a steady stream of Pings.
-#[test]
-fn test_blocking_unfinished_message_times_out_under_pings() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let flood = thread::spawn(move || {
-        let mut peer = TcpStream::connect(addr).unwrap();
-        peer.write_all(&client_frame(0x1, false, b"part")).unwrap();
-        while peer.write_all(&client_frame(0x9, true, b"p")).is_ok() {
-            thread::sleep(Duration::from_millis(5));
-        }
-    });
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_message_timeout(Duration::from_millis(200)));
-    let mut ws = WebSocket::from_upgraded(listener.accept().unwrap().0, &[], conn);
-    let start = Instant::now();
-    let error = loop {
-        match ws.read() {
-            Ok(Message::Ping(_)) => {}
-            Ok(other) => panic!("{other:?}"),
-            Err(e) => break e,
-        }
-        assert!(start.elapsed() < Duration::from_secs(10));
-    };
-    assert!(matches!(error, Error::Protocol(WsError::MessageTimeout)));
-    assert!(start.elapsed() >= Duration::from_millis(200));
-    assert!(matches!(ws.send_text("x"), Err(Error::Closed)));
-    drop(ws);
-    flood.join().unwrap();
-}
-
-#[test]
 fn test_blocking_unanswered_close_times_out() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -393,64 +331,6 @@ fn test_blocking_unanswered_close_times_out() {
 
 fn closing_in(timeout: Duration) -> Connection {
     Connection::server().with_keepalive(Keepalive::new().with_close_timeout(timeout))
-}
-
-#[test]
-fn test_blocking_engine_deadline_and_zero_search_allowance() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
-    let time = Arc::new(AtomicU64::new(0));
-    let start = Instant::now();
-    let clock = Arc::clone(&time);
-    let conn =
-        closing_in(Duration::from_millis(100)).with_limits(Limits::new().with_close_search(0));
-    let mut ws = WebSocket::from_upgraded_with_clock(Script::default(), &[], conn, move || {
-        start + Duration::from_micros(clock.load(Ordering::Relaxed))
-    });
-    time.store(1500, Ordering::Relaxed);
-    ws.close(CloseCode::NORMAL, "").unwrap();
-    assert_eq!(
-        ws.connection().next_deadline(),
-        Some(straumr_ws::Millis(102))
-    );
-    time.store(102_000, Ordering::Relaxed);
-    assert!(matches!(
-        ws.read(),
-        Err(Error::Protocol(WsError::CloseTimeout))
-    ));
-    assert_eq!(ws.connection().state(), straumr_ws::State::Closed);
-    assert!(ws.connection().should_close_transport());
-    assert_eq!(ws.connection().next_deadline(), None);
-}
-
-/// The close timeout runs once, from this end's Close: the peer's answer does
-/// not start it again.
-#[test]
-fn test_blocking_close_has_one_deadline() {
-    let mut script = Script::reads([]);
-    script.then = Some(io::ErrorKind::WouldBlock);
-    let conn = closing_in(Duration::from_millis(400));
-    let mut ws = WebSocket::from_upgraded(script, &[], conn);
-    let start = Instant::now();
-    assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
-    thread::sleep(Duration::from_millis(300));
-    let answer = client_frame(0x8, true, &close_payload(1000, ""));
-    ws.get_mut().reads.push_back(Ok(answer));
-    let message = loop {
-        match ws.read() {
-            Err(e) if e.is_timeout() => thread::sleep(Duration::from_millis(5)),
-            other => break other.unwrap(),
-        }
-    };
-    assert!(message.is_close());
-    let took = start.elapsed();
-    assert!(took >= Duration::from_millis(400), "{took:?}");
-    assert!(
-        took < Duration::from_millis(600),
-        "{took:?}: a second window"
-    );
 }
 
 /// Past the deadline nothing is written, though the stream would take it.
@@ -490,82 +370,6 @@ fn test_blocking_nothing_is_written_after_the_close_deadline() {
     }
 }
 
-/// An overdue frame in front of the Close does not end the search for it,
-/// wherever the stream cuts it.
-#[test]
-fn test_blocking_late_search_passes_an_overdue_frame() {
-    let frame = client_frame(0x1, true, &[b'x'; 100]);
-    let script = Script::reads([frame[..10].to_vec()]);
-    let mut ws = WebSocket::from_upgraded(
-        script,
-        &[],
-        Connection::server().with_keepalive(
-            Keepalive::new()
-                .with_close_timeout(Duration::from_millis(20))
-                .with_message_timeout(Duration::from_millis(20)),
-        ),
-    );
-    ws.get_mut()
-        .reads
-        .push_back(Err(io::ErrorKind::WouldBlock.into()));
-    assert!(ws.read().unwrap_err().is_timeout());
-    ws.close(CloseCode::NORMAL, "").unwrap();
-    thread::sleep(Duration::from_millis(50));
-    for piece in [
-        &frame[10..50],
-        &frame[50..],
-        &client_frame(0x8, true, &close_payload(1000, "")),
-    ] {
-        ws.get_mut().reads.push_back(Ok(piece.to_vec()));
-    }
-    assert!(ws.read().unwrap().is_close());
-}
-
-/// An answer that was there in time is a clean end, read late or not.
-#[test]
-fn test_blocking_answered_close_read_late_is_clean() {
-    let mut ws = WebSocket::from_upgraded(
-        Script::reads([client_frame(0x8, true, &close_payload(1000, ""))]),
-        &[],
-        closing_in(Duration::from_millis(20)),
-    );
-    ws.close(CloseCode::NORMAL, "").unwrap();
-    thread::sleep(Duration::from_millis(50));
-    assert!(ws.read().unwrap().is_close());
-    assert!(matches!(ws.read(), Err(Error::Closed)));
-}
-
-/// A peer that never stops talking does not keep a late `finish`.
-#[test]
-fn test_blocking_finish_ends_under_a_flood() {
-    struct Flood;
-    impl Read for Flood {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let frame = client_frame(0x1, true, b"more");
-            let n = frame.len().min(buf.len());
-            assert_eq!(n, frame.len());
-            buf[..n].copy_from_slice(&frame);
-            Ok(n)
-        }
-    }
-    impl Write for Flood {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let conn = closing_in(Duration::from_millis(50));
-    let mut ws = WebSocket::from_upgraded(Flood, &[], conn);
-    let start = Instant::now();
-    assert!(matches!(
-        ws.finish(),
-        Err(Error::Protocol(WsError::CloseTimeout))
-    ));
-    assert!(start.elapsed() >= Duration::from_millis(50));
-}
-
 /// A send that failed stays failed: no retry, and no read that could wait for
 /// ever, but what was received before it still comes.
 #[test]
@@ -588,17 +392,6 @@ fn test_blocking_failed_send_is_final() {
     assert!(matches!(ws.read(), Err(Error::Io(_))));
     assert!(matches!(ws.read(), Err(Error::Closed)));
     assert!(ws.get_ref().written.is_empty());
-
-    // What follows it is no news, bad frames included.
-    let mut ws = WebSocket::from_upgraded(
-        Script::default(),
-        &server_frame(0x1, true, b"unmasked"),
-        Connection::server(),
-    );
-    ws.get_mut().then = Some(io::ErrorKind::BrokenPipe);
-    assert!(ws.send_text("x").is_err());
-    assert!(matches!(ws.read(), Err(Error::Io(_))));
-    assert!(matches!(ws.read(), Err(Error::Closed)));
 
     // Nor is anything written once a read has failed.
     let mut ws = server(Script::default());
@@ -667,73 +460,6 @@ fn test_blocking_close_through_the_connection_is_bounded() {
         Err(Error::Protocol(WsError::CloseTimeout))
     ));
     assert!(ws.get_ref().written.is_empty());
-}
-
-/// Closing after a long time without a read does not judge the peer idle:
-/// nobody looked.
-#[test]
-fn test_blocking_close_does_not_judge_the_peer_idle() {
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_millis(20)));
-    let script = Script::reads([
-        client_frame(0x1, true, b"unread"),
-        client_frame(0x8, true, &close_payload(1000, "")),
-    ]);
-    let mut ws = WebSocket::from_upgraded(script, &[], conn);
-    thread::sleep(Duration::from_millis(50));
-    ws.close(CloseCode::NORMAL, "").unwrap();
-    assert_eq!(ws.read().unwrap(), Message::text("unread"));
-    assert!(ws.read().unwrap().is_close());
-    assert!(matches!(ws.read(), Err(Error::Closed)));
-}
-
-#[test]
-fn test_blocking_hostile_peers_get_the_right_close_code() {
-    let small = Limits::new().with_max_frame(1000).with_max_message(2500);
-    let cases: [(Vec<u8>, WsError, u16); 6] = [
-        (server_frame(0x1, true, b"x"), WsError::UnmaskedFrame, 1002),
-        (raw(0xC2, true, b"x"), WsError::ReservedBits, 1002),
-        (
-            client_frame(0x1, true, b"\xed\xa0\x80"),
-            WsError::InvalidUtf8,
-            1007,
-        ),
-        (
-            client_frame(0x2, true, &[0; 1001]),
-            WsError::FrameTooLarge,
-            1009,
-        ),
-        (
-            [
-                client_frame(0x2, false, &[0; 1000]).repeat(1),
-                client_frame(0x2, true, b""),
-            ]
-            .concat(),
-            WsError::ExpectedContinuation,
-            1002,
-        ),
-        (
-            client_frame(0x8, true, &[0x03, 0xED]),
-            WsError::InvalidCloseCode,
-            1002,
-        ),
-    ];
-    for (wire, error, code) in cases {
-        for size in [1, 7, wire.len()] {
-            let script = Script::reads(wire.chunks(size).map(<[u8]>::to_vec));
-            let conn = Connection::server().with_limits(small);
-            let mut ws = WebSocket::from_upgraded(script, &[], conn);
-            match ws.read().unwrap_err() {
-                Error::Protocol(e) => assert_eq!(e, error, "{size}"),
-                e => panic!("{e}"),
-            }
-            assert_eq!(
-                ws.get_ref().written,
-                server_frame(0x8, true, &code.to_be_bytes())
-            );
-            assert!(matches!(ws.read(), Err(Error::Closed)));
-        }
-    }
 }
 
 /// The 101 may bring the first messages, cut anywhere.

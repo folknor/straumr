@@ -1,4 +1,17 @@
-//! The drivers' last look for the peer's Close after the engine deadline.
+//! Transport completion and delivery order for both WebSocket pumps.
+//! Each entry runs until it needs one transport operation or has a result.
+//! Only the connection and its outcomes survive cancellation. The pump owns
+//! the attempts of one call, including which directions would block.
+
+use std::{io, task::Poll, time::Duration};
+
+use crate::{
+    close::CloseCode,
+    conn::{Connection, Drain, GiveUp, Polled, State},
+    error::{Error, WsError, again, is_timeout},
+    keepalive::Millis,
+    message::Message,
+};
 
 /// What one read counts for at least, whatever it brought, so that a stream
 /// that gives a byte at a time, or none, ends the search as well.
@@ -8,28 +21,568 @@ const SEARCH_READ: usize = 1024;
 /// has cost its allowance. A late caller can find an answer given in time,
 /// and a peer that floods cannot keep the connection.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Ending {
+struct Ending {
     left: usize,
 }
 
 impl Ending {
-    pub(crate) const fn new(allowance: usize) -> Self {
+    const fn new(allowance: usize) -> Self {
         Self { left: allowance }
     }
 
     /// Accounts for one read of `n` bytes after the deadline.
-    pub(crate) fn searched(&mut self, n: usize) {
+    fn searched(&mut self, n: usize) {
         self.left = self.left.saturating_sub(n.max(SEARCH_READ));
     }
 
     /// The maximum size of the next read.
-    pub(crate) const fn remaining(&self) -> usize {
+    const fn remaining(&self) -> usize {
         self.left
     }
 
     /// Whether the search is over.
-    pub(crate) const fn exhausted(&self) -> bool {
+    const fn exhausted(&self) -> bool {
         self.left == 0
+    }
+}
+
+/// A request suspends the operation. A completed error belongs to its caller.
+pub(crate) type Step<T> = Result<Result<T, Error>, Request>;
+
+#[derive(Debug)]
+pub(crate) enum Request {
+    Write,
+    Flush,
+    /// A limit is present only during a late search. Discard reads drain
+    /// the stream after protocol delivery and never enter the parser.
+    Read {
+        max: Option<usize>,
+        discard: bool,
+    },
+    Shutdown,
+    Wait(Option<Millis>),
+}
+
+/// Bytes have already been fed or committed by the pump. A short read
+/// costs one attempt even if feeding those bytes took several commits.
+#[derive(Debug)]
+pub(crate) enum ReadFeedback {
+    Bytes(usize),
+    Eof,
+    Failed(io::Error),
+    Timeout(io::Error),
+    #[cfg(any(feature = "tokio", test))]
+    Pending,
+    #[cfg(any(feature = "tokio", test))]
+    Yielded,
+    #[cfg(any(feature = "tokio", test))]
+    Skipped,
+}
+
+#[derive(Default)]
+pub(crate) struct Attempts {
+    blocking: bool,
+    starting_close: bool,
+    /// An explicit blocking flush also flushes a clean stream.
+    flush_stream: bool,
+    pub(crate) write_pending: bool,
+    pub(crate) shutdown: Option<Poll<io::Result<()>>>,
+    write_timeout: Option<io::Error>,
+    wrote: bool,
+    read: Option<ReadFeedback>,
+}
+
+impl Attempts {
+    pub(crate) fn blocking() -> Self {
+        Self {
+            blocking: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn explicit_flush() -> Self {
+        Self {
+            flush_stream: true,
+            ..Self::blocking()
+        }
+    }
+
+    fn quiet(&self) -> bool {
+        #[cfg(any(feature = "tokio", test))]
+        if matches!(self.read, Some(ReadFeedback::Pending)) {
+            return true;
+        }
+        matches!(self.read, Some(ReadFeedback::Timeout(_)))
+    }
+}
+
+enum Delivery {
+    Reading,
+    /// No more parsing. Hold the outcome across pending writes and shutdown.
+    Last(Result<Message, Error>),
+    /// One remaining error at most, including a failed echo or shutdown.
+    Ended(Option<Error>),
+}
+
+enum Abandoned {
+    Write(io::Error),
+    Deadline,
+    Transport,
+}
+
+impl Abandoned {
+    fn error(&self) -> Error {
+        match self {
+            Self::Write(e) => Error::Io(again(e)),
+            Self::Deadline => WsError::CloseTimeout.into(),
+            Self::Transport => Error::Closed,
+        }
+    }
+}
+
+pub(crate) struct Driver {
+    pub(crate) conn: Connection,
+    search: Ending,
+    delivery: Delivery,
+    abandoned: Option<Abandoned>,
+    dirty: bool,
+    read_done: bool,
+    shut: bool,
+}
+
+impl Driver {
+    pub(crate) fn new(mut conn: Connection, leftover: &[u8]) -> Self {
+        conn.start_driver();
+        conn.feed_all(leftover);
+        Self {
+            search: Ending::new(conn.limits().close_search()),
+            conn,
+            delivery: Delivery::Reading,
+            abandoned: None,
+            dirty: false,
+            read_done: false,
+            shut: false,
+        }
+    }
+
+    /// A poisoned split lock leaves the transport state unknown. No more
+    /// I/O is safe, including a shutdown that might flush bytes.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn abort(&mut self) {
+        self.conn.give_up(GiveUp::Transport);
+        self.abandoned = Some(Abandoned::Transport);
+        self.delivery = Delivery::Ended(None);
+        self.shut = true;
+    }
+
+    /// A split receiver waiting for input must learn of a failed write
+    /// even while the parser is still open.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn output_abandoned(&self) -> bool {
+        self.abandoned.is_some()
+    }
+
+    fn pending(&self) -> bool {
+        self.dirty || self.conn.buffered_output() != 0
+    }
+
+    /// Also observes a Close queued via blocking's connection_mut.
+    fn watch(&mut self, now: Duration) -> bool {
+        if !self.conn.is_open() {
+            self.conn.start_ending(now);
+        }
+        if !self.conn.ending_expired(now) {
+            return false;
+        }
+        if self.pending() && self.abandoned.is_none() {
+            self.abandoned = Some(Abandoned::Deadline);
+        }
+        self.conn.expire_transport();
+        true
+    }
+
+    fn write_failure(&self) -> Option<&io::Error> {
+        match &self.abandoned {
+            Some(Abandoned::Write(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sendable(&mut self, now: Duration) -> Result<(), Error> {
+        self.watch(now);
+        if let Some(error) = self.write_failure() {
+            return Err(Error::Io(again(error)));
+        }
+        if self.conn.is_open() {
+            Ok(())
+        } else {
+            Err(Error::Closed)
+        }
+    }
+
+    /// A successful write always dirties the stream, even if it emptied
+    /// the engine queue. Only a subsequent successful flush clears it.
+    pub(crate) fn wrote(&mut self, now: Duration, turn: &mut Attempts, result: io::Result<usize>) {
+        turn.wrote = true;
+        match result {
+            Ok(0) => self.write_error(now, turn, io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                self.conn.advance_output(n);
+                self.dirty = true;
+            }
+            Err(e) => self.write_error(now, turn, e),
+        }
+    }
+
+    pub(crate) fn flushed(&mut self, now: Duration, turn: &mut Attempts, result: io::Result<()>) {
+        turn.wrote = true;
+        match result {
+            Ok(()) => {
+                self.dirty = false;
+                turn.flush_stream = false;
+            }
+            Err(e) => self.write_error(now, turn, e),
+        }
+    }
+
+    fn write_error(&mut self, now: Duration, turn: &mut Attempts, e: io::Error) {
+        if e.kind() == io::ErrorKind::Interrupted {
+            return;
+        }
+        if turn.blocking && is_timeout(&e) {
+            turn.write_timeout = Some(e);
+            return;
+        }
+        self.conn.start_ending(now);
+        self.abandoned = Some(Abandoned::Write(e));
+        if self.conn.state() == State::Closed {
+            self.conn.give_up(GiveUp::Transport);
+        }
+    }
+
+    fn output_request(&self) -> Request {
+        if self.conn.buffered_output() > 0 {
+            Request::Write
+        } else {
+            Request::Flush
+        }
+    }
+
+    /// Sender entry. Never consumes an outcome belonging to receive.
+    pub(crate) fn drain(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+        let late = self.watch(now);
+        if let Some(why) = &self.abandoned {
+            return Ok(Err(why.error()));
+        }
+        if let Some(e) = turn.write_timeout.take() {
+            return Ok(Err(e.into()));
+        }
+        if late || !(self.pending() || turn.flush_stream) {
+            return Ok(Ok(()));
+        }
+        if turn.write_pending {
+            return Err(Request::Wait(self.conn.close_deadline()));
+        }
+        Err(self.output_request())
+    }
+
+    /// Idempotent across retry and cancellation, including Sink::poll_close.
+    pub(crate) fn close(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts,
+        code: CloseCode,
+        reason: &str,
+    ) -> Step<()> {
+        if self.sendable(now).is_ok()
+            && let Err(e) = self.conn.close(code, reason)
+        {
+            return Ok(Err(Error::refused(e)));
+        }
+        self.drain(now, turn)
+    }
+
+    fn hold(&mut self, now: Duration, outcome: Result<Message, WsError>) {
+        self.conn.start_ending(now);
+        self.delivery = Delivery::Last(outcome.map_err(|e| {
+            self.write_failure()
+                .map_or(Error::Protocol(e), |first| Error::Io(again(first)))
+        }));
+        if self.write_failure().is_some() {
+            self.conn.give_up(GiveUp::Transport);
+        }
+    }
+
+    fn give_up(&mut self, now: Duration, error: Error) {
+        self.conn.start_ending(now);
+        let error = self
+            .write_failure()
+            .map_or(error, |first| Error::Io(again(first)));
+        self.conn.give_up(match error {
+            Error::Io(_) => GiveUp::Transport,
+            _ => GiveUp::CloseTimeout,
+        });
+        self.abandoned.get_or_insert(Abandoned::Transport);
+        self.delivery = Delivery::Ended(Some(error));
+    }
+
+    /// Feed back exactly once per Read request, even on an interrupted
+    /// attempt. A budget skip never spends the search allowance.
+    pub(crate) fn read(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts,
+        limited: bool,
+        result: ReadFeedback,
+    ) {
+        turn.wrote = false;
+        #[cfg(any(feature = "tokio", test))]
+        if matches!(result, ReadFeedback::Skipped) {
+            turn.read = Some(result);
+            return;
+        }
+        if limited {
+            self.search.searched(match result {
+                ReadFeedback::Bytes(n) => n,
+                _ => 0,
+            });
+        }
+        let lingering = matches!(self.delivery, Delivery::Ended(_));
+        match result {
+            ReadFeedback::Eof => {
+                self.read_done = true;
+                self.conn.feed_eof();
+            }
+            ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            ReadFeedback::Failed(e) => {
+                self.read_done = true;
+                if lingering {
+                    self.conn.give_up(GiveUp::Transport);
+                } else {
+                    self.give_up(now, e.into());
+                }
+            }
+            ReadFeedback::Bytes(_) => {
+                turn.write_timeout = None;
+                turn.write_pending = false;
+                turn.read = Some(result);
+            }
+            #[cfg(any(feature = "tokio", test))]
+            ReadFeedback::Yielded => turn.read = Some(result),
+            quiet => {
+                turn.read = Some(quiet);
+                if !lingering
+                    && !self.watch(now)
+                    && self.write_failure().is_none()
+                    && let Err(e) = self.conn.tick(now)
+                {
+                    self.hold(now, Err(e));
+                }
+            }
+        }
+    }
+
+    /// A read and a write alternate on a pollable transport. A blocking
+    /// transport must finish the write before waiting for a reply, unless
+    /// the write itself timed out.
+    fn input(&self, late: bool, turn: &Attempts) -> Request {
+        #[cfg(any(feature = "tokio", test))]
+        if matches!(turn.read, Some(ReadFeedback::Skipped)) {
+            return Request::Wait(None);
+        }
+        if (turn.blocking || !turn.wrote || turn.read.is_some())
+            && self.pending()
+            && self.abandoned.is_none()
+            && turn.write_timeout.is_none()
+            && !turn.write_pending
+        {
+            return self.output_request();
+        }
+        if turn.read.is_some() {
+            // A yielding stream has arranged its own wake. Returning an
+            // already due timer here could spend the whole search in one poll.
+            return Request::Wait(if turn.quiet() {
+                self.conn.next_deadline()
+            } else {
+                None
+            });
+        }
+        Request::Read {
+            max: late.then(|| self.search.remaining()),
+            discard: false,
+        }
+    }
+
+    pub(crate) fn receive<T>(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts,
+        mut poll: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
+        wrap_close: impl FnOnce(Message) -> T,
+    ) -> Step<T> {
+        let late = self.watch(now);
+        let fresh = matches!(turn.read, Some(ReadFeedback::Bytes(_)));
+        if fresh {
+            turn.read = None;
+        }
+        while matches!(self.delivery, Delivery::Reading) {
+            // A late search must never touch the caller's receive buffer.
+            let event = if late {
+                self.conn.poll_close_search()
+            } else {
+                poll(&mut self.conn)
+            };
+            match event {
+                Ok(Polled::Close(close)) => self.hold(now, Ok(close)),
+                Err(e) => self.hold(now, Err(e)),
+                Ok(Polled::Closed) => self.delivery = Delivery::Ended(None),
+                Ok(Polled::Message(message)) => {
+                    // A caller-owned buffer has already changed. Return it
+                    // immediately, even if the next message is overdue.
+                    if let Err(e) = self.conn.check_progress(now) {
+                        self.hold(now, Err(e));
+                    }
+                    return Ok(Ok(message));
+                }
+                Ok(Polled::Discarded) => {
+                    // finish discards complete events even before expiry.
+                    if !late && let Err(e) = self.conn.check_progress(now) {
+                        self.hold(now, Err(e));
+                    }
+                }
+                Ok(Polled::NeedInput) => {
+                    let quiet = turn.quiet();
+                    if (late && (quiet || self.search.exhausted()))
+                        || ((turn.blocking || quiet) && self.write_failure().is_some())
+                    {
+                        self.give_up(now, WsError::CloseTimeout.into());
+                        break;
+                    }
+                    if fresh
+                        && !late
+                        && let Err(e) = self.conn.check_progress(now)
+                    {
+                        self.hold(now, Err(e));
+                        break;
+                    }
+                    let request = self.input(late, turn);
+                    if turn.blocking
+                        && matches!(request, Request::Wait(_))
+                        && let Some(ReadFeedback::Timeout(e)) = turn.read.take()
+                    {
+                        return Ok(Err(e.into()));
+                    }
+                    return Err(request);
+                }
+            }
+        }
+        self.deliver(now, turn).map(|result| result.map(wrap_close))
+    }
+
+    fn deliver(&mut self, now: Duration, turn: &mut Attempts) -> Step<Message> {
+        if let Delivery::Ended(error) = &mut self.delivery {
+            if let Some(e) = error.take() {
+                return Ok(Err(e));
+            }
+            // A blocking timeout writing a protocol failure's Close may
+            // leave bytes to retry after the error has been delivered.
+            if self.pending()
+                && self.abandoned.is_none()
+                && let Err(e) = self.drain(now, turn)?
+                && e.is_timeout()
+            {
+                return Ok(Err(e));
+            }
+            return Ok(Err(Error::Closed));
+        }
+        let failure = match self.drain(now, turn)? {
+            Err(e)
+                if turn.blocking
+                    && e.is_timeout()
+                    && matches!(self.delivery, Delivery::Last(Ok(_))) =>
+            {
+                return Ok(Err(e));
+            }
+            Err(e) => Some(e),
+            Ok(()) => self.shutdown(now, turn)?.err(),
+        };
+        self.conn.release_memory();
+        let Delivery::Last(outcome) = std::mem::replace(&mut self.delivery, Delivery::Ended(None))
+        else {
+            unreachable!("an outcome is held until delivery");
+        };
+        if outcome.is_ok() {
+            self.delivery = Delivery::Ended(failure);
+        }
+        Ok(outcome)
+    }
+
+    fn shutdown(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+        let late = self.watch(now);
+        let drain = if self.abandoned.is_some() {
+            Drain::Abandoned
+        } else if self.pending() {
+            Drain::Pending
+        } else {
+            Drain::Drained
+        };
+        // A graceful shutdown could flush abandoned bytes. Leave the
+        // transport for drop in that case. Read + Write has no shutdown.
+        if !self.conn.transport_end(drain) || self.dirty || self.shut || turn.blocking {
+            return Ok(Ok(()));
+        }
+        match turn.shutdown.take() {
+            None => Err(Request::Shutdown),
+            Some(Poll::Pending) if late => Ok(Err(WsError::CloseTimeout.into())),
+            Some(Poll::Pending) => Err(Request::Wait(self.conn.close_deadline())),
+            Some(Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::Interrupted && !late => {
+                Err(Request::Shutdown)
+            }
+            Some(Poll::Ready(Err(e))) if e.kind() != io::ErrorKind::NotConnected => {
+                Ok(Err(e.into()))
+            }
+            Some(Poll::Ready(_)) => {
+                self.shut = true;
+                Ok(Ok(()))
+            }
+        }
+    }
+
+    /// Consume the receiver's remaining outcomes, then drain unread stream
+    /// bytes until EOF or expiry. A blocking caller owns transport teardown.
+    pub(crate) fn finish(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+        if self.sendable(now).is_ok() {
+            if let Err(e) = self.conn.close(CloseCode::NORMAL, "") {
+                return Ok(Err(Error::refused(e)));
+            }
+            self.conn.start_ending(now);
+            turn.starting_close = turn.blocking;
+        }
+        if turn.starting_close {
+            if let Err(e) = self.drain(now, turn)?
+                && !matches!(self.abandoned, Some(Abandoned::Deadline))
+            {
+                return Ok(Err(e));
+            }
+            turn.starting_close = false;
+        }
+        loop {
+            match self.receive(now, turn, Connection::poll_close_search, drop)? {
+                Ok(()) => {}
+                Err(Error::Closed) => break,
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        if !turn.blocking && !self.read_done && self.abandoned.is_none() && !self.watch(now) {
+            if turn.read.is_some() {
+                return Err(Request::Wait(self.conn.close_deadline()));
+            }
+            return Err(Request::Read {
+                max: None,
+                discard: true,
+            });
+        }
+        self.shutdown(now, turn)
     }
 }
 
@@ -46,6 +599,389 @@ mod tests {
                 e.searched(n);
             }
             assert!(e.exhausted());
+        }
+    }
+
+    const CLOSE: &[u8] = &[0x88, 0x80, 0, 0, 0, 0];
+    const NOW: Duration = Duration::ZERO;
+    const LATE: Duration = Duration::from_secs(5);
+
+    fn receive(driver: &mut Driver, now: Duration, turn: &mut Attempts) -> Step<Message> {
+        driver.receive(now, turn, Connection::poll_message, core::convert::identity)
+    }
+
+    fn closing(allowance: usize, leftover: &[u8]) -> Driver {
+        let conn =
+            Connection::server().with_limits(crate::Limits::new().with_close_search(allowance));
+        let mut driver = Driver::new(conn, leftover);
+        let turn = &mut Attempts::default();
+        assert!(matches!(
+            driver.close(NOW, turn, CloseCode::NORMAL, ""),
+            Err(Request::Write)
+        ));
+        driver.wrote(NOW, turn, Ok(4));
+        assert!(matches!(driver.drain(NOW, turn), Err(Request::Flush)));
+        driver.flushed(NOW, turn, Ok(()));
+        driver.drain(NOW, turn).unwrap().unwrap();
+        driver
+    }
+
+    #[test]
+    fn starting_the_driver_does_not_tick_before_the_first_read() {
+        let conn =
+            Connection::server().with_keepalive(crate::Keepalive::new().with_idle_timeout(NOW));
+        let mut d = Driver::new(conn, &[0x81, 0x80, 0, 0, 0, 0]);
+        let t = &mut Attempts::blocking();
+        assert_eq!(receive(&mut d, NOW, t).unwrap().unwrap(), Message::text(""));
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+        d.read(
+            NOW,
+            t,
+            false,
+            ReadFeedback::Timeout(io::ErrorKind::TimedOut.into()),
+        );
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+        d.wrote(NOW, t, Err(io::ErrorKind::BrokenPipe.into()));
+        assert!(matches!(
+            receive(&mut d, NOW, t),
+            Ok(Err(Error::Protocol(WsError::IdleTimeout)))
+        ));
+        assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+    }
+
+    #[test]
+    fn search_charges_attempts_and_parses_the_last_byte() {
+        let mut d = closing(1024 + CLOSE.len(), &[]);
+        for (feedback, left) in [(ReadFeedback::Skipped, 1030), (ReadFeedback::Yielded, 6)] {
+            let t = &mut Attempts::default();
+            assert!(matches!(
+                receive(&mut d, LATE, t),
+                Err(Request::Read {
+                    max: Some(1030),
+                    discard: false
+                })
+            ));
+            d.read(LATE, t, true, feedback);
+            assert!(matches!(receive(&mut d, LATE, t), Err(Request::Wait(None))));
+            assert_eq!(d.search.remaining(), left);
+        }
+        let t = &mut Attempts::blocking();
+        assert!(matches!(
+            receive(&mut d, LATE, t),
+            Err(Request::Read {
+                max: Some(6),
+                discard: false
+            })
+        ));
+        for byte in CLOSE {
+            d.conn.read_buf()[0] = *byte;
+            d.conn.commit(1);
+        }
+        d.read(LATE, t, true, ReadFeedback::Bytes(CLOSE.len()));
+        assert_eq!(d.search.remaining(), 0);
+        assert_eq!(
+            receive(&mut d, LATE, t).unwrap().unwrap(),
+            Message::Close(None)
+        );
+
+        let mut d = closing(0, CLOSE);
+        assert_eq!(
+            receive(&mut d, LATE, t).unwrap().unwrap(),
+            Message::Close(None)
+        );
+    }
+
+    #[test]
+    fn sender_cannot_take_the_receivers_outcome_or_flush_abandoned_bytes() {
+        let mut d = Driver::new(Connection::server(), CLOSE);
+        let recv = &mut Attempts::default();
+        assert!(matches!(receive(&mut d, NOW, recv), Err(Request::Write)));
+        let send = &mut Attempts::default();
+        assert!(matches!(d.drain(NOW, send), Err(Request::Write)));
+        d.wrote(NOW, send, Ok(2));
+        assert!(matches!(d.drain(NOW, send), Err(Request::Flush)));
+        send.write_pending = true;
+        assert!(matches!(
+            d.drain(NOW, send),
+            Err(Request::Wait(Some(Millis(5000))))
+        ));
+        assert!(matches!(
+            d.drain(LATE, send),
+            Ok(Err(Error::Protocol(WsError::CloseTimeout)))
+        ));
+        assert_eq!(
+            receive(&mut d, LATE, recv).unwrap().unwrap(),
+            Message::Close(None)
+        );
+        assert!(matches!(
+            receive(&mut d, LATE, recv),
+            Ok(Err(Error::Protocol(WsError::CloseTimeout)))
+        ));
+        assert!(matches!(
+            receive(&mut d, LATE, recv),
+            Ok(Err(Error::Closed))
+        ));
+        // No Shutdown request, even from finish.
+        d.finish(LATE, recv).unwrap().unwrap();
+    }
+
+    #[test]
+    fn only_quiescence_ends_pollable_input_after_a_write_failure() {
+        for blocking in [false, true] {
+            let mut d = Driver::new(Connection::server(), &[]);
+            d.conn.send_text("data").unwrap();
+            let send = &mut Attempts::default();
+            assert!(matches!(d.drain(NOW, send), Err(Request::Write)));
+            d.wrote(NOW, send, Err(io::ErrorKind::BrokenPipe.into()));
+            if !blocking {
+                for feedback in [ReadFeedback::Skipped, ReadFeedback::Yielded] {
+                    let t = &mut Attempts::default();
+                    assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+                    d.read(NOW, t, false, feedback);
+                    assert!(matches!(receive(&mut d, NOW, t), Err(Request::Wait(None))));
+                    assert!(d.conn.is_open());
+                }
+            }
+            let t = &mut Attempts {
+                blocking,
+                ..Attempts::default()
+            };
+            if !blocking {
+                assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+                d.read(NOW, t, false, ReadFeedback::Pending);
+            }
+            assert!(
+                matches!(receive(&mut d, NOW, t), Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::BrokenPipe)
+            );
+            assert_eq!(d.conn.state(), State::Closed);
+            assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+        }
+    }
+
+    #[test]
+    fn echo_write_or_flush_failure_follows_the_peer_close_once() {
+        for flush in [false, true] {
+            let mut d = Driver::new(Connection::server(), CLOSE);
+            let t = &mut Attempts::default();
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+            let error = io::ErrorKind::BrokenPipe.into();
+            if flush {
+                d.wrote(NOW, t, Ok(2));
+                assert!(matches!(receive(&mut d, NOW, t), Err(Request::Flush)));
+                d.flushed(NOW, t, Err(error));
+            } else {
+                d.wrote(NOW, t, Err(error));
+            }
+            assert_eq!(
+                receive(&mut d, NOW, t).unwrap().unwrap(),
+                Message::Close(None)
+            );
+            assert!(matches!(
+                receive(&mut d, NOW, t),
+                Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::BrokenPipe
+            ));
+            assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+        }
+    }
+
+    #[test]
+    fn first_write_failure_wins_over_later_input_failure() {
+        for eof in [false, true] {
+            let mut d = Driver::new(Connection::server(), &[]);
+            d.conn.send_text("data").unwrap();
+            let t = &mut Attempts::default();
+            assert!(matches!(d.drain(NOW, t), Err(Request::Write)));
+            d.wrote(NOW, t, Err(io::ErrorKind::BrokenPipe.into()));
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+            if eof {
+                d.read(NOW, t, false, ReadFeedback::Eof);
+            } else {
+                assert_eq!(d.conn.feed(&[0x81, 0]), 2);
+                d.read(NOW, t, false, ReadFeedback::Bytes(2));
+            }
+            assert!(matches!(
+                receive(&mut d, NOW, t),
+                Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::BrokenPipe
+            ));
+            assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+        }
+    }
+
+    #[test]
+    fn protocol_failure_survives_an_expired_flush() {
+        let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+        let t = &mut Attempts::default();
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+        assert_eq!(d.conn.output(), [0x88, 2, 0x03, 0xea]);
+        d.wrote(NOW, t, Ok(4));
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Flush)));
+        t.write_pending = true;
+        assert!(matches!(
+            receive(&mut d, NOW, t),
+            Err(Request::Wait(Some(Millis(5000))))
+        ));
+        assert!(matches!(
+            receive(&mut d, LATE, t),
+            Ok(Err(Error::Protocol(WsError::UnmaskedFrame)))
+        ));
+        assert!(matches!(receive(&mut d, LATE, t), Ok(Err(Error::Closed))));
+        d.finish(LATE, t).unwrap().unwrap();
+    }
+
+    #[test]
+    fn late_search_passes_an_overdue_partial_frame() {
+        let conn = Connection::server()
+            .with_keepalive(crate::Keepalive::new().with_message_timeout(Duration::from_secs(1)));
+        // A masked two-byte text frame with its final byte still missing.
+        let mut d = Driver::new(conn, &[0x81, 0x82, 0, 0, 0, 0, b'a']);
+        let t = &mut Attempts::blocking();
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+        assert!(matches!(
+            d.close(NOW, t, CloseCode::NORMAL, ""),
+            Err(Request::Write)
+        ));
+        d.wrote(NOW, t, Ok(4));
+        assert!(matches!(d.drain(NOW, t), Err(Request::Flush)));
+        d.flushed(NOW, t, Ok(()));
+        for piece in [b"b".as_slice(), CLOSE] {
+            assert!(matches!(
+                receive(&mut d, LATE, t),
+                Err(Request::Read { max: Some(_), .. })
+            ));
+            assert_eq!(d.conn.feed(piece), piece.len());
+            d.read(LATE, t, true, ReadFeedback::Bytes(piece.len()));
+        }
+        assert_eq!(
+            receive(&mut d, LATE, t).unwrap().unwrap(),
+            Message::Close(None)
+        );
+        assert!(matches!(receive(&mut d, LATE, t), Ok(Err(Error::Closed))));
+    }
+
+    #[test]
+    fn close_starts_one_deadline_without_ticking_idle_time() {
+        let conn = Connection::server().with_keepalive(
+            crate::Keepalive::new()
+                .with_idle_timeout(Duration::from_millis(1))
+                .with_close_timeout(Duration::from_millis(100)),
+        );
+        let start = Duration::from_micros(1500);
+        let deadline = Duration::from_millis(102);
+        let mut d = Driver::new(conn, &[]);
+        let t = &mut Attempts::blocking();
+        assert!(matches!(
+            d.close(start, t, CloseCode::NORMAL, ""),
+            Err(Request::Write)
+        ));
+        assert_eq!(d.conn.close_deadline(), Some(Millis(102)));
+        assert_eq!(d.conn.feed(CLOSE), CLOSE.len());
+        assert!(matches!(
+            receive(&mut d, deadline - Duration::from_millis(1), t),
+            Err(Request::Write)
+        ));
+        assert_eq!(d.conn.close_deadline(), Some(Millis(102)));
+        assert_eq!(
+            receive(&mut d, deadline, t).unwrap().unwrap(),
+            Message::Close(None)
+        );
+        assert!(matches!(
+            receive(&mut d, deadline, t),
+            Ok(Err(Error::Protocol(WsError::CloseTimeout)))
+        ));
+
+        let mut d = closing(0, &[]);
+        assert!(matches!(
+            receive(&mut d, LATE, t),
+            Ok(Err(Error::Protocol(WsError::CloseTimeout)))
+        ));
+        assert_eq!(d.conn.state(), State::Closed);
+    }
+
+    #[test]
+    fn exhausted_search_ends_receive_and_finish() {
+        for finish in [false, true] {
+            let mut d = closing(1024, &[]);
+            let t = &mut Attempts::blocking();
+            let step = |d: &mut Driver, t: &mut Attempts| {
+                if finish {
+                    d.finish(LATE, t)
+                } else {
+                    receive(d, LATE, t).map(|r| r.map(drop))
+                }
+            };
+            assert!(matches!(
+                step(&mut d, t),
+                Err(Request::Read {
+                    max: Some(1024),
+                    discard: false
+                })
+            ));
+            assert_eq!(d.conn.feed(&[0x81, 0x80, 0, 0, 0, 0]), 6);
+            d.read(LATE, t, true, ReadFeedback::Bytes(6));
+            assert!(matches!(
+                step(&mut d, t),
+                Ok(Err(Error::Protocol(WsError::CloseTimeout)))
+            ));
+            assert_eq!(d.conn.state(), State::Closed);
+            assert!(d.conn.should_close_transport());
+            assert_eq!(d.conn.next_deadline(), None);
+        }
+    }
+
+    #[test]
+    fn failed_client_shuts_down_without_waiting_for_eof() {
+        let mut d = Driver::new(Connection::client_with_seed([1; 32]), CLOSE);
+        let t = &mut Attempts::default();
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+        let n = d.conn.output().len();
+        d.wrote(NOW, t, Ok(n));
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Flush)));
+        d.flushed(NOW, t, Ok(()));
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Shutdown)));
+        t.shutdown = Some(Poll::Ready(Ok(())));
+        assert!(matches!(
+            receive(&mut d, NOW, t),
+            Ok(Err(Error::Protocol(WsError::MaskedFrame)))
+        ));
+        assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+    }
+
+    #[test]
+    fn finish_discards_until_eof_or_expiry_then_shuts_down() {
+        for eof in [false, true] {
+            let mut d = Driver::new(Connection::client_with_seed([1; 32]), &[0x88, 0]);
+            let t = &mut Attempts::default();
+            assert!(matches!(d.finish(NOW, t), Err(Request::Write)));
+            let n = d.conn.output().len();
+            d.wrote(NOW, t, Ok(n));
+            assert!(matches!(d.finish(NOW, t), Err(Request::Flush)));
+            d.flushed(NOW, t, Ok(()));
+            for _ in 0..2 {
+                assert!(matches!(
+                    d.finish(NOW, t),
+                    Err(Request::Read { discard: true, .. })
+                ));
+                d.read(NOW, t, false, ReadFeedback::Bytes(16));
+            }
+            assert!(matches!(
+                d.finish(NOW, t),
+                Err(Request::Read { discard: true, .. })
+            ));
+            let now = if eof {
+                d.read(NOW, t, false, ReadFeedback::Eof);
+                NOW
+            } else {
+                d.read(NOW, t, false, ReadFeedback::Pending);
+                assert!(matches!(
+                    d.finish(NOW, t),
+                    Err(Request::Wait(Some(Millis(5000))))
+                ));
+                LATE
+            };
+            assert!(matches!(d.finish(now, t), Err(Request::Shutdown)));
+            t.shutdown = Some(Poll::Ready(Ok(())));
+            d.finish(now, t).unwrap().unwrap();
+            d.finish(now, t).unwrap().unwrap();
         }
     }
 }

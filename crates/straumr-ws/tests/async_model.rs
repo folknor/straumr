@@ -276,9 +276,9 @@ fn run(seed: u64) {
     }
 }
 
-/// `STRAUMR_WS_MODEL_SEEDS` runs more than the default.
-#[test]
-fn test_async_model_every_wake_arrives() {
+/// Keep each case short while covering every seed exactly once, including
+/// when STRAUMR_WS_MODEL_SEEDS overrides the default.
+fn run_batch(first: u64) {
     let seeds = test_env::model_seeds();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -286,9 +286,39 @@ fn test_async_model_every_wake_arrives() {
         .build()
         .unwrap();
     let _guard = runtime.enter();
-    for seed in 0..seeds {
+    for seed in (first..seeds).step_by(6) {
         run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66);
     }
+}
+
+#[test]
+fn test_async_model_every_wake_arrives_0() {
+    run_batch(0);
+}
+
+#[test]
+fn test_async_model_every_wake_arrives_1() {
+    run_batch(1);
+}
+
+#[test]
+fn test_async_model_every_wake_arrives_2() {
+    run_batch(2);
+}
+
+#[test]
+fn test_async_model_every_wake_arrives_3() {
+    run_batch(3);
+}
+
+#[test]
+fn test_async_model_every_wake_arrives_4() {
+    run_batch(4);
+}
+
+#[test]
+fn test_async_model_every_wake_arrives_5() {
+    run_batch(5);
 }
 
 #[path = "support/test_env.rs"]
