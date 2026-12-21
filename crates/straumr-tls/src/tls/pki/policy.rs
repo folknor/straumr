@@ -5,7 +5,7 @@
 //! caller-supplied policy requirement. Even default inputs must process
 //! constraints imposed by CAs in the path.
 //!
-//! Search advances one row per edge from anchor to leaf. Nodes borrow
+//! The verifier advances one row per edge from anchor to leaf. Nodes borrow
 //! OIDs from the decoded candidates, so branches can fork the bounded
 //! tree without duplicating certificate or OID contents.
 //!
@@ -17,6 +17,8 @@
 //!     therefore not modeled, but the structural `anyPolicy` handling
 //!     (inhibit-any-policy, expansion against the parent's expected set) is.
 
+use super::error::PathError;
+#[cfg(test)]
 use crate::tls::Error;
 use crate::x509::{Certificate, oid};
 use alloc::vec::Vec;
@@ -24,11 +26,11 @@ use alloc::vec::Vec;
 /// An OID, as the arc vector the x509 layer produces.
 type Oid = Vec<u64>;
 
-/// Caller-supplied initial conditions for policy processing (RFC 5280 §6.1.1
-/// inputs). Construct via [`PolicyOptions::require`]; the default
-/// [`PolicyOptions::none`] sets no additional policy requirements.
+/// Test inputs for policy tree processing. Live verification starts
+/// unrestricted and enforces every constraint in the path.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PolicyOptions {
+pub(super) struct PolicyOptions {
     /// The `user-initial-policy-set`. `None` means the special value
     /// `any-policy` (no restriction on acceptable policies). `Some(set)`
     /// restricts the acceptable policies to `set`; an empty `set` means the
@@ -48,6 +50,7 @@ pub(crate) struct PolicyOptions {
     pub inhibit_any_policy: bool,
 }
 
+#[cfg(test)]
 impl PolicyOptions {
     /// Standard initial inputs with no additional policy requirements.
     pub fn none() -> Self {
@@ -60,7 +63,6 @@ impl PolicyOptions {
     /// is NOT in force - it requires a policy yet accepts none, so every chain
     /// is rejected; pass at least one OID (or `any_policy`) for a useful
     /// constraint.
-    #[cfg(test)]
     pub fn require(policies: &[&[u64]]) -> Self {
         PolicyOptions {
             initial_policies: Some(policies.iter().map(|p| p.to_vec()).collect()),
@@ -203,12 +205,12 @@ pub(super) struct PolicyState<'a> {
 
 impl<'a> PolicyState<'a> {
     pub fn new(
-        opts: &'a PolicyOptions,
+        #[cfg(test)] opts: &'a PolicyOptions,
         anchor: PolicyLimits,
         max_nodes: usize,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, PathError> {
         if max_nodes == 0 {
-            return Err(Error::BadCertificate);
+            return Err(PathError::PolicyNodes);
         }
         // RFC 5937 §2 converts field presence at the anchor to a boolean
         // input, even for a positive SkipCerts value. An unrestricted
@@ -220,18 +222,27 @@ impl<'a> PolicyState<'a> {
                 u32::MAX
             }
         };
+        #[cfg(test)]
+        let (explicit, mapping, any, user_set) = (
+            opts.require_explicit_policy,
+            opts.inhibit_policy_mapping,
+            opts.inhibit_any_policy,
+            opts.initial_policies.as_deref(),
+        );
+        #[cfg(not(test))]
+        let (explicit, mapping, any, user_set) = (false, false, false, None);
         Ok(Self {
             tree: PolicyTree::initial(),
-            explicit: initial(opts.require_explicit_policy, anchor.explicit),
-            mapping: initial(opts.inhibit_policy_mapping, anchor.mapping),
-            any: initial(opts.inhibit_any_policy, anchor.any),
+            explicit: initial(explicit, anchor.explicit),
+            mapping: initial(mapping, anchor.mapping),
+            any: initial(any, anchor.any),
             max_nodes,
-            user_set: opts.initial_policies.as_deref(),
+            user_set,
         })
     }
 
     // RFC 5280 §6.1.3(d)-(f). An empty tree can never grow again.
-    fn process(&mut self, policies: &'a Policies, rollover: bool) -> Result<(), Error> {
+    fn process(&mut self, policies: &'a Policies, rollover: bool) -> Result<(), PathError> {
         if policies.oids.is_empty() {
             self.tree.nodes.clear();
         } else if !self.tree.nodes.is_empty() {
@@ -246,14 +257,18 @@ impl<'a> PolicyState<'a> {
         self.check_explicit()
     }
 
-    fn check_explicit(&self) -> Result<(), Error> {
+    fn check_explicit(&self) -> Result<(), PathError> {
         if self.explicit == 0 && self.tree.nodes.is_empty() {
-            return Err(Error::BadCertificate);
+            return Err(PathError::Policy);
         }
         Ok(())
     }
 
-    pub fn intermediate(&mut self, policies: &'a Policies, self_issued: bool) -> Result<(), Error> {
+    pub fn intermediate(
+        &mut self,
+        policies: &'a Policies,
+        self_issued: bool,
+    ) -> Result<(), PathError> {
         self.process(policies, self_issued)?;
         if !policies.mappings.is_empty() {
             process_mappings(
@@ -276,14 +291,14 @@ impl<'a> PolicyState<'a> {
         self.check_explicit()
     }
 
-    pub fn finish(&mut self, policies: &'a Policies) -> Result<(), Error> {
+    pub fn finish(&mut self, policies: &'a Policies) -> Result<(), PathError> {
         // The self-issued exceptions never apply to the target. §6.1.5
         // decrements explicit_policy once even for a self-issued leaf.
         self.process(policies, false)?;
         if (self.explicit <= 1 || policies.limits.explicit == Some(0))
             && !has_acceptable_policy(&self.tree, self.user_set)
         {
-            return Err(Error::BadCertificate);
+            return Err(PathError::Policy);
         }
         Ok(())
     }
@@ -295,7 +310,7 @@ fn process_certificate_policies<'a>(
     policy_oids: &'a [Oid],
     allow_any: bool,
     max_nodes: usize,
-) -> Result<(), Error> {
+) -> Result<(), PathError> {
     let parent_leaves = tree.leaf_indices();
     let parent_depth = tree.depth;
     let new_depth = parent_depth + 1;
@@ -387,9 +402,9 @@ fn push_node<'a>(
     remaining: usize,
     new_nodes: &mut Vec<Node<'a>>,
     node: Node<'a>,
-) -> Result<(), Error> {
+) -> Result<(), PathError> {
     if new_nodes.len() >= remaining {
-        return Err(Error::BadCertificate);
+        return Err(PathError::PolicyNodes);
     }
     new_nodes.push(node);
     Ok(())
@@ -401,7 +416,7 @@ fn process_mappings<'a>(
     mappings: &'a [(Oid, Oid)],
     allowed: bool,
     max_nodes: usize,
-) -> Result<(), Error> {
+) -> Result<(), PathError> {
     if allowed {
         apply_policy_mappings(tree, mappings, max_nodes)?;
     } else {
@@ -453,7 +468,7 @@ fn apply_policy_mappings<'a>(
     tree: &mut PolicyTree<'a>,
     mappings: &'a [(Oid, Oid)],
     max_nodes: usize,
-) -> Result<(), Error> {
+) -> Result<(), PathError> {
     use alloc::collections::{BTreeMap, BTreeSet};
     let mut by_issuer = BTreeMap::<&[u64], BTreeSet<&[u64]>>::new();
     for (issuer, subject) in mappings {
@@ -521,9 +536,13 @@ mod tests {
     use crate::signature_registry::SignaturePolicy;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::store::RootCertStore;
-    use crate::tls::pki::verify::{ChainPurpose, verify_chain_with_policy};
+    use crate::tls::pki::test_support::{boxed, validity};
+    use crate::tls::pki::{
+        search::{CheckTime, Verifier},
+        verify::ChainPurpose,
+    };
     use crate::x509::extension;
-    use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, Time, Validity};
+    use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, Time};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -531,17 +550,6 @@ mod tests {
     const POLICY_A: &[u64] = &[2, 23, 140, 1, 2, 1]; // domain-validated
     const POLICY_B: &[u64] = &[1, 3, 6, 1, 4, 1, 99999, 1];
     const POLICY_C: &[u64] = &[1, 3, 6, 1, 4, 1, 99999, 2];
-
-    fn validity() -> Validity {
-        Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        )
-    }
-
-    fn boxed(k: &crate::rsa::RsaPrivateKey<32>) -> BoxedRsaPrivateKey {
-        BoxedRsaPrivateKey::from_pkcs1_der(&k.to_pkcs1_der()).unwrap()
-    }
 
     /// Builds a 2-cert chain `[leaf, intermediate]` + a trust anchor, with the
     /// given extension lists on the intermediate and the leaf. Returns
@@ -607,16 +615,16 @@ mod tests {
     ) -> Result<(), crate::tls::Error> {
         let empty = crate::tls::pki::CrlStore::new();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        verify_chain_with_policy(
+        let policy = SignaturePolicy::modern();
+        let mut verifier = Verifier::new(
             store,
             &empty,
-            chain,
-            Some(&now),
-            &SignaturePolicy::modern(),
+            CheckTime::At(&now),
+            &policy,
             ChainPurpose::Server,
-            opts,
-        )
-        .map(|_| ())
+        );
+        verifier.options = opts.clone();
+        verifier.verify(chain).map(|_| ())
     }
 
     fn anchor_with(extra: &[Extension]) -> Vec<u8> {
@@ -735,7 +743,7 @@ mod tests {
             (ordinary.explicit, ordinary.mapping, ordinary.any),
             (1, 0, 0)
         );
-        assert_eq!(ordinary.finish(&absent), Err(Error::BadCertificate));
+        assert_eq!(ordinary.finish(&absent), Err(PathError::Policy));
 
         rekey.limits = PolicyLimits {
             explicit: Some(0),
@@ -746,7 +754,7 @@ mod tests {
         assert_eq!((prefix.explicit, prefix.mapping, prefix.any), (0, 0, 0));
         // Even inhibited anyPolicy expands on a self-issued CA, never on the target.
         prefix.intermediate(&rekey, true).unwrap();
-        assert_eq!(prefix.finish(&rekey), Err(Error::BadCertificate));
+        assert_eq!(prefix.finish(&rekey), Err(PathError::Policy));
     }
 
     #[test]
@@ -946,7 +954,7 @@ mod tests {
         // Root, anyPolicy and B fill three slots. Only A needs a new node.
         assert_eq!(
             state(3).intermediate(&policies, false),
-            Err(Error::BadCertificate)
+            Err(PathError::PolicyNodes)
         );
         let mut allowed = state(4);
         allowed.intermediate(&policies, false).unwrap();
@@ -1162,6 +1170,20 @@ mod tests {
         (store, chain)
     }
 
+    #[test]
+    fn depth_limit_reserves_space_for_leaf_and_allows_shorter_paths() {
+        let depth = crate::x509::limits::VERIFY_LIMITS.depth;
+        let (mut roots, chain) = build_deep_chain(depth, &[], &[]);
+        assert_eq!(
+            verify(&roots, &chain, &PolicyOptions::none()),
+            Err(Error::PathLimit)
+        );
+        // Trust the topmost intermediate directly, so the remaining
+        // path now has exactly the permitted number of certificates.
+        roots.add_der(chain.last().unwrap().clone()).unwrap();
+        verify(&roots, &chain, &PolicyOptions::none()).unwrap();
+    }
+
     /// `m` distinct test policy OIDs.
     fn policy_set(m: u64) -> Vec<Vec<u64>> {
         (0..m)
@@ -1212,7 +1234,7 @@ mod tests {
             state.intermediate(&path[1], false)?;
             state.finish(&path[0])
         };
-        assert_eq!(check(110), Err(crate::tls::Error::BadCertificate));
+        assert_eq!(check(110), Err(PathError::PolicyNodes));
         check(111).unwrap();
     }
 

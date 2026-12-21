@@ -43,7 +43,7 @@ pub use handover::ExportedState;
 pub use keylog::KeyLog;
 pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, peek_client_hello};
-pub use pki::{CrlStore, RootCertStore, is_public_suffix};
+pub use pki::{CrlStore, RootCertStore, StoreError, is_public_suffix};
 pub use psk::{ExternalPsk, PskKeyExchangeMode};
 pub use secret::Secret32;
 pub use signer::LocalSigner;

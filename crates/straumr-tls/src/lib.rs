@@ -16,6 +16,7 @@ pub use ct::Choice;
 pub mod der;
 pub mod ec;
 pub mod hash;
+mod ident;
 pub mod kdf;
 mod mlkem;
 pub mod rng;

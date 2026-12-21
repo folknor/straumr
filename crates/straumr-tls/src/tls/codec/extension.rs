@@ -8,6 +8,7 @@ use super::{
     ExtensionType, NamedGroup, RawExtension, ReadCursor, SignatureScheme, put_u8, put_u16,
     with_len_u8, with_len_u16, with_len_u24,
 };
+use crate::signature_registry::Use;
 use crate::tls::{Error, ProtocolVersion};
 use alloc::vec::Vec;
 
@@ -79,7 +80,7 @@ pub(crate) fn handshake_schemes(
     } else {
         offered_signature_schemes()
     };
-    schemes.retain(|s| policy.advertises(s.0, false));
+    schemes.retain(|s| policy.advertises(s.0, Use::Handshake));
     schemes
 }
 
@@ -88,7 +89,7 @@ pub(crate) fn certificate_schemes(
 ) -> RawExtension {
     let mut schemes = offered_signature_schemes_tls12();
     schemes.push(SignatureScheme::RSA_PKCS1_SHA512);
-    schemes.retain(|s| policy.advertises(s.0, true));
+    schemes.retain(|s| policy.advertises(s.0, Use::Chain));
     (
         ExtensionType::SIGNATURE_ALGORITHMS_CERT,
         signature_algorithms_list(&schemes).1,

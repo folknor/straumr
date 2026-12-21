@@ -1,0 +1,389 @@
+//! TLS reference identities and SAN matching.
+
+use crate::ident::{ReferenceName, strip_trailing_dot};
+use crate::tls::Error;
+use crate::x509::Certificate;
+use crate::x509::cert::looks_like_ip_literal;
+use alloc::string::String;
+use core::net::IpAddr;
+
+#[path = "public_suffix.rs"]
+mod public_suffix;
+pub use public_suffix::is_public_suffix;
+
+/// Canonical spelling for SNI and session lookup.
+pub(crate) fn reference_name(host: &str) -> Result<String, Error> {
+    Ok(
+        match ReferenceName::parse(host).ok_or(Error::BadCertificate)? {
+            ReferenceName::Ip(ip) => alloc::format!("{ip}"),
+            ReferenceName::Dns(name) => name,
+        },
+    )
+}
+
+/// RFC 9525 uses only SAN identities. A CN cannot substitute for a SAN.
+pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
+    let matched = match ReferenceName::parse(host).ok_or(Error::BadCertificate)? {
+        ReferenceName::Ip(ip) => cert
+            .subject_alt_ips()
+            .map_err(|_| Error::BadCertificate)?
+            .iter()
+            .any(|san| match (san, ip) {
+                (crate::x509::SanIp::V4(a), IpAddr::V4(b)) => *a == b.octets(),
+                (crate::x509::SanIp::V6(a), IpAddr::V6(b)) => *a == b.octets(),
+                _ => false,
+            }),
+        ReferenceName::Dns(name) => cert
+            .subject_alt_names()
+            .map_err(|_| Error::BadCertificate)?
+            .iter()
+            .any(|pattern| dns_name_matches(pattern, &name)),
+    };
+    if matched {
+        Ok(())
+    } else {
+        Err(Error::CertificateNameMismatch)
+    }
+}
+
+pub(crate) fn is_ip_literal(host: &str) -> bool {
+    host.parse::<core::net::IpAddr>().is_ok()
+        || (!host.contains(':') && looks_like_ip_literal(host))
+}
+
+/// Matches a certificate dNSName `pattern` against `host`, case-insensitively,
+/// allowing a single leftmost-label `*` wildcard (`*.example.com` matches
+/// `a.example.com` but not `example.com` or `a.b.example.com`). A single
+/// trailing dot on either side is normalized away first
+/// ([`strip_trailing_dot`]).
+pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
+    // A name with an empty label (`victim.com..`, `a..b`) is no host name;
+    // matching it would let a peer present a spelling that escapes a
+    // dNSName constraint on the name it resolves to. Checked before the
+    // single trailing dot is stripped below.
+    if crate::x509::cert::has_empty_dns_label(pattern)
+        || crate::x509::cert::has_empty_dns_label(host)
+    {
+        return false;
+    }
+    let pattern = strip_trailing_dot(pattern);
+    let host = strip_trailing_dot(host);
+    // DNS matching must never be used
+    // for IP-literal hosts. If either side looks IP-shaped, refuse the
+    // match - IPs belong in the iPAddress SAN slot and have a separate
+    // matcher.
+    if looks_like_ip_literal(pattern) || looks_like_ip_literal(host) {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        // RFC 6125 §6.4.3: wildcard is the leftmost label only, must
+        // cover exactly one label, and the wildcard label MUST NOT be
+        // partial (`f*.example.com` is forbidden - already prevented by
+        // requiring the prefix `*.`).
+        //
+        // Refuse a wildcard over a public suffix (CA/B Forum BR §3.2.2.6),
+        // as browsers do: `*.com` and `*.co.uk` cover nothing. The host
+        // must not be a public suffix either, which catches the children
+        // of a PSL wildcard rule (`*.kawasaki.jp` over `foo.kawasaki.jp`).
+        // Together these are Chromium's rule: the host's registry, ICANN
+        // section only, must be shorter than the wildcard's remainder.
+        match host.split_once('.') {
+            Some((label, rest)) => {
+                !label.is_empty()
+                    && !rest.is_empty()
+                    && rest.eq_ignore_ascii_case(suffix)
+                    && !is_public_suffix(suffix)
+                    && !is_public_suffix(host)
+            }
+            None => false,
+        }
+    } else {
+        !pattern.is_empty() && pattern.eq_ignore_ascii_case(host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::rsa_test_key_a;
+    use crate::tls::pki::name_constraints::cn_is_plausible_dns_name;
+    use crate::tls::pki::test_support::*;
+    use crate::x509::{Certificate, DistinguishedName};
+    #[test]
+    fn hostname_san_and_cn() {
+        let rsa_key = rsa_test_key_a();
+        let any_key = crate::x509::AnyPrivateKey::Rsa(rsa_key.to_boxed());
+        // SAN cert: matches SAN entries (incl. wildcard), ignores CN.
+        let san_cert = Certificate::self_signed_with_sans(
+            &any_key,
+            &DistinguishedName::common_name("ignored"),
+            &validity(),
+            1,
+            false,
+            &["example.com", "*.svc.example.com"],
+        )
+        .unwrap();
+        verify_hostname(&san_cert, "example.com").unwrap();
+        verify_hostname(&san_cert, "api.svc.example.com").unwrap();
+        assert!(verify_hostname(&san_cert, "ignored").is_err()); // CN not consulted
+        assert!(verify_hostname(&san_cert, "other.com").is_err());
+        assert!(verify_hostname(&san_cert, "svc.example.com").is_err()); // wildcard needs a label
+        assert!(verify_hostname(&san_cert, "a.b.svc.example.com").is_err()); // one label only
+
+        // RFC 9525 never authenticates a common name.
+        let cn_cert = Certificate::self_signed(
+            &rsa_key,
+            &DistinguishedName::common_name("host.example"),
+            &validity(),
+            2,
+            false,
+        )
+        .unwrap();
+        assert!(verify_hostname(&cn_cert, "HOST.example").is_err());
+        assert!(verify_hostname(&cn_cert, "wrong.example").is_err());
+    }
+
+    /// MEDIUM: a certificate whose subjectAltName carries only `iPAddress`
+    /// entries has an empty dNSName list, but the extension IS present - so
+    /// RFC 6125 §6.4.4 and the CA/Browser Forum BRs forbid falling back to
+    /// the commonName. Otherwise a legitimately issued IP-only certificate
+    /// (private/internal CAs routinely validate only the SAN for IP
+    /// issuance) with `CN=login.bank.example` would authenticate that host.
+    #[test]
+    fn hostname_ip_only_san_does_not_fall_back_to_cn() {
+        use crate::x509::{
+            CertSigner, GeneralName, KeyUsageBits,
+            extension::{basic_constraints, key_usage, subject_alt_name},
+        };
+        let rsa_key = rsa_test_key_a().to_boxed();
+        let signer = CertSigner::Rsa(&rsa_key);
+        let exts = [
+            basic_constraints(false, None),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+            // SAN present, but with no dNSName at all.
+            subject_alt_name(&[GeneralName::IpV4([203, 0, 113, 5])]),
+        ];
+        let cert = Certificate::self_signed_with_extensions(
+            &signer,
+            &DistinguishedName::common_name("login.bank.example"),
+            &validity(),
+            1,
+            &exts,
+        )
+        .unwrap();
+
+        // The misleading CN must NOT authenticate the hostname.
+        assert!(verify_hostname(&cert, "login.bank.example").is_err());
+        // The iPAddress SAN still works for the IP-literal reference identifier.
+        verify_hostname(&cert, "203.0.113.5").unwrap();
+        assert!(verify_hostname(&cert, "203.0.113.6").is_err());
+
+        // Same for an rfc822Name-only SAN: present ⇒ CN ignored.
+        let email_exts = [
+            basic_constraints(false, None),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+            subject_alt_name(&[GeneralName::Email("ops@bank.example".into())]),
+        ];
+        let email_cert = Certificate::self_signed_with_extensions(
+            &signer,
+            &DistinguishedName::common_name("login.bank.example"),
+            &validity(),
+            2,
+            &email_exts,
+        )
+        .unwrap();
+        assert!(verify_hostname(&email_cert, "login.bank.example").is_err());
+    }
+
+    /// Regression: `parse_ipv4` used `str::parse::<u32>`, which accepts a
+    /// leading zero and a `+` sign, so the reference identifier
+    /// `"010.0.0.1"` matched an iPAddress SAN of 10.0.0.1 - while
+    /// `inet_aton` reads `010` as octal and resolves it to 8.0.0.1. Such
+    /// non-canonical forms must match no SAN at all, yet still be kept out
+    /// of SNI like any IP literal.
+    #[test]
+    fn non_canonical_ipv4_host_matches_nothing() {
+        use crate::x509::cert::parse_ipv4;
+        use crate::x509::{
+            CertSigner, GeneralName, KeyUsageBits,
+            extension::{basic_constraints, key_usage, subject_alt_name},
+        };
+
+        assert_eq!(parse_ipv4("10.0.0.1"), Some([10, 0, 0, 1]));
+        assert_eq!(parse_ipv4("0.0.0.0"), Some([0, 0, 0, 0]));
+        assert_eq!(parse_ipv4("255.255.255.255"), Some([255; 4]));
+        assert_eq!(parse_ipv4("192.0.2.100"), Some([192, 0, 2, 100]));
+        for bad in [
+            "010.0.0.1",
+            "10.0.0.01",
+            "00.0.0.0",
+            "+10.0.0.1",
+            "10.+0.0.1",
+            "-1.0.0.1",
+            "256.0.0.1",
+            "1000.0.0.1",
+            "0010.0.0.1",
+            "10.0.0",
+            "10.0.0.1.1",
+            "10..0.1",
+            "10.0.0.1.",
+            " 10.0.0.1",
+            "0x0a.0.0.1",
+            "",
+        ] {
+            assert_eq!(parse_ipv4(bad), None, "{bad:?}");
+        }
+
+        let rsa_key = rsa_test_key_a().to_boxed();
+        let signer = CertSigner::Rsa(&rsa_key);
+        let cert = Certificate::self_signed_with_extensions(
+            &signer,
+            &DistinguishedName::common_name("ip.example"),
+            &validity(),
+            1,
+            &[
+                basic_constraints(false, None),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+                subject_alt_name(&[
+                    GeneralName::IpV4([10, 0, 0, 1]),
+                    GeneralName::IpV4([8, 0, 0, 1]),
+                ]),
+            ],
+        )
+        .unwrap();
+        verify_hostname(&cert, "10.0.0.1").unwrap();
+        verify_hostname(&cert, "8.0.0.1").unwrap();
+        for bad in ["010.0.0.1", "+10.0.0.1", "10.0.0.01", "::ffff:010.0.0.1"] {
+            assert!(verify_hostname(&cert, bad).is_err(), "{bad:?}");
+        }
+        // Still IP-shaped, so still never sent as SNI.
+        assert!(is_ip_literal("10.0.0.1"));
+        assert!(is_ip_literal("010.0.0.1"));
+        assert!(is_ip_literal("::1"));
+        assert!(!is_ip_literal("ip.example"));
+    }
+
+    /// Regression: `inet_aton` short forms (`10.1`, `2130706433`, `0x7f.1`)
+    /// were matched as DNS names, and a name with an empty label
+    /// (`victim.com..`) as a different host from `victim.com`. Both are now
+    /// refused by the dNSName / CN matcher on either side.
+    /// A wildcard over a public suffix covers nothing; one over a
+    /// registrable domain, or a private-section suffix, still matches.
+    #[test]
+    fn wildcard_over_public_suffix_matches_nothing() {
+        for (pattern, host) in [
+            ("*.com", "example.com"),
+            ("*.intranet", "host.intranet"),
+            ("*.1.2.3", "4.1.2.3"),
+            ("w*.example.com", "www.example.com"),
+            ("www.*.example.com", "www.a.example.com"),
+            ("*.example.com", "a.b.example.com"),
+        ] {
+            assert!(!dns_name_matches(pattern, host), "{pattern} {host}");
+        }
+        // Multi-label suffixes are known only from the list: without the
+        // `public-suffix` feature these wildcards match, which is the one
+        // thing turning it off costs.
+        for (pattern, host) in [
+            ("*.co.uk", "example.co.uk"),
+            ("*.CO.UK", "Example.co.uk"),
+            ("*.kawasaki.jp", "foo.kawasaki.jp"),
+        ] {
+            assert_eq!(
+                dns_name_matches(pattern, host),
+                !cfg!(feature = "public-suffix"),
+                "{pattern} {host}"
+            );
+        }
+        for (pattern, host) in [
+            ("*.example.co.uk", "www.example.co.uk"),
+            ("*.example.com", "www.example.com"),
+            ("*.city.kawasaki.jp", "www.city.kawasaki.jp"),
+            ("*.github.io", "user.github.io"),
+            ("example.co.uk", "example.co.uk"),
+        ] {
+            assert!(dns_name_matches(pattern, host), "{pattern} {host}");
+        }
+    }
+
+    #[test]
+    fn dns_matcher_refuses_inet_aton_forms_and_empty_labels() {
+        for host in ["10.1", "2130706433", "0x7f.1", "0x7f000001", "127.0.1"] {
+            assert!(is_ip_literal(host), "{host:?}");
+            assert!(!dns_name_matches(host, host), "{host:?}");
+        }
+        assert!(!is_ip_literal("1password.com"));
+        assert!(!is_ip_literal("123.example"));
+        assert!(dns_name_matches("1password.com", "1password.com"));
+        assert!(dns_name_matches("123.example", "123.example"));
+        assert!(dns_name_matches("victim.com", "victim.com."));
+        assert!(!dns_name_matches("victim.com..", "victim.com.."));
+        assert!(!dns_name_matches("victim.com", "victim.com.."));
+        assert!(!dns_name_matches("a..victim.com", "a..victim.com"));
+        assert!(!cn_is_plausible_dns_name("victim.com.."));
+        assert!(!cn_is_plausible_dns_name("10.1"));
+
+        // A CN-only leaf (no SAN) whose CN is an IP short form authenticates
+        // neither the short form nor any IP.
+        let cn_leaf = Certificate::self_signed(
+            &rsa_test_key_a(),
+            &DistinguishedName::common_name("10.1"),
+            &validity(),
+            3,
+            false,
+        )
+        .unwrap();
+        assert!(verify_hostname(&cn_leaf, "10.1").is_err());
+        assert!(verify_hostname(&cn_leaf, "10.0.0.1").is_err());
+    }
+
+    /// dns_name_matches must refuse IP-literal patterns and IP-literal
+    /// hosts (RFC 6125 §6.5.2 - IPs belong in iPAddress SAN, not dNSName /
+    /// CN). The unit test asserts the refusal at both the pattern and
+    /// host slots, including the IPv4-mapped-IPv6 form.
+    #[test]
+    fn dns_matcher_refuses_ip_pattern_or_host() {
+        // Pattern is IPv4 → no match, even when host equals pattern byte-for-byte.
+        assert!(!super::dns_name_matches("10.0.0.1", "10.0.0.1"));
+        // Host is IPv4 → no match against any pattern.
+        assert!(!super::dns_name_matches("example.com", "10.0.0.1"));
+        assert!(!super::dns_name_matches("*.example.com", "10.0.0.1"));
+        // IPv6 either side → no match.
+        assert!(!super::dns_name_matches("::1", "::1"));
+        assert!(!super::dns_name_matches("2001:db8::1", "2001:db8::1"));
+        assert!(!super::dns_name_matches(
+            "::ffff:10.0.0.1",
+            "::ffff:10.0.0.1"
+        ));
+        // Sanity: normal hostnames still match.
+        assert!(super::dns_name_matches("example.com", "example.com"));
+        assert!(super::dns_name_matches("*.example.com", "host.example.com"));
+        // Wildcard refuses a deeper host.
+        assert!(!super::dns_name_matches("*.example.com", "a.b.example.com"));
+        // Wildcard refuses the bare apex.
+        assert!(!super::dns_name_matches("*.example.com", "example.com"));
+        // Partial wildcard (`f*.example.com`) is not stripped → literal
+        // compare → no match against `foo.example.com`.
+        assert!(!super::dns_name_matches(
+            "f*.example.com",
+            "foo.example.com"
+        ));
+        // A single trailing dot on either side denotes the same name.
+        assert!(super::dns_name_matches("example.com", "example.com."));
+        assert!(super::dns_name_matches("example.com.", "example.com"));
+        assert!(super::dns_name_matches(
+            "*.example.com.",
+            "host.example.com"
+        ));
+        assert!(super::dns_name_matches(
+            "*.example.com",
+            "host.example.com."
+        ));
+        assert!(!super::dns_name_matches("example.com.", "other.com"));
+        // A wildcard must leave at least two labels: `*.com` must not
+        // authenticate an entire TLD.
+        assert!(!super::dns_name_matches("*.com", "example.com"));
+        assert!(!super::dns_name_matches("*.com.", "example.com"));
+        assert!(!super::dns_name_matches("*.", "example"));
+    }
+}

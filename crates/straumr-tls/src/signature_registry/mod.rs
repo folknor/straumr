@@ -180,18 +180,39 @@ pub fn find_by_id(id: &str) -> Option<&'static dyn SignatureAlgorithm> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignatureRefusal {
+    UnsupportedAlgorithm,
+    DisallowedAlgorithm,
+}
+
+impl SignaturePolicy {
+    /// Resolve the signature with the actual issuer key (including PSS
+    /// restrictions) before consulting the certificate-path policy.
+    pub(crate) fn check_chain_signature(
+        &self,
+        key: &AnyPublicKey,
+        algorithm: &crate::x509::SignatureAlgorithmIdentifier,
+    ) -> Result<(), SignatureRefusal> {
+        let algo = key
+            .signature_algorithm(algorithm)
+            .ok_or(SignatureRefusal::UnsupportedAlgorithm)?;
+        if !self.permits_certificate(algo, key) {
+            return Err(SignatureRefusal::DisallowedAlgorithm);
+        }
+        Ok(())
+    }
+}
+
 mod policy {
     use super::{AnyPublicKey, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm, find_by_id};
     use crate::rsa::RsaPolicy;
     use alloc::vec::Vec;
 
-    /// Compares two `&dyn SignatureAlgorithm` references for logical equality.
-    /// Pointer-identity is unreliable here: every registry entry is a
-    /// zero-sized type, and Rust does not guarantee distinct ZSTs have
-    /// distinct data-pointers. Using `id()` (a stable, unique string) is
-    /// both portable and matches the user-visible whitelist key.
-    fn algo_eq(a: &dyn SignatureAlgorithm, b: &dyn SignatureAlgorithm) -> bool {
-        a.id() == b.id()
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum Use {
+        Handshake,
+        Chain,
     }
 
     /// Whitelist policy controlling which signature algorithms a verifier
@@ -205,11 +226,11 @@ mod policy {
     /// chain signatures; matched curve/hash pairs over P-256/P-384/P-521 for
     /// TLS 1.3 `CertificateVerify`), and Ed25519. RSA keys must be at
     /// least 2048 bits.
-    #[derive(Clone)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct SignaturePolicy {
-        permitted: Vec<&'static dyn SignatureAlgorithm>,
-        // Certificate signature only. The handshake offer is independent.
-        chain_sha512_rsa: bool,
+        // Sorted by unique registry id and use. Trait objects for zero-sized
+        // implementations cannot be compared by their data pointers.
+        permitted: Vec<(&'static str, Use)>,
         /// Minimum acceptable RSA modulus length, in bits.
         pub min_rsa_bits: u32,
         /// Minimum bit length of the ECDSA curve's group order.
@@ -242,18 +263,9 @@ mod policy {
                 "ecdsa-secp521r1-sha512",
                 "ed25519",
             ];
-            let mut permitted = Vec::new();
-            for id in permitted_ids {
-                if let Some(algo) = find_by_id(id) {
-                    permitted.push(algo);
-                }
-            }
-            SignaturePolicy {
-                permitted,
-                chain_sha512_rsa: true,
-                min_rsa_bits: DEFAULT_MIN_RSA_BITS,
-                min_ec_bits: 256,
-            }
+            let mut policy = permitted_ids.into_iter().fold(Self::empty(), Self::permit);
+            policy.insert(super::rsa::Pkcs1Sha512.id(), Use::Chain);
+            policy
         }
 
         /// An empty policy - accepts nothing. Build it up by chaining
@@ -262,14 +274,21 @@ mod policy {
         pub fn empty() -> Self {
             SignaturePolicy {
                 permitted: Vec::new(),
-                chain_sha512_rsa: false,
                 min_rsa_bits: DEFAULT_MIN_RSA_BITS,
                 min_ec_bits: 256,
             }
         }
 
-        /// Adds an algorithm by id, looking it up in [`super::ALGORITHMS`].
-        /// Ignores unknown ids and duplicates.
+        fn insert(&mut self, id: &'static str, usage: Use) {
+            let entry = (id, usage);
+            if let Err(index) = self.permitted.binary_search(&entry) {
+                self.permitted.insert(index, entry);
+            }
+        }
+
+        /// Adds an algorithm by id for both handshake and chain signatures.
+        /// Ignores unknown ids and duplicates. In particular, explicitly
+        /// permitting PKCS#1 SHA-512 enables TLS 1.2 verification too.
         ///
         /// Because an unknown id is silently dropped, a typo in a hand-written
         /// allow-list (`"ecdsa-secp256r1-sha255"`) leaves the policy quietly
@@ -277,10 +296,9 @@ mod policy {
         /// which fails on an unknown id - whenever the id comes from
         /// configuration or user input rather than a literal in the source.
         pub fn permit(mut self, id: &str) -> Self {
-            if let Some(algo) = find_by_id(id)
-                && !self.permitted.iter().any(|a| algo_eq(*a, algo))
-            {
-                self.permitted.push(algo);
+            if let Some(algo) = find_by_id(id) {
+                self.insert(algo.id(), Use::Handshake);
+                self.insert(algo.id(), Use::Chain);
             }
             self
         }
@@ -315,18 +333,29 @@ mod policy {
         /// structural parse ceiling ([`RsaPolicy::max_bits`]) is above it.
         pub const MAX_RSA_BITS: u32 = 8192;
 
-        /// `true` if `algo` is on the whitelist, whatever key it would
-        /// verify under. For offers and advertised scheme lists, where no
-        /// key exists yet; a verification asks [`permits`](Self::permits).
-        pub fn permits_algorithm(&self, algo: &dyn SignatureAlgorithm) -> bool {
-            self.permitted.iter().any(|a| algo_eq(*a, algo))
+        fn allows(
+            &self,
+            usage: Use,
+            algo: &dyn SignatureAlgorithm,
+            key: Option<&AnyPublicKey>,
+        ) -> bool {
+            self.permitted.binary_search(&(algo.id(), usage)).is_ok()
+                && key.is_none_or(|key| {
+                    self.admit_key(key).is_ok()
+                        && (algo.id() != super::rsa::Pkcs1Sha512.id()
+                            || matches!(key, AnyPublicKey::Rsa(_)))
+                })
         }
 
-        /// `true` if `algo` is on the whitelist and `key` passes
-        /// [`admit_key`](Self::admit_key). Whether `key`'s type fits `algo`
-        /// is the entry's own check at verify time.
+        /// Handshake allow-list membership before a peer key is available.
+        pub fn permits_algorithm(&self, algo: &dyn SignatureAlgorithm) -> bool {
+            self.allows(Use::Handshake, algo, None)
+        }
+
+        /// Handshake signature policy. The registry verifier checks that
+        /// the key type and signature parameters fit the algorithm.
         pub fn permits(&self, algo: &dyn SignatureAlgorithm, key: &AnyPublicKey) -> bool {
-            self.permits_algorithm(algo) && self.admit_key(key).is_ok()
+            self.allows(Use::Handshake, algo, Some(key))
         }
 
         /// The one answer to "is this key acceptable at all": an RSA key
@@ -371,43 +400,27 @@ mod policy {
     }
 
     impl SignaturePolicy {
-        pub(crate) fn advertises(&self, scheme: u16, certificate: bool) -> bool {
-            super::ALGORITHMS.iter().any(|a| {
-                // The X.509-only PKCS#1 SHA-512 entry has no handshake
-                // dispatch code. RFC 8446 §4.2.3 assigns 0x0601 for chains.
-                if certificate && scheme == 0x0601 && a.id() == "rsa-pkcs1-sha512" {
-                    return self.chain_sha512_rsa || self.permits_algorithm(*a);
-                }
-                a.tls_schemes().contains(&scheme) && self.permits_algorithm(*a)
-            })
+        pub(crate) fn advertises(&self, scheme: u16, usage: Use) -> bool {
+            // PKCS#1 SHA-512 has no TLS 1.3 handshake dispatch entry.
+            // TLS 1.2 can verify it on explicit opt-in but never offers it.
+            let algo = match (usage, scheme) {
+                (Use::Chain, 0x0601) => Some(&super::rsa::Pkcs1Sha512 as &dyn SignatureAlgorithm),
+                _ => super::find_by_tls_scheme(scheme),
+            };
+            algo.is_some_and(|algo| self.allows(usage, algo, None))
         }
 
-        /// [`permits`](Self::permits) for a certificate-path signature
-        /// (certificate, CRL, OCSP response): it also allows PKCS#1 v1.5
-        /// with SHA-512, which `modern()` keeps off the handshake list,
-        /// under an admitted `rsaEncryption` key.
+        /// Certificate, CRL and OCSP signature policy.
         pub(crate) fn permits_certificate(
             &self,
             algo: &dyn SignatureAlgorithm,
             key: &AnyPublicKey,
         ) -> bool {
-            if self.chain_sha512_rsa && algo.id() == "rsa-pkcs1-sha512" {
-                return matches!(key, AnyPublicKey::Rsa(_)) && self.admit_key(key).is_ok();
-            }
-            self.permits(algo, key)
+            self.allows(Use::Chain, algo, Some(key))
         }
 
         pub(crate) fn is_modern(&self) -> bool {
-            let other = Self::modern();
-            self.chain_sha512_rsa == other.chain_sha512_rsa
-                && self.min_rsa_bits == other.min_rsa_bits
-                && self.min_ec_bits == other.min_ec_bits
-                && self.permitted.len() == other.permitted.len()
-                && self
-                    .permitted
-                    .iter()
-                    .zip(other.permitted)
-                    .all(|(a, b)| algo_eq(*a, b))
+            *self == Self::modern()
         }
     }
 
@@ -419,6 +432,7 @@ mod policy {
 }
 
 pub use policy::SignaturePolicy;
+pub(crate) use policy::Use;
 
 #[cfg(test)]
 mod tests {
@@ -515,6 +529,42 @@ mod tests {
                 "modern() should permit {id}"
             );
         }
+    }
+
+    #[test]
+    fn policy_equality_is_set_equality_including_key_floors() {
+        let modern = SignaturePolicy::modern();
+        let a = SignaturePolicy::empty()
+            .permit("rsa-pkcs1-sha384")
+            .permit("ed25519");
+        let b = SignaturePolicy::empty()
+            .permit("ed25519")
+            .permit("rsa-pkcs1-sha384")
+            .permit("ed25519");
+        assert_eq!(a, b);
+        assert!(modern.clone().permit("ed25519").is_modern());
+        assert!(!modern.clone().permit("rsa-pkcs1-sha512").is_modern());
+        assert!(!modern.clone().with_min_ec_bits(384).is_modern());
+        assert!(!modern.clone().with_min_rsa_bits(4096).is_modern());
+        assert!(!modern.permit("rsa-pkcs1-sha1").is_modern());
+    }
+
+    #[test]
+    fn sha512_pkcs1_handshake_verification_requires_explicit_opt_in() {
+        let algo = find_by_id("rsa-pkcs1-sha512").unwrap();
+        let key = AnyPublicKey::Rsa(rsa_key_of(2048));
+        for (policy, handshake) in [
+            (SignaturePolicy::modern(), false),
+            (SignaturePolicy::empty().permit(algo.id()), true),
+            (SignaturePolicy::modern().permit(algo.id()), true),
+        ] {
+            assert!(!policy.advertises(0x0601, Use::Handshake));
+            assert!(policy.advertises(0x0601, Use::Chain));
+            assert_eq!(policy.permits(algo, &key), handshake);
+            assert!(policy.permits_certificate(algo, &key));
+        }
+        assert!(!SignaturePolicy::empty().advertises(0x0601, Use::Chain));
+        assert!(!SignaturePolicy::empty().permits_certificate(algo, &key));
     }
 
     #[test]

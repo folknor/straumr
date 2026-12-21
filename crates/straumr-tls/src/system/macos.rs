@@ -202,12 +202,9 @@ impl CertificateVerifier for Verifier {
                 return Ok(());
             }
             // Security.framework reports the primary failure as an OSStatus.
-            Err(match error.map(|error| CFErrorGetCode(error.0)) {
-                Ok(-67818 | -67819) => AlertDescription::CertificateExpired,
-                Ok(-67820) => AlertDescription::CERTIFICATE_REVOKED,
-                Ok(-67843 | -25318) => AlertDescription::UNKNOWN_CA,
-                _ => FAILED,
-            })
+            Err(super::macos_alert::alert(
+                error.ok().map(|error| CFErrorGetCode(error.0)),
+            ))
         }
     }
 }

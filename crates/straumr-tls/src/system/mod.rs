@@ -8,6 +8,8 @@ use std::io;
 mod decide;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_alert;
 #[cfg(windows)]
 mod windows;
 
@@ -130,7 +132,7 @@ impl SystemTrust {
             for (index, extra) in extras.into_iter().enumerate() {
                 roots
                     .add_der(extra.der)
-                    .map_err(|error| ExtraRootError::input(index, ExtraError::X509(error)))?;
+                    .map_err(|error| ExtraRootError::input(index, ExtraError::Store(error)))?;
             }
             let report = match sources {
                 None => roots.add_native_roots_reporting(),
@@ -260,6 +262,8 @@ impl core::error::Error for ExtraRootError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.error {
             ExtraError::X509(error) => Some(error),
+            #[cfg(not(windows))]
+            ExtraError::Store(error) => Some(error),
             ExtraError::IssuerMismatch => None,
         }
     }
@@ -268,6 +272,8 @@ impl core::error::Error for ExtraRootError {
 #[derive(Debug)]
 enum ExtraError {
     X509(crate::x509::Error),
+    #[cfg(not(windows))]
+    Store(crate::tls::StoreError),
     IssuerMismatch,
 }
 
@@ -275,6 +281,8 @@ impl core::fmt::Display for ExtraError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::X509(error) => error.fmt(f),
+            #[cfg(not(windows))]
+            Self::Store(error) => error.fmt(f),
             Self::IssuerMismatch => f.write_str("subject and issuer differ"),
         }
     }

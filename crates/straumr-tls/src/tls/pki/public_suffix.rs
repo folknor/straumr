@@ -14,7 +14,7 @@
 //! nothing, but a multi-label suffix is not known, and a wildcard one level
 //! above it (`*.co.uk` over `example.co.uk`, `*.kawasaki.jp` over
 //! `foo.kawasaki.jp`) then matches. The other wildcard rules in
-//! `verify::dns_name_matches` do not depend on the list and stay.
+//! `identity::dns_name_matches` do not depend on the list and stay.
 
 #[cfg(feature = "public-suffix")]
 #[path = "public_suffix_list.rs"]

@@ -125,6 +125,8 @@ pub enum Event {
         index: usize,
         cause: CertificateRejection,
     },
+    /// Final built-in path verdict, after considering alternate issuers.
+    TlsPathVerificationFailed(CertificateRejection),
     TlsCrlSkipped(CrlRejection),
     TlsEntropyUnavailable,
     TlsExtraRootRejected {
@@ -255,11 +257,44 @@ pub enum ProxyRouteFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CertificateRejection {
-    Invalid,
+    RejectedIssuer,
+    Malformed,
+    InvalidSerial,
+    DisallowedKey,
+    UnsupportedCritical,
+    NotCa,
+    /// The rejected keyUsage BIT STRING position (RFC 5280 section 4.2.1.3).
+    KeyUsage(u8),
+    Purpose,
+    CaExtensionOnLeaf,
+    ExactAnchorRequired,
+    PathLen,
+    MissingHost,
+    UnsupportedNameForm,
+    DnsConstraint,
+    IpConstraint,
+    EmailConstraint,
+    UriConstraint,
+    DirectoryConstraint,
+    Policy,
+    PolicyNodeLimit,
+    PathDepthLimit,
+    Distrusted,
+    RevocationUndetermined,
+    UnsupportedAlgorithm,
+    DisallowedAlgorithm,
+    InvalidSignature,
     Expired,
     Revoked,
     UnknownIssuer,
-    PathLimit,
+    SelfSigned,
+    CertificateCountLimit,
+    CertificateSizeLimit,
+    ChainSizeLimit,
+    ExpansionLimit,
+    SignatureLimit,
+    ClosureLimit,
+    ComparisonLimit,
 }
 
 /// Why a candidate revocation list was skipped.

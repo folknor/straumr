@@ -1,21 +1,26 @@
 //! Bounded path construction. Each branch shares the same work allowance.
 //! Only a complete, checked path may supply an OCSP issuer.
 use super::crls::CrlId;
+use super::error::{Limit, PathError};
 use super::policy::{Policies, PolicyState};
 use super::store::CaConstraints;
 use super::verify::*;
-use super::{CrlStore, PolicyOptions, RootCertStore, store::TrustAnchor};
+use super::{
+    CrlStore, RootCertStore, name_constraints::check_names, revocation::check_revocation,
+    store::TrustAnchor,
+};
 use crate::{
     signature_registry::SignaturePolicy,
     tls::Error,
     x509::{
-        AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsageRole, KeyUsage, NameConstraints, Time,
+        AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsageRole, KeyUsage, KeyUsageBit,
+        NameConstraints, Time,
         cert::{CaRole, anchor_allows_path},
         limits::{VERIFY_LIMITS, VerifyLimits},
     },
 };
 use alloc::vec::Vec;
-use straumr_diagnostics::{CertificateRejection, Event, report};
+use straumr_diagnostics::{Event, report};
 
 struct Candidate {
     /// Position in the peer's chain, for diagnostics.
@@ -31,20 +36,59 @@ struct Candidate {
     policies: Policies,
 }
 
-pub(super) struct Search<'a> {
-    pub roots: &'a RootCertStore,
-    pub crls: &'a CrlStore,
-    pub time: Option<&'a Time>,
-    pub policy: &'a SignaturePolicy,
-    pub purpose: ChainPurpose,
-    pub options: &'a PolicyOptions,
+/// Only isolated path tests can waive validity and CRL currency checks.
+#[derive(Clone, Copy)]
+pub(super) enum CheckTime<'a> {
+    At(&'a Time),
+    #[cfg(test)]
+    Skip,
+}
+
+impl<'a> CheckTime<'a> {
+    fn instant(self) -> Option<&'a Time> {
+        match self {
+            Self::At(time) => Some(time),
+            #[cfg(test)]
+            Self::Skip => None,
+        }
+    }
+}
+
+pub(super) struct Verifier<'a> {
+    roots: &'a RootCertStore,
+    crls: &'a CrlStore,
+    time: CheckTime<'a>,
+    policy: &'a SignaturePolicy,
+    purpose: ChainPurpose,
+    #[cfg(test)]
+    pub(super) options: super::policy::PolicyOptions,
+}
+
+impl<'a> Verifier<'a> {
+    pub(super) fn new(
+        roots: &'a RootCertStore,
+        crls: &'a CrlStore,
+        time: CheckTime<'a>,
+        policy: &'a SignaturePolicy,
+        purpose: ChainPurpose,
+    ) -> Self {
+        Self {
+            roots,
+            crls,
+            time,
+            policy,
+            purpose,
+            #[cfg(test)]
+            options: super::policy::PolicyOptions::none(),
+        }
+    }
 }
 
 type Fingerprint = [u8; 32];
 
 pub(super) struct Work {
     pub limits: &'static VerifyLimits,
-    edges: Vec<(usize, Fingerprint, bool)>,
+    edges: Vec<(usize, Fingerprint, Result<(), PathError>)>,
     signatures: SignatureWork,
     expansions: usize,
     closures: usize,
@@ -66,10 +110,10 @@ impl Work {
         }
     }
 
-    fn expand(&mut self) -> Result<(), Error> {
+    fn expand(&mut self) -> Result<(), PathError> {
         self.expansions += 1;
         if self.expansions > self.limits.expansions {
-            return Err(Error::PathLimit);
+            return Err(PathError::Limit(Limit::Expansions));
         }
         Ok(())
     }
@@ -80,25 +124,19 @@ impl Work {
         cert: &Certificate,
         key: &AnyPublicKey,
         policy: &SignaturePolicy,
-    ) -> Result<(), Error> {
+    ) -> Result<(), PathError> {
         let digest = crate::hash::sha256(&key.to_spki_der());
-        let ok = if let Some((_, _, ok)) = self
+        if let Some((_, _, verdict)) = self
             .edges
             .iter()
             .find(|(i, k, _)| *i == child && *k == digest)
         {
-            *ok
-        } else {
-            self.signatures.charge()?;
-            let ok = verify_cert_against_issuer(cert, key, policy).is_ok();
-            self.edges.push((child, digest, ok));
-            ok
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::BadCertificate)
+            return *verdict;
         }
+        self.signatures.charge()?;
+        let verdict = verify_cert_against_issuer(cert, key, policy);
+        self.edges.push((child, digest, verdict));
+        verdict
     }
 }
 
@@ -111,8 +149,11 @@ pub(super) struct SignatureWork {
 }
 
 impl SignatureWork {
-    fn charge(&mut self) -> Result<(), Error> {
-        self.remaining = self.remaining.checked_sub(1).ok_or(Error::PathLimit)?;
+    fn charge(&mut self) -> Result<(), PathError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or(PathError::Limit(Limit::Signatures))?;
         Ok(())
     }
 
@@ -122,7 +163,7 @@ impl SignatureWork {
         crl: &crate::x509::CertificateRevocationList,
         key: &AnyPublicKey,
         digest: Fingerprint,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, PathError> {
         if let Some((_, _, ok)) = self.crls.iter().find(|(i, k, _)| *i == id && *k == digest) {
             return Ok(*ok);
         }
@@ -147,15 +188,20 @@ struct PathState<'a> {
 
 impl<'a> PathState<'a> {
     fn anchor(
-        search: &'a Search<'_>,
+        search: &'a Verifier<'_>,
         anchor: &'a TrustAnchor,
         limits: &VerifyLimits,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, PathError> {
         let mut state = Self {
             path: Vec::new(),
             remaining: u32::MAX,
             names: Vec::new(),
-            policies: PolicyState::new(search.options, anchor.policy_limits, limits.policy_nodes)?,
+            policies: PolicyState::new(
+                #[cfg(test)]
+                &search.options,
+                anchor.policy_limits,
+                limits.policy_nodes,
+            )?,
             purpose: search.purpose,
         };
         state.constrain(&anchor.constraints)?;
@@ -164,12 +210,12 @@ impl<'a> PathState<'a> {
 
     /// For one fixed purpose, intersecting EKUs is a rejection as soon
     /// as any issuer excludes that purpose.
-    fn constrain(&mut self, ca: &'a CaConstraints) -> Result<(), Error> {
+    fn constrain(&mut self, ca: &'a CaConstraints) -> Result<(), PathError> {
         if !ca
             .eku
             .permits(self.purpose.required_eku(), ExtendedKeyUsageRole::Ca)
         {
-            return Err(Error::BadCertificate);
+            return Err(PathError::Purpose);
         }
         if let CaStatus::Ca {
             path_len: Some(limit),
@@ -183,10 +229,10 @@ impl<'a> PathState<'a> {
         Ok(())
     }
 
-    fn descend(&self, child: &'a Candidate, work: &mut Work) -> Result<Self, Error> {
+    fn descend(&self, child: &'a Candidate, work: &mut Work) -> Result<Self, PathError> {
         let mut next = self.clone();
         if !child.self_issued {
-            next.remaining = next.remaining.checked_sub(1).ok_or(Error::BadCertificate)?;
+            next.remaining = next.remaining.checked_sub(1).ok_or(PathError::PathLen)?;
             check_names(&child.cert, &self.names, false, work)?;
         }
         next.constrain(&child.constraints)?;
@@ -196,10 +242,10 @@ impl<'a> PathState<'a> {
         Ok(next)
     }
 
-    fn finish(&self, leaf: &'a Candidate, work: &mut Work) -> Result<(), Error> {
+    fn finish(&self, leaf: &'a Candidate, work: &mut Work) -> Result<(), PathError> {
         work.closures += 1;
         if work.closures > work.limits.closures {
-            return Err(Error::PathLimit);
+            return Err(PathError::Limit(Limit::Closures));
         }
         check_names(
             &leaf.cert,
@@ -218,7 +264,7 @@ enum Issuer<'a> {
 }
 
 impl Issuer<'_> {
-    fn leaf_issuer(self) -> Result<IssuerIdentity, Error> {
+    fn leaf_issuer(self) -> Result<IssuerIdentity, PathError> {
         match self {
             Self::Anchor(a) => Ok(IssuerIdentity::from_anchor(a)),
             Self::Intermediate(c) => IssuerIdentity::from_cert(&c.cert),
@@ -226,49 +272,59 @@ impl Issuer<'_> {
     }
 }
 
-impl Search<'_> {
-    fn candidate(&self, der: &[u8], index: usize) -> Result<Candidate, Error> {
-        let bad = |_| Error::BadCertificate;
-        let (cert, key) = Certificate::decode_checked(der.to_vec()).map_err(bad)?;
-        // Some installed trust anchors have serial zero. Peer certificates
-        // on the selected path must have a positive serial (RFC 5280 §4.1.2.2).
-        if !cert.serial_number().map_err(bad)?.is_positive() {
-            return Err(Error::BadCertificate);
+impl Verifier<'_> {
+    fn candidate(&self, der: &[u8], index: usize) -> Result<Candidate, PathError> {
+        let (cert, key) = Certificate::decode_checked(der.to_vec())?;
+        // Installed anchors may have serial zero. Peer certificates must
+        // have positive serials (RFC 5280 section 4.1.2.2).
+        if !cert.serial_number()?.is_positive() {
+            return Err(PathError::InvalidSerial);
         }
         let fingerprint = self.roots.check_distrust(&cert)?;
-        self.policy.admit_key(&key).map_err(bad)?;
+        self.policy
+            .admit_key(&key)
+            .map_err(|_| PathError::DisallowedKey)?;
         crate::x509::CertProfile::TlsPath
             .check_critical_extensions(&cert)
-            .map_err(bad)?;
-        if let Some(now) = self.time
-            && !cert.validity().map_err(bad)?.accepts(now)
+            .map_err(|_| PathError::UnsupportedCritical)?;
+        if let Some(now) = self.time.instant()
+            && !cert.validity()?.accepts(now)
         {
-            return Err(Error::CertificateExpired);
+            return Err(PathError::Expired);
         }
-        let constraints = CaConstraints::parse(&cert).map_err(bad)?;
-        let usage = cert.key_usage().map_err(bad)?;
+        let constraints = CaConstraints::parse(&cert)?;
+        let usage = cert.key_usage()?;
         if index != 0 && !constraints.status.permits(usage, CaRole::Intermediate) {
-            return Err(Error::BadCertificate);
+            return Err(if matches!(constraints.status, CaStatus::Ca { .. }) {
+                PathError::KeyUsage(KeyUsageBit::KeyCertSign)
+            } else {
+                PathError::NotCa
+            });
         }
         Ok(Candidate {
             fingerprint,
             constraints,
             usage,
-            policies: Policies::parse(&cert).map_err(bad)?,
-            self_issued: cert.is_self_issued().map_err(bad)?,
+            policies: Policies::parse(&cert)?,
+            self_issued: cert.is_self_issued()?,
             index,
-            subject: cert.subject_der().map_err(bad)?.to_vec(),
-            issuer: cert.issuer_der().map_err(bad)?.to_vec(),
+            subject: cert.subject_der()?.to_vec(),
+            issuer: cert.issuer_der()?.to_vec(),
             cert,
             key,
         })
     }
 
     pub fn verify(&self, chain: &[Vec<u8>]) -> Result<VerifiedChain, Error> {
+        self.build_path(chain)
+            .inspect_err(|error| report!(Event::TlsPathVerificationFailed(error.diagnostic())))
+            .map_err(Error::from)
+    }
+
+    fn build_path(&self, chain: &[Vec<u8>]) -> Result<VerifiedChain, PathError> {
         super::check_chain_size(chain)?;
-        let leaf = &chain[0];
         let (target, kind) = self
-            .candidate(leaf, 0)
+            .candidate(&chain[0], 0)
             .and_then(|target| {
                 let kind = check_leaf_profile(&target.cert, self.purpose)?;
                 Ok((target, kind))
@@ -276,7 +332,7 @@ impl Search<'_> {
             .inspect_err(|error| {
                 report!(Event::TlsCertificateRejected {
                     index: 0,
-                    cause: rejection(error)
+                    cause: error.diagnostic()
                 });
             })?;
         let mut candidates = alloc::vec![target];
@@ -290,20 +346,22 @@ impl Search<'_> {
                 Err(e) => {
                     report!(Event::TlsCertificateRejected {
                         index,
-                        cause: rejection(&e)
+                        cause: e.diagnostic()
                     });
+                    // A readable subject explains why an issuer was unusable
+                    // even when strict decoding failed. Only the name is a
+                    // hint. Neither the certificate nor its verdict enters
+                    // the pool of candidates.
                     if let Ok(c) = Certificate::from_der(der.clone())
                         && let Ok(name) = c.subject_der()
                     {
-                        rejected.push((name.to_vec(), e));
+                        rejected.push(name.to_vec());
                     }
                 }
             }
         }
         let mut work = Work::new();
-        let identity = self
-            .search_anchors(&candidates, &rejected, kind, &mut work)
-            .map_err(|e| self.blame_self_signed(&candidates[0], e))?;
+        let identity = self.search_anchors(&candidates, &rejected, kind, &mut work)?;
         Ok(VerifiedChain {
             leaf_key: candidates.swap_remove(0).key,
             leaf_issuer: LeafIssuer {
@@ -313,38 +371,18 @@ impl Search<'_> {
         })
     }
 
-    /// A self-signed leaf that no anchor vouches for failed for that reason,
-    /// even if an unrelated anchor of the same name made it look forged.
-    fn blame_self_signed(&self, leaf: &Candidate, e: Error) -> Error {
-        if !leaf.self_issued {
-            return e;
-        }
-        let spki = leaf.key.to_spki_der();
-        if matches!(e, Error::UnknownIssuer | Error::BadCertificate)
-            && !self
-                .roots
-                .anchors_with_subject(&leaf.subject)
-                .any(|a| a.spki_der == spki)
-            && verify_cert_against_issuer(&leaf.cert, &leaf.key, self.policy).is_ok()
-        {
-            Error::SelfSignedCertificate
-        } else {
-            e
-        }
-    }
-
     /// Discover reachable issuer names breadth-first, starting with the
     /// leaf. Each of the bounded pool's names is expanded at most once.
     /// This only selects and orders candidates. Trust flows the other way.
     fn search_anchors(
         &self,
         pool: &[Candidate],
-        rejected: &[(Vec<u8>, Error)],
+        rejected: &[Vec<u8>],
         kind: LeafKind,
         work: &mut Work,
-    ) -> Result<IssuerIdentity, Error> {
+    ) -> Result<IssuerIdentity, PathError> {
         let leaf = &pool[0];
-        let mut failure = Error::UnknownIssuer;
+        let mut failure = PathError::UnknownIssuer;
         let mut order = alloc::vec![leaf];
         let mut sources: Vec<&Candidate> = Vec::new();
         let mut cursor = 0;
@@ -356,8 +394,10 @@ impl Search<'_> {
                 continue;
             }
             sources.push(child);
-            if let Some((_, e)) = rejected.iter().find(|(n, _)| n == name) {
-                remember(&mut failure, e.clone());
+            // A name match alone cannot attribute another certificate's
+            // expiration or other refusal to this child.
+            if rejected.iter().any(|n| n == name) {
+                failure.remember(PathError::RejectedIssuer);
             }
             order.extend(pool[1..].iter().filter(|c| c.subject == name));
         }
@@ -384,9 +424,11 @@ impl Search<'_> {
             let start = (|| {
                 if !anchor_allows_path(anchor.issues(), exact)
                     || (kind == LeafKind::ExactAnchor && !exact)
-                    || self.roots.anchor_cert_distrusted(anchor)
                 {
-                    return Err(Error::BadCertificate);
+                    return Err(PathError::ExactAnchorRequired);
+                }
+                if self.roots.anchor_cert_distrusted(anchor) {
+                    return Err(PathError::Distrusted);
                 }
                 self.roots.check_distrust_spki(&anchor.spki_der)?;
                 let state = PathState::anchor(self, anchor, work.limits)?;
@@ -406,15 +448,40 @@ impl Search<'_> {
                     report!(Event::TlsPathRejected {
                         index: child.index,
                         anchor: true,
-                        cause: rejection(&e),
+                        cause: e.diagnostic(),
                     });
                     Err(e)
                 }
             };
             match result {
-                Err(Error::PathLimit) => return Err(Error::PathLimit),
-                Err(e) => remember(&mut failure, e),
+                Err(e @ PathError::Limit(_)) => return Err(e),
+                Err(e) => failure.remember(e),
                 ok => return ok,
+            }
+        }
+        // Only a missing issuer or a namesake with a different key
+        // warrants testing an untrusted self signature. It cannot mask
+        // distrust, policy, expiry or revocation.
+        if leaf.self_issued
+            && matches!(
+                failure,
+                PathError::UnknownIssuer
+                    | PathError::RejectedIssuer
+                    | PathError::InvalidSignature
+                    | PathError::ExactAnchorRequired
+            )
+        {
+            let spki = leaf.key.to_spki_der();
+            if !self
+                .roots
+                .anchors_with_subject(&leaf.subject)
+                .any(|a| a.spki_der == spki)
+            {
+                match work.signature(leaf.index, &leaf.cert, &leaf.key, self.policy) {
+                    Ok(()) => failure.remember(PathError::SelfSigned),
+                    Err(e @ PathError::Limit(_)) => return Err(e),
+                    Err(_) => {}
+                }
             }
         }
         Err(failure)
@@ -426,14 +493,14 @@ impl Search<'_> {
         key: &AnyPublicKey,
         usage: KeyUsage,
         work: &mut Work,
-    ) -> Result<(), Error> {
+    ) -> Result<(), PathError> {
         work.signature(child.index, &child.cert, key, self.policy)?;
         check_revocation(
             &child.cert,
             key,
             usage,
             self.crls,
-            self.time,
+            self.time.instant(),
             self.policy,
             &mut work.signatures,
         )
@@ -445,18 +512,26 @@ impl Search<'_> {
         issuer: Issuer<'a>,
         state: &PathState<'a>,
         work: &mut Work,
-    ) -> Result<IssuerIdentity, Error> {
+    ) -> Result<IssuerIdentity, PathError> {
         let (name, key, usage) = match issuer {
             Issuer::Anchor(a) => (&a.subject_der, &a.key, a.key_usage),
             Issuer::Intermediate(c) => (&c.subject, &c.key, c.usage),
         };
-        let mut failure = Error::UnknownIssuer;
+        let mut failure = PathError::UnknownIssuer;
         for &child in order {
             let leaf = child.index == 0;
-            if &child.issuer != name
-                || state.path.contains(&child.index)
-                || (!leaf && state.path.len() + 1 >= work.limits.depth)
-            {
+            if &child.issuer != name || state.path.contains(&child.index) {
+                continue;
+            }
+            // Reserve one position for the leaf. A shorter path can
+            // still succeed under the same global work allowance.
+            if !leaf && state.path.len() + 1 >= work.limits.depth {
+                failure.remember(PathError::PathDepth);
+                report!(Event::TlsPathRejected {
+                    index: child.index,
+                    anchor: matches!(issuer, Issuer::Anchor(_)),
+                    cause: PathError::PathDepth.diagnostic(),
+                });
                 continue;
             }
             work.expand()?;
@@ -472,19 +547,17 @@ impl Search<'_> {
                 Ok(None) => return issuer.leaf_issuer(),
                 Ok(Some(next)) => self.walk(order, Issuer::Intermediate(child), &next, work),
                 Err(e) => {
-                    if e != Error::PathLimit {
-                        report!(Event::TlsPathRejected {
-                            index: child.index,
-                            anchor: matches!(issuer, Issuer::Anchor(_)),
-                            cause: rejection(&e),
-                        });
-                    }
+                    report!(Event::TlsPathRejected {
+                        index: child.index,
+                        anchor: matches!(issuer, Issuer::Anchor(_)),
+                        cause: e.diagnostic(),
+                    });
                     Err(e)
                 }
             };
             match result {
-                Err(Error::PathLimit) => return Err(Error::PathLimit),
-                Err(e) => remember(&mut failure, e),
+                Err(e @ PathError::Limit(_)) => return Err(e),
+                Err(e) => failure.remember(e),
                 ok => return ok,
             }
         }
@@ -492,21 +565,66 @@ impl Search<'_> {
     }
 }
 
-fn rejection(error: &Error) -> CertificateRejection {
-    match error {
-        Error::CertificateExpired => CertificateRejection::Expired,
-        Error::CertificateRevoked => CertificateRejection::Revoked,
-        Error::UnknownIssuer => CertificateRejection::UnknownIssuer,
-        Error::PathLimit => CertificateRejection::PathLimit,
-        _ => CertificateRejection::Invalid,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        signature_registry::SignatureRefusal,
+        test_util::{rsa_test_key_a, rsa_test_key_b},
+        tls::pki::test_support::validity,
+        x509::DistinguishedName,
+    };
+    use straumr_diagnostics::CertificateRejection;
 
-fn remember(failure: &mut Error, e: Error) {
-    if *failure == Error::UnknownIssuer
-        || e == Error::CertificateRevoked
-        || (*failure == Error::BadCertificate && e == Error::CertificateExpired)
-    {
-        *failure = e;
+    #[test]
+    fn signature_cache_preserves_refusal_and_budget() {
+        let cert = Certificate::self_signed(
+            &rsa_test_key_a(),
+            &DistinguishedName::common_name("leaf"),
+            &validity(),
+            1,
+            false,
+        )
+        .unwrap();
+        let key = cert_key(&cert, &SignaturePolicy::modern()).unwrap();
+        let policy = SignaturePolicy::empty();
+        let mut work = Work::new();
+        for _ in 0..2 {
+            let refusal = work.signature(0, &cert, &key, &policy).unwrap_err();
+            assert_eq!(
+                refusal,
+                PathError::Signature(SignatureRefusal::DisallowedAlgorithm)
+            );
+            assert_eq!(
+                refusal.diagnostic(),
+                CertificateRejection::DisallowedAlgorithm
+            );
+            assert_eq!(work.signatures.remaining, VERIFY_LIMITS.signatures - 1);
+        }
+    }
+
+    #[test]
+    fn untrusted_self_signature_cannot_override_anchor_distrust() {
+        let name = DistinguishedName::common_name("namesake");
+        let leaf =
+            Certificate::self_signed(&rsa_test_key_a(), &name, &validity(), 1, false).unwrap();
+        let ca = Certificate::self_signed(&rsa_test_key_b(), &name, &validity(), 2, true).unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_der(ca.to_der().to_vec()).unwrap();
+        roots.distrust_cert_sha256(ca.sha256_thumbprint());
+        let crls = CrlStore::new();
+        let policy = SignaturePolicy::modern();
+        let verifier = Verifier::new(
+            &roots,
+            &crls,
+            CheckTime::Skip,
+            &policy,
+            ChainPurpose::Server,
+        );
+        let chain = [leaf.to_der().to_vec()];
+        let refusal = verifier.build_path(&chain).unwrap_err();
+        assert_eq!(refusal, PathError::Distrusted);
+        assert_eq!(refusal.diagnostic(), CertificateRejection::Distrusted);
+        assert_eq!(verifier.verify(&chain).unwrap_err(), Error::BadCertificate);
     }
 }

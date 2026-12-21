@@ -47,18 +47,17 @@ impl Certificate {
         extra_names: &[&str],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, BoxedEcdsaPrivateKey), Error> {
+        use crate::ident::ReferenceName;
         use core::net::IpAddr;
         if !validity.accepts(&validity.not_before) {
             return Err(Error::Expired);
         }
         let mut names = vec![GeneralName::IpV4([127, 0, 0, 1])];
         for name in extra_names {
-            let san = match name.parse::<IpAddr>() {
-                Ok(IpAddr::V4(v)) => GeneralName::IpV4(v.octets()),
-                Ok(IpAddr::V6(v)) => GeneralName::IpV6(v.octets()),
-                Err(_) => GeneralName::Dns(
-                    crate::tls::pki::reference_name(name).map_err(|_| Error::NameMismatch)?,
-                ),
+            let san = match ReferenceName::parse(name).ok_or(Error::NameMismatch)? {
+                ReferenceName::Ip(IpAddr::V4(v)) => GeneralName::IpV4(v.octets()),
+                ReferenceName::Ip(IpAddr::V6(v)) => GeneralName::IpV6(v.octets()),
+                ReferenceName::Dns(dns) => GeneralName::Dns(dns),
             };
             if !names.contains(&san) {
                 names.push(san);

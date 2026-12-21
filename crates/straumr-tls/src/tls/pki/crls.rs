@@ -16,13 +16,14 @@
 //!     cause that, and it already decides whom it trusts.
 //!
 //! The checks run at chain-validation time, where the issuer key is known
-//! (`tls::pki::verify::check_revocation`).
+//! (`tls::pki::revocation::check_revocation`).
 
+use super::error::{PathError, StoreError};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::x509::{CertificateRevocationList, Error, KeyUsage, KeyUsageBit};
+use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
 
 /// A set of CRLs against which peer certificate chains may be checked.
 ///
@@ -72,15 +73,15 @@ impl CrlStore {
     /// verified at this point - verification happens during chain
     /// validation, where the issuer key is known. Only the wire-format
     /// well-formedness is checked here (single SEQUENCE, parsable issuer,
-    /// internal algid consistency). A refused CRL reports why, as the
-    /// [`crate::x509::Error`] that refused it.
-    pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), Error> {
-        let crl = CertificateRevocationList::from_der(der)?;
-        crl.check_signature_algid_consistent()?;
+    /// internal algid consistency). [`StoreError`] identifies the failed check.
+    pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
+        let crl = CertificateRevocationList::from_der(der).map_err(StoreError::Crl)?;
+        crl.check_signature_algid_consistent()
+            .map_err(StoreError::CrlAlgorithm)?;
         // Cheap sanity: issuer must parse and entries must decode.
-        crl.issuer()?;
-        let issuer_der = crl.issuer_der()?.to_vec();
-        crl.entries()?;
+        crl.issuer().map_err(StoreError::CrlIssuer)?;
+        let issuer_der = crl.issuer_der().map_err(StoreError::CrlIssuer)?.to_vec();
+        crl.entries().map_err(StoreError::CrlEntries)?;
         let d: [u8; 32] = <crate::hash::Sha256 as crate::hash::Digest>::digest(crl.to_der());
         self.push(StoredCrl { crl, issuer_der }, d);
         Ok(())
@@ -96,8 +97,8 @@ impl CrlStore {
     }
 
     /// Adds a CRL from its PEM encoding (RFC 7468 `X509 CRL` label).
-    pub fn add_pem(&mut self, pem: &str) -> Result<(), Error> {
-        let crl = CertificateRevocationList::from_pem(pem)?;
+    pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
+        let crl = CertificateRevocationList::from_pem(pem).map_err(StoreError::Crl)?;
         self.add_der(crl.to_der().to_vec())
     }
 
@@ -119,12 +120,12 @@ impl CrlStore {
         &self,
         name_der: &[u8],
         usage: KeyUsage,
-    ) -> Result<Coverage<impl Iterator<Item = IndexedCrl<'_>>>, crate::tls::Error> {
+    ) -> Result<Coverage<impl Iterator<Item = IndexedCrl<'_>>>, PathError> {
         let Some(indices) = self.by_issuer.get(name_der) else {
             return Ok(Coverage::NotRequested);
         };
         if !usage.permits(KeyUsageBit::CrlSign) {
-            return Err(crate::tls::Error::BadCertificate);
+            return Err(PathError::KeyUsage(KeyUsageBit::CrlSign));
         }
         Ok(Coverage::Lists(indices.iter().map(|&index| {
             (CrlId(index, self.digests[index]), &self.crls[index].crl)
@@ -202,7 +203,7 @@ mod tests {
         let forbidden = KeyUsage::Present(crate::x509::KeyUsageBits::KEY_CERT_SIGN);
         assert!(matches!(
             store.coverage(&dn_der, forbidden),
-            Err(crate::tls::Error::BadCertificate)
+            Err(PathError::KeyUsage(KeyUsageBit::CrlSign))
         ));
         // A usage restriction is irrelevant without a matching list.
         let other = DistinguishedName::common_name("nope").to_der();
@@ -216,7 +217,10 @@ mod tests {
     fn add_der_rejects_garbage() {
         let mut store = CrlStore::new();
         // Plain garbage.
-        assert!(store.add_der(alloc::vec![0u8; 4]).is_err());
+        assert!(matches!(
+            store.add_der(alloc::vec![0u8; 4]),
+            Err(super::StoreError::Crl(_))
+        ));
         // Valid SEQUENCE but not a CRL: a tiny SEQUENCE { }.
         let bogus = alloc::vec![0x30, 0x00];
         assert!(store.add_der(bogus).is_err());

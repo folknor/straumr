@@ -1,7 +1,7 @@
 //! A store of trusted root certificates (trust anchors).
 
+use super::error::{PathError, StoreError};
 use super::policy::PolicyLimits;
-use crate::tls::Error;
 use crate::x509::{
     AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsage, KeyUsage, NameConstraints, cert::CaRole,
 };
@@ -134,19 +134,23 @@ impl RootCertStore {
     /// parse is rejected rather than added with its constraints silently
     /// ignored.
     ///
-    /// A refused certificate reports why, as the [`crate::x509::Error`] that
-    /// refused it.
-    pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), crate::x509::Error> {
-        let (cert, key) = Certificate::decode_checked(der)?;
-        let subject_der = cert.subject_der()?.to_vec();
+    /// [`StoreError`] distinguishes invalid certificates from unsupported critical extensions.
+    pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
+        let (cert, key) = Certificate::decode_checked(der).map_err(StoreError::Certificate)?;
+        let subject_der = cert
+            .subject_der()
+            .map_err(StoreError::Certificate)?
+            .to_vec();
         // An anchor may carry a smaller key than the default policy permits.
         // Verification applies the active signature policy before using it.
-        crate::x509::CertProfile::TrustAnchor.check_critical_extensions(&cert)?;
-        let spki_der = cert.spki_der()?.to_vec();
+        crate::x509::CertProfile::TrustAnchor
+            .check_critical_extensions(&cert)
+            .map_err(|_| StoreError::UnsupportedCritical)?;
+        let spki_der = cert.spki_der().map_err(StoreError::Certificate)?.to_vec();
         let cert_sha256 = cert.sha256_thumbprint();
-        let constraints = CaConstraints::parse(&cert)?;
-        let key_usage = cert.key_usage()?;
-        let policy_limits = PolicyLimits::parse(&cert)?;
+        let constraints = CaConstraints::parse(&cert).map_err(StoreError::Certificate)?;
+        let key_usage = cert.key_usage().map_err(StoreError::Certificate)?;
+        let policy_limits = PolicyLimits::parse(&cert).map_err(StoreError::Certificate)?;
         Arc::make_mut(&mut self.by_subject)
             .entry(subject_der.clone())
             .or_default()
@@ -164,8 +168,8 @@ impl RootCertStore {
     }
 
     /// Adds a trust anchor from a PEM-encoded root certificate.
-    pub fn add_pem(&mut self, pem: &str) -> Result<(), crate::x509::Error> {
-        let cert = Certificate::from_pem(pem)?;
+    pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
+        let cert = Certificate::from_pem(pem).map_err(StoreError::Certificate)?;
         self.add_der(cert.to_der().to_vec())
     }
 
@@ -221,18 +225,18 @@ impl RootCertStore {
 
     /// Refuses `cert` when its fingerprint or its public key is distrusted.
     /// Return the checked fingerprint for exact-anchor matching.
-    pub(crate) fn check_distrust(&self, cert: &Certificate) -> Result<[u8; 32], Error> {
-        let spki = cert.spki_der().map_err(|_| Error::BadCertificate)?;
+    pub(super) fn check_distrust(&self, cert: &Certificate) -> Result<[u8; 32], PathError> {
+        let spki = cert.spki_der()?;
         self.check_distrust_spki(spki)?;
         let fp = cert.sha256_thumbprint();
         if self.distrusted.cert_sha256.contains(&fp) {
-            return Err(Error::BadCertificate);
+            return Err(PathError::Distrusted);
         }
         Ok(fp)
     }
 
     /// Refuses a public key (`SubjectPublicKeyInfo` DER) that is distrusted.
-    pub(crate) fn check_distrust_spki(&self, spki_der: &[u8]) -> Result<(), Error> {
+    pub(super) fn check_distrust_spki(&self, spki_der: &[u8]) -> Result<(), PathError> {
         if self.distrusted.spki_sha256.is_empty() {
             return Ok(());
         }
@@ -241,7 +245,7 @@ impl RootCertStore {
             .spki_sha256
             .contains(&crate::hash::sha256(spki_der))
         {
-            return Err(Error::BadCertificate);
+            return Err(PathError::Distrusted);
         }
         Ok(())
     }

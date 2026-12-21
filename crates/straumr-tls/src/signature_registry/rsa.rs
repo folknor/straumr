@@ -225,8 +225,8 @@ rsa_pkcs1_entry!(
 );
 rsa_pkcs1_entry!(
     /// `rsa_pkcs1_sha512` - RSASSA-PKCS1-v1_5 with SHA-512.
-    /// X.509 OID `1.2.840.113549.1.1.13`; no TLS scheme (RFC 8446 retired the
-    /// signature scheme code points for legacy PKCS#1-v1_5-SHA-512).
+    /// X.509 OID `1.2.840.113549.1.1.13`; only advertised for certificate
+    /// signatures, with TLS 1.2 verification available by explicit opt-in.
     Pkcs1Sha512,
     "rsa-pkcs1-sha512",
     oid::SHA512_WITH_RSA,
@@ -398,7 +398,7 @@ mod tests {
             let by_scheme = find_by_tls_scheme(scheme).expect(id);
             assert_eq!(by_scheme.id(), id);
         }
-        // RSA-PKCS1-SHA512 has an X.509 OID but no TLS scheme.
+        // RSA-PKCS1-SHA512 has an X.509 OID but no handshake dispatch.
         assert!(find_by_id("rsa-pkcs1-sha512").is_some());
         assert!(find_by_oid(oid::SHA512_WITH_RSA).is_some());
     }
