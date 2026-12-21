@@ -145,111 +145,40 @@ representation, with the string derived from it. The router table becomes
 `Method -> value` per pattern, and `Allow` a `MethodSet` rendering (see
 BUG-022). h2 takes a `Method`/`Authority`/`OriginForm` triple from http-core.
 
-## TYP-004 - Cipher suite as `u16`, with `0` meaning unknown
+## TYP-004 - Use supported suite identities in configuration and sessions
 
-Reported by both the tls-session and tls-handshake hunters.
+Expose `SupportedCipherSuite` at the TLS API and use it in builder
+restrictions, engine configuration and negotiated-suite getters. Decode raw
+wire and persistence fields at their boundaries. In TLS 1.2 and TLS 1.3
+stored sessions, use `Option` for an unknown suite and derive the hash from
+the known suite rather than storing a separate hash for the same fact.
 
-`Config::cipher_suites: Option<Vec<u16>>`, `ConfigBuilder::cipher_suites(&[u16])`,
-`ClientConfig::cipher_suites`, `Connection::negotiated_cipher_suite() ->
-Option<u16>`, `CommonOpts::cipher_suites: Option<&[u16]>`,
-`StoredSession::cipher_suite` (`conn/resume/client.rs`) and
-`StoredSession12::cipher_suite`, where `0` means unknown.
-`restriction_allows_tls13/12` compare `l.contains(&s.suite.0)` on raw
-integers. Internally there is already `codec::CipherSuite(u16)` plus
-`SuiteParams` and `SuiteParams12`, and the public API throws all of that away.
-`StoredSession::cipher_suite` and `cipher_suite_hash` are two fields for one
-fact.
+## TYP-005 - Carry typed schemes through the signer API and close registry IDs
 
-A typo'd suite is caught only by the run-time `NoUsableCipherSuites` check, and
-only when every entry is wrong: `[0x1301, 0x1031]` silently drops the typo.
+Use `signature_registry::SignatureScheme` for signer requests, offered
+schemes, pending signatures and negotiated peer signatures. Migrate scheme
+lookups and policy advertisements to typed arguments when the engine callers
+can change. Replace string registry identity and equality with a closed
+identifier while retaining parsing for configuration strings.
 
-Shape proposed: a public `CipherSuite` enum, the way `NamedGroup` already works
-(`ALL`, `name()`, `from_codepoint()`, `version()`), backed by the one registry
-in CON-008. Sessions store a `SuiteParams` id and derive the hash, and the `0`
-sentinel becomes `Option`.
+## TYP-006 - Unify PSS and DigestInfo metadata with SHA-2 identities
 
-## TYP-005 - Signature schemes and registry ids as `u16` and `&str`
-
-Reported by the tls-session, tls-crypto-asym and tls-pki hunters.
-
-- Signer API: `SignatureRequest::scheme: u16`, `HandshakeSigner::schemes() ->
-  Vec<u16>`, `start_sign(scheme: u16, ..)`, `SigningKey::External { schemes:
-  Vec<u16> }`, `Connection::peer_signature_scheme() -> Option<u16>`, and
-  `pending_signature() -> Option<(u16, Vec<u8>)>` on every engine adaptor.
-  `codec::SignatureScheme` exists, and `crypto/sign.rs` and `signer.rs`
-  re-wrap the raw value.
-- Registry: `SignatureAlgorithm::tls_schemes() -> &'static [u16]` and `id() ->
-  &'static str`, the literals `&[0x0403]` and so on in
-  `signature_registry/ec.rs` and `signature_registry/rsa.rs`, and
-  `find_by_tls_scheme(0x0403)`. `tls/crypto/sign.rs:54` already uses
-  `SignatureScheme::ECDSA_SECP256R1_SHA256`.
-- Policy: `SignaturePolicy::modern()` lists ids as string literals,
-  `permits_certificate` special-cases `algo.id() == "rsa-pkcs1-sha512"`,
-  `advertises` special-cases scheme `0x0601` and the same string, and
-  `algo_eq` compares the strings.
-
-A typo in an id string, in `modern()` or anywhere else, surfaces only as a
-`None` from `find_by_id` at run time, and the loop silently skips the
-algorithm.
-
-Shape proposed: the registry returns `SignatureScheme`. Ids become a closed
-`enum SigAlgId` (or one associated const per registry ZST). `modern()` lists
-variants, and `permit(&str)` stays only as the config-string entry point. A
-typed scheme would carry the negotiated value through the signer API.
-
-## TYP-006 - Hash identity spelled three ways, so a registry entry can pair the wrong hashes
-
-Reported by the tls-crypto-asym hunter, with the run-time half from the
-tls-crypto-sym hunter.
-
-- The registry macros take `$digest:ty` and `$pss_hash:expr` as independent
-  arguments (`signature_registry/rsa.rs`, `rsa_pss_entry!`). Nothing stops
-  `Sha384` being paired with `PssHash::Sha256`, in which case the entry hashes
-  with one digest and checks the salt length and key restriction against
-  another.
-- `verify_pss_with_params` (`signature_registry/rsa.rs`) maps the run-time enum
-  `PssHash` back to a generic type with a hand `match`.
-- `PssHash::output_len` (`x509/pubkey.rs:46`) restates `Digest::OUTPUT_LEN` as
-  the literals 32, 48 and 64.
-- `Pkcs1Digest::DIGEST_INFO_PREFIX` (`rsa/digest_info.rs`) hard-codes DER bytes
-  containing the same SHA-2 OIDs that `x509::oid` holds.
-- On the TLS side, `HashAlg` is re-matched at every HMAC site (CON-033).
-
-Shape proposed: a `HashId` enum in `hash/` plus `trait HashAlg: Digest { const
-ID: HashId; }`. `output_len`, the OID and the DigestInfo prefix derive from
-`ID`, with the prefix built in a `const fn` from the OID. The macros take only
-`$digest:ty`, and `$pss_hash` becomes `<$digest as HashAlg>::ID`. One
-run-time-to-generic dispatch (`with_hash!(id, |D| ...)`) replaces each
-hand-written `match`. The sym hunter's `DynHash` run-time enum is the same
-owner.
+Move PSS digest identity and output length to `hash::HashId` across X.509
+and RSA. Dispatch the runtime MGF1 digest through the shared identity and
+derive PKCS#1 DigestInfo prefixes from the same digest OIDs X.509 uses.
+Keep the set of TLS suite hashes limited to implemented suites.
 
 ---
 
 ## TLS
 
-## TYP-007 - Certificate type as `u8`, with `[0]` meaning "X.509 only"
+## TYP-007 - Adopt typed certificate preferences and negotiated values in the engines
 
-Reported by both the tls-handshake and tls-session hunters.
-
-`negotiated_server_cert_type: u8` and `negotiated_client_cert_type: u8`
-(client and server), the preference lists `Vec<u8>`, the public getters
-returning `u8`, and the literal `0u8` at `client.rs:362`.
-`Config::server_cert_type_preference` and `client_cert_type_preference` are
-`Vec<u8>` defaulting to `vec![0u8]`. "X.509 only" is decided by comparing to the
-literal `[0]` in `prepare_client` (`connection.rs:282, :290`) and
-`Config::validate` (`config.rs:817`). The `codec::cert_type::{X509,
-RAW_PUBLIC_KEY}` consts are redeclared locally in `peer_raw_public_key` and
-`own_raw_public_key` (`connection.rs:1965, :1979`).
-
-The builders map an empty list to the default in four places
-(`with_server_cert_type_preference` and `with_client_cert_type_preference` in
-`client.rs:383/400`, `client12.rs:230+` and `server.rs:531/543`). They agree
-today. Any other byte (1 = OpenPGP, 7, 255) is accepted into the config, and
-nothing types it out.
-
-Shape proposed: `enum CertType { X509, RawPublicKey }` and a
-`CertTypePreference` that cannot be empty and has `is_x509_only()`, which is
-then the single answer to CON-010.
+Expose and use the codec's `CertType` and `CertTypePreference` in
+configuration, negotiation state and public getters. Consolidate default
+handling and X.509-only checks through the preference type. Preserve
+unknown values in peer offers and ensure a selected type is supported and
+was offered before using it.
 
 ## TYP-008 - Authentication modes read as booleans
 
@@ -378,40 +307,36 @@ accessor and no empty chain, owned by pki.
 
 ## PKI
 
-## TYP-022 - Require a time at the remaining OCSP call boundaries
+## TYP-022 - Require an instant at the TLS staple boundary
 
-Make `OcspCheckOptions::new` take `&Time` and remove `with_time`. Update
-`system/windows.rs` to carry the checked instant into `stapled_revoked`.
-Change `check_stapled_ocsp_for_issuer` to accept `&Time` directly and
-update `tls/conn/client.rs` and `client12.rs`. Both boundaries still accept
-missing time and reject it at runtime.
+Change `check_stapled_ocsp_for_issuer` in `tls/pki/revocation.rs` to take
+`&Time`. Pass the checked instant directly from the TLS 1.2 and 1.3 clients
+and the resumption path in `tls/connection.rs`. Update the PKI tests with
+those callers. Today the helper accepts a missing instant and rejects it
+at runtime.
 
 ---
 
 ## Crypto primitives
 
-## TYP-028 - Key agreement: ECDH borrows the ECDSA key type, and shared secrets are bare buffers
+## TYP-028 - Type key agreement peers and guard shared secrets
 
-Reported by the tls-crypto-asym hunter.
+Use a common EC public point type for ECDSA and ECDH. Bind the peer to the
+private key's curve before agreement. Use `X25519PublicKey` for
+`X25519PrivateKey::public_key` and `diffie_hellman`. ECDH still returns a
+plain vector, and X25519 and ML-KEM return bare arrays. Give all three a
+wipe-on-drop shared secret type and migrate the TLS key shares, hybrid
+combiner, X.509 callers and tests together.
 
-- `BoxedEcdhPrivateKey::diffie_hellman(&self, peer: &BoxedEcdsaPublicKey) ->
-  Result<Vec<u8>, _>` (`ec/boxed.rs:1152`). The peer key's type says "ECDSA".
-  The returned secret is a plain `Vec<u8>` and is not zeroized: the generic path
-  at `:1170` returns `x.to_be_bytes(..)` straight out, and the P-256 path wipes
-  its stack copy but returns `out.to_vec()` unwrapped.
-- `X25519PrivateKey::public_key() -> [u8; 32]` and `diffie_hellman(&self, peer:
-  &[u8; 32])` (`ec/x25519.rs:243-263`) bypass the `X25519PublicKey` newtype
-  defined twenty lines below. The free function `x25519(scalar: &[u8;32], point:
-  &[u8;32])` (`:55`) lets the two arguments be swapped with no type error.
-- ML-KEM returns `[u8; SHARED_SECRET_BYTES]`.
-- `BoxedEcdhPrivateKey::diffie_hellman` compares `peer.curve != self.curve` at
-  run time.
+## TYP-443 - Key agreement generators accept an unmarked random source
 
-Shape proposed: one zeroizing `SharedSecret` that all three key agreements
-return, so the hybrid key-share combiner takes a single input type. An
-`EcPublicKey` point type used by both ECDSA and ECDH. `X25519PublicKey` in the
-signatures. The `EcKey::P256(..)` split from the `CurveArith` entry in
-`structural.md` would make the curve check a compile-time one.
+`BoxedEcdhPrivateKey::try_generate` and `X25519PrivateKey::try_generate`
+require only `RngCore`. The TLS client constructors in `tls/conn/client.rs`
+and `client12.rs` pass that bound through to ephemeral key generation.
+Require `CryptoRng` throughout these call chains, including
+`tls/crypto/kex.rs`, as ECDSA generation already does. Replace the
+panicking X25519 `generate` helper in the remaining TLS, X.509 and EC
+tests with explicit handling of `try_generate`.
 
 ## TYP-030 - Key-policy rejections flatten to `Malformed`
 
@@ -423,7 +348,7 @@ the point, `verify_ecdsa_key` in `signature_registry/ec.rs` for the signature),
 so "point not on curve" (`InvalidInput`) and "bad encoding" (`Malformed`) become
 the same thing. The RSA
 parsers return `der::Error::Malformed` for key-policy rejections
-(`rsa/boxed.rs:1686-1687`, `rsa/encoding.rs:110-134`), while the checked
+(`rsa/codec.rs`, `rsa/encoding.rs`), while the checked
 constructor returns `rsa::Error::InvalidLength` / `InvalidKey` for the same
 verdicts. A caller cannot tell "a 20000-bit modulus was refused by policy" from
 "the DER was truncated", which matters for the "key too large or too small"
@@ -432,16 +357,6 @@ diagnostics that `RsaPolicy` exists to produce.
 Shape proposed: a `KeyRejected { reason: KeyRejectReason }` (`ModulusBits {
 bits, policy }`, `Exponent`, `EvenModulus`, `NotOnCurve`, ...) carried through
 `x509::Error` unchanged.
-
-## TYP-032 - Secret versus public exponent is chosen by method name
-
-Reported by the tls-crypto-asym hunter, as lower priority.
-
-`MontModulus::pow_public` versus `pow`, and `BoxedMontModulus`'s
-`pow_public*` versus the constant-time `pow*`: the caller picks the timing
-class by which method it calls. The hunter found no misuse. Shape proposed: a
-`Public<T>` / `Secret<T>` wrapper on the exponent argument, so a wrong choice
-is a compile error.
 
 ---
 
@@ -478,12 +393,12 @@ a request line become different values, so the overlap cannot exist. An
 ...), which is also the natural home for the reasons `can_send()` folds into one
 `bool` (CON-042). A `LimitKind` enum.
 
-## TYP-052 - `straumr_http::Target` encodes a proxy concept as `tunnel: bool`
+## TYP-052 - Type the route requirement on `straumr_http::Target`
 
-Reported by the proxy hunter.
-
-The connector input carries `tunnel: bool` and `address`. Shape proposed: a
-`RouteRequirement { Any, Tunnel }` enum on that struct.
+Replace `tunnel: bool` with `RouteRequirement { Any, Tunnel }`. Update
+the HTTP client, the WebSocket dialer and its connector contract test,
+and `straumr-proxy/src/forward.rs` together. Only `Any` permits forwarding.
+WebSocket upgrades require a tunnel even for plain HTTP.
 
 ---
 
@@ -496,47 +411,3 @@ The connector input carries `tunnel: bool` and `address`. Shape proposed: a
 `BodyLimit(u64)` into http-core so the parser, route and collection APIs can
 share the type. Migrate the parser callers across crates, keeping the parser
 ceiling independent of the application budgets.
-
-## TYP-059 - Server outcomes a caller cannot branch on
-
-Reported by the server hunter.
-
-- `BodyError::Io(io::Error)` folds "unexpected HTTP body state", an engine
-  invariant breach (`blocking.rs:490`), into the same arm as a socket error.
-- `Cancelled(io::ErrorKind)` (`blocking/context.rs:6`) carries a kind callers
-  cannot inspect: the field is private and there is no accessor. The reasons
-  are a closed set (connection deadline, drain expired, forced stop, peer
-  disconnected).
-- `Driver::remaining` reports drain expiry and forced stop as
-  `ErrorKind::Interrupted` (`listener.rs:426,431`), and `adapter::cancelled`
-  remaps that to `ConnectionAborted` because `std` retries `Interrupted`
-  forever (`adapter.rs:110`). One in-band `ErrorKind` serves as a control
-  signal, and the remap is the evidence.
-- `HeadErrors::response` (`blocking.rs:769`) and `Response::from_error` decide
-  the status correctly, but the outcome reaches listener consumers only as
-  `ListenerEvent::Failure { error: io::Error }`, so an operator cannot tell a
-  slowloris from a malformed head without parsing prose.
-- `runtime.rs:252-260 request_timeout` answers 503 on expiry, while upload
-  timeouts answer 408. Those are different meanings, which is fine, but there is
-  no typed outcome a logging layer can use to tell them apart except the status
-  code.
-
-Shape proposed: a cancellation-reason enum. A typed `Stop { Drain, Forced,
-ConnectionDeadline }` error, converted to `io::Error` only at the public
-`Read`/`Write` edge, which removes the `Interrupted` trap. A typed `Phase` plus
-a typed cause (`Timeout`, `Malformed(HttpError)`, `Transport`, `Cancelled`) on
-listener failures.
-
----
-
-## WebSocket
-
-## TYP-066 - The WebSocket policy setter still takes a boolean
-
-Replace `AcceptPolicy::with_secure(bool)` in `straumr-ws/src/server/policy.rs`
-with `with_endpoint(Endpoint)`. The policy stores and exposes `Endpoint`.
-Use `Endpoint::Known(Transport::Plain)` or `Endpoint::Known(Transport::Tls)`
-for a known public scheme and `Endpoint::BehindProxy` when unknown.
-Update the WS examples and tests, `straumr-server/README.md`,
-`straumr-server/examples/async_server.rs` and `straumr-server/tests/threads.rs`
-together.
