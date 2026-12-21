@@ -1808,9 +1808,12 @@ impl ClientConnection {
         if self.state != State::Connected || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
         }
-        self.maybe_auto_key_update()?;
-        self.core.send_application_data(data);
-        self.core.check_write_error()
+        self.core.check_write_error()?;
+        for fragment in self.core.application_fragments(data) {
+            self.maybe_auto_key_update()?;
+            self.core.emit_application_fragment(fragment)?;
+        }
+        Ok(())
     }
 
     /// Test hook: emits one protected `application_data` record carrying all
@@ -2129,6 +2132,11 @@ impl ClientConnection {
     /// is set, the peer will respond with its own `KeyUpdate(not_requested)`.
     fn send_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
         let suite = self.suite().ok_or(Error::InappropriateState)?;
+        let prev = self
+            .client_app_secret
+            .as_ref()
+            .ok_or(Error::InappropriateState)?;
+        self.core.check_write_error()?;
         let ku = KeyUpdate {
             request_update: request_peer_update,
         };
@@ -2136,11 +2144,8 @@ impl ClientConnection {
         // "after sending a KeyUpdate, the sender SHALL send all its traffic
         // using the next generation of keys").
         self.core.emit_handshake(&ku.encode());
+        self.core.check_write_error()?;
 
-        let prev = self
-            .client_app_secret
-            .as_ref()
-            .ok_or(Error::InappropriateState)?;
         let next = next_traffic_secret(suite.hash, prev);
         self.core.set_write(suite.crypter(&next));
         self.client_app_secret = Some(next);

@@ -531,6 +531,21 @@ impl ConnectionCore {
         self.emit_record(ContentType::ApplicationData, data);
     }
 
+    /// Splits application data for the current peer limit. The engines
+    /// can rotate the write key between these fragments.
+    pub(super) fn application_fragments<'a>(
+        &self,
+        data: &'a [u8],
+    ) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        fragments(data, self.outbound_fragment_cap())
+    }
+
+    /// Sends one fragment returned by [`Self::application_fragments`].
+    pub(super) fn emit_application_fragment(&mut self, fragment: &[u8]) -> Result<(), Error> {
+        self.emit_one_record(ContentType::ApplicationData, fragment);
+        self.check_write_error()
+    }
+
     /// Test hook: emits `data` as a single protected `application_data`
     /// record without the `record_size_limit` fragmentation of
     /// [`Self::send_application_data`], to exercise the peer's receive-side

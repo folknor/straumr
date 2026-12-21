@@ -8659,20 +8659,17 @@ mod audit_regression_tests {
     #[test]
     fn write_side_rekeys_before_the_per_key_record_cap() {
         let (server_config, cert_der) = rsa_server();
-        let (client, mut server) = connected_pair(server_config, cert_der, b"auto-rekey");
+        let (_client, mut server) = connected_pair(server_config, cert_der, b"auto-rekey");
 
-        let _ = &client;
         let _ = server.write_tls();
-        // Park the server's write counter on the soft threshold.
-        server.set_write_seq_for_test(crate::tls::crypto::KEY_UPDATE_SOFT_LIMIT);
-        server.send_application_data(b"after the rekey").unwrap();
-        assert!(
-            server.write_seq_for_test().is_some_and(|s| s < 4),
-            "the automatic KeyUpdate must have reset the write sequence"
-        );
+        // The first fragment reaches the threshold. The second must rekey.
+        server.set_write_seq_for_test(crate::tls::crypto::KEY_UPDATE_SOFT_LIMIT - 1);
+        let data = vec![0; crate::tls::codec::MAX_PLAINTEXT_FRAGMENT + 1];
+        server.send_application_data(&data).unwrap();
+        assert_eq!(server.write_seq_for_test(), Some(1));
 
-        // Two records went out: the `KeyUpdate` under the old key, then the
-        // application data under the new one. (The peer's read counter is not
+        // The first application fragment and KeyUpdate use the old key,
+        // and the final fragment uses the new key. (The peer's read counter is not
         // fast-forwarded here, so the records are counted rather than fed
         // back to the client engine.)
         let out = server.write_tls();
@@ -8683,7 +8680,10 @@ mod audit_regression_tests {
             records += 1;
         }
         assert_eq!(off, out.len());
-        assert_eq!(records, 2, "expected KeyUpdate + application data");
+        assert_eq!(
+            records, 3,
+            "expected application data, KeyUpdate, application data"
+        );
     }
 
     /// MEDIUM 4 - with rekeying impossible (the cap already reached), a send
@@ -8697,12 +8697,20 @@ mod audit_regression_tests {
         // Past the cap outright: `next_nonce` refuses, so even the automatic
         // KeyUpdate cannot be emitted. `u64::MAX` is at or past every suite's
         // per-key ceiling, whichever one this pair negotiated.
+        let _ = server.write_tls();
         server.set_write_seq_for_test(u64::MAX);
         let r = server.send_application_data(b"never reaches the wire");
         assert!(
             matches!(r, Err(Error::TooManyRecords)),
             "a record we could not protect must not report success, got {r:?}"
         );
+        assert_eq!(server.write_seq_for_test(), Some(u64::MAX));
+        assert!(server.write_tls().is_empty());
+        assert!(matches!(
+            server.request_key_update(),
+            Err(Error::TooManyRecords)
+        ));
+        assert!(server.write_tls().is_empty());
     }
 
     /// MEDIUM 3 - RFC 8446 §4.2.10: a server that declines a 0-RTT offer must
