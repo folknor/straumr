@@ -553,7 +553,7 @@ mod tests {
         // both s + n and a leading octet before EM fit.
         let mut sk = rsa_test_key_a();
         let mut pk = sk.public_key();
-        sk.k += 8;
+        sk.public.k += 8;
         pk.k += 8;
 
         // Confirm the leading-octet path is exercised: k - em_len > 0.

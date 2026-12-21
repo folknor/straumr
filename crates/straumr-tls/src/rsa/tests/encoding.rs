@@ -459,7 +459,7 @@ fn non_limb_aligned_modulus_uses_minimal_octets() {
     for (half, width) in [(1000, 250), (1021, 256)] {
         let key = BoxedRsaPrivateKey::from_pkcs1_der(&synthetic_private_der(half)).unwrap();
         let public = BoxedRsaPublicKey::from_pkcs1_der(&key.public_key().to_pkcs1_der()).unwrap();
-        assert_eq!(key.k, width);
+        assert_eq!(key.public.k, width);
         assert_eq!(public.k, width);
         assert_eq!(key.modulus(), public.modulus());
     }

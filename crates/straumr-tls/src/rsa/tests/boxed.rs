@@ -377,8 +377,8 @@ fn unverifiable_private_op_fails_closed() {
     let good = rsa_test_key_a();
     // Same modulus and primes, but a `d` that inverts nothing.
     let mut key = BoxedRsaPrivateKey::from_components_with_primes(
-        good.n.clone(),
-        good.e.clone(),
+        good.public.n.clone(),
+        good.public.e.clone(),
         good.d.sub(&BoxedUint::from_u64(2)),
         good.p.clone(),
         good.q.clone(),
@@ -417,8 +417,8 @@ fn from_pkcs1_der_rejects_inconsistent_private_exponent() {
         encode_sequence(
             &[
                 encode_integer(&[0]),
-                encode_integer(&be(&key.n)),
-                encode_integer(&be(&key.e)),
+                encode_integer(&be(&key.public.n)),
+                encode_integer(&be(&key.public.e)),
                 encode_integer(&be(d)),
                 encode_integer(&be(&key.p)),
                 encode_integer(&be(&key.q)),
@@ -708,7 +708,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
         &[
             encode_integer(&[0]),
             encode_integer(&be(sk_b.modulus())), // mismatched n
-            encode_integer(&be(&sk_a.e)),
+            encode_integer(&be(&sk_a.public.e)),
             encode_integer(&be(&sk_a.d)),
             encode_integer(&be(&sk_a.p)),
             encode_integer(&be(&sk_a.q)),
@@ -743,7 +743,7 @@ fn from_pkcs1_der_rejects_oversized_primes_quickly() {
             &[
                 encode_integer(&[0]),
                 encode_integer(&be(sk.modulus())),
-                encode_integer(&be(&sk.e)),
+                encode_integer(&be(&sk.public.e)),
                 encode_integer(d),
                 encode_integer(p),
                 encode_integer(q),
@@ -780,7 +780,7 @@ fn from_pkcs1_der_rejects_oversized_primes_quickly() {
     assert!(
         from_crt_components(
             n.clone(),
-            sk.e.clone(),
+            sk.public.e.clone(),
             sk.d.clone(),
             wide.clone(),
             wide,
@@ -829,7 +829,7 @@ fn from_pkcs1_der_rejects_equal_primes() {
         &[
             encode_integer(&[0]),
             encode_integer(&be(&p_sq)),
-            encode_integer(&be(&sk.e)),
+            encode_integer(&be(&sk.public.e)),
             encode_integer(&be(&sk.d)),
             encode_integer(&be(&sk.p)),
             encode_integer(&be(&sk.p)), // q := p
@@ -897,13 +897,13 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
     let sk = gen_small_key(b"rsa-blind-nonce");
     let c = BoxedUint::from_u64(0x1234_5678_9abc_def0);
     let salt = [0u8; 16];
-    let r0 = derive_blinder_boxed(&sk.mont, &sk.blinding_seed, sk.k, 0, &salt, &c);
-    let r1 = derive_blinder_boxed(&sk.mont, &sk.blinding_seed, sk.k, 1, &salt, &c);
+    let r0 = derive_blinder_boxed(&sk.public.mont, &sk.blinding_seed, sk.public.k, 0, &salt, &c);
+    let r1 = derive_blinder_boxed(&sk.public.mont, &sk.blinding_seed, sk.public.k, 1, &salt, &c);
     assert_ne!(r0, r1, "blinder must depend on the operation counter");
     // ...and on the random salt, which is what makes the sequence
     // unpredictable (the counter is public and replayable).
     let other_salt = [0xa5u8; 16];
-    let r0b = derive_blinder_boxed(&sk.mont, &sk.blinding_seed, sk.k, 0, &other_salt, &c);
+    let r0b = derive_blinder_boxed(&sk.public.mont, &sk.blinding_seed, sk.public.k, 0, &other_salt, &c);
     assert_ne!(r0, r0b, "blinder must depend on the random salt");
 
     assert_eq!(
@@ -1032,14 +1032,14 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
         let x = BoxedUint::from_u64(v);
         assert_eq!(
             raw_private_blinded_boxed(&key, &x, &[0; 16]),
-            key.mont.pow(&x, SecretExponent(&c.d)),
+            key.public.mont.pow(&x, SecretExponent(&c.d)),
             "c = {v:#x}"
         );
     }
     let big = c.n.sub(&BoxedUint::from_u64(12345));
     assert_eq!(
         raw_private_blinded_boxed(&key, &big, &[0; 16]),
-        key.mont.pow(&big, SecretExponent(&c.d))
+        key.public.mont.pow(&big, SecretExponent(&c.d))
     );
 
     let plain = BoxedRsaPrivateKey::from_components(c.n.clone(), c.e.clone(), c.d.clone());
@@ -1217,10 +1217,10 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     let x = BoxedUint::from_u64(0xabcdef);
     let salt = [0u8; 16];
     let faulty = raw_private_crt_blinded(&key, key.crt.as_deref().unwrap(), 0, &salt, &x);
-    assert_ne!(faulty, key.mont.pow(&x, SecretExponent(&c.d)));
+    assert_ne!(faulty, key.public.mont.pow(&x, SecretExponent(&c.d)));
     assert_eq!(
         raw_private_blinded_boxed(&key, &x, &[0; 16]),
-        key.mont.pow(&x, SecretExponent(&c.d))
+        key.public.mont.pow(&x, SecretExponent(&c.d))
     );
 }
 
@@ -1232,8 +1232,8 @@ fn crt_parts(key: &BoxedRsaPrivateKey) -> [BoxedUint; 8] {
     let (dp, dq, qinv) = crt_params(key).expect("CRT params present");
     let (p, q) = key.primes().expect("primes present");
     [
-        key.n.clone(),
-        key.e.clone(),
+        key.public.n.clone(),
+        key.public.e.clone(),
         key.d.clone(),
         p.clone(),
         q.clone(),
@@ -1328,7 +1328,7 @@ fn try_generate_is_reproducible_and_rejects_out_of_range() {
 fn raw_private_roundtrips_against_raw_public() {
     let key = rsa_test_key_a();
     let pk = key.public_key();
-    let k = key.k;
+    let k = key.public.k;
     let mut m = vec![0u8; k];
     for (i, b) in m.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(37).wrapping_add(11);
@@ -1342,6 +1342,7 @@ fn raw_private_roundtrips_against_raw_public() {
     assert_eq!(raw_public(&pk, &s).unwrap(), m);
     // Matches the plain full-width exponentiation.
     let expect = key
+        .public
         .mont
         .pow(&BoxedUint::from_be_bytes(&m), SecretExponent(&key.d))
         .to_be_bytes(k);
@@ -1358,14 +1359,14 @@ fn raw_private_roundtrips_against_raw_public() {
     assert_eq!(raw_public(&pk, &[0, 0]).unwrap(), vec![0u8; k]);
 
     // Out of range: n itself, n − 1 is the largest accepted value.
-    let n_be = key.n.to_be_bytes(k);
+    let n_be = key.public.n.to_be_bytes(k);
     assert_eq!(raw_private(&key, &n_be), Err(Error::MessageTooLong));
     assert_eq!(raw_public(&pk, &n_be), Err(Error::MessageTooLong));
     assert_eq!(
         raw_private(&key, &vec![0xff; k]),
         Err(Error::MessageTooLong)
     );
-    let n_minus_1 = key.n.sub(&BoxedUint::from_u64(1)).to_be_bytes(k);
+    let n_minus_1 = key.public.n.sub(&BoxedUint::from_u64(1)).to_be_bytes(k);
     let r = raw_private(&key, &n_minus_1).unwrap();
     assert_eq!(raw_public(&pk, &r).unwrap(), n_minus_1);
     // Wider than the modulus, even with a leading zero.
@@ -1386,8 +1387,8 @@ fn raw_private_without_primes_and_on_fault() {
     assert_eq!(raw_private(&boxed_priv(), &m).unwrap(), s);
 
     let broken = BoxedRsaPrivateKey::from_components_with_primes(
-        good.n.clone(),
-        good.e.clone(),
+        good.public.n.clone(),
+        good.public.e.clone(),
         good.d.sub(&BoxedUint::from_u64(2)),
         good.p.clone(),
         good.q.clone(),
@@ -1450,7 +1451,7 @@ fn from_crt_components_rejects_inconsistent_parts() {
     let (dp, dq, qinv) = (&good[5], &good[6], &good[7]);
     let cases: alloc::vec::Vec<(&str, [BoxedUint; 8], Error)> = alloc::vec![
         // n
-        ("n ≠ p·q", with(0, other.n.clone()), Error::InvalidKey),
+        ("n ≠ p·q", with(0, other.public.n.clone()), Error::InvalidKey),
         ("n even", with(0, n.add(&one)), Error::EvenModulus),
         (
             "n too small",
@@ -1733,7 +1734,7 @@ fn cached_blinding_through_refreshes() {
 
     let clone = key.clone();
     let refresh = std::panic::catch_unwind(|| {
-        clone.blind_cache.take(&clone.mont, 0, || panic!("refresh"));
+        clone.blind_cache.take(&clone.public.mont, 0, || panic!("refresh"));
     });
     assert!(refresh.is_err());
     assert!(clone.blind_cache.try_lock().is_some());
@@ -1749,7 +1750,7 @@ fn cached_blinding_pairs_are_consistent() {
     use crate::rsa::private_op::REFRESH_INTERVAL;
     let key = gen_small_key(b"blinding-pairs");
     let crt = key.crt.as_deref().unwrap();
-    let mont = &key.mont;
+    let mont = &key.public.mont;
     let c = BoxedUint::from_u64(12345);
     let mut prev: Option<BoxedUint> = None;
     for i in 0..REFRESH_INTERVAL as usize + 20 {
@@ -1761,7 +1762,7 @@ fn cached_blinding_pairs_are_consistent() {
             })
             .unwrap();
         let (a, b) = (mont.from_mont(&a), mont.from_mont(&b));
-        let check = mont.mul_mod(&a, &mont.pow_public(&b, PublicExponent(&key.e)));
+        let check = mont.mul_mod(&a, &mont.pow_public(&b, PublicExponent(&key.public.e)));
         assert!(
             check.ct_eq(&BoxedUint::from_u64(1)).declassify(),
             "pair {i}"
@@ -1781,7 +1782,7 @@ fn raw_round_trips_across_sizes() {
         let key = crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng, 4)
             .unwrap();
         let pk = key.public_key();
-        let k = key.k;
+        let k = key.public.k;
         for j in 0..3u8 {
             let mut msg = vec![0u8; k];
             for (i, b) in msg.iter_mut().enumerate().skip(1) {
@@ -1831,7 +1832,7 @@ fn blinded_and_unblinded_raw_results_agree() {
     }
     let small = BoxedUint::from_u64(5);
     assert_eq!(
-        raw_private_blinded_boxed(&key, &key.n.add(&small), &[7; 16]),
+        raw_private_blinded_boxed(&key, &key.public.n.add(&small), &[7; 16]),
         raw_private_blinded_boxed(&key, &small, &[7; 16])
     );
 }

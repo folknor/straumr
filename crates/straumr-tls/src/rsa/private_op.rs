@@ -564,9 +564,9 @@ pub(super) fn raw_private_crt_blinded(
     salt: &[u8; 16],
     c: &BoxedUint,
 ) -> BoxedUint {
-    let mont = &key.mont;
-    let mut r = derive_blinder_boxed(mont, &key.blinding_seed, key.k, nonce, salt, c);
-    let mut r_e = mont.pow_public(&r, PublicExponent(&key.e));
+    let mont = &key.public.mont;
+    let mut r = derive_blinder_boxed(mont, &key.blinding_seed, key.public.k, nonce, salt, c);
+    let mut r_e = mont.pow_public(&r, PublicExponent(&key.public.e));
     let mut c_blind = mont.mul_mod(c, &r_e);
 
     let mont_p = &crt.mont_p;
@@ -694,9 +694,9 @@ pub(super) fn fresh_blinding_base(
     salt: &[u8; 16],
     c: &BoxedUint,
 ) -> Option<(BoxedUint, BoxedUint)> {
-    let mont = &key.mont;
+    let mont = &key.public.mont;
     let (mont_p, mont_q) = (&crt.mont_p, &crt.mont_q);
-    let mut x = derive_blinder_boxed(mont, &key.blinding_seed, key.k, nonce, salt, c);
+    let mut x = derive_blinder_boxed(mont, &key.blinding_seed, key.public.k, nonce, salt, c);
     let mut xp = mont_p.reduce(&x);
     let mut xq = mont_q.reduce(&x);
     let bits = 64 * mont_p.limbs().max(mont_q.limbs());
@@ -713,7 +713,7 @@ pub(super) fn fresh_blinding_base(
     let mut check = mont.mul_mod(&x, &xinv);
     // Public verdict: true for every consistent key.
     let ok = check.ct_eq(&BoxedUint::from_u64(1)).declassify();
-    let xe = mont.pow_public(&x, PublicExponent(&key.e));
+    let xe = mont.pow_public(&x, PublicExponent(&key.public.e));
     for v in [&mut x, &mut xp, &mut xq, &mut ip, &mut iq, &mut check] {
         v.zeroize();
     }
@@ -744,7 +744,7 @@ fn raw_private_crt_cached(
     salt: &[u8; 16],
     c: &BoxedUint,
 ) -> Option<BoxedUint> {
-    let mont = &key.mont;
+    let mont = &key.public.mont;
     let t = blind_walk_index(&key.blinding_seed, nonce, salt);
     let (mut a, mut b) = key
         .blind_cache
@@ -782,16 +782,16 @@ fn raw_private_full_width(
     salt: &[u8; 16],
     c: &BoxedUint,
 ) -> BoxedUint {
-    let mont = &key.mont;
+    let mont = &key.public.mont;
     let phi_n_minus_1 = match key.phi_n_minus_1.as_ref() {
         Some(v) => v,
         None => return mont.pow(c, SecretExponent(&key.d)), // imported key without primes
     };
 
-    let r = derive_blinder_boxed(mont, &key.blinding_seed, key.k, nonce, salt, c);
+    let r = derive_blinder_boxed(mont, &key.blinding_seed, key.public.k, nonce, salt, c);
     // `e` is public, so the exponent-length ladder applies (still branchless
     // and constant-time in the secret base `r`).
-    let r_e = mont.pow_public(&r, PublicExponent(&key.e));
+    let r_e = mont.pow_public(&r, PublicExponent(&key.public.e));
     let c_blind = mont.mul_mod(c, &r_e);
     // c_blind^d · r^(φ(n)−1) - the unblinding and the Fermat inverse of the
     // blinder in one joint ladder. The bound is the (public) storage width
@@ -838,7 +838,7 @@ pub(super) fn raw_private_checked_boxed(
     c: &BoxedUint,
     salt: &[u8; 16],
 ) -> Option<BoxedUint> {
-    let mont = &key.mont;
+    let mont = &key.public.mont;
     // One counter bump per private operation. `Relaxed` is enough: the value
     // only has to differ between operations, it orders nothing else.
     let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
@@ -865,7 +865,7 @@ pub(super) fn raw_private_checked_boxed(
     // time `==` would scan a value derived from the secret `m`); the
     // verdict is public - it is `true` for every fault-free operation.
     if mont
-        .pow_public(&m, PublicExponent(&key.e))
+        .pow_public(&m, PublicExponent(&key.public.e))
         .ct_eq(&c_mod_n)
         .declassify()
     {
@@ -873,7 +873,7 @@ pub(super) fn raw_private_checked_boxed(
     }
     let mut m2 = raw_private_full_width(key, nonce, salt, c);
     if mont
-        .pow_public(&m2, PublicExponent(&key.e))
+        .pow_public(&m2, PublicExponent(&key.public.e))
         .ct_eq(&c_mod_n)
         .declassify()
     {

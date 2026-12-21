@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub struct BoxedRsaPublicKey {
     pub(super) n: BoxedUint,
     pub(super) e: BoxedUint,
-    mont: BoxedMontModulus,
+    pub(super) mont: BoxedMontModulus,
     /// Modulus length in octets.
     pub(super) k: usize,
 }
@@ -66,16 +66,16 @@ pub struct BoxedRsaPublicKey {
 /// fall back to plain `c^d mod n`; the constant-time Montgomery ladder still
 /// applies, but base-blinding cannot.
 pub struct BoxedRsaPrivateKey {
-    pub(super) n: BoxedUint,
-    pub(super) e: BoxedUint,
+    /// The public half, `n`, `e`, `k` and the Montgomery context of `n`,
+    /// which the private operations work in too. Assembled once, so
+    /// [`public_key`](Self::public_key) is a copy.
+    pub(super) public: BoxedRsaPublicKey,
     pub(super) d: BoxedUint,
     pub(super) p: BoxedUint,
     pub(super) q: BoxedUint,
     /// The primes beyond `p` and `q` of a multi-prime key (RFC 8017 §3.2
     /// `r_3 ... r_u`, in `otherPrimeInfos` order); empty for a two-prime key.
     pub(super) other_primes: Vec<BoxedUint>,
-    pub(super) mont: BoxedMontModulus,
-    pub(super) k: usize,
     /// `φ(n) − 1 = ∏(rᵢ − 1) − 1` when the primes are known; `None` when
     /// the key was imported without them (then blinding is disabled).
     pub(super) phi_n_minus_1: Option<BoxedUint>,
@@ -101,21 +101,18 @@ pub struct BoxedRsaPrivateKey {
 impl Clone for BoxedRsaPrivateKey {
     fn clone(&self) -> Self {
         BoxedRsaPrivateKey {
-            n: self.n.clone(),
-            e: self.e.clone(),
+            public: self.public.clone(),
             d: self.d.clone(),
             p: self.p.clone(),
             q: self.q.clone(),
             other_primes: self.other_primes.clone(),
-            mont: self.mont.clone(),
-            k: self.k,
             phi_n_minus_1: self.phi_n_minus_1.clone(),
             crt: self.crt.clone(),
             blinding_seed: self.blinding_seed,
             blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
             // An empty blinding cache: the clone's blinders diverge from
             // the original's through each operation's salt.
-            blind_cache: BlindingCache::new(self.mont.limbs()),
+            blind_cache: BlindingCache::new(self.public.mont.limbs()),
         }
     }
 }
@@ -129,9 +126,9 @@ impl Clone for BoxedRsaPrivateKey {
 impl core::fmt::Debug for BoxedRsaPrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BoxedRsaPrivateKey")
-            .field("n", &self.n)
-            .field("e", &self.e)
-            .field("k", &self.k)
+            .field("n", &self.public.n)
+            .field("e", &self.public.e)
+            .field("k", &self.public.k)
             .finish_non_exhaustive()
     }
 }
@@ -374,20 +371,17 @@ impl BoxedRsaPrivateKey {
     /// Panics if `n` is even or zero (the Montgomery precomputation requires
     /// an odd modulus).
     pub fn from_components(n: BoxedUint, e: BoxedUint, d: BoxedUint) -> Self {
-        let k = n.bit_len().div_ceil(8);
-        let mont = BoxedMontModulus::new(&n);
+        let public = BoxedRsaPublicKey::from_checked_components(n, e);
+        let k = public.k;
         let p = BoxedUint::zero(1);
         let q = BoxedUint::zero(1);
         let (phi_n_minus_1, blinding_seed) = derive_blinding_boxed(&[&p, &q], &d);
         BoxedRsaPrivateKey {
-            n,
-            e,
+            public,
             d,
             p,
             q,
             other_primes: Vec::new(),
-            mont,
-            k,
             phi_n_minus_1,
             crt: None,
             blinding_seed,
@@ -449,8 +443,8 @@ impl BoxedRsaPrivateKey {
         q: BoxedUint,
         other_primes: Vec<BoxedUint>,
     ) -> Self {
-        let k = n.bit_len().div_ceil(8);
-        let mont = BoxedMontModulus::new(&n);
+        let public = BoxedRsaPublicKey::from_checked_components(n, e);
+        let k = public.k;
         let (phi_n_minus_1, blinding_seed) = {
             let mut all: Vec<&BoxedUint> = alloc::vec![&p, &q];
             all.extend(other_primes.iter());
@@ -458,14 +452,11 @@ impl BoxedRsaPrivateKey {
         };
         let crt = derive_crt_boxed(&p, &q, &other_primes, &d);
         BoxedRsaPrivateKey {
-            n,
-            e,
+            public,
             d,
             p,
             q,
             other_primes,
-            mont,
-            k,
             phi_n_minus_1,
             crt,
             blinding_seed,
@@ -474,14 +465,16 @@ impl BoxedRsaPrivateKey {
         }
     }
 
-    /// The corresponding public key.
+    /// The corresponding public key: a copy of the half the private key
+    /// holds, Montgomery context included, so nothing is recomputed. It has
+    /// had the checks of the constructor that built this key, no more.
     pub fn public_key(&self) -> BoxedRsaPublicKey {
-        BoxedRsaPublicKey::from_checked_components(self.n.clone(), self.e.clone())
+        self.public.clone()
     }
 
     /// The modulus.
     pub fn modulus(&self) -> &BoxedUint {
-        &self.n
+        &self.public.n
     }
 
     /// The private exponent `d`.
@@ -491,7 +484,7 @@ impl BoxedRsaPrivateKey {
 
     /// The public exponent.
     pub fn exponent(&self) -> &BoxedUint {
-        &self.e
+        &self.public.e
     }
 
     /// The prime factors `(p, q)`, or `None` for a key built with
@@ -509,7 +502,7 @@ impl BoxedRsaPrivateKey {
     /// is none; [`sign_pkcs1v15_with_rng`](Self::sign_pkcs1v15_with_rng)
     /// takes it from the caller's source instead.
     pub fn sign_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.k];
+        let mut out = vec![0u8; self.public.k];
         let salt = crate::rsa::private_op::ambient_salt();
         emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
         Ok(out)
@@ -523,7 +516,7 @@ impl BoxedRsaPrivateKey {
         msg: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.k];
+        let mut out = vec![0u8; self.public.k];
         let salt = crate::rsa::private_op::salt_from(rng).map_err(Error::Entropy)?;
         emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
         Ok(out)
@@ -560,10 +553,10 @@ impl emsa::PublicModulus for BoxedRsaPublicKey {
 
 impl RawPrivate for BoxedRsaPrivateKey {
     fn key_size(&self) -> usize {
-        self.k
+        self.public.k
     }
     fn modulus_bits(&self) -> usize {
-        self.n.bit_len()
+        self.public.n.bit_len()
     }
     fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) {
         let c_uint = BoxedUint::from_be_bytes(buf);

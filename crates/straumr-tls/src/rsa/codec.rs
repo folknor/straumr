@@ -236,8 +236,8 @@ impl BoxedRsaPrivateKey {
         let multi = !self.other_primes.is_empty();
         let mut parts: Vec<Zeroizing<Vec<u8>>> = alloc::vec![
             encode_integer(&[u8::from(multi)]).into(),
-            int(&self.n),
-            int(&self.e),
+            int(&self.public.n),
+            int(&self.public.e),
             int(&self.d),
             int(&self.p),
             int(&self.q),

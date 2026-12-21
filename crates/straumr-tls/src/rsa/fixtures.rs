@@ -169,14 +169,14 @@ pub(super) fn crt_params(key: &BoxedRsaPrivateKey) -> Option<(&BoxedUint, &Boxed
 ///   the CRT and the full-width path (a persistent fault, or a key whose
 ///   `e`, `d` and primes are not consistent); nothing is released.
 pub(super) fn raw_private(key: &BoxedRsaPrivateKey, input: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut buf = raw_input_be(key.k, &key.n, input)?;
+    let mut buf = raw_input_be(key.public.k, &key.public.n, input)?;
     let c = BoxedUint::from_be_bytes(&buf);
     // `buf` held the input, which can be secret (a raw "private
     // encryption" of a message); `c` wipes itself on drop.
     crate::zeroize::Zeroize::zeroize(&mut buf[..]);
     let salt = crate::rsa::private_op::ambient_salt();
     let m = raw_private_checked_boxed(key, &c, &salt).ok_or(Error::InvalidKey)?;
-    Ok(m.to_be_bytes(key.k))
+    Ok(m.to_be_bytes(key.public.k))
 }
 
 /// PEM-wrapped variant of [`BoxedRsaPrivateKey::from_pkcs8_der_encrypted`].

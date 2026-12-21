@@ -47,7 +47,7 @@ impl<S: PssHasher> PssSpec<S> {
         rng: &mut impl RngCore,
     ) -> Result<Vec<u8>, Error> {
         let len = self.salt_len().ok_or(Error::InvalidSaltPolicy)?;
-        let mut out = vec![0; key.k];
+        let mut out = vec![0; key.public.k];
         emsa::sign_pss_scheme::<S, _, _>(key, msg, len, rng, &mut out)?;
         Ok(out)
     }
