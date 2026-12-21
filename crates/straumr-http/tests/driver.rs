@@ -55,8 +55,12 @@ fn exchange(cfg: Config, serve: impl FnOnce(&mut TcpStream) + Send + 'static) ->
 
 #[test]
 fn driver_hostile_framing() {
+    for prefix in ["", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi"] {
+        let error =
+            exchange(setup(), move |s| s.write_all(prefix.as_bytes()).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Truncated);
+    }
     for response in [
-        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi".into(),
         "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na".into(),
         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
             .into(),

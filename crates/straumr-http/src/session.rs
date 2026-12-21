@@ -292,6 +292,25 @@ enum Wire {
     Two(Box<conn::ClientConn>),
 }
 impl Wire {
+    fn feed(&mut self, bytes: &[u8], idle: bool, now: Instant) -> Result<usize> {
+        match self {
+            // The peer may close a keep-alive connection between requests.
+            // Any actual response bytes still require an active exchange.
+            Self::One(..) if idle && !bytes.is_empty() => Err(Error::Protocol),
+            Self::One(c, _, _) if bytes.is_empty() => {
+                if !idle {
+                    c.feed_eof();
+                }
+                Ok(0)
+            }
+            Self::One(c, _, _) => Ok(c.feed(bytes)),
+            Self::Two(_) if bytes.is_empty() => Err(Error::Truncated),
+            Self::Two(c) => {
+                c.set_time(now);
+                Ok(c.feed(bytes))
+            }
+        }
+    }
     fn output(&self) -> &[u8] {
         match self {
             Self::One(_, out, sent) => &out[*sent..],
@@ -537,26 +556,7 @@ impl Session {
     fn received(&mut self, mut bytes: &[u8], now: Instant) -> Result<()> {
         self.quiet = now;
         loop {
-            let n = match &mut self.wire {
-                Wire::One(c, _, _) => {
-                    if self.active.is_empty() {
-                        return Err(Error::Protocol);
-                    }
-                    if bytes.is_empty() {
-                        c.feed_eof();
-                        0
-                    } else {
-                        c.feed(bytes)
-                    }
-                }
-                Wire::Two(c) => {
-                    if bytes.is_empty() {
-                        return Err(Error::Truncated);
-                    }
-                    c.set_time(now);
-                    c.feed(bytes)
-                }
-            };
+            let n = self.wire.feed(bytes, self.active.is_empty(), now)?;
             self.drain(now)?;
             if n == bytes.len() {
                 return Ok(());
@@ -977,7 +977,12 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>, driver
                     Poll::Ready(Ok(n)) => {
                         s.received(&buf[..n], now)?;
                         if n == 0 {
-                            return Poll::Ready(Err(Error::Truncated));
+                            // An idle close or the end of a close-delimited body.
+                            return Poll::Ready(if s.active.is_empty() {
+                                Ok(())
+                            } else {
+                                Err(Error::Truncated)
+                            });
                         }
                         progress = true;
                     }
@@ -1088,5 +1093,21 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>, driver
     }
     for (key, x) in s.active {
         x.finish(key, result.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_http1_accepts_eof_but_rejects_unsolicited_bytes() {
+        let mut wire = Wire::One(Box::default(), Vec::new(), 0);
+        let now = Instant::now();
+        assert_eq!(
+            wire.feed(b"x", true, now).unwrap_err().kind(),
+            ErrorKind::Protocol
+        );
+        assert_eq!(wire.feed(b"", true, now).unwrap(), 0);
     }
 }
