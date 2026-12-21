@@ -287,6 +287,33 @@ mod pac {
         assert!(matches!(result, Err(Error::PacLookup { .. })));
     }
     #[test]
+    fn pac_connection_closed_before_the_response() {
+        let target = Target::parse("https://a.x/").unwrap();
+        let url = script_server(String::new());
+        let routes = system(&url, PacFailure::NextSource)
+            .lookup(&target)
+            .unwrap();
+        assert!(matches!(&routes[..], [Route::Proxy(p)] if p.host() == "manual"));
+
+        let url = script_server(String::new());
+        assert!(matches!(
+            system(&url, PacFailure::Error).lookup(&target),
+            Err(Error::PacLookup {
+                cause: straumr_proxy::PacFailureCause::Unreachable,
+                ..
+            })
+        ));
+
+        let url = script_server("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx".into());
+        assert!(matches!(
+            system(&url, PacFailure::NextSource).lookup(&target),
+            Err(Error::PacLookup {
+                cause: straumr_proxy::PacFailureCause::Fetch(_),
+                ..
+            })
+        ));
+    }
+    #[test]
     fn scripts_from_files_and_text() {
         let target = Target::parse("https://a.x/").unwrap();
         let text = "function FindProxyForURL(u, h) { return 'SOCKS5 s:1; DIRECT'; }";

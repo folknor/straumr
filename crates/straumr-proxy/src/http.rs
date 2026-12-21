@@ -188,7 +188,7 @@ fn http_error(error: Error) -> HttpError {
         Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
         Error::Refused { status } => ErrorKind::ProxyRefused(*status),
         Error::Socks(code) => ErrorKind::Socks(*code),
-        Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) => ErrorKind::Connect,
+        Error::OriginDial(_) | Error::ProxyDial(_) => ErrorKind::Connect,
         _ => ErrorKind::Proxy,
     };
     HttpError::with_source(kind, error)

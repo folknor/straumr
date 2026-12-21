@@ -9,8 +9,6 @@ pub enum Error {
     /// A setting, a target or a credential that cannot be used.
     Invalid(&'static str),
     Unsupported(&'static str),
-    /// Name resolution or the TCP connection failed, before anything was sent.
-    Dial(io::Error),
     /// Resolving or reaching the origin failed before sending a request.
     OriginDial(io::Error),
     /// Resolving or reaching the configured proxy failed.
@@ -70,6 +68,39 @@ pub enum Error {
     /// The settings name a PAC script and this build cannot run one.
     MissingEngine,
 }
+impl Error {
+    /// Whether the connection failed without a definitive peer or local error.
+    pub(crate) fn unreachable(&self) -> bool {
+        match self {
+            Self::OriginDial(_)
+            | Self::ProxyDial(_)
+            | Self::Timeout
+            | Self::Closed
+            | Self::Io(_) => true,
+            Self::ProxyTls { certificate, .. } => !certificate,
+            Self::Invalid(_)
+            | Self::Unsupported(_)
+            | Self::InvalidEnvironment(_)
+            | Self::InvalidSystemSettings(_)
+            | Self::SettingsProgram { .. }
+            | Self::KdeSettings(_)
+            | Self::SystemRead(_)
+            | Self::WinHttpSettings(_)
+            | Self::OriginTls(_)
+            | Self::AuthenticationRequired
+            | Self::Entropy(_)
+            | Self::AuthenticationRejected
+            | Self::LoginCapacity
+            | Self::Refused { .. }
+            | Self::Socks(_)
+            | Self::Protocol(_)
+            | Self::Pac(_)
+            | Self::PacLookup { .. }
+            | Self::MissingEngine => false,
+        }
+    }
+}
+
 /// How the PAC script was selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -174,7 +205,6 @@ impl fmt::Display for Error {
             Self::InvalidEnvironment(variable) => {
                 write!(f, "invalid proxy environment variable {variable}")
             }
-            Self::Dial(_) => f.write_str("connection failed"),
             Self::Io(_) => f.write_str("connection to the proxy broke"),
             Self::Timeout => f.write_str("connection setup timed out"),
             Self::ProxyTls { .. } => f.write_str("TLS to the proxy failed"),
@@ -210,8 +240,7 @@ impl std::error::Error for Error {
                 ..
             }
             | Self::KdeSettings(error) => Some(error),
-            Self::Dial(e)
-            | Self::OriginDial(e)
+            Self::OriginDial(e)
             | Self::ProxyDial(e)
             | Self::Io(e)
             | Self::OriginTls(e)
@@ -223,7 +252,7 @@ impl std::error::Error for Error {
 impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
         let kind = match &e {
-            Error::Dial(e) | Error::OriginDial(e) | Error::ProxyDial(e) | Error::Io(e) => e.kind(),
+            Error::OriginDial(e) | Error::ProxyDial(e) | Error::Io(e) => e.kind(),
             Error::Timeout => io::ErrorKind::TimedOut,
             Error::Closed => io::ErrorKind::UnexpectedEof,
             Error::Invalid(_) | Error::InvalidEnvironment(_) | Error::InvalidSystemSettings(_) => {

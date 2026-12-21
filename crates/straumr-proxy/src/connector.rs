@@ -402,16 +402,7 @@ impl ProxyConnector {
                         }
                         Err(e) => e,
                     };
-                    let silent = match &e {
-                        Error::Dial(_)
-                        | Error::OriginDial(_)
-                        | Error::ProxyDial(_)
-                        | Error::Timeout
-                        | Error::Closed
-                        | Error::Io(_) => true,
-                        Error::ProxyTls { certificate, .. } => !certificate,
-                        _ => false,
-                    };
+                    let silent = e.unreachable();
                     if silent
                         && seen.contacted.load(Relaxed)
                         && !seen.proxy_ready.load(Relaxed)
@@ -820,7 +811,7 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
     let cause = match error {
         Error::OriginDial(error) => Cause::OriginUnreachable(error.kind()),
         Error::ProxyDial(error) => Cause::ProxyUnreachable(error.kind()),
-        Error::Io(error) | Error::Dial(error) => Cause::Io(error.kind()),
+        Error::Io(error) => Cause::Io(error.kind()),
         Error::Timeout => Cause::Timeout,
         Error::OriginTls(_) => Cause::OriginTls,
         Error::ProxyTls { certificate, .. } => Cause::ProxyTls {

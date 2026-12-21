@@ -638,9 +638,9 @@ fn load_source(source: &Source, budget: &Budget, runtime: &Runtime) -> Loaded {
         Source::Text(text) => loaded(text),
         #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
         Source::Location(url) => match fetch(url, budget) {
-            Ok(Some(bytes)) => loaded(&decode(bytes)),
-            Ok(None) => Loaded::Unreachable,
-            Err(why) => Loaded::Failed(crate::PacFailureCause::Fetch(why)),
+            Ok(bytes) => loaded(&decode(bytes)),
+            Err(FetchFailure::Unreachable) => Loaded::Unreachable,
+            Err(FetchFailure::Failed(why)) => Loaded::Failed(crate::PacFailureCause::Fetch(why)),
         },
         // Nobody named this script, so whatever answers without one on a
         // guessed address is no failure.
@@ -648,7 +648,7 @@ fn load_source(source: &Source, budget: &Budget, runtime: &Runtime) -> Loaded {
         Source::Detect => wpad::discover(budget)
             .iter()
             .find_map(|url| {
-                if let Ok(Some(bytes)) = fetch(url, budget)
+                if let Ok(bytes) = fetch(url, budget)
                     && let script @ Loaded::Script(_) = loaded(&decode(bytes))
                 {
                     return Some(script);
@@ -669,42 +669,43 @@ fn decode(bytes: Vec<u8>) -> String {
         Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
     }
 }
-/// None when there is no way to the server. Never through a proxy, and with
-/// no login.
 #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
-fn fetch(location: &str, budget: &Budget) -> std::result::Result<Option<Vec<u8>>, &'static str> {
+enum FetchFailure {
+    Unreachable,
+    Failed(&'static str),
+}
+
+/// Fetch directly, without proxy credentials.
+#[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
+fn fetch(location: &str, budget: &Budget) -> std::result::Result<Vec<u8>, FetchFailure> {
     use crate::http::HttpConnector;
+    use FetchFailure::{Failed, Unreachable};
+    use std::error::Error as _;
+    use straumr_http::ErrorKind;
     use straumr_http::{BlockingClient, Config, Redirect, Request};
     let timeout = budget.remaining();
     if timeout.is_zero() {
-        return Err("the fetch deadline expired");
+        return Err(Failed("the fetch deadline expired"));
     }
-    let url = url::Url::parse(location).map_err(|_| "script location")?;
+    let url = url::Url::parse(location).map_err(|_| Failed("script location"))?;
     if url.scheme() == "file" {
         use std::io::Read;
-        let path = url.to_file_path().map_err(|()| "script location")?;
+        let path = url.to_file_path().map_err(|()| Failed("script location"))?;
         // A file PAC uses blocking filesystem IO, which has no cancellation hook.
-        let file = std::fs::File::open(path).map_err(|_| "the script file cannot be read")?;
+        let file =
+            std::fs::File::open(path).map_err(|_| Failed("the script file cannot be read"))?;
         let mut bytes = Vec::new();
         file.take(limits::SCRIPT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| "the script file cannot be read")?;
+            .map_err(|_| Failed("the script file cannot be read"))?;
         if bytes.len() > limits::SCRIPT_BYTES {
-            return Err("the script is too long");
+            return Err(Failed("the script is too long"));
         }
-        return Ok(Some(bytes));
+        return Ok(bytes);
     }
-    let unreachable = Arc::new(Mutex::new(false));
-    let seen = std::sync::Arc::<_>::clone(&unreachable);
     let connector = crate::ProxyConnector::new(crate::Resolver::direct())
         .with_clock(budget.clock())
-        .with_timeout(timeout)
-        .on_failure(move |_, e| {
-            *crate::util::lock(&seen) = matches!(
-                e,
-                Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) | Error::Timeout
-            );
-        });
+        .with_timeout(timeout);
     let client = BlockingClient::new(Config {
         connector: Arc::new(HttpConnector::new(connector)),
         clock: budget.clock(),
@@ -716,24 +717,50 @@ fn fetch(location: &str, budget: &Budget) -> std::result::Result<Option<Vec<u8>>
         idle_pool: None,
         ..Config::default()
     });
-    let request = Request::get(location).map_err(|_| "script location")?;
+    let request = Request::get(location).map_err(|_| Failed("script location"))?;
     let response = match client.send(request) {
         Ok(response) => response,
-        Err(error) if error.kind() == straumr_http::ErrorKind::RedirectAfterDispatch => {
-            return Err("the script redirect could not be followed");
+        Err(error) => {
+            let source = error.source();
+            return Err(match error.kind() {
+                ErrorKind::RedirectAfterDispatch => {
+                    Failed("the script redirect could not be followed")
+                }
+                ErrorKind::Truncated => Unreachable,
+                ErrorKind::Transport
+                    if source
+                        .and_then(|source| source.downcast_ref::<std::io::Error>())
+                        .is_some_and(|error| {
+                            use std::io::ErrorKind::*;
+                            matches!(
+                                error.kind(),
+                                ConnectionReset
+                                    | ConnectionAborted
+                                    | BrokenPipe
+                                    | UnexpectedEof
+                                    | NotConnected
+                                    | WriteZero
+                            )
+                        }) =>
+                {
+                    Unreachable
+                }
+                _ if source
+                    .and_then(|source| source.downcast_ref::<Error>())
+                    .is_some_and(Error::unreachable) =>
+                {
+                    Unreachable
+                }
+                _ => Failed("the script cannot be fetched"),
+            });
         }
-        Err(_) if *crate::util::lock(&unreachable) => {
-            return Ok(None);
-        }
-        Err(_) => return Err("the script cannot be fetched"),
     };
     if response.status != straumr_http::StatusCode::OK {
-        return Err("the script server refused");
+        return Err(Failed("the script server refused"));
     }
     response
         .bytes()
-        .map(Some)
-        .map_err(|_| "the script cannot be fetched")
+        .map_err(|_| Failed("the script cannot be fetched"))
 }
 
 #[cfg(test)]
