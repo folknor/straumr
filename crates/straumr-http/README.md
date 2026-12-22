@@ -5,11 +5,12 @@ Select `Protocol::Http2` to offer h2 with HTTP/1.1 fallback over TLS or to
 use HTTP/2 prior knowledge over plain TCP. Both drivers use `Direct` and
 straumr-tls. Neither consults proxy settings or retries requests automatically.
 
-Default features enable the `blocking` driver, `high-level-client`, and bundled
-Mozilla roots. For a Tokio-only client, disable default features and enable
+Default features enable the `blocking` driver, `high-level-client`, bundled
+Mozilla roots and `public-suffix`, by which a wildcard certificate matches no name
+directly under a public suffix such as `co.uk`. For a Tokio-only client, disable default features and enable
 `high-level-client` and `tokio`, plus the roots you need. The blocking client
-and the synchronous upload reader adapter require `blocking`. The HTTP engines
-are available with neither driver. The
+and the synchronous upload reader adapter require `blocking`. Without a driver
+there is no client: the engines alone are in straumr-http-core. The
 `native-roots` feature adds the root bundle and certificate directories of the
 system, and where they give no usable root the default policy fails every TLS
 connection. Only Unix systems have them: elsewhere, as on Windows, the feature adds nothing unless `SSL_CERT_FILE` or

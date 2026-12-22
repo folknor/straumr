@@ -1,6 +1,6 @@
 #![cfg(feature = "client")]
 
-//! Property tests for the invariants in `dev/DIRECTIVES.md` section 4.
+//! Property tests for the invariants of the engines.
 //!
 //! - Round trip: a request serialized by `ClientConn` and parsed by
 //!   `ServerConn` (and a response the other way) comes back with the same

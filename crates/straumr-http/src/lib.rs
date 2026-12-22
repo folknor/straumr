@@ -1,4 +1,10 @@
-#![cfg_attr(feature = "high-level-client", doc = include_str!("../README.md"))]
+#![cfg_attr(
+    all(
+        feature = "high-level-client",
+        any(feature = "blocking", feature = "tokio")
+    ),
+    doc = include_str!("../README.md")
+)]
 #![forbid(unsafe_code)]
 pub use straumr_tls;
 

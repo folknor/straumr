@@ -12,7 +12,7 @@ server. Everything else is a feature.
 |---|---|
 | `web` | `web::App` with blocking and async handlers, and `web::blocking::Server` to run it on threads |
 | `tokio` | Tokio driver support. Enable `web` as well for `web::runtime::Server` |
-| `tls` | HTTPS on every listener, over straumr-tls |
+| `tls` | HTTPS over straumr-tls, on every listener that is given an acceptor |
 | `json`, `form`, `multipart` | Request and response formats for `web` |
 | `files` | Static files with ranges and precompressed variants |
 | `compression` | gzip and zstd responses |

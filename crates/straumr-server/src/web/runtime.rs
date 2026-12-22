@@ -547,7 +547,7 @@ impl Server {
     /// channel closes once the server is done, whatever the application still
     /// has of its requests. Only work on another thread that may still have a
     /// panic to report holds it open for longer, see
-    /// [`EventSink`](crate::EventSink).
+    /// [`EventSink`].
     #[must_use]
     pub fn with_events(mut self, tx: SyncSender<ListenerEvent>) -> Self {
         self.events = EventSink::counting(tx, Arc::clone(&self.admission_stats.dropped));

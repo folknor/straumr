@@ -34,6 +34,11 @@ extern crate alloc;
 
 pub mod h2;
 
+/// Compiles the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod body;
 mod buffer;
 mod chunked;

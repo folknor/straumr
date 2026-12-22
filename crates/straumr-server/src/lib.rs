@@ -30,7 +30,8 @@
 //! upgrades on `web::blocking::Server`, which runs on plain threads.
 //! Add `tokio` for async listeners. The `files`,
 //! `compression`, `multipart`, `json` and `form` features extend the application
-//! layer independently. With `tls`, every listener serves HTTPS. The loopback test server requires only `stub`.
+//! layer independently. With `tls`, each listener that is given a `tls::Acceptor`
+//! serves HTTPS, and the others stay plain. The loopback test server requires only `stub`.
 // Denied rather than forbidden for kqueue alone, whose `kevent` binding is
 // unsafe; nothing else may use it.
 #![deny(unsafe_code)]
@@ -63,7 +64,7 @@ pub use failure::{
 pub mod router;
 
 /// Compiles the examples of the README.
-#[cfg(all(doctest, feature = "tokio", feature = "tls"))]
+#[cfg(all(doctest, feature = "web", feature = "tokio", feature = "tls"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
 

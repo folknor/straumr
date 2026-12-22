@@ -3,6 +3,7 @@ Commit 63f04e036aa95181cbb883a6850a6fa28b356f05
 License: MIT OR Apache-2.0 (LICENSES/http-net-APACHE, LICENSES/http-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 Apache-2.0: Copyright 2025 James Gober.
-The retained integration peer under tests/. The HTTP/1 engines and their
+The retained integration peer under tests/, which is in the repository and not
+in the published package. The HTTP/1 engines and their
 protocol integration tests live in straumr-http-core, whose NOTICE covers
 them.

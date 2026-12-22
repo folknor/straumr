@@ -413,8 +413,7 @@ fn test_stricter_refusals_are_counted_by_variant() {
             *tally.entry(format!("{e:?}")).or_default() += 1;
         }
     }
-    // Printed for the release notes and docs/SECURITY.md:
-    // `cargo test --test prop_httparse_response -- --nocapture stricter`.
+    // For a reader who wants to know where the two differ.
     eprintln!("stricter than httparse on responses, by variant: {tally:?}");
     // The classes that must show up from these seeds: line endings, the
     // status code, and framing rules. (httparse refuses whitespace before a

@@ -34,7 +34,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
     time::{Duration, Instant},
 };
-/// The TLS crate, for [`ServerConfig`](straumr_tls::tls::ServerConfig) and its types.
+/// The TLS crate, for [`ServerConfig`] and its types.
 pub use straumr_tls;
 use straumr_tls::{
     der::{pem_decode, pem_encode},

@@ -8,11 +8,13 @@ needs.
 | --- | --- |
 | [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509, and trust roots |
 | [straumr-server](crates/straumr-server) | HTTP/1.1 server and web layer |
-| [straumr-http-core](crates/straumr-http-core) | Shared HTTP/1.1 grammar and sans-IO engines |
+| [straumr-http-core](crates/straumr-http-core) | HTTP/1.1 and HTTP/2 grammar and sans-IO engines, shared by the client and the server |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |
 | [straumr-ws](crates/straumr-ws) | WebSocket framing, handshakes, dialing, and drivers |
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
 | [straumr-sftp](crates/straumr-sftp) | SFTP over an OpenSSH subprocess |
+| [straumr-time](crates/straumr-time) | What a timeout and a deadline mean in all of them |
+| [straumr-diagnostics](crates/straumr-diagnostics) | Events that all of them report, for an observer or the `log` crate |
 
 A timeout of `Duration::MAX` is off, in every configuration that takes one.
 `straumr-sftp` is the exception: its sessions always have a limit, and it
@@ -20,9 +22,9 @@ refuses one longer than a day.
 
 ## Platforms
 
-For now, straumr is tested and verified on Linux only. Some parts are also
-compiled and tested on Windows. Code for other platforms, macOS included, is
-written but not verified.
+The tests run on Linux with every change. On Windows, on macOS and with the oldest
+supported Rust version they run in CI before a release. Code for any other platform
+is written but not verified.
 
 ## Diagnostics
 
@@ -91,9 +93,9 @@ the upstream licence texts are in each crate's `LICENSES/`.
 | [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-tls: the crypto, TLS and X.509 base |
 | [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: the ureq connector |
 | [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), 1Password | MIT | straumr-tls: Windows certificate verification |
-| [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-http, straumr-ws |
+| [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), [ws-net](https://github.com/jamesgober/ws-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-http, straumr-ws |
 | [serve-net](https://github.com/jamesgober/serve-net), [web-net](https://github.com/jamesgober/web-net), [net-io](https://github.com/jamesgober/net-io), [compress-lib](https://github.com/jamesgober/compress-lib), James Gober | MIT | straumr-server |
-| [rama](https://github.com/plabayo/rama), Glen Henri J. De Cauwsemaecker (and hyper, Sean McArthur) | MIT | straumr-http, straumr-proxy, straumr-server |
+| [rama](https://github.com/plabayo/rama), Glen Henri J. De Cauwsemaecker (and hyper, Sean McArthur) | MIT | straumr-http-core, straumr-proxy, straumr-server |
 | [coqui-proxy](https://github.com/Boriken-Dev/coqui-proxy), jose-pr | MIT OR Apache-2.0 | straumr-proxy |
 | [plainwire](https://github.com/duh-vcs/plainwire), Dan Habot | MIT OR Apache-2.0 | straumr-sftp: wire protocol |
 

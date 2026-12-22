@@ -507,7 +507,7 @@ impl Reply {
         use tokio_util::compat::TokioAsyncReadCompatExt;
         Self::stream(head, len, reader.compat())
     }
-    /// For the Tokio listeners and [`serve_connection`]. On
+    /// For the Tokio listeners and [`serve_connection`](super::runtime::serve_connection). On
     /// [`blocking::Server`] use [`takeover`](Self::takeover).
     ///
     /// The caller validates the protocol handshake and constructs the 101

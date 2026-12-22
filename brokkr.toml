@@ -499,6 +499,15 @@ name = "package-files"
 command = "python3 -I scripts/check_package_files.py"
 expect = "package files ok"
 
+# What crates.io would get, built from its own contents: reference/releasing.md. Too slow
+# for every check, so it runs before a release, with `brokkr check --script release`.
+[[script_check]]
+name = "release"
+command = "python3 -I scripts/check_release.py"
+expect = "release ok"
+note = "release:"
+when = "off"
+
 [[textlint]]
 name = "test-scratch-outside-build-dir"
 pattern = 'CARGO_TARGET_TMPDIR|\.\./\.\./target'

@@ -7,14 +7,7 @@ import sys
 import tomllib
 
 
-REQUIRED = {
-    "straumr-http-core": {
-        "tests/prop_reference.proptest-regressions",
-        "tests/prop_roundtrip.proptest-regressions",
-    },
-    "straumr-tls": {"tests/limbo-policy.txt", "src/tls/pki/public_suffix_list.py"},
-    "straumr-ws": {"tests/prop.proptest-regressions"},
-}
+LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
 WS_EXCLUDED = {"autobahn", "proptest-regressions"}
 
 
@@ -34,16 +27,16 @@ def main():
             errors.append(f"{name}: {listing.stderr.strip()}")
             continue
         files = set(listing.stdout.splitlines())
-        required = REQUIRED.get(name, set()) | {"Cargo.toml", "README.md"}
+        required = {"Cargo.toml", "README.md"}
         if (root / "NOTICE").is_file():
             required.add("NOTICE")
         required.update(file.relative_to(root).as_posix() for file in
                         (root / "LICENSES").glob("*") if file.is_file())
-        if name == "straumr-tls":
-            required.update(file.relative_to(root).as_posix() for file in
-                            (root / "testdata").rglob("*") if file.is_file())
-            if not any(file.startswith("testdata/") for file in required):
-                errors.append(f"{name}: missing testdata tree")
+        for license_name in LICENSES:
+            if (root / license_name).is_file():
+                required.add(license_name)
+                if (root / license_name).read_bytes() != Path(license_name).read_bytes():
+                    errors.append(f"{name}: {license_name} is not the workspace's")
         errors.extend(f"{name}: package omits {file}" for file in sorted(required - files))
         if name == "straumr-ws":
             errors.extend(f"{name}: package includes {file}" for file in sorted(files)

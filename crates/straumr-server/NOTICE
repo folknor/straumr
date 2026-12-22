@@ -2,14 +2,14 @@ serve-net | https://github.com/jamesgober/serve-net
 Commit 295bc9b32eb8894eed7e3e82dbf3bb3b3c4396fb
 License: MIT (LICENSES/serve-net-MIT)
 MIT: Copyright (c) 2026 James Gober
-src/forwarded.rs reverse elements and node parsers, adapted to local
+Its src/forwarded.rs, in src/web/forwarded.rs here: reverse elements and node parsers, adapted to local
 request fields, trust predicate and strict missing and unknown policy.
 
 web-net | https://github.com/jamesgober/web-net
 Commit e3659862afd9c4b69621d19d595d17713335c32b
 License: MIT (LICENSES/web-net-MIT)
 MIT: Copyright (c) 2026 James Gober
-src/assets.rs segment and device checks, always refuse hidden names.
+Its src/assets.rs, in src/web/files.rs here: segment and device checks, always refuse hidden names.
 
 net-io | https://github.com/jamesgober/net-io
 Commit 577bc8d416921f028c84f0782ca0e3ca533c3dcb
@@ -28,6 +28,6 @@ compress-lib | https://github.com/jamesgober/compress-lib
 Commit 3e0460b62ac313be6ee8b910ca7cc45f1b4e5267
 License: MIT (LICENSES/compress-lib-MIT)
 MIT: Copyright (c) 2026 James Gober
-src/deflate encoder and Huffman tables, progress and checksum/crc32.
+Its src/deflate encoder and Huffman tables, progress and checksum/crc32, in src/web/compress/ here.
 Extracted the fast streaming encoder, removed dictionary, configuration,
 reset, sync flush and decoder paths, adapted errors and gzip integration.

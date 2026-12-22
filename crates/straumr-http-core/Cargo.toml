@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords = ["http", "http2", "hpack", "sans-io", "parser"]
+categories = ["network-programming", "parser-implementations", "web-programming"]
+exclude = ["/tests"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

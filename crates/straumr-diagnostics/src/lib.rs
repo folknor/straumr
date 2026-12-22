@@ -363,6 +363,11 @@ macro_rules! report {
     };
 }
 
+/// Compiles the examples of the README.
+#[cfg(all(doctest, feature = "observer"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 #[cfg(feature = "observer")]
 static OBSERVER: std::sync::OnceLock<fn(Event)> = std::sync::OnceLock::new();
 

@@ -147,16 +147,17 @@ Run `brokkr fmt` before committing.
 ## Package file inventory
 
 `brokkr check --script package-files` compares Cargo's release file lists
-with the required notices, licences, fixtures and replay inputs. The workspace
+with the README, notices and licences that each crate has, and a crate's copies of
+`LICENSE-MIT` and `LICENSE-APACHE` with those at the root. The workspace
 check also requires dated copyright notices from copied licence texts to appear
 in each crate's `NOTICE`.
 
-Release tarballs for `straumr-tls` include its `testdata/` tree and
-`tests/limbo-policy.txt`. The checked-in proptest replay inputs live in
-`straumr-http-core/tests/prop_reference.proptest-regressions`,
-`straumr-http-core/tests/prop_roundtrip.proptest-regressions`,
-and `straumr-ws/tests/prop.proptest-regressions`. Keep those files alongside
-their test sources in their respective packages. The WebSocket crate's
-manifest excludes the external Autobahn harness and the generated root-level
-proptest regression directory. The fuzzers live outside every published crate,
-under `devtools/`.
+A package holds what builds and documents the crate. Integration tests, test data
+and tools stay in the repository, by `exclude` in the manifest: they need
+`straumr-test-support`, which is not published, and programs of the host. Unit tests
+are in `src/` and so in the package, where most crates' do not compile. The fuzzers live
+outside every published crate, under `devtools/`.
+
+`brokkr check --script release` makes the packages and builds each from its own
+contents. It takes minutes and is no part of the gate: see
+[Releasing](../reference/releasing.md).

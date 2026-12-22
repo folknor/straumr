@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords = ["timeout", "deadline", "clock"]
+categories = ["date-and-time", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 # `TokioClock`, the time of a Tokio runtime.

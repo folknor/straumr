@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords = ["http", "http2", "client", "tls", "tokio"]
+categories = ["web-programming::http-client", "network-programming"]
+exclude = ["/tests"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 high-level-client = ["dep:async-channel", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:mzstd", "dep:http", "dep:url", "dep:serde", "dep:serde_json", "dep:serde_urlencoded", "dep:base64", "dep:getrandom"]

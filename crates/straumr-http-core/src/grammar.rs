@@ -275,8 +275,7 @@ fn is_host_char(b: u8) -> bool {
 /// `IP-literal`: `IPv6address / IPvFuture`.
 ///
 /// The standard library's IPv6 grammar is the RFC's, zone identifiers
-/// excluded; straumr-server's `tests/upstream_prop_reference.rs` holds it to a matcher written from the
-/// ABNF.
+/// excluded; `tests/prop_reference.rs` holds it to a matcher written from the ABNF.
 fn is_ip_literal(inner: &[u8]) -> bool {
     if let [b'v' | b'V', future @ ..] = inner {
         // "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )

@@ -392,7 +392,7 @@ impl ReqWrite {
 /// The client side of one HTTP/1.1 connection: a sans-IO state machine.
 ///
 /// By default one request is outstanding at a time; with
-/// [`Limits::with_pipeline_depth`], idempotent requests may be pipelined
+/// [`Limits::try_with_pipeline_depth`], idempotent requests may be pipelined
 /// behind it (see [`can_send`](Self::can_send)).
 /// [`send_request`](Self::send_request)
 /// serializes a [`Request`]; [`feed`](Self::feed) and [`poll`](Self::poll)

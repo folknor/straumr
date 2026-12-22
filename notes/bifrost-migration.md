@@ -83,7 +83,8 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
   still `straumr_proxy::Error`, and `tunnel_error` translates them. Its arm for
   `AuthenticationRejected` needs `{ .. }`. The loop over `Step` has two more: `Flush`, answered with
   `flushed()` after the stream was flushed and before anything is read, and `Login`,
-  answered with `log_in()`. `Send` needs no flush of its own any more. Tests that feed a reply by hand need both. `Error::NotReady`
+  answered with `log_in()`. `Send` needs no flush of its own any more. Tests that feed a reply by hand need both, each only when its
+  step comes: out of turn `log_in()` is an error. `Error::NotReady`
   comes from `drive` alone, which bifrost does not use. `AuthenticationRejected` has the
   field `remembered`, always false from a handshake, and `LoginDenied` stands beside it
   for a login provider's own refusal. `Timeout` has fields. `OriginTlsSetup` and
@@ -133,7 +134,8 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
 ## Every TLS setting that changed, and what stands for it
 
 For all projects. There is one policy for each role, which starts from a profile and can only be
-narrowed, and one configuration for each role. The default offer of a client is what it was.
+narrowed, but for its rule on issuers, and one configuration for each role. By default a client now
+offers the hybrid group, P-384, X25519 and P-256 in that order, with shares for the first two.
 
 `Config` is `ClientConfig` or `ServerConfig`, and `ConfigBuilder` likewise:
 
@@ -149,18 +151,18 @@ narrowed, and one configuration for each role. The default offer of a client is 
 | `cipher_suites(&list)` | `policy.cipher_suites(&list)` |
 | `key_exchange_groups(&list)` | `policy.key_exchange_groups(&list)`: a set, in the order of the profile. Also `hybrid_only()` and `no_256_bit_key_exchange()` |
 | P-256 for the key exchange of a server | none: not in its profile |
-| `key_shares(&list)` | `ClientPolicy::first_shares(&list)`, only less than by default. A share for X25519 or P-256 is possible only if neither the hybrid nor P-384 is permitted |
+| `key_shares(&list)` | `ClientPolicy::first_shares(&list)`, only less than by default. A share for X25519 or P-256 is possible only if neither the hybrid nor P-384 is permitted. An empty list, which meant the defaults, now sends none and costs a round trip |
 | `prefer_server_cipher_order(false)` | `ServerPolicy::follow_client_cipher_order()` |
 | `min_rsa_key_bits(n)` | `policy.min_rsa_bits(n)`, from 2048 up. Less is not possible any more |
 | `signature_policy(p)` | none. `policy.no_256_bit_authentication()` and `min_rsa_bits` narrow the profile. `SignaturePolicy` stays for `CertificatePolicy` and X.509 checks of one's own |
-| `issuer_policy(rule)` | `issuers(rule)`, on the policy or on the builder |
+| nothing, or `issuer_policy(rule)` in between | `issuers(rule)`, on the policy or on the builder |
 | `identity(chain, key)`, `try_identity(chain, key)?` | `Identity::new(chain, key)?`, then `identity(id)` for a client, or the second argument of `ServerConfig::builder` |
 | `private_key(chain, signer)`, `try_private_key(chain, signer)?` | `Identity::with_signer(chain, signer)?`, likewise |
 | `replace_identity(id)` | `config.to_builder().identity(id)`, which drops the staples |
 | `Identity { cert_chain, key }`, `check_key_matches_leaf()` | private fields, `chain()` and `is_external()`; `Identity::new` checks |
 | `has_handshake_signer()` | `is_external()` of the `Identity`, which `ServerConfig::identity()` gives. It is true for a manual `SigningKey::External` too, and nothing tells the two apart |
 | `min_version(TLSv1_3)` for an external key | nothing: TLS 1.2 is off by itself |
-| `roots`, `server_name`, `system_trust`, `platform_verifier`, `request_stapled_crl` and `dangerously_accept_invalid_*` | the same, on the builder of a client alone |
+| `roots`, `server_name`, `system_trust`, `platform_verifier` and `dangerously_accept_invalid_*` | the same, on the builder of a client alone |
 | `client_auth`, `stapled_crl`, `stapled_ocsp_response` | the same, on the builder of a server alone |
 | `clock`, `rng`, `crls`, `verification_time`, `alpn`, `record_size_limit`, `require_extended_master_secret`, `key_log`, `certificate_verifier` | the same, on both |
 | `Config::default()` | none: a server needs an identity |
@@ -188,10 +190,10 @@ What else is different:
 
 ## Every public API change since `e1bf72e`
 
-Those marked with * are used by bifrost, by a search for the names. The list was made from
-the ledger of the swarm and compared with the public names in the sources of both states. A
-comparison of names does not see every changed field, signature or trait, so the compiler can
-still find one that is not here. Variants of a new type are not listed one by one.
+Those marked with * are used by bifrost, by a search for the names. The list was held against a
+comparison of what rustdoc says of `e1bf72e` and `3f9adbe` on Linux with every feature: names,
+fields, signatures and implemented traits. What changed later, or only in types of Windows and
+macOS, is not in that. Variants of a new type are not listed one by one.
 
 ### straumr-tls
 
@@ -207,9 +209,10 @@ still find one that is not here. Variants of a new type are not listed one by on
   SignerKey, NoUsableSignatureSchemes, StapledCrl, StaplesTooLarge, StapledOcspEmpty,
   IdentityChainTooLarge, IdentityNotPermitted, Http2NeedsTls13, Alpn}`,
   `OcspCheckError::{Unsuccessful, ResponderId}`, `RngError::HostUnwritten(rng::Unwritten)`.
-- Also gone, with what they were about: `Error::Config`* and its `From<ConfigError>`,
+- Also gone, with what they were about: `Error::IdentityKeyMismatch`, a `ConfigError` now;
+  `HashAlg` and `Secret32`; `Error::Config`* and its `From<ConfigError>`,
   `ConfigError::{UnsupportedVersion, InvertedVersions, MissingIdentity, NoSigningScheme,
-  ExternalSigningRequiresTls13}`.
+  ExternalSigningRequiresTls13}`. `ConfigError` is no longer `Copy`.
 - What two ends have in common: `Error::NothingInCommon(Negotiated)` from a server and
   `Error::OfferRefused(OfferRefused)` from a client, where they were `HandshakeFailure` and
   `AlertReceived`; `RetryRequest`; `Error::peer_alert()` for either kind of alert.
@@ -239,7 +242,8 @@ still find one that is not here. Variants of a new type are not listed one by on
   `HashId::registry_id` are gone; key update counts are `u64`. `RngError` is
   `#[non_exhaustive]`.
 - `Skipped::reason` is a `SkipReason`. Reading and building a CRL fails with a `CrlError`
-  in place of `x509::Error`.
+  in place of `x509::Error`: `CertificateRevocationList::{from_der, from_pem, entries}`,
+  `CrlBuilder::sign`, `PreparedCrl::finish`, and `StoreError::Crl` holds one.
 - `RootCertStore::configured()` is `NotFound` with no root feature on.
 
 ### straumr-http-core
@@ -275,7 +279,9 @@ still find one that is not here. Variants of a new type are not listed one by on
 - Connectors: `Transport` gains `tls_peer` and `origin_handshake`; `Target::origin_session` and
   `OriginSession::open` in place of `Target::origin`; `ForwardProxy::response` takes a
   `Dispatch`*; `Resolve` yields `DialError`.
-- Dialling: `socket::DialError::{Silent, lookup, io}`; `DialError::source()` is the
+- `SocksReply` is `V4(Socks4Reply)` or `V5(Socks5Reply)`, and its former variants are in those
+  two, `RequestRejected` as `Socks4Reply::Rejected`. It has `version()` and `code()`.
+- Dialling: `socket::Wait::Peer { all_tried }`; `socket::DialError::{Silent, lookup, io}`; `DialError::source()` is the
   `io::Error`, where there is one.
 - TLS: `TlsPolicy::client` returns a `TlsSession` with `open` and `into_connection`; `TlsPeer`; `TlsPolicy::handshake` and
   `tls::certificate_rejection` are gone; `UnofferedProtocol`; `TlsPolicy::{with_issuer_policy, with_client_policy}`; `PolicyBesideFactory`.
@@ -285,22 +291,28 @@ still find one that is not here. Variants of a new type are not listed one by on
 ### straumr-proxy
 
 - `ConnectError`, `FailedRoute`, `RouteTaken`, `ProxyAddress`, `Proxy::address`, and
-  `{route, earlier}` on `Tunnel` and `BlockingTunnel`. `connect` and `check` give a
+  `{route, earlier}` on `Tunnel` and `BlockingTunnel`. `connect`, `connect_blocking`, `connect_tokio` and `check` give a
   `ConnectError`, `on_failure` hears one, and it is the source of the errors of
   `HttpConnector`*.
 - `Error`*: `Dial { target, step, source }` in place of `OriginDial`, `ProxyDial`,
   `ProxyNoRoute` and `LocalSocket`; `Timeout { step, limit, shared_out }`;
   `AuthenticationRejected { remembered }`*; `Socks(SocksReply)`; new `OriginTlsSetup`,
-  `LoginProvider`, `LoginDenied`, `NotReady`, and `tls()`; `NoWindowsIdentity` is gone. With them
+  `LoginProvider`, `LoginDenied`, `NotReady`, and `tls()`;
+  `SettingsProgram { program }` holds a `SettingsHelper`;
+  `UnsupportedFeature::NoWindowsIdentity` is gone. With them
   `DialTarget`, `DialStep`, `ConnectStep`, `TimeLimit`, `SettingsHelper`.
 - `Step::{Flush, Login}`*, with `Handshake::{flushed, log_in}`.
-- Providers: `LoginError`; `LoginProvider::uses_credentials` and `Exchange::proof` are required;
+- Providers: `LoginProvider::start` and `Exchange::step` fail with a `LoginError`; `LoginProvider::uses_credentials` and `Exchange::proof` are required;
   `Proof`; on Windows `SspiFailure` and `SspiOperation`.
 - PAC and settings: `NativePacFailure::{CfNetwork, CfNetworkWait}`, `NativeErrorDomain`,
-  `PacFailureCause::Discovery(WpadFailure)`, `SettingsProgramFailure::Exit`.
+  `PacFailureCause::Discovery(WpadFailure)`, `SettingsProgramFailure::Exit`,
+  `ScriptFailure::{Engine, Limit, WorkerStart}`, `Invariant::LoginPlan`.
 - `LoginScheme` is non-exhaustive.
 - `HttpConnector::refusals_as_responses`.
-- The readers of settings take a `Cutoff`.
+- `ResolverBuilder::settings_reader` and `SystemSettings::read` have a `&Cutoff` where they had a
+  `Duration`.
+- `Clock`, `Cutoff`, `Sleep`, `SystemClock`, `DialError`, `TlsPeer` and the three SOCKS replies
+  can be had from here as well.
 
 ### straumr-ws
 
@@ -335,8 +347,10 @@ still find one that is not here. Variants of a new type are not listed one by on
   `request_failure` and `web::RequestFailure` are gone. `App::{route, layer, sync_route}` take
   `Into<Reply>`. A `Reply` can be made from a `BodyError`, and from a `Result` of whatever a
   reply can be made from.
-- `runtime::Server::with_events`. `serve_connection` and `App::exchange` return a
-  `ConnectionError`.
+- `runtime::Server::with_events`, `AdmissionStats::dropped_events`. All three
+  `serve_connection`, of `blocking`, `web` and `web::runtime`, take an `EventSink` as well, before
+  the handler or as the last argument, and return a `ConnectionError`, as `App::exchange` does.
+- `forwarded::WalkError` is an `Error`, `Copy` and non-exhaustive.
 - `tls::{IdentityError, IdentityField}`; `Acceptor::private`; `Acceptor::with_config` takes a
   `ServerConfig`; `From<tls::Identity>` for the identity of straumr-tls;
   `tls::Info::handshake` in place of `version` and `cipher_suite`. Clients with only P-256 key exchange are refused.
@@ -349,12 +363,14 @@ still find one that is not here. Variants of a new type are not listed one by on
   `Status.message` that is a `ForeignText`. New types: `InvalidConfig`, `Setting`,
   `SettingFault`, `RequiredBy`, `Mutation`, `Outcome`, `DroppedChange`, `DroppedChanges`,
   `Violation`, `LocalOp`, `IoCause`, `ForeignText`.
-- `take_dropped_changes`; `close` can fail with `Unsettled`; Tokio's `close_file` returns a
-  future; `tokio::local_file_at_rest(path)`; `UploadCheckpoint::resume(path, offset, created)`
-  and private fields.
+- `Spawn` no longer has the program, and `WorkerSpawn` holds an `IoCause`.
+- `take_dropped_changes`; `close` can fail with `Unsettled`; Tokio's `close_file` closes the
+  file even if its future is never polled; `tokio::local_file_at_rest(path)`; `UploadCheckpoint::resume(path, offset, created)`
+  and private fields, read with `path()`, `offset()` and `created()`.
 - `Failure::message` is a `ForeignText`, and `PipeFailure` has `source: IoCause` in place of
-  `kind` and `os_code`. `Op`, `PipeOp`, `Timeout`, `Change`, `Limit`, `Capability`, `Failure`,
+  `kind` and `os_code`. Neither can be compared any more, nor `PipeFailure` copied. `Op`, `PipeOp`, `Timeout`, `Change`, `Limit`, `Capability`, `Failure`,
   `PipeFailure` and `InterruptedUpload` are non-exhaustive. `SessionOptions` has no
   `PartialEq` and `Eq`.
 - `SessionOptions::clock` is an `Option<Arc<dyn Clock>>`, and `set_deadline` takes a
-  `Duration`.
+  `Duration` where it had an `Option<Instant>`. `Clock` and `Sleep` can be had from here, and
+  `tokio::TokioClock`. New `Capability::OpenFileTimes`.
