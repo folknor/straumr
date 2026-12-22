@@ -255,7 +255,7 @@ fn pki_ticket_revalidates_original_chain() {
         .unwrap()
         .sign(&signer)
         .unwrap();
-        Arc::make_mut(&mut stapled.1).ocsp = Some(staple.to_der().to_vec());
+        Arc::make_mut(&mut stapled.1).ocsp = alloc::vec![Some(staple.to_der().to_vec())];
         let mut checked = cfg.clone();
         checked.edit(|c| c.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
         assert!(stapled.valid(

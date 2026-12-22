@@ -48,7 +48,7 @@
 //!
 //! CertID ::= SEQUENCE {
 //!     hashAlgorithm   AlgorithmIdentifier,              -- usually SHA-1
-//!     issuerNameHash  OCTET STRING,                     -- hash of issuer subject DN
+//!     issuerNameHash  OCTET STRING,                     -- hash of the cert's issuer DN
 //!     issuerKeyHash   OCTET STRING,                     -- hash of issuer SPKI bits
 //!     serialNumber    CertificateSerialNumber }         -- INTEGER
 //!
@@ -150,7 +150,7 @@ pub enum OcspCertStatus {
 pub struct OcspSingleResponse {
     /// OID arcs of the `CertID.hashAlgorithm` (typically `id-sha1`).
     pub hash_alg_oid: Vec<u64>,
-    /// Hash of the issuer's `subject` **`Name` TLV** - tag and length octets
+    /// Hash of the certificate's `issuer` **`Name` TLV** - tag and length octets
     /// included (RFC 6960 §4.1.1).
     ///
     /// The hash input is the complete DER `Name` element, which is what
@@ -616,8 +616,14 @@ impl OcspResponse {
         Ok(None)
     }
 
-    /// Match the row, freshness window and request binding after
-    /// authentication of the response signer.
+    /// The status of a certificate once the response's signer is authenticated:
+    /// the rows about it, their freshness and the request binding.
+    /// `issuer_name_der` is the name the certificate gives its issuer, which is
+    /// what a `CertID` hashes (RFC 6960 §4.1.1).
+    ///
+    /// Several rows can be about one certificate, under different hashes for
+    /// instance, and all of them count, in whatever order: a current revocation
+    /// wins, then a row that is not current, then an unknown status.
     pub(crate) fn checked_status(
         &self,
         serial: &SerialNumber,
@@ -625,42 +631,26 @@ impl OcspResponse {
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
     ) -> Result<OcspCertStatus, OcspCheckError> {
-        let issuer_key_bits = spki_key_bits(issuer_spki_der)?;
-        // Locate the SingleResponse for this leaf.
-        let single = self
-            .find_response_for_issuer_info(serial, issuer_name_der, issuer_key_bits)?
-            .ok_or(OcspCheckError::NoMatchingResponse)?;
-
-        // RFC 6960 §3.2 requires a stated nextUpdate to be later than now.
-        // The caller's max_age supplies an inclusive ceiling only when the
-        // response omits nextUpdate. Dates are validated during decoding.
-        // Reject pre-epoch dates here since the age policy uses unsigned seconds.
-        {
-            let now = opts
-                .now
-                .to_unix_checked()
-                .ok_or(OcspCheckError::InvalidTime)?;
-            let start = single
-                .this_update
-                .to_unix_checked()
-                .ok_or(OcspCheckError::InvalidTime)?;
-            let end = match (&single.next_update, opts.max_age) {
-                (Some(next), _) => {
-                    Bound::Excluded(next.to_unix_checked().ok_or(OcspCheckError::InvalidTime)?)
-                }
-                (None, Some(max_age)) => Bound::Included(start.saturating_add(max_age)),
-                (None, None) => Bound::Unbounded,
-            };
-            if !(Window { start, end }).contains(&now) {
-                return Err(if now < start {
-                    OcspCheckError::FutureThisUpdate
-                } else if single.next_update.is_some() {
-                    OcspCheckError::Stale
-                } else {
-                    OcspCheckError::MaxAgeExceeded
-                });
+        fn weight(status: &Result<OcspCertStatus, OcspCheckError>) -> u8 {
+            match status {
+                Ok(OcspCertStatus::Good) => 0,
+                Ok(OcspCertStatus::Unknown) => 1,
+                Err(_) => 2,
+                Ok(OcspCertStatus::Revoked { .. }) => 3,
             }
         }
+        let status = self
+            .matching_responses(serial, issuer_name_der, spki_key_bits(issuer_spki_der)?)?
+            .into_iter()
+            .map(|row| check_current(&row, opts).map(|()| row.status))
+            .reduce(|kept, next| {
+                if weight(&next) > weight(&kept) {
+                    next
+                } else {
+                    kept
+                }
+            })
+            .ok_or(OcspCheckError::NoMatchingResponse)??;
 
         // Optional nonce binding (RFC 6960 §4.4.1). When the caller set a
         //    nonce via `OcspCheckOptions::with_nonce`, the response MUST echo
@@ -675,10 +665,12 @@ impl OcspResponse {
             }
         }
 
-        Ok(single.status)
+        Ok(status)
     }
 
-    /// Finds the `SingleResponse` that names `leaf` under `issuer`. Compares
+    /// Finds the first `SingleResponse` that names `leaf` under `issuer`. A
+    /// response can hold others: a check of the certificate counts them all.
+    /// Compares
     /// `(issuerNameHash, issuerKeyHash, serial)` after recomputing the hashes
     /// under the responder's chosen algorithm - this lets a single OCSP
     /// response be matched regardless of whether the responder used SHA-1
@@ -689,40 +681,70 @@ impl OcspResponse {
         issuer: &Certificate,
     ) -> Result<Option<OcspSingleResponse>, Error> {
         // RFC 6960 §4.1.1: issuerNameHash is the hash of the *full* DER `Name`
-        // TLV (tag + length + content), exactly as conformant responders
-        // (OpenSSL, Let's Encrypt) compute it. `subject_der()` returns that
-        // complete `Name` TLV.
-        self.find_response_for_issuer_info(
-            &leaf.serial_number()?,
-            issuer.subject_der()?,
-            issuer.subject_public_key_bits()?,
-        )
+        // TLV (tag + length + content) of the certificate's issuer field,
+        // exactly as conformant responders (OpenSSL, Let's Encrypt) compute it.
+        Ok(self
+            .matching_responses(
+                &leaf.serial_number()?,
+                leaf.issuer_der()?,
+                issuer.subject_public_key_bits()?,
+            )?
+            .into_iter()
+            .next())
     }
 
-    /// [`find_response_for`](Self::find_response_for) with the issuer given
-    /// as its subject `Name` TLV and raw `subjectPublicKey` BIT STRING content
-    /// (the two inputs of an RFC 6960 §4.1.1 `CertID`) instead of a full
-    /// certificate.
-    fn find_response_for_issuer_info(
+    /// Every `SingleResponse` about the certificate with this serial number,
+    /// issuer `Name` TLV and issuer `subjectPublicKey` BIT STRING content, the
+    /// inputs of an RFC 6960 §4.1.1 `CertID`.
+    fn matching_responses(
         &self,
         serial: &SerialNumber,
         issuer_name_tlv: &[u8],
         issuer_key_bits: &[u8],
-    ) -> Result<Option<OcspSingleResponse>, Error> {
-        for r in self.responses()? {
-            let Some((nh, kh)) = hash_pair(&r.hash_alg_oid, issuer_name_tlv, issuer_key_bits)
-            else {
-                continue;
-            };
-            if r.issuer_name_hash != nh || r.issuer_key_hash != kh {
-                continue;
-            }
-            if &r.serial != serial {
-                continue;
-            }
-            return Ok(Some(r));
-        }
-        Ok(None)
+    ) -> Result<Vec<OcspSingleResponse>, Error> {
+        // Rows mostly share an algorithm, so each pair is hashed once.
+        let mut hashed = alloc::collections::BTreeMap::new();
+        let mut rows = self.responses()?;
+        rows.retain(|row| {
+            row.serial == *serial
+                && hashed
+                    .entry(row.hash_alg_oid.clone())
+                    .or_insert_with_key(|alg| hash_pair(alg, issuer_name_tlv, issuer_key_bits))
+                    .as_ref()
+                    .is_some_and(|(name, key)| {
+                        row.issuer_name_hash == *name && row.issuer_key_hash == *key
+                    })
+        });
+        Ok(rows)
+    }
+}
+
+/// Whether a row speaks about the time of the check.
+///
+/// RFC 6960 §3.2 requires a stated nextUpdate to be later than now. The
+/// caller's max_age supplies an inclusive ceiling only when the response omits
+/// nextUpdate. Dates are validated during decoding. Pre-epoch dates are refused
+/// here since the age policy uses unsigned seconds.
+fn check_current(
+    row: &OcspSingleResponse,
+    opts: &OcspCheckOptions<'_>,
+) -> Result<(), OcspCheckError> {
+    let seconds = |time: &Time| time.to_unix_checked().ok_or(OcspCheckError::InvalidTime);
+    let now = seconds(opts.now)?;
+    let start = seconds(&row.this_update)?;
+    let end = match (&row.next_update, opts.max_age) {
+        (Some(next), _) => Bound::Excluded(seconds(next)?),
+        (None, Some(max_age)) => Bound::Included(start.saturating_add(max_age)),
+        (None, None) => Bound::Unbounded,
+    };
+    if (Window { start, end }).contains(&now) {
+        Ok(())
+    } else if now < start {
+        Err(OcspCheckError::FutureThisUpdate)
+    } else if row.next_update.is_some() {
+        Err(OcspCheckError::Stale)
+    } else {
+        Err(OcspCheckError::MaxAgeExceeded)
     }
 }
 
@@ -921,8 +943,8 @@ fn ocsp_hash_algid(arcs: &[u64]) -> Vec<u8> {
 /// out-of-band by the CA and emit DER blobs we just relay.
 #[derive(Clone, Debug)]
 pub struct OcspResponseBuilder {
-    /// The full DER `Name` TLV of the issuer subject (RFC 6960 §4.1.1 hashes
-    /// the complete TLV, not just the SEQUENCE body).
+    /// The full DER `Name` TLV of the leaf's issuer field (RFC 6960 §4.1.1
+    /// hashes the complete TLV, not just the SEQUENCE body).
     issuer_name_tlv: Vec<u8>,
     issuer_key_bits: Vec<u8>,
     serial: SerialNumber,
@@ -931,6 +953,8 @@ pub struct OcspResponseBuilder {
     next_update: Option<Time>,
     produced_at: Option<Time>,
     hash_alg_oid: &'static [u64],
+    /// The issuer's own `Name` TLV, for a responder named by it.
+    responder_name_tlv: Vec<u8>,
     responder_id_by_key: bool,
     delegated_responder_cert: Option<Vec<u8>>,
     nonce: Option<Vec<u8>>,
@@ -978,7 +1002,7 @@ impl OcspResponseBuilder {
         status: OcspCertStatus,
     ) -> Result<Self, Error> {
         Ok(OcspResponseBuilder {
-            issuer_name_tlv: issuer.subject_der()?.to_vec(),
+            issuer_name_tlv: leaf.issuer_der()?.to_vec(),
             issuer_key_bits: issuer.subject_public_key_bits()?.to_vec(),
             serial: leaf.serial_number()?,
             status,
@@ -986,6 +1010,7 @@ impl OcspResponseBuilder {
             next_update,
             produced_at: None,
             hash_alg_oid: oid::ID_SHA1,
+            responder_name_tlv: issuer.subject_der()?.to_vec(),
             responder_id_by_key: true,
             delegated_responder_cert: None,
             nonce: None,
@@ -1128,7 +1153,7 @@ impl OcspResponseBuilder {
         } else {
             // byName [1] EXPLICIT Name - the stored value is already the full
             // Name TLV.
-            encode_context(1, &self.issuer_name_tlv)
+            encode_context(1, &self.responder_name_tlv)
         };
 
         // ResponseData (omit version, accept the default v1).
@@ -1249,8 +1274,8 @@ pub struct OcspRequest {
 /// nonce (if any), then call [`build`](Self::build).
 #[derive(Clone, Debug)]
 pub struct OcspRequestBuilder {
-    /// The full DER `Name` TLV of the issuer subject (RFC 6960 §4.1.1 hashes
-    /// the complete TLV, not just the SEQUENCE body).
+    /// The full DER `Name` TLV of the leaf's issuer field (RFC 6960 §4.1.1
+    /// hashes the complete TLV, not just the SEQUENCE body).
     issuer_name_tlv: Vec<u8>,
     issuer_key_bits: Vec<u8>,
     serial: SerialNumber,
@@ -1264,7 +1289,7 @@ impl OcspRequestBuilder {
     /// SHA-256 too but SHA-1 maximises interop).
     pub fn new(leaf: &Certificate, issuer: &Certificate) -> Result<Self, Error> {
         Ok(OcspRequestBuilder {
-            issuer_name_tlv: issuer.subject_der()?.to_vec(),
+            issuer_name_tlv: leaf.issuer_der()?.to_vec(),
             issuer_key_bits: issuer.subject_public_key_bits()?.to_vec(),
             serial: leaf.serial_number()?,
             hash_alg_oid: oid::ID_SHA1,
@@ -2100,6 +2125,132 @@ mod tests {
         // The lookup uses the leaf's own serial - round-trips by construction.
         let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
         assert_eq!(single.status, OcspCertStatus::Good);
+    }
+
+    /// A `CertID` holds the name the certificate gives its issuer. The issuer's
+    /// certificate can write its own name differently, and a responder named by
+    /// it is named as it calls itself.
+    #[test]
+    fn the_certificate_says_what_its_issuer_is_called() {
+        let (issuer, leaf, key) = issuer_and_leaf();
+        let signer = CertSigner::Rsa(&key);
+        let renamed = DistinguishedName::common_name("OCSP TEST ROOT");
+        let renamed =
+            Certificate::self_signed_general(&signer, &renamed, &validity(), 1, true, &[]).unwrap();
+        let from = Time::utc(2026, 1, 1, 0, 0, 0);
+        for by in [&issuer, &renamed] {
+            let response = OcspResponseBuilder::good(&leaf, by, from.clone(), None)
+                .unwrap()
+                .responder_id_by_name();
+            let tbs = response.build_tbs_response_data().unwrap();
+            let own = encode_context(1, by.subject_der().unwrap());
+            assert!(tbs.windows(own.len()).any(|bytes| bytes == own));
+            let response = response.sign(&signer).unwrap();
+            for issuer in [&issuer, &renamed] {
+                assert_eq!(
+                    response.check_for_cert(&leaf, issuer, &from),
+                    Ok(OcspCertStatus::Good)
+                );
+            }
+        }
+        let hash = |issuer| {
+            let request = OcspRequestBuilder::new(&leaf, issuer).unwrap();
+            request.build().unwrap().to_der().to_vec()
+        };
+        assert_eq!(hash(&issuer), hash(&renamed));
+    }
+
+    /// Every row about the certificate counts, not the first: a revocation
+    /// wins wherever it stands and whatever hash names it, a row that is not
+    /// current spoils a good one, and the nonce binds whatever the rows say.
+    #[test]
+    fn every_matching_row_counts() {
+        let (issuer, leaf, key) = issuer_and_leaf();
+        let from = Time::utc(2026, 1, 1, 0, 0, 0);
+        let until = Some(Time::utc(2026, 6, 1, 0, 0, 0));
+        let old = Some(Time::utc(2026, 2, 1, 0, 0, 0));
+        let now = Time::utc(2026, 3, 1, 0, 0, 0);
+        let good = |until| OcspResponseBuilder::good(&leaf, &issuer, from.clone(), until).unwrap();
+        let revoked = |until| {
+            OcspResponseBuilder::revoked(&leaf, &issuer, from.clone(), until, from.clone(), None)
+                .unwrap()
+        };
+        let row = |builder: OcspResponseBuilder| {
+            let tbs = builder.build_tbs_response_data().unwrap();
+            let mut data = Reader::new(&tbs);
+            let mut data = data.read_sequence().unwrap();
+            data.read_any().unwrap();
+            data.read_any().unwrap();
+            data.read_sequence()
+                .unwrap()
+                .read_element()
+                .unwrap()
+                .to_vec()
+        };
+        let respond = |rows: &[Vec<u8>]| {
+            let mut data = encode_context(2, &encode_octet_string(&[7; 20]));
+            data.extend_from_slice(&from.to_generalized_time().unwrap());
+            data.extend_from_slice(&encode_sequence(&rows.concat()));
+            let tbs = encode_sequence(&data);
+            let signer = CertSigner::Rsa(&key);
+            let signature = signer.sign(&tbs).unwrap();
+            PreparedOcsp {
+                tbs,
+                algid: signer.algorithm_identifier(),
+                certs: None,
+            }
+            .finish(&signature)
+        };
+        let fine = row(good(until.clone()));
+        let bad = row(revoked(until.clone()).hash_algorithm(oid::ID_SHA256));
+        let stale = row(good(old.clone()));
+        let was_bad = row(revoked(old));
+        let other = row(OcspResponseBuilder::revoked(
+            &issuer,
+            &issuer,
+            from.clone(),
+            until.clone(),
+            from.clone(),
+            None,
+        )
+        .unwrap());
+        let mut unknown = good(until);
+        unknown.status = OcspCertStatus::Unknown;
+        let unknown = row(unknown);
+        let taken_back = OcspCertStatus::Revoked {
+            revocation_time: from.clone(),
+            reason: None,
+        };
+        let policy = SignaturePolicy::modern();
+        for (rows, expected) in [
+            (vec![&fine, &fine], Ok(OcspCertStatus::Good)),
+            (vec![&fine, &other], Ok(OcspCertStatus::Good)),
+            (vec![&fine, &unknown], Ok(OcspCertStatus::Unknown)),
+            (vec![&unknown, &stale], Err(OcspCheckError::Stale)),
+            (vec![&unknown, &bad], Ok(taken_back.clone())),
+            (vec![&fine, &bad], Ok(taken_back.clone())),
+            (vec![&stale, &bad], Ok(taken_back)),
+            (vec![&fine, &stale], Err(OcspCheckError::Stale)),
+            (vec![&fine, &was_bad], Err(OcspCheckError::Stale)),
+            (vec![&other], Err(OcspCheckError::NoMatchingResponse)),
+        ] {
+            for reversed in [false, true] {
+                let mut rows: Vec<Vec<u8>> = rows.iter().map(|&row| row.clone()).collect();
+                if reversed {
+                    rows.reverse();
+                }
+                let response = respond(&rows);
+                let status = response.check_for_cert(&leaf, &issuer, &now);
+                assert_eq!(status, expected);
+                let bound = OcspCheckOptions::new(&policy, &now).with_nonce(b"asked");
+                let bound = response.check_for_cert_with_options(&leaf, &issuer, &bound);
+                let expected = expected
+                    .clone()
+                    .err()
+                    .unwrap_or(OcspCheckError::NonceMissing);
+                assert_eq!(bound.err(), Some(expected));
+            }
+        }
     }
 
     /// `id-pkix-ocsp-archive-cutoff` (RFC 6960 §4.4.4) - one of the

@@ -530,25 +530,44 @@ pub(crate) fn parse_cert_type_list(body: &[u8]) -> Result<&[u8], Error> {
     Ok(list)
 }
 
-/// The peer's first usable preference, and whether to echo the selection.
-/// Silence means X.509. For an unused client identity there is no implicit
-/// credential to check, but an explicit offer must still have an overlap.
+/// The peer's first usable preference for a certificate of ours or its own, and
+/// whether to echo the selection. Silence means X.509. Having no type in common
+/// is an error only if the certificate `is_sent`: a PSK handshake and a
+/// resumption have none. A malformed offer always is.
 pub(crate) fn select_cert_type(
     body: Option<&[u8]>,
     prefs: &super::CertTypePreference,
     raw_available: bool,
-    identity_used: bool,
+    is_sent: bool,
 ) -> Result<(super::CertType, bool), Error> {
     match body {
-        Some(body) => prefs
-            .select(parse_cert_type_list(body)?, raw_available)
-            .map(|ty| (ty, true))
-            .ok_or(Error::HandshakeFailure),
-        None if !identity_used || prefs.as_slice().contains(&super::CertType::X509) => {
+        Some(body) => match prefs.select(parse_cert_type_list(body)?, raw_available) {
+            Some(ty) => Ok((ty, true)),
+            None if is_sent => Err(Error::HandshakeFailure),
+            None => Ok((super::CertType::X509, false)),
+        },
+        None if !is_sent || prefs.as_slice().contains(&super::CertType::X509) => {
             Ok((super::CertType::X509, false))
         }
         None => Err(Error::HandshakeFailure),
     }
+}
+
+/// [`select_cert_type`] for the client's certificate. RFC 7250 §4.2 has a
+/// server that does not send a `CertificateRequest` leave the answer out, a
+/// type in common or not.
+pub(crate) fn select_client_cert_type(
+    body: Option<&[u8]>,
+    prefs: &super::CertTypePreference,
+    raw_available: bool,
+    is_requested: bool,
+) -> Result<(super::CertType, bool), Error> {
+    let selected = select_cert_type(body, prefs, raw_available, is_requested)?;
+    Ok(if is_requested {
+        selected
+    } else {
+        (super::CertType::X509, false)
+    })
 }
 
 /// Builds a `client_certificate_type` / `server_certificate_type` extension

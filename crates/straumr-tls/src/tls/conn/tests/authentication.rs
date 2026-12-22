@@ -248,7 +248,7 @@ fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
 
 /// Server staples a `good` OCSP response for the leaf's serial → handshake
 /// completes and the client surfaces the response via
-/// [`ClientConnection::peer_ocsp_response`].
+/// [`ClientConnection::peer_ocsp_responses`].
 #[test]
 fn stapled_ocsp_good() {
     use crate::x509::OcspResponseBuilder;
@@ -286,7 +286,7 @@ fn stapled_ocsp_good() {
     assert!(!client.is_handshaking(), "client did not finish");
     assert!(!server.is_handshaking(), "server did not finish");
     assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
-    assert_eq!(client.peer_ocsp_response().map(<[u8]>::to_vec), Some(der));
+    assert_eq!(client.peer_ocsp_responses()[0], Some(der));
 }
 
 /// Server staples a `revoked` OCSP response → client rejects with
@@ -404,7 +404,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
 }
 
 /// TLS 1.2: server staples a `good` OCSP response - handshake completes
-/// and the client surfaces the response via `peer_ocsp_response`.
+/// and the client surfaces the response via `peer_ocsp_responses`.
 #[test]
 fn tls12_stapled_ocsp_good() {
     use crate::x509::OcspResponseBuilder;
@@ -442,7 +442,7 @@ fn tls12_stapled_ocsp_good() {
     assert!(!server.is_handshaking(), "server did not finish");
     // The verifier ran after CertificateStatus, so it saw the staple.
     assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
-    assert_eq!(client.peer_ocsp_response().map(<[u8]>::to_vec), Some(der));
+    assert_eq!(client.peer_ocsp_responses()[0], Some(der));
 }
 
 /// TLS 1.2: server staples a `revoked` OCSP response → client rejects

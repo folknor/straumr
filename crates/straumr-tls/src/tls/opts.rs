@@ -87,6 +87,8 @@ impl EngineCommon {
             max_version: _,
             server_name: _,
             stapled_crl: _,
+            #[cfg(test)]
+                chain_ocsp_responses: _,
             max_early_data_size: _,
             replay_window: _,
             key_shares: _,

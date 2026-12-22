@@ -318,6 +318,10 @@ pub struct Config {
     /// Honoured only when the client advertised `status_request` in its
     /// `ClientHello`.
     pub(crate) stapled_ocsp_response: Option<Vec<u8>>,
+    /// What a TLS 1.3 server staples on each certificate of its chain besides
+    /// that, for tests of clients: this server staples on the leaf alone.
+    #[cfg(test)]
+    pub(crate) chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     /// TLS 1.2 / TLS 1.3 session-ticket key. `None` = no tickets
     /// issued.
     /// Wiped when the `Config` is dropped (see [`Secret32`]).
@@ -705,13 +709,17 @@ impl<'a> PeerCertificates<'a> {
         self.peer_is_server
     }
 
-    /// The DER `OCSPResponse` the server stapled for its leaf (RFC 6066 §8),
-    /// unchecked when [`verification`](Self::verification()) is `Unchecked`.
-    /// `None` when there is none and on the server role. In TLS 1.3 a server
-    /// may also staple one on another certificate of the chain. Nothing judges
-    /// that one, and it does not show here.
-    pub fn ocsp_response(&self) -> Option<&'a [u8]> {
-        self.stapled.ocsp
+    /// The DER `OCSPResponse` the server stapled (RFC 6066 §8) on the
+    /// certificate at `index` of [`chain`](Self::chain()). Index 0 is the leaf.
+    /// Only a TLS 1.3 server can staple on the others too. `None` when there is
+    /// none and on the server role.
+    ///
+    /// Unchecked when [`verification`](Self::verification()) is `Unchecked`.
+    /// The built-in verification accepts a response only if it vouches for its
+    /// certificate, but does not judge one on a certificate that the path to a
+    /// trust anchor did not need.
+    pub fn ocsp_response(&self, index: usize) -> Option<&'a [u8]> {
+        self.stapled.ocsp(index)
     }
 
     /// The DER CRL the server stapled at this client's
@@ -741,8 +749,8 @@ impl<'a> PeerCertificates<'a> {
 
     /// Checks a server against `policy` with the built-in checks, as if the
     /// handshake had been configured with it: path, validity and usage, the
-    /// service name, and what the server stapled on its leaf (the OCSP response
-    /// and the CRL), all at [`verification_time`](Self::verification_time()).
+    /// service name, and what the server stapled (the OCSP responses on the
+    /// certificates of the path and the CRL), all at [`verification_time`](Self::verification_time()).
     ///
     /// A stapled CRL counts beside those of `policy`. One that cannot be read
     /// fails a check that nothing else fails, with
@@ -864,6 +872,8 @@ impl Default for Config {
             stapled_crl: None,
             request_stapled_crl: false,
             stapled_ocsp_response: None,
+            #[cfg(test)]
+            chain_ocsp_responses: Vec::new(),
             ticket_key: None,
             ticket_lifetime: TicketLifetime::default(),
             max_early_data_size: None,

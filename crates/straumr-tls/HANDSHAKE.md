@@ -47,7 +47,12 @@ and `Connection::peer_signature_scheme` use
 `signature_registry::SignatureScheme`.
 
 Both certificate directions take a `tls::CertTypePreference`. Empty input
-defaults to X.509. The server follows client order among usable types.
+defaults to X.509. The server follows client order among usable types. It
+names a type for the client's certificate only if it requests one. Having none in
+common with the client is fatal for the client's direction only with such a
+request, and for the server's own certificate only in a full handshake: a PSK
+handshake or a resumption has no certificates. A client accepts an answer about its
+own certificate that no request follows, since some servers send one.
 `negotiated_server_cert_type()` and `negotiated_client_cert_type()` report
 the selected format for each role, defaulting to X.509. Check
 `peer_certificates()` separately for the credentials presented, once the
@@ -85,7 +90,7 @@ v2 on both processes. Drain v1 connections before a rolling upgrade.
 * Ticket age uses the live clock even with an explicit certificate validation
   time. Original authentication expires after one day for TLS 1.2 and seven
   days for TLS 1.3 at the latest. Renewal preserves that time and the
-  original chain, OCSP staple and stapled CRL. The client rechecks the evidence before
+  original chain, OCSP staples and stapled CRL. The client rechecks the evidence before
   offering a verified session. Client credentials disable client tickets.
   A server requesting client authentication disables its ticket key.
 
@@ -105,10 +110,12 @@ examples and the code responsible for each rule.
 | [ECC groups, signing keys and point formats](https://www.rfc-editor.org/rfc/rfc8422.html#section-5) | Both TLS 1.2 roles, `crypto/kex.rs` and `crypto/sign.rs` | `tls12_optional_ec_extensions_and_explicit_versions`, `tls12_group_policy_covers_exchange_and_signing_curve`, `shares_are_an_ordered_subset_of_supported_groups` |
 | One judgement of a server's chain, staples and verifier, at one clock reading, before anything relies on them | `conn/peer.rs`, both client engines, `connection/mod.rs` | `tls12_chain_staple_and_verifier_share_one_reading`, `tls12_server_is_judged_with_its_key_exchange`, `what_a_peer_presented_is_reported_only_after_completion` |
 | A verifier's own policy judges at that same reading, on the same evidence | `config.rs`, `pki/verify.rs`, `conn/peer.rs` | `a_verifier_with_a_policy_judges_as_the_handshake_does`, `a_verifier_with_a_policy_judges_clients_too`, `an_unreadable_stapled_crl_is_refused` |
-| Resumption and issuer continuity | `connection/resumption.rs`, `conn/peer.rs`, `conn/resume/`, both client engines and `pki/ocsp.rs` | `pki_ticket_revalidates_original_chain`, `a_stapled_crl_is_judged_again_before_a_session_is_offered`, `client12_session_scoping`, `tls12_ticket_expiry_uses_live_time_with_pinned_cert_time`, `stapled_ocsp_good` |
+| [OCSP responses on any certificate](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.2.1), judged on the path that is accepted | `pki/search.rs`, `pki/revocation.rs`, `conn/client.rs` | `a_staple_on_an_issuer_is_judged_like_one_on_the_leaf`, `a_refused_staple_leaves_another_path`, `openssl_staples_for_the_whole_chain` |
+| [Certificate types](https://www.rfc-editor.org/rfc/rfc7250.html#section-4.2) are settled for certificates that are sent | `codec/extension.rs`, all four engines | `a_certificate_type_matters_only_for_a_certificate_that_is_sent`, `a_client_certificate_type_nobody_asked_for_is_harmless` |
+| Resumption and issuer continuity | `connection/resumption.rs`, `conn/peer.rs`, `conn/resume/`, both client engines and `pki/revocation.rs` | `pki_ticket_revalidates_original_chain`, `staples_on_issuers_are_judged_again_on_resumption`, `a_stapled_crl_is_judged_again_before_a_session_is_offered`, `client12_session_scoping`, `tls12_ticket_expiry_uses_live_time_with_pinned_cert_time`, `stapled_ocsp_good` |
 
 Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that
-supports X25519MLKEM768 and the EMS switch. The local peers exchange data
+supports X25519MLKEM768, the EMS switch and `s_server -status_all` (3.6). The local peers exchange data
 in both directions. The suite tests cross compatible group and signing
 choices, check client certificates and resumption per suite, and force a
 retry on each TLS 1.3 suite. The TLS 1.2 PKCS#1 SHA-512 case expects refusal

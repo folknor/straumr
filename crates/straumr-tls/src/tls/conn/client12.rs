@@ -859,10 +859,10 @@ impl ClientConnection12 {
     }
 
     /// DER bytes of the OCSP response stapled by the peer (RFC 6066 §8), when
-    /// the server sent a `CertificateStatus`. Judged or not, like
+    /// the server sent a `CertificateStatus`: about the leaf alone. Judged or not, like
     /// [`Self::peer_certificates`].
-    pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
-        self.peer_ocsp_response.as_deref()
+    pub fn peer_ocsp_responses(&self) -> &[Option<Vec<u8>>] {
+        core::slice::from_ref(&self.peer_ocsp_response)
     }
 
     /// Whether the handshake negotiated RFC 7627 Extended Master Secret.
@@ -1153,11 +1153,16 @@ impl ClientConnection12 {
     /// handshake fails closed (`handshake_failure`) rather than proceed to
     /// a chain the caller never agreed to accept - a pinned raw key with
     /// X.509 verification off would otherwise leave the peer
-    /// unauthenticated. Silence on `client_certificate_type` only concerns
-    /// our own identity: X.509 is assumed, as the RFC prescribes.
+    /// unauthenticated. A `resumed` server sends no certificate, so there its
+    /// silence selects nothing. Silence on `client_certificate_type` only concerns
+    /// our own identity: X.509 is assumed, as the RFC prescribes. A selection
+    /// there that no `CertificateRequest` follows is an answer the server
+    /// should have left out. rustls sends one, and it changes nothing, so it is
+    /// no reason to refuse.
     fn negotiate_cert_types(
         &mut self,
         extensions: &[(ExtensionType, Vec<u8>)],
+        resumed: bool,
     ) -> Result<(), Error> {
         let sct = ext::find(extensions, ExtensionType::SERVER_CERTIFICATE_TYPE);
         let cct = ext::find(extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE);
@@ -1175,7 +1180,8 @@ impl ClientConnection12 {
                 )?;
             }
             None => {
-                if self.offers_server_cert_type()
+                if !resumed
+                    && self.offers_server_cert_type()
                     && !self
                         .config
                         .common
@@ -1317,11 +1323,6 @@ impl ClientConnection12 {
             ext::parse_status_request_sh_ack(sr_body)?;
             self.server_echoed_ocsp_staple = true;
         }
-        // RFC 7250 §4.2: certificate-type selection. Settled on the resumed
-        // path too - a ServerHello that mishandles our offer is a protocol
-        // error whether or not a Certificate follows.
-        self.negotiate_cert_types(&sh.extensions)?;
-
         // RFC 5077 §3.4: a server that accepts our ticket MUST echo the
         // `session_id` we sent alongside it; one that falls back to a full
         // handshake does not. This is the only reliable discriminator: the SH
@@ -1335,6 +1336,11 @@ impl ClientConnection12 {
             .resume_session_id
             .as_deref()
             .is_some_and(|sid| !sh.session_id.is_empty() && sh.session_id == sid);
+
+        // RFC 7250 §4.2: certificate-type selection. Settled on the resumed
+        // path too - a ServerHello that mishandles our offer is a protocol
+        // error whether or not a Certificate follows.
+        self.negotiate_cert_types(&sh.extensions, server_resumed)?;
 
         // RFC 7627 §5.1: server echoes `extended_master_secret` iff it
         // supports EMS. A server that echoes it MUST also have seen our
@@ -1525,7 +1531,7 @@ impl ClientConnection12 {
                 cert_type: self.negotiated_server_cert_type,
                 chain: self.cert_chain.as_ref().ok_or(Error::BadCertificate)?,
                 stapled: super::peer::Stapled {
-                    ocsp: self.peer_ocsp_response.as_deref(),
+                    ocsp: self.peer_ocsp_responses(),
                     crl: None,
                 },
             },

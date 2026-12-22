@@ -550,7 +550,6 @@ mod tests {
     use crate::tls::pki::{
         CrlStore, RootCertStore,
         search::{ChainPurpose, CheckTime, Verifier},
-        verify::leaf_issuer,
         verify_hostname,
     };
     use crate::tls::pki::{identity::dns_name_matches, is_self_signed};
@@ -2847,8 +2846,15 @@ mod tests {
         // Same subject and key, different policy. Both pathLen constraints
         // are exhausted. Only a self-issued rollover can still succeed.
         chain.push(rollover.to_der().to_vec());
-        let issuer = leaf_issuer(&roots, &chain, &policy()).unwrap();
-        assert_eq!(issuer.identity.spki_der, rollover.spki_der().unwrap());
+        Verifier::new(
+            &roots,
+            &CrlStore::new(),
+            CheckTime::Skip,
+            &policy(),
+            ChainPurpose::Server,
+        )
+        .verify(&chain)
+        .unwrap();
         let other = DistinguishedName::common_name("Other CA");
         let ordinary = issue(6, &other, &[]);
         let chain = [

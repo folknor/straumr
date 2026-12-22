@@ -215,6 +215,9 @@ pub(crate) struct ServerConfig {
     /// `Config::validate` made sure that a client can read it and that it
     /// fits.
     pub(crate) stapled_crl: Option<Vec<u8>>,
+    /// See the field of the same name in [`crate::tls::Config`].
+    #[cfg(test)]
+    pub(crate) chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     /// Deployment-shaped HelloRetryRequest knob (RFC 8446 §4.1.4). When
     /// `Some(g)` and the client advertises `g` in `supported_groups` but did
     /// not include a `key_share` for it, the server emits a HelloRetryRequest
@@ -278,6 +281,8 @@ impl ServerConfig {
             max_early_data_size: None,
             replay_window: ReplayWindow::shared(),
             stapled_crl: None,
+            #[cfg(test)]
+            chain_ocsp_responses: Vec::new(),
 
             preferred_key_exchange_group: None,
             groups: NamedGroup::TLS13.to_vec(),
@@ -626,9 +631,13 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     /// `EncryptedExtensions`; when unset, both peers default to X.509 and
     /// no extension travels back.
     peer_offered_server_cert_type: bool,
-    /// Whether the client offered the `client_certificate_type` extension
-    /// (RFC 7250 §4.2).
-    peer_offered_client_cert_type: bool,
+    /// Whether `EncryptedExtensions` selects a type for the client's
+    /// certificate: the client offered some and we request one (RFC 7250
+    /// §4.2).
+    pub(super) answers_client_cert_type: bool,
+    /// Test hook: answer without a request, as some servers do.
+    #[cfg(test)]
+    pub(super) answers_unasked: bool,
     /// The certificate type selected for the server's `Certificate` message
     /// (`CertType::X509` or `CertType::RawPublicKey`). Default `X509`.
     negotiated_server_cert_type: CertType,
@@ -681,7 +690,9 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             peer_offered_ocsp_staple: false,
             peer_requested_crl: false,
             peer_offered_server_cert_type: false,
-            peer_offered_client_cert_type: false,
+            answers_client_cert_type: false,
+            #[cfg(test)]
+            answers_unasked: false,
             negotiated_server_cert_type: CertType::X509,
             negotiated_client_cert_type: CertType::X509,
 
@@ -1530,12 +1541,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             ext::find(&ch.extensions, ExtensionType::SERVER_CERTIFICATE_TYPE),
             &self.config.common.server_cert_type_preference,
             self.config.common.raw_public_key_spki.is_some(),
-            true,
+            psk_state.is_none(),
         )?;
         (
             self.negotiated_client_cert_type,
-            self.peer_offered_client_cert_type,
-        ) = ext::select_cert_type(
+            self.answers_client_cert_type,
+        ) = ext::select_client_cert_type(
             ext::find(&ch.extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE),
             &self.config.common.client_cert_type_preference,
             !self
@@ -1543,8 +1554,15 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                 .common
                 .expected_client_raw_public_keys
                 .is_empty(),
-            self.config.common.client_auth.is_some(),
+            self.config.common.client_auth.is_some() && psk_state.is_none(),
         )?;
+        #[cfg(test)]
+        if self.answers_unasked {
+            (
+                self.negotiated_client_cert_type,
+                self.answers_client_cert_type,
+            ) = (CertType::RawPublicKey, true);
+        }
         // On retry, `set_alg` was already called at CH1 time and the
         // transcript already holds `message_hash(Hash(CH1)) || HRR`; we just
         // append CH2 here. RFC 8446 §4.4.1 fixes this ordering.
@@ -2108,7 +2126,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                     crate::tls::codec::put_u16(exts, ty.0);
                     crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
                 }
-                if self.peer_offered_client_cert_type {
+                if self.answers_client_cert_type {
                     let (ty, body) = ext::cert_type_selection(
                         ExtensionType::CLIENT_CERTIFICATE_TYPE,
                         self.negotiated_client_cert_type,
@@ -2181,6 +2199,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                         {
                             crate::tls::codec::put_u16(b, ExtensionType::STAPLED_CRL.0);
                             crate::tls::codec::with_len_u16(b, |bb| bb.extend_from_slice(crl));
+                        }
+                        #[cfg(test)]
+                        if let Some(Some(ocsp)) = self.config.chain_ocsp_responses.get(i) {
+                            let body = ext::certificate_status_ocsp(ocsp);
+                            crate::tls::codec::put_u16(b, ExtensionType::STATUS_REQUEST.0);
+                            crate::tls::codec::with_len_u16(b, |bb| bb.extend_from_slice(&body));
                         }
                     });
                 }

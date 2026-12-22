@@ -1,11 +1,20 @@
 //! Bounded path construction. Each branch shares the same work allowance.
-//! Only a complete, checked path may supply an OCSP issuer.
+//!
+//! An OCSP response can only be authenticated by the issuer it speaks for, and
+//! only a complete, checked path says who that is. So the responses the peer
+//! stapled are judged where a path would leave the search
+//! (`Verifier::judge_staples`), each on a certificate of that path against the
+//! one a step up. One that does not vouch for its certificate rules the path
+//! out, like a CRL, and the search goes on. A response on a certificate that is
+//! on no path is not judged: nobody is there to judge it by.
 use super::crls::CrlId;
 use super::error::{Limit, PathError};
 use super::policy::PolicyState;
 use super::verify::*;
 use super::{
-    CrlStore, RootCertStore, name_constraints::check_names, revocation::check_revocation,
+    CrlStore, RootCertStore,
+    name_constraints::check_names,
+    revocation::{IssuerView, Rules, Staple, check_revocation, check_staple},
     store::TrustAnchor,
 };
 pub(in crate::tls) use crate::x509::cert::ChainPurpose;
@@ -14,7 +23,7 @@ use crate::{
     signature_registry::SignaturePolicy,
     tls::Error,
     x509::{
-        AnyPublicKey, CaStatus, Certificate, KeyUsage, KeyUsageBit, NameConstraints, Time,
+        AnyPublicKey, CaStatus, Certificate, KeyUsageBit, NameConstraints, OcspResponse, Time,
         cert::{CaRole, anchor_allows_path},
         limits::{VERIFY_LIMITS, VerifyLimits},
     },
@@ -28,6 +37,8 @@ struct Candidate<'a> {
     cert: CertFields<'a>,
     fingerprint: Fingerprint,
     key: IssuerKey,
+    /// Every response the peer sent with this certificate.
+    staples: Vec<Staple>,
 }
 
 /// Only isolated path tests can waive validity and CRL currency checks.
@@ -49,11 +60,10 @@ impl<'a> CheckTime<'a> {
 }
 
 pub(in crate::tls) struct Verifier<'a> {
-    roots: &'a RootCertStore,
-    crls: &'a CrlStore,
-    time: CheckTime<'a>,
-    policy: &'a SignaturePolicy,
+    rules: Rules<'a>,
     purpose: ChainPurpose,
+    /// The OCSP responses the peer stapled, by position in its chain.
+    staples: &'a [Option<Vec<u8>>],
     #[cfg(test)]
     pub(super) options: super::policy::PolicyOptions,
 }
@@ -67,14 +77,24 @@ impl<'a> Verifier<'a> {
         purpose: ChainPurpose,
     ) -> Self {
         Self {
-            roots,
-            crls,
-            time,
-            policy,
+            rules: Rules {
+                roots,
+                crls,
+                time,
+                policy,
+            },
             purpose,
+            staples: &[],
             #[cfg(test)]
             options: super::policy::PolicyOptions::none(),
         }
+    }
+
+    /// The same, for a peer that stapled `staples`: one place for each
+    /// certificate it sent, none after the last that carried a response.
+    pub(in crate::tls) fn with_staples(mut self, staples: &'a [Option<Vec<u8>>]) -> Self {
+        self.staples = staples;
+        self
     }
 }
 
@@ -111,6 +131,10 @@ pub(super) struct Work {
     pub limits: &'static VerifyLimits,
     edges: Vec<(usize, Fingerprint, Result<(), PathError>)>,
     signatures: SignatureWork,
+    /// The certificates whose staples failed, each below one issuer. That
+    /// verdict holds on every path through the two, since nothing above them
+    /// enters it.
+    refused: Vec<(usize, IssuerId, PathError)>,
     expansions: usize,
     closures: usize,
     pub comparisons: usize,
@@ -124,7 +148,9 @@ impl Work {
             signatures: SignatureWork {
                 remaining: VERIFY_LIMITS.signatures,
                 crls: Vec::new(),
+                staples: Vec::new(),
             },
+            refused: Vec::new(),
             expansions: 0,
             closures: 0,
             comparisons: 0,
@@ -137,6 +163,13 @@ impl Work {
             return Err(PathError::Limit(Limit::Expansions));
         }
         Ok(())
+    }
+
+    fn refusal(&self, child: usize, issuer: &IssuerId) -> Option<&PathError> {
+        self.refused
+            .iter()
+            .find(|(i, above, _)| *i == child && above == issuer)
+            .map(|(_, _, cause)| cause)
     }
 
     fn signature(
@@ -161,12 +194,17 @@ impl Work {
     }
 }
 
-/// Certificate edges and CRLs debit one allowance. Only the CRL memo
-/// is still useful after path selection, for a delegated OCSP responder.
-#[derive(Clone, Debug)]
+/// Certificate edges, CRLs and OCSP responses debit one allowance. A delegated
+/// OCSP responder is often checked against the CRLs its issuer's other
+/// certificates were.
 pub(super) struct SignatureWork {
     remaining: usize,
     crls: Vec<(CrlId, Fingerprint, bool)>,
+    /// Whether a delegated responder signed the response of a chain entry, by
+    /// the key it was authenticated under. The entry fixes the response and
+    /// the certificate it came with, and that one the name of its issuer. Time
+    /// and policy are fixed for the search.
+    staples: Vec<(usize, Fingerprint, Result<bool, PathError>)>,
 }
 
 impl SignatureWork {
@@ -193,6 +231,29 @@ impl SignatureWork {
         self.crls.push((id, digest, ok));
         Ok(ok)
     }
+
+    /// `authenticate` once for each response and issuer key. It is handed
+    /// what to call before each signature check. Running out of signatures is
+    /// no verdict on the response.
+    pub fn authenticate_staple(
+        &mut self,
+        entry: usize,
+        digest: Fingerprint,
+        authenticate: impl FnOnce(&mut dyn FnMut() -> Result<(), PathError>) -> Result<bool, PathError>,
+    ) -> Result<bool, PathError> {
+        if let Some((_, _, verdict)) = self
+            .staples
+            .iter()
+            .find(|(i, k, _)| *i == entry && *k == digest)
+        {
+            return verdict.clone();
+        }
+        let verdict = authenticate(&mut || self.charge());
+        if !matches!(verdict, Err(PathError::Limit(_))) {
+            self.staples.push((entry, digest, verdict.clone()));
+        }
+        verdict
+    }
 }
 
 /// RFC 5280 §6.1 state for one prefix. A recursive call borrows the
@@ -200,7 +261,9 @@ impl SignatureWork {
 /// only immutable certificate data and the verification-wide Work.
 #[derive(Clone)]
 struct PathState<'a> {
-    path: Vec<usize>,
+    anchor: &'a TrustAnchor,
+    /// The intermediates, from the anchor down.
+    path: Vec<&'a Candidate<'a>>,
     remaining: u32,
     names: Vec<&'a NameConstraints>,
     policies: PolicyState<'a>,
@@ -214,6 +277,7 @@ impl<'a> PathState<'a> {
         limits: &VerifyLimits,
     ) -> Result<Self, PathError> {
         let mut state = Self {
+            anchor,
             path: Vec::new(),
             remaining: u32::MAX,
             names: Vec::new(),
@@ -256,7 +320,7 @@ impl<'a> PathState<'a> {
         next.constrain(&child.cert.constraints, CaRole::Intermediate)?;
         next.policies
             .intermediate(&child.cert.policies, child.cert.self_issued)?;
-        next.path.push(child.index);
+        next.path.push(child);
         Ok(next)
     }
 
@@ -273,6 +337,17 @@ impl<'a> PathState<'a> {
         )?;
         self.policies.clone().finish(&leaf.cert.policies)
     }
+
+    /// The certificates of the path from the anchor down to `leaf`, each with
+    /// the issuer above it.
+    fn edges(
+        &self,
+        leaf: Option<&'a Candidate<'a>>,
+    ) -> impl Iterator<Item = (&'a Candidate<'a>, Issuer<'a>)> {
+        let issuers = core::iter::once(Issuer::Anchor(self.anchor))
+            .chain(self.path.iter().copied().map(Issuer::Intermediate));
+        self.path.iter().copied().chain(leaf).zip(issuers)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -281,11 +356,36 @@ enum Issuer<'a> {
     Intermediate(&'a Candidate<'a>),
 }
 
-impl Issuer<'_> {
-    fn leaf_issuer(self) -> IssuerIdentity {
+/// Names an issuer within one search. The key alone would not do: certificates
+/// for one key differ in the encoding an OCSP `CertID` hashes and in key usage.
+#[derive(PartialEq, Eq)]
+enum IssuerId {
+    Anchor(Fingerprint),
+    Intermediate(usize),
+}
+
+impl<'a> Issuer<'a> {
+    fn id(self) -> IssuerId {
         match self {
-            Self::Anchor(a) => IssuerIdentity::from_anchor(a),
-            Self::Intermediate(c) => IssuerIdentity::from_cert(&c.cert),
+            Self::Anchor(a) => IssuerId::Anchor(a.cert_sha256),
+            Self::Intermediate(c) => IssuerId::Intermediate(c.index),
+        }
+    }
+
+    fn view(self) -> IssuerView<'a> {
+        match self {
+            Self::Anchor(a) => IssuerView {
+                name: &a.subject_der,
+                spki: &a.spki_der,
+                key: &a.key,
+                usage: a.key_usage,
+            },
+            Self::Intermediate(c) => IssuerView {
+                name: c.cert.subject,
+                spki: c.cert.spki,
+                key: &c.key,
+                usage: c.cert.usage,
+            },
         }
     }
 }
@@ -298,8 +398,9 @@ impl Verifier<'_> {
         if !cert.serial.is_positive() {
             return Err(PathError::InvalidSerial);
         }
-        let fingerprint = self.roots.check_distrust(cert.der, cert.spki)?;
-        self.policy
+        let fingerprint = self.rules.roots.check_distrust(cert.der, cert.spki)?;
+        self.rules
+            .policy
             .admit_key(&key)
             .map_err(|_| PathError::DisallowedKey)?;
         let role = if index == 0 {
@@ -309,7 +410,7 @@ impl Verifier<'_> {
         };
         role.check_critical_extensions(&cert)
             .map_err(PathError::UnsupportedCritical)?;
-        if let Some(now) = self.time.instant()
+        if let Some(now) = self.rules.time.instant()
             && !cert.validity.accepts(now)
         {
             return Err(PathError::Expired);
@@ -328,6 +429,7 @@ impl Verifier<'_> {
             index,
             cert,
             key: IssuerKey::new(key),
+            staples: Vec::new(),
         })
     }
 
@@ -335,6 +437,21 @@ impl Verifier<'_> {
         self.build_path(chain)
             .inspect_err(|error| report!(Event::TlsPathVerificationFailed(error.diagnostic())))
             .map_err(Error::from)
+    }
+
+    /// The responses that came with `der`. A certificate sent twice has those of
+    /// both entries, although only the first becomes a candidate.
+    fn stapled_on(&self, chain: &[Vec<u8>], der: &[u8]) -> Vec<Staple> {
+        chain
+            .iter()
+            .zip(self.staples)
+            .enumerate()
+            .filter(|(_, (cert, _))| *cert == der)
+            .filter_map(|(entry, (_, staple))| {
+                let response = OcspResponse::from_der(staple.clone()?).ok();
+                Some(Staple { entry, response })
+            })
+            .collect()
     }
 
     fn build_path<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedChain<'d>, PathError> {
@@ -351,6 +468,7 @@ impl Verifier<'_> {
                     cause: error.diagnostic()
                 });
             })?;
+        debug_assert!(self.staples.len() <= chain.len());
         let mut candidates = alloc::vec![target];
         let mut rejected = Vec::new();
         for (index, der) in chain.iter().enumerate().skip(1) {
@@ -376,16 +494,16 @@ impl Verifier<'_> {
                 }
             }
         }
-        let mut work = Work::new();
-        let identity = self.search_anchors(&candidates, &rejected, kind, &mut work)?;
+        if !self.staples.is_empty() {
+            for candidate in &mut candidates {
+                candidate.staples = self.stapled_on(chain, candidate.cert.der);
+            }
+        }
+        self.search_anchors(&candidates, &rejected, kind, &mut Work::new())?;
         let target = candidates.swap_remove(0);
         Ok(VerifiedChain {
             leaf: target.cert,
             leaf_key: target.key.into_key(),
-            leaf_issuer: LeafIssuer {
-                identity,
-                signatures: work.signatures,
-            },
         })
     }
 
@@ -398,7 +516,7 @@ impl Verifier<'_> {
         rejected: &[Vec<u8>],
         kind: LeafKind,
         work: &mut Work,
-    ) -> Result<IssuerIdentity, PathError> {
+    ) -> Result<(), PathError> {
         let leaf = &pool[0];
         let mut failure = PathError::UnknownIssuer;
         let mut order = alloc::vec![leaf];
@@ -423,16 +541,19 @@ impl Verifier<'_> {
         // Prefer a direct issuer, then an exact non-issuing pin (which
         // may itself have an external issuer), then longer paths.
         let direct = self
+            .rules
             .roots
             .anchors_with_subject(leaf.cert.issuer)
             .map(|a| (leaf, a));
         let pins = self
+            .rules
             .roots
             .anchors_with_subject(leaf.cert.subject)
             .filter(|a| !leaf.cert.self_issued && !a.issues() && a.cert_sha256 == leaf.fingerprint)
             .map(|a| (leaf, a));
         let others = sources.into_iter().skip(1).flat_map(|child| {
-            self.roots
+            self.rules
+                .roots
                 .anchors_with_subject(child.cert.issuer)
                 .map(move |a| (child, a))
         });
@@ -445,22 +566,22 @@ impl Verifier<'_> {
                 {
                     return Err(PathError::ExactAnchorRequired);
                 }
-                if self.roots.anchor_cert_distrusted(anchor) {
+                if self.rules.roots.anchor_cert_distrusted(anchor) {
                     return Err(PathError::Distrusted);
                 }
-                self.roots.check_distrust_spki(&anchor.spki_der)?;
+                self.rules.roots.check_distrust_spki(&anchor.spki_der)?;
                 let state = PathState::anchor(self, anchor, work.limits)?;
                 if exact {
                     // Preserve signature and CRL checks for self-issued pins.
                     if leaf.cert.self_issued {
-                        self.check_edge(leaf, &anchor.key, anchor.key_usage, work)?;
+                        self.check_edge(leaf, Issuer::Anchor(anchor), work)?;
                     }
                     state.finish(leaf, work)?;
                 }
                 Ok(state)
             })();
             let result = match start {
-                Ok(_) if exact => return Ok(IssuerIdentity::from_anchor(anchor)),
+                Ok(state) if exact => self.judge_staples(&state, leaf, work),
                 Ok(state) => self.walk(&order, Issuer::Anchor(anchor), &state, work),
                 Err(e) => {
                     report!(Event::TlsPathRejected {
@@ -491,11 +612,12 @@ impl Verifier<'_> {
         {
             let spki = leaf.key.key().to_spki_der();
             if !self
+                .rules
                 .roots
                 .anchors_with_subject(leaf.cert.subject)
                 .any(|a| a.spki_der == spki)
             {
-                match work.signature(leaf.index, &leaf.cert, &leaf.key, self.policy) {
+                match work.signature(leaf.index, &leaf.cert, &leaf.key, self.rules.policy) {
                     Ok(()) => failure.remember(PathError::SelfSigned),
                     Err(e @ PathError::Limit(_)) => return Err(e),
                     Err(_) => {}
@@ -508,20 +630,80 @@ impl Verifier<'_> {
     fn check_edge(
         &self,
         child: &Candidate<'_>,
-        key: &IssuerKey,
-        usage: KeyUsage,
+        issuer: Issuer<'_>,
         work: &mut Work,
     ) -> Result<(), PathError> {
-        work.signature(child.index, &child.cert, key, self.policy)?;
-        check_revocation(
-            &child.cert,
-            key,
-            usage,
-            self.crls,
-            self.time,
-            self.policy,
-            &mut work.signatures,
-        )
+        let issuer = issuer.view();
+        work.signature(child.index, &child.cert, issuer.key, self.rules.policy)?;
+        check_revocation(&child.cert, &issuer, &self.rules, &mut work.signatures)
+    }
+
+    /// The last check of a path that holds otherwise, and what every path has
+    /// to pass to leave the search: each response stapled on one of its
+    /// certificates vouches for it. The refusal is noted for exactly the
+    /// certificate and issuer it is about, which need not be the last pair.
+    fn judge_staples<'a>(
+        &self,
+        state: &PathState<'a>,
+        leaf: &'a Candidate<'a>,
+        work: &mut Work,
+    ) -> Result<(), PathError> {
+        for (child, issuer) in state.edges(Some(leaf)) {
+            // The path of an exact pin ends at the leaf, and the pin of a leaf
+            // that a CA issued says nothing about that CA. A response cannot
+            // be judged then, and RFC 6066 section 8 has a client refuse one
+            // that does not satisfy it. A path through the CA may still judge
+            // it. (Against the pin itself, the leaf's own key could sign one.)
+            let issuer_unknown = !child.cert.self_issued
+                && matches!(issuer, Issuer::Anchor(a) if a.cert_sha256 == child.fingerprint);
+            let verdict = if issuer_unknown && !child.staples.is_empty() {
+                Err(PathError::OcspResponse)
+            } else {
+                self.check_staples(child, issuer, work)
+            };
+            if let Err(e) = verdict {
+                report!(Event::TlsPathRejected {
+                    index: child.index,
+                    anchor: matches!(issuer, Issuer::Anchor(_)),
+                    cause: e.diagnostic(),
+                });
+                if !matches!(e, PathError::Limit(_)) {
+                    work.refused.push((child.index, issuer.id(), e.clone()));
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// All responses of one certificate, for the gravest fault among them
+    /// whatever their order.
+    fn check_staples(
+        &self,
+        child: &Candidate<'_>,
+        issuer: Issuer<'_>,
+        work: &mut Work,
+    ) -> Result<(), PathError> {
+        let issuer = issuer.view();
+        let mut verdict = Ok(());
+        for staple in &child.staples {
+            match (
+                check_staple(
+                    staple,
+                    &child.cert,
+                    &issuer,
+                    &self.rules,
+                    &mut work.signatures,
+                ),
+                &mut verdict,
+            ) {
+                (Err(e @ PathError::Limit(_)), _) => return Err(e),
+                (Err(e), Ok(())) => verdict = Err(e),
+                (Err(e), Err(kept)) => kept.remember(e),
+                (Ok(()), _) => {}
+            }
+        }
+        verdict
     }
 
     fn walk<'a>(
@@ -530,15 +712,26 @@ impl Verifier<'_> {
         issuer: Issuer<'a>,
         state: &PathState<'a>,
         work: &mut Work,
-    ) -> Result<IssuerIdentity, PathError> {
-        let (name, key, usage) = match issuer {
-            Issuer::Anchor(a) => (a.subject_der.as_slice(), &a.key, a.key_usage),
-            Issuer::Intermediate(c) => (c.cert.subject, &c.key, c.cert.usage),
-        };
+    ) -> Result<(), PathError> {
+        let name = issuer.view().name;
         let mut failure = PathError::UnknownIssuer;
         for &child in order {
             let leaf = child.index == 0;
-            if child.cert.issuer != name || state.path.contains(&child.index) {
+            if child.cert.issuer != name || state.path.iter().any(|c| c.index == child.index) {
+                continue;
+            }
+            // A path completed below may have shown that this one is refused
+            // further up. Nothing else through here can stand then, and trying
+            // would spend the allowance of the paths that can.
+            if let Some(cause) = state
+                .edges(None)
+                .find_map(|(above, issuer)| work.refusal(above.index, &issuer.id()))
+            {
+                failure.remember(cause.clone());
+                break;
+            }
+            if let Some(cause) = work.refusal(child.index, &issuer.id()) {
+                failure.remember(cause.clone());
                 continue;
             }
             // Reserve one position for the leaf. A shorter path can
@@ -553,7 +746,7 @@ impl Verifier<'_> {
                 continue;
             }
             work.expand()?;
-            let step = self.check_edge(child, key, usage, work).and_then(|()| {
+            let step = self.check_edge(child, issuer, work).and_then(|()| {
                 if leaf {
                     state.finish(child, work)?;
                     Ok(None)
@@ -562,7 +755,7 @@ impl Verifier<'_> {
                 }
             });
             let result = match step {
-                Ok(None) => return Ok(issuer.leaf_issuer()),
+                Ok(None) => self.judge_staples(state, child, work),
                 Ok(Some(next)) => self.walk(order, Issuer::Intermediate(child), &next, work),
                 Err(e) => {
                     report!(Event::TlsPathRejected {

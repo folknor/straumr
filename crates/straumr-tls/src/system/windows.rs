@@ -7,10 +7,9 @@
 use super::{
     Extra,
     decide::{self, Allowed, Report, code, trust},
+    staples,
 };
-use crate::signature_registry::SignaturePolicy;
 use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
-use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, Time};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::{
@@ -64,37 +63,23 @@ impl Verifier {
 
 impl CertificateVerifier for Verifier {
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-        let Some(name) = peer.server_name.filter(|_| peer.peer_is_server) else {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
-            return Err(FAILED);
-        };
-        check(
-            peer.chain.as_slice(),
-            name,
-            peer.name_exempt,
-            peer.ocsp_response(),
-            peer.verification_time,
-            &self.0,
-        )
+        check(peer, &self.0)
     }
     fn blocks(&self) -> bool {
         true
     }
 }
 
-/// Ask Windows about a chain, leaf first, for a server of this name, valid
-/// at `time`. `name_exempt` drops the comparison with the name, which Windows
-/// is still told.
-pub(super) fn check(
-    chain: &[Vec<u8>],
-    name: &crate::tls::ReferenceName,
-    name_exempt: bool,
-    staple: Option<&[u8]>,
-    time: Option<&crate::x509::Time>,
-    extras: &[Extra],
-) -> Result<(), AlertDescription> {
+/// Ask Windows about the chain a server sent, for its name and time. An
+/// exemption drops the comparison with the name, which Windows is still told.
+pub(super) fn check(peer: &PeerCertificates<'_>, extras: &[Extra]) -> Result<(), AlertDescription> {
+    let Some(name) = peer.server_name.filter(|_| peer.peer_is_server) else {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
+        return Err(FAILED);
+    };
+    let chain = peer.chain.as_slice();
     decide::check_size(chain)?;
-    let (time, low, high) = decide::filetime(time)?;
+    let (time, low, high) = decide::filetime(peer.verification_time)?;
     let at = windows_sys::Win32::Foundation::FILETIME {
         dwLowDateTime: low,
         dwHighDateTime: high,
@@ -104,20 +89,24 @@ pub(super) fn check(
     let leaf = store
         .add(&chain[0])?
         .ok_or(AlertDescription::BadCertificate)?;
-    for der in &chain[1..] {
+    if let Some(response) = peer.ocsp_response(0) {
+        leaf.staple(response)?;
+    }
+    for (index, der) in chain.iter().enumerate().skip(1) {
         // Servers send all sorts. What Windows cannot read cannot help.
-        store.add(der)?;
+        if let Some(cert) = store.add(der)?
+            && let Some(response) = peer.ocsp_response(index)
+        {
+            cert.staple(response)?;
+        }
     }
     for extra in extras {
         // Lets the path reach this root. It does not make it trusted.
         store.add(&extra.der)?.ok_or(FAILED)?;
     }
-    if let Some(staple) = staple {
-        leaf.staple(staple)?;
-    }
     let path = Path::build(&store, &leaf, &at)?;
     let report = path.report(path.policy(&mut name, Allowed::default())?)?;
-    let verdict = decide::verdict(&report, extras, name_exempt, |allowed| {
+    let verdict = decide::verdict(&report, extras, peer.name_exempt, |allowed| {
         path.policy(&mut name, allowed)
     });
     if verdict.is_err() {
@@ -127,34 +116,12 @@ pub(super) fn check(
         });
         return verdict;
     }
-    // CryptoAPI need not consult the stapled response at all: a revoked one
-    // has been seen to pass. So a staple that the leaf's issuer on the path
-    // Windows chose signed, and that says revoked, refuses here. It can only
-    // turn an accept into a refusal; anything it cannot read is Windows' call.
-    if let Some(staple) = staple
-        && let Some(issuer) = path.leaf_issuer()
-        && stapled_revoked(&chain[0], &issuer, staple, time)
-    {
-        return Err(AlertDescription::CertificateRevoked);
+    for simple in path.certificates()? {
+        if staples::revoked(peer, &simple, time) {
+            return Err(AlertDescription::CertificateRevoked);
+        }
     }
     verdict
-}
-
-/// Whether `staple`, signed for `issuer`, says `leaf` is revoked.
-fn stapled_revoked(leaf: &[u8], issuer: &[u8], staple: &[u8], time: &Time) -> bool {
-    let (Ok(leaf), Ok(issuer), Ok(response)) = (
-        Certificate::from_der(leaf.to_vec()),
-        Certificate::from_der(issuer.to_vec()),
-        OcspResponse::from_der(staple.to_vec()),
-    ) else {
-        return false;
-    };
-    let policy = SignaturePolicy::default();
-    let options = OcspCheckOptions::new(&policy, time);
-    matches!(
-        response.check_for_cert_with_options(&leaf, &issuer, &options),
-        Ok(OcspCertStatus::Revoked { .. })
-    )
 }
 
 fn size_u32<T>() -> u32 {
@@ -340,26 +307,22 @@ impl Path {
         }
     }
 
-    /// The certificate that issued the leaf on the first path, if there is
-    /// one.
-    fn leaf_issuer(&self) -> Option<Vec<u8>> {
-        // SAFETY: as in `report`: the context lives as long as `self`, every
-        // pointer is null-checked and the counts belong to their arrays.
+    /// The certificates of each simple chain, from the end entity up. Within
+    /// one, each is followed by its issuer. Across two there is no such
+    /// relation.
+    fn certificates(&self) -> Result<Vec<Vec<Vec<u8>>>, AlertDescription> {
+        // SAFETY: Windows filled in the context, which lives as long as `self`
+        // and is not written to. The counts belong to the arrays beside them.
         unsafe {
             let context = self.0.as_ref();
-            if context.rgpChain.is_null() || context.cChain == 0 {
-                return None;
-            }
-            let simple = (*context.rgpChain).as_ref()?;
-            if simple.rgpElement.is_null() || simple.cElement < 2 {
-                return None;
-            }
-            let element = (*simple.rgpElement.add(1)).as_ref()?;
-            let cert = element.pCertContext.as_ref()?;
-            if cert.pbCertEncoded.is_null() {
-                return None;
-            }
-            Some(slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize).to_vec())
+            (0..context.cChain)
+                .map(|chain| {
+                    let simple = nth(context.rgpChain, context.cChain, chain)?;
+                    (0..simple.cElement)
+                        .map(|element| encoded(nth(simple.rgpElement, simple.cElement, element)?))
+                        .collect()
+                })
+                .collect()
         }
     }
 
@@ -371,17 +334,12 @@ impl Path {
             let context = self.0.as_ref();
             let simple = last(context.rgpChain, context.cChain)?;
             let element = last(simple.rgpElement, simple.cElement)?;
-            let cert = element.pCertContext.as_ref().ok_or(FAILED)?;
-            if cert.pbCertEncoded.is_null() {
-                return Err(FAILED);
-            }
             Ok(Report {
                 policy,
                 status: context.TrustStatus.dwErrorStatus,
                 chains: context.cChain as usize,
                 length: simple.cElement as usize,
-                last: slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize)
-                    .to_vec(),
+                last: encoded(element)?,
             })
         }
     }
@@ -394,15 +352,43 @@ impl Drop for Path {
     }
 }
 
+/// A copy of the certificate of an element.
+///
+/// # Safety
+/// The certificate pointer is null or valid, and so is the encoding in it, for
+/// the length beside it.
+unsafe fn encoded(element: &CERT_CHAIN_ELEMENT) -> Result<Vec<u8>, AlertDescription> {
+    // SAFETY: the caller vouches for both pointers, which are null-checked.
+    unsafe {
+        let cert = element.pCertContext.as_ref().ok_or(FAILED)?;
+        if cert.pbCertEncoded.is_null() {
+            return Err(FAILED);
+        }
+        Ok(slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize).to_vec())
+    }
+}
+
 /// The last of `count` objects an array points to.
 ///
 /// # Safety
-/// `array` is null or valid for `count` pointers, each null or valid for `'a`.
+/// As for [`nth`].
 unsafe fn last<'a, T>(array: *mut *mut T, count: u32) -> Result<&'a T, AlertDescription> {
-    let index = count.checked_sub(1).ok_or(FAILED)? as usize;
-    if array.is_null() {
+    // SAFETY: the caller's promise is the one `nth` asks for.
+    unsafe { nth(array, count, count.checked_sub(1).ok_or(FAILED)?) }
+}
+
+/// One of `count` objects an array points to.
+///
+/// # Safety
+/// `array` is null or valid for `count` pointers, each null or valid for `'a`.
+unsafe fn nth<'a, T>(
+    array: *mut *mut T,
+    count: u32,
+    index: u32,
+) -> Result<&'a T, AlertDescription> {
+    if array.is_null() || index >= count {
         return Err(FAILED);
     }
     // SAFETY: `index` is below `count`.
-    unsafe { (*array.add(index)).as_ref() }.ok_or(FAILED)
+    unsafe { (*array.add(index as usize)).as_ref() }.ok_or(FAILED)
 }

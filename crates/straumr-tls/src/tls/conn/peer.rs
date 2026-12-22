@@ -25,12 +25,20 @@ pub(crate) struct Trust<'a> {
 /// What a server stapled to its certificates, unjudged.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Stapled<'a> {
-    /// The OCSP response.
-    pub(crate) ocsp: Option<&'a [u8]>,
+    /// The OCSP responses, by position in the chain. A certificate past the
+    /// end has none.
+    pub(crate) ocsp: &'a [Option<Vec<u8>>],
     /// The CRL, which counts beside the configured ones. Only what the peer
     /// sent, as it sent it: every judgement reads it and merges it with its
     /// own, so none can miss that it cannot be read.
     pub(crate) crl: Option<&'a [u8]>,
+}
+
+impl<'a> Stapled<'a> {
+    /// The OCSP response that came with the certificate at `index`.
+    pub(crate) fn ocsp(&self, index: usize) -> Option<&'a [u8]> {
+        self.ocsp.get(index)?.as_deref()
+    }
 }
 
 impl core::fmt::Debug for Stapled<'_> {
@@ -42,16 +50,17 @@ impl core::fmt::Debug for Stapled<'_> {
     }
 }
 
-/// Validates a server's chain for [`ChainPurpose::Server`], matches its leaf
-/// against `name` unless `check` exempts it, and checks the stapled OCSP
-/// response if there is one, all at `time`: the one sequence live handshakes,
-/// resumption and a verifier's own policy share. Returns the leaf key.
+/// Validates a server's chain for [`ChainPurpose::Server`] with the OCSP
+/// responses stapled to it and matches its leaf against `name` unless `check`
+/// exempts it, all at `time`: the one sequence live handshakes, resumption and
+/// a verifier's own policy share. Returns the leaf key.
 ///
-/// The staple is checked against the leaf's issuer within the validated path
-/// (the matched anchor when the leaf anchors directly), never the peer's
-/// `chain[1]`, which is unvalidated when the path closed at the leaf. The CRL
-/// checks of a delegated responder go on with what the path left of its
-/// signature budget. Both `revoked` and `unknown` are refused.
+/// Every response on a certificate of the path has to vouch for it, on an
+/// intermediate as on the leaf: both `revoked` and `unknown` are refused, and
+/// so is one that cannot be verified. It is checked against the issuer within
+/// the validated path, never the certificate sent next. A path a response
+/// refuses gives way to another that holds, as with a CRL. Responses on
+/// certificates off the path are not judged.
 ///
 /// A stapled CRL must be one [`CrlStore::add_der`] takes, whatever it covers
 /// and whether or not the path needs it: what the server offered as evidence is
@@ -78,21 +87,11 @@ pub(crate) fn verify_server(
         trust.policy,
         ChainPurpose::Server,
     )
+    .with_staples(stapled.ocsp)
     .verify(chain.as_slice())?;
     match check {
         NameCheck::Required => path.verify_hostname(name)?,
         NameCheck::Exempt => {}
-    }
-    if let Some(staple) = stapled.ocsp {
-        crate::tls::pki::check_stapled_ocsp_for_issuer(
-            trust.roots,
-            crls,
-            &path.leaf_issuer,
-            path.serial(),
-            staple,
-            trust.policy,
-            time,
-        )?;
     }
     if let Some(refusal) = unreadable {
         return Err(Error::StapledCrlInvalid(refusal));

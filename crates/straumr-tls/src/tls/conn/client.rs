@@ -293,11 +293,10 @@ pub struct ClientConnection {
     /// chain in `on_certificate_verify`; `None` when the server didn't
     /// staple.
     peer_stapled_crl: Option<Vec<u8>>,
-    /// RFC 6066 §8 + RFC 8446 §4.4.2.1: the OCSP response stapled on the
-    /// leaf's per-cert `status_request` extension. Validated against the
-    /// chain in `on_certificate_verify`; `None` when the server didn't
-    /// staple.
-    peer_ocsp_response: Option<Vec<u8>>,
+    /// RFC 6066 §8 + RFC 8446 §4.4.2.1: the OCSP response in the
+    /// `status_request` extension of each certificate, by position in
+    /// `cert_chain`. Unjudged until `CertificateVerify`.
+    peer_ocsp_responses: Vec<Option<Vec<u8>>>,
     /// RFC 7250 §4.2: the server's selected cert type (echoed in EE).
     /// Defaults to `X509 = 0`; flipped to `RAW_PUBLIC_KEY = 2` only when
     /// the server's EncryptedExtensions actually carries
@@ -476,12 +475,10 @@ impl ClientConnection {
         self.peer_signature_scheme
     }
 
-    /// DER bytes of the OCSP response stapled by the peer on the leaf
-    /// `CertificateEntry`'s per-cert `status_request` extension (RFC 6066
-    /// §8 + RFC 8446 §4.4.2.1). Unjudged until
-    /// `CertificateVerify`. `None` when the server did not staple.
-    pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
-        self.peer_ocsp_response.as_deref()
+    /// DER bytes of the OCSP response the peer stapled on each certificate
+    /// (RFC 6066 §8 + RFC 8446 §4.4.2.1). Unjudged until `CertificateVerify`.
+    pub fn peer_ocsp_responses(&self) -> &[Option<Vec<u8>>] {
+        &self.peer_ocsp_responses
     }
 
     /// DER bytes of the CRL stapled on the leaf at our request, unjudged
@@ -851,7 +848,7 @@ impl ClientConnection {
             exporter_secret: None,
             cert_chain: None,
             peer_stapled_crl: None,
-            peer_ocsp_response: None,
+            peer_ocsp_responses: Vec::new(),
             negotiated_server_cert_type: CertType::X509, // X.509 default per RFC 7250.
             negotiated_client_cert_type: CertType::X509,
             peer_signature_scheme: None,
@@ -2124,7 +2121,11 @@ impl ClientConnection {
                 }
                 ExtensionType::CLIENT_CERTIFICATE_TYPE => {
                     // RFC 7250 §4.2 server reply for the mTLS leaf. Must be
-                    // in our offer.
+                    // in our offer. A server that then asks for no certificate
+                    // should have left it out, but some answer all the same
+                    // (GnuTLS in TLS 1.3, rustls whenever X.509 is offered).
+                    // It selects a form for something never sent, so it does
+                    // no harm and is no reason to refuse them.
                     self.negotiated_client_cert_type = ext::parse_cert_type_selection(
                         ext_body,
                         &self.config.common.client_cert_type_preference,
@@ -2231,25 +2232,22 @@ impl ClientConnection {
             return Err(Error::Decode);
         }
         let raw_key = self.negotiated_server_cert_type == CertType::RawPublicKey;
-        // The leaf's staples are kept as they came: only `judge_server` knows
-        // whether and against what they are judged.
+        // Staples are kept as they came, with the certificate they came with:
+        // only `judge_server` knows whether and against what they are judged.
         let mut stapled_crl: Option<Vec<u8>> = None;
-        let mut stapled_ocsp: Option<Vec<u8>> = None;
+        let mut stapled_ocsp: Vec<Option<Vec<u8>>> = Vec::with_capacity(entries.len());
         for (index, extensions) in entries.extensions().enumerate() {
             self.check_responses(extensions, ext::ServerMessage::Certificate)?;
+            let mut ocsp = None;
             for (ty, data) in extensions {
                 match *ty {
                     // Staples speak of certificates. Beside a raw public key
                     // they would be evidence nobody looks at.
                     _ if raw_key => return Err(Error::IllegalParameter),
                     // RFC 8446 §4.4.2.1 allows an OCSP response on every
-                    // certificate. Of those after the leaf only the TLS
-                    // framing is checked, and nobody judges the response.
+                    // certificate.
                     ExtensionType::STATUS_REQUEST => {
-                        let ocsp = ext::parse_certificate_status(data)?;
-                        if index == 0 {
-                            stapled_ocsp = Some(ocsp);
-                        }
+                        ocsp = Some(ext::parse_certificate_status(data)?);
                     }
                     ExtensionType::STAPLED_CRL if index == 0 => {
                         stapled_crl = Some(data.clone());
@@ -2257,6 +2255,7 @@ impl ClientConnection {
                     _ => return Err(Error::IllegalParameter),
                 }
             }
+            stapled_ocsp.push(ocsp);
         }
         // RFC 8446 §4.4.2: a raw public key is the only entry, a bare
         // `SubjectPublicKeyInfo` in place of a certificate.
@@ -2264,7 +2263,7 @@ impl ClientConnection {
             return Err(Error::BadCertificate);
         }
         self.peer_stapled_crl = stapled_crl;
-        self.peer_ocsp_response = stapled_ocsp;
+        self.peer_ocsp_responses = stapled_ocsp;
         self.cert_chain = crate::tls::CertChain::new(entries.into_chain());
         self.core.transcript.update(raw);
         self.state = State::WaitCertificateVerify;
@@ -2308,7 +2307,7 @@ impl ClientConnection {
                 cert_type: self.negotiated_server_cert_type,
                 chain,
                 stapled: super::peer::Stapled {
-                    ocsp: self.peer_ocsp_response.as_deref(),
+                    ocsp: &self.peer_ocsp_responses,
                     crl: self.peer_stapled_crl.as_deref(),
                 },
             },
@@ -3324,7 +3323,7 @@ mod tests {
     fn every_extension_of_a_server_certificate_is_judged() {
         use CertType::{RawPublicKey, X509};
         type Entry<'a> = Extensions<'a>;
-        type Case<'a> = (CertType, &'a [Entry<'a>], Result<Option<&'a [u8]>, Error>);
+        type Case<'a> = (CertType, &'a [Entry<'a>], Result<&'a [Option<u8>], Error>);
         const PLAIN: Entry<'_> = &[];
         const OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[1, 0, 0, 1, 0xaa])];
         const OTHER_OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[1, 0, 0, 1, 0xbb])];
@@ -3339,13 +3338,12 @@ mod tests {
         const VERSIONS: Entry<'_> = &[(ExtensionType::SUPPORTED_VERSIONS, &[3, 4])];
         let unsupported = || Err(Error::UnsupportedExtension);
         let illegal = || Err(Error::IllegalParameter);
-        let ocsp = |der: &'static [u8]| Ok(Some(der));
         let cases: &[Case<'_>] = &[
             (X509, &[], Err(Error::Decode)),
             (RawPublicKey, &[], Err(Error::Decode)),
-            (X509, &[PLAIN, PLAIN], Ok(None)),
-            (X509, &[OCSP, OTHER_OCSP], ocsp(&[0xaa])),
-            (X509, &[PLAIN, OTHER_OCSP], Ok(None)),
+            (X509, &[PLAIN, PLAIN], Ok(&[None, None])),
+            (X509, &[OCSP, OTHER_OCSP], Ok(&[Some(0xaa), Some(0xbb)])),
+            (X509, &[PLAIN, OTHER_OCSP], Ok(&[None, Some(0xbb)])),
             (X509, &[CUT_OCSP], Err(Error::Decode)),
             (X509, &[PLAIN, CUT_OCSP], Err(Error::Decode)),
             (X509, &[PLAIN, EMPTY_OCSP], Err(Error::Decode)),
@@ -3359,7 +3357,7 @@ mod tests {
             (X509, &[COOKIE], unsupported()),
             (X509, &[KEY_SHARE], illegal()),
             (X509, &[PLAIN, VERSIONS], illegal()),
-            (RawPublicKey, &[PLAIN], Ok(None)),
+            (RawPublicKey, &[PLAIN], Ok(&[None])),
             (RawPublicKey, &[OCSP], illegal()),
             (RawPublicKey, &[CUT_OCSP], illegal()),
             (RawPublicKey, &[KEY_SHARE], illegal()),
@@ -3374,8 +3372,10 @@ mod tests {
             let body = certificate_body(entries);
             let result = client.on_certificate(hs_type::CERTIFICATE, &body, &body);
             assert_eq!(
-                result.map(|()| client.peer_ocsp_response()),
-                *expected,
+                result.map(|()| client.peer_ocsp_responses().to_vec()),
+                expected
+                    .clone()
+                    .map(|staples| staples.iter().map(|s| s.map(|b| alloc::vec![b])).collect()),
                 "case {index}"
             );
         }

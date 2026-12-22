@@ -471,3 +471,119 @@ fn openssl_extended() {
         );
     }
 }
+
+/// An OpenSSL server staples a response for the leaf and one for the
+/// intermediate, and each is judged against its own certificate.
+#[test]
+fn openssl_staples_for_the_whole_chain() {
+    use straumr_tls::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use straumr_tls::rng::OsRng;
+    use straumr_tls::tls::{Error, RootCertStore};
+    use straumr_tls::x509::{
+        AnyPublicKey, CertSigner, Certificate, DistinguishedName, Extension, GeneralName,
+        OcspResponseBuilder, Time, Validity, extension,
+    };
+    let key = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+    let (root_key, middle_key, leaf_key) = (key(), key(), key());
+    let [root_signer, middle_signer, leaf_signer] =
+        [&root_key, &middle_key, &leaf_key].map(CertSigner::Ecdsa);
+    let root_name = DistinguishedName::common_name("stapling root");
+    let middle_name = DistinguishedName::common_name("stapling middle");
+    let leaf_name = DistinguishedName::common_name("localhost");
+    let until = Time::utc(2045, 1, 1, 0, 0, 0);
+    let validity = Validity::new(Time::utc(2024, 1, 1, 0, 0, 0), until.clone());
+    let root = Certificate::self_signed_general(&root_signer, &root_name, &validity, 1, true, &[])
+        .unwrap();
+    let issue = |signer: &CertSigner<'_>,
+                 issuer: &DistinguishedName,
+                 name: &DistinguishedName,
+                 public: &AnyPublicKey,
+                 serial,
+                 extensions: &[Extension]| {
+        Certificate::issue_with_extensions(
+            signer, issuer, name, public, &validity, serial, extensions,
+        )
+        .unwrap()
+    };
+    let middle = issue(
+        &root_signer,
+        &root_name,
+        &middle_name,
+        &middle_signer.public_key(),
+        2,
+        &[extension::basic_constraints(true, None)],
+    );
+    let leaf = issue(
+        &middle_signer,
+        &middle_name,
+        &leaf_name,
+        &leaf_signer.public_key(),
+        3,
+        &[
+            extension::basic_constraints(false, None),
+            extension::subject_alt_name(&[GeneralName::Dns("localhost".into())]),
+        ],
+    );
+    let response = |cert: &Certificate, issuer: &Certificate, signer: &CertSigner<'_>, revoked| {
+        let from = Time::utc(2025, 1, 1, 0, 0, 0);
+        let until = Some(until.clone());
+        let builder = if revoked {
+            OcspResponseBuilder::revoked(cert, issuer, from.clone(), until, from, None)
+        } else {
+            OcspResponseBuilder::good(cert, issuer, from, until)
+        };
+        let signed = builder.unwrap().sign(signer).unwrap();
+        signed.to_der().to_vec()
+    };
+    let scratch = straumr_test_support::Scratch::new("stapling-peer");
+    let dir = scratch.path();
+    fs::write(dir.join("cert.pem"), leaf.to_pem()).unwrap();
+    fs::write(dir.join("chain.pem"), middle.to_pem()).unwrap();
+    fs::write(dir.join("key.pem"), leaf_key.to_pkcs8_pem()).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(root.to_der().to_vec()).unwrap();
+
+    for (leaf_revoked, middle_revoked) in [(false, false), (false, true), (true, false)] {
+        let staples = [
+            response(&leaf, &middle, &middle_signer, leaf_revoked),
+            response(&middle, &root, &root_signer, middle_revoked),
+        ];
+        for (name, staple) in ["leaf.ocsp", "middle.ocsp"].iter().zip(&staples) {
+            fs::write(dir.join(name), staple).unwrap();
+        }
+        let mut cmd = straumr_test_support::require_peer("openssl");
+        cmd.current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .args(["s_server", "-accept", "127.0.0.1:0", "-rev", "-tls1_3"])
+            .args(["-cert", "cert.pem", "-key", "key.pem"])
+            .args(["-cert_chain", "chain.pem", "-status_all"])
+            .args(["-status_file", "leaf.ocsp", "-status_file", "middle.ocsp"]);
+        let mut peer = Peer(cmd.spawn().unwrap());
+        let socket = bound(TcpStream::connect(accept_addr(&mut peer)).unwrap());
+        let config = Config::builder()
+            .os_rng()
+            .versions(TLSv1_3, TLSv1_3)
+            .roots(roots.clone())
+            .server_name("localhost")
+            .build()
+            .unwrap();
+        let handshake = TlsStream::new(socket, Connection::client(&config).unwrap());
+        if leaf_revoked || middle_revoked {
+            let error = handshake.expect_err("a revoked certificate");
+            let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
+            assert!(
+                matches!(cause, Some(Error::CertificateRevoked)),
+                "{error:?}"
+            );
+        } else {
+            let tls = handshake.unwrap();
+            for (index, staple) in staples.iter().enumerate() {
+                assert_eq!(
+                    tls.connection().peer_ocsp_response(index),
+                    Some(&staple[..])
+                );
+            }
+        }
+    }
+}

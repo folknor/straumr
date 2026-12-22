@@ -295,8 +295,12 @@ pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     /// RFC 7250: whether the client offered `server_certificate_type` -
     /// drives whether the ServerHello echoes our selection.
     peer_offered_server_cert_type: bool,
-    /// RFC 7250: whether the client offered `client_certificate_type`.
-    peer_offered_client_cert_type: bool,
+    /// RFC 7250: whether the ServerHello selects a type for the client's
+    /// certificate: the client offered some and we request one.
+    pub(super) answers_client_cert_type: bool,
+    /// Test hook: answer without a request, as some servers do.
+    #[cfg(test)]
+    pub(super) answers_unasked: bool,
     /// The certificate type our `Certificate` carries (`X509` unless
     /// `RawPublicKey` was negotiated).
     pub(in crate::tls) negotiated_server_cert_type: CertType,
@@ -344,7 +348,9 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             #[cfg(test)]
             test_force_no_ems: false,
             peer_offered_server_cert_type: false,
-            peer_offered_client_cert_type: false,
+            answers_client_cert_type: false,
+            #[cfg(test)]
+            answers_unasked: false,
             negotiated_server_cert_type: CertType::X509,
             negotiated_client_cert_type: CertType::X509,
         }
@@ -660,10 +666,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
                 return Err(Error::UnsupportedVersion);
             }
         }
-        // RFC 7250 §4.2: certificate-type negotiation, before anything is
-        // committed to the transcript (a no-overlap offer is refused).
-        self.negotiate_cert_types(&ch.extensions)?;
-
         let offered = ext::find(&ch.extensions, ExtensionType::SIGNATURE_ALGORITHMS)
             .map(ext::parse_signature_algorithms)
             .transpose()?;
@@ -797,6 +799,11 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             return Err(Error::IllegalParameter);
         }
         let resume = resume.filter(|rs| rs.ems_used);
+
+        // RFC 7250 §4.2: certificate-type negotiation, once it is known
+        // whether there will be certificates and before anything is committed
+        // to the transcript.
+        self.negotiate_cert_types(&ch.extensions, resume.is_none())?;
 
         if let Some(rs) = resume {
             // RESUMED HANDSHAKE PATH (RFC 5077 §3.4).
@@ -1040,7 +1047,9 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     /// RFC 7250 §4.2: settles both certificate types from the ClientHello.
     /// Each offered list is walked in the client's preference order and the
     /// first entry in our accept-set wins; an offer with no usable overlap
-    /// is refused (`handshake_failure`, as the TLS 1.3 engine does). A
+    /// is refused (`handshake_failure`, as the TLS 1.3 engine does) if that
+    /// certificate will be sent, which takes a `full` handshake and for the
+    /// client's our request. A
     /// client that does not offer an extension is using X.509 for that
     /// direction. `RawPublicKey` is only usable for our own identity when
     /// there is an SPKI to send, and for the client's when there is an
@@ -1050,6 +1059,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     fn negotiate_cert_types(
         &mut self,
         extensions: &[(ExtensionType, Vec<u8>)],
+        full: bool,
     ) -> Result<(), Error> {
         (
             self.negotiated_server_cert_type,
@@ -1058,12 +1068,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             ext::find(extensions, ExtensionType::SERVER_CERTIFICATE_TYPE),
             &self.config.common.server_cert_type_preference,
             self.config.common.raw_public_key_spki.is_some(),
-            true,
+            full,
         )?;
         (
             self.negotiated_client_cert_type,
-            self.peer_offered_client_cert_type,
-        ) = ext::select_cert_type(
+            self.answers_client_cert_type,
+        ) = ext::select_client_cert_type(
             ext::find(extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE),
             &self.config.common.client_cert_type_preference,
             !self
@@ -1071,13 +1081,21 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
                 .common
                 .expected_client_raw_public_keys
                 .is_empty(),
-            self.config.common.client_auth.is_some(),
+            full && self.config.common.client_auth.is_some(),
         )?;
+        #[cfg(test)]
+        if self.answers_unasked {
+            (
+                self.negotiated_client_cert_type,
+                self.answers_client_cert_type,
+            ) = (CertType::RawPublicKey, true);
+        }
         Ok(())
     }
 
     /// RFC 7250 §4.2: echo the selected certificate type for each direction
-    /// the client asked about, and only those (RFC 5246 §7.4.1.4). Echoing
+    /// the client asked about, and only those (RFC 5246 §7.4.1.4). For the
+    /// client's own certificate we answer only if we request it. Echoing
     /// an explicit `X509` is legal and removes any ambiguity.
     fn push_cert_type_selections(&self, extensions: &mut Vec<(ExtensionType, Vec<u8>)>) {
         if self.peer_offered_server_cert_type {
@@ -1086,7 +1104,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
                 self.negotiated_server_cert_type,
             ));
         }
-        if self.peer_offered_client_cert_type {
+        if self.answers_client_cert_type {
             extensions.push(ext::cert_type_selection(
                 ExtensionType::CLIENT_CERTIFICATE_TYPE,
                 self.negotiated_client_cert_type,

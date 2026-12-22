@@ -1,0 +1,455 @@
+//! OCSP responses a TLS 1.3 server staples on its issuers as well as on its
+//! leaf (RFC 8446 section 4.4.2.1): which of them are judged, and how.
+
+use super::options::*;
+use crate::ec::BoxedEcdsaPrivateKey;
+use crate::tls::{
+    CertificatePolicy, Config, ConfigBuilder, Error, ProtocolVersion, RootCertStore, SigningKey,
+};
+use crate::x509::{
+    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder, Time,
+    extension,
+};
+use alloc::{sync::Arc, vec, vec::Vec};
+
+const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
+
+/// A certificate, its key and its name.
+struct Ca {
+    cert: Certificate,
+    key: BoxedEcdsaPrivateKey,
+    name: DistinguishedName,
+}
+
+impl Ca {
+    fn root(name: &str) -> Self {
+        let key = ecdsa_key(name.as_bytes());
+        let dn = DistinguishedName::common_name(name);
+        let cert = Certificate::self_signed_general(
+            &CertSigner::Ecdsa(&key),
+            &dn,
+            &validity(),
+            1,
+            true,
+            &[],
+        )
+        .unwrap();
+        Self {
+            cert,
+            key,
+            name: dn,
+        }
+    }
+    /// A CA below this one. The same name gives the same key.
+    fn ca(&self, name: &str, serial: u64) -> Self {
+        self.ca_with(name, serial, &[])
+    }
+    fn ca_with(&self, name: &str, serial: u64, extra: &[Extension]) -> Self {
+        let mut extensions = vec![extension::basic_constraints(true, None)];
+        extensions.extend_from_slice(extra);
+        let key = ecdsa_key(name.as_bytes());
+        let dn = DistinguishedName::common_name(name);
+        let cert = Certificate::issue_with_extensions(
+            &CertSigner::Ecdsa(&self.key),
+            &self.name,
+            &dn,
+            &CertSigner::Ecdsa(&key).public_key(),
+            &validity(),
+            serial,
+            &extensions,
+        )
+        .unwrap();
+        Self {
+            cert,
+            key,
+            name: dn,
+        }
+    }
+    fn leaf(&self, serial: u64) -> (Certificate, SigningKey) {
+        let key = ecdsa_key(b"stapling leaf");
+        let cert = Certificate::issue_general(
+            &CertSigner::Ecdsa(&self.key),
+            &self.name,
+            &DistinguishedName::common_name(HOST),
+            &CertSigner::Ecdsa(&key).public_key(),
+            &validity(),
+            serial,
+            false,
+            &[HOST],
+        )
+        .unwrap();
+        (cert, SigningKey::Ecdsa(key))
+    }
+    fn der(&self) -> Vec<u8> {
+        self.cert.to_der().to_vec()
+    }
+    fn says(&self, cert: &Certificate, status: Says) -> Option<Vec<u8>> {
+        let from = Time::utc(2030, 1, 1, 0, 0, 0);
+        let until = Some(Time::utc(2033, 1, 1, 0, 0, 0));
+        let builder = match status {
+            Says::Good => OcspResponseBuilder::good(cert, &self.cert, from, until),
+            Says::Stale => {
+                let until = Some(Time::utc(2030, 2, 1, 0, 0, 0));
+                OcspResponseBuilder::good(cert, &self.cert, from, until)
+            }
+            Says::Revoked => {
+                OcspResponseBuilder::revoked(cert, &self.cert, from.clone(), until, from, None)
+            }
+        };
+        let signed = builder.unwrap().sign(&CertSigner::Ecdsa(&self.key));
+        Some(signed.unwrap().to_der().to_vec())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Says {
+    Good,
+    Stale,
+    Revoked,
+}
+
+/// A server that sends `chain`, with a response on each entry that has one.
+fn server(chain: Vec<Vec<u8>>, key: &SigningKey, staples: Vec<Option<Vec<u8>>>) -> Config {
+    let mut server = server_builder(V13, V13, chain, key.clone())
+        .ticket_key([0x5a; 32])
+        .build()
+        .unwrap();
+    server.chain_ocsp_responses = staples;
+    server
+}
+
+fn client(roots: &RootCertStore) -> ConfigBuilder {
+    verifying_client(V13, V13, roots.clone())
+}
+
+/// The verdict on a server of the built-in verification, which has to be that
+/// of a verifier with a policy of its own too.
+fn verdict(roots: &RootCertStore, server: &Config) -> Result<(), Error> {
+    let (built_in, _) = connect(client(roots), server);
+    let delegate = Delegate::new(CertificatePolicy::new(roots.clone()));
+    let unchecked = unverifying_client(V13, V13)
+        .verification_time(now())
+        .certificate_verifier(Arc::<Delegate>::clone(&delegate));
+    let (result, _) = connect(unchecked, server);
+    assert_eq!(result.is_ok(), built_in.is_ok());
+    assert_eq!(delegate.verdict(), Some(built_in.clone()));
+    built_in
+}
+
+/// A response on an intermediate of the path is held to what one on the leaf
+/// is held to.
+#[test]
+fn a_staple_on_an_issuer_is_judged_like_one_on_the_leaf() {
+    let root = Ca::root("staple root");
+    let middle = root.ca("staple middle", 2);
+    let (leaf, key) = middle.leaf(3);
+    let roots = roots_of(&root.der());
+    let chain = vec![leaf.to_der().to_vec(), middle.der()];
+    let good = middle.says(&leaf, Says::Good);
+    let invalid = Err(Error::OcspResponseInvalid);
+    for (what, staple, expected) in [
+        ("none", None, Ok(())),
+        ("good", root.says(&middle.cert, Says::Good), Ok(())),
+        (
+            "revoked",
+            root.says(&middle.cert, Says::Revoked),
+            Err(Error::CertificateRevoked),
+        ),
+        (
+            "stale",
+            root.says(&middle.cert, Says::Stale),
+            invalid.clone(),
+        ),
+        ("garbage", Some(vec![0x30, 0]), invalid.clone()),
+        ("no DER at all", Some(vec![0]), invalid.clone()),
+        ("of the leaf", good.clone(), invalid.clone()),
+        ("by itself", middle.says(&middle.cert, Says::Good), invalid),
+    ] {
+        let server = server(chain.clone(), &key, vec![good.clone(), staple]);
+        assert_eq!(verdict(&roots, &server), expected, "{what}");
+    }
+}
+
+/// A response that rules out one path leaves the others, whichever comes first:
+/// two CAs certified the key of the intermediate, and one took that back.
+#[test]
+fn a_refused_staple_leaves_another_path() {
+    let (one, two) = (Ca::root("staple one"), Ca::root("staple two"));
+    let (first, second) = (one.ca("staple cross", 2), two.ca("staple cross", 3));
+    let (leaf, key) = first.leaf(4);
+    let mut roots = roots_of(&one.der());
+    roots.add_der(two.der()).unwrap();
+    let revoked = Err(Error::CertificateRevoked);
+    let invalid = Err(Error::OcspResponseInvalid);
+    for (of_first, of_second, both, only_one) in [
+        (Says::Revoked, Says::Good, Ok(()), revoked.clone()),
+        (Says::Stale, Says::Good, Ok(()), invalid),
+        (Says::Good, Says::Revoked, Ok(()), Ok(())),
+        (
+            Says::Stale,
+            Says::Revoked,
+            revoked.clone(),
+            Err(Error::OcspResponseInvalid),
+        ),
+        (Says::Revoked, Says::Revoked, revoked.clone(), revoked),
+    ] {
+        let a = (first.der(), one.says(&first.cert, of_first));
+        let b = (second.der(), two.says(&second.cert, of_second));
+        for [x, y] in [[&a, &b], [&b, &a]] {
+            let chain = vec![leaf.to_der().to_vec(), x.0.clone(), y.0.clone()];
+            let server = server(chain, &key, vec![None, x.1.clone(), y.1.clone()]);
+            assert_eq!(verdict(&roots, &server), both);
+            // Whoever trusts one CA has one path.
+            assert_eq!(verdict(&roots_of(&one.der()), &server), only_one);
+        }
+    }
+
+    // What an unusable response stops is reported before what stopped a path
+    // that was worse off, in either order.
+    let elsewhere = extension::name_constraints(&[GeneralName::Dns("elsewhere.test".into())], &[]);
+    let barred = two.ca_with("staple cross", 5, &[elsewhere]);
+    let a = (first.der(), one.says(&first.cert, Says::Stale));
+    let b = (barred.der(), None);
+    for [x, y] in [[&a, &b], [&b, &a]] {
+        let chain = vec![leaf.to_der().to_vec(), x.0.clone(), y.0.clone()];
+        let server = server(chain, &key, vec![None, x.1.clone(), y.1.clone()]);
+        assert_eq!(verdict(&roots, &server), Err(Error::OcspResponseInvalid));
+    }
+}
+
+/// The refusal belongs to the certificate the response is about, wherever on
+/// the path that is. Certificates below it are not tainted and work under
+/// another issuer, and nothing more is tried below the refused one: there are
+/// more paths through it than a search may complete.
+#[test]
+fn a_refusal_high_up_costs_only_what_is_below_it() {
+    let root = Ca::root("staple high root");
+    let refused = root.ca("staple high", 2);
+    let fine = root.ca("staple high", 3);
+    for alternatives in [1, 40] {
+        let lower: Vec<_> = (0..alternatives)
+            .map(|n| refused.ca("staple low", 10 + n))
+            .collect();
+        let (leaf, key) = lower[0].leaf(4);
+        let mut chain = vec![leaf.to_der().to_vec(), refused.der()];
+        let mut staples = vec![None, root.says(&refused.cert, Says::Revoked)];
+        chain.extend(lower.iter().map(Ca::der));
+        let roots = roots_of(&root.der());
+        let alone = server(chain.clone(), &key, staples.clone());
+        assert_eq!(verdict(&roots, &alone), Err(Error::CertificateRevoked));
+        staples.resize(chain.len(), None);
+        chain.push(fine.der());
+        staples.push(root.says(&fine.cert, Says::Good));
+        assert_eq!(verdict(&roots, &server(chain, &key, staples)), Ok(()));
+    }
+}
+
+/// Only the path is judged, and there a certificate has every response that
+/// came with it: one sent twice those of both entries, for the gravest fault.
+#[test]
+fn staples_belong_to_certificates_of_the_path() {
+    let root = Ca::root("staple place root");
+    let stranger = Ca::root("staple place stranger");
+    let middle = root.ca("staple place middle", 2);
+    let (leaf, key) = middle.leaf(3);
+    let roots = roots_of(&root.der());
+    let leaf = leaf.to_der().to_vec();
+    let garbage = || Some(vec![0x30, 0]);
+    for off_path in [root.der(), stranger.der(), vec![0x30, 0]] {
+        let chain = vec![leaf.clone(), middle.der(), off_path];
+        let server = server(chain, &key, vec![None, None, garbage()]);
+        assert_eq!(verdict(&roots, &server), Ok(()));
+    }
+    // The path ends where trust begins.
+    let chain = vec![leaf.clone(), middle.der()];
+    let revoked = root.says(&middle.cert, Says::Revoked);
+    let ending = server(chain, &key, vec![None, revoked.clone()]);
+    assert_eq!(verdict(&roots_of(&middle.der()), &ending), Ok(()));
+
+    let chain = vec![leaf, middle.der(), middle.der()];
+    let good = root.says(&middle.cert, Says::Good);
+    let stale = root.says(&middle.cert, Says::Stale);
+    // Right in all but the key that signed it.
+    let forged = {
+        let signer = CertSigner::Ecdsa(&stranger.key);
+        let response = OcspResponseBuilder::good(&middle.cert, &root.cert, now(), None).unwrap();
+        Some(response.sign(&signer).unwrap().to_der().to_vec())
+    };
+    for (one, other, expected) in [
+        (&good, &good, Ok(())),
+        (&None, &good, Ok(())),
+        (&None, &revoked, Err(Error::CertificateRevoked)),
+        (&good, &revoked, Err(Error::CertificateRevoked)),
+        (&stale, &revoked, Err(Error::CertificateRevoked)),
+        (&good, &stale, Err(Error::OcspResponseInvalid)),
+        (&good, &forged, Err(Error::OcspResponseInvalid)),
+    ] {
+        for [x, y] in [[one, other], [other, one]] {
+            let server = server(chain.clone(), &key, vec![None, x.clone(), y.clone()]);
+            assert_eq!(verdict(&roots, &server), expected);
+        }
+    }
+}
+
+/// A leaf trusted as itself has no issuer that could sign a response. One that
+/// comes with it still has to satisfy (RFC 6066 section 8), so it takes a path
+/// through the CA. What the CA says there is not lost to the pin.
+#[test]
+fn a_staple_on_a_pinned_leaf_needs_its_ca() {
+    let ca = Ca::root("staple pin ca");
+    let (leaf, key) = ca.leaf(3);
+    let der = leaf.to_der().to_vec();
+    let pin = roots_of(&der);
+    let mut both = pin.clone();
+    both.add_der(ca.der()).unwrap();
+    let SigningKey::Ecdsa(own) = &key else {
+        unreachable!()
+    };
+    let by_itself = OcspResponseBuilder::good(&leaf, &leaf, now(), None)
+        .unwrap()
+        .sign(&CertSigner::Ecdsa(own))
+        .unwrap()
+        .to_der()
+        .to_vec();
+    let invalid = Err(Error::OcspResponseInvalid);
+    for (staple, pinned, through_ca) in [
+        (None, Ok(()), Ok(())),
+        (ca.says(&leaf, Says::Good), invalid.clone(), Ok(())),
+        (
+            ca.says(&leaf, Says::Revoked),
+            invalid.clone(),
+            Err(Error::CertificateRevoked),
+        ),
+        (Some(by_itself), invalid.clone(), invalid),
+    ] {
+        let server = server(vec![der.clone()], &key, vec![staple]);
+        assert_eq!(verdict(&pin, &server), pinned);
+        assert_eq!(verdict(&both, &server), through_ca);
+    }
+
+    // The pin is tried before a path through an intermediate, and failing it
+    // is not the end.
+    let root = Ca::root("staple pin root");
+    let middle = root.ca("staple pin middle", 2);
+    let (leaf, key) = middle.leaf(3);
+    let der = leaf.to_der().to_vec();
+    let pin = roots_of(&der);
+    let mut both = pin.clone();
+    both.add_der(root.der()).unwrap();
+    for (says, through_ca) in [
+        (Says::Good, Ok(())),
+        (Says::Revoked, Err(Error::CertificateRevoked)),
+    ] {
+        let staples = vec![middle.says(&leaf, says)];
+        let server = server(vec![der.clone(), middle.der()], &key, staples);
+        assert_eq!(verdict(&pin, &server), Err(Error::OcspResponseInvalid));
+        assert_eq!(verdict(&both, &server), through_ca);
+    }
+}
+
+/// A session keeps every response, judged or not, and they are judged by the
+/// path that the trust of the day finds.
+#[test]
+fn staples_on_issuers_are_judged_again_on_resumption() {
+    let root = Ca::root("staple resume root");
+    let middle = root.ca("staple resume middle", 2);
+    let (leaf, key) = middle.leaf(3);
+    let chain = vec![leaf.to_der().to_vec(), middle.der()];
+    let (whole, short) = (roots_of(&root.der()), roots_of(&middle.der()));
+    for (says, whole_resumes) in [(Says::Good, true), (Says::Revoked, false)] {
+        let staple = root.says(&middle.cert, says);
+        let server = server(chain.clone(), &key, vec![None, staple.clone()]);
+        let (result, mut client_end) = connect(client(&short), &server);
+        assert_eq!(result, Ok(()));
+        assert_eq!(client_end.peer_ocsp_response(0), None);
+        assert_eq!(client_end.peer_ocsp_response(1), staple.as_deref());
+        assert_eq!(client_end.peer_ocsp_response(2), None);
+        let ticket = client_end.take_session().unwrap();
+        // The server has stopped stapling, which hides nothing.
+        let silent = self::server(chain.clone(), &key, vec![]);
+        for (roots, resumes) in [(&short, true), (&whole, whole_resumes)] {
+            let config = client(roots).resumption_session(ticket.clone());
+            let (result, end) = connect(config, &silent);
+            assert_eq!((result, end.resumed()), (Ok(()), resumes));
+            let kept = staple.as_deref().filter(|_| resumes);
+            assert_eq!(end.peer_ocsp_response(1), kept);
+        }
+    }
+}
+
+/// The certificate of `ca` with its key written as a compressed point, signed
+/// again by `issuer`.
+fn compressed(issuer: &Ca, ca: &Ca) -> Certificate {
+    use crate::der::{Reader, encode_bit_string, encode_sequence};
+    let mut outer = Reader::new(ca.cert.to_der());
+    let mut outer = outer.read_sequence().unwrap();
+    let mut fields = outer.read_sequence().unwrap();
+    let algorithm = outer.read_element().unwrap();
+    let spki = ca.cert.spki_der().unwrap();
+    let mut parts = Reader::new(spki);
+    let key_type = parts.read_sequence().unwrap().read_element().unwrap();
+    let point = ca.key.public_key().to_sec1();
+    let mut short = vec![2 | (point[64] & 1)];
+    short.extend_from_slice(&point[1..33]);
+    let spelled = encode_sequence(&[key_type, &encode_bit_string(&short)].concat());
+    let mut tbs = Vec::new();
+    while !fields.is_empty() {
+        let field = fields.read_element().unwrap();
+        tbs.extend_from_slice(if field == spki { &spelled } else { field });
+    }
+    let tbs = encode_sequence(&tbs);
+    let signature = CertSigner::Ecdsa(&issuer.key).sign(&tbs).unwrap();
+    let der = encode_sequence(&[&tbs, algorithm, &encode_bit_string(&signature)].concat());
+    Certificate::parse_der(&der).unwrap()
+}
+
+/// Two certificates for one key can spell it differently. Either verifies the
+/// leaf, but a response names its issuer by the hash of one spelling, so it is
+/// for the path through that one. What was learnt about its signature on the
+/// way to the other holds there too, and is not paid for again.
+#[test]
+fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
+    let root = Ca::root("staple spelling root");
+    let plain = root.ca("staple spelling", 2);
+    let short = Ca {
+        cert: compressed(&root, &plain),
+        key: plain.key.clone(),
+        name: plain.name.clone(),
+    };
+    assert_ne!(plain.cert.spki_der(), short.cert.spki_der());
+    let (leaf, key) = plain.leaf(3);
+    let der = leaf.to_der().to_vec();
+    let roots = roots_of(&root.der());
+    for (by, other) in [(&plain, &short), (&short, &plain)] {
+        let staple = by.says(&leaf, Says::Good);
+        for (issuers, expected) in [
+            (vec![by], Ok(())),
+            (vec![other], Err(Error::OcspResponseInvalid)),
+            (vec![by, other], Ok(())),
+            (vec![other, by], Ok(())),
+        ] {
+            let mut chain = vec![der.clone()];
+            chain.extend(issuers.iter().map(|ca| ca.der()));
+            let server = server(chain, &key, vec![staple.clone()]);
+            assert_eq!(verdict(&roots, &server), expected);
+        }
+    }
+
+    // Three certificates and the response, and lists for all the rest.
+    let clean = crate::x509::CrlBuilder::new(&root.name, now(), None)
+        .sign(&CertSigner::Ecdsa(&root.key))
+        .unwrap();
+    let chain = vec![der, short.der(), plain.der()];
+    let server = server(chain, &key, vec![plain.says(&leaf, Says::Good)]);
+    let allowance = crate::x509::limits::VERIFY_LIMITS.signatures;
+    for (lists, expected) in [
+        (allowance - 4, Ok(())),
+        (allowance - 3, Err(Error::PathLimit)),
+    ] {
+        let mut crls = crate::tls::CrlStore::new();
+        for _ in 0..lists {
+            crls.add(clean.clone()).unwrap();
+        }
+        assert_eq!(connect(client(&roots).crls(crls), &server).0, expected);
+    }
+}

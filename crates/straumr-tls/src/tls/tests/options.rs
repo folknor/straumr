@@ -19,14 +19,14 @@ use crate::tls::{
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 
-const HOST: &str = "tls.example";
+pub(super) const HOST: &str = "tls.example";
 
 /// Fixed verification clock inside every fixture's validity window.
-fn now() -> Time {
+pub(super) fn now() -> Time {
     Time::utc(2030, 6, 1, 0, 0, 0)
 }
 
-fn validity() -> Validity {
+pub(super) fn validity() -> Validity {
     Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2034, 1, 1, 0, 0, 0),
@@ -34,7 +34,7 @@ fn validity() -> Validity {
 }
 
 /// A deterministic P-256 key.
-fn ecdsa_key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
+pub(super) fn ecdsa_key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
     let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
     BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap()
 }
@@ -61,14 +61,14 @@ fn self_signed(signer: &CertSigner, validity: &Validity) -> Vec<u8> {
 }
 
 /// A trust store holding exactly `der`.
-fn roots_of(der: &[u8]) -> RootCertStore {
+pub(super) fn roots_of(der: &[u8]) -> RootCertStore {
     let mut roots = RootCertStore::new();
     roots.add_der(der.to_vec()).unwrap();
     roots
 }
 
 /// Server builder for `version` with the given identity.
-fn server_builder(
+pub(super) fn server_builder(
     min: ProtocolVersion,
     max: ProtocolVersion,
     chain: Vec<Vec<u8>>,
@@ -81,7 +81,7 @@ fn server_builder(
 }
 
 /// Client builder for `min..=max` that verifies against `roots` at [`now`].
-fn verifying_client(
+pub(super) fn verifying_client(
     min: ProtocolVersion,
     max: ProtocolVersion,
     roots: RootCertStore,
@@ -95,7 +95,7 @@ fn verifying_client(
 }
 
 /// Client builder for `min..=max` with verification off.
-fn unverifying_client(min: ProtocolVersion, max: ProtocolVersion) -> ConfigBuilder {
+pub(super) fn unverifying_client(min: ProtocolVersion, max: ProtocolVersion) -> ConfigBuilder {
     Config::builder()
         .os_rng()
         .versions(min, max)
@@ -1169,7 +1169,7 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
                         "{v:?}: {case}"
                     );
                     assert_eq!(
-                        end.peer_ocsp_response(),
+                        end.peer_ocsp_response(0),
                         response.filter(|_| done),
                         "{v:?}: {case}"
                     );
@@ -1458,20 +1458,20 @@ impl crate::tls::Clock for OneReading {
 
 /// A verifier that checks the peer against a policy of its own, for either
 /// role, and keeps the verdict.
-struct Delegate {
+pub(super) struct Delegate {
     policy: crate::tls::CertificatePolicy,
     verdicts: std::sync::Mutex<Vec<Result<(), Error>>>,
 }
 
 impl Delegate {
-    fn new(policy: crate::tls::CertificatePolicy) -> alloc::sync::Arc<Self> {
+    pub(super) fn new(policy: crate::tls::CertificatePolicy) -> alloc::sync::Arc<Self> {
         alloc::sync::Arc::new(Self {
             policy,
             verdicts: std::sync::Mutex::default(),
         })
     }
     /// The verdict of the only call, if there was one.
-    fn verdict(&self) -> Option<Result<(), Error>> {
+    pub(super) fn verdict(&self) -> Option<Result<(), Error>> {
         let verdicts = self.verdicts.lock().unwrap();
         assert!(verdicts.len() <= 1);
         verdicts.first().cloned()
@@ -1778,14 +1778,14 @@ impl Stapling {
     }
 }
 
-fn connect(client: ConfigBuilder, server: &Config) -> (Result<(), Error>, Connection) {
+pub(super) fn connect(client: ConfigBuilder, server: &Config) -> (Result<(), Error>, Connection) {
     let mut client = Connection::client(&client.build().unwrap()).unwrap();
     let out = run(&mut client, &mut Connection::server(server).unwrap());
     (out.client, client)
 }
 
 /// A CRL store as an application configures it.
-fn store_of(crl: Vec<u8>) -> crate::tls::CrlStore {
+pub(super) fn store_of(crl: Vec<u8>) -> crate::tls::CrlStore {
     let mut store = crate::tls::CrlStore::new();
     store.add_der(crl).unwrap();
     store

@@ -345,4 +345,5 @@ mod records;
 mod resumption;
 mod retry;
 mod signing;
+mod stapling;
 mod versions;

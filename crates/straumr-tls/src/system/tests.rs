@@ -389,6 +389,7 @@ fn system_trust_replaces_roots() {
 struct Pki {
     root: Certificate,
     middle: Certificate,
+    ca: BoxedEcdsaPrivateKey,
     issuer: BoxedEcdsaPrivateKey,
 }
 
@@ -413,6 +414,7 @@ impl Pki {
         Self {
             root,
             middle,
+            ca,
             issuer,
         }
     }
@@ -441,6 +443,43 @@ impl Pki {
     }
 }
 
+/// A server as a platform verifier is shown it.
+fn peer<'a>(
+    chain: &'a crate::tls::CertChain,
+    name: &'a crate::tls::ReferenceName,
+    exempt: bool,
+    ocsp: &'a [Option<Vec<u8>>],
+    time: Option<&'a Time>,
+) -> crate::tls::PeerCertificates<'a> {
+    crate::tls::PeerCertificates {
+        chain,
+        server_name: Some(name),
+        verification: crate::tls::CertificateVerification::Unchecked,
+        name_exempt: exempt,
+        peer_is_server: true,
+        stapled: crate::tls::conn::peer::Stapled { ocsp, crl: None },
+        verification_time: time,
+    }
+}
+
+/// Asks the platform below the roots given.
+#[cfg(any(windows, target_os = "macos"))]
+fn platform(peer: &crate::tls::PeerCertificates<'_>, extras: &[&Certificate]) -> Result<(), Alert> {
+    let extras = extras
+        .iter()
+        .map(|c| Extra::parse(c.to_der().to_vec()).unwrap())
+        .collect::<Vec<_>>();
+    #[cfg(windows)]
+    {
+        super::windows::check(peer, &extras)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::tls::CertificateVerifier;
+        super::macos::Verifier(extras).verify(peer)
+    }
+}
+
 /// What the machine says about a chain below a private root, through the same
 /// `check` a handshake uses on Windows and the built-in verifier elsewhere.
 fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Option<Alert>> {
@@ -464,31 +503,15 @@ fn ask_exempting(
     extras: &[&Certificate],
 ) -> Result<(), Option<Alert>> {
     let name = crate::tls::ReferenceName::parse(name).ok_or(None)?;
-    let ders = extras.iter().map(|c| c.to_der().to_vec());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        let extras: Vec<_> = ders.map(|d| Extra::parse(d).unwrap()).collect();
-        super::windows::check(chain, &name, exempt, None, Some(&wall()), &extras).map_err(Some)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use crate::tls::{CertificateVerifier, PeerCertificates};
-        let verifier = super::macos::Verifier(ders.map(|d| Extra::parse(d).unwrap()).collect());
+        let sent = crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?;
         let now = wall();
-        verifier
-            .verify(&PeerCertificates {
-                chain: &crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?,
-                server_name: Some(&name),
-                verification: crate::tls::CertificateVerification::Unchecked,
-                name_exempt: exempt,
-                peer_is_server: true,
-                stapled: Default::default(),
-                verification_time: Some(&now),
-            })
-            .map_err(Some)
+        platform(&peer(&sent, &name, exempt, &[], Some(&now)), extras).map_err(Some)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let ders = extras.iter().map(|c| c.to_der().to_vec());
         let trust = SystemTrust::with_extra_roots(ders).unwrap();
         let config = crate::tls::Config::builder()
             .system_trust(&trust)
@@ -595,6 +618,69 @@ fn system_self_signed_server() {
     assert!(ask(&chain, "elsewhere", &[&cert]).is_err());
 }
 
+/// `revoked` or `good` for `cert` from `now` on, by the CA that issued it.
+fn response(
+    now: &Time,
+    cert: &Certificate,
+    ca: &Certificate,
+    key: &BoxedEcdsaPrivateKey,
+    good: bool,
+) -> Vec<u8> {
+    use crate::x509::OcspResponseBuilder;
+    let (now, until) = (now.clone(), Some(Time::utc(2044, 1, 1, 0, 0, 0)));
+    let builder = if good {
+        OcspResponseBuilder::good(cert, ca, now, until)
+    } else {
+        OcspResponseBuilder::revoked(cert, ca, now.clone(), until, now, None)
+    };
+    let signed = builder.unwrap().sign(&CertSigner::Ecdsa(key)).unwrap();
+    signed.to_der().to_vec()
+}
+
+/// The veto on a platform's accept: a revocation counts on every certificate
+/// of the path that has an issuer there, wherever and however often the server
+/// sent that certificate, and nothing else does.
+#[test]
+fn system_staples_veto_a_revoked_path() {
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let der = |c: &Certificate| c.to_der().to_vec();
+    let path = [der(&leaf), der(&pki.middle), der(&pki.root)];
+    let now = wall();
+    let of_leaf = |good| Some(response(&now, &leaf, &pki.middle, &pki.issuer, good));
+    let of_middle = |good| Some(response(&now, &pki.middle, &pki.root, &pki.ca, good));
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let revoked = |sent: &[Vec<u8>], ocsp: &[Option<Vec<u8>>], path: &[Vec<u8>]| {
+        let sent = crate::tls::CertChain::new(sent.to_vec()).unwrap();
+        super::staples::revoked(&peer(&sent, &name, false, ocsp, Some(&now)), path, &now)
+    };
+    let sent = &path[..2];
+    assert!(!revoked(sent, &[], &path));
+    assert!(!revoked(sent, &[of_leaf(true), of_middle(true)], &path));
+    assert!(revoked(sent, &[of_leaf(false), of_middle(true)], &path));
+    assert!(revoked(sent, &[of_leaf(true), of_middle(false)], &path));
+    // Sent twice, or behind something else.
+    let twice = [der(&leaf), der(&pki.middle), der(&pki.middle)];
+    assert!(revoked(&twice, &[None, None, of_middle(false)], &path));
+    assert!(revoked(
+        &twice,
+        &[None, of_middle(true), of_middle(false)],
+        &path
+    ));
+    // On another certificate, off the path or without an issuer on it.
+    assert!(!revoked(sent, &[of_middle(false), None], &path));
+    assert!(!revoked(sent, &[None, of_middle(false)], &path[..2]));
+    assert!(!revoked(
+        sent,
+        &[None, of_middle(false)],
+        &[der(&leaf), der(&pki.root)]
+    ));
+    // By somebody else, or unreadable.
+    let forged = Some(response(&now, &pki.middle, &pki.root, &pki.issuer, false));
+    assert!(!revoked(sent, &[None, forged], &path));
+    assert!(!revoked(sent, &[Some(vec![0x30, 0]), Some(vec![0])], &path));
+}
+
 /// Explicit sources replace the environment's: the named file is read, and
 /// one that is missing is an error rather than a fall back to other paths.
 #[cfg(not(windows))]
@@ -626,66 +712,36 @@ fn system_from_sources() {
     );
 }
 
+/// A revocation stapled on the leaf or on the intermediate refuses, on either
+/// platform, and a good response does no harm.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn system_stapled_response() {
+    let now = wall();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    for (leaf_good, middle_good) in [(true, true), (false, true), (true, false)] {
+        // A platform may remember the answer for a serial number, so each case
+        // has an issuer of its own.
+        let pki = Pki::new();
+        let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+        let sent = crate::tls::CertChain::new(pki.chain(&leaf)).unwrap();
+        let ocsp = [
+            Some(response(&now, &leaf, &pki.middle, &pki.issuer, leaf_good)),
+            Some(response(&now, &pki.middle, &pki.root, &pki.ca, middle_good)),
+        ];
+        let verdict = platform(&peer(&sent, &name, false, &ocsp, Some(&now)), &[&pki.root]);
+        let expected = if leaf_good && middle_good {
+            Ok(())
+        } else {
+            Err(Alert::CertificateRevoked)
+        };
+        assert_eq!(verdict, expected, "{leaf_good} {middle_good}");
+    }
+}
+
 #[cfg(windows)]
 mod on_windows {
     use super::*;
-    use crate::x509::OcspResponseBuilder;
-
-    /// The response reaches CryptoAPI, which refuses on the strength of it.
-    #[test]
-    fn system_stapled_response() {
-        let pki = Pki::new();
-        let leaf = pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH);
-        let chain = pki.chain(&leaf);
-        let extras = [Extra::parse(pki.root.to_der().to_vec()).unwrap()];
-        let now = wall();
-        let until = Some(Time::utc(2044, 1, 1, 0, 0, 0));
-        let sign = |b: OcspResponseBuilder| {
-            b.sign(&CertSigner::Ecdsa(&pki.issuer))
-                .unwrap()
-                .to_der()
-                .to_vec()
-        };
-        let revoked = sign(
-            OcspResponseBuilder::revoked(
-                &leaf,
-                &pki.middle,
-                now.clone(),
-                until.clone(),
-                now.clone(),
-                None,
-            )
-            .unwrap(),
-        );
-        let at = wall();
-        let check = |staple| {
-            super::super::windows::check(
-                &chain,
-                &crate::tls::ReferenceName::parse("server.example").unwrap(),
-                false,
-                staple,
-                Some(&at),
-                &extras,
-            )
-        };
-        assert_eq!(check(Some(&revoked)), Err(Alert::CertificateRevoked));
-        // Windows may remember the answer for a serial number. This half only
-        // shows that a good response does no harm: none would do as well.
-        let leaf = pki.numbered_leaf(4, &years(2024, 2044), oid::ID_KP_SERVER_AUTH);
-        let good = sign(OcspResponseBuilder::good(&leaf, &pki.middle, now, until).unwrap());
-        let chain = pki.chain(&leaf);
-        assert_eq!(
-            super::super::windows::check(
-                &chain,
-                &crate::tls::ReferenceName::parse("server.example").unwrap(),
-                false,
-                Some(&good),
-                Some(&at),
-                &extras
-            ),
-            Ok(())
-        );
-    }
 
     /// Windows checks validity at the time it is given, not its own clock:
     /// a chain good today is refused at a time past its notAfter, and with
@@ -694,17 +750,10 @@ mod on_windows {
     fn system_verification_time() {
         let pki = Pki::new();
         let chain = pki.chain(&pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH));
-        let extras = [Extra::parse(pki.root.to_der().to_vec()).unwrap()];
-        let at = |time: Option<&Time>| {
-            super::super::windows::check(
-                &chain,
-                &crate::tls::ReferenceName::parse("server.example").unwrap(),
-                false,
-                None,
-                time,
-                &extras,
-            )
-        };
+        let chain = crate::tls::CertChain::new(chain).unwrap();
+        let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+        let at =
+            |time: Option<&Time>| platform(&peer(&chain, &name, false, &[], time), &[&pki.root]);
         assert_eq!(at(Some(&wall())), Ok(()));
         let later = Time::utc(2050, 1, 1, 0, 0, 0);
         // Windows picks which fault to name, as in `system_private_root`.

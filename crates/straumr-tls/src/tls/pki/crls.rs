@@ -54,10 +54,9 @@ struct StoredCrl {
     issuer_der: Vec<u8>,
 }
 
-/// The index identifies an entry within a store. Bind it to its DER hash
-/// as well because a later OCSP check takes a store separately.
+/// The index of an entry within the one store a search uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CrlId(usize, [u8; 32]);
+pub(super) struct CrlId(usize);
 
 type IndexedCrl<'a> = (CrlId, &'a CertificateRevocationList);
 
@@ -142,9 +141,11 @@ impl CrlStore {
         if !usage.permits(KeyUsageBit::CrlSign) {
             return Err(PathError::KeyUsage(KeyUsageBit::CrlSign));
         }
-        Ok(Coverage::Lists(indices.iter().map(|&index| {
-            (CrlId(index, self.digests[index]), &self.crls[index].crl)
-        })))
+        Ok(Coverage::Lists(
+            indices
+                .iter()
+                .map(|&index| (CrlId(index), &self.crls[index].crl)),
+        ))
     }
 
     /// SHA-256 of every CRL's DER, in insertion order. Session-ticket

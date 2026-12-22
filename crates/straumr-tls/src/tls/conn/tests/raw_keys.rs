@@ -661,6 +661,79 @@ fn tls12_server_without_a_raw_public_key_refuses_a_raw_key_only_client() {
     }
 }
 
+/// Our servers name a type for the client's certificate only if they ask for
+/// one, X.509 no more than another. GnuTLS and rustls servers do it all the
+/// same: a client goes on, and sends none.
+#[test]
+fn a_client_certificate_type_nobody_asked_for_is_harmless() {
+    use crate::tls::{CertType, CertTypePreference};
+    let offer = CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
+    for (unasked, named) in [(false, CertType::X509), (true, CertType::RawPublicKey)] {
+        let (server_config, der) = rsa_server();
+        let mut roots = RootCertStore::new();
+        roots.add_der(der).unwrap();
+        let config = client_config(roots).configure(|opts| {
+            opts.client_cert_type_preference = offer.clone();
+        });
+        let mut crng = HmacDrbg::<Sha256>::new(b"unasked-client", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"unasked-server", b"nonce", &[]);
+        let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
+        let mut server = ServerConnection::new(server_config, srng);
+        server.answers_unasked = unasked;
+        drive_pair(&mut client, &mut server);
+        assert_eq!(server.answers_client_cert_type, unasked);
+        assert_eq!(client.negotiated_client_cert_type(), named);
+        assert!(!client.is_handshaking() && server.peer_certificates().is_none());
+
+        let (server_config, der) = ecdsa_server12();
+        let mut roots = RootCertStore::new();
+        roots.add_der(der).unwrap();
+        let config = client_config12(roots).configure(|opts| {
+            opts.client_cert_type_preference = offer.clone();
+        });
+        let srng = HmacDrbg::<Sha256>::new(b"unasked-server", b"nonce", &[]);
+        let mut client = ClientConnection12::new(config, loopback(), &mut crng).unwrap();
+        let mut server = ServerConnection12::new(server_config, srng);
+        server.answers_unasked = unasked;
+        try_drive_pair(&mut client, &mut server).unwrap();
+        assert_eq!(server.answers_client_cert_type, unasked);
+        assert_eq!(client.negotiated_client_cert_type, named);
+        assert!(!client.is_handshaking() && server.peer_certificates().is_none());
+    }
+}
+
+/// Resumption in TLS 1.2 sends no certificate, so a server that has no raw key
+/// resumes the session of a client that takes nothing else. Without the
+/// session it refuses it.
+#[test]
+fn tls12_resumption_needs_no_certificate_type_in_common() {
+    use crate::tls::{CertType, CertTypePreference, Error, Secret32};
+    let (_, der) = rsa_server12();
+    let mut roots = RootCertStore::new();
+    roots.add_der(der).unwrap();
+    let mut crng = HmacDrbg::<Sha256>::new(b"type-resume-client", b"nonce", &[]);
+    let mut connect = |session: Option<super::StoredSession12>, offer: &[CertType]| {
+        let mut config = client_config12(roots.clone()).configure(|opts| {
+            opts.server_cert_type_preference = CertTypePreference::new(offer);
+        });
+        if let Some(session) = session {
+            config = config.with_session(session);
+        }
+        let mut client = ClientConnection12::new(config, loopback(), &mut crng).unwrap();
+        let config = rsa_server12().0.configure(|opts| {
+            opts.ticket_key = Some(Secret32::new([0x77; 32]));
+        });
+        let srng = HmacDrbg::<Sha256>::new(b"type-resume-server", b"nonce", &[]);
+        let mut server = ServerConnection12::new(config, srng);
+        try_drive_pair(&mut client, &mut server).map(|()| client)
+    };
+    let session = connect(None, &[CertType::X509]).unwrap().take_session();
+    assert!(session.is_some());
+    let raw = [CertType::RawPublicKey];
+    assert!(connect(session, &raw).unwrap().did_resume());
+    assert!(matches!(connect(None, &raw), Err(Error::HandshakeFailure)));
+}
+
 /// A P-256 server identity for the RFC 7250 tests, accepting `prefs` as
 /// its `server_certificate_type` set: the config (a self-signed leaf is
 /// attached so the X.509 path stays available) and the bare SPKI it

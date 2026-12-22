@@ -115,7 +115,7 @@ fn negotiated_parameters_of_a_fresh_handshake() {
         assert!(!c.record_size_limit_negotiated());
         assert_eq!((c.sent_key_updates(), c.peer_key_updates()), (0, 0));
     }
-    assert!(client.peer_ocsp_response().is_none());
+    assert!(client.peer_ocsp_response(0).is_none());
     // A session was issued (the ticket rides on drive_pair's extra round).
     assert!(client.take_session().is_some());
 }

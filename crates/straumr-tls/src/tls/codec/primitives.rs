@@ -398,6 +398,27 @@ mod tests {
             super::super::extension::select_cert_type(None, &raw_only, true, true),
             Err(crate::tls::Error::HandshakeFailure)
         );
+        // Without a certificate to send no type has to fit, but the offer has
+        // to be one.
+        use super::super::extension::select_client_cert_type as client_type;
+        for (body, unsent) in [
+            (Some(&[1, 2][..]), Ok((X509, false))),
+            (Some(&[1, 0]), Ok((X509, false))),
+            (None, Ok((X509, false))),
+            (Some(&[0]), Err(crate::tls::Error::IllegalParameter)),
+            (Some(&[2, 2]), Err(crate::tls::Error::Decode)),
+            (Some(&[1, 2, 0]), Err(crate::tls::Error::Decode)),
+        ] {
+            assert_eq!(client_type(body, &raw_only, true, false), unsent);
+        }
+        assert_eq!(
+            client_type(Some(&[1, 2]), &raw_only, true, true),
+            Ok((RawPublicKey, true))
+        );
+        assert_eq!(
+            client_type(Some(&[1, 0]), &raw_only, true, true),
+            Err(crate::tls::Error::HandshakeFailure)
+        );
         assert_eq!(
             parse_cert_type_selection(&[0], &raw_only),
             Err(crate::tls::Error::IllegalParameter)

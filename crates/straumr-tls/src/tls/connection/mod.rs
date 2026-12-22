@@ -575,7 +575,9 @@ impl Connection {
                 issued: capture.issued,
                 verified: capture.verified,
                 chain: self.peer_certificates().cloned(),
-                ocsp: self.peer_ocsp_response().map(<[u8]>::to_vec),
+                ocsp: peer
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.peer_ocsp_responses.to_vec()),
                 crl: peer.and_then(|p| p.peer_stapled_crl).map(<[u8]>::to_vec),
             })
         };
@@ -878,22 +880,26 @@ impl Connection {
     }
 
     /// RFC 7250 client certificate format, defaulting to X.509 before selection.
-    /// A format does not imply the client presented a certificate.
+    /// A format does not imply the client presented a certificate, or that the
+    /// server asked for one.
     pub fn negotiated_client_cert_type(&self) -> super::CertType {
         self.engine.negotiated().client_cert_type
     }
 
-    /// Client: the DER `OCSPResponse` the server stapled for its leaf (RFC 6066
-    /// §8 / RFC 6960), when it did. One on another certificate of the chain is
-    /// neither judged nor kept. Unverified in platform and dangerous modes.
-    /// A resumed client reports the staple of the session it resumed, or
-    /// none if that session had none. `None` until the handshake has
-    /// completed, like [`peer_certificates`](Self::peer_certificates).
-    pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
-        if let Some(e) = self.resumed_evidence() {
-            return e.ocsp.as_deref();
-        }
-        self.established()?.peer_ocsp_response
+    /// Client: the DER `OCSPResponse` the server stapled (RFC 6066 §8 / RFC
+    /// 6960) on the certificate at `index` of
+    /// [`peer_certificates`](Self::peer_certificates), when it did. Index 0 is
+    /// the leaf, and TLS 1.2 has no place for others. Unverified in platform
+    /// and dangerous modes, and on a certificate the path did not need.
+    /// A resumed client reports the staples of the session it resumed. `None`
+    /// until the handshake has completed.
+    pub fn peer_ocsp_response(&self, index: usize) -> Option<&[u8]> {
+        let responses = if let Some(e) = self.resumed_evidence() {
+            &e.ocsp
+        } else {
+            self.established()?.peer_ocsp_responses
+        };
+        responses.get(index)?.as_deref()
     }
 
     /// RFC 8449: `true` when both sides sent `record_size_limit`, so the

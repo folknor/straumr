@@ -60,6 +60,8 @@ pub(crate) enum PathError {
     Signature(SignatureRefusal),
     InvalidSignature,
     Expired,
+    /// A response stapled on a certificate of the path does not vouch for it.
+    OcspResponse,
     Revoked,
     UnknownIssuer,
     SelfSigned,
@@ -68,15 +70,18 @@ pub(crate) enum PathError {
 
 impl PathError {
     /// Failed issuer matches are less informative than a verified self
-    /// signature. Neither can displace an actual path constraint failure.
+    /// signature. Neither can displace an actual path constraint failure. A
+    /// staple is judged last, on a path that is complete but for it, so it
+    /// says more than what stopped the other paths, a revocation aside.
     fn severity(&self) -> u8 {
         match self {
             Self::UnknownIssuer => 0,
             Self::InvalidSignature | Self::ExactAnchorRequired | Self::RejectedIssuer => 1,
             Self::SelfSigned => 2,
             Self::Expired => 4,
-            Self::Revoked => 5,
-            Self::Limit(_) => 6,
+            Self::OcspResponse => 5,
+            Self::Revoked => 6,
+            Self::Limit(_) => 7,
             _ => 3,
         }
     }
@@ -119,6 +124,7 @@ impl PathError {
             Self::Signature(SignatureRefusal::DisallowedAlgorithm) => Cause::DisallowedAlgorithm,
             Self::InvalidSignature => Cause::InvalidSignature,
             Self::Expired => Cause::Expired,
+            Self::OcspResponse => Cause::OcspResponse,
             Self::Revoked => Cause::Revoked,
             Self::UnknownIssuer => Cause::UnknownIssuer,
             Self::SelfSigned => Cause::SelfSigned,
@@ -152,12 +158,19 @@ impl From<crate::x509::Error> for PathError {
     }
 }
 
+impl From<crate::x509::ocsp::OcspCheckError> for PathError {
+    fn from(_: crate::x509::ocsp::OcspCheckError) -> Self {
+        Self::OcspResponse
+    }
+}
+
 impl From<PathError> for Error {
     fn from(error: PathError) -> Self {
         match error {
             PathError::UnknownIssuer => Self::UnknownIssuer,
             PathError::SelfSigned => Self::SelfSignedCertificate,
             PathError::Expired => Self::CertificateExpired,
+            PathError::OcspResponse => Self::OcspResponseInvalid,
             PathError::Revoked => Self::CertificateRevoked,
             PathError::Limit(_) | PathError::PathDepth => Self::PathLimit,
             _ => Self::BadCertificate,
@@ -213,6 +226,7 @@ mod tests {
             SelfSigned,
             Distrusted,
             Expired,
+            OcspResponse,
             Revoked,
             Limit(super::Limit::Signatures),
         ]

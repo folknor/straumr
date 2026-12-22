@@ -31,7 +31,9 @@ pub(super) struct Evidence {
     /// behind here could make a session pass where a full handshake on the
     /// same evidence fails, as with a CRL that revokes a leaf pinned then and
     /// judged by its CA now.
-    pub(super) ocsp: Option<Vec<u8>>,
+    /// By position in `chain`, on certificates no path needed as well: with
+    /// other roots one may.
+    pub(super) ocsp: Vec<Option<Vec<u8>>>,
     pub(super) crl: Option<Vec<u8>>,
 }
 
@@ -83,7 +85,7 @@ impl ResumptionSession {
             &trust,
             chain,
             super::super::conn::peer::Stapled {
-                ocsp: evidence.ocsp.as_deref(),
+                ocsp: &evidence.ocsp,
                 crl: evidence.crl.as_deref(),
             },
             name,

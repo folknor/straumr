@@ -215,3 +215,108 @@ fn pinned_raw_public_key_still_negotiates_tls13_when_available() {
         );
     }
 }
+
+/// A server names a type for the client's certificate only if it asks for one
+/// (RFC 7250 section 4.2), so not under a PSK either, and it refuses a client
+/// for want of a common type only over a certificate that will be sent.
+#[test]
+fn a_certificate_type_matters_only_for_a_certificate_that_is_sent() {
+    use crate::tls::{CertType, CertTypePreference, ClientAuth, ExternalPsk, RootCertStore};
+    use CertType::{RawPublicKey, X509};
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    let both = CertTypePreference::new(&[RawPublicKey, X509]);
+    let raw = CertTypePreference::new(&[RawPublicKey]);
+    let x509 = CertTypePreference::new(&[X509]);
+    let (server_cfg, spki) = rpk_auto_server_cfg();
+    let psk = || ExternalPsk::new(b"types".to_vec(), alloc::vec![7; 32]).unwrap();
+    // Whether the server asks, whether a PSK authenticates, what the server
+    // takes and the client offers, and the type both ends then go by. X.509
+    // for a client that did not offer it shows that the server said nothing:
+    // the client would refuse such an answer.
+    for (version, asks, with_psk, takes, offer, named) in [
+        (TLSv1_2, false, false, &both, &both, Ok(X509)),
+        (TLSv1_3, false, false, &both, &both, Ok(X509)),
+        (TLSv1_2, true, false, &both, &both, Ok(RawPublicKey)),
+        (TLSv1_3, true, false, &both, &both, Ok(RawPublicKey)),
+        (TLSv1_3, true, true, &both, &both, Ok(X509)),
+        (TLSv1_2, false, false, &both, &raw, Ok(X509)),
+        (TLSv1_3, false, false, &both, &raw, Ok(X509)),
+        (TLSv1_3, true, true, &both, &raw, Ok(X509)),
+        (TLSv1_2, false, false, &x509, &raw, Ok(X509)),
+        (TLSv1_3, false, false, &x509, &raw, Ok(X509)),
+        (TLSv1_3, true, true, &x509, &raw, Ok(X509)),
+        (
+            TLSv1_2,
+            true,
+            false,
+            &x509,
+            &raw,
+            Err(Error::HandshakeFailure),
+        ),
+        (
+            TLSv1_3,
+            true,
+            false,
+            &x509,
+            &raw,
+            Err(Error::HandshakeFailure),
+        ),
+    ] {
+        let case = (version, asks, with_psk, takes, offer);
+        let mut server = server_cfg
+            .to_builder()
+            .versions(version, version)
+            .client_cert_type_preference(takes.clone())
+            .add_expected_client_raw_public_key(spki.clone());
+        let mut client = Config::builder()
+            .os_rng()
+            .versions(version, version)
+            .server_name("tls.example")
+            .verify_certificates(false)
+            .client_cert_type_preference(offer.clone());
+        if asks {
+            server = server.client_auth(ClientAuth::new(RootCertStore::new(), false));
+        }
+        if with_psk {
+            server = server.external_psk(psk());
+            client = client.external_psk(psk());
+        }
+        let mut client = Connection::client(&client.build().unwrap()).unwrap();
+        let mut server = Connection::server(&server.build().unwrap()).unwrap();
+        let outcome = try_drive_pair(&mut client, &mut server);
+        match named {
+            Ok(named) => {
+                assert_eq!(outcome, Ok(()), "{case:?}");
+                assert_eq!(client.psk_key_exchange_mode().is_some(), with_psk);
+                for end in [&client, &server] {
+                    assert_eq!(end.negotiated_client_cert_type(), named, "{case:?}");
+                }
+            }
+            Err(refusal) => assert_eq!(outcome, Err(refusal), "{case:?}"),
+        }
+    }
+
+    // The same for the server's own certificate, of which a PSK handshake has
+    // none. A type both have is still named there: some clients insist on it.
+    for (offer, named) in [(&raw, X509), (&both, RawPublicKey)] {
+        let mut server = server_cfg.to_builder().external_psk(psk());
+        if named == X509 {
+            server = server.server_cert_type_preference(x509.clone());
+        }
+        let client = Config::builder()
+            .os_rng()
+            .versions(TLSv1_3, TLSv1_3)
+            .server_name("tls.example")
+            .verify_certificates(false)
+            .server_cert_type_preference(offer.clone())
+            .add_expected_raw_public_key(spki.clone())
+            .external_psk(psk())
+            .build()
+            .unwrap();
+        let mut client = Connection::client(&client).unwrap();
+        let mut server = Connection::server(&server.build().unwrap()).unwrap();
+        assert_eq!(try_drive_pair(&mut client, &mut server), Ok(()));
+        assert!(client.external_psk_identity().is_some());
+        assert_eq!(client.negotiated_server_cert_type(), named);
+    }
+}

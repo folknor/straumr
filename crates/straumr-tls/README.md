@@ -167,8 +167,8 @@ The first DER certificate is the leaf. The rest form an unordered issuer
 pool. Issuer names must match the subject DER exactly. Multi-valued RDNs
 must use DER set ordering. Up to 64 certificates, 128 KiB each and 512 KiB
 total, can supply a path of at most ten certificates below the anchor.
-Search shares a budget of 64 signatures including CRLs, 512 candidate
-expansions, 32 complete paths and 100,000 name comparisons. Exhaustion
+Search shares a budget of 64 signatures including CRLs and OCSP responses, 512
+candidate expansions, 32 complete paths and 100,000 name comparisons. Exhaustion
 fails validation. The default policy requires RSA keys of at least 2048 bits
 and permits SHA-512 with RSA PKCS#1 for certificates and status signatures.
 
@@ -180,9 +180,16 @@ The issuing anchor's own dates are outside the path. CRLs are opt-in per
 issuer. An issuer no configured or stapled CRL names is not checked. Once one
 names it, a usable CRL must decide: signed by the issuer under the policy,
 current, with a CRL number, from an issuer whose key usage allows CRL
-signing. If none is usable the path fails. An OCSP response stapled on the leaf
-must validate. Of one that a TLS 1.3 server staples on another certificate only
-the TLS framing is checked: it is neither read nor judged. A stapled CRL must be one `CrlStore::add_der` takes, even when the
+signing. If none is usable the path fails. An OCSP response has to vouch for
+the certificate it is stapled on: signed by its issuer or a responder the
+issuer authorized, current, and `good`. That holds for the leaf and, in TLS 1.3,
+for every intermediate of the path. A path with a response that does not is
+passed over, like one a CRL revokes a certificate of, and the server is refused
+if no other holds. A response counts only on a path that is complete but for it,
+so one on a certificate of no such path decides nothing.
+Pinning a CA-issued leaf leaves nobody to judge its response by: a server that
+staples one is then refused, unless the store also trusts the CA. A stapled CRL
+must be one `CrlStore::add_der` takes, even when the
 leaf is pinned or another CRL is usable: malformed, or with a critical
 extension the crate does not know, a delta indicator or an issuing distribution
 point, it refuses the server, with `StapledCrlInvalid` if nothing else is
@@ -209,7 +216,7 @@ fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
 ```
 
 That judges at the handshake's own verification time and covers the stapled
-OCSP response and CRL. The service name is compared unless the configuration of
+OCSP responses and CRL. The service name is compared unless the configuration of
 the handshake exempts it, see `dangerously_accept_invalid_hostnames` below.
 Turning certificate verification off is no exemption. `verify_client_with` does
 the same for a client certificate, against the policy's roots, and the
@@ -244,11 +251,11 @@ seconds in total on fetching revocation data. A status that stays unknown,
 as without a network, does not fail the handshake. Missing intermediates and
 roots are fetched under the limits Windows has for that. The whole check
 blocks the thread that feeds the connection and no timeout interrupts it.
-A stapled OCSP response is passed on. One that verifies against the leaf's issuer
-and says revoked refuses even if Windows did not use it. On macOS
-Security.framework decides in every full handshake, with the current keychain
-trust settings. Elsewhere, and on macOS with explicit sources, `SystemTrust` is
-the built-in verifier over an installed root bundle, read once.
+On macOS Security.framework decides in every full handshake, with the current keychain
+trust settings. Both are given every stapled OCSP response. If one verifies along
+the path the system chose and says that a certificate there is revoked, the
+server is refused even if the system did not use it. Elsewhere, and on macOS
+with explicit sources, `SystemTrust` is the built-in verifier over an installed root bundle, read once.
 
 Extra roots must be self-issued. On Windows they count only if the root being
 unknown is the sole thing wrong with the path Windows chose.
@@ -281,7 +288,7 @@ hands it back only if it holds the name mismatch and nothing else. A list that
 looks any different is a refusal.
 
 Before offering a verified session, the client rechecks the original chain,
-name, OCSP response and stapled CRL with the current policy. Renewal retains the original age
+name, OCSP responses and stapled CRL with the current policy. Renewal retains the original age
 limit of one day for TLS 1.2 or seven days for TLS 1.3. Client credentials,
 custom verifiers, raw keys and external PSKs disable client tickets.
 A server configured for optional or required client authentication ignores

@@ -1,19 +1,18 @@
 //! CRL and stapled OCSP evaluation for certificate paths (RFC 6066 §8 /
 //! RFC 8446 §4.4.2.1 / RFC 6960).
 //!
-//! A stapled `OCSPResponse` speaks about the end-entity certificate and is
-//! signed by (or delegated from) the certificate that *issued* it. The
+//! A stapled `OCSPResponse` speaks about the certificate it came with and is
+//! signed by (or delegated from) the certificate that *issued* that one. The
 //! chain verifier ([`super::search`]) closes the path at the first
 //! certificate anchored by the store and discards whatever the peer sent
-//! above it, so the leaf's issuer is NOT simply `chain[1]`: when the leaf
-//! anchors directly on a stored root, `chain[1]` - if present - is an
+//! above it, so the issuer is NOT simply the next certificate sent: when the
+//! leaf anchors directly on a stored root, `chain[1]` - if present - is an
 //! arbitrary peer-chosen certificate nobody validated. Evaluating the staple
 //! against it would let a peer holding a revoked leaf append a self-signed
 //! "issuer" and staple a self-signed `good` for it (and, less dramatically,
 //! break stapling whenever `chain[1]` is a cross-certificate rather than the
-//! anchor). The verified path supplies the issuer to
-//! `check_stapled_ocsp_for_issuer` - the matched trust anchor or the CA that
-//! signed the leaf.
+//! anchor). The search supplies the issuer to `check_staple`: the matched
+//! trust anchor or the CA one step up the path it completed.
 
 use super::crls::{Coverage, CrlStore};
 use super::error::PathError;
@@ -25,19 +24,8 @@ use crate::x509::{
     ocsp::OcspCheckError,
 };
 
-#[cfg(test)]
-use super::verify::leaf_issuer;
 use crate::signature_registry::SignaturePolicy;
-use crate::tls::Error;
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspSigner, Time};
-#[cfg(test)]
-use alloc::vec::Vec;
-
-struct CheckedStaple<'a> {
-    status: OcspCertStatus,
-    responder: Option<CertFields<'a>>,
-    issuer_key: AnyPublicKey,
-}
 
 impl OcspResponse {
     /// Checks the response using [`SignaturePolicy::modern()`] for every signature.
@@ -65,9 +53,14 @@ impl OcspResponse {
     ///   (RFC 6960 §4.2.2.2) and that the responder
     ///   cert is still inside its own validity period, then uses the responder
     ///   key to verify the OCSP signature.
-    /// - Freshness: requires the matching `SingleResponse` to have
-    ///   `thisUpdate <= now` and (when present) `now < nextUpdate`.
-    /// - Match: see [`find_response_for`](Self::find_response_for).
+    /// - Freshness: requires `thisUpdate <= now` and (when present)
+    ///   `now < nextUpdate`.
+    /// - Match: every `SingleResponse` about the certificate counts. A current
+    ///   one that says revoked decides, and one that is not current is an
+    ///   error even beside a good one.
+    ///
+    /// That `issuer` issued `leaf` is for the caller to have established: only
+    /// the key, not the names, is held against the two here.
     ///
     /// [`OcspCheckError`] distinguishes signature and authorization
     /// failures from stale status, a missing row or a nonce mismatch.
@@ -78,13 +71,8 @@ impl OcspResponse {
         issuer: &Certificate,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<OcspCertStatus, OcspCheckError> {
-        self.check_staple(
-            &leaf.serial_number()?,
-            issuer.subject_der()?,
-            issuer.spki_der()?,
-            opts,
-        )
-        .map(|verified| verified.status)
+        self.check_for_cert_with_issuer_info(leaf, issuer.subject_der()?, issuer.spki_der()?, opts)
+            .map(|verified| verified.status)
     }
 
     /// [`check_for_cert_with_options`](Self::check_for_cert_with_options)
@@ -111,92 +99,70 @@ impl OcspResponse {
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        let checked = self.check_staple(
-            &leaf.serial_number()?,
-            issuer_name_der,
-            issuer_spki_der,
-            opts,
-        )?;
-        let signer = match checked.responder {
-            None => OcspSigner::Issuer,
-            Some(cert) => OcspSigner::Delegated(cert.into_certificate()),
-        };
-        Ok(VerifiedStaple {
-            status: checked.status,
-            signer,
-        })
-    }
-
-    fn check_staple(
-        &self,
-        serial: &crate::x509::SerialNumber,
-        issuer_name_der: &[u8],
-        issuer_spki_der: &[u8],
-        opts: &OcspCheckOptions<'_>,
-    ) -> Result<CheckedStaple<'_>, OcspCheckError> {
-        let policy = opts.policy;
-        // 1. Signature. Try the issuer key first; fall back to a delegated
-        //    responder cert if present. Both the BasicOCSPResponse signature
-        //    and the responder cert's signature are gated by `policy`.
         // Read and admitted by the same policy that judges the chain, so a
         // lowered RSA floor that verifies the chain also reads its issuer
         // here.
-        let issuer_key = policy.key_from_spki(issuer_spki_der)?;
-        let responder =
-            if let Err(direct) = self.verify_signature_with_policy(&issuer_key, policy) {
-                let der = self.responder_der()?.ok_or(direct)?;
-                let ParsedCert {
-                    fields: responder,
-                    key: responder_key,
-                } = Certificate::decode_checked(der)?;
-                // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
-                let role = CaRole::OcspResponder;
-                if responder.issuer != issuer_name_der {
-                    return Err(OcspCheckError::ResponderIssuer);
-                }
-                let usage = responder.usage;
-                if !role.permits_usage(usage) {
-                    return Err(OcspCheckError::ResponderKeyUsage);
-                }
-                // A delegated responder may sign status responses. Its
-                // basicConstraints and keyUsage must permit the responder role.
-                if !responder.constraints.status.permits(usage, role) {
-                    return Err(OcspCheckError::ResponderCa);
-                }
-                // The responder cert chains back to the issuer (single hop -
-                // RFC 6960 §4.2.2.2 requires the delegation come from the same
-                // CA that issued the certificate the response covers). Gate the
-                // responder cert's own signatureAlgorithm through `policy` before
-                // verifying it, mirroring `verify_cert_against_issuer`.
-                super::verify::verify_cert_against_issuer(&responder, &issuer_key, policy)
-                    .map_err(|err| match err {
-                        PathError::Signature(_) => OcspCheckError::SignaturePolicy,
-                        _ => OcspCheckError::ResponderSignature,
-                    })?;
-                // ...with id-kp-OCSPSigning in its EKU.
-                let ekus = &responder.constraints.eku;
-                if !role.permits_eku(ekus, &KeyPurpose::OCSP_SIGNING) {
-                    return Err(OcspCheckError::ResponderPurpose);
-                }
-                // Responders are end entities. Their role has no processing
-                // for name constraints or certificate policy extensions.
-                role.check_critical_extensions(&responder)
-                    .map_err(OcspCheckError::ResponderCriticalExtension)?;
-                if !responder.validity.accepts(opts.now) {
-                    return Err(OcspCheckError::ResponderValidity);
-                }
-                self.verify_signature_with_policy(&responder_key, policy)?;
-                Some(responder)
-            } else {
-                None
-            };
+        let issuer_key = opts.policy.key_from_spki(issuer_spki_der)?;
+        let responder = self.authenticate(issuer_name_der, &issuer_key, opts, || {
+            Ok::<_, OcspCheckError>(())
+        })?;
+        // The issuer's name as the certificate has it. A platform can pair two
+        // certificates whose names are equal and encoded differently.
+        let status = self.checked_status(
+            &leaf.serial_number()?,
+            leaf.issuer_der()?,
+            issuer_spki_der,
+            opts,
+        )?;
+        let signer = match responder {
+            None => OcspSigner::Issuer,
+            Some(cert) => OcspSigner::Delegated(cert.into_certificate()),
+        };
+        Ok(VerifiedStaple { status, signer })
+    }
 
-        let status = self.checked_status(serial, issuer_name_der, issuer_spki_der, opts)?;
-        Ok(CheckedStaple {
-            status,
-            responder,
-            issuer_key,
-        })
+    /// Who signed the response: the issuer itself (`None`), or a responder it
+    /// certified for that. Both the `BasicOCSPResponse` signature and the
+    /// responder certificate's are gated by the policy. `charge` is asked
+    /// before each signature check, and what it says ends the matter.
+    ///
+    /// What the relying party thinks of the responder beyond that, its
+    /// distrust and its revocation, is still to be asked.
+    fn authenticate<E: From<OcspCheckError>>(
+        &self,
+        issuer_name_der: &[u8],
+        issuer_key: &AnyPublicKey,
+        opts: &OcspCheckOptions<'_>,
+        mut charge: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<CertFields<'_>>, E> {
+        let policy = opts.policy;
+        charge()?;
+        let Err(direct) = self.verify_signature_with_policy(issuer_key, policy) else {
+            return Ok(None);
+        };
+        let der = self
+            .responder_der()
+            .map_err(OcspCheckError::from)?
+            .ok_or(direct)?;
+        let ParsedCert {
+            fields: responder,
+            key: responder_key,
+        } = Certificate::decode_checked(der).map_err(OcspCheckError::from)?;
+        check_responder(&responder, issuer_name_der, opts.now)?;
+        // The responder cert chains back to the issuer (single hop - RFC 6960
+        // §4.2.2.2 requires the delegation come from the same CA that issued
+        // the certificate the response covers). Gate the responder cert's own
+        // signatureAlgorithm through `policy` before verifying it.
+        charge()?;
+        super::verify::verify_cert_against_issuer(&responder, issuer_key, policy).map_err(
+            |err| match err {
+                PathError::Signature(_) => OcspCheckError::SignaturePolicy,
+                _ => OcspCheckError::ResponderSignature,
+            },
+        )?;
+        charge()?;
+        self.verify_signature_with_policy(&responder_key, policy)?;
+        Ok(Some(responder))
     }
 
     /// Like [`check_for_cert`](Self::check_for_cert), but additionally
@@ -232,37 +198,72 @@ impl OcspResponse {
     }
 }
 
-/// Verify a test path and check the staple against its authenticated issuer.
-#[cfg(test)]
-fn check_stapled_ocsp(
-    store: &RootCertStore,
-    chain: &[Vec<u8>],
-    ocsp_der: &[u8],
-    policy: &SignaturePolicy,
+/// Whether a certificate has what a delegated responder of the CA named
+/// `issuer_name_der` needs, its signature aside.
+fn check_responder(
+    responder: &CertFields<'_>,
+    issuer_name_der: &[u8],
     now: &Time,
-) -> Result<(), Error> {
-    use super::search::{ChainPurpose, CheckTime, Verifier};
-    let crls = CrlStore::new();
-    let verified = Verifier::new(
-        store,
-        &crls,
-        CheckTime::At(now),
-        policy,
-        ChainPurpose::Server,
-    )
-    .verify(chain)?;
-    check_stapled_ocsp_for_issuer(
-        store,
-        &crls,
-        &verified.leaf_issuer,
-        verified.serial(),
-        ocsp_der,
-        policy,
-        now,
-    )
+) -> Result<(), OcspCheckError> {
+    // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
+    let role = CaRole::OcspResponder;
+    if responder.issuer != issuer_name_der {
+        return Err(OcspCheckError::ResponderIssuer);
+    }
+    let usage = responder.usage;
+    if !role.permits_usage(usage) {
+        return Err(OcspCheckError::ResponderKeyUsage);
+    }
+    // A delegated responder may sign status responses. Its
+    // basicConstraints and keyUsage must permit the responder role.
+    if !responder.constraints.status.permits(usage, role) {
+        return Err(OcspCheckError::ResponderCa);
+    }
+    if !role.permits_eku(&responder.constraints.eku, &KeyPurpose::OCSP_SIGNING) {
+        return Err(OcspCheckError::ResponderPurpose);
+    }
+    // Responders are end entities. Their role has no processing
+    // for name constraints or certificate policy extensions.
+    role.check_critical_extensions(responder)
+        .map_err(OcspCheckError::ResponderCriticalExtension)?;
+    if !responder.validity.accepts(now) {
+        return Err(OcspCheckError::ResponderValidity);
+    }
+    Ok(())
 }
 
-/// Bind the staple to the path selected with the caller's CRLs.
+/// A response as the peer sent it, for one certificate.
+pub(super) struct Staple {
+    /// Position in the peer's chain of the entry that carried it. It names the
+    /// response, since one certificate can be sent twice.
+    pub(super) entry: usize,
+    /// `None` if it is no DER sequence.
+    pub(super) response: Option<OcspResponse>,
+}
+
+/// What a certificate of a path is checked against: the certificate or anchor
+/// one step up.
+#[derive(Clone, Copy)]
+pub(super) struct IssuerView<'a> {
+    pub(super) name: &'a [u8],
+    /// The `SubjectPublicKeyInfo` as encoded: a `CertID` hashes these bytes,
+    /// not `key` encoded again.
+    pub(super) spki: &'a [u8],
+    pub(super) key: &'a super::search::IssuerKey,
+    pub(super) usage: KeyUsage,
+}
+
+/// The trust a path is judged under, at one time.
+#[derive(Clone, Copy)]
+pub(super) struct Rules<'a> {
+    pub(super) roots: &'a RootCertStore,
+    pub(super) crls: &'a CrlStore,
+    pub(super) time: CheckTime<'a>,
+    pub(super) policy: &'a SignaturePolicy,
+}
+
+/// Judges a response that came with `cert` against `issuer`, which signed it.
+/// Only `good` passes.
 ///
 /// A response the issuer signed itself needs nothing more. One signed by a
 /// delegated responder (RFC 6960 §4.2.2.2) rests on a CA-issued end-entity
@@ -272,54 +273,53 @@ fn check_stapled_ocsp(
 /// * the store's distrust list, by fingerprint and by public key;
 /// * revocation, per RFC 6960 §4.2.2.2.1. A responder certificate carrying
 ///   `id-pkix-ocsp-nocheck` is exempt, as the CA asked. Otherwise it is
-///   checked against `crls` exactly as the leaf it speaks for: no CRL
+///   checked against `crls` exactly as the certificate it speaks for: no CRL
 ///   naming the issuer means none was asked for, a usable CRL decides, and
 ///   CRLs that name the issuer without one being usable leave its status
 ///   undetermined and the staple refused. A revoked or undetermined
-///   responder makes the staple invalid, not the leaf revoked.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn check_stapled_ocsp_for_issuer(
-    store: &RootCertStore,
-    crls: &super::CrlStore,
-    issuer: &super::verify::LeafIssuer,
-    serial: &crate::x509::SerialNumber,
-    ocsp_der: &[u8],
-    policy: &SignaturePolicy,
-    now: &Time,
-) -> Result<(), Error> {
-    let invalid = |_| Error::OcspResponseInvalid;
-    let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(invalid)?;
-    let verified = resp
-        .check_staple(
-            serial,
-            &issuer.identity.name_der,
-            &issuer.identity.spki_der,
-            &OcspCheckOptions::new(policy, now),
-        )
-        .map_err(|_| Error::OcspResponseInvalid)?;
-    if let Some(responder) = verified.responder {
-        store
+///   responder makes the staple unusable, not `cert` revoked.
+///
+/// Every signature check debits the allowance of the search. Running out of it
+/// is told as such: it says nothing about the response.
+pub(super) fn check_staple(
+    staple: &Staple,
+    cert: &CertFields<'_>,
+    issuer: &IssuerView<'_>,
+    rules: &Rules<'_>,
+    work: &mut super::search::SignatureWork,
+) -> Result<(), PathError> {
+    let response = staple.response.as_ref().ok_or(PathError::OcspResponse)?;
+    // No time, no freshness: only isolated tests search without one.
+    let now = rules.time.instant().ok_or(PathError::OcspResponse)?;
+    let opts = OcspCheckOptions::new(rules.policy, now);
+    let delegated = work.authenticate_staple(staple.entry, issuer.key.digest(), |charge| {
+        response
+            .authenticate(issuer.name, issuer.key.key(), &opts, charge)
+            .map(|responder| responder.is_some())
+    })?;
+    if delegated {
+        // The bytes just authenticated, whether now or on an earlier path.
+        let unusable = |_| PathError::OcspResponse;
+        let der = response
+            .responder_der()
+            .map_err(unusable)?
+            .ok_or(PathError::OcspResponse)?;
+        let responder = Certificate::decode_checked(der).map_err(unusable)?.fields;
+        rules
+            .roots
             .check_distrust(responder.der, responder.spki)
-            .map_err(|_| Error::OcspResponseInvalid)?;
+            .map_err(|_| PathError::OcspResponse)?;
         if !responder.ocsp_nocheck {
-            // Each client evaluates a single leaf staple. Continue from
-            // the selected path's remaining allowance and CRL memo.
-            check_revocation(
-                &responder,
-                &super::search::IssuerKey::new(verified.issuer_key),
-                issuer.identity.key_usage,
-                crls,
-                CheckTime::At(now),
-                policy,
-                &mut issuer.signatures.clone(),
-            )
-            .map_err(|_| Error::OcspResponseInvalid)?;
+            check_revocation(&responder, issuer, rules, work).map_err(|e| match e {
+                PathError::Limit(_) => e,
+                _ => PathError::OcspResponse,
+            })?;
         }
     }
-    match verified.status {
+    match response.checked_status(&cert.serial, cert.issuer, issuer.spki, &opts)? {
         OcspCertStatus::Good => Ok(()),
-        OcspCertStatus::Revoked { .. } => Err(Error::CertificateRevoked),
-        OcspCertStatus::Unknown => Err(Error::OcspResponseInvalid),
+        OcspCertStatus::Revoked { .. } => Err(PathError::Revoked),
+        OcspCertStatus::Unknown => Err(PathError::OcspResponse),
     }
 }
 
@@ -331,17 +331,15 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
 /// key and policy. Any usable list can establish revocation.
 pub(super) fn check_revocation(
     cert: &CertFields<'_>,
-    issuer: &super::search::IssuerKey,
-    issuer_key_usage: KeyUsage,
-    crls: &CrlStore,
-    now: CheckTime<'_>,
-    policy: &SignaturePolicy,
+    issuer: &IssuerView<'_>,
+    rules: &Rules<'_>,
     work: &mut super::search::SignatureWork,
 ) -> Result<(), PathError> {
-    let Coverage::Lists(candidates) = crls.coverage(cert.issuer, issuer_key_usage)? else {
+    let Coverage::Lists(candidates) = rules.crls.coverage(cert.issuer, issuer.usage)? else {
         return Ok(());
     };
-    let (issuer_key, issuer_digest) = (issuer.key(), issuer.digest());
+    let policy = rules.policy;
+    let (issuer_key, issuer_digest) = (issuer.key.key(), issuer.key.digest());
     let mut usable = false;
     use straumr_diagnostics::{CrlRejection, Event, report};
     for (id, crl) in candidates {
@@ -360,7 +358,7 @@ pub(super) fn check_revocation(
             report!(Event::TlsCrlSkipped(CrlRejection::MissingOrInvalidNumber));
             continue;
         }
-        if let Some(n) = now.instant() {
+        if let Some(n) = rules.time.instant() {
             let this_update = crl
                 .this_update()
                 .map_err(|_| PathError::RevocationUndetermined)?;
@@ -395,19 +393,49 @@ mod ocsp_tests {
     use super::*;
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
-    use crate::tls::pki::CrlStore;
+    use crate::tls::Error;
     use crate::tls::pki::{
-        search::{ChainPurpose, CheckTime, Verifier},
+        search::{ChainPurpose, Verifier},
         test_support::validity,
-        verify::IssuerIdentity,
     };
     use crate::x509::{
         AnyPublicKey, CertSigner, DistinguishedName, OcspResponseBuilder, extension,
     };
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
 
     fn now() -> Time {
         Time::utc(2026, 5, 1, 0, 0, 0)
+    }
+
+    /// Verifies a chain with a response stapled on its leaf.
+    fn check_stapled_ocsp(
+        store: &RootCertStore,
+        chain: &[Vec<u8>],
+        ocsp_der: &[u8],
+        policy: &SignaturePolicy,
+        now: &Time,
+    ) -> Result<(), Error> {
+        check_with_crls(store, &CrlStore::new(), chain, ocsp_der, policy, now)
+    }
+
+    fn check_with_crls(
+        store: &RootCertStore,
+        crls: &CrlStore,
+        chain: &[Vec<u8>],
+        ocsp_der: &[u8],
+        policy: &SignaturePolicy,
+        now: &Time,
+    ) -> Result<(), Error> {
+        Verifier::new(
+            store,
+            crls,
+            CheckTime::At(now),
+            policy,
+            ChainPurpose::Server,
+        )
+        .with_staples(&[Some(ocsp_der.to_vec())])
+        .verify(chain)
+        .map(|_| ())
     }
 
     /// A `good` staple for `leaf`, with the `CertID` computed over `issuer`
@@ -591,24 +619,6 @@ mod ocsp_tests {
         )
         .unwrap();
         let chain = vec![der(&leaf), der(&intermediate), der(&p.root)];
-        let verified = Verifier::new(
-            &p.store,
-            &CrlStore::new(),
-            CheckTime::At(&now()),
-            &policy,
-            ChainPurpose::Server,
-        )
-        .verify(&chain)
-        .unwrap();
-        assert_eq!(
-            verified.leaf_issuer.identity,
-            IssuerIdentity {
-                name_der: intermediate.subject_der().unwrap().to_vec(),
-                spki_der: intermediate.spki_der().unwrap().to_vec(),
-                key_usage: crate::x509::KeyUsage::Absent,
-            }
-        );
-
         let staple = good_staple(&leaf, &intermediate, &CertSigner::Rsa(&int_key));
         check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now()).unwrap();
 
@@ -677,8 +687,12 @@ mod ocsp_tests {
         run(&by_key, &direct).unwrap();
     }
 
+    /// The search and the responses it judges share one allowance: a direct
+    /// response costs one signature and a delegated one three, on top of the
+    /// leaf's own. The CRLs a responder is checked against are paid for already.
+    /// Running out says nothing about the response.
     #[test]
-    fn responder_reuses_path_crls_but_cannot_restart_the_signature_budget() {
+    fn a_staple_spends_the_allowance_of_the_search() {
         use crate::x509::{CrlBuilder, limits::VERIFY_LIMITS};
         let p = pki();
         let policy = SignaturePolicy::modern();
@@ -697,55 +711,43 @@ mod ocsp_tests {
             ],
         )
         .unwrap();
-        let staple = OcspResponseBuilder::good(&p.leaf, &p.root, now(), None)
+        let delegated = OcspResponseBuilder::good(&p.leaf, &p.root, now(), None)
             .unwrap()
             .delegated_responder_cert(der(&responder))
             .sign(&CertSigner::Rsa(&p.bogus_key))
             .unwrap();
-
-        // One leaf edge and all remaining slots spent on CRL entries.
-        let clean = CrlBuilder::new(&name, now(), None).sign(&root).unwrap();
-        let mut store = CrlStore::new();
-        for _ in 1..VERIFY_LIMITS.signatures {
-            store.add_der(clean.to_der().to_vec()).unwrap();
-        }
-        let chain = [der(&p.leaf)];
-        let verified = Verifier::new(
-            &p.store,
-            &store,
-            CheckTime::At(&now()),
-            &policy,
-            ChainPurpose::Server,
-        )
-        .verify(&chain)
-        .unwrap();
-        let check = |crls| {
-            check_stapled_ocsp_for_issuer(
-                &p.store,
-                crls,
-                &verified.leaf_issuer,
-                verified.serial(),
-                staple.to_der(),
-                &policy,
-                &now(),
-            )
-        };
-        check(&store).unwrap();
-        // A different, equally valid CRL in slot zero cannot reuse the
-        // previous result or pay for another signature.
-        let mut other = CrlStore::new();
-        let different = CrlBuilder::new(&name, Time::utc(2026, 1, 1, 0, 0, 0), None)
+        let direct = OcspResponseBuilder::good(&p.leaf, &p.root, now(), None)
+            .unwrap()
             .sign(&root)
             .unwrap();
-        other.add_der(different.to_der().to_vec()).unwrap();
-        assert_eq!(check(&other), Err(Error::OcspResponseInvalid));
+        let clean = CrlBuilder::new(&name, now(), None).sign(&root).unwrap();
+        for (staple, cost) in [(&direct, 1), (&delegated, 3)] {
+            let fits = VERIFY_LIMITS.signatures - 1 - cost;
+            for (count, expected) in [
+                (fits, Ok(())),
+                (fits + 1, Err(Error::PathLimit)),
+                (fits + cost.min(2), Err(Error::PathLimit)),
+                // Nothing left for any of it.
+                (fits + cost, Err(Error::PathLimit)),
+            ] {
+                let mut crls = CrlStore::new();
+                for _ in 0..count {
+                    crls.add_der(clean.to_der().to_vec()).unwrap();
+                }
+                let chain = [der(&p.leaf)];
+                let verdict =
+                    check_with_crls(&p.store, &crls, &chain, staple.to_der(), &policy, &now());
+                assert_eq!(verdict, expected, "{cost} {count}");
+            }
+        }
     }
 
     /// RFC 6960 §4.2.2.2.1: a delegated responder without
     /// `id-pkix-ocsp-nocheck` is checked against the configured CRLs like
-    /// the leaf it speaks for. Revoked or undetermined, its staple is
-    /// invalid; with no CRL for the issuer, or with the nocheck marker, it
-    /// stands. A staple the issuer signed itself never consults them.
+    /// the leaf it speaks for. Revoked, its staple is invalid; with no CRL for
+    /// the issuer, or with the nocheck marker, it stands. A staple the issuer
+    /// signed itself never consults them. Lists that decide nothing leave the
+    /// leaf undetermined already, whatever is stapled.
     #[test]
     fn delegated_responder_revocation_follows_crls_unless_nocheck() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
@@ -814,78 +816,23 @@ mod ocsp_tests {
         let clean = crl(&[], &root, later.clone());
         let stale = crl(&[], &root, Time::utc(2026, 2, 1, 0, 0, 0));
         let forged = crl(&[], &CertSigner::Ecdsa(&responder_key), later);
-        let issuer = leaf_issuer(&p.store, &[der(&p.leaf)], &policy).unwrap();
         let run = |crls: &CrlStore, ocsp: &[u8]| {
-            check_stapled_ocsp_for_issuer(
-                &p.store,
-                crls,
-                &issuer,
-                &p.leaf.serial_number().unwrap(),
-                ocsp,
-                &policy,
-                &now(),
-            )
+            check_with_crls(&p.store, crls, &[der(&p.leaf)], ocsp, &policy, &now())
         };
 
         let checked = staple(Some(&responder(21, false)));
-        run(&CrlStore::new(), &checked).unwrap();
-        run(&clean, &checked).unwrap();
-        for crls in [&revokes_21, &stale, &forged] {
-            assert_eq!(run(crls, &checked), Err(Error::OcspResponseInvalid));
-        }
-
         let exempt = staple(Some(&responder(21, true)));
-        for crls in [&CrlStore::new(), &clean, &revokes_21, &stale, &forged] {
-            run(crls, &exempt).unwrap();
-        }
-
         let direct = staple(None);
-        for crls in [&CrlStore::new(), &revokes_21, &stale, &forged] {
-            run(crls, &direct).unwrap();
+        for ocsp in [&checked, &exempt, &direct] {
+            run(&CrlStore::new(), ocsp).unwrap();
+            run(&clean, ocsp).unwrap();
+            for crls in [&stale, &forged] {
+                assert_eq!(run(crls, ocsp), Err(Error::BadCertificate));
+            }
         }
-    }
-
-    /// The standalone resolver agrees with what the verifier recorded, for
-    /// every chain shape, and the anchor identity is byte-exact with the
-    /// root certificate's own Name / SPKI.
-    #[test]
-    fn leaf_issuer_matches_verifier() {
-        let p = pki();
-        let policy = SignaturePolicy::modern();
-        let expected = IssuerIdentity {
-            name_der: p.root.subject_der().unwrap().to_vec(),
-            spki_der: p.root.spki_der().unwrap().to_vec(),
-            key_usage: p.root.key_usage().unwrap(),
-        };
-        for chain in [
-            vec![der(&p.leaf)],
-            vec![der(&p.leaf), der(&p.root)],
-            vec![der(&p.leaf), der(&p.bogus)],
-        ] {
-            let verified = Verifier::new(
-                &p.store,
-                &CrlStore::new(),
-                CheckTime::At(&now()),
-                &policy,
-                ChainPurpose::Server,
-            )
-            .verify(&chain)
-            .unwrap();
-            assert_eq!(verified.leaf_issuer.identity, expected);
-            assert_eq!(
-                leaf_issuer(&p.store, &chain, &policy).unwrap().identity,
-                expected
-            );
-        }
-        // A leaf that is neither anchored nor signed by chain[1] has no
-        // issuer.
-        let empty = RootCertStore::new();
-        for chain in [vec![der(&p.leaf), der(&p.bogus)], vec![der(&p.leaf)]] {
-            assert_eq!(
-                leaf_issuer(&empty, &chain, &policy).unwrap_err(),
-                Error::UnknownIssuer
-            );
-        }
+        assert_eq!(run(&revokes_21, &checked), Err(Error::OcspResponseInvalid));
+        run(&revokes_21, &exempt).unwrap();
+        run(&revokes_21, &direct).unwrap();
     }
 }
 
@@ -893,7 +840,8 @@ mod ocsp_tests {
 mod tests {
     use super::*;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
-    use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
+    use crate::tls::Error;
+    use crate::tls::pki::search::{ChainPurpose, Verifier};
     use crate::tls::pki::test_support::*;
     use crate::x509::oid;
     use crate::x509::{Certificate, DistinguishedName, Time};

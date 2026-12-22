@@ -25,7 +25,7 @@
 //! the expected DNS or IP subject alternative name.
 
 use super::error::PathError;
-use super::store::{RootCertStore, TrustAnchor};
+use super::store::RootCertStore;
 use super::{
     CrlStore,
     search::{ChainPurpose, CheckTime, Verifier},
@@ -35,58 +35,8 @@ use crate::tls::config::NameCheck;
 use crate::tls::conn::peer::{Trust, verify_client};
 use crate::tls::{Error, ReferenceName};
 use crate::x509::cert::CertFields;
-use crate::x509::{AnyPublicKey, CaStatus, Certificate, KeyUsage, KeyUsageBit, Time, cert::CaRole};
+use crate::x509::{AnyPublicKey, CaStatus, Certificate, KeyUsageBit, Time, cert::CaRole};
 use alloc::vec::Vec;
-
-/// The selected issuer and the path signature allowance available for the
-/// single leaf staple. TLS 1.2 can receive it in a later handshake message.
-#[derive(Debug)]
-pub(crate) struct LeafIssuer {
-    pub(super) identity: IssuerIdentity,
-    pub(super) signatures: super::search::SignatureWork,
-}
-
-/// The identity of the certificate that issued the end-entity certificate of
-/// a validated chain - what an OCSP `CertID` (RFC 6960 §4.1.1) and a
-/// delegated-responder check must be evaluated against.
-///
-/// The verifier closes the path at the FIRST certificate anchored by the
-/// store and discards everything the peer supplied above it. When the leaf
-/// anchors directly on a stored root, `chain[1]` (if present) is therefore an
-/// arbitrary, never-validated, peer-chosen blob and MUST NOT be used as the
-/// leaf's issuer; this value carries the *actual* issuer - the in-chain
-/// certificate that signed the leaf, or the matched trust anchor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct IssuerIdentity {
-    /// The issuer's subject `Name` - full DER TLV, byte-exact as encoded in
-    /// the issuing certificate (what `issuerNameHash` is computed over).
-    pub(super) name_der: Vec<u8>,
-    /// The issuer's `SubjectPublicKeyInfo` - full DER TLV, byte-exact as
-    /// encoded in the issuing certificate (its `subjectPublicKey` BIT STRING
-    /// content is what `issuerKeyHash` is computed over).
-    pub(super) spki_der: Vec<u8>,
-    /// The issuer's keyUsage, which decides whether a CRL it signed
-    /// can speak for a delegated OCSP responder it certified.
-    pub(super) key_usage: KeyUsage,
-}
-
-impl IssuerIdentity {
-    pub(super) fn from_anchor(anchor: &TrustAnchor) -> Self {
-        IssuerIdentity {
-            name_der: anchor.subject_der.clone(),
-            spki_der: anchor.spki_der.clone(),
-            key_usage: anchor.key_usage,
-        }
-    }
-
-    pub(super) fn from_cert(cert: &CertFields<'_>) -> Self {
-        IssuerIdentity {
-            name_der: cert.subject.to_vec(),
-            spki_der: cert.spki.to_vec(),
-            key_usage: cert.usage,
-        }
-    }
-}
 
 /// The result of a successful chain verification.
 #[derive(Debug)]
@@ -95,37 +45,13 @@ pub(crate) struct VerifiedChain<'a> {
     /// The end-entity (leaf) public key - the key whose possession the peer
     /// proves in its `CertificateVerify`.
     pub(crate) leaf_key: AnyPublicKey,
-    /// The leaf's actual issuer within the validated path (see
-    /// [`LeafIssuer`]).
-    pub(crate) leaf_issuer: LeafIssuer,
 }
 
 impl VerifiedChain<'_> {
-    pub(crate) fn serial(&self) -> &crate::x509::SerialNumber {
-        &self.leaf.serial
-    }
-
     /// Authenticate the service against the SANs of the selected leaf.
     pub(crate) fn verify_hostname(&self, name: &ReferenceName) -> Result<(), Error> {
         self.leaf.san.verify_hostname(name)
     }
-}
-
-#[cfg(test)]
-pub(super) fn leaf_issuer(
-    store: &RootCertStore,
-    chain: &[Vec<u8>],
-    policy: &SignaturePolicy,
-) -> Result<LeafIssuer, Error> {
-    Verifier::new(
-        store,
-        &CrlStore::new(),
-        CheckTime::Skip,
-        policy,
-        ChainPurpose::Server,
-    )
-    .verify(chain)
-    .map(|v| v.leaf_issuer)
 }
 
 /// The one rule for the time a live verification checks validity at, in
@@ -1995,9 +1921,8 @@ mod tests {
         ));
         // A certificate issued directly by the distrusted root has no
         // issuer to resolve either.
-        assert!(leaf_issuer(&s, &chain[1..], &policy()).is_err());
-        assert!(leaf_issuer(&store, &chain[1..], &policy()).is_err()); // CA cannot be a TLS leaf
-        leaf_issuer(&store, &chain, &policy()).unwrap();
+        assert!(verify_chain_now(&s, &chain[1..]).is_err());
+        assert!(verify_chain_now(&store, &chain[1..]).is_err()); // CA cannot be a TLS leaf
 
         // Distrusted before it was added: the order does not matter.
         let mut s = RootCertStore::new();

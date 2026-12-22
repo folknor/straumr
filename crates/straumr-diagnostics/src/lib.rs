@@ -305,6 +305,8 @@ pub enum CertificateRejection {
     DisallowedAlgorithm,
     InvalidSignature,
     Expired,
+    /// An OCSP response stapled on the certificate does not vouch for it.
+    OcspResponse,
     Revoked,
     UnknownIssuer,
     SelfSigned,

@@ -10,6 +10,8 @@ mod decide;
 mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod macos_decide;
+#[cfg(any(windows, target_os = "macos", test))]
+mod staples;
 #[cfg(windows)]
 mod windows;
 

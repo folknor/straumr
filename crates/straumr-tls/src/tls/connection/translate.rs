@@ -243,6 +243,9 @@ fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig,
         sc.replay_window = window.clone();
     }
     sc.stapled_crl = cfg.stapled_crl.clone();
+    #[cfg(test)]
+    sc.chain_ocsp_responses
+        .clone_from(&cfg.chain_ocsp_responses);
     sc.preferred_key_exchange_group = cfg.preferred_key_exchange_group;
     if let Some(groups) = &cfg.key_exchange_groups {
         sc.groups = groups.iter().map(|g| g.to_wire()).collect();

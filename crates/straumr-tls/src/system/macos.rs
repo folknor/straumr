@@ -1,6 +1,6 @@
 //! Evaluate each server chain with the current keychain trust settings.
 #![allow(unsafe_code)]
-use super::{Extra, macos_decide};
+use super::{Extra, macos_decide, staples};
 use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -9,6 +9,8 @@ use core::{ffi::c_void, ptr};
 type Ref = *const c_void;
 const NULL: Ref = ptr::null();
 const FAILED: AlertDescription = AlertDescription::BadCertificate;
+/// macOS accepted the server and would not say which path it did that on.
+const UNKNOWN_PATH: AlertDescription = AlertDescription::InternalError;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -64,6 +66,7 @@ struct ArrayCallbacks {
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     fn SecCertificateCreateWithData(allocator: Ref, data: Ref) -> Ref;
+    fn SecCertificateCopyData(cert: Ref) -> Ref;
     fn SecPolicyCreateSSL(server: u8, hostname: Ref) -> Ref;
     fn SecTrustCreateWithCertificates(certs: Ref, policy: Ref, trust: *mut Ref) -> i32;
     fn SecTrustSetVerifyDate(trust: Ref, date: Ref) -> i32;
@@ -71,6 +74,8 @@ unsafe extern "C" {
     fn SecTrustSetAnchorCertificates(trust: Ref, anchors: Ref) -> i32;
     fn SecTrustSetAnchorCertificatesOnly(trust: Ref, only: u8) -> i32;
     fn SecTrustSetOCSPResponse(trust: Ref, response: Ref) -> i32;
+    fn SecTrustGetCertificateCount(trust: Ref) -> isize;
+    fn SecTrustGetCertificateAtIndex(trust: Ref, index: isize) -> Ref;
     fn SecTrustEvaluateWithError(trust: Ref, error: *mut Ref) -> bool;
     fn SecTrustCopyExceptions(trust: Ref) -> Ref;
     fn SecTrustSetExceptions(trust: Ref, exceptions: Ref) -> bool;
@@ -106,10 +111,10 @@ impl Owned {
         })
     }
 
-    fn certificate_array(certificates: &[Self]) -> Result<Self, AlertDescription> {
-        let refs: Vec<_> = certificates.iter().map(|cert| cert.0).collect();
+    fn array(items: &[Self]) -> Result<Self, AlertDescription> {
+        let refs: Vec<_> = items.iter().map(|item| item.0).collect();
         // SAFETY: the array copies the reference list and retains the live
-        // certificates through the CoreFoundation callbacks.
+        // objects through the CoreFoundation callbacks.
         Self::created(unsafe {
             CFArrayCreate(
                 NULL,
@@ -212,6 +217,48 @@ fn passes_but_for_the_name(trust: &Owned, leaf: &[u8]) -> bool {
     }
 }
 
+/// The certificates of the path of an evaluated `trust`, from the leaf up.
+fn evaluated(trust: &Owned) -> Result<Vec<Vec<u8>>, AlertDescription> {
+    // SAFETY: trust is a live, evaluated SecTrust. A certificate got from it is
+    // borrowed and used while `trust` lives. Its data is an owned CFData, whose
+    // pointer is valid for its length. A certificate is never empty.
+    unsafe {
+        let count = SecTrustGetCertificateCount(trust.0);
+        if count < 1 {
+            return Err(UNKNOWN_PATH);
+        }
+        (0..count)
+            .map(|index| {
+                let cert = SecTrustGetCertificateAtIndex(trust.0, index);
+                if cert.is_null() {
+                    return Err(UNKNOWN_PATH);
+                }
+                let data =
+                    Owned::created(SecCertificateCopyData(cert)).map_err(|_| UNKNOWN_PATH)?;
+                let length = usize::try_from(CFDataGetLength(data.0)).map_err(|_| UNKNOWN_PATH)?;
+                let bytes = CFDataGetBytePtr(data.0);
+                if length == 0 || bytes.is_null() {
+                    return Err(UNKNOWN_PATH);
+                }
+                Ok(core::slice::from_raw_parts(bytes, length).to_vec())
+            })
+            .collect()
+    }
+}
+
+/// The last word on a path macOS accepts, whichever way it did.
+fn unrevoked(
+    trust: &Owned,
+    peer: &PeerCertificates<'_>,
+    time: &crate::x509::Time,
+) -> Result<(), AlertDescription> {
+    if staples::revoked(peer, &evaluated(trust)?, time) {
+        Err(AlertDescription::CertificateRevoked)
+    } else {
+        Ok(())
+    }
+}
+
 impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: the constructor requires a non-null owned CF reference.
@@ -244,7 +291,7 @@ impl CertificateVerifier for Verifier {
         let mut certs = Vec::with_capacity(peer.chain.as_slice().len());
         certs.push(certificate(leaf)?);
         certs.extend(intermediates.iter().filter_map(|der| certificate(der).ok()));
-        let certs = Owned::certificate_array(&certs)?;
+        let certs = Owned::array(&certs)?;
         let anchors = macos_decide::anchors(&self.0, leaf, time, certificate, settings_status)?;
         let hostname = Owned::string(&name)?;
         // SAFETY: every call receives live objects of the indicated types.
@@ -260,14 +307,20 @@ impl CertificateVerifier for Verifier {
             if SecTrustSetVerifyDate(trust.0, date.0) != 0 {
                 return Err(FAILED);
             }
-            if let Some(staple) = peer.ocsp_response() {
-                let staple = Owned::data(staple)?;
-                if SecTrustSetOCSPResponse(trust.0, staple.0) != 0 {
+            // One response or an array of them. Which certificate each is about
+            // it says itself.
+            let staples = (0..peer.chain.as_slice().len())
+                .filter_map(|index| peer.ocsp_response(index))
+                .map(Owned::data)
+                .collect::<Result<Vec<_>, _>>()?;
+            if !staples.is_empty() {
+                let staples = Owned::array(&staples)?;
+                if SecTrustSetOCSPResponse(trust.0, staples.0) != 0 {
                     return Err(FAILED);
                 }
             }
             if !anchors.is_empty() {
-                let anchors = Owned::certificate_array(&anchors)?;
+                let anchors = Owned::array(&anchors)?;
                 if SecTrustSetAnchorCertificates(trust.0, anchors.0) != 0
                     || SecTrustSetAnchorCertificatesOnly(trust.0, 0) != 0
                 {
@@ -278,7 +331,7 @@ impl CertificateVerifier for Verifier {
             let trusted = SecTrustEvaluateWithError(trust.0, &raw mut error);
             let error = Owned::created(error);
             if trusted {
-                return Ok(());
+                return unrevoked(&trust, peer, time);
             }
             // Security.framework reports the primary failure as an OSStatus.
             let code = error.ok().map(|error| CFErrorGetCode(error.0));
@@ -286,7 +339,7 @@ impl CertificateVerifier for Verifier {
                 && macos_decide::names_another_host(code)
                 && passes_but_for_the_name(&trust, leaf)
             {
-                return Ok(());
+                return unrevoked(&trust, peer, time);
             }
             Err(macos_decide::alert(code))
         }

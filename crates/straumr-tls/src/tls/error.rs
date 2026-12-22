@@ -273,10 +273,12 @@ pub enum Error {
     /// [`Config::crls`](crate::tls::Config::crls) (or a stapled one) lists
     /// it. Maps to `certificate_revoked` (44).
     CertificateRevoked,
-    /// The OCSP response stapled on the leaf is malformed, signed by an
-    /// unrecognised authority, outside its validity window, or reports
-    /// `unknown` for the leaf. The staple cannot be trusted, so the chain
-    /// cannot be admitted under stapling. A fault in the TLS framing around it
+    /// An OCSP response stapled on the leaf or on an intermediate of the path
+    /// is malformed, signed by an unrecognised authority, outside its validity
+    /// window, or does not report its certificate as good, and no path does
+    /// without it. Also given for any response on a CA-issued leaf that is
+    /// trusted only as itself: without the CA there is nobody to judge it by.
+    /// A fault in the TLS framing around it
     /// is [`Decode`](Self::Decode) or
     /// [`IllegalParameter`](Self::IllegalParameter). Maps to
     /// `bad_certificate_status_response` (113).

@@ -36,36 +36,56 @@ it ends. From reading, not run.
 
 ## TLS
 
-## STR-480 - An OCSP response stapled on an issuer is not judged
+## STR-500 - The ResponderID of an OCSP response is neither checked nor always right
 
-In TLS 1.3 a server may staple an OCSP response on every certificate of its chain
-(RFC 8446 section 4.4.2.1). `on_certificate` in
-`straumr-tls/src/tls/conn/client.rs` checks the TLS framing of all of them and
-keeps the leaf's. So a genuine, current response that says an intermediate on the
-path is revoked is dropped, and the server accepted unless a CRL says the same.
-The README says so. BoringSSL does the same. Move: keep every response with its
-certificate and judge those on the path that was found, live, on resumption and in
-`verify_server_with`. `Verifier::build_path` in `tls/pki/search.rs` takes the
-intermediates as an unordered pool and returns only the leaf's issuer, so it would
-have to return the path. To settle: what a response does that cannot be verified,
-or that is for a certificate off the path; whether the search goes on to another
-path when a response revokes an intermediate, as it does for a CRL; how
-`PeerCertificates` shows them to a verifier; what CryptoAPI and Security.framework
-are given; the signature budget with several delegated responders; what a stored
-session keeps. From reading, not run.
+RFC 6960 section 4.2.2.3 has `ResponderID` name the certificate whose key signed
+the response. `OcspResponse::responses` in `straumr-tls/src/x509/ocsp.rs` reads
+over it, and the check in `tls/pki/revocation.rs` never compares it with the signer
+it authenticated. That lets nothing wrong through, since the signature and the
+delegation carry the authority. But `OcspResponseBuilder` names the issuer in it
+even if a delegated responder signs, so a strict client can refuse such a response.
+Move: the builder names the responder it embeds, and the check compares the two.
+To settle: whether real responders get it right. A hash of the key depends on how
+the key is written. From reading, not run.
 
-## STR-481 - A client certificate type is settled without a request for one
+## STR-501 - A stapled OCSP response without nextUpdate never ages
 
-RFC 7250 section 4.2 has a server leave out `client_certificate_type` when it does
-not ask for a certificate. The TLS 1.3 server in
-`straumr-tls/src/tls/conn/server.rs` answers a client's offer with
-`ext::select_cert_type` and sends the selection in `EncryptedExtensions` whether
-or not client authentication is configured. The client in `conn/client.rs` takes
-it and never notices that no `CertificateRequest` follows. Nothing is wrongly
-trusted. Move: the server answers only when it asks for a certificate, and the
-client refuses a selection that no request followed, also under a PSK. To settle:
-the same in the two TLS 1.2 engines, and whether real servers get it right. From
-reading, not run.
+`OcspCheckOptions::with_max_age` bounds a response that states no `nextUpdate`, and
+the TLS checks (`check_staple` in `straumr-tls/src/tls/pki/revocation.rs`,
+`says_revoked` in `system/staples.rs`) do not set it. So a `good` of any age passes,
+and a server whose certificate was revoked since can go on stapling it. Leaving the
+response out would do as well for that server, so this matters only once a client
+can insist on one. Move: a limit for TLS. To settle: how long, and whether a
+revocation should age too. From reading, not run.
+
+## STR-502 - Having no certificate type in common gives the wrong alert
+
+RFC 7250 section 4.2 has the server answer with `unsupported_certificate`.
+`select_cert_type` in `straumr-tls/src/tls/codec/extension.rs` gives
+`Error::HandshakeFailure`, whose alert is `handshake_failure`, and so does a client
+whose server is silent about its raw key. rustls does the same. Move: a kind of
+its own, with the design of the error types. From reading, not run.
+
+## STR-503 - A client offers a raw public key that it does not have
+
+RFC 7250 section 4.1 has a client leave out types it cannot provide. Both client
+engines build `client_certificate_type` from `client_cert_type_preference` alone. So
+one without `raw_public_key_spki` can be asked for a raw key and then sends no
+certificate, where a server might have settled for its X.509 chain. Move: offer
+what is configured, or have `build` refuse the preference, which
+`a_client_offering_raw_public_keys_needs_a_pin` now expects to pass. From reading,
+not run.
+
+## STR-504 - A pinned leaf is refused if its server staples
+
+With the exact certificate of a CA-issued leaf in the store and not its CA, every
+stapled OCSP response refuses the server: nobody is there to judge it by, and RFC
+6066 section 8 has a client abort over a response it asked for that does not
+satisfy it. The client always asks (`ext::status_request_ocsp` in both client
+engines of straumr-tls), so such a pin works only with servers that do not staple.
+Move: do not ask if no path could judge the answer, or an explicit pin that waives
+revocation. To settle: a store with pins and CAs both, where it is not known
+beforehand which one will count. Shown by `a_staple_on_a_pinned_leaf_needs_its_ca`.
 
 ## Proxy
 
