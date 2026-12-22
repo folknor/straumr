@@ -226,7 +226,28 @@ fn h2_server(data: &[u8]) {
         rest = &rest[n..];
         loop {
             match s.poll() {
-                Ok(Some(Event::Request { stream, .. })) => {
+                Ok(Some(Event::Request {
+                    stream,
+                    head,
+                    fields,
+                    ..
+                })) => {
+                    // The section lent is the one the head was made from:
+                    // pseudo-fields first, then the head's fields, besides
+                    // those the rendering makes itself.
+                    let rendered =
+                        |name: &[u8]| matches!(name, b"host" | b"cookie" | b"transfer-encoding");
+                    let lent = fields
+                        .iter()
+                        .skip_while(|f| f.name.starts_with(b":"))
+                        .map(|f| (f.name, f.value))
+                        .filter(|f| !rendered(f.0));
+                    let view = head.view();
+                    let read = view
+                        .headers()
+                        .map(|(name, value)| (name.as_bytes(), value))
+                        .filter(|f| !rendered(f.0));
+                    assert!(lent.eq(read));
                     let _outcome =
                         s.send_headers(stream, straumr_http_core::status::OK, &[], false);
                     let _outcome = s.send_data(stream, b"hello", true);
@@ -368,6 +389,8 @@ const H2_WORDS: &[&[u8]] = &[
     b"\x00\x00\x08\x07\x00\x00\x00\x00\x00",
     b"\x88",
     b"\x82",
+    b"\x00\x00\x03\x01\x05\x00\x00\x00\x01\x82\x87\x84",
+    b"\x00\x00\x0a\x01\x05\x00\x00\x00\x03\x82\x87\x84\x10\x03x-a\x011",
     b"\x3f\xe1\x1f",
     b"\x40\x0a",
     b"\x7f\xff\xff\xff\x0f",

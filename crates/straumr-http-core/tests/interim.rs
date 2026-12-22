@@ -14,6 +14,7 @@ use straumr_http_core::{
 const INFORMATIONAL: Opts = Opts {
     report_trailers: false,
     report_informational: true,
+    unfold: false,
 };
 
 fn server_at_request_end(input: &[u8]) -> ServerConn {

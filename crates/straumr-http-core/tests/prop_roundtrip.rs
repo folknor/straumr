@@ -611,7 +611,7 @@ proptest! {
             client.send_body(token, piece, &mut wire).unwrap();
         }
         client.end_body_with_trailers(token, &as_pairs(&trailers), &mut wire).unwrap();
-        let opts = common::Opts { report_trailers: true, report_informational: false };
+        let opts = common::Opts { report_trailers: true, report_informational: false, unfold: false };
         let events = common::drive_server_opts(&split(&wire, &cuts), Limits::new(), opts);
         prop_assert_eq!(body_of(&events), body);
         if trailers.is_empty() {
@@ -643,7 +643,7 @@ proptest! {
             server.send_body(token, piece, &mut wire).unwrap();
         }
         server.end_body_with_trailers(token, &as_pairs(&trailers), &mut wire).unwrap();
-        let opts = common::Opts { report_trailers: true, report_informational: false };
+        let opts = common::Opts { report_trailers: true, report_informational: false, unfold: false };
         let request = Request::get("/").header("host", "a");
         let events = common::drive_client_opts(&request, &split(&wire, &cuts), Limits::new(), opts);
         prop_assert_eq!(body_of(&events), body);
@@ -675,7 +675,7 @@ proptest! {
         }
         server.respond(&Response::text(straumr_http_core::FinalStatus::OK, "final"), &mut wire).unwrap();
         let request = Request::get("/").header("host", "a");
-        let on = common::Opts { report_trailers: false, report_informational: true };
+        let on = common::Opts { report_trailers: false, report_informational: true, unfold: false };
         let reported = common::drive_client_opts(&request, &split(&wire, &cuts), Limits::new(), on);
         let seen: Vec<Interim> = reported
             .iter()

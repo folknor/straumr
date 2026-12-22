@@ -14,7 +14,7 @@ mod common;
 
 use common::{Ev, Opts, drive_client, drive_client_opts, drive_server, drive_server_opts, split};
 use proptest::prelude::*;
-use straumr_http_core::{ClientConn, ClientEvent, ClientLeniency, Limits, PeerError, Request};
+use straumr_http_core::{ClientConn, ClientEvent, Limits, PeerError, Request};
 
 const RESP_DICT: &[&[u8]] = &[
     b"HTTP/1.1 200 OK\r\n",
@@ -86,101 +86,6 @@ fn small_limits() -> impl Strategy<Value = Limits> {
         })
 }
 
-/// A client driver with obs-fold leniency (the common driver has none).
-fn drive_lenient_client(pieces: &[&[u8]], limits: Limits, head: bool) -> Vec<Ev> {
-    let mut conn = ClientConn::with_limits(limits);
-    conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(true));
-    conn.set_report_trailers(true);
-    conn.set_report_informational(true);
-    let req = if head {
-        Request::head("/").header("host", "a")
-    } else {
-        Request::get("/").header("host", "a")
-    };
-    conn.send_request(&req, &mut Vec::new()).unwrap();
-    let mut events = Vec::new();
-    let (mut next, mut pending): (usize, &[u8]) = (0, &[]);
-    for _ in 0..1_000_000 {
-        match conn.poll() {
-            Ok(ClientEvent::Response(r)) => events.push(Ev::Status {
-                status: r.status().as_u16(),
-                headers: r
-                    .headers()
-                    .map(|(n, v)| (n.to_string(), v.to_vec()))
-                    .collect(),
-                framing: r.framing(),
-            }),
-            Ok(ClientEvent::Informational(r)) => events.push(Ev::Informational {
-                status: r.status().as_u16(),
-                headers: r
-                    .headers()
-                    .map(|(n, v)| (n.to_string(), v.to_vec()))
-                    .collect(),
-            }),
-            Ok(ClientEvent::Body(b)) => {
-                if let Some(Ev::Body(x)) = events.last_mut() {
-                    x.extend_from_slice(b);
-                } else {
-                    events.push(Ev::Body(b.to_vec()));
-                }
-            }
-            Ok(ClientEvent::Trailers(t)) => events.push(Ev::Trailers(
-                t.map(|(n, v)| (n.to_string(), v.to_vec())).collect(),
-            )),
-            Ok(ClientEvent::ResponseEnd) => events.push(Ev::End),
-            Ok(ClientEvent::NeedInput | ClientEvent::Idle) => {
-                while pending.is_empty() && next < pieces.len() {
-                    pending = pieces[next];
-                    next += 1;
-                }
-                if pending.is_empty() {
-                    conn.feed_eof();
-                    if matches!(events.last(), Some(Ev::Closed)) {
-                        return events;
-                    }
-                    // one more poll after EOF
-                    match conn.poll() {
-                        Ok(ClientEvent::Closed) | Ok(ClientEvent::Idle) => {
-                            events.push(Ev::Closed);
-                            return events;
-                        }
-                        Ok(ClientEvent::ResponseEnd) => {
-                            events.push(Ev::End);
-                            continue;
-                        }
-                        Ok(ClientEvent::Body(b)) => {
-                            events.push(Ev::Body(b.to_vec()));
-                            continue;
-                        }
-                        Ok(_) => continue,
-                        Err(e) => {
-                            events.push(Ev::Err(e));
-                            return events;
-                        }
-                    }
-                }
-                let n = conn.feed(pending);
-                assert!(n > 0, "buffer full while waiting");
-                pending = &pending[n..];
-            }
-            Ok(ClientEvent::Upgraded) => {
-                events.push(Ev::Upgraded(Vec::new()));
-                return events;
-            }
-            Ok(ClientEvent::Closed) => {
-                events.push(Ev::Closed);
-                return events;
-            }
-            Ok(other) => panic!("{other:?}"),
-            Err(e) => {
-                events.push(Ev::Err(e));
-                return events;
-            }
-        }
-    }
-    panic!("no end");
-}
-
 const REQ_DICT: &[&[u8]] = &[
     b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
     b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -223,11 +128,13 @@ proptest! {
         limits in prop_oneof![Just(Limits::new()), small_limits()],
         head in any::<bool>(),
     ) {
-        let whole = drive_lenient_client(&[&input], limits, head);
-        let pieces = drive_lenient_client(&split(&input, &cuts), limits, head);
+        let request = if head { Request::head("/") } else { Request::get("/") }.header("host", "a");
+        let opts = Opts { report_trailers: true, report_informational: true, unfold: true };
+        let whole = drive_client_opts(&request, &[&input], limits, opts);
+        let pieces = drive_client_opts(&request, &split(&input, &cuts), limits, opts);
         prop_assert_eq!(&whole, &pieces);
         let bytes: Vec<&[u8]> = input.chunks(1).collect();
-        prop_assert_eq!(&whole, &drive_lenient_client(&bytes, limits, head));
+        prop_assert_eq!(&whole, &drive_client_opts(&request, &bytes, limits, opts));
     }
 
     /// Server with trailer reporting on, every budget small (field line,
@@ -239,7 +146,7 @@ proptest! {
         limits in small_limits(),
         report in any::<bool>(),
     ) {
-        let opts = Opts { report_trailers: report, report_informational: false };
+        let opts = Opts { report_trailers: report, report_informational: false, unfold: false };
         let whole = drive_server_opts(&[&input], limits, opts);
         prop_assert_eq!(&whole, &drive_server_opts(&split(&input, &cuts), limits, opts));
         let bytes: Vec<&[u8]> = input.chunks(1).collect();
@@ -253,7 +160,7 @@ proptest! {
         cuts in proptest::collection::vec(any::<usize>(), 0..12),
         limits in small_limits(),
     ) {
-        let opts = Opts { report_trailers: true, report_informational: true };
+        let opts = Opts { report_trailers: true, report_informational: true, unfold: false };
         let req = Request::get("/").header("host", "a");
         let whole = drive_client_opts(&req, &[&input], limits, opts);
         prop_assert_eq!(&whole, &drive_client_opts(&req, &split(&input, &cuts), limits, opts));
@@ -461,6 +368,7 @@ fn test_trailer_budget_edges_every_split() {
         let opts = Opts {
             report_trailers: report,
             report_informational: false,
+            unfold: false,
         };
         for n in [10usize, 11, 20] {
             let limits = Limits::new().try_with_max_trailer_bytes(n).unwrap();

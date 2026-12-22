@@ -21,6 +21,7 @@ use straumr_http_core::{
 const REPORT: Opts = Opts {
     report_trailers: true,
     report_informational: false,
+    unfold: false,
 };
 
 /// Every name `fields.rs` keeps out of outgoing trailers.

@@ -162,14 +162,13 @@ impl Connection<Server> {
         s.role.priority = pending.unwrap_or_else(|| self.field_priority());
         let priority = s.role.priority;
         let _ = self.streams.insert(id, s);
-        self.events.push_back(Queued::Request {
+        Ok(Step::Request {
             stream,
             head: mapped.head,
             scheme: mapped.scheme,
             priority,
             end_stream,
-        });
-        Ok(Step::Nothing)
+        })
     }
 
     /// The `priority` field of the request just decoded; several fields

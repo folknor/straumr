@@ -7,9 +7,10 @@
 pub mod reference;
 pub mod sections;
 
+use reference::{Framing, NameValue, Seen, Stop};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, Limits, PeerError, Request, Response, ServerConn,
-    ServerEvent, Version,
+    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HandOff, Limits, PeerError, Request,
+    Response, ResponseHead, ServerConn, ServerEvent, Version,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,11 +45,13 @@ pub enum Ev {
     Err(PeerError),
 }
 
-/// What the drivers ask the connection to report beyond the default events.
+/// What the drivers ask of the connection beyond the defaults.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Opts {
     pub report_trailers: bool,
     pub report_informational: bool,
+    /// Undo obsolete line folding in response heads (client).
+    pub unfold: bool,
 }
 
 fn fields_of<'a>(it: impl Iterator<Item = (&'a str, &'a [u8])>) -> Vec<(String, Vec<u8>)> {
@@ -173,44 +176,146 @@ pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev
     panic!("driver did not terminate");
 }
 
+/// What a server connection with the default limits makes of `input` and its
+/// end, for comparison with [`reference::reference`]. Each request is answered
+/// as [`drive_server`] does. The input arrives in one read, so the positions
+/// are what the connection has consumed of it.
+pub fn observe_server(input: &[u8]) -> Vec<Seen> {
+    let bytes = |fields: Vec<(String, Vec<u8>)>| -> Vec<NameValue> {
+        fields
+            .into_iter()
+            .map(|(n, v)| (n.into_bytes(), v))
+            .collect()
+    };
+    let mut conn = ServerConn::new();
+    conn.set_report_trailers(true);
+    assert_eq!(conn.feed(input), input.len(), "one read");
+    let mut seen = Vec::new();
+    let mut offer = None;
+    let mut eof = false;
+    let stop = loop {
+        match conn.poll() {
+            Ok(ServerEvent::Request(r)) => {
+                offer = first_offered(&r);
+                let mut head = Seen::Head {
+                    method: r.method_str().as_bytes().to_vec(),
+                    target: r.target().as_bytes().to_vec(),
+                    http11: r.version() == Version::Http11,
+                    fields: bytes(fields_of(r.headers())),
+                    framing: match r.framing() {
+                        BodyFraming::None => Framing::Length(0),
+                        BodyFraming::Length(n) if n > 0 => Framing::Length(n),
+                        BodyFraming::Chunked => Framing::Chunked,
+                        // Nothing runs until close, and no length is zero.
+                        other => panic!("a request framed as {other:?}"),
+                    },
+                    keep_alive: r.persistence().is_keep_alive(),
+                    upgrade: r.is_upgrade(),
+                    end: 0,
+                };
+                if let Seen::Head { end, .. } = &mut head {
+                    *end = input.len() - conn.remaining_input().len();
+                }
+                seen.push(head);
+            }
+            Ok(ServerEvent::Body(b)) => {
+                if let Some(Seen::Body(body)) = seen.last_mut() {
+                    body.extend_from_slice(b);
+                } else {
+                    seen.push(Seen::Body(b.to_vec()));
+                }
+            }
+            Ok(ServerEvent::Trailers(t)) => seen.push(Seen::Trailers(bytes(fields_of(t)))),
+            Ok(ServerEvent::RequestEnd) => {
+                seen.push(Seen::End(input.len() - conn.remaining_input().len()));
+                let response = match &offer {
+                    Some(protocol) => Response::switching_protocols(protocol),
+                    None => Response::new(straumr_http_core::FinalStatus::OK),
+                };
+                conn.respond(&response, &mut Vec::new()).expect("respond");
+            }
+            Ok(ServerEvent::NeedInput) => {
+                assert!(!eof, "NeedInput after EOF");
+                conn.feed_eof();
+                eof = true;
+            }
+            Ok(ServerEvent::Upgraded) => {
+                let end = input.len() - conn.remaining_input().len();
+                assert_eq!(seen.last(), Some(&Seen::End(end)), "nothing more is read");
+                break match (conn.persistence().hand_off(), offer) {
+                    (Some(HandOff::Upgrade), Some(protocol)) => {
+                        Stop::Upgraded(protocol.into_bytes())
+                    }
+                    (Some(HandOff::Tunnel), None) => Stop::Tunnel,
+                    other => panic!("handed over as {other:?}"),
+                };
+            }
+            Ok(ServerEvent::Closed) => break Stop::Closed,
+            Ok(other) => panic!("unexpected {other:?}"),
+            Err(PeerError::UnexpectedEof) => break Stop::Incomplete,
+            Err(_) => break Stop::Refused,
+        }
+    };
+    seen.push(Seen::Stop(stop));
+    seen
+}
+
 /// Sends `request` on a client connection, feeds `pieces` as the response,
 /// then EOF. Returns the events.
 pub fn drive_client(request: &Request, pieces: &[&[u8]], limits: Limits) -> Vec<Ev> {
     drive_client_opts(request, pieces, limits, Opts::default())
 }
 
-/// As [`drive_client`], with the reports `opts` asks for.
+/// As [`drive_client`], with what `opts` asks for.
 pub fn drive_client_opts(
     request: &Request,
     pieces: &[&[u8]],
     limits: Limits,
     opts: Opts,
 ) -> Vec<Ev> {
+    drive_client_heads(&[request], pieces, limits, opts, |_| {})
+}
+
+/// As [`drive_client_opts`], with every request sent before the first response
+/// (`limits` must allow it), and each reported head shown to `head` as well.
+pub fn drive_client_heads(
+    requests: &[&Request],
+    pieces: &[&[u8]],
+    limits: Limits,
+    opts: Opts,
+    mut head: impl FnMut(&ResponseHead<'_>),
+) -> Vec<Ev> {
     let mut conn = ClientConn::with_limits(limits);
     conn.set_report_trailers(opts.report_trailers);
     conn.set_report_informational(opts.report_informational);
+    conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(opts.unfold));
     let mut out = Vec::new();
-    conn.send_request(request, &mut out).expect("send");
+    for request in requests {
+        conn.send_request(request, &mut out).expect("send");
+    }
     let mut events = Vec::new();
     let mut next = 0;
     let mut pending: &[u8] = &[];
     let mut eof = false;
     for _ in 0..10_000_000 {
         match conn.poll() {
-            Ok(ClientEvent::Response(r)) => events.push(Ev::Status {
-                status: r.status().as_u16(),
-                headers: r
-                    .headers()
-                    .map(|(n, v)| (n.to_string(), v.to_vec()))
-                    .collect(),
-                framing: r.framing(),
-            }),
+            Ok(ClientEvent::Response(r)) => {
+                head(&r);
+                events.push(Ev::Status {
+                    status: r.status().as_u16(),
+                    headers: fields_of(r.headers()),
+                    framing: r.framing(),
+                });
+            }
             Ok(ClientEvent::Body(b)) => push_body(&mut events, b),
             Ok(ClientEvent::Trailers(t)) => events.push(Ev::Trailers(fields_of(t))),
-            Ok(ClientEvent::Informational(r)) => events.push(Ev::Informational {
-                status: r.status().as_u16(),
-                headers: fields_of(r.headers()),
-            }),
+            Ok(ClientEvent::Informational(r)) => {
+                head(&r);
+                events.push(Ev::Informational {
+                    status: r.status().as_u16(),
+                    headers: fields_of(r.headers()),
+                });
+            }
             Ok(ClientEvent::Continue) => events.push(Ev::Continue),
             Ok(ClientEvent::ResponseEnd) => events.push(Ev::End),
             Ok(ClientEvent::NeedInput) => {

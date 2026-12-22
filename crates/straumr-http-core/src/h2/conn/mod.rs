@@ -12,7 +12,9 @@
 //! Requests arrive as http-net's [`OwnedRequestHead`]:
 //! the same type and accessors an HTTP/1.1 request has, built by writing the
 //! HTTP/2 request out as HTTP/1.1 and parsing it with http-net, so the same
-//! strictness applies to both.
+//! strictness applies to both. The section it was built from comes with it, as
+//! it does with every other head, for what that rendering loses: see
+//! [`Event::Request`].
 //!
 //! ## Budgets
 //!
@@ -379,7 +381,27 @@ pub enum Event<'a> {
         /// The head, as http-net's type. Its framing says whether a body
         /// follows: none, a `content-length`, or chunked (a body of unknown
         /// length; HTTP/2 itself has no chunked encoding).
+        ///
+        /// An extended `CONNECT` reads as the `GET` it replaces here. With
+        /// [`Config::connect_protocol`] on, look for `:protocol` in `fields`
+        /// before allowing a request by its method.
         head: OwnedRequestHead,
+        /// The section as received and checked, pseudo-fields first. `head`
+        /// is a rendering of it as HTTP/1.1, which joins the `cookie` fields
+        /// and puts them after the other fields received, has one `host`
+        /// (from `:authority` when there is one), has a `transfer-encoding`
+        /// when a body of undeclared length follows, and cannot say which
+        /// fields arrived never-indexed.
+        ///
+        /// A proxy forwards the regular fields from here, since it must keep
+        /// that mark ([`HeaderField::sensitive`], RFC 7541 section 6.2.3),
+        /// without those meant for one hop only. To send them on with
+        /// [`RequestParts`], leave out `host` too: the authority has its own
+        /// place there. A mark on a pseudo-field is reported here, but
+        /// `RequestParts` cannot carry it on.
+        ///
+        /// Borrowed until the next call; clone the list to keep it.
+        fields: &'a HeaderList,
         /// `:scheme`, or `None` for `CONNECT` (an extended `CONNECT` has
         /// one; see [`Config::connect_protocol`]).
         scheme: Option<Scheme>,
@@ -595,6 +617,13 @@ mod sealed {
             end_stream: bool,
         },
         Trailers(StreamId),
+        Request {
+            stream: StreamId,
+            head: OwnedRequestHead,
+            scheme: Option<Scheme>,
+            priority: PriorityParams,
+            end_stream: bool,
+        },
         Response {
             stream: StreamId,
             status: crate::Status,
@@ -693,15 +722,10 @@ pub struct Connection<R: Role> {
     now: Option<std::time::Instant>,
 }
 
+/// An event that owns all it reports, so it can wait. One that lends a part
+/// of the connection is a [`Step`] instead.
 #[derive(Debug)]
 enum Queued {
-    Request {
-        stream: StreamId,
-        head: OwnedRequestHead,
-        scheme: Option<Scheme>,
-        priority: PriorityParams,
-        end_stream: bool,
-    },
     Priority(StreamId, PriorityParams),
     Reset {
         stream: StreamId,
@@ -714,6 +738,26 @@ enum Queued {
     },
     Writable(StreamId),
     GoAway(ErrorCode),
+}
+
+impl Queued {
+    fn into_event(self) -> Event<'static> {
+        match self {
+            Self::Priority(stream, priority) => Event::Priority { stream, priority },
+            Self::Reset {
+                stream,
+                code,
+                origin,
+            } => Event::Reset {
+                stream,
+                code,
+                origin,
+            },
+            Self::Rejected { stream, reason } => Event::Rejected { stream, reason },
+            Self::Writable(stream) => Event::Writable { stream },
+            Self::GoAway(code) => Event::GoAway { code },
+        }
+    }
 }
 
 type Fail = ConnErrorKind;
@@ -939,7 +983,7 @@ impl<R: Role> Connection<R> {
         }
         self.apply_consume();
         if let Some(q) = self.events.pop_front() {
-            return Ok(Some(self.queued(q)));
+            return Ok(Some(q.into_event()));
         }
         loop {
             let step = match self.step() {
@@ -947,9 +991,10 @@ impl<R: Role> Connection<R> {
                 Ok(None) => return Ok(None),
                 Err(kind) => return Err(self.fail(kind)),
             };
-            // A step that hands out borrowed bytes returns them now; events
-            // it queued (none do today) wait for the next call, so nothing
-            // is dropped.
+            // A step that lends a part of the connection returns it now. It
+            // is the only event there is: the queue was empty before the
+            // step, and such a step queues nothing.
+            debug_assert!(matches!(step, Step::Nothing) || self.events.is_empty());
             match step {
                 Step::Data {
                     stream,
@@ -968,6 +1013,22 @@ impl<R: Role> Connection<R> {
                     return Ok(Some(Event::Trailers {
                         stream,
                         fields: &self.list,
+                    }));
+                }
+                Step::Request {
+                    stream,
+                    head,
+                    scheme,
+                    priority,
+                    end_stream,
+                } => {
+                    return Ok(Some(Event::Request {
+                        stream,
+                        head,
+                        fields: &self.list,
+                        scheme,
+                        priority,
+                        end_stream,
                     }));
                 }
                 Step::Response {
@@ -992,39 +1053,8 @@ impl<R: Role> Connection<R> {
                 Step::Nothing => {}
             }
             if let Some(q) = self.events.pop_front() {
-                return Ok(Some(self.queued(q)));
+                return Ok(Some(q.into_event()));
             }
-        }
-    }
-
-    fn queued(&self, q: Queued) -> Event<'_> {
-        match q {
-            Queued::Request {
-                stream,
-                head,
-                scheme,
-                priority,
-                end_stream,
-            } => Event::Request {
-                stream,
-                head,
-                scheme,
-                priority,
-                end_stream,
-            },
-            Queued::Priority(stream, priority) => Event::Priority { stream, priority },
-            Queued::Reset {
-                stream,
-                code,
-                origin,
-            } => Event::Reset {
-                stream,
-                code,
-                origin,
-            },
-            Queued::Rejected { stream, reason } => Event::Rejected { stream, reason },
-            Queued::Writable(stream) => Event::Writable { stream },
-            Queued::GoAway(code) => Event::GoAway { code },
         }
     }
 

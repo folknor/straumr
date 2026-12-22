@@ -1956,3 +1956,105 @@ fn an_automatic_431_keeps_the_tables_in_step() {
         assert_eq!(reader.dec.table_size(), conn.encoder.table_size());
     }
 }
+
+/// The request event lends the section as it arrived: the order, the marks
+/// (on pseudo-fields too), and the fields the HTTP/1.1 rendering merges.
+#[test]
+fn test_request_event_lends_the_received_section() {
+    let sent = [
+        HeaderField::new(b":method", b"POST"),
+        HeaderField::sensitive(b":path", b"/"),
+        HeaderField::new(b":scheme", b"https"),
+        HeaderField::sensitive(b":authority", b"example.com"),
+        HeaderField::sensitive(b"cookie", b"a=1"),
+        HeaderField::new(b"host", b"Example.com"),
+        HeaderField::sensitive(b"x-private", b"1"),
+        HeaderField::sensitive(b"cookie", b"b=2"),
+        HeaderField::new(b"x-private", b"2"),
+    ];
+    let mut client = Client::new();
+    let mut block = vec![];
+    client.enc.encode(sent, &mut block);
+    client.frame(&Frame::Headers {
+        stream: sid(1),
+        end_stream: false,
+        end_headers: true,
+        priority: None,
+        fragment: &block,
+        padding: None,
+    });
+    let mut conn = ServerConn::new(Config::new());
+    let wire = client.take();
+    assert_eq!(conn.feed(&wire), wire.len());
+    let Ok(Some(Event::Request { head, fields, .. })) = conn.poll() else {
+        panic!("no request")
+    };
+    assert_eq!(fields.iter().collect::<Vec<_>>(), sent);
+    let rendered: Vec<(&str, &[u8])> = head.view().headers().collect();
+    assert_eq!(
+        rendered,
+        [
+            ("host", &b"example.com"[..]),
+            ("x-private", b"1"),
+            ("x-private", b"2"),
+            ("cookie", b"a=1; b=2"),
+            ("transfer-encoding", b"chunked"),
+        ]
+    );
+}
+
+/// Each request event lends its own section, whatever arrived with it: here
+/// an oversized request, one split over `CONTINUATION`, its body, and another.
+#[test]
+fn test_each_request_event_lends_its_own_section() {
+    let mut client = Client::new();
+    let mut fields = request("GET", "/big");
+    fields.push(("x-pad".into(), "p".repeat(600)));
+    let big: Vec<(&[u8], &[u8])> = fields
+        .iter()
+        .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
+        .collect();
+    client.headers(1, &big, true);
+    let post = request("POST", "/split");
+    let mut split: Vec<(&[u8], &[u8])> = post
+        .iter()
+        .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
+        .collect();
+    split.push((b"x-id", b"3"));
+    let block = client.block(&split);
+    let (first, rest) = block.split_at(block.len() / 2);
+    client
+        .frame(&Frame::Headers {
+            stream: sid(3),
+            end_stream: false,
+            end_headers: false,
+            priority: None,
+            fragment: first,
+            padding: None,
+        })
+        .frame(&Frame::Continuation {
+            stream: sid(3),
+            end_headers: true,
+            fragment: rest,
+        })
+        .data(3, b"hi", true)
+        .get(5, "/last");
+    let wire = client.take();
+    let mut conn = ServerConn::new(Config::new().max_header_list_size(500));
+    assert_eq!(conn.feed(&wire), wire.len());
+    let mut seen = vec![];
+    while let Some(event) = conn.poll().unwrap() {
+        seen.push(match event {
+            Event::Request { stream, fields, .. } => alloc::format!(
+                "{} {} {}",
+                stream.value(),
+                String::from_utf8_lossy(fields.get(":path").unwrap()),
+                fields.len()
+            ),
+            Event::Data { stream, .. } => alloc::format!("{} data", stream.value()),
+            Event::Rejected { stream, .. } => alloc::format!("{} rejected", stream.value()),
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(seen, ["1 rejected", "3 /split 5", "3 data", "5 /last 4"]);
+}

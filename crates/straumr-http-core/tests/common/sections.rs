@@ -10,21 +10,27 @@
 //! accepted with the same fields and length, unless what its fields say is
 //! wrong for the head around it: which those are is worked out here too, so
 //! neither a wrong refusal nor a wrong accept passes.
+//!
+//! [`check_folded`] does the same for a client that undoes obsolete line folds,
+//! against the reference reading of the unfolded section. Used by the same
+//! property tests and the `obs_fold` fuzz target.
 
 use straumr_http_core::{
-    BodyLimit, ChunkStep, ChunkedDecoder, FieldSpan, Limits, Method, Parsed, PeerError, RawHead,
-    Request, ServerConn, ServerEvent, UpgradeHeadScan, parse_request_head, parse_response_head,
+    BodyFraming, BodyLimit, ChunkStep, ChunkedDecoder, FieldSpan, Limits, Method, Parsed,
+    PeerError, RawHead, Request, ServerConn, ServerEvent, UpgradeHeadScan, parse_request_head,
+    parse_response_head,
 };
 
 use super::reference::{
     FieldRanges, Framing, NameValue, Section, field_section, framing, is_dropped_trailer,
-    name_values,
+    name_values, unfold,
 };
-use super::{Ev, Opts, drive_client_opts, drive_server_opts};
+use super::{Ev, Opts, drive_client_heads, drive_client_opts, drive_server_opts};
 
 const REPORT: Opts = Opts {
     report_trailers: true,
     report_informational: true,
+    unfold: false,
 };
 
 /// The fields' ranges in the message and the head's length, or `None` for an
@@ -242,27 +248,56 @@ fn check_decoder_trailers(data: &[u8], section: &Section, limits: &Limits) {
     );
 }
 
+/// What a connection must make of a section on the wire.
+struct Reading<'a> {
+    /// The section, without what follows it if it is accepted.
+    wire: &'a [u8],
+    /// Why the connection stops in it, or `None` if it is accepted.
+    error: Option<PeerError>,
+    /// The fields as [`Ev`] shows them.
+    fields: Vec<(String, Vec<u8>)>,
+    said: &'a [NameValue],
+}
+
+impl<'a> Reading<'a> {
+    /// `data` where the reference reads it, as long, as `section`.
+    fn new(data: &'a [u8], section: &Section, said: &'a [NameValue]) -> Self {
+        let (wire, error) = match section {
+            Section::Complete { len, .. } => (&data[..*len], None),
+            Section::Refused { error, .. } => (data, Some(*error)),
+            Section::Incomplete { .. } => (data, Some(PeerError::UnexpectedEof)),
+        };
+        let fields = said
+            .iter()
+            .map(|(n, v)| (String::from_utf8(n.clone()).expect("a token"), v.clone()))
+            .collect();
+        Self {
+            wire,
+            error,
+            fields,
+            said,
+        }
+    }
+
+    /// The events after the message's head, when the section is its trailers.
+    fn trailer_events(&self) -> Vec<Ev> {
+        if let Some(error) = self.error {
+            return vec![Ev::Err(error)];
+        }
+        let mut shown = self.fields.clone();
+        shown.retain(|(name, _)| !is_dropped_trailer(name.as_bytes()));
+        let trailers = (!shown.is_empty()).then_some(Ev::Trailers(shown));
+        trailers.into_iter().chain([Ev::End]).collect()
+    }
+}
+
 /// Trailers in both directions and interim heads, through the connections.
 /// What follows an accepted section arrives in the same read, so a connection
 /// that stops a byte short or takes one too many misreads it.
 fn check_connections(data: &[u8], section: &Section, said: &[NameValue], limits: Limits) {
-    let (data, error) = match section {
-        Section::Complete { len, .. } => (&data[..*len], None),
-        Section::Refused { error, .. } => (data, Some(*error)),
-        Section::Incomplete { .. } => (data, Some(PeerError::UnexpectedEof)),
-    };
-    let fields: Vec<(String, Vec<u8>)> = said
-        .iter()
-        .map(|(n, v)| (String::from_utf8(n.clone()).expect("a token"), v.clone()))
-        .collect();
-    let after_head = if let Some(error) = error {
-        vec![Ev::Err(error)]
-    } else {
-        let mut shown = fields.clone();
-        shown.retain(|(name, _)| !is_dropped_trailer(name.as_bytes()));
-        let trailers = (!shown.is_empty()).then_some(Ev::Trailers(shown));
-        trailers.into_iter().chain([Ev::End]).collect()
-    };
+    let reading = Reading::new(data, section, said);
+    let (data, error) = (reading.wire, reading.error);
+    let after_head = reading.trailer_events();
 
     const REQUEST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
     const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n";
@@ -284,12 +319,41 @@ fn check_connections(data: &[u8], section: &Section, said: &[NameValue], limits:
         assert_eq!(conn.remaining_input(), next, "after the request trailers");
     }
 
+    check_response_trailers(&reading, limits, REPORT);
+    let last = (&b"HTTP/1.1 204 N\r\n\r\n"[..], &[][..]);
+    check_interim(&reading, last, limits, REPORT);
+}
+
+/// The input whole and one byte at a time.
+fn arrivals(wire: &[u8]) -> [Vec<&[u8]>; 2] {
+    [vec![wire], wire.chunks(1).collect()]
+}
+
+/// The section as a response's trailers.
+fn check_response_trailers(reading: &Reading<'_>, limits: Limits, opts: Opts) {
     // Anything left of the response is an error on the idle connection.
     const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
     let get = Request::get("/").header("host", "a");
-    let events = drive_client_opts(&get, &[&[RESPONSE, data].concat()], limits, REPORT);
-    assert_eq!(events[1..], after_head, "response trailers: {events:?}");
+    let wire = [RESPONSE, reading.wire].concat();
+    for pieces in arrivals(&wire) {
+        let events = drive_client_opts(&get, &pieces, limits, opts);
+        assert_eq!(
+            events[1..],
+            reading.trailer_events(),
+            "response trailers: {events:?}"
+        );
+    }
+}
 
+/// The section as an interim response's fields. `last` is the final head that
+/// follows, a 204, and the fields it has.
+fn check_interim(
+    reading: &Reading<'_>,
+    (last, last_fields): (&[u8], &[(String, Vec<u8>)]),
+    limits: Limits,
+    opts: Opts,
+) {
+    let get = Request::get("/").header("host", "a");
     let upload = Request::put("/")
         .header("host", "a")
         .content_length(4)
@@ -299,29 +363,101 @@ fn check_connections(data: &[u8], section: &Section, said: &[NameValue], limits:
         (&get, b"HTTP/1.1 100 C\r\n", Some(100)),
         (&upload, b"HTTP/1.1 100 C\r\n", None),
     ] {
-        const FINAL: &[u8] = b"HTTP/1.1 204 N\r\n\r\n";
-        let last = if error.is_none() { FINAL } else { b"" };
-        let events = drive_client_opts(request, &[&[start, data, last].concat()], limits, REPORT);
+        let last = if reading.error.is_none() { last } else { b"" };
+        let wire = [start, reading.wire, last].concat();
         let what = String::from_utf8_lossy(start);
-        if let Some(error) = error {
-            assert_eq!(events, [Ev::Err(error)], "{what}");
-        } else if interim_may_say(said) {
-            // A 100 the request waited for is reported without its fields.
-            let interim = status.map_or(Ev::Continue, |status| Ev::Informational {
-                status,
-                headers: fields.clone(),
-            });
-            assert_eq!(events[0], interim, "{what}");
-            assert!(
-                matches!(events.get(1), Some(Ev::Status { status: 204, .. }))
-                    && !events.iter().any(|e| matches!(e, Ev::Err(_))),
-                "{what}: {events:?}"
-            );
-        } else {
-            assert!(
-                matches!(events[..], [Ev::Err(e)] if is_framing(e)),
-                "{what}: {events:?}"
-            );
+        for pieces in arrivals(&wire) {
+            let events = drive_client_opts(request, &pieces, limits, opts);
+            if let Some(error) = reading.error {
+                assert_eq!(events, [Ev::Err(error)], "{what}");
+            } else if interim_may_say(reading.said) {
+                // A 100 the request waited for is reported without its fields.
+                let interim = status.map_or(Ev::Continue, |status| Ev::Informational {
+                    status,
+                    headers: reading.fields.clone(),
+                });
+                let mut expected = vec![
+                    interim,
+                    Ev::Status {
+                        status: 204,
+                        headers: last_fields.to_vec(),
+                        framing: BodyFraming::None,
+                    },
+                    Ev::End,
+                ];
+                if status.is_none() {
+                    // The body it asked for was never sent.
+                    expected.push(Ev::Closed);
+                }
+                assert_eq!(events, expected, "{what}");
+            } else {
+                assert!(
+                    matches!(events[..], [Ev::Err(e)] if is_framing(e)),
+                    "{what}: {events:?}"
+                );
+            }
         }
     }
+}
+
+/// Checks every place where a client that undoes folds reads `data`, at most
+/// [`MAX_SECTION`] bytes, as a field section.
+pub fn check_folded(data: &[u8]) {
+    let unfolded = unfold(data);
+    assert_eq!(unfolded.len(), data.len());
+    let section = field_section(&unfolded);
+    let said = match &section {
+        Section::Complete { fields, .. } => name_values(&unfolded, fields),
+        _ => Vec::new(),
+    };
+    // The wire has the folds; only what is read from it has not.
+    let reading = Reading::new(data, &section, &said);
+    let limits = roomy(data.len());
+    let opts = Opts {
+        unfold: true,
+        ..REPORT
+    };
+
+    // A tunnel's head may say anything about framing, and what follows it
+    // comes out as it went in, so nothing hides what was rewritten.
+    const TUNNEL: &[u8] = b"HTTP/1.1 200 OK\r\n";
+    const TAIL: &[u8] = b" \r\n\tx: y\r\n z\r\n\r\n q";
+    let connect = Request::new(Method::CONNECT, "a:443").header("host", "a:443");
+    let tail = if reading.error.is_none() { TAIL } else { b"" };
+    let wire = [TUNNEL, reading.wire, tail].concat();
+    let (events, head) = match expected(&section, TUNNEL.len(), &[]) {
+        Ok(Some((fields, len))) => (
+            vec![
+                Ev::Status {
+                    status: 200,
+                    headers: reading.fields.clone(),
+                    framing: BodyFraming::None,
+                },
+                Ev::Upgraded(TAIL.to_vec()),
+            ],
+            Some((fields, [TUNNEL, &unfolded].concat()[..len].to_vec())),
+        ),
+        _ => (reading.error.map(Ev::Err).into_iter().collect(), None),
+    };
+    for pieces in arrivals(&wire) {
+        let mut shown = None;
+        let got = drive_client_heads(&[&connect], &pieces, limits, opts, |r| {
+            shown = Some((ranges(&r.raw()), r.raw().bytes().to_vec()));
+        });
+        assert_eq!(got, events, "tunnel");
+        assert_eq!(shown, head, "tunnel head");
+    }
+
+    // The head after an interim one is unfolded afresh.
+    let folded = b"HTTP/1.1 204 N\r\nA: 1\r\n 2\r\n\r\n";
+    let last = [("A".to_owned(), b"1   2".to_vec())];
+    check_interim(&reading, (folded, &last), limits, opts);
+
+    // Trailers are never unfolded.
+    let strict = field_section(data);
+    let said = match &strict {
+        Section::Complete { fields, .. } => name_values(data, fields),
+        _ => Vec::new(),
+    };
+    check_response_trailers(&Reading::new(data, &strict, &said), limits, opts);
 }

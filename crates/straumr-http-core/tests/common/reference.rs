@@ -1,35 +1,60 @@
-//! An independent reference parser for one request, written straight from
-//! the RFC 9112 / RFC 9110 ABNF with no incremental state and its own
-//! character classes. The differential property tests
-//! (`tests/prop_reference.rs`) and the `field_section`, `reference_diff` and
-//! `chunk_line` fuzz targets (`devtools/fuzz`) all use this one file, so they
-//! test one contract; it must follow the crate when the crate's rules change.
+//! An independent reference parser for one server connection, written straight
+//! from the RFC 9112 / RFC 9110 ABNF with no incremental state and its own
+//! character classes, and the obsolete line folding a lenient client undoes.
+//! The property tests (`tests/prop_reference.rs`) and the `field_section`,
+//! `obs_fold`, `reference_diff` and `chunk_line` fuzz targets (`devtools/fuzz`)
+//! all use this one file, so they test one contract; it must follow the crate
+//! when the crate's rules change. Nothing here may call the crate's own parsing
+//! code: what the crate reads is observed next to it, in
+//! [`observe_server`](super::observe_server).
 
 use std::ops::Range;
 
-use straumr_http_core::{Limits, PeerError, Version};
-
-use super::{Ev, Opts, drive_server_opts};
+use straumr_http_core::PeerError;
 
 /// A field's name and value.
 pub type NameValue = (Vec<u8>, Vec<u8>);
 
-/// A request as the reference reads it, once its head is accepted.
+/// What a server connection shows of its input, in order. Offsets are from
+/// the start of the input, so a message that ends in the wrong place differs
+/// even where the requests around it come out the same.
 #[derive(Debug, PartialEq, Eq)]
-pub struct RefRequest {
-    pub method: Vec<u8>,
-    pub target: Vec<u8>,
-    pub http11: bool,
-    pub fields: Vec<NameValue>,
-    /// `None` when the body is refused or incomplete.
-    pub body: Option<RefBody>,
+pub enum Seen {
+    /// An accepted request head, which ends at `end`.
+    Head {
+        method: Vec<u8>,
+        target: Vec<u8>,
+        http11: bool,
+        fields: Vec<NameValue>,
+        framing: Framing,
+        keep_alive: bool,
+        upgrade: bool,
+        end: usize,
+    },
+    /// The body data, also what there is of a body that then fails.
+    Body(Vec<u8>),
+    /// The trailer fields a recipient may see, if any.
+    Trailers(Vec<NameValue>),
+    /// The message is complete and ends at this offset.
+    End(usize),
+    /// The last entry.
+    Stop(Stop),
 }
 
-/// A complete body, with the trailer fields a recipient may see.
+/// Why a connection reads no further request, when each is answered with an
+/// empty 200, or with a 101 to the first protocol offered that can be named.
 #[derive(Debug, PartialEq, Eq)]
-pub struct RefBody {
-    pub data: Vec<u8>,
-    pub trailers: Vec<NameValue>,
+pub enum Stop {
+    /// The input breaks a rule.
+    Refused,
+    /// The input ends inside a message.
+    Incomplete,
+    /// The input ends between messages, or the last request was the last.
+    Closed,
+    /// A CONNECT was accepted.
+    Tunnel,
+    /// The connection changed to this protocol.
+    Upgraded(Vec<u8>),
 }
 
 /// The body budget both sides use (the default `Limits::max_body`).
@@ -224,13 +249,60 @@ fn trim(mut s: &[u8]) -> &[u8] {
 }
 
 /// Reads one CRLF line starting at `*pos`.
-fn line<'a>(input: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+fn line<'a>(input: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Stop> {
     let rest = &input[*pos..];
-    let lf = rest.iter().position(|&b| b == b'\n')?;
-    let with_cr = &rest[..lf];
-    let content = with_cr.strip_suffix(b"\r")?;
+    let lf = rest
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or(Stop::Incomplete)?;
+    let content = rest[..lf].strip_suffix(b"\r").ok_or(Stop::Refused)?;
     *pos += lf + 1;
-    Some(content)
+    Ok(content)
+}
+
+/// The elements of a comma-separated list (RFC 9110 section 5.6.1), without
+/// the empty ones. A comma in a quoted string is part of its element.
+fn list(value: &[u8]) -> Vec<&[u8]> {
+    let mut elements = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, &b) in value.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if quoted && b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            quoted = !quoted;
+        } else if b == b',' && !quoted {
+            elements.push(&value[start..i]);
+            start = i + 1;
+        }
+    }
+    elements.push(&value[start..]);
+    elements
+        .into_iter()
+        .map(trim)
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+/// The section with every obsolete line fold (RFC 9112 section 5.2) replaced:
+/// a line that starts with whitespace continues the one before it, and the
+/// CR LF between them becomes two spaces, so nothing moves. The first line
+/// continues nothing, and what follows the empty line is not the section's.
+pub fn unfold(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    for line in input.split_inclusive(|&b| b == b'\n') {
+        if line == b"\r\n" {
+            out.extend_from_slice(&input[out.len()..]);
+            break;
+        }
+        if matches!(line, [b' ' | b'\t', ..]) && out.ends_with(b"\r\n") {
+            out.truncate(out.len() - 2);
+            out.extend_from_slice(b"  ");
+        }
+        out.extend_from_slice(line);
+    }
+    out
 }
 
 /// Where a field's name and value are in the section.
@@ -397,22 +469,25 @@ pub fn chunk_size(l: &[u8]) -> Option<u64> {
 }
 
 /// How a request's body is delimited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
     Chunked,
     Length(u64),
 }
 
+/// The values of the fields with this name, in order.
+fn named<'a>(fields: &'a [NameValue], name: &[u8]) -> Vec<&'a [u8]> {
+    fields
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_slice())
+        .collect()
+}
+
 /// The framing a request's fields declare, or `None` if they are refused.
 pub fn framing(fields: &[NameValue]) -> Option<Framing> {
-    let named = |n: &[u8]| -> Vec<&[u8]> {
-        fields
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case(n))
-            .map(|(_, v)| v.as_slice())
-            .collect()
-    };
-    let lengths = named(b"content-length");
-    let codings = named(b"transfer-encoding");
+    let lengths = named(fields, b"content-length");
+    let codings = named(fields, b"transfer-encoding");
     match (codings.as_slice(), lengths.as_slice()) {
         ([], []) => Some(Framing::Length(0)),
         ([], [one]) if !one.is_empty() && one.iter().all(u8::is_ascii_digit) => {
@@ -426,25 +501,87 @@ pub fn framing(fields: &[NameValue]) -> Option<Framing> {
 }
 
 /// The field section at `*pos`, within the count budget; moves past it.
-fn counted_section(input: &[u8], pos: &mut usize) -> Option<Vec<NameValue>> {
-    match field_section(&input[*pos..]) {
+fn counted_section(input: &[u8], pos: &mut usize) -> Result<Vec<NameValue>, Stop> {
+    let input = &input[*pos..];
+    match field_section(input) {
         Section::Complete { fields, len } if fields.len() <= MAX_FIELDS => {
-            let fields = name_values(&input[*pos..], &fields);
             *pos += len;
-            Some(fields)
+            Ok(name_values(input, &fields))
         }
-        _ => None,
+        // One field too many is refused without waiting for the rest.
+        Section::Incomplete { line }
+            if input[..line].iter().filter(|&&b| b == b'\n').count() <= MAX_FIELDS =>
+        {
+            Err(Stop::Incomplete)
+        }
+        _ => Err(Stop::Refused),
     }
 }
 
-/// The reference reading of the first request in `input`, or `None` if its
-/// head is refused or incomplete.
-pub fn reference(input: &[u8]) -> Option<RefRequest> {
+/// Everything a server connection makes of `input` followed by its end.
+pub fn reference(input: &[u8]) -> Vec<Seen> {
+    let mut seen = Vec::new();
     let mut pos = 0;
-    while input[pos..].starts_with(b"\r\n") {
-        pos += 2;
+    loop {
+        if let Err(stop) = exchange(input, &mut pos, &mut seen) {
+            seen.push(Seen::Stop(stop));
+            return seen;
+        }
     }
-    let start = line(input, &mut pos)?;
+}
+
+/// The request at `*pos`; moves past it. An error says why there is no
+/// request after it.
+fn exchange(input: &[u8], pos: &mut usize, seen: &mut Vec<Seen>) -> Result<(), Stop> {
+    if *pos == input.len() {
+        return Err(Stop::Closed);
+    }
+    while input[*pos..].starts_with(b"\r\n") {
+        *pos += 2;
+    }
+    let start = line(input, pos)?;
+    if start.contains(&b'\r') {
+        return Err(Stop::Refused);
+    }
+    // What the start line says is judged with the head complete.
+    let fields = counted_section(input, pos)?;
+    let head = judge(start, fields, *pos).ok_or(Stop::Refused)?;
+
+    let connect = start.starts_with(b"CONNECT ");
+    let protocol = head.protocol;
+    let (framing, keep_alive) = (head.framing, head.keep_alive);
+    seen.push(head.seen);
+    let mut data = Vec::new();
+    let trailers = body(input, pos, framing, &mut data);
+    if !data.is_empty() {
+        seen.push(Seen::Body(data));
+    }
+    let mut trailers = trailers?;
+    trailers.retain(|(name, _)| !is_dropped_trailer(name));
+    if !trailers.is_empty() {
+        seen.push(Seen::Trailers(trailers));
+    }
+    seen.push(Seen::End(*pos));
+    // A connection handed over does not close, whatever the request said.
+    match protocol {
+        Some(protocol) => Err(Stop::Upgraded(protocol)),
+        None if connect => Err(Stop::Tunnel),
+        None if !keep_alive => Err(Stop::Closed),
+        None => Ok(()),
+    }
+}
+
+/// An accepted head, and what it means for its connection.
+struct Judged {
+    seen: Seen,
+    framing: Framing,
+    keep_alive: bool,
+    /// The protocol a 101 to it names.
+    protocol: Option<Vec<u8>>,
+}
+
+/// Judges a complete head by its start line and fields: `None` refuses it.
+fn judge(start: &[u8], fields: Vec<NameValue>, end: usize) -> Option<Judged> {
     let parts: Vec<&[u8]> = start.split(|&b| b == b' ').collect();
     let [method, target, version] = parts.as_slice() else {
         return None;
@@ -457,16 +594,7 @@ pub fn reference(input: &[u8]) -> Option<RefRequest> {
         [b'H', b'T', b'T', b'P', b'/', b'1', b'.', d] if d.is_ascii_digit() => true,
         _ => return None,
     };
-    let fields = counted_section(input, &mut pos)?;
-
-    let named = |n: &str| -> Vec<&Vec<u8>> {
-        fields
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case(n.as_bytes()))
-            .map(|(_, v)| v)
-            .collect()
-    };
-    let hosts = named("host");
+    let hosts = named(&fields, b"host");
     if hosts.len() > 1 || (http11 && hosts.is_empty()) {
         return None;
     }
@@ -476,92 +604,86 @@ pub fn reference(input: &[u8]) -> Option<RefRequest> {
             return None;
         }
     }
-    let body = match framing(&fields)? {
-        Framing::Chunked if http11 => chunked_body(&input[pos..]),
-        Framing::Chunked => return None,
+    let framing = framing(&fields)?;
+    match framing {
+        Framing::Chunked if !http11 => return None,
         // The head already declares too much.
         Framing::Length(n) if n > MAX_BODY as u64 => return None,
-        Framing::Length(n) => usize::try_from(n)
-            .ok()
-            .and_then(|n| input.get(pos..pos + n))
-            .map(|data| RefBody {
-                data: data.to_vec(),
-                trailers: Vec::new(),
-            }),
-    };
-    Some(RefRequest {
-        method: method.to_vec(),
-        target: target.to_vec(),
-        http11,
-        fields,
-        body,
-    })
-}
-
-/// A chunked body with its trailer section, or `None` if it is refused or
-/// incomplete.
-fn chunked_body(input: &[u8]) -> Option<RefBody> {
-    let mut pos = 0;
-    let mut data = Vec::new();
-    loop {
-        let size = usize::try_from(chunk_size(line(input, &mut pos)?)?).ok()?;
-        if size == 0 {
-            break;
-        }
-        if size > MAX_BODY - data.len() {
-            return None;
-        }
-        data.extend_from_slice(input.get(pos..pos + size)?);
-        pos += size;
-        if input.get(pos..pos + 2)? != b"\r\n" {
-            return None;
-        }
-        pos += 2;
+        _ => {}
     }
-    let mut trailers = counted_section(input, &mut pos)?;
-    trailers.retain(|(name, _)| !is_dropped_trailer(name));
-    Some(RefBody { data, trailers })
+
+    let elements =
+        |name: &[u8]| -> Vec<&[u8]> { named(&fields, name).into_iter().flat_map(list).collect() };
+    let options = elements(b"connection");
+    let option = |name: &[u8]| options.iter().any(|o| o.eq_ignore_ascii_case(name));
+    // RFC 9112 section 9.3.
+    let keep_alive = !option(b"close") && (http11 || option(b"keep-alive"));
+    // RFC 9110 section 7.8. An offer of h2c is none (RFC 9113 section 3.1).
+    let mut offers = elements(b"upgrade");
+    offers.retain(|o| {
+        let name = o.split(|&b| b == b'/').next().unwrap_or(&[]);
+        !name.eq_ignore_ascii_case(b"h2c")
+    });
+    let upgrade = http11 && option(b"upgrade") && !offers.is_empty();
+    // protocol = token [ "/" token ]
+    let protocol = offers
+        .iter()
+        .find(|o| o.splitn(2, |&b| b == b'/').all(is_token))
+        .filter(|_| upgrade)
+        .map(|o| o.to_vec());
+    Some(Judged {
+        framing,
+        keep_alive,
+        protocol,
+        seen: Seen::Head {
+            method: method.to_vec(),
+            target: target.to_vec(),
+            http11,
+            framing,
+            keep_alive,
+            upgrade,
+            end,
+            fields,
+        },
+    })
 }
 
-fn bytes_of(headers: Vec<(String, Vec<u8>)>) -> Vec<NameValue> {
-    headers
-        .into_iter()
-        .map(|(n, v)| (n.into_bytes(), v))
-        .collect()
-}
-
-/// The crate's reading of the first request, fed whole with the default
-/// limits: `None` if its head was refused or incomplete.
-pub fn crate_first(input: &[u8]) -> Option<RefRequest> {
-    let opts = Opts {
-        report_trailers: true,
-        report_informational: false,
-    };
-    let mut events = drive_server_opts(&[input], Limits::new(), opts).into_iter();
-    let Some(Ev::Head {
-        method,
-        target,
-        version,
-        headers,
-        ..
-    }) = events.next()
-    else {
-        return None;
-    };
-    let (mut data, mut trailers) = (Vec::new(), Vec::new());
-    let body = loop {
-        match events.next() {
-            Some(Ev::Body(b)) => data.extend_from_slice(&b),
-            Some(Ev::Trailers(t)) => trailers = bytes_of(t),
-            Some(Ev::End) => break Some(RefBody { data, trailers }),
-            _ => break None,
+/// Reads the body at `*pos` into `data`, as much of it as there is, and
+/// returns its trailer section.
+fn body(
+    input: &[u8],
+    pos: &mut usize,
+    framing: Framing,
+    data: &mut Vec<u8>,
+) -> Result<Vec<NameValue>, Stop> {
+    let mut take = |pos: &mut usize, size: usize| {
+        let there = size.min(input.len() - *pos);
+        data.extend_from_slice(&input[*pos..*pos + there]);
+        *pos += there;
+        if there < size {
+            Err(Stop::Incomplete)
+        } else {
+            Ok(())
         }
     };
-    Some(RefRequest {
-        method: method.into_bytes(),
-        target: target.into_bytes(),
-        http11: version == Version::Http11,
-        fields: bytes_of(headers),
-        body,
-    })
+    if let Framing::Length(n) = framing {
+        // At most MAX_BODY.
+        take(pos, usize::try_from(n).map_err(|_| Stop::Refused)?)?;
+        return Ok(Vec::new());
+    }
+    let mut left = MAX_BODY;
+    loop {
+        let size = chunk_size(line(input, pos)?).ok_or(Stop::Refused)?;
+        if size == 0 {
+            return counted_section(input, pos);
+        }
+        let size = usize::try_from(size).map_err(|_| Stop::Refused)?;
+        left = left.checked_sub(size).ok_or(Stop::Refused)?;
+        take(pos, size)?;
+        match input[*pos..] {
+            [b'\r', b'\n', ..] => *pos += 2,
+            [] | [b'\r'] => return Err(Stop::Incomplete),
+            _ => return Err(Stop::Refused),
+        }
+    }
 }

@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{Ev, drive_server};
+use common::{Ev, Opts, drive_client_heads, drive_server};
 use straumr_http_core::{
     BodyFraming, ClientConn, ClientEvent, ClientLeniency, Limits, PeerError, Request, Response,
     ServerConn, ServerEvent, UsageError,
@@ -150,6 +150,196 @@ fn test_obs_fold_leniency_applies_to_each_head() {
     let input = b"HTTP/1.1 103 Early Hints\r\nLink: </a>,\r\n </b>\r\n\r\nHTTP/1.1 200 OK\r\nX: 1\r\n 2\r\nContent-Length: 0\r\n\r\n";
     let fields = client_head_every_split(input, true).expect("lenient");
     assert_eq!(field(&fields, "x"), Some(&b"1   2"[..]));
+}
+
+/// Framing fields count as they read unfolded: they delimit the body, folds
+/// in the body and the trailers are left alone, and the next response, already
+/// buffered, is unfolded in its turn.
+#[test]
+fn test_unfolded_framing_fields_delimit_the_body() {
+    let opts = Opts {
+        report_trailers: true,
+        report_informational: false,
+        unfold: true,
+    };
+    let limits = Limits::new().try_with_pipeline_depth(2).unwrap();
+    let get = Request::get("/").header("host", "a");
+    let accepted = |framing, rest: Vec<Ev>| Ok((framing, rest));
+    let body = |b: &[u8]| Ev::Body(b.to_vec());
+    for (fields, content, expected) in [
+        (
+            "Content-Length:\r\n 6",
+            "a\r\n bc",
+            accepted(BodyFraming::Length(6), vec![body(b"a\r\n bc"), Ev::End]),
+        ),
+        (
+            "Content-Length: 6\r\n\t\r\n ",
+            "\r\n\tabc",
+            accepted(BodyFraming::Length(6), vec![body(b"\r\n\tabc"), Ev::End]),
+        ),
+        // A continuation is not a field, whatever it looks like.
+        (
+            "X: a\r\n Content-Length: 1\r\nContent-Length: 3",
+            "abc",
+            accepted(BodyFraming::Length(3), vec![body(b"abc"), Ev::End]),
+        ),
+        (
+            "Content-Length: 1\r\n 2",
+            "",
+            Err(PeerError::InvalidContentLength),
+        ),
+        (
+            "Transfer-Encoding:\r\n\tchunked",
+            "4\r\n\r\n a\r\n0\r\nT: 1\r\n\r\n",
+            accepted(
+                BodyFraming::Chunked,
+                vec![
+                    body(b"\r\n a"),
+                    Ev::Trailers(vec![("T".into(), b"1".to_vec())]),
+                    Ev::End,
+                ],
+            ),
+        ),
+        (
+            "Transfer-Encoding: chunked",
+            "0\r\nT: 1\r\n 2\r\n\r\n",
+            accepted(BodyFraming::Chunked, vec![Ev::Err(PeerError::ObsFold)]),
+        ),
+        (
+            "Transfer-Encoding: x,\r\n chunked",
+            "",
+            Err(PeerError::UnsupportedTransferEncoding),
+        ),
+        (
+            "Transfer-Encoding:\r\n chunked\r\nContent-Length:\r\n 3",
+            "",
+            Err(PeerError::ConflictingFraming),
+        ),
+    ] {
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\n{fields}\r\n\r\n{content}HTTP/1.1 204 N\r\nN: 1\r\n 2\r\n\r\n"
+        );
+        let wire = wire.as_bytes();
+        let bytes: Vec<&[u8]> = wire.chunks(1).collect();
+        let cuts = (0..wire.len()).map(|cut| vec![&wire[..cut], &wire[cut..]]);
+        for pieces in cuts.chain([bytes]) {
+            let events = drive_client_heads(&[&get, &get], &pieces, limits, opts, |_| {});
+            let (framing, rest) = match &expected {
+                Err(error) => {
+                    assert_eq!(events, [Ev::Err(*error)], "{fields:?}");
+                    continue;
+                }
+                Ok(accepted) => accepted,
+            };
+            assert!(
+                matches!(&events[0], Ev::Status { status: 200, framing: f, .. } if f == framing),
+                "{fields:?}: {events:?}"
+            );
+            let next = Ev::Status {
+                status: 204,
+                headers: vec![("N".into(), b"1   2".to_vec())],
+                framing: BodyFraming::None,
+            };
+            let refused = matches!(rest.last(), Some(Ev::Err(_)));
+            let after = if refused { vec![] } else { vec![next, Ev::End] };
+            let (body, following) = events[1..].split_at(rest.len());
+            assert_eq!(body, rest, "{fields:?}");
+            assert_eq!(following, after, "{fields:?}");
+        }
+    }
+}
+
+/// A head is read under the tolerance that was set when its first byte was
+/// seen, and a change made while it arrives waits for the next one.
+#[test]
+fn test_leniency_is_decided_at_the_first_byte_of_a_head() {
+    const FOLDED: &[u8] = b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 0\r\n\r\n";
+    const INTERIM: &[u8] = b"HTTP/1.1 103 E\r\n\r\n";
+    const CONTINUE: &[u8] = b"HTTP/1.1 100 C\r\n\r\n";
+    let get = Request::get("/").header("host", "a");
+    let upload = Request::put("/")
+        .header("host", "a")
+        .content_length(1)
+        .expect_continue();
+    let leniency = |on| ClientLeniency::new().with_obs_fold_in_responses(on);
+    let start = |request: &Request, lenient| {
+        let limits = Limits::new().try_with_pipeline_depth(2).unwrap();
+        let mut conn = ClientConn::with_limits(limits);
+        conn.set_leniency(leniency(lenient));
+        conn.set_report_informational(true);
+        conn.send_request(request, &mut Vec::new()).expect("send");
+        conn
+    };
+    let feed = |conn: &mut ClientConn, bytes: &[u8]| assert_eq!(conn.feed(bytes), bytes.len());
+    let check = |conn: &mut ClientConn, lenient| match conn.poll() {
+        Ok(ClientEvent::Response(r)) => {
+            assert!(lenient);
+            assert_eq!(r.header("x"), Some(&b"a   b"[..]));
+        }
+        Err(e) => assert_eq!((e, lenient), (PeerError::ObsFold, false)),
+        Ok(other) => panic!("unexpected {other:?}"),
+    };
+    for lenient in [false, true] {
+        // Polled with nothing there, or fed and not polled: still open.
+        for fed_first in [false, true] {
+            let mut conn = start(&get, !lenient);
+            assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)));
+            if fed_first {
+                feed(&mut conn, FOLDED);
+                conn.set_leniency(leniency(lenient));
+            } else {
+                conn.set_leniency(leniency(lenient));
+                feed(&mut conn, FOLDED);
+            }
+            check(&mut conn, lenient);
+        }
+
+        // From the first byte on, also with the fold's line end held back.
+        let continued = FOLDED.windows(7).position(|w| w == b"Content").unwrap();
+        for cut in 1..FOLDED.len() - 1 {
+            let mut conn = start(&get, lenient);
+            feed(&mut conn, &FOLDED[..cut]);
+            // The strict scanner refuses the continuation once it is whole.
+            if !lenient && cut >= continued {
+                assert_eq!(conn.poll().unwrap_err(), PeerError::ObsFold, "{cut}");
+                continue;
+            }
+            assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)), "{cut}");
+            conn.set_leniency(leniency(!lenient));
+            feed(&mut conn, &FOLDED[cut..]);
+            check(&mut conn, lenient);
+        }
+
+        // A change during a head is kept for the next one.
+        let mut conn = start(&get, !lenient);
+        feed(&mut conn, &INTERIM[..9]);
+        assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)));
+        conn.set_leniency(leniency(lenient));
+        feed(&mut conn, &[&INTERIM[9..], FOLDED].concat());
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Informational(_))));
+        check(&mut conn, lenient);
+
+        // After either interim event, with the final head buffered.
+        for (request, interim) in [(&get, INTERIM), (&upload, CONTINUE)] {
+            let mut conn = start(request, !lenient);
+            feed(&mut conn, &[interim, FOLDED].concat());
+            assert!(matches!(
+                conn.poll(),
+                Ok(ClientEvent::Informational(_) | ClientEvent::Continue)
+            ));
+            conn.set_leniency(leniency(lenient));
+            check(&mut conn, lenient);
+        }
+
+        // Between two buffered responses.
+        let mut conn = start(&get, !lenient);
+        conn.send_request(&get, &mut Vec::new()).expect("pipeline");
+        feed(&mut conn, &[b"HTTP/1.1 204 N\r\n\r\n", FOLDED].concat());
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+        assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+        conn.set_leniency(leniency(lenient));
+        check(&mut conn, lenient);
+    }
 }
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";

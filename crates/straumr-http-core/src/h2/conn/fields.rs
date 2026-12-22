@@ -8,6 +8,10 @@
 //! http-net, so an HTTP/2 request gets the same accessors, the same type,
 //! and the same strictness as an HTTP/1.1 one. The head's framing then
 //! tells the truth about the body.
+//!
+//! The rendering has no place for what only HTTP/2 can say, such as which
+//! fields arrived never-indexed, so the event that carries the head lends the
+//! decoded section with it.
 
 use alloc::vec::Vec;
 

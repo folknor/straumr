@@ -1,10 +1,11 @@
-//! HTTP/1.1 targets: the field grammar and the first request against the
-//! independent reference parser of straumr-http-core's tests, and both
-//! connections against themselves under other splits of the same input.
+//! HTTP/1.1 targets: the field grammar, with and without line folds, and a
+//! whole server connection against the independent reference parser of
+//! straumr-http-core's tests, and both connections against themselves under
+//! other splits of the same input.
 
 use common::{
-    Opts, drive_client_opts, drive_server_opts,
-    reference::{chunk_size, crate_first, reference},
+    Opts, drive_client_opts, drive_server_opts, observe_server,
+    reference::{chunk_size, reference},
     split,
 };
 use straumr_fuzz_engine::Target;
@@ -13,8 +14,8 @@ use straumr_http_core::{BodyLimit, ChunkStep, ChunkedDecoder, Limits, PeerError,
 #[path = "../../../crates/straumr-http-core/tests/common/mod.rs"]
 mod common;
 
-/// What a target reads of its input: less than any default budget, which the
-/// reference does not model. The engine's own inputs are no longer; a file to
+/// What a target reads of its input: less than any default byte budget, which
+/// the reference does not model. The engine's own inputs are no longer; a file to
 /// replay can be.
 fn capped(data: &[u8]) -> &[u8] {
     &data[..data.len().min(4096)]
@@ -25,10 +26,16 @@ fn field_section(data: &[u8]) {
     common::sections::check(capped(data));
 }
 
-/// The first request: accepted or not, its fields, body and trailers.
+/// One field section, everywhere a client that undoes folds reads one.
+fn obs_fold(data: &[u8]) {
+    common::sections::check_folded(capped(data));
+}
+
+/// Every request of a connection: accepted or not, its fields, body and
+/// trailers, where it ends, and what follows it.
 fn reference_diff(data: &[u8]) {
     let data = capped(data);
-    assert_eq!(crate_first(data), reference(data));
+    assert_eq!(observe_server(data), reference(data));
 }
 
 /// A chunk-size line, whole and one byte at a time. The size is read back
@@ -122,6 +129,7 @@ impl<'a> Setup<'a> {
             opts: Opts {
                 report_trailers: flags & 2 != 0,
                 report_informational: flags & 4 != 0,
+                unfold: flags & 32 != 0,
             },
             request: setup[0] >> 3,
             cuts: cuts.to_vec(),
@@ -181,6 +189,11 @@ const WORDS: &[&[u8]] = &[
     b" ",
     b":",
     b"\r\n ",
+    b"\r\n\t",
+    b"Connection: \"a,",
+    b"Upgrade: h2c, y/2\r\n",
+    b"keep-alive",
+    b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
     b"\xc3\xa9",
     b"3\r\nabc\r\n",
     b"0\r\n",
@@ -198,10 +211,16 @@ pub const TARGETS: &[Target] = &[
         b"X-A: 1\r\nX-B: \t two words \r\nObs: \xc3\xa9\r\n\r\n",
     ),
     (
+        "obs_fold",
+        obs_fold,
+        WORDS,
+        b"X-A: 1\r\n 2\r\nContent-Length:\r\n\t3\r\nX-B: a \r\n \r\n\tb\r\n\r\n",
+    ),
+    (
         "reference_diff",
         reference_diff,
         WORDS,
-        b"POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4;x=\"y\"\r\nWiki\r\n0\r\nT: v\r\n\r\n",
+        b"POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4;x=\"y\"\r\nWiki\r\n0\r\nT: v\r\n\r\nGET /u HTTP/1.1\r\nHost: a\r\nConnection: x, upgrade\r\nUpgrade: y/2\r\n\r\n",
     ),
     ("chunk_line", chunk_line, WORDS, b"1aF;name=\"va lue\";x"),
     (

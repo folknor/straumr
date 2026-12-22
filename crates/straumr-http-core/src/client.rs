@@ -158,14 +158,14 @@ impl core::fmt::Debug for ClientEvent<'_> {
 ///   9112 section 5.2 tells a user agent to do. The rewrite happens in
 ///   place in the connection's buffer, so offsets do not move, views stay
 ///   borrowed, and nothing is allocated. Whitespace before the first field
-///   is still refused.
+///   is still refused. Trailer sections are never unfolded.
 ///
 /// Bare LF, bare CR and whitespace before a colon are never tolerated.
 /// Only successful CONNECT ignores framing fields. Otherwise a response
 /// with both `Content-Length` and `Transfer-Encoding` is refused, even on
 /// HEAD and 304. A 204 may arrive with a single valid `Content-Length`
 /// and still ends at the blank line. `Transfer-Encoding` is refused on
-/// 1xx and 204.
+/// 1xx and, except as the answer to CONNECT, on 204.
 ///
 /// # Examples
 ///
@@ -297,6 +297,18 @@ impl Unfold {
     }
 }
 
+/// How folds in the current response head are read, decided once per head so
+/// that no head is read half one way and half the other.
+#[derive(Clone, Copy, Debug)]
+enum Folds {
+    /// No byte of the head has been examined yet.
+    Undecided,
+    /// Left for the head scanner to refuse.
+    Refused,
+    /// Rewritten to spaces before the head scanner sees them.
+    Joined(Unfold),
+}
+
 enum State {
     Idle,
     Active(RequestPlan, ResponsePhase),
@@ -424,8 +436,7 @@ pub struct ClientConn {
     report_interim: bool,
     report_trailers: bool,
     leniency: ClientLeniency,
-    /// Where the obs-fold rewrite stopped in the current response head.
-    unfold: Unfold,
+    folds: Folds,
 }
 
 /// Request facts kept until the corresponding response completes.
@@ -591,7 +602,7 @@ impl ClientConn {
             report_interim: false,
             report_trailers: false,
             leniency: ClientLeniency::new(),
-            unfold: Unfold::new(),
+            folds: Folds::Undecided,
         }
     }
 
@@ -1083,9 +1094,16 @@ impl ClientConn {
     fn poll_head(&mut self) -> Result<ClientEvent<'_>, PeerError> {
         loop {
             let start = self.buf.pin();
-            let visible = if self.leniency.obs_fold_in_responses {
+            if matches!(self.folds, Folds::Undecided) && !self.buf.from(start).is_empty() {
+                self.folds = if self.leniency.obs_fold_in_responses {
+                    Folds::Joined(Unfold::new())
+                } else {
+                    Folds::Refused
+                };
+            }
+            let visible = if let Folds::Joined(unfold) = &mut self.folds {
                 let eof = self.buf.is_eof();
-                self.unfold.run(self.buf.tail_mut(start), eof)
+                unfold.run(self.buf.tail_mut(start), eof)
             } else {
                 self.buf.from(start).len()
             };
@@ -1177,7 +1195,7 @@ impl ClientConn {
         self.buf.unpin();
         self.buf.pin_at_pos();
         self.scanner.reset();
-        self.unfold = Unfold::new();
+        self.folds = Folds::Undecided;
     }
 
     /// The next poll will enter the idle state, where unsolicited input
@@ -1387,7 +1405,9 @@ impl ClientConn {
     }
 
     /// Sets the opt-in tolerances for responses (see [`ClientLeniency`]);
-    /// the default is strict. Takes effect from the next response head.
+    /// the default is strict. A response head is read under the tolerances
+    /// set when [`poll`](Self::poll) first sees a byte of it; a later change
+    /// applies from the next head on.
     ///
     /// # Examples
     ///

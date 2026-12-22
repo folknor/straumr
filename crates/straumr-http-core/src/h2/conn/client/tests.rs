@@ -1392,3 +1392,44 @@ fn adaptive_window_keeps_growing_across_samples() {
     assert!(!c.output().windows(8).any(|w| w == BDP_PING));
     assert_eq!(c.config.stream_window, 65_535);
 }
+
+/// A request forwarded from the event's regular fields keeps each of their
+/// never-indexed marks, even where the same name and value also came without one.
+#[test]
+fn never_indexed_marks_survive_forwarding() {
+    let private = [
+        HeaderField::new(b"x-private", b"1"),
+        HeaderField::sensitive(b"x-private", b"1"),
+        HeaderField::new(b"x-private", b"1"),
+    ];
+    let (mut client, mut proxy) = pair(Config::new());
+    let (mut onward, mut origin) = pair(Config::new());
+    let sent = RequestParts {
+        fields: &private,
+        ..get("/a")
+    };
+    client.send_request(&sent, true).unwrap();
+    assert_eq!(proxy.feed(client.output()), client.output().len());
+    let Ok(Some(Event::Request { head, fields, .. })) = proxy.poll() else {
+        panic!("no request")
+    };
+    let regular: Vec<HeaderField<'_>> = fields
+        .iter()
+        .filter(|f| !f.name.starts_with(b":") && f.name != b"host")
+        .collect();
+    assert_eq!(regular, private);
+    let view = head.view();
+    let forwarded = RequestParts {
+        authority: crate::Authority::parse(view.host().unwrap()).unwrap(),
+        path: crate::OriginForm::parse(view.target()),
+        fields: &regular,
+        ..get("/")
+    };
+    onward.send_request(&forwarded, true).unwrap();
+    assert_eq!(origin.feed(onward.output()), onward.output().len());
+    let Ok(Some(Event::Request { fields, .. })) = origin.poll() else {
+        panic!("no forwarded request")
+    };
+    assert_eq!(fields.iter().skip(4).collect::<Vec<_>>(), private);
+    assert_eq!(fields.get(":path"), Some(&b"/a"[..]));
+}
