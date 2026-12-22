@@ -31,6 +31,8 @@ pub(super) struct H1Engine {
     forward: Option<Box<dyn ForwardProxy>>,
     forward_head: usize,
     read_ahead: usize,
+    /// A head was reported as the end, and the core still owes `ResponseEnd`.
+    bare: bool,
 }
 
 impl H1Engine {
@@ -51,6 +53,7 @@ impl H1Engine {
             out: Output::default(),
             forward_head: 0,
             read_ahead: cfg.limits.h1_read_ahead,
+            bare: false,
         })
     }
 }
@@ -161,13 +164,18 @@ impl Engine for H1Engine {
         Ok(((), token))
     }
 
-    fn send(&mut self, token: h1::BodyToken, bytes: &[u8]) -> Result<usize> {
-        if bytes.is_empty() {
-            self.conn.end_body(token, &mut self.out.bytes)
-        } else {
-            self.conn.send_body(token, bytes, &mut self.out.bytes)
+    fn send(&mut self, token: h1::BodyToken, bytes: &[u8], last: bool) -> Result<usize> {
+        let upload = |_| Error::new(ErrorKind::Upload);
+        if !bytes.is_empty() {
+            self.conn
+                .send_body(token, bytes, &mut self.out.bytes)
+                .map_err(upload)?;
         }
-        .map_err(|_| Error::new(ErrorKind::Upload))?;
+        if last {
+            self.conn
+                .end_body(token, &mut self.out.bytes)
+                .map_err(upload)?;
+        }
         Ok(bytes.len())
     }
 
@@ -196,10 +204,14 @@ impl Engine for H1Engine {
                     proxy.response(r.status(), &challenges)?;
                 }
 
+                self.bare = matches!(
+                    r.framing(),
+                    h1::BodyFraming::None | h1::BodyFraming::Length(0)
+                );
                 ExchangeEvent::Head {
                     status: r.status(),
                     headers: HeaderMap::try_from(r.headers()).map_err(header_error)?,
-                    end: false,
+                    end: self.bare,
                 }
             }
             h1::ClientEvent::Body(bytes) => ExchangeEvent::Data { bytes, end: false },
@@ -209,8 +221,16 @@ impl Engine for H1Engine {
         Ok(Step::Exchange((), event))
     }
 
-    fn response_end(&mut self) -> Result<Option<Retirement>> {
-        if !self.conn.remaining_input().is_empty() {
+    fn response_end(&mut self, excess: bool) -> Result<Option<Retirement>> {
+        // A head reported as the end leaves the core one event short of it.
+        if std::mem::take(&mut self.bare)
+            && !matches!(self.conn.poll(), Ok(h1::ClientEvent::ResponseEnd))
+        {
+            return Err(Error::new(ErrorKind::Protocol));
+        }
+        // The core may take less than it is offered, so what it holds is not
+        // always all that has arrived.
+        if excess || !self.conn.remaining_input().is_empty() {
             return Err(Error::new(ErrorKind::Protocol));
         }
         Ok((!self.conn.is_reusable() || !self.output().is_empty())

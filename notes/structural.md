@@ -24,31 +24,35 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## Server
 
-## STR-120 - A response cannot be validated without committing to it
+## STR-220 - A streamed reply's worker thread starts after its head
 
-`ServerConn::respond_head_dated` in `straumr-http-core` checks a `Response` and
-moves the connection to "responding" in one step, and `Response::error()` is
-private to that crate. So `straumr-server/src/web/drive.rs` has to take two
-steps before it knows whether the head is any good:
+`Offload::admit` in `straumr-server/src/web/sync.rs` reserves a permit under
+`App::max_workers` before the head. The thread itself is taken in `pipe`, after
+the head is out, so when none can be started the client gets a 200 with a cut-off
+body, where a 503 was still possible a moment before. Move: submit the job
+before the head and let it wait for a go, which a failed head withdraws. From
+reading, not run.
 
-- `admit` reserves the worker of an offloaded body. An invalid header on a
-  reply that finds no worker is a 503 instead of a 500.
-- `answer` checks that a body declared empty is empty. With an invalid header
-  as well, the producer runs although its reply is never sent.
+## STR-221 - Permission to block travels with the request, not the thread
 
-Move: a check in http-core that `start_response` shares and that commits
-nothing. Then the order is validate, reserve, verify, commit. Each case is one
-more row in `straumr-server/tests/conformance.rs`.
+`Request::inline` says that the current thread may block. It is set on a worker
+and by the blocking server, and moves with the request. An async layer behind a
+synchronous one that does `tokio::spawn(next.run(req))` takes it to an executor
+thread, where `Workers::run` then runs a blocking handler in place: without a
+permit, and holding up the runtime. Move: the thread says whether it may block,
+asked when the work runs, with nested synchronous calls still on one worker and
+one permit. From reading, not run.
 
-## STR-121 - `App::exchange` hides the Tokio runtime it is awaited in
+## STR-222 - `connection_timeout` does not end every wait
 
-The in-memory wire in `straumr-server/src/web/drive.rs` keeps the default
-`Wire::runtime() == None`. A synchronous layer around an async route moves both
-to a worker, which enters the request's runtime if it has one. Under
-`App::exchange` it has none, so an async handler that uses a Tokio timer or
-socket behind a `sync_layer` panics there, while `runtime::Server` serves it.
-From reading, not run. Candidate: `Handle::try_current().ok()` with the `tokio`
-feature on.
+It counts from acceptance and is checked by whoever uses the stream. Two waits
+use none. A parked session of `web::blocking::Server` (`parked` in
+`web/blocking.rs`) asks the poller for no deadline, so a silent peer keeps its
+admission slot past the timeout; the idle wait of an HTTP connection does pass
+`connection_end()`. A peer in the `AdmissionQueue` is let go only after
+`admission_timeout`, also when the connection's own is shorter. Tokio's upgraded
+sessions are cut off. The documentation of `connection_timeout` names both
+exceptions and should lose them with the fix. From reading, not run.
 
 ## STR-154 - The server reads on after a socket timeout, which Windows does not allow
 
@@ -63,26 +67,31 @@ longest timeout and end there; the server could wait for readiness instead.
 
 ## TLS
 
-## STR-170 - TLS 1.2 hands a raw public key to the certificate verifier
+## STR-230 - The macOS sweeps report five lints, and make a cfg redundant
 
-`Config::certificate_verifier` says it is not called for an RFC 7250 raw public
-key. The TLS 1.3 client keeps to that and returns first. The TLS 1.2 client
-(`tls/conn/client12.rs`) runs `run_verifier` on every path, so a caller's
-verifier gets a bare `SubjectPublicKeyInfo` as the "leaf" of the chain. It is
-told `CertificateVerification::Unchecked`, and nothing is accepted that should
-not be, but a verifier that parses certificates refuses a correctly pinned key
-on 1.2 only. The fix is either to skip the call, which drops a check some
-verifier may count on, or to call it on both versions with a type that says
-what it is. From reading, not run.
+`brokkr clippy --sweep macos-all` type-checks the workspace for macOS and is red
+on lints, not on types:
 
-## STR-171 - Nothing here type-checks the macOS code
+- `straumr-server/src/web/park.rs`: two `u64` to `usize` casts and a
+  `let _ =` on a `Result` in the kqueue `sys` module, and `timespec`, which only
+  the epoll and `poll` backends use.
+- `straumr-proxy/src/system/mod.rs`: `SystemSettings::configured`, which outside
+  tests only `posix.rs` calls, so its `cfg` should not name every Unix.
 
-`brokkr.toml` has lint sweeps for Windows, AArch64 and RISC-V but none for
-macOS, and no Apple target is installed, so `system/macos.rs` and the macOS
-parts of `straumr-proxy` are first compiled by the macOS CI run. Move: an
-`aarch64-apple-darwin` sweep with `when = "off"` like the others, which needs
-the target installed. A check needs no Apple linker or SDK as long as no build
-script asks for one.
+With a sweep for the real target, `straumr_check_macos` has no use left. It
+stands beside `target_os = "macos"` all over `straumr-proxy`, and in the root
+`Cargo.toml`. Move: remove it, and fix the five so that the sweep is clean.
+
+## STR-231 - A TLS 1.2 client judges one server at up to three times
+
+`tls/conn/client12.rs` reads the clock for the chain when `Certificate` arrives,
+again for the staple, and again for the caller's verifier, also without a
+staple. TLS 1.3 uses one reading for all three. The chain can then expire
+between its own check and a verifier's, so that no moment existed at which both
+hold, and a clock that goes back or fails in between gives the verifier an
+earlier time or none. `PeerCertificates::verification_time` documents it. Move:
+judge the chain, staple and verifier together, at one reading, once the optional
+`CertificateStatus` is in. From reading, not run.
 
 ---
 
@@ -100,74 +109,83 @@ same trouble with the login and down lists they share. Move: the clock and the
 driver travel with the deadline through `Plan`, and the shared lists keep the
 clock they were made with. From reading, not run.
 
-## STR-151 - An expired route can still dial, and be blamed for it
+## STR-210 - A password no byte of which was sent counts as sent
 
-`until` and `ProxyConnector::timed` in `straumr-proxy/src/connector.rs` poll
-the work before the timer. An attempt whose share of the time is already gone
-starts a lookup or a dial, and the timeout that follows finds it at
-`Reach::Dialing` on the network, which marks the proxy down. `straumr-http`
-checks expiry first (`Cutoff::race`). Move: check before an attempt starts, and
-take no evidence from one that never had time. From reading, not run.
+`Permit::sending` in `straumr-proxy/src/logins.rs` notes the password as sent
+before the transport is offered it. A first write that takes nothing until the
+time runs out then makes the next login wait, though the proxy never saw it.
+That errs on the safe side, and a fresh connection rarely refuses a first
+write. Move: note it once the transport has accepted a byte. Under TLS a byte
+the session accepted need not have left. From reading, not run.
 
-## STR-152 - Settings and PAC work outlives the caller and keeps a global slot
+## STR-240 - Two public clock traits, joined by an adapter
 
-`ProxyConnector::lookup` holds one of 16 process-wide `LOOKUPS` permits until
-the blocking lookup returns, also when the connection was given up. With a long
-or unlimited `pac_timeout`, helpers that hang can hold all of them and stop
-lookups of unrelated connectors; the consequence is documented at
-`ResolverBuilder::pac_timeout`. Move: a cancelled caller ends its helper unless
-another caller waits for the same result.
+`straumr_http::Clock` takes a `Driver` on every call; `straumr_ws::tokio::Clock`
+takes none and speaks Tokio's `Instant`. `DialClock` in `straumr-ws/src/dial.rs`
+turns the first into the second, so a caller's clock serves a dialled
+connection, but a clock for both dialled and accepted ones has to implement
+both. Move, together with STR-150: one trait without a driver in `straumr-time`
+(`now`, `sleep_until`, and the bounded `wait_until` nobody can replace), chosen
+once where a driver starts (the caller's clock, or that runtime's own) and
+carried with the deadline from there. `Driver` then only picks the sockets. The
+blocking WebSocket can go on taking a function, since a plain `Read + Write`
+cannot promise wakeups.
 
-## STR-153 - `Dialer::with_clock` reaches the open connection in one driver only
+## STR-250 - An outgoing HTTP/2 pseudo-field cannot be marked never-indexed
 
-After the upgrade `blocking::dial` runs the keepalive on the clock given to
-`Dialer::with_clock`; `tokio::dial` drops it and uses Tokio's. The two take
-different `Clock` traits (`straumr_http::Clock` and `straumr_ws::tokio::Clock`).
-Decide whether the clock is for opening only, or make one trait serve both.
+`Event::Request` in `straumr-http-core` (`h2/conn`) lends the received section,
+where a mark on `:path` or `:authority` shows, but `RequestParts` takes both as
+plain values and `Section::encode` in `outgoing.rs` writes them with
+`HeaderField::new`. A proxy that forwards such a request indexes them, which RFC
+7541 section 7.1.3 forbids; a client with a token in its path cannot protect it
+either. Nothing in this tree forwards HTTP/2 requests today. Move: `RequestParts`
+says which of the two are sensitive. `straumr-http/src/session/http2.rs` builds
+one. From reading, not run.
 
-## STR-130 - The client's fold rewrite is tested only against itself
+## STR-251 - A stray empty line makes an idle connection look busy
 
-`Unfold` in `straumr-http-core/src/client.rs` rewrites obsolete line folds to
-spaces in place, before the head scanner sees them, when
-`ClientLeniency::obs_fold_in_responses` is on. Its property tests compare one
-split of the input with another (`tests/prop_split.rs`,
-`tests/forwarding.rs`), so a rule it gets wrong the same way at every split
-passes. No fuzz target turns the leniency on. Move: a reference that joins
-folds on the whole head and hands the result to `field_section` in
-`tests/common/reference.rs`, used by the property tests and by a fuzz target
-in `devtools/fuzz/src/http1.rs`.
+`ServerConn` skips empty lines before a request line but counts them as the
+start of a head. After a complete request, a client that sends one more CR LF,
+as some old ones do after a POST, leaves `progress()` at `Head`, and closing then
+is `UnexpectedEof`. `straumr-server` with `HeadErrors::Detailed` answers that with
+a 400, or with a 408 when the idle time is over, to a client that asked for
+nothing. Move: while only empty lines have arrived, the connection stays `Idle`
+and the end of input is a clean close, with their bytes still counted against the
+start-line budget. The reference in `tests/common/reference.rs` states today's
+rule and changes with it. The engine's part is tested; the server's is from
+reading.
 
-The same reference covers only the first request of a connection
-(`reference_diff`). Later pipelined heads are compared across splits, and
-against it only for one fixed request after a trailer section.
+## STR-190 - An abandoned response frees its place only when the pump notices
 
-## STR-200 - A received HTTP/2 request loses its never-indexed marks
+Dropping an unfinished HTTP/1.1 response sets a flag that the pump in
+`straumr-http/src/session.rs` acts on at its next step, and until then the
+exchange holds the connection's only place. A caller that sends again at once
+opens a second connection, or gets `NotSent` where `max_connections_per_host`
+is 1. The client does this to itself: `Client::follow` drops the body of a
+redirect and goes straight on, so a same-origin redirect with a body can fail
+at a cap of 1. A response that ended with its headers is not affected. Move:
+the drop itself retires the connection in `Capacity`, and the pool may replace
+a connection that is retired and has no other user. From reading, not run.
 
-`map_request` in `straumr-http-core` (`h2/conn/fields.rs`) writes a request's
-fields out as an HTTP/1.1 head and parses that, so the `OwnedRequestHead` in
-`Event::Request` cannot say which fields arrived never-indexed (RFC 7541
-section 6.2.3, which a forwarder must keep). The credential rule for names still
-covers the usual ones; a mark on any other name, such as `x-private`, is gone,
-and a proxy that forwards the request would index the value. Trailers and
-responses arrive as a `HeaderList` and keep it, and everything outgoing takes
-`HeaderField`, which carries it. Nothing in this tree forwards HTTP/2 requests
-today. Move: hand the marks out with the event. A list of names is not enough,
-since one name can come both ways; `cookie` fields are joined, but the name rule
-covers them. From reading, not run.
+## STR-191 - The pool cannot tell whether an eviction made room
 
-## STR-180 - An HTTP/1 connection is not free yet when its reader sees the end
+`Pool::checkout` in `straumr-http/src/client/pool.rs` waits for a global slot
+only if `retired` says that it made room, and otherwise evicts an idle
+connection or answers `NotSent`. Two cases get this wrong. A pruned connection
+that closed a moment ago does not count, though its pump still holds the slot:
+with `limits.connections` at 1, a request right after a connection ended can
+get `NotSent`. An evicted one always counts, though another origin may have
+taken its slot already: the caller then waits for the connect timeout. Marking
+every pruned connection as retired spreads the second case. Move: the slot's
+ownership is something the pool can ask for, not a flag it infers. From
+reading, not run.
 
-`Job::finish` in `straumr-http/src/session.rs` publishes the end of the body
-and only then drops the job, which holds the connection's `Permit` and `Lease`.
-A caller that reads to the end and sends again at once can find the only
-HTTP/1 slot still taken, so the pool dials a second connection. With
-`max_connections_per_host` at 1 the same moment should give `NotSent` instead
-(from reading, not run).
+## STR-192 - An HTTP/2 connection out of stream IDs stays in the pool
 
-`brokkr bench http-send --protocol h1` refuses a dial in its window and failed
-in all four runs of 300,000 or 500,000 requests. With the permit and the lease
-released first, six runs of 300,000 passed. Move: make them `Option`s in `Job`
-and clear both at the start of `finish`, with a test that reserves from the
-wake of the reader. Check the orders in `Session::end` and at the end of `pump`
-again when doing it: a failed connection must be drained or closed before its
-permit is free.
+`send_request` in `straumr-http-core` answers `GoingAway` when the 31-bit
+stream IDs are used up, with no event before it. `H2Engine::begin` in
+`straumr-http` turns that into `NotSent` for the one request and nothing
+retires the connection, so the pool keeps handing it out and every later
+request on it fails. It takes about a billion requests on one connection. Move:
+`begin` tells `Session::admit` when the engine will never take another request,
+and that drains the connection. From reading, not run.

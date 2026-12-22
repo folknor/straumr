@@ -733,6 +733,37 @@ fn driver_pool_expiry_and_unread_drop() {
     }
 }
 
+/// With one connection allowed, a place freed late is a request refused.
+#[test]
+fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
+    const ROUNDS: usize = 500;
+    let (url, t) = server(|mut s| {
+        s.set_nodelay(true).unwrap();
+        for _ in 0..ROUNDS {
+            head(&mut s);
+            s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            assert!(head(&mut s).starts_with("get / "));
+            s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            assert!(head(&mut s).starts_with("get /b "));
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+                .unwrap();
+        }
+    });
+    let c = BlockingClient::new(Config {
+        max_connections_per_host: 1,
+        redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
+        total_timeout: Duration::from_secs(60),
+        ..setup()
+    });
+    for _ in 0..ROUNDS {
+        drop(c.send(Request::get(&url).unwrap()).unwrap());
+        let r = c.send(Request::get(&url).unwrap()).unwrap();
+        assert_eq!(r.text().unwrap(), "a");
+    }
+    t.join().unwrap();
+}
+
 #[test]
 fn manual_if_range_allows_a_full_response() {
     let (url, t) = server(|mut s| {

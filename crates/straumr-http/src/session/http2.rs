@@ -135,9 +135,9 @@ impl Engine for H2Engine {
         Ok((key, (!empty).then_some(key)))
     }
 
-    fn send(&mut self, stream: StreamId, bytes: &[u8]) -> Result<usize> {
+    fn send(&mut self, stream: StreamId, bytes: &[u8], last: bool) -> Result<usize> {
         self.conn
-            .send_data(stream, bytes, bytes.is_empty())
+            .send_data(stream, bytes, last)
             .map_err(|_| Error::new(ErrorKind::Upload))
     }
 
