@@ -170,8 +170,6 @@ struct Slots {
     /// A poll is running: a wake is recorded, and delivered when it ends.
     polling: bool,
     fired: bool,
-    /// A half that was dropped, by side: its timer is nobody's any more.
-    gone: [bool; 2],
 }
 
 impl Slots {
@@ -188,13 +186,11 @@ impl Wakers {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Only noted here, for the other half's next poll. The connection is not
-    /// locked: a half can be dropped from inside a poll that holds it.
+    /// The other half's next poll then lets this one's timer go. The
+    /// connection is not locked: a half can be dropped from inside a poll
+    /// that holds it.
     fn forget(&self, side: Side) {
-        let mut slots = self.lock();
-        slots.gone[side.index()] = true;
-        let old = slots.slot(side).take();
-        drop(slots);
+        let old = self.lock().slot(side).take();
         drop(old);
     }
 
@@ -245,7 +241,10 @@ where
     let replaced = {
         let mut slots = wakers.lock();
         slots.polling = true;
-        if slots.gone[side.other().index()] {
+        // Without a waker the other side is gone, was cancelled, or has been
+        // woken and will say again what it waits for. Its old deadline would
+        // only keep this side busy.
+        if slots.slot(side.other()).is_none() {
             core.wanted[side.other().index()] = None;
         }
         slots.slot(side).replace(mine)
@@ -265,6 +264,11 @@ where
     turn.tell_other |= state != core.driver.conn.state();
     if core.wanted == [None, None] {
         core.timer = None;
+    }
+    // This side may have used up the timer both waited on and stopped before
+    // it armed the next: the other one has to arm its own.
+    if core.timer.is_none() && core.wanted[side.other().index()].is_some() {
+        turn.tell_other = true;
     }
     let (spent, tell_other) = (turn.spent, turn.tell_other);
 
@@ -346,8 +350,10 @@ impl Turn<'_, '_> {
 
 /// A monotonic clock and its timers for an upgraded WebSocket.
 ///
-/// Both halves use the same clock. Calls and timer polls run under the
-/// connection lock and must not block or reenter the connection.
+/// Both halves use the same clock. Calls run under the connection lock, and
+/// so do the polls and the drop of a sleep: none may block or reenter the
+/// connection. A clock must release its own locks before it wakes a task,
+/// which may read the clock at once.
 pub trait Clock: Send + Sync {
     /// A nondecreasing timestamp.
     fn now(&self) -> Instant;
@@ -355,7 +361,7 @@ pub trait Clock: Send + Sync {
     /// Wake the polling task and complete when [`Self::now`] reaches
     /// `deadline`, which is at most [`straumr_time::MAX_WAIT`] ahead. The
     /// driver may drop the timer early.
-    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 struct TokioClock;
@@ -365,7 +371,7 @@ impl Clock for TokioClock {
         Instant::now()
     }
 
-    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         // budget: fixed: one timer
         Box::pin(sleep_until(deadline))
     }
@@ -381,7 +387,9 @@ fn wake(now: Instant, end: Instant) -> Instant {
 struct Timer {
     /// What the sleep is armed for, not always what a side wants.
     at: Instant,
-    sleep: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+    /// Never locked, only reached through `&mut`: the mutex keeps a
+    /// [`WebSocket`] `Sync` without asking that of a clock's sleep.
+    sleep: Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 struct Core<S> {
@@ -401,6 +409,9 @@ impl<S> Core<S> {
 
     fn poll_sleep(&mut self, at: Option<Millis>, turn: &mut Turn<'_, '_>) -> Poll<()> {
         let (own, other) = (turn.side.index(), turn.side.other().index());
+        // A time past the last instant of the clock never comes, so there is
+        // nothing to arm. Arming that last instant would fire short of `at`,
+        // and the driver would ask for the same wait again without end.
         self.wanted[own] =
             at.and_then(|ms| self.start.checked_add(Duration::from_millis(ms.as_u64())));
         while let Some(first) = self.wanted.into_iter().flatten().min() {
@@ -413,10 +424,14 @@ impl<S> Core<S> {
                 let at = wake(self.clock.now(), first);
                 Timer {
                     at,
-                    sleep: self.clock.sleep_until(at),
+                    sleep: Mutex::new(self.clock.sleep_until(at)),
                 }
             });
-            ready!(timer.sleep.as_mut().poll(turn.cx));
+            let sleep = timer
+                .sleep
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            ready!(sleep.as_mut().poll(turn.cx));
             self.timer = None;
             // A cancelled operation can leave a deadline behind. Retire
             // both due waits so the other half cannot spin on that timer.

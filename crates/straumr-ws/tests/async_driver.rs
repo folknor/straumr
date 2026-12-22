@@ -335,6 +335,8 @@ struct EagerState {
     read_at_most: usize,
     written_calls: usize,
     interrupted_reads: bool,
+    /// Reads that fail with `Interrupted` first.
+    read_interrupts: usize,
     /// Every read says "later", and wakes at once.
     yielding_reads: bool,
     /// The same for writes.
@@ -383,6 +385,10 @@ impl AsyncRead for Eager {
     ) -> Poll<io::Result<()>> {
         let mut s = self.0.lock().unwrap();
         if s.interrupted_reads {
+            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
+        if s.read_interrupts > 0 {
+            s.read_interrupts -= 1;
             return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
         }
         if s.yielding_reads {
@@ -566,7 +572,7 @@ impl ws::Clock for ManualClock {
         self.0.lock().unwrap().now
     }
 
-    fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
+    fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let clock = self.clone();
         Box::pin(poll_fn(move |cx| {
             let mut time = clock.0.lock().unwrap();
@@ -692,10 +698,10 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
     ));
 }
 
-/// A half that is gone wants no more wakes: the next poll of the other one
-/// lets its timer go.
+/// A half that is gone, or whose call was cancelled, wants no more wakes: the
+/// next poll of the other one lets its timer go.
 #[test]
-fn test_async_dropped_half_takes_its_timer_along() {
+fn test_async_dropped_half_or_call_takes_its_timer_along() {
     /// Sleeps are ready at once and move the time.
     #[derive(Clone)]
     struct Leaping(Arc<Mutex<(Instant, usize)>>);
@@ -703,34 +709,104 @@ fn test_async_dropped_half_takes_its_timer_along() {
         fn now(&self) -> Instant {
             self.0.lock().unwrap().0
         }
-        fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
+        fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
             let mut state = self.0.lock().unwrap();
             state.0 = at;
             state.1 += 1;
             Box::pin(std::future::ready(()))
         }
     }
-    let clock = Leaping(Arc::new(Mutex::new((Instant::now(), 0))));
-    let armed = || clock.0.lock().unwrap().1;
-    let stream = Eager::default();
-    stream.set(|s| s.stuck_write = true);
-    let huge = Duration::MAX - Duration::from_nanos(1);
-    let conn = Connection::server().with_keepalive(Keepalive::new().with_ping_interval(huge));
-    let (mut recv, mut send) =
-        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.clone()).split();
-    let count = Arc::new(Count(AtomicUsize::new(0)));
-    let wake = Waker::from(Arc::clone(&count));
-    let mut cx = Context::from_waker(&wake);
-    // One poll takes only so many steps on such a clock, and asks for more.
-    assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
-    let steps = armed();
-    assert!((2..1000).contains(&steps), "{steps}");
-    assert_eq!(count.0.load(Ordering::SeqCst), 1);
-    drop(recv);
-    let mut flush = pin!(send.send("held"));
-    assert!(flush.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(armed(), steps);
-    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    for keep_half in [false, true] {
+        let clock = Leaping(Arc::new(Mutex::new((Instant::now(), 0))));
+        let armed = || clock.0.lock().unwrap().1;
+        let stream = Eager::default();
+        stream.set(|s| s.stuck_write = true);
+        let huge = Duration::MAX - Duration::from_nanos(1);
+        let conn = Connection::server().with_keepalive(Keepalive::new().with_ping_interval(huge));
+        let (mut recv, mut send) =
+            WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.clone()).split();
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let wake = Waker::from(Arc::clone(&count));
+        let mut cx = Context::from_waker(&wake);
+        // One poll takes only so many steps on such a clock, and asks for more.
+        assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+        let steps = armed();
+        assert!((2..1000).contains(&steps), "{steps}");
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        let kept = keep_half.then_some(recv);
+        let mut flush = pin!(send.send("held"));
+        assert!(flush.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(armed(), steps);
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        drop(kept);
+    }
+}
+
+/// The receiver takes over the shared timer for its earlier deadline and may
+/// run out of budget at any point after. The sender still learns when its
+/// close timeout ends: by a timer that is armed, or by a wake to arm one.
+#[test]
+fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
+    /// The idle timeout passes while its sleep is made. A later one pends.
+    struct Passing {
+        now: Mutex<Instant>,
+        idle: Instant,
+        armed: Arc<()>,
+    }
+    impl ws::Clock for Passing {
+        fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+        fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            if at <= self.idle {
+                *self.now.lock().unwrap() = at;
+                return Box::pin(std::future::ready(()));
+            }
+            let armed = Arc::clone(&self.armed);
+            Box::pin(poll_fn(move |_| {
+                let _ = &armed;
+                Poll::Pending
+            }))
+        }
+    }
+    for interrupts in 0..100 {
+        let start = Instant::now();
+        let idle = Duration::from_secs(2);
+        let armed = Arc::new(());
+        let clock = Passing {
+            now: Mutex::new(start),
+            idle: start + idle,
+            armed: Arc::clone(&armed),
+        };
+        let stream = Eager::default();
+        stream.set(|s| {
+            s.stuck_write = true;
+            s.read_interrupts = interrupts;
+        });
+        let conn = Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(idle));
+        let (mut recv, mut send) =
+            WebSocket::from_upgraded_with_clock(stream, &[], conn, clock).split();
+        let woken = Arc::new(Count(AtomicUsize::new(0)));
+        let sender = Waker::from(Arc::clone(&woken));
+        let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+        let mut tx = Context::from_waker(&sender);
+        assert!(close.as_mut().poll(&mut tx).is_pending());
+        assert_eq!(Arc::strong_count(&armed), 3);
+        drop(pin!(recv.recv()).poll(&mut Context::from_waker(Waker::noop())));
+        assert!(
+            Arc::strong_count(&armed) == 3 || woken.0.load(Ordering::SeqCst) > 0,
+            "{interrupts}"
+        );
+    }
+}
+
+/// A clock's sleep only has to be `Send`.
+#[test]
+fn test_async_socket_is_send_and_sync() {
+    fn both<T: Send + Sync>() {}
+    both::<WebSocket<DuplexStream>>();
+    both::<RecvHalf<DuplexStream>>();
+    both::<SendHalf<DuplexStream>>();
 }
 
 /// The largest finite timers on Tokio's own clock.

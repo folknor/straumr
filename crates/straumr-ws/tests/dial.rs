@@ -4,12 +4,16 @@ use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use straumr_http::{Connect, Protocol, Target, Transport};
+use straumr_http::{Clock, Connect, Driver, Protocol, Sleep, Target, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_tls::{
     TlsStream,
@@ -19,8 +23,8 @@ use straumr_tls::{
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, Message, ResponseRejected, Stage,
-    TlsPolicy, blocking, tokio as ws,
+    AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, Error, Keepalive, Message,
+    ResponseRejected, Stage, TlsPolicy, WsError, blocking, tokio as ws,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -477,6 +481,87 @@ fn test_timeouts_can_be_off_or_huge() {
         ws.finish().unwrap();
         ws.into_inner().shutdown().unwrap();
     }
+}
+
+/// Stands still until told to leap, and then jumps to whatever is waited for.
+/// Answers for one driver only.
+struct Leap {
+    driver: Driver,
+    now: Mutex<Instant>,
+    leaping: AtomicBool,
+}
+
+impl Clock for Leap {
+    fn now(&self) -> Instant {
+        panic!("asked without the driver");
+    }
+
+    fn sleep_until(&self, _: Instant) -> Sleep {
+        panic!("asked without the driver");
+    }
+
+    fn now_on(&self, driver: Driver) -> Instant {
+        assert_eq!(driver, self.driver);
+        *self.now.lock().unwrap()
+    }
+
+    fn sleep_on(&self, at: Instant, driver: Driver) -> Sleep {
+        assert_eq!(driver, self.driver);
+        if !self.leaping.load(Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
+        *self.now.lock().unwrap() = at;
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// An hour of silence passes at once, in both drivers.
+#[test]
+fn test_the_clock_of_the_dialer_runs_the_open_connection() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let url = format!("ws://{}/ws?v=1", serve(echo));
+    let request = request().with_keepalive(Keepalive::new().with_idle_timeout(HOUR));
+    let leap = |driver| {
+        Arc::new(Leap {
+            driver,
+            now: Mutex::new(Instant::now()),
+            leaping: AtomicBool::new(false),
+        })
+    };
+    let begun = Instant::now();
+
+    let clock = leap(Driver::Blocking);
+    let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
+    let (mut ws, _) = blocking::dial(&url, &request, &dialer).unwrap();
+    assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
+    clock.leaping.store(true, Ordering::SeqCst);
+    // The stream's timeouts and the keepalive are on the same clock.
+    ws.get_mut().set_read_timeout(Some(HOUR / 2));
+    // The first tick only notes when the message came, so the hour begins there.
+    for _ in 0..2 {
+        assert!(ws.read().unwrap_err().is_timeout());
+    }
+    let e = ws.read().unwrap_err();
+    assert!(
+        matches!(e, Error::Protocol(WsError::IdleTimeout)),
+        "blocking {e:?}"
+    );
+
+    runtime().block_on(async {
+        let clock = leap(Driver::Tokio);
+        let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
+        let (mut ws, _) = ws::dial(&url, &request, &dialer).await.unwrap();
+        let first = ws.recv().await.transpose().unwrap();
+        assert_eq!(first, Some(Message::text("/ws?v=1")));
+        clock.leaping.store(true, Ordering::SeqCst);
+        let end = tokio::time::timeout(LIMIT / 2, ws.recv()).await;
+        let end = end.expect("the clock was dropped");
+        assert!(
+            matches!(end, Some(Err(Error::Protocol(WsError::IdleTimeout)))),
+            "tokio {end:?}"
+        );
+    });
+    assert!(begun.elapsed() < LIMIT);
 }
 
 /// A listener whose queue is full leaves the next SYN unanswered.

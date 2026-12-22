@@ -54,7 +54,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Dialer {
     connector: Arc<dyn Connector>,
-    clock: Option<Arc<dyn Clock>>,
+    clock: Arc<dyn Clock>,
     entropy: Option<Arc<Entropy>>,
     timeout: Duration,
     keepalive: Option<Duration>,
@@ -90,7 +90,7 @@ impl Dialer {
     pub fn new() -> Self {
         Self {
             connector: Arc::new(Direct::default()),
-            clock: None,
+            clock: Arc::new(SystemClock),
             entropy: None,
             timeout: Self::DEFAULT_TIMEOUT,
             keepalive: Some(straumr_http::socket::DEFAULT_TCP_KEEPALIVE),
@@ -98,9 +98,20 @@ impl Dialer {
         }
     }
 
-    /// Supplies timestamps and deadline wakeups for opening a connection.
+    /// The clock of a connection for as long as it lives, in both drivers: for
+    /// opening it, for its [`Keepalive`](crate::Keepalive), and for the
+    /// timeouts of [`blocking::Stream`](crate::blocking::Stream). A connector
+    /// may still judge its own limits on a clock of its own.
+    ///
+    /// The clock is asked with the [`Driver`] that dials. It has to move
+    /// without the thread that waits for it, or a blocking timeout never
+    /// comes. The tokio driver reads it, and polls and drops its sleeps, with
+    /// the connection locked: none of that may block or call the connection.
+    /// The clock must release its own locks before it wakes a task, which may
+    /// read the clock at once.
+    #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = Some(clock);
+        self.clock = clock;
         self
     }
 
@@ -199,17 +210,13 @@ impl Dialer {
         self
     }
 
-    fn clock(&self) -> &dyn Clock {
-        self.clock.as_deref().unwrap_or(&SystemClock)
-    }
-
     fn prepare(
         &self,
         url: &str,
         handshake: &ClientHandshake,
         driver: Driver,
     ) -> Result<Opening, DialError> {
-        let end = Deadline::after(self.clock().now_on(driver), self.timeout);
+        let end = Deadline::after(self.clock.now_on(driver), self.timeout);
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Url)?;
         let client = if let Some(fill) = self.entropy.clone() {
@@ -251,7 +258,7 @@ impl Dialer {
 
     async fn establish(&self, opening: Opening) -> Result<Opened, DialError> {
         let Opening { target, client } = opening;
-        let clock = self.clock();
+        let clock = &*self.clock;
         let driver = target.driver;
         let deadline = target.deadline;
         let transport = self
@@ -498,14 +505,14 @@ pub(crate) mod blocking {
         let opened = dialer.open_blocking(url, handshake)?;
         let stream = Stream {
             io: opened.io,
+            clock: Arc::clone(&dialer.clock),
             read_timeout: None,
             write_timeout: None,
         };
-        let ws = if let Some(clock) = dialer.clock.clone() {
-            WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, move || clock.now())
-        } else {
-            WebSocket::from_upgraded(stream, &[], opened.connection)
-        };
+        let clock = Arc::clone(&dialer.clock);
+        let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, move || {
+            clock.now_on(Driver::Blocking)
+        });
         Ok((ws, opened.protocol))
     }
 
@@ -527,6 +534,7 @@ pub(crate) mod blocking {
     /// ```
     pub struct Stream {
         io: Box<dyn Duplex>,
+        clock: Arc<dyn Clock>,
         read_timeout: Option<Duration>,
         write_timeout: Option<Duration>,
     }
@@ -541,7 +549,8 @@ pub(crate) mod blocking {
     }
 
     impl Stream {
-        /// The longest one read waits, after which it is
+        /// The longest one read waits on the clock of the
+        /// [`Dialer`](Dialer::with_clock), after which it is
         /// [`TimedOut`](io::ErrorKind::TimedOut) and can be made again.
         /// `None` and [`Duration::MAX`] both wait without a limit.
         ///
@@ -580,7 +589,9 @@ pub(crate) mod blocking {
         /// ```
         pub fn shutdown(&mut self) -> io::Result<()> {
             let io = &mut self.io;
-            match wait(self.write_timeout, |cx| Pin::new(&mut *io).poll_close(cx)) {
+            match wait(&*self.clock, self.write_timeout, |cx| {
+                Pin::new(&mut *io).poll_close(cx)
+            }) {
                 // The peer closed first: nothing is left to shut down.
                 Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
                 result => result,
@@ -590,6 +601,7 @@ pub(crate) mod blocking {
 
     /// Only a poll is ever abandoned, and one that was pending did nothing.
     fn wait<T>(
+        clock: &dyn Clock,
         timeout: Option<Duration>,
         poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> io::Result<T> {
@@ -597,7 +609,6 @@ pub(crate) mod blocking {
         match timeout {
             None => future::block_on(work),
             Some(timeout) => {
-                let clock: &dyn Clock = &SystemClock;
                 let end = Deadline::after(clock.now_on(Driver::Blocking), timeout);
                 future::block_on(future::or(work, async {
                     clock.wait_on(end, Driver::Blocking).await;
@@ -610,7 +621,7 @@ pub(crate) mod blocking {
     impl io::Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let io = &mut self.io;
-            wait(self.read_timeout, |cx| {
+            wait(&*self.clock, self.read_timeout, |cx| {
                 Pin::new(&mut *io).poll_read(cx, buf)
             })
         }
@@ -619,14 +630,16 @@ pub(crate) mod blocking {
     impl io::Write for Stream {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let io = &mut self.io;
-            wait(self.write_timeout, |cx| {
+            wait(&*self.clock, self.write_timeout, |cx| {
                 Pin::new(&mut *io).poll_write(cx, buf)
             })
         }
 
         fn flush(&mut self) -> io::Result<()> {
             let io = &mut self.io;
-            wait(self.write_timeout, |cx| Pin::new(&mut *io).poll_flush(cx))
+            wait(&*self.clock, self.write_timeout, |cx| {
+                Pin::new(&mut *io).poll_flush(cx)
+            })
         }
     }
 }
@@ -635,7 +648,7 @@ pub(crate) mod blocking {
 pub(crate) mod tokio {
     use super::*;
     use crate::tokio::WebSocket;
-    use ::tokio::io::ReadBuf;
+    use ::tokio::{io::ReadBuf, time::Instant};
     use std::task::ready;
 
     /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
@@ -676,9 +689,23 @@ pub(crate) mod tokio {
         dialer: &Dialer,
     ) -> Result<(WebSocket<Stream>, Option<String>), DialError> {
         let opened = dialer.open(url, handshake).await?;
-        let stream = Stream(opened.io);
-        let ws = WebSocket::from_upgraded(stream, &[], opened.connection);
+        let clock = DialClock(Arc::clone(&dialer.clock));
+        let ws =
+            WebSocket::from_upgraded_with_clock(Stream(opened.io), &[], opened.connection, clock);
         Ok((ws, opened.protocol))
+    }
+
+    /// The dialer's clock on Tokio's side, for the open connection.
+    struct DialClock(Arc<dyn Clock>);
+
+    impl crate::tokio::Clock for DialClock {
+        fn now(&self) -> Instant {
+            self.0.now_on(Driver::Tokio).into()
+        }
+
+        fn sleep_until(&self, deadline: Instant) -> straumr_http::Sleep {
+            self.0.sleep_on(deadline.into_std(), Driver::Tokio)
+        }
     }
 
     /// The stream of a connection made by [`dial`].

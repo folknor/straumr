@@ -37,10 +37,11 @@
 //! middle of a frame: call again to go on. So a stream with a deadline of its
 //! own ends a call when it wants to.
 //!
-//! The [`Keepalive`](crate::Keepalive) runs on `std::time::Instant`, around
-//! every read. While a read waits, nothing ticks: to have pings and an idle
-//! timeout, give the stream a read timeout of at most the ping interval and
-//! call [`read`](WebSocket::read) again after each timeout.
+//! The [`Keepalive`](crate::Keepalive) runs on `std::time::Instant` unless
+//! the connection was given another clock, around every read. While a read
+//! waits, nothing ticks: to have pings and an idle timeout, give the stream a
+//! read timeout of at most the ping interval and call
+//! [`read`](WebSocket::read) again after each timeout.
 //!
 //! ## The end
 //!
