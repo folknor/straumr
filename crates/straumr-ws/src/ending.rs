@@ -151,6 +151,13 @@ pub(crate) struct Driver {
     dirty: bool,
     read_done: bool,
     shut: bool,
+    /// The deadline was seen to be over, which ends the wait for an EOF.
+    expired: bool,
+    /// [`finish`](Self::finish) succeeded, perhaps without an EOF or a shutdown.
+    finished: bool,
+    /// The stream was lost after the last delivery, with work left for `finish`,
+    /// which still has to tell.
+    cut_short: Option<Arc<io::Error>>,
 }
 
 impl Driver {
@@ -165,16 +172,33 @@ impl Driver {
             dirty: false,
             read_done: false,
             shut: false,
+            expired: false,
+            finished: false,
+            cut_short: None,
         }
     }
 
-    /// A poisoned split lock leaves the transport state unknown. No more
+    /// A poll panicked, which leaves the state of the transport unknown. No more
     /// I/O is safe, including a shutdown that might flush bytes.
+    ///
+    /// A failed write and an outcome that is held stay what they are. So nothing
+    /// is dropped here that somebody else made: the connection is still locked.
     #[cfg(feature = "tokio")]
     pub(crate) fn abort(&mut self) {
+        let lingers = self.abandoned.is_none() && !self.read_done && !self.expired;
+        let teardown = !self.finished && (lingers || self.can_shut_down());
         self.conn.give_up(GiveUp::Transport);
-        self.abandoned = Some(Abandoned::Transport);
-        self.delivery = Delivery::Ended(None);
+        // budget: fixed: one error
+        let error = Arc::new(io::Error::other("a poll of the connection panicked"));
+        if self.write_failure().is_none() {
+            self.abandoned = Some(Abandoned::Write(Arc::clone(&error)));
+        }
+        match self.delivery {
+            Delivery::Reading => self.delivery = Delivery::Ended(self.write_failure()),
+            // Not an earlier failure of a write, which was told.
+            Delivery::Ended(None) if teardown => self.cut_short = Some(error),
+            _ => {}
+        }
         self.shut = true;
     }
 
@@ -197,6 +221,7 @@ impl Driver {
         if !self.conn.ending_expired(now) {
             return false;
         }
+        self.expired = true;
         if self.pending() && self.abandoned.is_none() {
             self.abandoned = Some(Abandoned::Deadline);
         }
@@ -521,8 +546,9 @@ impl Driver {
         Ok(outcome)
     }
 
-    fn shutdown(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
-        let late = self.watch(now);
+    /// A graceful shutdown could flush abandoned bytes. Leave the transport for
+    /// drop in that case.
+    fn can_shut_down(&self) -> bool {
         let drain = if self.abandoned.is_some() {
             Drain::Abandoned
         } else if self.pending() {
@@ -530,9 +556,13 @@ impl Driver {
         } else {
             Drain::Drained
         };
-        // A graceful shutdown could flush abandoned bytes. Leave the
-        // transport for drop in that case. Read + Write has no shutdown.
-        if !self.conn.transport_end(drain) || self.dirty || self.shut || turn.blocking {
+        self.conn.transport_end(drain) && !self.dirty && !self.shut
+    }
+
+    fn shutdown(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+        let late = self.watch(now);
+        // Read + Write has no shutdown.
+        if turn.blocking || !self.can_shut_down() {
             return Ok(Ok(()));
         }
         match turn.shutdown.take() {
@@ -575,6 +605,9 @@ impl Driver {
                 Err(e) => return Ok(Err(e)),
             }
         }
+        if let Some(e) = self.cut_short.take() {
+            return Ok(Err(Error::Io(e)));
+        }
         if !turn.blocking && !self.read_done && self.abandoned.is_none() && !self.watch(now) {
             if turn.read.is_some() {
                 return Err(Request::Wait(self.conn.close_deadline()));
@@ -584,7 +617,9 @@ impl Driver {
                 discard: true,
             });
         }
-        self.shutdown(now, turn)
+        let ended = self.shutdown(now, turn)?;
+        self.finished = ended.is_ok();
+        Ok(ended)
     }
 }
 
@@ -946,6 +981,36 @@ mod tests {
             Ok(Err(Error::Protocol(WsError::MaskedFrame)))
         ));
         assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+    }
+
+    /// A server that shut down waits for the peer's end until the deadline. What
+    /// breaks after that cuts nothing short.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn abort_fails_a_finish_only_while_it_has_work() {
+        for late in [false, true] {
+            let mut d = Driver::new(Connection::server(), &[0x88, 0x80, 0, 0, 0, 0]);
+            let t = &mut Attempts::default();
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+            let n = d.conn.output().len();
+            d.wrote(NOW, t, Ok(n));
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Flush)));
+            d.flushed(NOW, t, Ok(()));
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Shutdown)));
+            t.shutdown = Some(Poll::Ready(Ok(())));
+            assert!(matches!(receive(&mut d, NOW, t), Ok(Ok(Message::Close(_)))));
+            let now = if late { LATE } else { NOW };
+            let t = &mut Attempts::default();
+            assert!(matches!(d.drain(now, t), Ok(Ok(()))));
+            d.abort();
+            let told = d.finish(NOW, t).unwrap();
+            if late {
+                told.unwrap();
+            } else {
+                assert!(matches!(told, Err(Error::Io(_))));
+            }
+            assert!(matches!(d.finish(NOW, t), Ok(Ok(()))));
+        }
     }
 
     #[test]

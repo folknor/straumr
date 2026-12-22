@@ -2,7 +2,7 @@
 //! written once against [`Wire`], and tokio's and futures-io's traits are
 //! thin shells over it, so a stream built over a tokio transport implements
 //! tokio's traits and one over a futures-io transport implements those.
-use super::reactorless::{Worker, pause};
+use super::reactorless::{Worker, contain, pause};
 use super::*;
 use crate::tls::Readiness;
 use crate::tls::limits::SIGNER_WAIT_SLICE;
@@ -11,7 +11,10 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker, ready},
 };
-use std::task::Wake;
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    task::Wake,
+};
 
 /// How the driver reaches a transport of type `S`.
 pub(super) trait Wire<S> {
@@ -332,6 +335,12 @@ impl<S> TlsStream<S> {
 
     /// Runs one poll of `side`, notes whether it waits, and wakes the other
     /// side if that would get another answer now than when it went to sleep.
+    ///
+    /// That wake comes in the middle of a poll, and so can those of the transport
+    /// through [`Both`]. Whatever lock a splitter has around this poll is still held
+    /// then, and nothing here can know when it goes. The documentation of the stream
+    /// says what follows for splitters that block. A split of our own could wake after
+    /// its lock, but only for those who use it instead of their runtime's.
     fn attend<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -341,7 +350,24 @@ impl<S> TlsStream<S> {
         let standing = |s: &Self| (s.input.is_set(), s.output.is_set(), s.writes_open());
         let before = standing(self);
         self.waiting.moved = false;
-        let result = poll(self, cx);
+        let result = match catch_unwind(AssertUnwindSafe(|| poll(self, cx))) {
+            Ok(result) => result,
+            Err(panic) => {
+                self.lose_transport();
+                let [reader, writer] = core::mem::take(&mut self.waiting.waiters);
+                let (own, other) = match side {
+                    Side::Reader => (reader, writer),
+                    Side::Writer => (writer, reader),
+                };
+                contain(|| {
+                    if let Some(other) = other {
+                        other.waker.wake();
+                    }
+                });
+                contain(|| drop(own));
+                resume_unwind(panic);
+            }
+        };
         let changed = before != standing(self);
         let moved = self.waiting.moved;
         // A writer never waits for anything else.
@@ -363,6 +389,17 @@ impl<S> TlsStream<S> {
             other.waker.wake();
         }
         result
+    }
+
+    /// It panicked, so it is not used again in either direction. An end that the peer
+    /// had already said needs no more input, and is still reached behind the data
+    /// before it.
+    fn lose_transport(&mut self) {
+        let failure = Failure::output(io::Error::other("the transport panicked"));
+        self.output.set(failure.clone());
+        if !self.conn.received_close_notify() {
+            self.input.set(failure);
+        }
     }
 
     // The caller sees the protocol error, so there is no later poll to

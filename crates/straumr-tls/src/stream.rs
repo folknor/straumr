@@ -58,6 +58,23 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 ///
 /// A constructor that fails leaves no stream to go on with. It gives the
 /// transport's own error as it was, a timeout included.
+///
+/// If the transport panics in an asynchronous call, the panic goes on there and
+/// the stream has failed in both directions. What was decrypted before is still
+/// handed out, and an end that the peer had said by then is still the end.
+///
+/// # Two tasks
+///
+/// One task can read an asynchronous stream while another one writes, each with a
+/// half from a splitter. A read also sends, so one half may wake the task of the
+/// other during a poll. `tokio::io::split` and `futures_lite::io::split` hold a
+/// blocking lock for as long as a poll takes. With those, a waker must neither
+/// poll its task right there nor wait for a lock that is held around a poll of the
+/// other half, or both halves lock up. Tokio's own tasks and the common executors
+/// only put the task in a queue. After a panic of the transport these two splitters
+/// panic in the other half as well, which then cannot get at what the stream still
+/// has. `futures_util`'s split for futures-io does not block, and has neither
+/// limit.
 pub struct TlsStream<S> {
     io: S,
     conn: Connection,

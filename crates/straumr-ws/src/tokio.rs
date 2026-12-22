@@ -74,6 +74,12 @@
 //! A stream that cannot be written may still hold what the peer said, and why
 //! it left: receiving returns what can be read at once, and then the failure.
 //!
+//! If the stream or the clock panics, the panic goes on in the call that ran into
+//! it, and the connection is over. The other half is woken and gets an
+//! [`Error::Io`]. A Close of the peer that was waiting for its echo comes before
+//! that, and an error that was waiting to be told comes instead of it. Neither the
+//! stream nor the clock is used after that.
+//!
 //! ## Memory
 //!
 //! A connection waiting for input holds no buffers. One that is sending holds
@@ -93,6 +99,7 @@ use std::{
     io,
     mem::MaybeUninit,
     ops::DerefMut,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Wake, Waker, ready},
@@ -218,6 +225,15 @@ impl Wake for Wakers {
     }
 }
 
+/// Runs what may panic where another panic is already on its way.
+fn contain(work: impl FnOnce()) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(work))
+        && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
+    {
+        std::mem::forget(again);
+    }
+}
+
 /// One poll of the connection by `side`. `lock` gives access to it; the lock
 /// is released before anyone is woken.
 ///
@@ -225,6 +241,10 @@ impl Wake for Wakers {
 /// wakes is cleared while the connection is still locked, and the wakers stay
 /// locked until it is not: a wake from another thread either lands in `fired`
 /// or finds the connection free.
+///
+/// The stream, the clock and its sleeps are the caller's code too, and may panic.
+/// That ends the connection, and it goes on from here only after the same steps: a
+/// flag left standing, or a lock, would leave the other half asleep for good.
 fn drive<S, G, R>(
     wakers: &Arc<Wakers>,
     side: Side,
@@ -262,11 +282,39 @@ where
     // Both halves need to learn of a Close or a failure even when the
     // transport itself has no wake to give.
     let state = core.driver.conn.state();
-    let result = run(&mut core, &mut turn);
-    turn.tell_other |= state != core.driver.conn.state();
-    if core.wanted == [None, None] {
-        core.timer = None;
+    // Out here, so that a panic after it does not drop it under the lock.
+    let mut result = Poll::Pending;
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        result = run(&mut core, &mut turn);
+        if core.wanted == [None, None] {
+            core.timer = None;
+        }
+    }));
+    if let Err(panic) = caught {
+        core.driver.abort();
+        core.panicked = true;
+        core.wanted = [None; 2];
+        let timer = core.timer.take();
+        let mut slots = wakers.lock();
+        slots.polling = false;
+        slots.fired = false;
+        let own = slots.slot(side).take();
+        let other = slots.slot(side.other()).take();
+        drop(core);
+        drop(slots);
+        // Whatever else goes wrong, this panic is the one to tell.
+        contain(|| {
+            if let Some(other) = other {
+                other.wake();
+            }
+        });
+        contain(|| drop(own));
+        contain(|| drop(replaced));
+        contain(|| drop(timer));
+        contain(|| drop(result));
+        resume_unwind(panic);
     }
+    turn.tell_other |= state != core.driver.conn.state();
     // This side may have used up the timer both waited on and stopped before
     // it armed the next: the other one has to arm its own.
     if core.timer.is_none() && core.wanted[side.other().index()].is_some() {
@@ -365,6 +413,8 @@ struct Core<S> {
     /// The stream says that it is shut down: the peer closed first. TLS can
     /// mean its goodbye by that, and then its flush says so too.
     shut_already: bool,
+    /// A poll did. The driver is at its end, and the clock may be what panicked.
+    panicked: bool,
     clock: Arc<dyn Clock>,
     start: Instant,
     timer: Option<Timer>,
@@ -374,6 +424,10 @@ struct Core<S> {
 
 impl<S> Core<S> {
     fn elapsed(&self) -> Duration {
+        if self.panicked {
+            // Nothing depends on the time any more.
+            return Duration::ZERO;
+        }
         self.clock.now().saturating_duration_since(self.start)
     }
 
@@ -928,12 +982,8 @@ struct Shared<S> {
 
 impl<S> Shared<S> {
     fn lock(&self) -> MutexGuard<'_, Core<S>> {
-        self.core.lock().unwrap_or_else(|poisoned| {
-            let mut core = poisoned.into_inner();
-            core.driver.abort();
-            self.core.clear_poison();
-            core
-        })
+        // `drive` lets no panic pass while it holds this.
+        self.core.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1018,6 +1068,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 stream,
                 driver: Driver::new(connection, leftover),
                 shut_already: false,
+                panicked: false,
                 start: clock.now(),
                 clock,
                 timer: None,

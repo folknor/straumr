@@ -39,6 +39,9 @@ struct Pipe {
     closing: ErrorKind,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     closes: usize,
+    /// Every asynchronous read, write and flush panics.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    broken: bool,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     wakers: [Option<core::task::Waker>; 2],
 }
@@ -137,6 +140,8 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
         closing: ErrorKind::NotConnected,
         #[cfg(any(feature = "tokio", feature = "futures-io"))]
         closes: 0,
+        #[cfg(any(feature = "tokio", feature = "futures-io"))]
+        broken: false,
         #[cfg(any(feature = "tokio", feature = "futures-io"))]
         wakers: [None, None],
     };
@@ -547,7 +552,10 @@ mod sides {
         sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll, Waker},
     };
-    use std::task::Wake;
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind, panic_any},
+        task::Wake,
+    };
 
     /// One waker per direction, as sockets and pipes have.
     enum Lone {}
@@ -558,6 +566,9 @@ mod sides {
             way: usize,
             op: impl FnOnce(&mut Pipe) -> io::Result<T>,
         ) -> Poll<io::Result<T>> {
+            if io.broken {
+                panic_any("the transport");
+            }
             match op(io) {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     io.wakers[way] = Some(cx.waker().clone());
@@ -775,6 +786,74 @@ mod sides {
         assert_eq!(failed(tasks.read(&mut s)), ErrorKind::InvalidData);
         assert!(tasks.woken().1);
         assert_eq!(failed(tasks.flush(&mut s)), ErrorKind::InvalidData);
+    }
+
+    fn panics<T>(poll: impl FnOnce() -> Poll<T>) {
+        let panic = catch_unwind(AssertUnwindSafe(poll)).err().unwrap();
+        assert_eq!(panic.downcast_ref(), Some(&"the transport"));
+    }
+
+    /// Whoever sleeps on the other side is told, and the transport is left alone: it
+    /// would panic again.
+    #[test]
+    fn a_transport_that_panics_ends_both_sides() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        assert!(tasks.read(&mut s).is_pending());
+        s.get_mut().broken = true;
+        panics(|| tasks.flush(&mut s));
+        assert_eq!(tasks.woken(), (true, false));
+        for _ in 0..2 {
+            assert_eq!(failed(tasks.read(&mut s)), ErrorKind::Other);
+            assert_eq!(failed(tasks.write(&mut s, b"x")), ErrorKind::Other);
+            assert_eq!(failed(tasks.close(&mut s)), ErrorKind::Other);
+        }
+        assert_eq!(s.get_ref().closes, 0);
+
+        // The reader panics as it sends for the writer, or as it reads, while the
+        // writer waits for a flush of the transport's own.
+        for owed in [true, false] {
+            let (tasks, mut s) = (Tasks::new(), open(TLS13));
+            if owed {
+                room(&mut s, 0);
+                assert!(tasks.write(&mut s, b"x").is_ready());
+            } else {
+                s.get_mut().flushes = VecDeque::from([ErrorKind::WouldBlock]);
+            }
+            assert!(tasks.flush(&mut s).is_pending());
+            assert_eq!(s.output_owed(), owed);
+            s.get_mut().broken = true;
+            panics(|| tasks.read(&mut s));
+            assert_eq!(tasks.woken(), (false, true));
+            assert_eq!(failed(tasks.flush(&mut s)), ErrorKind::Other);
+            assert_eq!(failed(tasks.read(&mut s)), ErrorKind::Other);
+            assert!(!s.output_owed());
+        }
+    }
+
+    /// The peer's last data and its close_notify are both in, and neither is lost to
+    /// what happens to the writer.
+    #[test]
+    fn a_transport_that_panics_does_not_hide_an_end_that_was_there() {
+        for version in [TLS12, TLS13] {
+            let (tasks, mut s) = (Tasks::new(), open(version));
+            s.get_mut().say(b"data");
+            s.get_mut().peer.close().unwrap();
+            s.get_mut().collect();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(s.poll_plain::<Lone>(&mut cx, |_| 1).is_ready());
+            assert!(s.connection().received_close_notify());
+            s.get_mut().broken = true;
+            panics(|| tasks.close(&mut s));
+            let mut rest = Vec::new();
+            for _ in 0..3 {
+                let read = s.poll_plain::<Lone>(&mut cx, |data| {
+                    rest.extend_from_slice(data);
+                    data.len()
+                });
+                assert!(matches!(read, Poll::Ready(Ok(()))));
+            }
+            assert_eq!(rest, b"ata");
+        }
     }
 
     /// Nothing leaves and nothing fails, but no write is possible any more.

@@ -18,7 +18,7 @@ use std::time::Instant;
 
 /// Run what may panic where nobody waits for the panic. If a hook tells of it, it
 /// has by the time it is stopped here.
-fn contain(work: impl FnOnce()) {
+pub(super) fn contain(work: impl FnOnce()) {
     if let Err(panic) = catch_unwind(AssertUnwindSafe(work))
         && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
     {
