@@ -113,6 +113,9 @@ enum Needs {
     Runtime,
     /// Connections that may have to wait for each other.
     Admission,
+    /// A synchronous body that needs a worker. The blocking server runs it on
+    /// the connection's thread.
+    Worker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,7 +391,7 @@ const ROWS: &[Row] = &[
     Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
         want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\nabcdef"),
         ..row("a stream that falls short", &["GET /short HTTP/1.1\nHost: a\n\n"], "", 1) },
-    Row { needs: Needs::WebBody, max_workers: 0, ..row("no worker for the body is a 503, not a broken 200",
+    Row { needs: Needs::Worker, max_workers: 0, ..row("no worker for the body is a 503, not a broken 200",
         &["GET /packed HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\nHEAD /packed HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n"],
         "HTTP/1.1 503 Service Unavailable\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\nvary: Accept-Encoding\ncontent-encoding: gzip\n\n", 2) },
     Row { needs: Needs::WebBody, max_workers: 1, ..row("a finished body has given its worker back",
@@ -407,6 +410,71 @@ const ROWS: &[Row] = &[
     Row { needs: Needs::Runtime, ..row("and so has a body written on a worker",
         &["GET /timer-writer HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1) },
+
+    // Filters around a body.
+    Row { needs: Needs::WebBody, ..row("a filter of unknown length",
+        &["GET /filter HTTP/1.1\nHost: a\n\nHEAD /filter HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nABC\n4\nDEF!\n0\n\nHTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n", 2) },
+    Row { needs: Needs::WebBody, ..row("a filter of known length",
+        &["GET /filter6 HTTP/1.1\nHost: a\n\nHEAD /filter6 HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 7\nDATE\n\nABCDEF!HTTP/1.1 200 OK\ncontent-length: 7\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 3) },
+    Row { needs: Needs::WebBody, ..row("a filter around a buffered body",
+        &["GET /filter-text HTTP/1.1\nHost: a\n\nHEAD /filter-text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\nHELLO!HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\n", 2) },
+    Row { needs: Needs::WebBody, ..row("a 204 has nothing to filter",
+        &["GET /filter204 HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 204 No Content\nDATE\n\n", 1) },
+    Row { needs: Needs::WebBody, ..row("a filter may fill a body declared empty",
+        &["GET /fill HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 1\nDATE\n\n!", 1) },
+    Row { needs: Needs::WebBody, ..row("a head does not wait for a body that a filter takes away",
+        &["GET /take HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n0\n\n", 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)],
+        ..row("a source declared empty that is not, behind a filter",
+        &["GET /fill-lie HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)],
+        ..row("a filter that adds to what it has announced as empty",
+        &["GET /empty-lie HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { needs: Needs::WebBody, max_workers: 0, failures: &[(Phase::Response, ErrorKind::InvalidInput)],
+        ..row("no filter runs behind an invalid header",
+        &["GET /filter-invalid HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a wrong length between two filters, writer", &["GET /between-writer HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::InvalidData)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a filter that fails after its last byte, writer", &["GET /late-writer HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a wrong length between two filters, reader", &["GET /between-reader HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::InvalidData)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a filter that fails after its last byte, reader", &["GET /late-reader HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a wrong length between two filters, stream", &["GET /between-stream HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::InvalidData)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a filter that fails after its last byte, stream", &["GET /late-stream HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a wrong length between two filters, text", &["GET /between-text HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::InvalidData)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a filter that fails after its last byte, text", &["GET /late-text HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::InvalidData)),
+        want: Want::Cut("HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nABC\n0\n\n"),
+        ..row("a filter of unknown length that fails at the end, writer", &["GET /last-writer HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::InvalidData)),
+        want: Want::Cut("HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nABC\n0\n\n"),
+        ..row("a filter of unknown length that fails at the end, reader", &["GET /last-reader HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::InvalidData)),
+        want: Want::Cut("HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nABC\n0\n\n"),
+        ..row("a filter of unknown length that fails at the end, stream", &["GET /last-stream HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::InvalidData)),
+        want: Want::Cut("HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nABC\n0\n\n"),
+        ..row("a filter of unknown length that fails at the end, text", &["GET /last-text HTTP/1.1\nHost: a\n\n"], "", 1) },
 
     // What a handler leaves of its upload decides the rest of the connection,
     // however much of it had arrived.
@@ -449,6 +517,7 @@ impl Row {
             Needs::NoTaker => !matches!(driver, Web | Tokio),
             Needs::Together => delivery == Whole,
             Needs::Runtime => matches!(driver, Tokio | TokioServer | Memory),
+            Needs::Worker => web && driver != WebServer,
             Needs::Admission => {
                 matches!(driver, CallbackServer | Stub | WebServer | TokioServer)
             }
@@ -588,6 +657,63 @@ fn transport(row: &Row) -> TransportConfig {
 }
 
 type Calls = Arc<AtomicUsize>;
+
+/// Gives capitals, and `last` at the end.
+struct Upper(io::Result<&'static [u8]>, fn(u64) -> Option<u64>);
+impl web::BodyFilter for Upper {
+    fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        out.extend(data.iter().map(u8::to_ascii_uppercase));
+        Ok(())
+    }
+    fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        out.extend_from_slice(std::mem::replace(&mut self.0, Ok(b""))?);
+        Ok(())
+    }
+    fn length(&self, source: Option<u64>) -> Option<u64> {
+        source.and_then(self.1)
+    }
+}
+/// Gives `abc` for whatever comes first and nothing else.
+struct Abc(bool);
+impl web::BodyFilter for Abc {
+    fn push(&mut self, _: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        if !std::mem::replace(&mut self.0, true) {
+            out.extend_from_slice(b"abc");
+        }
+        Ok(())
+    }
+    fn length(&self, _: Option<u64>) -> Option<u64> {
+        Some(3)
+    }
+}
+/// Nothing comes out of it, or nobody may ask it.
+struct Never(bool);
+impl web::BodyFilter for Never {
+    fn push(&mut self, _: &[u8], _: &mut Vec<u8>) -> io::Result<()> {
+        assert!(self.0, "nobody gets this");
+        Ok(())
+    }
+    fn finish(&mut self, _: &mut Vec<u8>) -> io::Result<()> {
+        assert!(self.0, "nobody gets this");
+        Ok(())
+    }
+    fn length(&self, _: Option<u64>) -> Option<u64> {
+        Some(0)
+    }
+}
+/// `abc` from each kind of source.
+fn abc(kind: &str) -> Reply {
+    let ok = Response::new(FinalStatus::OK);
+    match kind {
+        "writer" => Reply::writer(ok, Some(3), |out| {
+            out.write_all(b"abc")?;
+            out.flush()
+        }),
+        "reader" => Reply::reader(ok, Some(3), &b"abc"[..]),
+        "stream" => Reply::stream(ok, Some(3), &b"abc"[..]),
+        _ => ok.body(&b"abc"[..]).into(),
+    }
+}
 const TEXT: &[u8] = b"hello";
 
 /// The replies that need no more than the head, for every kind of driver.
@@ -765,6 +891,91 @@ fn app(row: &Row, calls: &Calls) -> App {
         let head = Response::new(FinalStatus::OK).header("bad name", "x");
         Reply::writer(head, Some(0), |_| panic!("nobody gets this"))
     });
+    get("/filter", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), None, parts)
+            .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
+    });
+    get("/filter6", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(6), parts)
+            .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
+    });
+    get("/filter-text", |_| {
+        Reply::from(Response::new(FinalStatus::OK).body(TEXT))
+            .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
+    });
+    get("/filter204", |_| {
+        Reply::from(Response::new(FinalStatus::NO_CONTENT)).filter_body(Never(false))
+    });
+    get("/fill", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| Ok(()))
+            .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
+    });
+    get("/take", |_| abc("writer").filter_body(Never(true)));
+    get("/fill-lie", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(0), |out| {
+            assert!(out.write_all(b"x").is_err());
+            Ok(())
+        })
+        .filter_body(Upper(Ok(b"!"), |_| None))
+    });
+    get("/empty-lie", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| Ok(()))
+            .filter_body(Upper(Ok(b"!"), Some))
+    });
+    for path in ["/last-writer", "/last-reader", "/last-stream", "/last-text"] {
+        get(path, |req| {
+            let kind = req
+                .head
+                .view()
+                .path()
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .to_owned();
+            abc(&kind).filter_body(Upper(Err(ErrorKind::InvalidData.into()), |_| None))
+        });
+    }
+    get("/filter-invalid", |_| {
+        let head = Response::new(FinalStatus::OK).header("bad name", "x");
+        Reply::writer(head, Some(0), |_| panic!("nobody gets this")).filter_body(Never(false))
+    });
+    for path in [
+        "/between-writer",
+        "/between-reader",
+        "/between-stream",
+        "/between-text",
+    ] {
+        // The first promises a byte more than there is. The other has given
+        // all of its own by then.
+        get(path, |req| {
+            let kind = req
+                .head
+                .view()
+                .path()
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .to_owned();
+            abc(&kind)
+                .filter_body(Upper(Ok(b""), |n| n.checked_add(1)))
+                .filter_body(Abc(false))
+        });
+    }
+    for path in ["/late-writer", "/late-reader", "/late-stream", "/late-text"] {
+        get(path, |req| {
+            let kind = req
+                .head
+                .view()
+                .path()
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .to_owned();
+            abc(&kind)
+                .filter_body(Abc(false))
+                .filter_body(Upper(Err(ErrorKind::InvalidData.into()), Some))
+        });
+    }
     get("/timer-writer", |_| {
         Reply::writer(Response::new(FinalStatus::OK), Some(5), |out| {
             let pause = async { tokio::time::sleep(Duration::from_millis(1)).await };

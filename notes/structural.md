@@ -20,22 +20,19 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ---
 
-## Server
+## HTTP core
 
-## STR-330 - A layer cannot wrap a reply's body without starting it
+## STR-490 - A 205 goes out with content
 
-`Reply::into_reader` in `straumr-server/src/web/reply.rs` is the only way for a
-layer to put something around a body, and it starts a synchronous one there and
-then. So a producer runs for a HEAD request, for a head that the driver then
-refuses, and for a reply that an outer layer throws away, all of which the
-driver itself avoids, and a synchronous layer holds one place under
-`App::max_workers` while its body needs a second. The layer also has to build the
-head again. Move: a lazy `Reply::map_body` over the deferred start that `compress`
-already uses (`Source::Transform`), with `compress` as its first user. To settle:
-what it does with a buffered reply (one that answers a failed upload has to stay
-buffered, and a 204 has no body), when a known length survives, how the check of
-a body declared empty goes through it, and whether the blocking server can still
-run a wrapped synchronous source in place. From reading, not run.
+RFC 9110 section 15.3.6 forbids a server to generate content in a 205.
+`response_kind` in `straumr-http-core/src/status.rs` takes one for an ordinary
+response, so `plan_response` in `server.rs` accepts it with a full or a streamed
+body, where it refuses a 204 with one (`BodyNotAllowed`). A 205 has no content but
+is framed like any other response, so it cannot simply be classed with the 204:
+it needs `content-length: 0` or an empty chunked body. Move: refuse a 205 whose
+declared body is not empty, for the server and the HTTP/2 side alike. To settle:
+whether one declared as chunked is refused as well, which nobody can judge before
+it ends. From reading, not run.
 
 ## TLS
 

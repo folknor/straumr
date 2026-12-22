@@ -12,7 +12,7 @@ use crate::{
     time::Deadline,
 };
 use futures_lite::future::{block_on, or, poll_fn};
-use futures_lite::{AsyncReadExt, io::Cursor};
+use futures_lite::{AsyncRead as _, AsyncReadExt, io::Cursor};
 use std::{
     any::Any,
     future::Future,
@@ -119,6 +119,11 @@ pub(crate) trait Wire {
             sync::Leave::default()
         }
     }
+    /// Fails once a stop or a deadline has ended the connection. It does not
+    /// look at the peer: that takes a write.
+    fn alive(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// Whether this driver can deliver this kind of handoff. Check before
     /// committing a switching response.
     /// The HTTP engine separately checks the request and response headers.
@@ -223,6 +228,10 @@ impl<S: Stream> Wire for Socket<S> {
     }
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
         self.pull(r, b)
+    }
+    fn alive(&self) -> io::Result<()> {
+        self.io.remaining()?;
+        Ok(())
     }
 }
 struct Memory<'a>(&'a [u8], Vec<u8>);
@@ -483,6 +492,8 @@ impl<W: Wire> Sink<'_, W> {
         if self.buf.is_empty() {
             return Ok(());
         }
+        // A producer may catch a panic from in here, with the block half gone.
+        self.failed = Some(io::ErrorKind::Other);
         self.out.clear();
         self.c
             .send_body(self.token, &self.buf, &mut self.out)
@@ -492,6 +503,7 @@ impl<W: Wire> Sink<'_, W> {
                 .write(&self.out, self.cfg.budget(self.cfg.transport.write_timeout)),
         )
         .inspect_err(|e| self.failed = Some(e.kind()))?;
+        self.failed = None;
         self.buf.clear();
         Ok(())
     }
@@ -538,13 +550,39 @@ impl<W: Wire> io::Write for Sink<'_, W> {
         self.send()
     }
 }
-async fn expect_eof(w: &mut impl Wire, source: &mut Source) -> io::Result<()> {
+impl<W: Wire> filter::BodySink for Sink<'_, W> {
+    fn alive(&self) -> io::Result<()> {
+        self.w.alive()
+    }
+}
+/// Read a source that has been joined or launched, or a synchronous one on a
+/// driver that may block. One that was `held` in memory is never silent, but
+/// its filters may take longer than the connection has.
+async fn pull(
+    w: &mut impl Wire,
+    source: &mut Source,
+    held: bool,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    if held {
+        let reader = source.reader();
+        poll_fn(move |cx| {
+            w.alive()?;
+            Pin::new(&mut *reader).poll_read(cx, buf)
+        })
+        .await
+    } else {
+        w.source(source, buf).await
+    }
+}
+async fn expect_eof(w: &mut impl Wire, source: &mut Source, held: bool) -> io::Result<()> {
     if w.inline()
         && let Source::Push(producer) = source
     {
-        return reply::run_empty(std::mem::replace(producer, Box::new(|_| Ok(()))));
+        let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
+        return reply::run_empty(producer, &|| w.alive());
     }
-    let extra = w.source(source, &mut [0]).await?;
+    let extra = pull(w, source, held, &mut [0]).await?;
     BodyLength::new(0).consume(extra).map_err(io::Error::other)
 }
 
@@ -557,6 +595,29 @@ enum Unsent {
     Refused(io::Error),
     /// There is nobody left to answer.
     Gone(io::Error),
+}
+
+/// Check before the head that a source declared empty is, and with it all of
+/// a body that is announced as empty.
+async fn check_empty(
+    w: &mut impl Wire,
+    body: &mut reply::Streamed,
+    admitted: Option<sync::Admitted>,
+    whole: bool,
+) -> io::Result<()> {
+    if let Some(admitted) = admitted {
+        body.launch_empty(admitted);
+    }
+    if !matches!(body.source, Source::Held(_)) {
+        expect_eof(w, &mut body.source, false).await?;
+        body.source = Source::Held(Default::default());
+    }
+    if whole {
+        // The filters may have something to add.
+        body.join();
+        expect_eof(w, &mut body.source, true).await?;
+    }
+    Ok(())
 }
 
 /// Write a reply's head into `out`, and return its plan with the worker its
@@ -575,22 +636,21 @@ async fn commit(
     let prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
     let mut admitted = None;
     // A response without content never runs its producer and needs no worker.
-    if let ReplyBody::Stream(source) = &mut reply.body
+    if let ReplyBody::Stream(body) = &mut reply.body
         && prepared.streams()
     {
-        if source.offloads(w.inline()) {
+        if body.offloads(w.inline()) {
             let mut offload = reply.offload.take().expect("set by Next::run");
             // The reply may come from another app, which was called with a
             // request of its own.
             offload.whose = site.info.into();
             admitted = Some(offload.admit().map_err(|_| Unsent::Busy)?);
         }
-        // For length zero the head itself completes the download.
-        if reply.response.outgoing_body() == crate::OutgoingBody::Length(0) {
-            if let Some(admitted) = admitted.take() {
-                source.launch_empty(admitted);
-            }
-            expect_eof(w, source).await.map_err(|error| {
+        if body.declared(&reply.response) == Some(0) {
+            // For length zero the head itself completes the download.
+            let whole = reply.response.outgoing_body() == crate::OutgoingBody::Length(0);
+            let checked = check_empty(w, body, admitted.take(), whole).await;
+            checked.map_err(|error| {
                 if crate::exchange::cancelled(&error) {
                     Unsent::Gone(error)
                 } else {
@@ -695,15 +755,15 @@ async fn answer(
             }
         }
         BodyPlan::Stream(token) => {
-            let ReplyBody::Stream(mut source) = reply.body else {
+            let ReplyBody::Stream(mut body) = reply.body else {
                 unreachable!("only streamed replies declare a stream")
             };
             if let Some(admitted) = admitted.take() {
-                source.launch(admitted);
+                body.launch(admitted);
             }
             if !c.length_reached()
                 && w.inline()
-                && let Source::Push(producer) = source
+                && let Some((work, chain)) = body.work()
             {
                 let mut sink = Sink {
                     w: &mut *w,
@@ -714,14 +774,16 @@ async fn answer(
                     out: Vec::new(),
                     failed: None,
                 };
-                producer(&mut sink)?;
+                work.run(chain, &mut sink)?;
                 sink.finish()?;
             } else if !c.length_reached() {
                 let buf = &mut bufs.block;
                 buf.resize(BLOCK, 0);
-                let source = &mut source;
+                let held = matches!(body.source, Source::Held(_));
+                body.join();
+                let source = &mut body.source;
                 loop {
-                    let n = w.source(source, buf).await?;
+                    let n = pull(w, source, held, buf).await?;
                     if n == 0 {
                         break;
                     }
@@ -732,7 +794,7 @@ async fn answer(
                     // way to signal a late source error. Hold the final block.
                     let last = c.length_reached();
                     if last {
-                        expect_eof(w, source).await?;
+                        expect_eof(w, source, held).await?;
                     }
                     w.write(out, cfg.budget(cfg.transport.write_timeout))
                         .await?;

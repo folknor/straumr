@@ -1,15 +1,10 @@
 use super::{
-    Reader, Reply, ReplyBody, Source, SyncReader,
+    Reply, ReplyBody,
     coding::{ranked, unavailable},
+    filter::BodyFilter,
 };
-use crate::{OutgoingBody, RequestHead};
-use futures_lite::{AsyncRead, io::Cursor};
-use std::{
-    io,
-    pin::Pin,
-    task::{Context, Poll, ready},
-};
-use straumr_http_core::BodyLength;
+use crate::RequestHead;
+use std::io;
 use straumr_http_core::ContentCoding;
 mod crc;
 mod encoder;
@@ -96,29 +91,14 @@ impl Drop for Pooled {
     }
 }
 
-struct Encoded<S> {
-    source: S,
+struct Encoder {
     codec: Pooled,
-    left: Option<BodyLength>,
-    output: Cursor<Vec<u8>>,
-    done: bool,
+    /// Goes out with the first output.
+    prefix: Vec<u8>,
 }
-impl<S> Encoded<S> {
-    fn push(&mut self, mut data: &[u8]) -> io::Result<()> {
-        let end = data.is_empty();
-        // Compression changes the wire length. Count source bytes before
-        // they enter the codec, independently of the chunked wire encoder.
-        if let Some(length) = &mut self.left {
-            length
-                .consume(data.len())
-                .map_err(|_| io::ErrorKind::InvalidData)?;
-            if end {
-                length.finish().map_err(|_| io::ErrorKind::UnexpectedEof)?;
-            }
-        }
-        self.output.set_position(0);
-        let out = self.output.get_mut();
-        out.clear();
+impl Encoder {
+    fn run(&mut self, mut data: &[u8], end: bool, out: &mut Vec<u8>) -> io::Result<()> {
+        out.append(&mut self.prefix);
         let mut block = [0; super::drive::BLOCK];
         let Some(codec) = &mut self.codec.0 else {
             return Err(io::Error::other("encoder already released"));
@@ -164,45 +144,15 @@ impl<S> Encoded<S> {
             out.extend_from_slice(&crc.finish().to_le_bytes());
             out.extend_from_slice(&crc.len().to_le_bytes()[..4]);
         }
-        self.done = end;
         Ok(())
     }
 }
-impl io::Read for Encoded<SyncReader> {
-    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let at = self.output.position();
-            let start = usize::try_from(at).map_err(io::Error::other)?;
-            let n = io::Read::read(&mut &self.output.get_ref()[start..], b)?;
-            self.output.set_position(at + n as u64);
-            if n > 0 || self.done || b.is_empty() {
-                return Ok(n);
-            }
-            let mut input = [0; super::drive::BLOCK];
-            let n = self.source.read(&mut input)?;
-            self.push(&input[..n])?;
-        }
+impl BodyFilter for Encoder {
+    fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        self.run(data, false, out)
     }
-}
-impl AsyncRead for Encoded<Reader> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        b: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        loop {
-            let n = ready!(Pin::new(&mut self.output).poll_read(cx, b))?;
-            if n > 0 || self.done || b.is_empty() {
-                return Poll::Ready(Ok(n));
-            }
-            let mut input = [0; super::drive::BLOCK];
-            let n = ready!(Pin::new(&mut self.source).poll_read(cx, &mut input))?;
-            self.push(&input[..n])?;
-            if self.output.get_ref().is_empty() && !self.done {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-        }
+    fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        self.run(&[], true, out)
     }
 }
 /// Optional metadata for the gzip member and the zstd compression level.
@@ -322,61 +272,15 @@ impl Reply {
             (Codec::gzip(), header)
         };
         let codec = Pooled(Some(codec));
-        let (source, left) = match self.body {
-            ReplyBody::Buffered => {
-                let bytes = self.response.take_body().unwrap();
-                (Source::Async(Box::new(Cursor::new(bytes))), None)
-            }
-            ReplyBody::Stream(source) => {
-                let left = match self.response.outgoing_body() {
-                    OutgoingBody::Length(n) => Some(BodyLength::new(n)),
-                    _ => None,
-                };
-                (source, left)
-            }
-            ReplyBody::Upgrade(_) => unreachable!("excluded before negotiation"),
-        };
-        let output = Cursor::new(prefix);
-        let done = false;
-        let source = match source {
-            Source::Blocking(source) => Source::Blocking(Box::new(Encoded {
-                source,
-                codec,
-                left,
-                output,
-                done,
-            })),
-            Source::Async(source) => Source::Async(Box::new(Encoded {
-                source,
-                codec,
-                left,
-                output,
-                done,
-            })),
-            source => Source::Transform(Box::new(move |admitted| {
-                Box::new(Encoded {
-                    source: source.start(admitted),
-                    codec,
-                    left,
-                    output,
-                    done,
-                })
-            })),
-        };
-        // The rest of the reply stays, above all where its body may run.
-        self.response = self
-            .response
-            .header("content-encoding", coding.token())
-            .chunked();
-        self.body = ReplyBody::Stream(source);
-        self
+        self.header("content-encoding", coding.token())
+            .filter_body(Encoder { codec, prefix })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_lite::{AsyncReadExt, future::block_on};
+    use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
     use straumr_http_core::{ServerConn, ServerEvent};
 
     #[test]
@@ -396,10 +300,8 @@ mod tests {
         )
         .compress(&head);
         assert!(denied.response().header_value("content-encoding").is_none());
-        for (len, expected) in [
-            (2, io::ErrorKind::InvalidData),
-            (4, io::ErrorKind::UnexpectedEof),
-        ] {
+        // The same error as without compression.
+        for len in [2, 4] {
             let reply =
                 Reply::stream(response.clone(), Some(len), Cursor::new(b"abc")).compress(&head);
             assert_eq!(
@@ -408,7 +310,7 @@ mod tests {
             );
             let error =
                 block_on(reply.into_reader().unwrap().read_to_end(&mut Vec::new())).unwrap_err();
-            assert_eq!(error.kind(), expected);
+            assert!(error.get_ref().unwrap().is::<crate::UsageError>());
         }
     }
 

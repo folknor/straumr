@@ -1,7 +1,11 @@
 //! Synchronous handlers, layers and body producers. A thread that may block,
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
-use super::{App, ContextInfo, Next, Producer, Reader, Reply, Request, Task, drive::BLOCK};
+use super::{
+    App, ContextInfo, Next, Reader, Reply, Request, Task,
+    drive::BLOCK,
+    filter::{self, BodySink, Chain},
+};
 use crate::{
     BodyLimit, Response,
     time::{Deadline, MAX_WAIT},
@@ -545,10 +549,11 @@ impl AsyncRead for Checked {
     }
 }
 /// Run a body that should turn out empty on its worker, and return a reader
-/// that ends once it has.
+/// that ends once it has. The job is given a way to ask whether that reader
+/// still wants to know.
 pub(super) fn check(
     admitted: Admitted,
-    job: impl FnOnce() -> io::Result<()> + Send + 'static,
+    job: impl FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<()> + Send + 'static,
 ) -> Reader {
     let Admitted {
         thread,
@@ -557,9 +562,19 @@ pub(super) fn check(
         ambient,
     } = admitted;
     let (tx, rx) = async_channel::bounded(1);
-    thread.run(Box::new(move || {
-        ambient.run(|| perform(tx, permit, whose, ServerPhase::Response, (), |()| job()));
-    }));
+    let asked = tx.clone();
+    let work = move || {
+        let job = move |(): &mut ()| {
+            job(&|| {
+                if asked.is_closed() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            })
+        };
+        perform(tx, permit, whose, ServerPhase::Response, (), job);
+    };
+    thread.run(Box::new(move || ambient.run(work)));
     Box::new(Checked::new(rx))
 }
 
@@ -723,7 +738,7 @@ impl App {
     }
     /// Maximum concurrent offloaded synchronous handlers, layers and body
     /// sources for this app. The blocking server runs synchronous handlers,
-    /// layers and uncompressed writers inline, but for requests that a layer
+    /// layers and body sources inline, but for requests that a layer
     /// moves to another thread. The default is 256.
     pub fn max_workers(&mut self, limit: usize) {
         self.workers.limit.store(limit, Ordering::Relaxed);
@@ -785,7 +800,7 @@ impl Write for PipeWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
-            return Ok(());
+            return self.alive();
         }
         let next = self
             .back
@@ -794,6 +809,14 @@ impl Write for PipeWriter {
         self.tx
             .send_blocking(std::mem::replace(&mut self.buf, next))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+}
+impl BodySink for PipeWriter {
+    fn alive(&self) -> io::Result<()> {
+        if self.tx.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
     }
 }
 /// Reads the blocks of a [`PipeWriter`], and then how its producer ended.
@@ -831,8 +854,9 @@ impl AsyncRead for Piped {
         }
     }
 }
-/// Run a producer on a pooled thread, one block ahead of the reader.
-pub(super) fn pipe(producer: Producer, admitted: Admitted) -> Reader {
+/// Run a source on a pooled thread, one block ahead of the reader. Its filters
+/// belong to the job, whose panics are caught, also while it is dropped.
+pub(super) fn pipe(source: filter::Work, chain: Option<Box<Chain>>, admitted: Admitted) -> Reader {
     let Admitted {
         thread,
         permit,
@@ -843,7 +867,7 @@ pub(super) fn pipe(producer: Producer, admitted: Admitted) -> Reader {
     let (ended, end) = async_channel::bounded(1);
     // Room for every block in flight, so a spent one is never dropped.
     let (back_tx, back) = async_channel::bounded(3);
-    let work = move || {
+    let job = move || {
         let out = PipeWriter {
             tx,
             back,
@@ -857,10 +881,10 @@ pub(super) fn pipe(producer: Producer, admitted: Admitted) -> Reader {
             whose,
             ServerPhase::Response,
             out,
-            |out: &mut PipeWriter| producer(out).and_then(|()| out.flush()),
+            move |out: &mut PipeWriter| source.run(chain, out).and_then(|()| out.flush()),
         );
     };
-    thread.run(Box::new(move || ambient.run(work)));
+    thread.run(Box::new(move || ambient.run(job)));
     Box::new(Piped {
         data: Box::pin(data),
         back: back_tx,
@@ -978,7 +1002,7 @@ mod tests {
                 whose: Whose::default(),
                 ambient: Ambient::here(),
             };
-            let mut reader = check(offload.admit().unwrap(), || result);
+            let mut reader = check(offload.admit().unwrap(), |_| result);
             block_on(reader.read(&mut [0]))
         };
         assert_eq!(run(Ok(())).unwrap(), 0);

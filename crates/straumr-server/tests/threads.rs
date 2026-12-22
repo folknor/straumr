@@ -1317,72 +1317,101 @@ fn a_layer_that_wraps_a_body_stays_under_the_worker_limit() {
     server.finish();
 }
 
+/// Like one that is not compressed. Other drivers need a worker for both.
 #[cfg(feature = "compression")]
 #[test]
-fn compressed_writer_requires_a_worker_before_the_head() {
+fn compressed_writer_runs_on_the_thread_of_its_connection() {
     let mut app = App::default();
     app.max_workers(0);
-    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), |req| {
+    let (tx, rx) = mpsc::channel();
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
+        let (tx, handler) = (tx.clone(), thread::current().id());
         Reply::writer(
             Response::new(straumr_server::FinalStatus::OK),
             None,
-            |_| unreachable!(),
+            move |out| {
+                tx.send(handler == thread::current().id()).unwrap();
+                out.write_all(b"in place")
+            },
         )
         .compress(&req.head.view())
     });
     let server = Running::start(Server::new(app));
-    assert!(
-        server
-            .ask(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
-            .starts_with("HTTP/1.1 503")
-    );
     let reply = server.ask(b"HEAD / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n");
     assert!(reply.starts_with("HTTP/1.1 200"));
     assert!(reply.contains("content-encoding: gzip"));
+    let mut peer = server.connect();
+    peer.write_all(
+        b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n",
+    )
+    .unwrap();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.1 200"));
+    assert!(wire.ends_with(b"\r\n0\r\n\r\n"));
+    let head = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let (mut rest, mut member) = (&wire[head..], Vec::new());
+    loop {
+        let line = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+        let size = std::str::from_utf8(&rest[..line]).unwrap();
+        let size = usize::from_str_radix(size, 16).unwrap();
+        if size == 0 {
+            break;
+        }
+        member.extend_from_slice(&rest[line + 2..][..size]);
+        rest = &rest[line + 2 + size + 2..];
+    }
+    let mut gzip = straumr_test_support::require_peer("gzip")
+        .arg("-dc")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    gzip.stdin.take().unwrap().write_all(&member).unwrap();
+    let plain = gzip.wait_with_output().unwrap();
+    assert!(plain.status.success());
+    assert_eq!(plain.stdout, b"in place");
+    assert!(rx.recv().unwrap());
+    assert!(rx.try_recv().is_err(), "HEAD ran the body");
     server.finish();
 }
 
+/// On a worker a stalled body has the silence budget.
 #[cfg(feature = "compression")]
 #[test]
-fn compressed_writer_silence_releases_the_connection() {
+fn compressed_writer_silence_ends_a_connection_that_needs_a_worker() {
     let mut app = App::default();
     let (release, gate) = mpsc::channel::<()>();
-    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
-    app.blocking_route(
-        straumr_server::Method::GET,
-        "/stalled",
-        BodyLimit(0),
-        move |req| {
-            let gate = std::sync::Arc::<_>::clone(&gate);
-            Reply::writer(
-                Response::new(straumr_server::FinalStatus::OK),
-                None,
-                move |_| {
-                    let _released = gate.lock().unwrap().recv();
-                    Ok(())
-                },
-            )
-            .compress(&req.head.view())
-        },
-    );
-    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), |_| {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT)
+    let gate = std::sync::Mutex::new(Some(gate));
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
+        let gate = gate.lock().unwrap().take().unwrap();
+        Reply::writer(
+            Response::new(straumr_server::FinalStatus::OK),
+            None,
+            move |_| {
+                // Not for ever, should the budget not end it.
+                let _released = gate.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            },
+        )
+        .compress(&req.head.view())
     });
-    let mut server = Server::new(app);
-    server.config.silence = Duration::from_millis(50);
-    server.admission.max_connections = 1;
-    let server = Running::start(server);
-    let mut peer = server.connect();
-    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-    peer.write_all(b"GET /stalled HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
         .unwrap();
-    assert!(head(&mut peer).starts_with("HTTP/1.1 200"));
-    let mut tail = Vec::new();
-    peer.read_to_end(&mut tail).unwrap();
-    assert!(!tail.ends_with(b"0\r\n\r\n"));
-    assert!(server.ask(&get("/")).starts_with("HTTP/1.1 204"));
-    release.send(()).unwrap();
-    server.finish();
+    let config = straumr_server::web::Config {
+        silence: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let socket = straumr_server::blocking::Socket::new(listener.accept().unwrap().0).unwrap();
+    let served = straumr_server::web::serve_connection(socket, &app, config, Default::default());
+    assert_eq!(served.err().unwrap().kind(), ErrorKind::TimedOut);
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.1 200") && !wire.ends_with(b"0\r\n\r\n"));
+    // The producer may never have been started.
+    drop(release);
 }
 
 #[test]

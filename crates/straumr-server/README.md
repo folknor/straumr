@@ -164,9 +164,21 @@ HTTP/1.1 and end at connection close on HTTP/1.0.
 offload these sources, they share the application's `App::max_workers`
 limit with synchronous handlers and middleware. The worker is reserved before
 the head goes out, with its thread, so a reply that finds none is a 503 rather
-than a 200 without its body. A layer that takes a reply's body with
-`Reply::into_reader` starts it there and then, under the same limit, and passes
-the error on to give the same 503.
+than a 200 without its body.
+
+A layer that changes or watches a body adds a `web::BodyFilter` with
+`Reply::filter_body`. Nothing starts there, so neither the body nor the filter
+runs for HEAD, for a reply that is refused, or for one that another layer
+replaces. It takes no worker of its own and works the same for a buffered body,
+a reader and a writer. `Reply::compress` is one. A filter must not block. It
+announces how long the body will be if it can, and is held to that. The other
+headers are the layer's: `Reply::without_header` takes away an `etag` or a
+digest of the original bytes. A buffered error that answers a failed upload is
+the exception: its filters run before the application returns it.
+
+A layer that wants the bytes itself, or has to wait for something in between,
+takes the body out with `Reply::into_reader`. That starts it there and then,
+under the same limit, and passes the error on to give the same 503.
 
 An upload counts as read once the handler has every byte of its declared
 length, or has read a chunked body to EOF. A reply sent before that closes the

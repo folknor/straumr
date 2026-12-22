@@ -1,14 +1,16 @@
-use super::{Threads, Upgraded, blocking, sync};
-use crate::Response;
+use super::{
+    Threads, Upgraded, blocking,
+    filter::{BodyFilter, Chain, Filtered, Measured, Work},
+    sync,
+};
+use crate::{OutgoingBody, Response};
 use futures_lite::{AsyncRead, io::Cursor};
-use std::{any::Any, io, sync::Arc};
+use std::{any::Any, borrow::Cow, io, sync::Arc};
 use straumr_http_core::BodyLength;
 
 pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 pub(super) type SyncReader = Box<dyn io::Read + Send>;
 pub(super) type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
-#[cfg(feature = "compression")]
-type SourceTransform = Box<dyn FnOnce(sync::Admitted) -> Reader + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
 type Opening = Box<
     dyn FnOnce(
@@ -23,52 +25,105 @@ pub(crate) enum Source {
     Async(Reader),
     Blocking(SyncReader),
     Push(Producer),
-    #[cfg(feature = "compression")]
-    Transform(SourceTransform),
+    /// The bytes of a buffered reply behind filters. They need no worker and
+    /// wait for nobody, so no budget for a silent source applies.
+    Held(Cow<'static, [u8]>),
 }
 impl Source {
+    pub(super) fn reader(&mut self) -> &mut Reader {
+        match self {
+            Self::Async(reader) => reader,
+            _ => unreachable!("joined, or launched on its worker with the head"),
+        }
+    }
+}
+/// A source and the filters it goes through, neither of them started.
+pub(crate) struct Streamed {
+    pub(super) source: Source,
+    /// Boxed, since few replies have one and all are moved around.
+    pub(super) chain: Option<Box<Chain>>,
+}
+impl Streamed {
+    fn take(&mut self) -> (Source, Option<Box<Chain>>) {
+        let nothing = Source::Held(Cow::Borrowed(&[]));
+        (
+            std::mem::replace(&mut self.source, nothing),
+            self.chain.take(),
+        )
+    }
     /// Whether this body needs a worker on a driver that can (`inline`) or
     /// cannot run synchronous code in place.
     pub(super) fn offloads(&self, inline: bool) -> bool {
-        match self {
-            Self::Async(_) => false,
-            Self::Blocking(_) | Self::Push(_) => !inline,
-            #[cfg(feature = "compression")]
-            Self::Transform(_) => true,
+        match self.source {
+            Source::Async(_) | Source::Held(_) => false,
+            Source::Blocking(_) | Source::Push(_) => !inline,
         }
     }
-    /// Start the body on the worker reserved for it.
-    pub(super) fn start(self, admitted: sync::Admitted) -> Reader {
-        let producer = match self {
-            Self::Async(reader) => return reader,
-            Self::Blocking(mut reader) => {
-                Box::new(move |out: &mut dyn io::Write| {
-                    let copied = io::copy(&mut reader, out);
-                    // Deliver bytes already read before reporting a source error.
-                    let flushed = out.flush();
-                    copied.and(flushed)
-                }) as Producer
-            }
-            Self::Push(producer) => producer,
-            #[cfg(feature = "compression")]
-            Self::Transform(transform) => return transform(admitted),
-        };
-        sync::pipe(producer, admitted)
+    /// What the source itself has declared, before any filter.
+    pub(super) fn declared(&self, response: &Response) -> Option<u64> {
+        match (&self.chain, response.outgoing_body()) {
+            (Some(chain), _) => chain.source(),
+            (None, OutgoingBody::Length(n)) => Some(n),
+            _ => None,
+        }
     }
-    /// Swap an offloaded source for the reader of its running producer.
+    /// The body as a whole. The head may say less of it than is known.
+    fn length(&self, response: &Response) -> Option<u64> {
+        match &self.chain {
+            Some(chain) => chain.output(),
+            None => self.declared(response),
+        }
+    }
+    /// Start a synchronous source with its filters on the worker reserved for
+    /// it. From here on it is a reader.
     pub(super) fn launch(&mut self, admitted: sync::Admitted) {
-        let empty = Self::Async(Box::new(futures_lite::io::empty()));
-        *self = Self::Async(std::mem::replace(self, empty).start(admitted));
+        let (source, chain) = self.take();
+        let work = match source {
+            Source::Blocking(reader) => Work::Read(reader),
+            Source::Push(producer) => Work::Write(producer),
+            Source::Async(_) | Source::Held(_) => unreachable!("nothing to offload"),
+        };
+        self.source = Source::Async(sync::pipe(work, chain, admitted));
     }
-    /// Have the worker check that a body declared empty is, which is done
-    /// before the head. The first byte settles it, so nothing may wait for a
-    /// second. No head is out yet, so a panic ends the connection as it would
-    /// have in place.
+    /// Read any other source through its filters.
+    pub(super) fn join(&mut self) {
+        let (source, chain) = self.take();
+        let source = match source {
+            Source::Async(reader) => reader,
+            Source::Held(bytes) => Box::new(Cursor::new(bytes)),
+            source => {
+                *self = Self { source, chain };
+                return;
+            }
+        };
+        self.source = Source::Async(match chain {
+            Some(chain) => Box::new(Filtered::new(source, chain)),
+            None => source,
+        });
+    }
+    /// What a driver that may block writes from in place. An unfiltered
+    /// reader it reads by itself.
+    pub(super) fn work(&mut self) -> Option<(Work, Option<Box<Chain>>)> {
+        match (&self.source, &self.chain) {
+            (Source::Push(_), _) | (Source::Blocking(_), Some(_)) => {}
+            _ => return None,
+        }
+        Some(match self.take() {
+            (Source::Push(producer), chain) => (Work::Write(producer), chain),
+            (Source::Blocking(reader), chain) => (Work::Read(reader), chain),
+            _ => unreachable!("just seen"),
+        })
+    }
+    /// Have the worker check that a source declared empty is, which is done
+    /// before the head and leaves the filters alone. The first byte settles
+    /// it, so nothing may wait for a second. No head is out yet, so a panic
+    /// ends the connection as it would have in place.
     pub(super) fn launch_empty(&mut self, admitted: sync::Admitted) {
-        let empty = Self::Async(Box::new(futures_lite::io::empty()));
-        *self = Self::Async(match std::mem::replace(self, empty) {
-            Self::Blocking(mut reader) => sync::check(admitted, move || {
+        let nothing = Source::Held(Cow::Borrowed(&[]));
+        self.source = Source::Async(match std::mem::replace(&mut self.source, nothing) {
+            Source::Blocking(mut reader) => sync::check(admitted, move |alive| {
                 loop {
+                    alive()?;
                     match reader.read(&mut [0]) {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         read => {
@@ -77,23 +132,21 @@ impl Source {
                     }
                 }
             }),
-            Self::Push(producer) => sync::check(admitted, move || run_empty(producer)),
-            other => other.start(admitted),
+            Source::Push(producer) => {
+                sync::check(admitted, move |alive| run_empty(producer, alive))
+            }
+            Source::Async(_) | Source::Held(_) => unreachable!("nothing to offload"),
         });
     }
-    pub(super) fn reader(&mut self) -> &mut Reader {
-        match self {
-            Self::Async(reader) => reader,
-            _ => unreachable!("launched on its worker with the head"),
-        }
-    }
 }
-/// Run a producer that announced an empty body.
-pub(super) fn run_empty(producer: Producer) -> io::Result<()> {
-    struct Nothing {
+/// Run a producer that announced an empty body. A flush asks whether it is
+/// `alive`, that is whether anybody still waits for it.
+pub(super) fn run_empty(producer: Producer, alive: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    struct Nothing<'a> {
+        alive: &'a dyn Fn() -> io::Result<()>,
         error: Option<crate::UsageError>,
     }
-    impl io::Write for Nothing {
+    impl io::Write for Nothing<'_> {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
             BodyLength::new(0)
                 .consume(data.len())
@@ -102,12 +155,13 @@ pub(super) fn run_empty(producer: Producer) -> io::Result<()> {
             Ok(0)
         }
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            (self.alive)()
         }
     }
-    let mut sink = Nothing { error: None };
-    producer(&mut sink)?;
-    sink.error.map_or(Ok(()), |e| Err(io::Error::other(e)))
+    let mut sink = Nothing { alive, error: None };
+    let done = producer(&mut sink);
+    // Whatever it has made of that.
+    sink.error.map_or(done, |e| Err(io::Error::other(e)))
 }
 pub(crate) enum Upgrade {
     State(Box<dyn Any + Send>),
@@ -129,7 +183,7 @@ impl Upgrade {
 // below set framing, so middleware cannot detach a source from its declaration.
 pub(super) enum ReplyBody {
     Buffered,
-    Stream(Source),
+    Stream(Streamed),
     Upgrade(Upgrade),
 }
 
@@ -192,8 +246,8 @@ impl Reply {
     /// Say where a synchronous body runs. A reply passed on from another app
     /// keeps that one's limit.
     pub(super) fn attach(&mut self, offload: sync::Offload) {
-        if let ReplyBody::Stream(source) = &self.body
-            && !matches!(source, Source::Async(_))
+        if let ReplyBody::Stream(body) = &self.body
+            && body.offloads(false)
             && self.offload.is_none()
         {
             self.offload = Some(offload);
@@ -222,6 +276,13 @@ impl Reply {
         self.response = self.response.header(name, value);
         self
     }
+    /// Remove every response header of this name. A layer that changes a body
+    /// takes away what described the old one, such as an `etag` or a digest.
+    #[must_use]
+    pub fn without_header(mut self, name: &str) -> Self {
+        self.response = self.response.without_header(name);
+        self
+    }
     /// Upload failures and request deadlines remain distinguishable to
     /// middleware even when a handler supplies its own buffered error.
     pub fn request_failure(&self) -> Option<RequestFailure> {
@@ -240,7 +301,8 @@ impl Reply {
             Some(n) => head.content_length(n),
             None => head.chunked(),
         };
-        Self::new(response, ReplyBody::Stream(source))
+        let chain = None;
+        Self::new(response, ReplyBody::Stream(Streamed { source, chain }))
     }
     /// A known-length source must reach EOF immediately after its last byte.
     /// The driver verifies EOF before writing the final block, so a late
@@ -270,10 +332,12 @@ impl Reply {
     /// HEAD requests never run it, unless a layer has asked for it with
     /// [`into_reader`](Self::into_reader), which always takes a thread.
     ///
-    /// On [`blocking::Server`] it runs on the connection's thread, unless the
-    /// reply is compressed. It gets a thread of its own then, as it does on
-    /// other drivers, which learns from a failing write that the
-    /// peer has left, so write a heartbeat during quiet periods. With every
+    /// On [`blocking::Server`] it runs on the connection's thread, compressed
+    /// or not. It gets a thread of its own on other drivers. Either way it
+    /// learns from a failing write that the
+    /// peer has left, so write a heartbeat during quiet periods. That only
+    /// helps if a [`BodyFilter`] around it lets something of it through. A
+    /// thread of its own takes a worker: with every
     /// one of [`App::max_workers`](super::App::max_workers) busy, or no thread
     /// to be had from the system, the client gets a 503 instead.
     ///
@@ -400,9 +464,130 @@ impl Reply {
         });
         Self::handoff(response, Upgrade::Session(open))
     }
+    /// Have the body go through `filter` when it is sent. Nothing starts here,
+    /// so the filter sees nothing of a reply that answers HEAD, is refused or
+    /// is thrown away. The rest of the reply stays as it is, and the body runs
+    /// where it would have: a filter takes no worker.
+    ///
+    /// ```
+    /// use std::{io, sync::{Arc, atomic::{AtomicU64, Ordering}}};
+    /// use straumr_server::web::{App, BodyFilter};
+    ///
+    /// struct Count(Arc<AtomicU64>);
+    /// impl BodyFilter for Count {
+    ///     fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    ///         self.0.fetch_add(data.len() as u64, Ordering::Relaxed);
+    ///         out.extend_from_slice(data);
+    ///         Ok(())
+    ///     }
+    ///     // It changes nothing, so a known length stays known.
+    ///     fn length(&self, source: Option<u64>) -> Option<u64> {
+    ///         source
+    ///     }
+    /// }
+    /// let sent = Arc::new(AtomicU64::new(0));
+    /// let mut app = App::default();
+    /// app.layer(move |req, next| {
+    ///     let count = Count(Arc::clone(&sent));
+    ///     async move { next.run(req).await.filter_body(count) }
+    /// });
+    /// ```
+    ///
+    /// A 204, 205 or 304 and a handoff have no body to filter and come back
+    /// unchanged. A buffered body is filtered when it is sent as well, so
+    /// [`Response::body_bytes`] finds none afterwards. The head has the length
+    /// that [`BodyFilter::length`] gives, or none. A filter that takes
+    /// everything away announces a length of zero, which goes into the head
+    /// only if the body was declared empty to begin with. Otherwise the head
+    /// would have to wait for all of it.
+    ///
+    /// The source is held to what it declared, and every filter to what it
+    /// announced. A failure cuts the body off, which a peer on HTTP/1.0
+    /// cannot tell from its end if the length is unknown. What fails ahead of
+    /// the head gives a 500: a body declared empty that is not, or a filter
+    /// that adds to an empty one after it has announced that it will not.
+    ///
+    /// The other headers are the caller's. One that changes the bytes removes
+    /// what described them, with [`without_header`](Self::without_header), and
+    /// leaves alone a 206, which is a part of the original ones. A 304 or 412
+    /// was decided by the original validators, and nothing here undoes that. A
+    /// layer that needs them for its own representation decides before the
+    /// handler does.
+    ///
+    /// One case runs the filters early. An application that answers a failed
+    /// upload with a buffered error of its own has it filtered before
+    /// [`App`](super::App) returns it, whatever becomes of the reply or of
+    /// the connection. If that
+    /// fails, the reply is the ordinary one for the upload, with the reason in
+    /// [`error`](Self::error).
+    #[must_use]
+    pub fn filter_body(mut self, filter: impl BodyFilter) -> Self {
+        if matches!(self.response.status().as_u16(), 204 | 205 | 304) {
+            return self;
+        }
+        let mut body = match self.body {
+            ReplyBody::Upgrade(_) => return self,
+            ReplyBody::Buffered => {
+                let bytes = self.response.take_body().unwrap();
+                let chain = Some(Box::new(Chain::new(Some(bytes.len() as u64))));
+                let source = Source::Held(bytes);
+                Streamed { source, chain }
+            }
+            ReplyBody::Stream(body) => body,
+        };
+        let declared = body.declared(&self.response);
+        let chain = body
+            .chain
+            .get_or_insert_with(|| Box::new(Chain::new(declared)));
+        chain.add(Box::new(filter));
+        self.response = match chain.output() {
+            Some(0) if chain.source() != Some(0) => self.response.chunked(),
+            Some(n) => self.response.content_length(n),
+            None => self.response.chunked(),
+        };
+        self.body = ReplyBody::Stream(body);
+        self
+    }
+    /// Whether an application has made this as an answer that is complete by
+    /// itself.
+    pub(super) fn buffered(&self) -> bool {
+        match &self.body {
+            ReplyBody::Buffered => true,
+            ReplyBody::Stream(body) => matches!(body.source, Source::Held(_)),
+            ReplyBody::Upgrade(_) => false,
+        }
+    }
+    /// Run the filters of a buffered reply now. It is a buffered one again
+    /// then, and nothing can fail any more.
+    pub(super) async fn settle(&mut self) -> io::Result<()> {
+        use futures_lite::{AsyncReadExt, future::yield_now};
+        let ReplyBody::Stream(body) = &mut self.body else {
+            return Ok(());
+        };
+        body.join();
+        let mut bytes = Vec::new();
+        let mut block = vec![0; super::drive::BLOCK];
+        loop {
+            let n = body.source.reader().read(&mut block).await?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&block[..n]);
+            // It is always ready, and may be long.
+            yield_now().await;
+        }
+        let response = std::mem::replace(&mut self.response, crate::invalid_response());
+        self.response = response.body(bytes);
+        self.body = ReplyBody::Buffered;
+        Ok(())
+    }
     /// Take the body out, to be read right here. This starts a synchronous
-    /// one now, whatever the request's method was, so a layer that only passes a reply on should
-    /// leave it alone.
+    /// one now, whatever the request's method was. A layer that only passes a
+    /// reply on should leave it alone, and one that changes the bytes as they
+    /// go by has [`filter_body`](Self::filter_body). This is for one that
+    /// wants them itself, or has to wait for something in between.
+    ///
+    /// Read it to the end: only that shows whether it was as long as declared.
     ///
     /// A synchronous body needs a worker for that, also on
     /// [`blocking::Server`]. It counts against
@@ -438,12 +623,25 @@ impl Reply {
             whose: sync::Whose::default(),
             ambient: sync::Ambient::here(),
         };
-        Ok(match self.body {
+        let mut body = match self.body {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
-                Box::new(Cursor::new(self.response.take_body().unwrap())) as Reader
+                let bytes = self.response.take_body().unwrap();
+                return Ok(Box::new(Cursor::new(bytes)) as Reader);
             }
-            ReplyBody::Stream(Source::Async(reader)) => reader,
-            ReplyBody::Stream(source) => source.start(self.offload.unwrap_or_else(own).admit()?),
+            ReplyBody::Stream(body) => body,
+        };
+        let length = body.length(&self.response);
+        if body.offloads(false) {
+            body.launch(self.offload.unwrap_or_else(own).admit()?);
+        } else {
+            body.join();
+        }
+        let Source::Async(reader) = body.source else {
+            unreachable!("started above")
+        };
+        Ok(match length {
+            Some(length) => Box::new(Measured::new(reader, length)),
+            None => reader,
         })
     }
     #[cfg(feature = "json")]

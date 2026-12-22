@@ -11,8 +11,9 @@
 //! while its peer is slow to take what it sent, which suits many mostly idle
 //! WebSockets. Finished threads wait a while for
 //! the next connection that has work before they end.
-//! Async response sources, including compressed writers on workers, have
-//! a per-read [`Config::silence`] budget.
+//! Async response sources have a per-read [`Config::silence`] budget. A
+//! synchronous one runs on the connection's thread, also behind filters or
+//! compressed, and holds it for as long as it takes.
 //!
 //! ```no_run
 //! use std::{io, net::TcpListener, time::Duration};
@@ -765,7 +766,7 @@ impl Wire for Direct<'_> {
         if let Source::Blocking(reader) = r {
             loop {
                 match reader.read(b) {
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => self.alive()?,
                     result => return result,
                 }
             }
@@ -813,6 +814,11 @@ impl Wire for Direct<'_> {
     }
     fn inline(&self) -> bool {
         true
+    }
+    fn alive(&self) -> io::Result<()> {
+        let link = self.link.as_ref().expect("returned by the exchange");
+        link.remaining()?;
+        Ok(())
     }
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::Takeover(_) | Upgrade::Session(_))

@@ -1,4 +1,4 @@
-use super::{Params, Reply, ReplyBody, Request, Threads, cors, sync};
+use super::{Params, Reply, Request, Threads, cors, sync};
 use crate::{BodyLimit, Response, router::Router};
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -152,13 +152,19 @@ impl App {
         if let Some(failure) = upload.failure() {
             // Preserve only deliberate buffered error replies. An upload
             // failure always rules out reuse, streaming and handoff.
-            match (&reply.body, reply.response.status().as_u16(), &reply.error) {
-                (ReplyBody::Buffered, 400.., None) => {}
-                _ => {
-                    let error = reply.error.take();
-                    reply = Response::new(failure.status()).into();
-                    reply.error = error;
-                }
+            let deliberate = reply.buffered()
+                && reply.response.status().as_u16() >= 400
+                && reply.error.is_none();
+            // Such an answer cannot fail any more, so its filters are done
+            // with here.
+            let settled = if deliberate {
+                reply.settle().await
+            } else {
+                reply.error.take().map_or(Ok(()), Err)
+            };
+            if !deliberate || settled.is_err() {
+                reply = Response::new(failure.status()).into();
+                reply.error = settled.err();
             }
             reply.failure = Some(super::RequestFailure::Upload(failure.cause()));
             reply.response = reply.response.close();
