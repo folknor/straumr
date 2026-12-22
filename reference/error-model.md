@@ -60,7 +60,7 @@ on.
 | Whose failure a dial was | the dial, as a `DialError` |
 | What became of a change over SFTP | one entry in the client, from before the request goes out until the call that asked has returned |
 | Whose failure ended a connection of the server | the operation that failed (`FailureCause`) |
-| Whether an error is a signer's | `Connection::drive` in straumr-tls, around its two calls of the signer |
+| Whether an error is a signer's | `Connection::drive` in straumr-tls, around its two calls of the signer, and `TlsStream` where it cannot wait for one |
 | What a certificate verifier's answer means | `run_certificate_verifier` in straumr-tls |
 
 ## Streams

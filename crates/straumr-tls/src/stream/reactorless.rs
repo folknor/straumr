@@ -11,7 +11,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::task::{Poll, Waker};
-use std::io::{self, ErrorKind};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -157,16 +157,19 @@ fn run_timers() {
 
 /// Have the timer thread keep `pause` at `at`, or soon if that has passed.
 fn schedule(at: Instant, pause: Promise<()>) -> io::Result<()> {
-    static STARTED: std::sync::OnceLock<Result<(), ErrorKind>> = std::sync::OnceLock::new();
-    STARTED
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("straumr-tls-timer".into())
-                .spawn(run_timers)
-                .map(drop)
-                .map_err(|e| e.kind())
-        })
-        .map_err(io::Error::from)?;
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    {
+        // A thread that could not be started now may start for the next pause.
+        let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*started {
+            drop(
+                std::thread::Builder::new()
+                    .name("straumr-tls-timer".into())
+                    .spawn(run_timers)?,
+            );
+            *started = true;
+        }
+    }
     TIMERS
         .due
         .lock()

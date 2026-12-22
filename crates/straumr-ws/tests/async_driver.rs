@@ -860,17 +860,43 @@ fn test_async_a_panic_leaves_what_is_held_for_the_receiver() {
     }
 }
 
+struct Panics(AtomicUsize);
+
+impl Wake for Panics {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.fetch_add(1, Ordering::SeqCst);
+        panic_any("the waker");
+    }
+}
+
+/// The stream wakes both halves at once and will not do so again. The receive was given
+/// up, and its waker, the first to be called, is of no use to anybody.
+#[test]
+fn test_async_a_waker_that_panics_does_not_keep_the_other_half_asleep() {
+    let stream = Eager::default();
+    stream.set(|s| s.stuck_write = true);
+    let (mut recv, mut send) = Brittle::new(false).split(&stream, Connection::server());
+    let stale = Arc::new(Panics(AtomicUsize::new(0)));
+    let waits = Arc::new(Count(AtomicUsize::new(0)));
+    let (reader, writer) = (
+        Waker::from(Arc::clone(&stale)),
+        Waker::from(Arc::clone(&waits)),
+    );
+    let mut rx = Context::from_waker(&reader);
+    let mut tx = Context::from_waker(&writer);
+    assert!(pin!(recv.recv()).poll(&mut rx).is_pending());
+    assert!(pin!(send.send("x")).poll(&mut tx).is_pending());
+    let woken = stream.0.lock().unwrap().waker.take().unwrap();
+    let panic = catch_unwind(AssertUnwindSafe(|| woken.wake())).unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"the waker"));
+    assert_eq!(stale.0.load(Ordering::SeqCst), 1);
+    assert_eq!(waits.0.load(Ordering::SeqCst), 1);
+}
+
 /// The sleep goes when nobody needs it any more, which is after the poll had its
 /// result. The waker of the sender panics as well, and is not the one heard of.
 #[test]
 fn test_async_a_sleep_that_panics_as_it_goes_wakes_the_other_half() {
-    struct Panics(AtomicUsize);
-    impl Wake for Panics {
-        fn wake(self: Arc<Self>) {
-            let _ = self.0.fetch_add(1, Ordering::SeqCst);
-            panic_any("the waker");
-        }
-    }
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let conn = Connection::server()

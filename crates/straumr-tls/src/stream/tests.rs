@@ -1,12 +1,16 @@
 use super::*;
 use crate::{
+    signature_registry::SignatureScheme,
     tls::{
-        ClientConfig, ClientPolicy, Identity, ProtocolVersion, ServerConfig, ServerPolicy,
-        SigningKey,
+        AlertDescription, CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy,
+        EntropySource, HandshakeSigner, Identity, LocalSigner, PeerCertificates, ProtocolVersion,
+        RootCertStore, ServerConfig, ServerPolicy, SignOp, SignProgress, SignerFailure, SigningKey,
+        VerifierError,
     },
     x509::{Certificate, Time, Validity},
 };
-use alloc::collections::VecDeque;
+use alloc::{boxed::Box, collections::VecDeque, rc::Rc, sync::Arc};
+use core::cell::RefCell;
 use std::{string::ToString, vec};
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
@@ -44,9 +48,37 @@ struct Pipe {
     broken: bool,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     wakers: [Option<core::task::Waker>; 2],
+    /// The fatal alert that the peer got.
+    alert: Option<AlertDescription>,
 }
 
 impl Pipe {
+    fn new(peer: Connection) -> Self {
+        Self {
+            peer,
+            unflushed: Vec::new(),
+            inbox: Vec::new(),
+            room: usize::MAX,
+            full: ErrorKind::WouldBlock,
+            flushes: VecDeque::new(),
+            slow: None,
+            silence: ErrorKind::WouldBlock,
+            ended: false,
+            reads: 0,
+            piece: usize::MAX,
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            lost: Vec::new(),
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            closing: ErrorKind::NotConnected,
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            closes: 0,
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            broken: false,
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            wakers: [None, None],
+            alert: None,
+        }
+    }
     fn say(&mut self, data: &[u8]) {
         self.peer.send(data).unwrap();
         self.collect();
@@ -96,7 +128,12 @@ impl Write for Pipe {
             }
         }
         for part in core::mem::take(&mut self.unflushed).chunks(1 << 10) {
-            self.peer.feed(part).unwrap();
+            match self.peer.feed(part) {
+                Err(Error::AlertReceived(alert)) => self.alert = Some(alert),
+                fed => {
+                    fed.unwrap();
+                }
+            }
         }
         self.collect();
         Ok(())
@@ -122,34 +159,215 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
         .dangerously_accept_invalid_certificates()
         .build()
         .unwrap();
-    let pipe = Pipe {
-        peer: Connection::server(&server),
-        unflushed: Vec::new(),
-        inbox: Vec::new(),
-        room: usize::MAX,
-        full: ErrorKind::WouldBlock,
-        flushes: VecDeque::new(),
-        slow: None,
-        silence: ErrorKind::WouldBlock,
-        ended: false,
-        reads: 0,
-        piece: usize::MAX,
-        #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        lost: Vec::new(),
-        #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        closing: ErrorKind::NotConnected,
-        #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        closes: 0,
-        #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        broken: false,
-        #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        wakers: [None, None],
-    };
+    let pipe = Pipe::new(Connection::server(&server));
     let mut stream = TlsStream::new(pipe, Connection::client(&client).unwrap()).unwrap();
     // Takes in whatever follows the handshake.
     let error = stream.read(&mut [0]).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
     stream
+}
+
+/// How a signature is not made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// The device refuses, after it has made everybody wait.
+    Refuses,
+    /// It signs something else.
+    Wrong,
+    /// The caller has to sign and does not.
+    Manual,
+}
+
+struct Device {
+    key: LocalSigner,
+    fault: Fault,
+}
+struct Asked {
+    fault: Fault,
+    waited: bool,
+}
+impl HandshakeSigner for Device {
+    fn schemes(&self) -> Vec<SignatureScheme> {
+        self.key.schemes()
+    }
+    fn start_sign(
+        &self,
+        _: SignatureScheme,
+        _: &[u8],
+        _: &dyn EntropySource,
+    ) -> Result<Box<dyn SignOp>, Error> {
+        Ok(Box::new(Asked {
+            fault: self.fault,
+            waited: false,
+        }))
+    }
+}
+impl SignOp for Asked {
+    fn resume(&mut self) -> Result<SignProgress, Error> {
+        if !core::mem::replace(&mut self.waited, true) {
+            return Ok(SignProgress::Pending);
+        }
+        match self.fault {
+            Fault::Wrong => Ok(SignProgress::Done(vec![0x30, 0])),
+            _ => Err(SignerFailure::new("declined").into()),
+        }
+    }
+}
+
+struct Anyone {
+    blocks: bool,
+}
+impl CertificateVerifier for Anyone {
+    fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+        Ok(())
+    }
+    fn blocks(&self) -> bool {
+        self.blocks
+    }
+}
+
+/// An end that will be asked for a signature it does not get, before it has sent or read
+/// anything, and a transport to its peer. A `blocks` verifier takes the end's handshake off
+/// the executor.
+fn unsigned(fault: Fault, at_server: bool, blocks: bool) -> (Connection, Pipe) {
+    let valid = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2045, 1, 1, 0, 0, 0),
+    );
+    let (cert, key) = Certificate::loopback_server(&valid, &["localhost"]).unwrap();
+    let chain = vec![cert.to_der().to_vec()];
+    let good = Identity::new(chain.clone(), SigningKey::Ecdsa(key.clone())).unwrap();
+    let key = LocalSigner::new(SigningKey::Ecdsa(key));
+    let bad = if fault == Fault::Manual {
+        let schemes = key.schemes();
+        Identity::new(chain, SigningKey::External { schemes }).unwrap()
+    } else {
+        Identity::with_signer(chain, Arc::new(Device { key, fault })).unwrap()
+    };
+    let (own, other) = if at_server { (bad, good) } else { (good, bad) };
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert.to_der().to_vec()).unwrap();
+    let server = ServerConfig::builder(ServerPolicy::public().tls13_only(), own)
+        .client_auth(ClientAuth::new(roots.clone(), true))
+        .certificate_verifier(Arc::new(Anyone {
+            blocks: blocks && at_server,
+        }))
+        .build()
+        .unwrap();
+    let client = ClientConfig::builder(ClientPolicy::public().tls13_only())
+        .server_name("localhost")
+        .roots(roots)
+        .identity(other)
+        .certificate_verifier(Arc::new(Anyone {
+            blocks: blocks && !at_server,
+        }))
+        .build()
+        .unwrap();
+    let server = Connection::server(&server);
+    let client = Connection::client(&client).unwrap();
+    let (own, peer) = if at_server {
+        (server, client)
+    } else {
+        (client, server)
+    };
+    assert_eq!(own.verifier_blocks(), blocks);
+    let mut pipe = Pipe::new(peer);
+    pipe.collect();
+    pipe.room = ROOM;
+    (own, pipe)
+}
+const ROOM: usize = 1 << 20;
+
+/// A transport that is still there when the stream over it is gone.
+#[derive(Clone)]
+struct Lent(Rc<RefCell<Pipe>>);
+impl Read for Lent {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.0.borrow_mut().read(out)
+    }
+}
+impl Write for Lent {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.borrow_mut().flush()
+    }
+}
+
+type Handshake = fn(Lent, Connection) -> io::Result<TlsStream<Lent>>;
+
+/// The peer of a server hears that it was not its own doing. That of a client is not
+/// shown the certificate that would go out before that.
+fn ends_unsigned(handshake: Handshake, blocks: bool) {
+    for fault in [Fault::Refuses, Fault::Wrong, Fault::Manual] {
+        for at_server in [true, false] {
+            let (conn, mut pipe) = unsigned(fault, at_server, blocks);
+            let hello = conn.pending_output();
+            pipe.flushes = VecDeque::from([ErrorKind::Interrupted]);
+            let pipe = Lent(Rc::new(RefCell::new(pipe)));
+            let error = handshake(pipe.clone(), conn).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            match (fault, Error::of(&error).unwrap()) {
+                (Fault::Refuses, Error::SignerFailed(_))
+                | (Fault::Wrong, Error::OwnSignatureInvalid)
+                | (Fault::Manual, Error::ManualSignatureRequired) => {}
+                (_, other) => panic!("{fault:?}: {other:?}"),
+            }
+            let pipe = pipe.0.borrow();
+            if at_server && fault != Fault::Manual {
+                assert_eq!(pipe.alert, Some(AlertDescription::InternalError));
+            } else {
+                assert_eq!(pipe.alert, None);
+                assert_eq!(ROOM - pipe.room, hello, "{fault:?} at_server: {at_server}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blocking_handshake_that_is_not_signed_says_so() {
+    ends_unsigned(TlsStream::new, false);
+}
+
+/// The peer takes only a part, or is gone. That is not what went wrong.
+#[test]
+fn an_alert_that_does_not_arrive_changes_nothing() {
+    for full in [ErrorKind::WouldBlock, ErrorKind::BrokenPipe] {
+        let (conn, mut pipe) = unsigned(Fault::Refuses, true, false);
+        (pipe.room, pipe.full) = (10, full);
+        let error = TlsStream::new(pipe, conn).unwrap_err();
+        assert!(matches!(Error::of(&error), Some(Error::SignerFailed(_))));
+    }
+}
+
+/// The error of the wait would be taken for the transport's, and this one for a timeout.
+#[test]
+fn a_signer_that_nobody_can_wait_for_has_failed() {
+    use core::error::Error as _;
+    for at_server in [true, false] {
+        let (conn, pipe) = unsigned(Fault::Refuses, at_server, false);
+        let mut stream = TlsStream::start(pipe, conn);
+        loop {
+            match stream.conn.drive().unwrap() {
+                Step::WantRead => stream.receive().unwrap(),
+                Step::WantWrite => stream.push().unwrap(),
+                Step::WantSigner(_) => break,
+                Step::Complete => panic!("nobody has signed"),
+            }
+        }
+        let sent = stream.get_ref().room;
+        let error = stream.signer_lost(ErrorKind::WouldBlock.into());
+        let error = stream.unsigned(error);
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        let error = Error::of(&error).unwrap();
+        assert!(matches!(error, Error::SignerFailed(_)));
+        let cause = error.source().unwrap().downcast_ref::<io::Error>();
+        assert_eq!(cause.unwrap().kind(), ErrorKind::WouldBlock);
+        let told = at_server.then_some(AlertDescription::InternalError);
+        assert_eq!(stream.get_ref().alert, told);
+        assert_eq!(stream.get_ref().room == sent, !at_server);
+    }
 }
 
 fn kind<T: fmt::Debug>(result: io::Result<T>) -> ErrorKind {
@@ -547,7 +765,6 @@ fn an_end_that_was_told_does_not_wait_for_later_writes() {
 mod sides {
     use super::*;
     use crate::stream::asynchronous::Wire;
-    use alloc::sync::Arc;
     use core::{
         sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll, Waker},
@@ -594,6 +811,65 @@ mod sides {
             let kind = core::mem::replace(&mut io.closing, ErrorKind::NotConnected);
             Poll::Ready(Err(kind.into()))
         }
+    }
+
+    impl Wire<Lent> for Lone {
+        fn read(io: &mut Lent, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            <Self as Wire<Pipe>>::read(&mut io.0.borrow_mut(), cx, buf)
+        }
+        fn write(io: &mut Lent, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            <Self as Wire<Pipe>>::write(&mut io.0.borrow_mut(), cx, buf)
+        }
+        fn flush(io: &mut Lent, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            <Self as Wire<Pipe>>::flush(&mut io.0.borrow_mut(), cx)
+        }
+        fn close(io: &mut Lent, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            <Self as Wire<Pipe>>::close(&mut io.0.borrow_mut(), cx)
+        }
+    }
+
+    /// Whether the verifier keeps the handshake on the executor or not.
+    #[test]
+    fn an_asynchronous_handshake_that_is_not_signed_says_so() {
+        fn handshake(pipe: Lent, conn: Connection) -> io::Result<TlsStream<Lent>> {
+            let mut shaking = core::pin::pin!(TlsStream::handshake::<Lone>(pipe, conn));
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..10_000 {
+                if let Poll::Ready(result) = shaking.as_mut().poll(&mut cx) {
+                    return result;
+                }
+                // For the timer and the verifier, on threads of their own.
+                std::thread::sleep(core::time::Duration::from_millis(1));
+            }
+            panic!("it goes on");
+        }
+        for blocks in [false, true] {
+            ends_unsigned(handshake, blocks);
+        }
+    }
+
+    struct Panics;
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic_any("the waker");
+        }
+    }
+
+    /// The transport wakes both sides at once, and will not do so again.
+    #[test]
+    fn a_waker_that_panics_does_not_keep_the_other_side_asleep() {
+        let broken = Waker::from(Arc::new(Panics));
+        let mut broken = Context::from_waker(&broken);
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        room(&mut s, 0);
+        assert!(tasks.write(&mut s, b"x").is_ready());
+        // The transport remembers the writer last, who is called second.
+        assert!(s.poll_plain::<Lone>(&mut broken, <[u8]>::len).is_pending());
+        assert!(tasks.flush(&mut s).is_pending());
+        tasks.woken();
+        let panic = catch_unwind(AssertUnwindSafe(|| room(&mut s, 1))).unwrap_err();
+        assert_eq!(panic.downcast_ref(), Some(&"the waker"));
+        assert_eq!(tasks.woken(), (false, true));
     }
 
     #[derive(Default)]

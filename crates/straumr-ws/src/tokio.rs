@@ -209,9 +209,9 @@ impl Wakers {
             slots.fired = true;
             return;
         }
-        let woken = [slots.recv.take(), slots.send.take()];
+        let (recv, send) = (slots.recv.take(), slots.send.take());
         drop(slots);
-        woken.into_iter().flatten().for_each(Waker::wake);
+        run_both(|| wake(recv), || wake(send));
     }
 }
 
@@ -222,6 +222,24 @@ impl Wake for Wakers {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.fire();
+    }
+}
+
+fn wake(waker: Option<Waker>) {
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+/// Runs both, whatever the first does: the second is the other half's only wake,
+/// while the first can be that of a task that is long gone. The first panic goes on.
+fn run_both(first: impl FnOnce(), second: impl FnOnce()) {
+    match catch_unwind(AssertUnwindSafe(first)) {
+        Ok(()) => second(),
+        Err(panic) => {
+            contain(second);
+            resume_unwind(panic);
+        }
     }
 }
 
@@ -303,11 +321,7 @@ where
         drop(core);
         drop(slots);
         // Whatever else goes wrong, this panic is the one to tell.
-        contain(|| {
-            if let Some(other) = other {
-                other.wake();
-            }
-        });
+        contain(|| wake(other));
         contain(|| drop(own));
         contain(|| drop(replaced));
         contain(|| drop(timer));
@@ -336,16 +350,14 @@ where
     drop(core);
     drop(slots);
 
-    drop(replaced);
-    if let Some(own) = own {
-        // Ready needs no wake; the slot is only emptied.
-        if result.is_pending() {
-            own.wake();
-        }
-    }
-    if let Some(other) = other {
-        other.wake();
-    }
+    // Ready needs no wake; the slot is only emptied.
+    let (own, done) = if result.is_pending() {
+        (own, None)
+    } else {
+        (None, own)
+    };
+    let mine = || run_both(|| drop(done), || wake(own));
+    run_both(|| drop(replaced), || run_both(mine, || wake(other)));
     result
 }
 

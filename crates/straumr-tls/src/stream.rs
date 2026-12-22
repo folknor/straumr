@@ -57,7 +57,12 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// itself failed, writes still work after that.
 ///
 /// A constructor that fails leaves no stream to go on with. It gives the
-/// transport's own error as it was, a timeout included.
+/// transport's own error as it was, a timeout included. If a signer fails, cannot
+/// be waited for, or signs wrongly, that is an error of TLS. A server then tells
+/// the peer `internal_error`. A client only hangs up, since its certificate would
+/// go out in front of that. With a
+/// [`SigningKey::External`](crate::tls::SigningKey::External) nothing is sent
+/// either.
 ///
 /// If the transport panics in an asynchronous call, the panic goes on there and
 /// the stream has failed in both directions. What was decrypted before is still
@@ -282,6 +287,26 @@ impl<S> TlsStream<S> {
             Err(error) => Err(self.fail(ErrorKind::InvalidData, error)),
         }
     }
+    /// Nobody can wait for the signer, so there will be no signature. That is not
+    /// the transport's doing, whose errors a caller may take for a timeout.
+    fn signer_lost(&mut self, error: io::Error) -> Error {
+        let ended = self
+            .conn
+            .abort_with_alert(crate::tls::AlertDescription::InternalError);
+        drop(ended);
+        crate::tls::SignerFailure::new(error).into()
+    }
+    /// Whether what the engine has queued goes to the peer as the handshake ends
+    /// with `error` for want of a signature of ours.
+    ///
+    /// Not without a failure: the caller has not signed, and may not mean to. And
+    /// not at a client, whose certificate is in the queue in front of the alert: a
+    /// device that was asked can have refused just that, on behalf of its owner.
+    /// The peer's own signature tells the two ends apart here. A client has checked
+    /// it before it is asked for one, and a server gets it only after its own.
+    fn tells_unsigned(&self, error: &Error) -> bool {
+        *error != Error::ManualSignatureRequired && self.conn.peer_signature_scheme().is_none()
+    }
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -441,13 +466,38 @@ impl<S: Read + Write> TlsStream<S> {
     fn shake_hands(&mut self) -> io::Result<()> {
         let mut signer = SignerWait::default();
         loop {
-            match self.conn.drive().map_err(invalid)? {
-                Step::WantRead => self.receive()?,
-                Step::WantWrite => self.push()?,
-                Step::WantSigner(Some(r)) => r.wait()?,
-                Step::WantSigner(None) => std::thread::sleep(signer.pause()),
-                Step::Complete => return self.push(),
+            let step = match self.conn.drive() {
+                Ok(Step::WantSigner(Some(r))) => match r.wait() {
+                    Ok(()) => continue,
+                    Err(error) => Err(self.signer_lost(error)),
+                },
+                step => step,
+            };
+            match step {
+                Ok(Step::WantRead) => self.receive()?,
+                Ok(Step::WantWrite) => self.push()?,
+                Ok(Step::WantSigner(_)) => std::thread::sleep(signer.pause()),
+                Ok(Step::Complete) => return self.push(),
+                Err(error) => return Err(self.unsigned(error)),
             }
+        }
+    }
+    /// The handshake ends with `error` instead of a signature of ours.
+    fn unsigned(&mut self, error: Error) -> io::Error {
+        if self.tells_unsigned(&error) {
+            self.tell_peer();
+        }
+        invalid(error)
+    }
+    /// Sends what the engine queued about a failure, once. It goes behind any
+    /// unsent suffix, so the peer never sees a record cut short. The failure
+    /// stays what it was even if the peer has gone away.
+    fn tell_peer(&mut self) {
+        if self.wire.refill(&mut self.conn).is_err() || self.wire.drained() && !self.flush_owed {
+            return;
+        }
+        if self.io.write_all(self.wire.pending()).is_ok() {
+            while matches!(self.io.flush(), Err(e) if e.kind() == ErrorKind::Interrupted) {}
         }
     }
     /// Ask the peer for new keys and change our own. Taken like a write: a
@@ -504,21 +554,12 @@ impl<S: Read + Write> TlsStream<S> {
         };
         let n = self.heard(result)?;
         let usable = !self.output.is_set();
-        if let Err(error) = self.feed(&buf[..n]) {
-            // The engine may have queued a fatal alert. Preserve the
-            // original protocol error even if the peer has gone away.
-            // It goes behind any unsent suffix, so the peer never sees a
-            // record cut short.
-            if usable && self.wire.refill(&mut self.conn).is_ok() {
-                drop(
-                    self.io
-                        .write_all(self.wire.pending())
-                        .and_then(|()| self.io.flush()),
-                );
-            }
-            return Err(error);
+        let result = self.feed(&buf[..n]);
+        // The engine may have queued a fatal alert.
+        if result.is_err() && usable {
+            self.tell_peer();
         }
-        Ok(())
+        result
     }
     /// Shut down the write side. Reading remaining peer records is still
     /// possible, also if the goodbye cannot be delivered. After a

@@ -127,7 +127,20 @@ impl Wake for Both {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
-        self.0.iter().for_each(Waker::wake_by_ref);
+        let [first, second] = &self.0;
+        run_both(|| first.wake_by_ref(), || second.wake_by_ref());
+    }
+}
+
+/// Runs both, whatever the first does: the second is somebody else's only wake,
+/// while the first can be that of a task that is long gone. The first panic goes on.
+fn run_both(first: impl FnOnce(), second: impl FnOnce()) {
+    match catch_unwind(AssertUnwindSafe(first)) {
+        Ok(()) => second(),
+        Err(panic) => {
+            contain(second);
+            resume_unwind(panic);
+        }
     }
 }
 
@@ -171,7 +184,7 @@ impl SignerWaits {
 }
 
 impl<S> TlsStream<S> {
-    async fn handshake<W: Wire<S>>(io: S, conn: Connection) -> io::Result<Self> {
+    pub(super) async fn handshake<W: Wire<S>>(io: S, conn: Connection) -> io::Result<Self> {
         let mut stream = Self::start(io, conn);
         if stream.conn.verifier_blocks() {
             return stream.handshake_off_thread::<W>().await;
@@ -180,18 +193,44 @@ impl<S> TlsStream<S> {
         loop {
             match poll_fn(|cx| stream.poll_handshake::<W>(cx)).await {
                 Ok(Held::Done) => return Ok(stream),
-                Ok(Held::Signer(readiness)) => signer.wait(readiness).await?,
+                Ok(Held::Signer(readiness)) => {
+                    if let Err(error) = signer.wait(readiness).await {
+                        let error = stream.signer_lost(error);
+                        return Err(stream.unsigned_async::<W>(error).await);
+                    }
+                }
                 Err(error) => return Err(stream.never_opened(error)),
             }
         }
     }
 
+    /// The handshake ends with `error` instead of a signature of ours.
+    async fn unsigned_async<W: Wire<S>>(&mut self, error: Error) -> io::Error {
+        poll_fn(|cx| {
+            self.tell_unsigned::<W>(cx, &error);
+            Poll::Ready(())
+        })
+        .await;
+        invalid(error)
+    }
+    fn tell_unsigned<W: Wire<S>>(&mut self, cx: &mut Context<'_>, error: &Error) {
+        if self.tells_unsigned(error) {
+            self.send_last_alert::<W>(cx);
+        }
+    }
+
     fn poll_handshake<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Held>> {
         for _ in 0..crate::tls::limits::ASYNC_POLL_BUDGET {
-            let step = self.conn.drive().map_err(invalid)?;
-            if let Step::WantSigner(readiness) = step {
-                return Poll::Ready(Ok(Held::Signer(readiness)));
-            }
+            let step = match self.conn.drive() {
+                Ok(Step::WantSigner(readiness)) => {
+                    return Poll::Ready(Ok(Held::Signer(readiness)));
+                }
+                Ok(step) => step,
+                Err(error) => {
+                    self.tell_unsigned::<W>(cx, &error);
+                    return Poll::Ready(Err(invalid(error)));
+                }
+            };
             // On a small duplex transport both writes can be pending.
             // CCS and post-handshake tickets can cross other flights.
             match self.drain_wire::<W>(cx) {
@@ -245,11 +284,17 @@ impl<S> TlsStream<S> {
         let mut signer = SignerWaits::default();
         let worker = Worker::new()?;
         loop {
-            let step = self.conn.drive().map_err(invalid)?;
-            if let Step::WantSigner(readiness) = step {
-                signer.wait(readiness).await?;
-                continue;
-            }
+            let step = match self.conn.drive() {
+                Ok(Step::WantSigner(readiness)) => match signer.wait(readiness).await {
+                    Ok(()) => continue,
+                    Err(error) => Err(self.signer_lost(error)),
+                },
+                step => step,
+            };
+            let step = match step {
+                Ok(step) => step,
+                Err(error) => return Err(self.unsigned_async::<W>(error).await),
+            };
             let input = match poll_fn(|cx| self.poll_input::<W>(cx, &step)).await {
                 Ok(Next::Done) => return Ok(self),
                 Ok(Next::Again) => continue,
@@ -375,7 +420,7 @@ impl<S> TlsStream<S> {
         let other = self.waiting.waiters[side.other() as usize]
             .take_if(|waiter| changed || moved && waiter.output);
         let own = &mut self.waiting.waiters[side as usize];
-        match own {
+        let register = || match own {
             _ if result.is_ready() => *own = None,
             Some(waiter) if waiter.waker.will_wake(cx.waker()) => waiter.output = output,
             _ => {
@@ -384,10 +429,13 @@ impl<S> TlsStream<S> {
                     output,
                 });
             }
-        }
-        if let Some(other) = other {
-            other.waker.wake();
-        }
+        };
+        // That clones a waker, and drops the one before.
+        run_both(register, || {
+            if let Some(other) = other {
+                other.waker.wake();
+            }
+        });
         result
     }
 
@@ -406,14 +454,19 @@ impl<S> TlsStream<S> {
     // finish this write. Offer the queued alert to the transport once,
     // behind whatever part of an earlier record is still unsent.
     fn send_last_alert<W: Wire<S>>(&mut self, cx: &mut Context<'_>) {
+        let interrupted = |e: &io::Error| e.kind() == ErrorKind::Interrupted;
         drop(self.wire.refill(&mut self.conn));
+        if self.wire.drained() && !self.flush_owed {
+            return;
+        }
         while !self.wire.drained() {
             match W::write(&mut self.io, cx, self.wire.pending()) {
                 Poll::Ready(Ok(n)) if n > 0 => self.wire.advance(n),
+                Poll::Ready(Err(e)) if interrupted(&e) => {}
                 _ => return,
             }
         }
-        drop(W::flush(&mut self.io, cx));
+        while matches!(W::flush(&mut self.io, cx), Poll::Ready(Err(e)) if interrupted(&e)) {}
     }
 
     fn receive_async<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
