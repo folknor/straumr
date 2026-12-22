@@ -18,7 +18,7 @@
 use super::schedule::{HashAlg, Secret, traffic_key_iv};
 use super::suite::AeadAlg;
 use crate::cipher::{AeadError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
-use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
+use crate::ct::barrier::{mask_from_bit, opaque};
 use crate::tls::{ContentType, Error};
 use alloc::vec::Vec;
 
@@ -316,144 +316,146 @@ impl Drop for RecordCrypter {
     }
 }
 
-/// Scans `buf` front-to-back in constant time and returns
-/// `(value, index)` of the last non-zero byte - the true content type
-/// of a TLS 1.3 `TLSInnerPlaintext` and the position the buffer
-/// truncates to once the type and trailing zero padding are stripped.
+/// Finds the last non-zero byte of `buf` and returns it with its position:
+/// the true content type of a TLS 1.3 `TLSInnerPlaintext`, and the length of
+/// the content before it once the type and the zero padding are stripped.
 ///
-/// Constant-time properties (RFC 8446 §5.4 traffic-analysis note):
+/// Until the verdict that there is such a byte, the work and the addresses
+/// read depend on `buf.len()` alone, so the time does not tell how much of
+/// the record is padding. The result itself is released to the caller, but
+/// that does not make a search from the end acceptable, nor one that reads
+/// where a part of the answer points: both would show the padding here, also
+/// for a record the caller goes on to refuse unread.
 ///
-/// - Every byte of `buf` is visited exactly once, thirty-two at a time:
-///   a block of four little-endian words holds a nonzero byte iff the OR
-///   of the words is nonzero, and the last such block (its four words and
-///   its index) is kept under one opaque mask per block. Once, after the
-///   scan, the last word of that block holding a nonzero byte is found
-///   with a carry-free SWAR test, and the highest nonzero byte of that
-///   word (value and position) by three branch-free halvings
-///   ([`u64::conditional_select`] on constant shifts - no
-///   secret-dependent shift or index). The trailing `len % 32` bytes are
-///   then scanned one at a time.
-/// - Whether a block, word or byte holds the new candidate is applied
-///   with one mask per decision - `black_box`ed, then plain `&`/`^`
-///   across the block's words - or with
-///   [`ConditionallySelectable::conditional_select`]; both are data-flow
-///   only.
-/// - No early exit; the running candidate is updated on every iteration
-///   regardless of value.
+/// One rule applies to blocks of [`SCAN_BLOCK`] bytes, then to the words of
+/// the last block that is not zero, then to the halves of the last word that
+/// is not. In order, each unit replaces what is kept if it is not zero:
 ///
-/// The all-zero / empty-buffer case still produces a public error -
-/// such records are protocol violations (RFC 8446 §5.4: every inner
-/// plaintext carries at least the content-type byte). Surfacing the
-/// error is itself a public signal, so the early `if` here is fine.
+/// ```text
+/// mask = all ones if unit != 0, else zero
+/// kept = (kept & !mask) | unit
+/// ```
+///
+/// `unit` needs no mask of its own, because where the mask is zero so is the
+/// unit. What is kept is thus the last non-zero unit, or zero if all were
+/// zero, and at the end it is the byte itself.
+///
+/// # Errors
+/// [`Error::UnexpectedMessage`] if every byte is zero or there is none, the
+/// alert RFC 8446 §5.4 asks for. That there was no type is public.
 pub(crate) fn ct_find_last_nonzero(buf: &[u8]) -> Result<(u8, usize), Error> {
-    if buf.is_empty() {
-        return Err(Error::PeerMisbehaved);
+    /// The last non-zero word so far, and the position of its first byte.
+    struct Last {
+        word: u64,
+        at: u64,
     }
-    /// `Choice` of `x != 0`, branch-free: `x | -x` has its top bit set
-    /// exactly when `x` is nonzero.
-    #[inline(always)]
-    fn nonzero(x: u64) -> Choice {
-        Choice::from(((x | x.wrapping_neg()) >> 63) as u8)
-    }
-    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    const WORDS: usize = 4;
-    const BLOCK: usize = WORDS * 8;
-    let mut found_any = Choice::from(0);
-    // The last block holding a nonzero byte, and its index.
-    let mut last_b = [0u64; WORDS];
-    let mut last_bi: usize = 0;
-    let blocks = buf.chunks_exact(BLOCK);
-    let tail = blocks.remainder();
-    for (bi, chunk) in blocks.enumerate() {
-        let mut w = [0u64; WORDS];
-        let (words, _) = chunk.as_chunks::<8>();
-        for (word, bytes) in w.iter_mut().zip(words) {
-            *word = u64::from_le_bytes(*bytes);
+    impl Last {
+        #[inline(always)]
+        fn see(&mut self, word: u64, at: u64) {
+            let mask = nonzero_mask(word);
+            self.word = (self.word & !mask) | word;
+            self.at = (self.at & !mask) | (at & mask);
         }
-        // The block holds a nonzero byte iff the OR of its words is
-        // nonzero. One opaque all-ones/all-zeros mask per block then
-        // selects the four words and the index: a `conditional_select`
-        // per word would `black_box` a mask each.
-        let block_nz = nonzero(w[0] | w[1] | w[2] | w[3]);
-        let mask = core::hint::black_box((block_nz.unwrap_u8() as u64).wrapping_neg());
-        for (saved, word) in last_b.iter_mut().zip(w) {
-            *saved ^= mask & (word ^ *saved);
+    }
+
+    let (blocks, rest) = buf.as_chunks::<SCAN_BLOCK>();
+    let (words, tail) = rest.as_chunks::<8>();
+
+    let mut last = Last { word: 0, at: 0 };
+    if !blocks.is_empty() {
+        let (mut block, block_at) = ct_last_nonzero_block(blocks);
+        for (i, word) in (0u64..).zip(block.as_chunks::<8>().0) {
+            // `block_at` is a multiple of the block, a power of two.
+            last.see(u64::from_le_bytes(*word), block_at | (i * 8));
         }
-        // Truncating the mask keeps all-ones / all-zeros on 32-bit targets.
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "The low pointer-width bits preserve the all-ones or all-zeros mask"
-        )]
-        let index_mask = mask as usize;
-        last_bi ^= index_mask & (bi ^ last_bi);
-        found_any |= block_nz;
+        // It can hold all of a short message.
+        crate::Zeroize::zeroize(&mut block);
     }
-    // Within the saved block, the last word holding a nonzero byte, its
-    // flags and its index: the SWAR test and three selects run four times
-    // here instead of once per word of the buffer.
-    let (mut last_w, mut last_f, mut last_wi) = (0u64, 0u64, 0usize);
-    for (wi, &w) in last_b.iter().enumerate() {
-        // The top bit of each byte of `f` is set iff that byte of `w` is
-        // nonzero: `(b & 0x7f) + 0x7f` reaches 0x80 iff the low seven bits
-        // are nonzero, and never carries into the next byte.
-        let f = (((w & LOW7) + LOW7) | w) & HIGH;
-        let word_nz = nonzero(f);
-        last_w = u64::conditional_select(&w, &last_w, word_nz);
-        last_f = u64::conditional_select(&f, &last_f, word_nz);
-        last_wi = usize::conditional_select(&wi, &last_wi, word_nz);
+    let mut at = blocks.as_flattened().len() as u64;
+    for word in words {
+        last.see(u64::from_le_bytes(*word), at);
+        at += 8;
     }
-    // Narrow `last_w` to the half holding its highest flagged byte, three
-    // times; `v` keeps that byte's value in its low eight bits. When no
-    // block held a nonzero byte the result is unused (`found_any` is
-    // clear, or a tail byte replaces it below).
-    let (mut v, mut f, mut pos) = (last_w, last_f, 0usize);
-    for shift in [32u32, 16, 8] {
-        let low_mask = (1u64 << shift) - 1;
-        let up = nonzero(f >> shift);
-        v = u64::conditional_select(&(v >> shift), &(v & low_mask), up);
-        f = u64::conditional_select(&(f >> shift), &(f & low_mask), up);
-        pos += (shift as usize / 8) * usize::from(up.unwrap_u8());
+    let mut end = [0u8; 8];
+    end[..tail.len()].copy_from_slice(tail);
+    last.see(u64::from_le_bytes(end), at);
+
+    let Last { mut word, mut at } = last;
+    for bytes in [4u64, 2, 1] {
+        let upper = word >> (8 * bytes);
+        let mask = nonzero_mask(upper);
+        word = (word & !mask) | upper;
+        at |= bytes & mask;
     }
-    // The candidate (byte, index+1): `index+1` is the truncation index (one
-    // past the content-type byte position).
-    let mut cur_byte = v.to_le_bytes()[0];
-    let mut cur_end = last_bi * BLOCK + last_wi * 8 + pos + 1;
-    let base = buf.len() - tail.len();
-    for (i, &b) in tail.iter().enumerate() {
-        let nonzero = !b.ct_eq(&0u8);
-        cur_byte = u8::conditional_select(&b, &cur_byte, nonzero);
-        cur_end = usize::conditional_select(&(base + i + 1), &cur_end, nonzero);
-        found_any |= nonzero;
+
+    // Public from here: whether there was a type is answered with an alert,
+    // and the type and the length are what the caller asked for.
+    let byte = crate::ct::declassify_value(word.to_le_bytes()[0]);
+    if byte == 0 {
+        return Err(Error::UnexpectedMessage);
     }
-    // Declassified (a review marker; it compiles to nothing): an all-zero inner plaintext is a
-    // protocol violation answered with an alert, so whether one was found
-    // is public.
-    if !found_any.declassify() {
-        return Err(Error::PeerMisbehaved);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a position in a slice fits a usize"
+    )]
+    let at = crate::ct::declassify_value(at) as usize;
+    Ok((byte, at))
+}
+
+/// Bytes in a block of [`ct_find_last_nonzero`], a power of two: what eight
+/// SSE2 registers keep. Twice as much was slower, for full records and short.
+const SCAN_BLOCK: usize = 128;
+const _: () = assert!(SCAN_BLOCK >= 8 && SCAN_BLOCK.is_power_of_two());
+
+/// All ones if `x` is not zero, else zero.
+///
+/// The barrier stands on both sides of the test. Before it, to keep the
+/// compiler from stopping at the first part of `x` that settles the answer,
+/// and after it, to keep it from applying the mask with a branch.
+#[inline(always)]
+fn nonzero_mask(x: u64) -> u64 {
+    let x = opaque(x);
+    mask_from_bit((x | x.wrapping_neg()) >> 63)
+}
+
+/// The block step of [`ct_find_last_nonzero`]: the last block that is not
+/// zero, or a zero one, and the position of its first byte.
+///
+/// This reads nearly all of every full TLS 1.3 record received, so it counts
+/// beside a fast cipher: as a loop over words in general registers it took
+/// about 30% of the cycles of the AES-GCM record path on Zen 5, and more when
+/// it was inlined into a large caller and spilled what it keeps. Written over
+/// bytes, both loops were compiled to vector operations, where the same code
+/// over eight words stayed scalar. Look at the machine code before changing
+/// their shape. The function is not inlined, to keep its register allocation
+/// apart from its caller's.
+#[inline(never)]
+fn ct_last_nonzero_block(blocks: &[[u8; SCAN_BLOCK]]) -> ([u8; SCAN_BLOCK], u64) {
+    let mut kept = [0u8; SCAN_BLOCK];
+    let (mut at, mut kept_at) = (0u64, 0u64);
+    for block in blocks {
+        let any = block.iter().fold(0, |any, byte| any | byte);
+        let mask = nonzero_mask(u64::from(any));
+        let keep = (!mask).to_le_bytes()[0];
+        for (kept, byte) in kept.iter_mut().zip(block) {
+            *kept = (*kept & keep) | byte;
+        }
+        kept_at = (kept_at & !mask) | (at & mask);
+        at += SCAN_BLOCK as u64;
     }
-    // `cur_end` is the index immediately after the content-type byte;
-    // truncating to `cur_end - 1` drops the type byte and the padding.
-    // Declassified: the true content type and length are
-    // this function's outputs - the engine dispatches on the type and every
-    // later step (handshake parsing, delivery to the application) is shaped
-    // by the length. What must not leak is the time taken to *find* them,
-    // which the scan above keeps independent of the padding.
-    Ok((
-        crate::ct::declassify_value(cur_byte),
-        crate::ct::declassify_value(cur_end) - 1,
-    ))
+    (kept, kept_at)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
 
-    /// The original byte-at-a-time scan, kept as the oracle for the
-    /// block-at-a-time [`ct_find_last_nonzero`].
+    /// The scan a byte at a time, the oracle for the block-at-a-time
+    /// [`ct_find_last_nonzero`].
     fn ct_find_last_nonzero_bytewise(buf: &[u8]) -> Result<(u8, usize), Error> {
         if buf.is_empty() {
-            return Err(Error::PeerMisbehaved);
+            return Err(Error::UnexpectedMessage);
         }
         let mut found_any = Choice::from(0);
         let mut cur_byte: u8 = 0;
@@ -465,7 +467,7 @@ mod tests {
             found_any |= nonzero;
         }
         if !found_any.declassify() {
-            return Err(Error::PeerMisbehaved);
+            return Err(Error::UnexpectedMessage);
         }
         Ok((cur_byte, cur_end - 1))
     }
@@ -480,26 +482,84 @@ mod tests {
         }
     }
 
-    /// Edge values: every length up to two blocks and a word, the last
-    /// nonzero byte at every position, and byte values that probe the SWAR
-    /// flag (0x01, 0x7f, 0x80, 0xff) with zero and nonzero bytes around
-    /// them.
+    /// Every length up to 72, the last nonzero byte at every position, and an
+    /// earlier one at every position before it.
     #[test]
-    fn last_nonzero_matches_bytewise_on_edges() {
-        same_result(&[]);
+    fn last_nonzero_matches_bytewise_on_all_pairs() {
         for len in 1..=72usize {
-            same_result(&alloc::vec![0u8; len]);
             for pos in 0..len {
                 for v in [0x01u8, 0x7f, 0x80, 0xff, 0x17] {
                     let mut b = alloc::vec![0u8; len];
                     b[pos] = v;
                     same_result(&b);
-                    // Earlier nonzero bytes in the same and previous words.
                     for q in 0..pos {
-                        let mut c = b.clone();
-                        c[q] = 0x80;
-                        same_result(&c);
+                        b[q] = 0x80;
+                        same_result(&b);
+                        b[q] = 0;
                     }
+                }
+            }
+        }
+    }
+
+    /// Edge values: the lengths around none, one and two blocks, the last
+    /// nonzero byte at every position, and byte values with only the lowest
+    /// or the highest bit, with zero and nonzero bytes before them.
+    #[test]
+    fn last_nonzero_matches_bytewise_on_edges() {
+        const B: usize = SCAN_BLOCK;
+        for len in (0..=25).chain(B - 9..=B + 17).chain(2 * B - 1..=2 * B + 9) {
+            same_result(&alloc::vec![0u8; len]);
+            for pos in 0..len {
+                for v in [0x01u8, 0x80, 0x17] {
+                    let mut b = alloc::vec![0u8; len];
+                    b[pos] = v;
+                    same_result(&b);
+                    // An earlier nonzero byte in the same word, the word
+                    // before, the block before, and at the start.
+                    for back in [1, 8, B, pos] {
+                        if let Some(q) = pos.checked_sub(back)
+                            && back > 0
+                        {
+                            let mut c = b.clone();
+                            c[q] = 0xff;
+                            same_result(&c);
+                        }
+                    }
+                    // Every earlier byte.
+                    b[..pos].fill(0xff);
+                    same_result(&b);
+                }
+            }
+        }
+    }
+
+    /// Whole records: the type byte at the ends of the largest inner
+    /// plaintext, and around the edges of blocks and words inside it.
+    #[test]
+    fn last_nonzero_in_the_largest_records() {
+        const B: usize = SCAN_BLOCK;
+        for len in [16384usize, 16385] {
+            let mut buf = alloc::vec![0u8; len];
+            same_result(&buf);
+            for pos in [
+                0,
+                1,
+                B - 1,
+                B,
+                8191,
+                8192,
+                16383 - B,
+                16384 - B,
+                16376,
+                16383,
+                16384,
+            ] {
+                if pos < len {
+                    buf.fill(0);
+                    buf[..pos].fill(0xa5);
+                    buf[pos] = 23;
+                    same_result(&buf);
                 }
             }
         }
@@ -705,12 +765,8 @@ mod tests {
     //
     // We can't measure timing here; what we can pin is functional
     // correctness across the corner cases the constant-time helper
-    // must handle. The helper walks the buffer ONCE front-to-back,
-    // updating its running `(byte, idx)` candidate via
-    // `ConditionallySelectable` - so a regression that re-introduces
-    // a backward / short-circuit scan would break either (a) the
-    // mid-buffer-zero case (last non-zero, not first) or (b) the
-    // all-zero malformed-record case.
+    // must handle: a zero inside the content (last non-zero, not first)
+    // and the all-zero malformed record.
 
     #[test]
     fn ct_padding_strip_no_padding() {
@@ -733,22 +789,33 @@ mod tests {
 
     #[test]
     fn ct_padding_strip_all_zero_signals_error() {
-        // All-zero plaintext (no type byte) - protocol violation per
-        // RFC 8446 §5.4. The helper returns PeerMisbehaved.
-        let buf = alloc::vec![0u8; 32];
-        assert!(matches!(
-            super::ct_find_last_nonzero(&buf),
-            Err(Error::PeerMisbehaved)
-        ));
+        // All-zero plaintext (no type byte): RFC 8446 §5.4 names the alert.
+        let secret = Secret::new(&[0x77; 32]);
+        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
+        let aead = Aead::from_key(&key);
+        for len in [0usize, 1, 32, 64, 200] {
+            let mut inner = alloc::vec![0u8; len];
+            let [hi, lo] = u16::try_from(len + AEAD_TAG_LEN).unwrap().to_be_bytes();
+            let header = [23, 3, 3, hi, lo];
+            let tag = aead.encrypt(&iv, &header, &mut inner);
+            inner.extend_from_slice(&tag.0);
+            let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+            let refused = reader.decrypt(&header, &inner).unwrap_err();
+            assert_eq!(refused, Error::UnexpectedMessage, "{len}");
+            assert_eq!(
+                refused.alert(),
+                crate::tls::AlertDescription::UnexpectedMessage
+            );
+        }
     }
 
     #[test]
     fn ct_padding_strip_empty_signals_error() {
-        // Empty buffer: same protocol violation. Helper rejects early.
+        // Empty buffer: same protocol violation, same verdict.
         let buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         assert!(matches!(
             super::ct_find_last_nonzero(&buf),
-            Err(Error::PeerMisbehaved)
+            Err(Error::UnexpectedMessage)
         ));
     }
 
