@@ -1,7 +1,6 @@
 use super::*;
-use crate::tls::ConfigBuilder;
 
-/// `Config::cipher_suites` used to be inert on the server, which then
+/// The suites of a policy used to be inert on the server, which then
 /// took the first suite of ITS built-in order the client offered - so a
 /// client that cannot narrow its offer (Apple's Network.framework sends
 /// both AES-GCM suites for either) could never be steered to
@@ -25,14 +24,14 @@ fn tls13_server_honours_cipher_suites_preference() {
         ),
     ] {
         let server_cfg = tls13_server_builder()
-            .cipher_suites(server_list)
+            .policy(|p| p.cipher_suites(server_list))
             .build()
             .unwrap();
         let client_cfg = tls13_client_builder()
-            .cipher_suites(client_list)
+            .policy(|p| p.cipher_suites(client_list))
             .build()
             .unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let mut client = Connection::client(&client_cfg).unwrap();
         drive_pair(&mut client, &mut server);
         assert_eq!(
@@ -46,49 +45,65 @@ fn tls13_server_honours_cipher_suites_preference() {
     // No overlap between the server's accept-set and the client's offer:
     // the handshake is refused, not widened.
     let server_cfg = tls13_server_builder()
-        .cipher_suites(&[AES_256])
+        .policy(|p| p.cipher_suites(&[AES_256]))
         .build()
         .unwrap();
     let client_cfg = tls13_client_builder()
-        .cipher_suites(&[AES_128])
+        .policy(|p| p.cipher_suites(&[AES_128]))
         .build()
         .unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
     drop(client.drive());
     let ch = client.pop().unwrap();
-    assert!(matches!(server.feed(&ch), Err(Error::HandshakeFailure)));
+    assert_eq!(
+        server.feed(&ch),
+        Err(Error::NothingInCommon(Negotiated::CipherSuite))
+    );
 
     // A list naming nothing the engine implements fails at `build`.
     assert_eq!(
         tls13_server_builder()
-            .cipher_suites(&[SupportedCipherSuite::EcdheRsaAes128GcmSha256])
+            .policy(|p| p.cipher_suites(&[SupportedCipherSuite::EcdheRsaAes128GcmSha256]))
             .build()
             .err(),
         Some(ConfigError::NoUsableCipherSuites)
     );
 }
 
+/// What cannot be put into a hello fails before there is one. The most that is accepted can be
+/// sent with the longest name. What it leaves for a cookie is not looked at here.
 #[test]
-fn client_rejects_unencodable_alpn() {
-    for (min, max) in [
-        (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2),
-        (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3),
-        (ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3),
+fn a_hello_has_room_for_every_accepted_alpn_list() {
+    let name =
+        "a".repeat(63) + "." + &"b".repeat(63) + "." + &"c".repeat(63) + "." + &"d".repeat(61);
+    let most = usize::from(u16::MAX) - crate::tls::limits::MAX_HRR_COOKIE_LEN - 8 * 1024;
+    let mut full = alloc::vec![alloc::vec![b'a'; 255]; most / 256];
+    full.push(alloc::vec![b'a'; most % 256 - 1]);
+    for versions in [
+        &[ProtocolVersion::TLSv1_2][..],
+        &[ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3],
+        &[ProtocolVersion::TLSv1_3],
     ] {
-        for protocols in [
-            alloc::vec![alloc::vec![b'a'; 256]],
-            alloc::vec![alloc::vec![b'a'; 255]; 256],
-        ] {
-            let config = tls13_client_builder()
-                .versions(min, max)
+        let build = |protocols: Vec<Vec<u8>>| {
+            ClientConfig::builder(ClientPolicy::public().versions(versions))
+                .server_name(name.as_str())
+                .verify_certificates(false)
                 .alpn(protocols)
                 .build()
-                .unwrap();
-            assert!(matches!(
-                Connection::client(&config),
-                Err(Error::HandshakeFailure)
-            ));
+        };
+        let config = build(full.clone()).unwrap();
+        let hello = Connection::client(&config).unwrap().pop().unwrap();
+        assert!(hello.len() > most);
+        let mut over = full.clone();
+        over.last_mut().unwrap().push(b'a');
+        assert_eq!(build(over.clone()).err(), Some(ConfigError::Alpn));
+        // A server names one of them at a time.
+        tls13_server_builder().alpn(over).build().unwrap();
+        for protocols in [alloc::vec![alloc::vec![b'a'; 256]], alloc::vec![Vec::new()]] {
+            assert_eq!(build(protocols.clone()).err(), Some(ConfigError::Alpn));
+            let server = tls13_server_builder().alpn(protocols).build();
+            assert_eq!(server.err(), Some(ConfigError::Alpn));
         }
     }
 }
@@ -100,7 +115,7 @@ fn negotiated_parameters_of_a_fresh_handshake() {
     let client_cfg = tls13_client_cfg();
     let server_cfg = tls13_server_cfg();
     let mut client = Connection::client(&client_cfg).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     drive_pair(&mut client, &mut server);
     for c in [&client, &server] {
         assert_eq!(c.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
@@ -134,7 +149,7 @@ fn negotiated_parameters_of_a_fresh_handshake() {
 #[test]
 fn handshake_info_waits_for_the_end() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg());
     assert_eq!(client.handshake_info(), None);
     server.feed(&client.pop().unwrap()).unwrap();
     assert!(server.negotiated_group().is_some());
@@ -164,7 +179,8 @@ fn offered(record: &[u8]) -> (Vec<NamedGroup>, Option<Vec<NamedGroup>>) {
 #[test]
 fn default_hellos_have_exactly_these_groups_and_shares() {
     use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
-    let first = |config: &Config| offered(&Connection::client(config).unwrap().pop().unwrap());
+    let first =
+        |config: &ClientConfig| offered(&Connection::client(config).unwrap().pop().unwrap());
     let all = alloc::vec![X25519MlKem768, Secp384r1, X25519, Secp256r1];
     let shares = Some(alloc::vec![X25519MlKem768, Secp384r1]);
     assert_eq!(first(&tls13_client_cfg()), (all.clone(), shares.clone()));
@@ -186,7 +202,7 @@ fn default_peers_agree_on_the_best_group() {
         (tls12_client_cfg(), auto_server_cfg(), Secp384r1),
     ] {
         let mut client = Connection::client(&client).unwrap();
-        let mut server = Connection::server(&server).unwrap();
+        let mut server = Connection::server(&server);
         drive_pair(&mut client, &mut server);
         for side in [&client, &server] {
             let info = side.handshake_info().unwrap();
@@ -194,28 +210,30 @@ fn default_peers_agree_on_the_best_group() {
         }
     }
     let offering = |groups: &[NamedGroup]| {
-        let config = tls12_client_cfg().to_builder().key_exchange_groups(groups);
+        let config = tls12_client_cfg()
+            .to_builder()
+            .policy(|p| p.with_groups(groups));
         Connection::client(&config.build().unwrap()).unwrap()
     };
     // The server's order counts, not the client's.
     let mut client = offering(&[Secp256r1, X25519, Secp384r1]);
-    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls12_server_cfg());
     drive_pair(&mut client, &mut server);
     assert_eq!(client.negotiated_group(), Some(Secp384r1));
     let mut client = offering(&[Secp256r1]);
-    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls12_server_cfg());
     assert_eq!(
         drive_until_error(&mut client, &mut server),
-        Error::HandshakeFailure
+        Error::NothingInCommon(Negotiated::Group)
     );
 }
 
-/// `ConfigBuilder::key_exchange_groups` on the client is the offer, in its
-/// order, and decides the shares with it. An empty list fails closed.
+/// The groups of a policy are the offer, in their
+/// order, and decide the shares with it. An empty list fails closed.
 #[test]
 fn key_exchange_groups_restricts_the_client_offer() {
     use NamedGroup::{Secp256r1, Secp384r1, X25519};
-    let offering = |groups: &[NamedGroup]| tls13_client_builder().key_exchange_groups(groups);
+    let offering = |groups: &[NamedGroup]| tls13_client_builder().policy(|p| p.with_groups(groups));
     for (groups, shares) in [
         (&[X25519, Secp384r1][..], &[Secp384r1][..]),
         (&[X25519, Secp256r1], &[X25519]),
@@ -231,66 +249,7 @@ fn key_exchange_groups_restricts_the_client_offer() {
     );
 }
 
-/// `ConfigBuilder::key_shares` picks among the groups of the offer, and keeps
-/// their order. A changed offer keeps the choice only if it still fits.
-#[test]
-fn key_shares_are_chosen_from_the_offer() {
-    use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
-    let sharing = |shares: &[NamedGroup]| tls13_client_builder().key_shares(shares);
-    for (chosen, expected) in [
-        (&[X25519, X25519MlKem768][..], &[X25519MlKem768, X25519][..]),
-        (&[Secp256r1], &[Secp256r1]),
-        (&[], &[]),
-    ] {
-        let mut client = Connection::client(&sharing(chosen).build().unwrap()).unwrap();
-        let (_, shares) = offered(&client.pop().unwrap());
-        assert_eq!(shares.unwrap(), expected);
-    }
-    let narrowed = |builder: ConfigBuilder| builder.key_exchange_groups(&[Secp384r1, X25519]);
-    let refused = Some(ConfigError::KeyShareNotOffered);
-    assert_eq!(narrowed(sharing(&[Secp256r1])).build().err(), refused);
-    // Whether TLS 1.3 is on makes no difference to that.
-    let tls12 = ProtocolVersion::TLSv1_2;
-    let old = |builder: ConfigBuilder| narrowed(builder).versions(tls12, tls12).build();
-    assert_eq!(old(sharing(&[Secp256r1])).err(), refused);
-    old(sharing(&[X25519])).unwrap();
-    // The defaults were never written into the configuration.
-    let config = tls13_client_cfg();
-    drop(Connection::client(&config).unwrap());
-    let config = narrowed(config.to_builder()).build().unwrap();
-    let mut client = Connection::client(&config).unwrap();
-    let (_, shares) = offered(&client.pop().unwrap());
-    assert_eq!(shares.unwrap(), [Secp384r1]);
-}
-
-/// One configuration serves both roles, each with its own defaults, whichever is
-/// used first.
-#[test]
-fn a_shared_configuration_has_the_defaults_of_each_role() {
-    use NamedGroup::Secp256r1;
-    for client_first in [false, true] {
-        let both = auto_server_cfg()
-            .to_builder()
-            .server_name("tls.example")
-            .verify_certificates(false)
-            .build()
-            .unwrap();
-        if client_first {
-            drop(Connection::client(&both).unwrap());
-        }
-        let p256 = tls13_client_builder().key_exchange_groups(&[Secp256r1]);
-        let mut client = Connection::client(&p256.build().unwrap()).unwrap();
-        let mut server = Connection::server(&both).unwrap();
-        assert_eq!(
-            server.feed(&client.pop().unwrap()),
-            Err(Error::HandshakeFailure)
-        );
-        let (groups, _) = offered(&Connection::client(&both).unwrap().pop().unwrap());
-        assert!(groups.contains(&Secp256r1));
-    }
-}
-
-/// `ConfigBuilder::key_exchange_groups` on the server is its order of
+/// The groups of a server are its order of
 /// preference, which a retry follows too.
 #[test]
 fn server_key_exchange_groups_selects_and_retries() {
@@ -302,9 +261,9 @@ fn server_key_exchange_groups_selects_and_retries() {
         // Not by default, but it can be had.
         (&[Secp256r1], Secp256r1, true),
     ] {
-        let server_cfg = tls13_server_builder().key_exchange_groups(accepted);
+        let server_cfg = tls13_server_builder().policy(|p| p.with_groups(accepted));
         let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-        let mut server = Connection::server(&server_cfg.build().unwrap()).unwrap();
+        let mut server = Connection::server(&server_cfg.build().unwrap());
         drive_pair(&mut client, &mut server);
         for side in [&client, &server] {
             let info = side.handshake_info().unwrap();
@@ -321,12 +280,11 @@ fn server_key_exchange_groups_selects_and_retries() {
 #[test]
 fn cipher_suite_restriction_with_no_match_fails_closed() {
     let client_cfg = |max: ProtocolVersion, suites: &[SupportedCipherSuite]| {
-        Config::builder()
-            .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-            .versions(max, max)
+        ClientConfig::builder(ClientPolicy::public())
+            .policy(|p| p.between(max, max))
             .verify_certificates(false)
             .server_name("example.test")
-            .cipher_suites(suites)
+            .policy(|p| p.cipher_suites(suites))
             .build()
     };
 
@@ -355,22 +313,6 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
             Some(ConfigError::NoUsableCipherSuites),
             "{v:?}/{suites:?}: empty intersection must fail closed"
         );
-        // The same list written into a built configuration is refused
-        // by the constructor.
-        let usable: &[SupportedCipherSuite] = if v == ProtocolVersion::TLSv1_3 {
-            &[SupportedCipherSuite::Aes128GcmSha256]
-        } else {
-            &[SupportedCipherSuite::EcdheRsaAes128GcmSha256]
-        };
-        let mut edited = client_cfg(v, usable).unwrap();
-        edited.edit(|c| c.cipher_suites = Some(suites.to_vec()));
-        assert!(
-            matches!(
-                Connection::client(&edited),
-                Err(Error::Config(ConfigError::NoUsableCipherSuites))
-            ),
-            "{v:?}/{suites:?}"
-        );
     }
     let client_cfg = |max, suites| client_cfg(max, suites).unwrap();
 
@@ -395,14 +337,12 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
     assert!(Connection::client(&cfg).is_ok(), "partial match must work");
 
     // Unset (None) keeps meaning "offer the defaults".
-    let cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+    let cfg = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .verify_certificates(false)
         .server_name("example.test")
         .build()
         .unwrap();
-    assert!(cfg.cipher_suites.is_none());
     assert!(Connection::client(&cfg).is_ok());
 }
 
@@ -473,9 +413,7 @@ fn negotiated_cipher_suite_is_none_before_handshake() {
 
     // TLS 1.3 client (cipher selected from ServerHello - None
     // before any bytes flow in).
-    let cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .tls_only()
+    let cfg = ClientConfig::builder(ClientPolicy::public())
         .server_name("suite.example")
         .build()
         .unwrap();
@@ -484,59 +422,38 @@ fn negotiated_cipher_suite_is_none_before_handshake() {
     assert!(client.negotiated_cipher_suite_name().is_none());
 
     // TLS 1.3 server (cipher selected during ClientHello dispatch).
-    let cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .tls_only()
-        .identity(
+    let cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(
             alloc::vec![cert.to_der().to_vec()],
-            crate::tls::config::SigningKey::Ecdsa(key),
+            crate::tls::SigningKey::Ecdsa(key),
         )
-        .build()
-        .unwrap();
-    let server = Connection::server(&cfg).unwrap();
+        .unwrap(),
+    )
+    .build()
+    .unwrap();
+    let server = Connection::server(&cfg);
     assert!(server.negotiated_cipher_suite().is_none());
 }
 
+/// Everything is worked out when the configuration is built, and once.
 #[test]
-fn all_four_engines_share_configured_inputs_until_edited() {
+fn connections_share_what_their_configuration_worked_out() {
     use alloc::sync::Arc;
+    use translate::ServerEngine;
 
-    let mut cfg = auto_server_cfg()
-        .to_builder()
-        .server_name("tls.example")
-        .build()
-        .unwrap();
-    drop(Connection::client(&cfg).unwrap());
-    drop(Connection::server(&cfg).unwrap());
-    let common = translate::common(&cfg);
-    for inputs in [
-        &cfg.engines.client12.get().unwrap().as_ref().unwrap().common,
-        &cfg.engines.client13.get().unwrap().as_ref().unwrap().common,
-        &cfg.engines.server12.get().unwrap().as_ref().unwrap().common,
-        &cfg.engines.server13.get().unwrap().as_ref().unwrap().common,
-    ] {
-        assert!(Arc::ptr_eq(inputs, &common));
-    }
-    let original = cfg.clone();
-    cfg.edit(|c| c.server_name = None);
-    assert!(!Arc::ptr_eq(&translate::common(&cfg), &common));
-    assert!(Arc::ptr_eq(&translate::common(&original), &common));
-}
+    let client = auto_client_cfg();
+    let named = client.with_server_name(crate::tls::ReferenceName::parse("b.example").unwrap());
+    assert!(Arc::ptr_eq(&named.engines, &client.engines));
+    assert!(Arc::ptr_eq(&client.clone().engines, &client.engines));
+    let changed = client.to_builder().build().unwrap();
+    assert!(!Arc::ptr_eq(&changed.engines, &client.engines));
 
-#[test]
-fn selected_server_preserves_the_engine_config_error() {
-    for (cfg, expected) in [
-        (tls12_client_cfg(), ConfigError::MissingIdentity),
-        (tls13_client_cfg(), ConfigError::NoUsableGroups),
-    ] {
-        let mut server = select::ServerSelector::new(select::PendingServer {
-            tls12: Err(ConfigError::MissingIdentity.into()),
-            tls13: Err(ConfigError::NoUsableGroups.into()),
-            rng: config_rng(&cfg).unwrap(),
-        });
-        let mut client = Connection::client(&cfg).unwrap();
-        drop(client.drive());
-        let hello = client.pop().unwrap();
-        assert_eq!(server.feed(&hello), Err(Error::Config(expected)));
+    let server = auto_server_cfg();
+    let ServerEngine::Both { tls13, tls12 } = &server.engines.engine else {
+        panic!("one version")
+    };
+    for common in [&tls13.common, &tls12.common] {
+        assert!(Arc::ptr_eq(common, &server.engines.common));
     }
 }

@@ -1,10 +1,8 @@
-//! The key-exchange groups: which ones exist, which ones each role uses unless
-//! told otherwise, and what a [`Config`](super::Config) makes of them.
+//! The key-exchange groups: which ones exist, which ones each profile has, and which a
+//! client shares keys for.
 //!
-//! The engines get lists that are already resolved here, for their role and
-//! version. An empty list means nothing special to them.
+//! The engines get lists for their role and version. An empty list means nothing special to them.
 
-use super::ConfigError;
 use super::codec::NamedGroup as Wire;
 use alloc::vec::Vec;
 
@@ -29,9 +27,9 @@ pub enum NamedGroup {
 
 impl NamedGroup {
     /// Every group this crate implements, the ones we would rather use first.
-    /// Neither role uses all of them because they are listed here: the defaults
-    /// are described at
-    /// [`ConfigBuilder::key_exchange_groups`](super::ConfigBuilder::key_exchange_groups).
+    /// Neither role uses all of them because they are listed here: the profiles of
+    /// [`ClientPolicy`](super::ClientPolicy) and [`ServerPolicy`](super::ServerPolicy) say
+    /// which they have.
     pub const ALL: [Self; 4] = [
         Self::X25519MlKem768,
         Self::Secp384r1,
@@ -156,42 +154,20 @@ impl NamedGroup {
     }
 }
 
-/// The groups of a role: `configured` without repetitions, or its `default`.
-pub(crate) fn resolve(
-    configured: Option<&[NamedGroup]>,
-    default: &[NamedGroup],
-) -> Vec<NamedGroup> {
-    let mut groups = Vec::with_capacity(default.len());
-    for group in configured.unwrap_or(default) {
-        if !groups.contains(group) {
-            groups.push(*group);
-        }
-    }
-    groups
-}
-
 /// The groups that the first ClientHello of a client offering `offer` has key
-/// shares for, in the order of the offer (RFC 8446 section 4.2.8).
+/// shares for by default, in the order of the offer (RFC 8446 section 4.2.8). A policy can
+/// leave some of them out.
 ///
-/// Unless `configured` says otherwise these are the hybrid and P-384. A server
+/// These are the hybrid and P-384. A server
 /// may take any share it gets, so one for a standalone 256-bit curve would invite
 /// it to use that curve. Only an offer with neither of the two shares its first
-/// group. None at all is fine too: the server then has to ask.
-pub(crate) fn first_shares(
-    offer: &[NamedGroup],
-    configured: Option<&[NamedGroup]>,
-) -> Result<Vec<NamedGroup>, ConfigError> {
-    if let Some(chosen) = configured {
-        if chosen.iter().any(|group| !offer.contains(group)) {
-            return Err(ConfigError::KeyShareNotOffered);
-        }
-        return Ok(filtered(offer, |group| chosen.contains(&group)));
-    }
+/// group.
+pub(crate) fn first_shares(offer: &[NamedGroup]) -> Vec<NamedGroup> {
     let mut shares = filtered(offer, NamedGroup::shared_by_default);
     if shares.is_empty() {
         shares.extend(offer.first());
     }
-    Ok(shares)
+    shares
 }
 
 fn filtered(groups: &[NamedGroup], keep: impl Fn(NamedGroup) -> bool) -> Vec<NamedGroup> {
@@ -241,14 +217,14 @@ mod tests {
 
     #[test]
     fn each_role_has_its_own_defaults() {
-        let client = resolve(None, &NamedGroup::CLIENT);
+        let client = NamedGroup::CLIENT;
         assert_eq!(client, [X25519MlKem768, Secp384r1, X25519, Secp256r1]);
-        assert_eq!(first_shares(&client, None).unwrap(), client[..2]);
+        assert_eq!(first_shares(&client), client[..2]);
         assert_eq!(
             wire12(&client),
             [Wire::SECP384R1, Wire::X25519, Wire::SECP256R1]
         );
-        let server = resolve(None, &NamedGroup::SERVER);
+        let server = NamedGroup::SERVER;
         assert_eq!(server, [X25519MlKem768, Secp384r1, X25519]);
         assert_eq!(wire12(&server), [Wire::SECP384R1, Wire::X25519]);
     }
@@ -276,7 +252,7 @@ mod tests {
         let offers = offers();
         assert_eq!(offers.len(), 64);
         for offer in offers {
-            let shares = first_shares(&offer, None).unwrap();
+            let shares = first_shares(&offer);
             let expected: &[NamedGroup] = match (
                 offer.iter().position(|g| *g == X25519MlKem768),
                 offer.iter().position(|g| *g == Secp384r1),
@@ -289,42 +265,5 @@ mod tests {
             };
             assert_eq!(shares, expected, "{offer:?}");
         }
-    }
-
-    #[test]
-    fn chosen_shares_follow_the_order_of_the_offer() {
-        let mut seen = 0;
-        for offer in offers() {
-            for bits in 0..1_u32 << offer.len() {
-                let expected: Vec<_> = offer
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| bits >> i & 1 == 1)
-                    .map(|(_, g)| *g)
-                    .collect();
-                // In another order and twice, which says no more.
-                let mut chosen: Vec<_> = expected.iter().rev().copied().collect();
-                chosen.extend(expected.first());
-                assert_eq!(first_shares(&offer, Some(&chosen)).unwrap(), expected);
-                seen += 1;
-            }
-            for missing in NamedGroup::ALL {
-                if !offer.contains(&missing) {
-                    assert_eq!(
-                        first_shares(&offer, Some(&[offer[0], missing])),
-                        Err(ConfigError::KeyShareNotOffered)
-                    );
-                }
-            }
-        }
-        assert_eq!(seen, 632);
-    }
-
-    #[test]
-    fn a_repeated_group_counts_once() {
-        assert_eq!(
-            resolve(Some(&[X25519, Secp384r1, X25519]), &NamedGroup::CLIENT),
-            [X25519, Secp384r1]
-        );
     }
 }

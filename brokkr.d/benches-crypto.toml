@@ -89,7 +89,7 @@ rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
 params.mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.work = { choices = ["client-hello", "handshake"], default = "client-hello", help = "client-hello: only what a client does before it connects; handshake: both sides, to the end" }
-params.shares = { choices = ["hybrid", "hybrid-p384", "hybrid-x25519-p256", "p384", "x25519"], default = "hybrid-p384", help = "the groups the first ClientHello has key shares for; the offer is the same for all" }
+params.shares = { choices = ["hybrid", "hybrid-p384", "p384"], default = "hybrid-p384", help = "the groups the first ClientHello has key shares for; the offer is the same for all" }
 params.server = { choices = ["hybrid", "p384", "x25519"], default = "hybrid", help = "the one group the server accepts; without a share for it there is a retry" }
 params.count = { integer = "u64", min = 1, default = "50000", help = "ClientHellos or handshakes in the window" }
 params.identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity" }

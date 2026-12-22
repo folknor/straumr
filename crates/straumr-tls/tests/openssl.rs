@@ -8,7 +8,10 @@ use std::{
 };
 use straumr_tls::{
     TlsStream,
-    tls::{Config, Connection, ProtocolVersion::*},
+    tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, ServerConfig,
+        ServerPolicy,
+    },
 };
 
 struct Peer(Child);
@@ -66,7 +69,7 @@ enum Case {
 }
 
 fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case: Case) {
-    use straumr_tls::tls::{ClientAuth, Error, NamedGroup};
+    use straumr_tls::tls::{AlertDescription, ClientAuth, Error, NamedGroup, Negotiated};
     eprintln!("{suite} {group} {scheme} {case:?}");
     let (key, cert, pem, roots) = support::identity(kind);
     let scratch = straumr_test_support::Scratch::new("peer");
@@ -91,24 +94,69 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         openssl_groups.push(':');
         openssl_groups.push_str(curve.name());
     }
-    let cfg = |server: bool| {
-        let hybrid = !server
-            && (matches!(case, Case::Hybrid | Case::StrictHybrid)
-                || (!v13 && case == Case::Mutual && !scheme.is_empty()));
-        let suites = [code, 0x1301]
-            .map(|id| straumr_tls::tls::SupportedCipherSuite::from_codepoint(id).unwrap());
-        let builder = Config::builder()
-            .os_rng()
-            .versions(v, if hybrid { TLSv1_3 } else { v })
-            .cipher_suites(if hybrid { &suites } else { &suites[..1] })
-            .alpn(vec![b"http/1.1".to_vec()]);
-        if case == Case::StrictHybrid {
-            builder
+    let id = |code| straumr_tls::tls::SupportedCipherSuite::from_codepoint(code).unwrap();
+    // Our client, with the groups that the OpenSSL server has too.
+    let client = || {
+        let both = matches!(case, Case::Hybrid | Case::StrictHybrid)
+            || (!v13 && case == Case::Mutual && !scheme.is_empty());
+        let policy = if both {
+            ClientPolicy::public().cipher_suites(&[id(code), id(0x1301)])
         } else {
-            builder.require_extended_master_secret(case != Case::Legacy)
+            ClientPolicy::public()
+                .versions(&[v])
+                .cipher_suites(&[id(code)])
+        };
+        let policy = match case {
+            Case::Hybrid | Case::StrictHybrid => policy,
+            Case::Retry => policy
+                .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp384r1])
+                .first_shares(&[]),
+            _ => policy.key_exchange_groups(&groups),
+        };
+        let mut builder = ClientConfig::builder(policy)
+            .alpn(vec![b"http/1.1".to_vec()])
+            .roots(roots.clone())
+            .server_name("localhost");
+        // Left alone, it is strict by default.
+        if case != Case::StrictHybrid {
+            builder = builder.require_extended_master_secret(case != Case::Legacy);
         }
+        if case == Case::Mutual {
+            let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone());
+            builder = builder.identity(identity.unwrap());
+        }
+        builder.build().unwrap()
     };
+    // The groups say nothing of the certificate here. P-256 is none that a server has.
+    let server_policy = ServerPolicy::public()
+        .versions(&[v])
+        .cipher_suites(&[id(code)]);
+    let no_group = target == NamedGroup::Secp256r1;
+    let server_policy = if no_group {
+        server_policy
+    } else {
+        server_policy.key_exchange_groups(&[target])
+    };
+    let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
+    let mut ours = ServerConfig::builder(server_policy, identity)
+        .alpn(vec![b"http/1.1".to_vec()])
+        .require_extended_master_secret(case != Case::Legacy);
+    if case == Case::Mutual {
+        ours = ours.client_auth(ClientAuth::new(roots.clone(), true));
+    }
+    let ours = ours.build();
     for server in [false, true] {
+        if server && kind == "p521" {
+            assert_eq!(
+                ours.as_ref().err(),
+                Some(&straumr_tls::tls::ConfigError::IdentityNotPermitted)
+            );
+            continue;
+        }
+        // The curve of the certificate is among the client's groups, and then it is used.
+        if server && no_group && openssl_groups != group {
+            continue;
+        }
         // Against s_client we listen; s_server binds a port of its own.
         let listen = server.then(|| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -153,10 +201,12 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         .arg(suite)
         .args([
             "-groups",
-            if server && case == Case::Retry {
-                "X25519:secp384r1"
-            } else {
-                &openssl_groups
+            // Its own list as a server says nothing of its certificate, but it does of
+            // that of a client.
+            match (server, case) {
+                (true, Case::Retry) => "X25519:secp384r1",
+                (true, _) | (false, Case::Mutual) => &openssl_groups,
+                (false, _) => group,
             },
             "-alpn",
             "http/1.1",
@@ -197,52 +247,34 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             );
             std::thread::sleep(Duration::from_millis(10));
         };
-        let mut builder = cfg(server);
-        if !matches!(case, Case::Retry | Case::Hybrid | Case::StrictHybrid) {
-            builder = builder.key_exchange_groups(&groups);
-            if v13 && !server {
-                builder = builder.key_shares(&[target]);
-            }
-        }
-        if server || case == Case::Mutual {
-            builder = builder.identity(vec![cert.to_der().to_vec()], key.clone());
-        }
-        if case == Case::Retry {
-            builder = if server {
-                builder.key_exchange_groups(&[NamedGroup::Secp384r1])
-            } else {
-                builder
-                    .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp384r1])
-                    .key_shares(&[NamedGroup::X25519])
-            };
-        }
         let conn = if server {
-            if case == Case::Mutual {
-                builder = builder.client_auth(ClientAuth::new(roots.clone(), true));
-            }
-            Connection::server(&builder.build().unwrap())
+            Connection::server(ours.as_ref().unwrap())
         } else {
-            Connection::client(
-                &builder
-                    .roots(roots.clone())
-                    .server_name("localhost")
-                    .build()
-                    .unwrap(),
-            )
-        }
-        .unwrap();
+            Connection::client(&client()).unwrap()
+        };
         assert_eq!(conn.extended_master_secret(), None);
         let handshake = TlsStream::new(socket, conn);
-        // No handshake of a public server is signed with PKCS#1 and SHA-512 or with
-        // P-521. A server restricted to that must fail to find a shared scheme.
-        // The reverse direction tests signing for a peer requesting it.
-        if !server && (scheme == "rsa_pkcs1_sha512" || kind == "p521") {
-            use straumr_tls::tls::{AlertDescription, Error};
-            let err = handshake.expect_err("client offered a prohibited scheme");
-            assert!(matches!(
-                err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
-                Some(Error::AlertReceived(AlertDescription::HandshakeFailure))
-            ));
+        // No handshake is signed with PKCS#1 and SHA-512 or with P-521, whoever is the
+        // server, and ours has no P-256 for the key exchange.
+        let no_scheme = scheme == "rsa_pkcs1_sha512" || kind == "p521";
+        if no_scheme || (server && no_group) {
+            let error = handshake.expect_err("nothing in common");
+            let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
+            if server {
+                let what = if no_scheme {
+                    Negotiated::SignatureScheme
+                } else {
+                    Negotiated::Group
+                };
+                assert_eq!(cause, Some(&Error::NothingInCommon(what)));
+            } else {
+                let Some(Error::OfferRefused(refusal)) = cause else {
+                    panic!("{error:?}")
+                };
+                assert_eq!(refusal.alert(), AlertDescription::HandshakeFailure);
+                assert_eq!(refusal.offer().groups, groups);
+                assert_eq!(refusal.after_retry(), None);
+            }
             continue;
         }
         if matches!(case, Case::Strict | Case::StrictHybrid) {
@@ -336,7 +368,7 @@ macro_rules! suite {
             } else {
                 "p256"
             };
-            scenario($id, $name, "secp256r1", kind, "", Case::Mutual);
+            scenario($id, $name, "secp384r1", kind, "", Case::Mutual);
             if v13 {
                 scenario($id, $name, "secp384r1", kind, "", Case::Retry);
             }
@@ -527,9 +559,7 @@ fn openssl_staples_for_the_whole_chain() {
             .args(["-status_file", "leaf.ocsp", "-status_file", "middle.ocsp"]);
         let mut peer = Peer(cmd.spawn().unwrap());
         let socket = bound(TcpStream::connect(accept_addr(&mut peer)).unwrap());
-        let config = Config::builder()
-            .os_rng()
-            .versions(TLSv1_3, TLSv1_3)
+        let config = ClientConfig::builder(ClientPolicy::public().versions(&[TLSv1_3]))
             .roots(roots.clone())
             .server_name("localhost")
             .build()
@@ -678,17 +708,17 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
                 wait_for_early_data(&socket);
             }
 
-            let mut builder = Config::builder()
-                .os_rng()
-                .versions(TLSv1_3, TLSv1_3)
-                .identity(vec![cert.to_der().to_vec()], key.clone());
             // The peer shares X25519 and supports P-384 as well.
-            builder = builder.key_exchange_groups(&[if retry {
-                NamedGroup::Secp384r1
-            } else {
-                NamedGroup::X25519
-            }]);
-            let conn = Connection::server(&builder.build().unwrap()).unwrap();
+            let policy = ServerPolicy::public()
+                .tls13_only()
+                .key_exchange_groups(&[if retry {
+                    NamedGroup::Secp384r1
+                } else {
+                    NamedGroup::X25519
+                }]);
+            let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
+            let builder = ServerConfig::builder(policy, identity);
+            let conn = Connection::server(&builder.build().unwrap());
             let mut tls = TlsStream::new(socket, conn).unwrap();
             assert_eq!(tls.connection().hello_retry_request_used(), retry);
             let mut buf = [0; 5];
@@ -720,7 +750,6 @@ fn openssl_ed25519_identities_find_no_scheme() {
         .unwrap();
     assert!(made.status.success(), "{made:?}");
     for (version, flag) in [(TLSv1_2, "-tls1_2"), (TLSv1_3, "-tls1_3")] {
-        let config = || Config::builder().os_rng().versions(version, version);
         let peer = |args: &[&str]| {
             let mut cmd = straumr_test_support::require_peer("openssl");
             cmd.current_dir(dir)
@@ -737,21 +766,23 @@ fn openssl_ed25519_identities_find_no_scheme() {
 
         let mut server = peer(&["s_server", "-accept", "127.0.0.1:0", "-rev"]);
         let socket = bound(TcpStream::connect(accept_addr(&mut server)).unwrap());
-        let client = config().roots(roots.clone()).server_name("localhost");
+        let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
+            .roots(roots.clone())
+            .server_name("localhost");
         let client = Connection::client(&client.build().unwrap()).unwrap();
         assert_eq!(
-            cause(TlsStream::new(socket, client).expect_err("no common scheme")),
-            Error::AlertReceived(AlertDescription::HandshakeFailure)
+            cause(TlsStream::new(socket, client).expect_err("no common scheme")).peer_alert(),
+            Some(AlertDescription::HandshakeFailure)
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let _client = peer(&["s_client", "-connect", &address, "-CAfile", "trusted.pem"]);
         let socket = bound(listener.accept().unwrap().0);
-        let server = config()
-            .identity(vec![cert.to_der().to_vec()], key.clone())
+        let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
+        let server = ServerConfig::builder(ServerPolicy::public().versions(&[version]), identity)
             .client_auth(ClientAuth::new(roots.clone(), true));
-        let server = Connection::server(&server.build().unwrap()).unwrap();
+        let server = Connection::server(&server.build().unwrap());
         assert_eq!(
             cause(TlsStream::new(socket, server).expect_err("no certificate")),
             Error::CertificateRequired

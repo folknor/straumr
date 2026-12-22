@@ -121,9 +121,12 @@ Done when:
 - P-384 cost per connection is measured on Sandy Bridge. The client will now
   compute a P-384 share for every connection, even when the hybrid wins.
 
-**State: done, but for two things.** `straumr-http` does not expose the group yet,
-since another item owned it; the edits are known. The cost on Sandy Bridge needs that
-machine: see "Measurements to run alongside".
+**State: done, but for the cost on Sandy Bridge**, which needs that machine. On it:
+
+    brokkr bench --rounds 3 --versus shares tls-key-exchange --shares hybrid,hybrid-p384
+    brokkr bench --rounds 3 --versus server tls-key-exchange --work handshake --server hybrid,p384,x25519
+
+See "Measurements to run alongside".
 
 The defaults of both roles, and what a client shares, are in
 `straumr-tls/src/tls/groups.rs`. The engines get lists that are resolved there, so W4
@@ -380,12 +383,12 @@ Done when:
 - No setting outside the policy can change a cryptographic decision, apart from
   the Extended Master Secret switch.
 
-**State: under way**, a chain with its design in `notes/W4-design.md`. Commit `5c4249e` has the
-plan that all offers come from, behind the old API. `tls::ClientPolicy` has the PUBLIC and
-PRIVATE profiles of a client and can say what it offers. The policy of a server and the
-configurations that take the two are next. It differs from the text above in one thing: what cannot be said on
+**State: under way**, a chain with its design in `notes/W4-design.md`. The policies and the
+configurations of both roles are in, in every crate. The exact tests per profile are next. It
+differs from the text above in one thing: what cannot be said on
 the wire is not offered, and it is an error only if nothing is left. So a public client without
-256-bit authentication offers no ECDSA in TLS 1.2 as long as P-256 is among its groups.
+256-bit authentication offers no ECDSA in TLS 1.2 as long as P-256 is among its groups. The
+default offer of a client is that of W1, so the survey was not repeated.
 
 ### W5. Use PRIVATE on our own connections
 
@@ -467,9 +470,12 @@ This does not wait for W3 to W7.
   together, takes 0.41 ms with the hybrid, 1.03 ms with P-384 and 0.39 ms with X25519 after
   a retry. There is no precomputed table for the
   P-384 base point; the finding is in `notes/structural.md`. On the Xeon:
-  `brokkr bench --rounds 3 --versus shares tls-key-exchange --shares hybrid,hybrid-p384,hybrid-x25519-p256`,
-  and for whole handshakes
+  `brokkr bench --rounds 3 --versus shares tls-key-exchange --shares hybrid,hybrid-p384`,
+  whose difference is the P-384 share, and for whole handshakes
   `brokkr bench --rounds 3 --versus server tls-key-exchange --work handshake --server hybrid,p384,x25519`.
+  Both take `--commit` too. The shares that we sent before, `hybrid-x25519-p256`, cannot be
+  asked for since W4: a client cannot be told to send them.
+  Their figure is the 30 us above.
 - Of the peers with only TLS 1.2, Peppol and mail.ru accept our AEAD suites:
   `directory.peppol.eu` took ECDHE-ECDSA with AES-256-GCM, `imap.mail.ru` and
   `smtp.mail.ru` ECDHE-RSA with AES-128-GCM. Orchid and Loggly are open: the first is a

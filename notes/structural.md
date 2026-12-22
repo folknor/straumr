@@ -22,13 +22,55 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## TLS
 
+## STR-780 - A factory's manual external key fails in the handshake
+
+`TlsPolicy::custom` of straumr-http, and the stream drivers of straumr-tls, take a
+`ClientConfig` whose identity has a `SigningKey::External` without a `HandshakeSigner`. If the
+server asks for a certificate nobody is there to answer `signature_request`, and the handshake
+ends with `InappropriateState`, which says nothing of the setting. `TlsPolicy::client` could
+refuse it before the dial, as `Acceptor` does, and has to tell it from an identity with a
+signer, which the drivers do serve. From reading.
+
+## STR-781 - The ureq connector finds a bad configuration after the TCP connection
+
+`TlsConnector::connect` builds its configuration once ureq has connected, so a policy or a trust
+that cannot be used reaches the server's port first. `reference/error-model.md` wants a setting
+that is needed whatever the peer says to fail before the dial. `TlsConnector::agent` puts the
+connectors together and could have one of ours before TCP. Where the caller chains them, only a
+fallible constructor would help. From reading.
+
+## STR-782 - A server for both versions does not say that the client sent an alert
+
+If the first record from a client is an alert, `ClientHelloPeeker::decode` calls it an
+`UnexpectedMessage`. A server for one version reports the same record as `AlertReceived`, and
+`Error::peer_alert` then knows the code. `ServerSelector` in
+`straumr-tls/src/tls/connection/select.rs` could read a plaintext alert before it looks for a
+hello. From a review, not run.
+
+## STR-783 - The worker of an asynchronous handshake wakes under its lock
+
+`Worker::run` in `straumr-tls/src/stream/reactorless.rs` calls `waker.wake()` while it holds the
+lock of the slot that the task looks into. An executor that polls the task right inside `wake`
+locks up: the poll wants the same lock. `run_timers` in that file takes the waker out first and
+says why. Move: the same here. Older than servers whose verifier blocks, which use it now as
+well. From a review, not run.
+
+## STR-784 - A verifier that panics leaves an asynchronous handshake waiting for ever
+
+The job that `Worker::run` was given runs before anything is put into the slot. If it panics,
+as a blocking `CertificateVerifier` of the caller's can, the thread ends, the slot stays empty and
+nobody wakes the task. Move: the slot can hold a failure, which unwinding puts there. Whether the
+caller gets an error or the panic goes on is open. From a review, not run.
+
 ## STR-760 - The signature of an external signer goes out unchecked
 
 `provide_signature` of both TLS 1.3 engines in `straumr-tls/src/tls/conn` puts the bytes it is
 given into the `CertificateVerify`. A signer with another key than the leaf's, or one with a
 fault, is found out by the peer only, and a faulty RSA signature on the wire can give the
 key away. `HandshakeSigner::public_key_spki` is optional, so nothing else catches it. Move:
-verify it under the leaf key with `verify_signature` and fail locally. From a review, not run.
+verify it under the leaf key with `verify_signature` and fail locally. That also ends a panic: a
+signature of 65536 bytes or more runs into the assertion of `with_len_u16`, in release builds
+too. From a review, not run.
 
 ## STR-761 - Nobody looks at the algorithms of our own chain
 

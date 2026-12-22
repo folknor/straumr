@@ -6,9 +6,8 @@
 -- HelloRetryRequest because the client had no share for it.
 --
 -- The offered groups are the same throughout, so only the shares differ:
--- hybrid-p384 is what a client sends by default, hybrid alone is the same
--- without the P-384 share, and hybrid-x25519-p256 are the groups shared before
--- P-384 took their place.
+-- hybrid-p384 is what a client sends by default, and hybrid and p384 have one of
+-- the two. A client cannot be told to share X25519 or P-256 beside them.
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; kernel_NAME= lines name what was

@@ -271,6 +271,7 @@ impl SigningKey {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn negotiate(
         &self,
         version: ProtocolVersion,
@@ -987,13 +988,15 @@ mod tests {
             "CERTIFICATE",
         )
         .unwrap();
+        let identity =
+            crate::tls::Identity::new(alloc::vec![small_cert], SigningKey::Rsa(small.clone()));
+        // The policy is not what stands in the way.
+        let policy = SignaturePolicy::modern().with_min_rsa_bits(512);
+        let identity = identity.unwrap();
+        assert_eq!(identity.schemes(ProtocolVersion::TLSv1_3, &policy), []);
         assert_eq!(
-            crate::tls::Config::builder()
-                .min_version(ProtocolVersion::TLSv1_3)
-                .identity(alloc::vec![small_cert], SigningKey::Rsa(small.clone()))
-                .build()
-                .err(),
-            Some(crate::tls::ConfigError::NoSigningScheme)
+            identity.schemes(ProtocolVersion::TLSv1_2, &policy),
+            [SignatureScheme::RSA_PKCS1_SHA256]
         );
         let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"small-rsa", b"n", &[]);
         sign_rsa_tls12(&small, SignatureScheme::RSA_PKCS1_SHA256, b"x", &mut rng).unwrap();

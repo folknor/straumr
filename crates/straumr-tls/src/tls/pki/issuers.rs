@@ -22,7 +22,8 @@ use alloc::collections::BTreeSet;
 /// no other.
 ///
 /// Part of a [`CertificatePolicy`](super::CertificatePolicy) and of a
-/// [`Config`](crate::tls::Config), where it holds for the certificates of clients
+/// [`ClientPolicy`](crate::tls::ClientPolicy) and a
+/// [`ServerPolicy`](crate::tls::ServerPolicy), where it holds for the certificates of clients
 /// as well. It trusts nobody by itself. With certificate verification off there is
 /// no path, and it is not applied.
 #[derive(Clone, Debug, PartialEq, Eq)]

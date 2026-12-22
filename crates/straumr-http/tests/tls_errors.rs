@@ -10,30 +10,23 @@ use std::{
 use straumr_http::*;
 use straumr_tls::{
     tls::{
-        ClientAuth, Config as TlsConfig, Connection, Error as TlsError, ProtocolVersion,
-        RootCertStore, SigningKey,
+        ClientAuth, ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity,
+        ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, SigningKey,
     },
     x509::{Certificate, Time, Validity},
 };
 
-struct Identity {
-    chain: Vec<Vec<u8>>,
-    key: SigningKey,
-    roots: RootCertStore,
-}
-fn identity() -> Identity {
+/// An identity, and the trust in it.
+fn identity() -> (Identity, RootCertStore) {
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2044, 1, 1, 0, 0, 0),
     );
     let (cert, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+    let chain = vec![cert.to_der().to_vec()];
     let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
-    Identity {
-        chain: vec![cert.to_der().to_vec()],
-        key: SigningKey::Ecdsa(key),
-        roots,
-    }
+    roots.add_der(chain[0].clone()).unwrap();
+    (Identity::new(chain, SigningKey::Ecdsa(key)).unwrap(), roots)
 }
 fn serve(f: impl FnOnce(TcpStream) + Send + 'static) -> (SocketAddr, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -74,18 +67,16 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n",
     ] {
         for secure in [false, true] {
-            let id = identity();
-            let policy = TlsPolicy::with_roots(id.roots);
+            let (id, roots) = identity();
+            let policy = TlsPolicy::with_roots(roots);
             let (address, peer) = serve(move |mut socket| {
                 if !secure {
                     return answer(&mut socket, reply);
                 }
-                let server = TlsConfig::builder()
-                    .os_rng()
-                    .identity(id.chain, id.key)
+                let server = ServerConfig::builder(ServerPolicy::public(), id)
                     .build()
                     .unwrap();
-                let session = Connection::server(&server).unwrap();
+                let session = Connection::server(&server);
                 answer(&mut TlsStream::new(socket, session).unwrap(), reply);
             });
             let client = BlockingClient::new(config(Direct(policy), address));
@@ -111,11 +102,12 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
 fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
         for protocol in [Protocol::Http1, Protocol::Http2] {
-            let (server, client, other) = (identity(), identity(), identity());
-            let ours = TlsConfig::builder()
-                .roots(server.roots)
+            // Over TLS 1.2 a server of ours takes HTTP/1.1 from the offer for HTTP/2.
+            let ((server, trusted), (client, _), (_, other)) = (identity(), identity(), identity());
+            let ours = ClientConfig::builder(ClientPolicy::public())
+                .roots(trusted)
                 .server_name("localhost")
-                .identity(client.chain, client.key)
+                .identity(client)
                 .build()
                 .unwrap();
             let policy = TlsPolicy::custom(move |name, offer| {
@@ -126,17 +118,15 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
                     .map_err(io::Error::other)
             });
             let (address, peer) = serve(move |socket| {
-                let config = TlsConfig::builder()
-                    .os_rng()
-                    .versions(version, version)
-                    .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-                    .identity(server.chain, server.key)
-                    .client_auth(ClientAuth::new(other.roots, true))
-                    .build()
-                    .unwrap();
+                let config =
+                    ServerConfig::builder(ServerPolicy::public().versions(&[version]), server)
+                        .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+                        .client_auth(ClientAuth::new(other, true))
+                        .build()
+                        .unwrap();
                 // Closing the socket at once could discard the alert.
                 let mut open = socket.try_clone().unwrap();
-                let session = Connection::server(&config).unwrap();
+                let session = Connection::server(&config);
                 assert!(TlsStream::new(socket, session).is_err());
                 drop(io::copy(&mut open, &mut io::sink()));
             });

@@ -150,7 +150,10 @@ use straumr_tls::{
     TlsStream,
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
-    tls::{Config as TlsConfig, Connection, RootCertStore, SigningKey},
+    tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
+        ServerPolicy, SigningKey,
+    },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
 /// The caller's own TLS, over a socket that waits on the driver's behalf.
@@ -231,11 +234,12 @@ fn tls_callback() {
     .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
-    let cfg = TlsConfig::builder()
-        .os_rng()
-        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build()
-        .unwrap();
+    let cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
+    )
+    .build()
+    .unwrap();
     let (l, a) = socket();
     let task = thread::spawn(move || {
         let handshake = Deadline::after(Instant::now(), Duration::from_secs(5));
@@ -244,7 +248,7 @@ fn tls_callback() {
             read_end: handshake,
             write_end: handshake,
         };
-        let stream = Tls(TlsStream::new(socket, Connection::server(&cfg).unwrap()).unwrap());
+        let stream = Tls(TlsStream::new(socket, Connection::server(&cfg)).unwrap());
         serve_connection(
             stream,
             &app(),
@@ -254,8 +258,7 @@ fn tls_callback() {
         )
         .unwrap();
     });
-    let cfg = TlsConfig::builder()
-        .os_rng()
+    let cfg = ClientConfig::builder(ClientPolicy::public())
         .roots(roots)
         .server_name("localhost")
         .build()

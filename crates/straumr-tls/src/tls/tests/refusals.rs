@@ -6,8 +6,9 @@ use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
 use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
-    AlertDescription, CertificateError, CertificatePolicy, CertificateVerifier, ClientAuth, Config,
-    ConfigBuilder, Connection, Error, NamedGroup, PeerCertificates, ProtocolVersion, SigningKey,
+    AlertDescription, CertificateError, CertificatePolicy, CertificateVerifier, ClientAuth,
+    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error, Identity, NamedGroup,
+    PeerCertificates, ProtocolVersion, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,
     VerifierError,
 };
 use crate::x509::{AnyPublicKey, CertSigner, Certificate, DistinguishedName, Time, Validity};
@@ -19,18 +20,24 @@ const VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::TLSv1_2, ProtocolVersio
 type Verdict = Result<(), Error>;
 
 /// The verdict of the client and of the server.
-fn connect(client: ConfigBuilder, server: ConfigBuilder) -> (Verdict, Verdict) {
+fn connect(client: ClientConfigBuilder, server: ServerConfigBuilder) -> (Verdict, Verdict) {
     let client = client.build().unwrap();
     let server = server.build().unwrap();
     let out = run(
         &mut Connection::client(&client).unwrap(),
-        &mut Connection::server(&server).unwrap(),
+        &mut Connection::server(&server),
     );
     (out.client, out.server)
 }
 
 fn hears(code: u8) -> Verdict {
     Err(Error::AlertReceived(AlertDescription::from_u8(code)))
+}
+
+/// A server that shows `chain` whatever it is, and signs with `key`.
+fn impostor(v: ProtocolVersion, chain: Vec<Vec<u8>>, key: SigningKey) -> ServerConfigBuilder {
+    let policy = ServerPolicy::public().versions(&[v]);
+    ServerConfig::builder(policy, Identity::unchecked(chain, key))
 }
 
 /// Both ends of one kind of connection, where either can be the one that
@@ -52,20 +59,21 @@ impl Ends {
     }
 
     /// A server that asks for no certificate.
-    fn server(&self, v: ProtocolVersion) -> ConfigBuilder {
+    fn server(&self, v: ProtocolVersion) -> ServerConfigBuilder {
         server_builder(v, v, vec![self.server.0.clone()], self.server.1.clone())
     }
 
     /// A server that insists on one.
-    fn asking(&self, v: ProtocolVersion) -> ConfigBuilder {
+    fn asking(&self, v: ProtocolVersion) -> ServerConfigBuilder {
         self.server(v)
             .client_auth(ClientAuth::new(self.ca.roots(), true))
             .verification_time(now())
     }
 
     /// A client that has one, and takes any server.
-    fn identified(&self, v: ProtocolVersion) -> ConfigBuilder {
-        unverifying_client(v, v).identity(vec![self.client.0.clone()], self.client.1.clone())
+    fn identified(&self, v: ProtocolVersion) -> ClientConfigBuilder {
+        unverifying_client(v, v)
+            .identity(Identity::new(vec![self.client.0.clone()], self.client.1.clone()).unwrap())
     }
 }
 
@@ -77,11 +85,14 @@ fn a_peer_without_the_key_of_its_certificate_is_no_bad_certificate() {
     let stolen = SigningKey::Ecdsa(ecdsa_key(b"refusal-other"));
     for v in VERSIONS {
         let client = verifying_client(v, v, ends.ca.roots());
-        let server = server_builder(v, v, vec![ends.server.0.clone()], stolen.clone());
+        let server = impostor(v, vec![ends.server.0.clone()], stolen.clone());
         let expected = (Err(Error::DecryptError), hears(51));
         assert_eq!(connect(client, server), expected, "{v:?}");
 
-        let client = unverifying_client(v, v).identity(vec![ends.client.0.clone()], stolen.clone());
+        let client = unverifying_client(v, v).identity(Identity::unchecked(
+            vec![ends.client.0.clone()],
+            stolen.clone(),
+        ));
         let expected = (hears(51), Err(Error::DecryptError));
         assert_eq!(connect(client, ends.asking(v)), expected, "{v:?}");
     }
@@ -102,22 +113,28 @@ fn a_policy_means_the_same_in_both_versions() {
             let policy = SignaturePolicy::empty().permit(id);
             // No P-384 among the groups, or a TLS 1.2 server could have such a key.
             let client = verifying_client(v, v, roots_of(&ends.server.0))
-                .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
-                .signature_policy(policy.clone());
+                .policy(|p| p.with_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1]))
+                .policy(|p| p.with_signatures(policy.clone()));
             let fine = (Ok(()), Ok(()));
             assert_eq!(connect(client, ends.server(v)), fine, "{id} {v:?}");
-            assert_eq!(asking_under(&ends, policy, v), fine, "{id} {v:?}");
+            let server = ends.server(v);
+            assert_eq!(asking_under(&ends, v, policy, server), fine, "{id} {v:?}");
         }
     }
 }
 
-/// A server that has clients authenticate by `policy`, and a client with a P-256 key.
-fn asking_under(ends: &Ends, policy: SignaturePolicy, v: ProtocolVersion) -> (Verdict, Verdict) {
-    let server = ends
-        .server(v)
+/// `server`, which has clients authenticate by `policy` and does so itself, and a client with
+/// a P-256 key.
+fn asking_under(
+    ends: &Ends,
+    v: ProtocolVersion,
+    policy: SignaturePolicy,
+    server: ServerConfigBuilder,
+) -> (Verdict, Verdict) {
+    let server = server
         .client_auth(ClientAuth::new(roots_of(&ends.client.0), true))
         .verification_time(now())
-        .signature_policy(policy);
+        .policy(|p| p.with_signatures(policy));
     connect(ends.identified(v), server)
 }
 
@@ -128,14 +145,24 @@ fn asking_under(ends: &Ends, policy: SignaturePolicy, v: ProtocolVersion) -> (Ve
 fn a_signature_outside_the_policy_names_the_algorithm() {
     let ends = Ends::new();
     let v = ProtocolVersion::TLSv1_2;
-    let p384 = SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha256);
+    // The server has an RSA key, so that it can sign under both policies.
+    let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
+    let rsa = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
+    let leaf = self_signed(&CertSigner::Rsa(&rsa), &validity());
+    let server = || server_builder(v, v, vec![leaf.clone()], SigningKey::Rsa(rsa.clone()));
+    let p384 = SignaturePolicy::empty()
+        .permit(AlgorithmId::PssRsaeSha256)
+        .permit(AlgorithmId::EcdsaP384Sha256);
     let mixed = p384.clone().permit(AlgorithmId::EcdsaP256Sha384);
     let refused = Error::DisallowedSignature {
         scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
         algorithm: AlgorithmId::EcdsaP256Sha256,
     };
-    assert_eq!(asking_under(&ends, mixed, v), (hears(51), Err(refused)));
-    let (told, refused) = asking_under(&ends, p384, v);
+    assert_eq!(
+        asking_under(&ends, v, mixed, server()),
+        (hears(51), Err(refused))
+    );
+    let (told, refused) = asking_under(&ends, v, p384, server());
     assert_eq!(refused, Err(Fault::at(Reason::DisallowedKey, 0).into()));
     told.unwrap_err();
 }
@@ -154,17 +181,35 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
     let public = AnyPublicKey::Ecdsa(key.public_key());
     let leaf = ends.ca.certify(&public, "client.example", 9, &validity());
     let own = self_signed(&CertSigner::Ecdsa(&key), &validity());
-    for (chain, listed) in [(&leaf, false), (&own, true)] {
+    // An authority that says outside that it is signed with SHA-384, and inside that it is not.
+    let mut torn = ends.ca.certify(&public, "torn.example", 10, &validity());
+    let sha256 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    let outer = torn.windows(8).rposition(|w| w == sha256).unwrap();
+    torn[outer + 7] = 0x03;
+    // One whose algorithm is listed, and whose key cannot be read.
+    let mut blurred = own.clone();
+    let on_curve = crate::der::oid_tlv(crate::x509::oid::SECP384R1);
+    let curve = blurred
+        .windows(on_curve.len())
+        .position(|w| w == on_curve)
+        .unwrap();
+    blurred[curve + on_curve.len() - 1] ^= 0x40;
+    for (chain, listed) in [
+        (vec![leaf], false),
+        (vec![own.clone(), blurred], false),
+        (vec![own.clone(), torn], false),
+        (vec![own.clone()], true),
+    ] {
         for required in [false, true] {
             let v = ProtocolVersion::TLSv1_2;
             let client = unverifying_client(v, v)
-                .identity(vec![chain.clone()], SigningKey::Ecdsa(key.clone()));
-            let server = ends
-                .server(v)
-                .client_auth(ClientAuth::new(roots_of(chain), required))
+                .identity(Identity::new(chain.clone(), SigningKey::Ecdsa(key.clone())).unwrap());
+            // It signs under the same policy.
+            let server = server_builder(v, v, vec![own.clone()], SigningKey::Ecdsa(key.clone()))
+                .client_auth(ClientAuth::new(roots_of(&chain[0]), required))
                 .verification_time(now())
-                .signature_policy(sha384.clone());
-            let mut server = Connection::server(&server.build().unwrap()).unwrap();
+                .policy(|p| p.with_signatures(sha384.clone()));
+            let mut server = Connection::server(&server.build().unwrap());
             let out = run(
                 &mut Connection::client(&client.build().unwrap()).unwrap(),
                 &mut server,
@@ -182,11 +227,10 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
 }
 
 /// A list of signature schemes cannot be empty (RFC 8446 section 4.2.3). Where the
-/// policy leaves a version none, that version is off for whoever would have to send
-/// the list. A server that asks for no certificate has none to send.
+/// policy leaves a version none, that version is off.
 #[test]
 fn a_version_without_permitted_signatures_is_off() {
-    use crate::tls::{ConfigError, Versions};
+    use crate::tls::ConfigError;
     let ends = Ends::new();
     let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
     let none = || Err(ConfigError::NoUsableSignatureSchemes);
@@ -196,24 +240,14 @@ fn a_version_without_permitted_signatures_is_off() {
         (Some(AlgorithmId::PssShake128), v12, v13, none()),
         (Some(AlgorithmId::Pkcs1Sha1), v12, v13, none()),
         // TLS 1.3 has neither for handshakes.
-        (
-            Some(AlgorithmId::Pkcs1Sha256),
-            v12,
-            v13,
-            Ok(Versions::Tls12),
-        ),
-        (
-            Some(AlgorithmId::EcdsaP384Sha256),
-            v12,
-            v13,
-            Ok(Versions::Tls12),
-        ),
+        (Some(AlgorithmId::Pkcs1Sha256), v12, v13, Ok(vec![v12])),
+        (Some(AlgorithmId::EcdsaP384Sha256), v12, v13, Ok(vec![v12])),
         (Some(AlgorithmId::Pkcs1Sha256), v13, v13, none()),
         (
             Some(AlgorithmId::PssRsaeSha256),
             v12,
             v13,
-            Ok(Versions::Both),
+            Ok(vec![v13, v12]),
         ),
     ] {
         let mut policy = SignaturePolicy::empty();
@@ -221,41 +255,11 @@ fn a_version_without_permitted_signatures_is_off() {
             policy = policy.permit(id);
         }
         let client = verifying_client(lowest, highest, ends.ca.roots())
-            .key_exchange_groups(&[NamedGroup::Secp384r1])
-            .signature_policy(policy.clone())
-            .build()
-            .unwrap();
-        assert_eq!(
-            client.client_plan().map(|p| p.versions),
-            expected,
-            "{permitted:?}"
-        );
-        let made = Connection::client(&client).map(|_| ());
-        assert_eq!(made, expected.clone().map(|_| ()).map_err(Error::from));
-
-        let server = server_builder(
-            lowest,
-            highest,
-            vec![ends.server.0.clone()],
-            ends.server.1.clone(),
-        )
-        .signature_policy(policy);
-        let quiet = server.build().unwrap();
-        assert_eq!(
-            quiet.server_plan().map(|p| p.versions),
-            quiet.versions(),
-            "{permitted:?}"
-        );
-        let asking = quiet
-            .to_builder()
-            .client_auth(ClientAuth::new(ends.ca.roots(), false))
-            .build()
-            .unwrap();
-        assert_eq!(
-            asking.server_plan().map(|p| p.versions),
-            expected,
-            "{permitted:?}"
-        );
+            .policy(|p| p.with_groups(&[NamedGroup::Secp384r1]))
+            .policy(|p| p.with_signatures(policy.clone()))
+            .build();
+        let versions = client.map(|client| client.offer().versions.clone());
+        assert_eq!(versions, expected, "{permitted:?}");
     }
 }
 
@@ -284,7 +288,7 @@ fn a_record_size_limit_is_announced_as_its_version_has_it() {
             assert_eq!(limit(&sent.extensions), expected);
 
             let server = ends.server(v12).record_size_limit(set).build().unwrap();
-            let mut server = Connection::server(&server).unwrap();
+            let mut server = Connection::server(&server);
             if lowest == v12 {
                 server.feed(&hello).unwrap();
                 let flight = server.pop().unwrap();
@@ -372,9 +376,8 @@ fn a_verifier_that_cannot_check_is_told_from_one_that_refuses() {
             }
         };
         for v in VERSIONS {
-            let platform = Config::builder()
-                .os_rng()
-                .versions(v, v)
+            let platform = ClientConfig::builder(ClientPolicy::public())
+                .policy(|p| p.between(v, v))
                 .server_name(HOST)
                 .platform_verifier(verifier());
             for client in [
@@ -412,9 +415,8 @@ fn without_a_clock_no_certificate_is_blamed() {
     let borrows = || Delegate::new(CertificatePolicy::new(ends.ca.roots()));
     for v in VERSIONS {
         let client = || {
-            Config::builder()
-                .os_rng()
-                .versions(v, v)
+            ClientConfig::builder(ClientPolicy::public())
+                .policy(|p| p.between(v, v))
                 .server_name(HOST)
                 .clock(Arc::new(Stopped))
         };
@@ -502,9 +504,8 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
         for v in VERSIONS {
             for (identity, self_signed) in [(&own, true), (&renamed, false), (&ends.server, false)]
             {
-                let client = Config::builder()
-                    .os_rng()
-                    .versions(v, v)
+                let client = ClientConfig::builder(ClientPolicy::public())
+                    .policy(|p| p.between(v, v))
                     .server_name(HOST)
                     .platform_verifier(Arc::new(Answers(answer.clone())));
                 let server = server_builder(v, v, vec![identity.0.clone()], identity.1.clone());
@@ -570,7 +571,7 @@ fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
                 verifying_client(v, v, ends.ca.roots()),
                 unverifying_client(v, v),
             ] {
-                let server = server_builder(v, v, vec![der.clone()], ends.server.1.clone());
+                let server = impostor(v, vec![der.clone()], ends.server.1.clone());
                 let expected = (Err(refused(reason.clone())), hears(42));
                 assert_eq!(connect(client, server), expected, "{v:?}");
             }

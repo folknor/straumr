@@ -11,7 +11,10 @@ use std::{
 };
 use straumr_tls::{
     TlsConnector, TlsStream,
-    tls::{Config, Connection, Error as TlsError, NamedGroup, RootCertStore},
+    tls::{
+        Connection, Error as TlsError, Identity, NamedGroup, RootCertStore, ServerConfig,
+        ServerPolicy,
+    },
 };
 use ureq::{
     Agent, Error, SendBody, Timeout,
@@ -83,16 +86,12 @@ fn accept(listener: &TcpListener) -> TcpStream {
     socket
 }
 
-#[expect(
-    clippy::unwrap_in_result,
-    reason = "The fixture server configuration must succeed before testing the ureq transport"
-)]
-fn secure(socket: TcpStream, config: &Config) -> io::Result<TlsStream<TcpStream>> {
-    TlsStream::new(socket, Connection::server(config).unwrap())
+fn secure(socket: TcpStream, config: &ServerConfig) -> io::Result<TlsStream<TcpStream>> {
+    TlsStream::new(socket, Connection::server(config))
 }
 
 fn peer(
-    serve: impl FnOnce(&TcpListener, &Config) + Send + 'static,
+    serve: impl FnOnce(&TcpListener, &ServerConfig) + Send + 'static,
 ) -> (String, RootCertStore, Vec<u8>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -102,11 +101,12 @@ fn peer(
     );
     let (key, cert, _, roots) = support::identity("p384");
     let der = cert.to_der().to_vec();
-    let config = Config::builder()
-        .os_rng()
-        .identity(vec![der.clone()], key)
-        .build()
-        .unwrap();
+    let config = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![der.clone()], key).unwrap(),
+    )
+    .build()
+    .unwrap();
     let task = thread::spawn(move || serve(&listener, &config));
     (url, roots, der, task)
 }
@@ -131,7 +131,7 @@ fn header<'a>(head: &'a str, name: &str) -> &'a str {
         .trim()
 }
 
-fn ok_peer(listener: &TcpListener, config: &Config) {
+fn ok_peer(listener: &TcpListener, config: &ServerConfig) {
     let mut tls = secure(accept(listener), config).unwrap();
     assert!(head(&mut tls).starts_with("GET / HTTP/1.1\r\n"));
     tls.write_all(OK).unwrap();
@@ -171,11 +171,12 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
     let (cert, key) = Certificate::loopback_server(&validity, &["::1"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
-    let server = Config::builder()
-        .os_rng()
-        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build()
-        .unwrap();
+    let server = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
+    )
+    .build()
+    .unwrap();
     let task = thread::spawn(move || {
         let mut tls = secure(accept(&listener), &server).unwrap();
         assert_eq!(tls.connection().peer_server_name(), None);
@@ -589,7 +590,8 @@ fn ureq_projects_redirects_and_pooling() {
 #[test]
 fn ureq_reports_a_retry_on_another_port() {
     let (url, roots, _, task) = peer(|listener, cfg| {
-        let classic = cfg.to_builder().key_exchange_groups(&[NamedGroup::X25519]);
+        let policy = ServerPolicy::public().key_exchange_groups(&[NamedGroup::X25519]);
+        let classic = ServerConfig::builder(policy, cfg.identity().clone());
         ok_peer(listener, &classic.build().unwrap());
     });
     let (tls, seen) = observed(TlsConnector::with_roots(roots));
@@ -650,7 +652,7 @@ fn tls_error(error: &ureq::Error) -> Option<&TlsError> {
     }
 }
 
-fn reject_peer(listener: &TcpListener, cfg: &Config) {
+fn reject_peer(listener: &TcpListener, cfg: &ServerConfig) {
     let error = secure(accept(listener), cfg).expect_err("client must reject");
     assert!(
         matches!(

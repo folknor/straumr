@@ -135,6 +135,14 @@ enum Held {
     Signer(Option<Readiness>),
 }
 
+/// What the handshake on another thread goes on with.
+enum Next {
+    Done,
+    /// The output is out, and the engine may have more to say.
+    Again,
+    Input(Vec<u8>),
+}
+
 /// The waits a signer imposes on an asynchronous handshake: a pause when it
 /// gives nothing to wait on, its descriptor waited on a worker thread
 /// (started on first need) when it does.
@@ -204,6 +212,32 @@ impl<S> TlsStream<S> {
         Poll::Pending
     }
 
+    /// The transport's part of [`poll_handshake`](Self::poll_handshake), with the same
+    /// rule: what cannot leave yet does not keep us from reading. The peer can be waiting
+    /// for just that, all the more if its verifier blocks as well.
+    fn poll_input<W: Wire<S>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        step: &Step,
+    ) -> Poll<io::Result<Next>> {
+        match self.drain_wire::<W>(cx) {
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) if matches!(step, Step::Complete) => {
+                return Poll::Ready(Ok(Next::Done));
+            }
+            Poll::Ready(Ok(())) if !matches!(step, Step::WantRead) => {
+                return Poll::Ready(Ok(Next::Again));
+            }
+            Poll::Pending if self.conn.received_close_notify() => return Poll::Pending,
+            _ => (),
+        }
+        let mut storage = alloc::vec![0; DRIVER_READ_CHUNK];
+        let result = ready!(read_some::<S, W>(&mut self.io, cx, &mut storage));
+        let input = self.heard(result)?;
+        storage.truncate(input);
+        Poll::Ready(Ok(Next::Input(storage)))
+    }
+
     async fn handshake_off_thread<W: Wire<S>>(mut self) -> io::Result<Self> {
         let mut signer = SignerWaits::default();
         let worker = Worker::new()?;
@@ -213,22 +247,12 @@ impl<S> TlsStream<S> {
                 signer.wait(readiness).await?;
                 continue;
             }
-            if let Err(error) = poll_fn(|cx| self.drain_wire::<W>(cx)).await {
-                return Err(self.never_opened(error));
-            }
-            match step {
-                Step::Complete => return Ok(self),
-                Step::WantRead => {}
-                _ => continue,
-            }
-            let mut storage = alloc::vec![0; DRIVER_READ_CHUNK];
-            let result = poll_fn(|cx| read_some::<S, W>(&mut self.io, cx, &mut storage)).await;
-            let input = match self.heard(result) {
-                Ok(input) => input,
+            let input = match poll_fn(|cx| self.poll_input::<W>(cx, &step)).await {
+                Ok(Next::Done) => return Ok(self),
+                Ok(Next::Again) => continue,
+                Ok(Next::Input(input)) => input,
                 Err(error) => return Err(self.never_opened(error)),
             };
-            storage.truncate(input);
-            let input = storage;
             if input.is_empty() {
                 self.feed(&input)?;
                 continue;

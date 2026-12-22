@@ -8,7 +8,7 @@
 //!
 //! [`peek_client_hello`] reads those out of the first bytes off the wire
 //! without consuming them: the caller buffers the initial read, peeks, picks
-//! the right [`Config`](crate::tls::Config), and then feeds the *same* bytes to
+//! the right [`ServerConfig`](crate::tls::ServerConfig), and then feeds the *same* bytes to
 //! `Connection::server`.
 
 use alloc::string::String;
@@ -40,7 +40,7 @@ pub struct ClientHelloInfo {
 /// - `Ok(Some(info))` - the ClientHello is complete; `info` carries its SNI and
 ///   ALPN. `buf` is untouched, so the caller now feeds the same bytes to
 ///   [`Connection::server`](crate::tls::Connection::server) of the chosen
-///   [`Config`](crate::tls::Config).
+///   [`ServerConfig`](crate::tls::ServerConfig).
 /// - `Err(Error::NotTls)` - the first byte already rules out TLS.
 /// - `Err(_)` - the bytes are not a well-formed TLS client handshake (e.g. the
 ///   first record isn't a handshake record, or the first handshake message

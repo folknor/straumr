@@ -33,6 +33,8 @@ pub(super) struct Negotiated<'a> {
     pub(super) peer_certificates: Option<&'a crate::tls::CertChain>,
     pub(super) peer_signature_scheme: Option<SignatureScheme>,
     pub(super) hello_retry_request: bool,
+    /// What the server asked a TLS 1.3 client for with it.
+    pub(super) retry_request: Option<crate::tls::RetryRequest>,
     pub(super) peer_key_updates: u64,
     pub(super) sent_key_updates: u64,
     /// TLS 1.2 only, and only once the handshake completed.
@@ -150,6 +152,7 @@ impl SessionEngine for ClientConnection {
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
             hello_retry_request: self.hello_retry_request_seen(),
+            retry_request: self.retry_request(),
             peer_key_updates: self.peer_key_updates(),
             sent_key_updates: self.sent_key_updates(),
             extended_master_secret: None,
@@ -216,6 +219,7 @@ impl SessionEngine for ServerConnection<ConfigRng> {
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
             hello_retry_request: self.hello_retry_request_sent(),
+            retry_request: None,
             peer_key_updates: self.peer_key_updates(),
             sent_key_updates: self.sent_key_updates(),
             extended_master_secret: None,

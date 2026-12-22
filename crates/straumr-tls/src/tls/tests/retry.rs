@@ -1,27 +1,26 @@
 use super::*;
 
-/// `ConfigBuilder::key_shares` narrows the first ClientHello's
+/// `ClientPolicy::first_shares` narrows the first ClientHello's
 /// `key_share` list without narrowing `supported_groups`, so a server
 /// preferring another offered group gets it through a HelloRetryRequest.
 #[test]
-fn key_shares_limits_the_first_hello_and_hrr_recovers() {
+fn no_first_shares_cost_a_retry_and_nothing_else() {
     use crate::tls::NamedGroup;
     use crate::tls::codec::extension as ext;
     use crate::tls::codec::{ClientHello, ExtensionType};
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+    let client_cfg = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .server_name("tls.example")
         .verify_certificates(false)
-        .key_shares(&[NamedGroup::X25519])
+        .policy(|p| p.first_shares(&[]))
         .build()
         .unwrap();
     let server_cfg = tls13_server_builder()
-        .key_exchange_groups(&[NamedGroup::Secp256r1, NamedGroup::X25519])
+        .policy(|p| p.with_groups(&[NamedGroup::Secp256r1, NamedGroup::X25519]))
         .build()
         .unwrap();
     let mut client = Connection::client(&client_cfg).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
 
     drop(client.drive());
     let ch1 = client.pop().unwrap();
@@ -33,7 +32,7 @@ fn key_shares_limits_the_first_hello_and_hrr_recovers() {
     )
     .expect("key shares");
     let groups: Vec<_> = shares.iter().map(|(g, _)| *g).collect();
-    assert_eq!(groups, [NamedGroup::X25519.to_wire()]);
+    assert_eq!(groups, []);
     let supported =
         ext::find(&hello.extensions, ExtensionType::SUPPORTED_GROUPS).expect("supported_groups");
     assert!(

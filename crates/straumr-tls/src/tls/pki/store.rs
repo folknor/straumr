@@ -62,7 +62,7 @@ impl TrustAnchor {
 /// See [`RootCertStore::distrust_spki_sha256`].
 ///
 /// Cloning a store is cheap: the anchors are shared behind a reference
-/// count (every connection built from a [`crate::tls::Config`] takes its own
+/// count (every connection built from a [`crate::tls::ClientConfig`] takes its own
 /// copy of the store, and a full embedded root bundle is hundreds of parsed
 /// keys and names), and are copied only when a shared store is added to.
 ///

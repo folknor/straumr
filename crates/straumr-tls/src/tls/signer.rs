@@ -1,15 +1,15 @@
 //! Transparent pluggable private keys (`std` only).
 //!
 //! The sans-I/O engine already supports out-of-process signing via the
-//! [`SigningKey::External`](super::config::SigningKey::External) primitive plus
+//! [`SigningKey::External`](super::SigningKey::External) primitive plus
 //! [`Connection::signature_request`](super::Connection::signature_request) /
 //! [`provide_signature`](super::Connection::provide_signature). That primitive
 //! is `alloc`-only and fully `no_std`-compatible, but it makes the caller
 //! hand-broker each signature.
 //!
 //! This module layers a *transparent* API on top of it: the caller installs one
-//! [`HandshakeSigner`] trait object on the [`Config`](super::Config) via
-//! [`ConfigBuilder::private_key`](super::ConfigBuilder::private_key) and then
+//! [`HandshakeSigner`] trait object in an [`Identity`](super::Identity) via
+//! [`Identity::with_signer`](super::Identity::with_signer) and then
 //! drives the handshake with [`Connection::drive`](super::Connection::drive),
 //! never branching on what kind of key it is. An in-process RSA key, a local
 //! TPM, and a network HSM all look identical to the caller.
@@ -30,21 +30,21 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use super::config::SigningKey;
+use super::SigningKey;
 use super::error::Error;
 
 /// A TLS handshake-signer plugin for the local endpoint, usable whether the key
 /// lives in this process or behind a device (TPM/HSM/PKCS#11) driver crate.
 ///
-/// Install one on a [`Config`](super::Config) with
-/// [`ConfigBuilder::private_key`](super::ConfigBuilder::private_key). The engine
+/// It goes into an [`Identity`](super::Identity) with
+/// [`Identity::with_signer`](super::Identity::with_signer). The engine
 /// calls [`start_sign`](Self::start_sign) when the handshake reaches the
 /// identity signature (the TLS 1.3 `CertificateVerify`) and pumps the returned [`SignOp`] to completion.
 ///
 /// `&self` (not `&mut self`) so one key can be shared across connections behind
 /// an `Arc`; per-signature state lives in the [`SignOp`] returned by
 /// `start_sign`. In-process keys can be obtained from a
-/// [`SigningKey`](super::config::SigningKey) via
+/// [`SigningKey`](super::SigningKey) via
 /// [`LocalSigner`].
 pub trait HandshakeSigner: Send + Sync {
     /// The IANA `SignatureScheme` code points (RFC 8446 §4.2.3) this key can
@@ -68,8 +68,7 @@ pub trait HandshakeSigner: Send + Sync {
     /// The DER `SubjectPublicKeyInfo` of the public half of this key, when the
     /// signer can produce it.
     ///
-    /// Used by
-    /// [`ConfigBuilder::try_private_key`](super::ConfigBuilder::try_private_key)
+    /// Used by [`Identity::with_signer`](super::Identity::with_signer)
     /// to verify up front that the key belongs to the leaf certificate it is
     /// installed with, instead of letting the mismatch surface as an opaque
     /// signature failure on the peer. The default is `None` ("unknown"), which
@@ -305,7 +304,7 @@ pub struct LocalSigner {
 impl LocalSigner {
     /// Wrap an in-process [`SigningKey`]. Intended for the in-process variants
     /// (`Rsa`/`Ecdsa`); wrapping
-    /// [`SigningKey::External`](super::config::SigningKey::External) is a
+    /// [`SigningKey::External`](super::SigningKey::External) is a
     /// misuse and fails at sign time.
     pub fn new(key: SigningKey) -> Self {
         LocalSigner { key }

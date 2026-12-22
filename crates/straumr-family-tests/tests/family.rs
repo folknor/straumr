@@ -83,9 +83,8 @@ fn identity() -> (Acceptor, RootCertStore) {
     (Acceptor::new(identity).unwrap(), roots)
 }
 
-fn client_tls(roots: RootCertStore) -> tls::Config {
-    tls::Config::builder()
-        .os_rng()
+fn client_tls(roots: RootCertStore) -> tls::ClientConfig {
+    tls::ClientConfig::builder(tls::ClientPolicy::public())
         .roots(roots)
         .server_name("localhost")
         .build()

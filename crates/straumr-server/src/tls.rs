@@ -34,14 +34,14 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
     time::{Duration, Instant},
 };
-/// The TLS crate, for [`Config`](straumr_tls::tls::Config) and its types.
+/// The TLS crate, for [`ServerConfig`](straumr_tls::tls::ServerConfig) and its types.
 pub use straumr_tls;
 use straumr_tls::{
     der::{pem_decode, pem_encode},
     ec::BoxedEcdsaPrivateKey,
     rng::{CryptoRng, OsRng, RngCore},
     rsa::BoxedRsaPrivateKey,
-    tls::{self, Config, ConfigBuilder, Connection, HandshakeInfo, SigningKey},
+    tls::{self, Connection, HandshakeInfo, ServerConfig, ServerPolicy, SigningKey},
     x509::{AnyPrivateKey, Certificate, Pkcs8ReadOptions, Time, Validity},
 };
 
@@ -123,6 +123,13 @@ fn identity_input(
 #[derive(Clone)]
 pub struct Identity(tls::Identity);
 
+/// For [`ServerConfig::builder`] and [`Acceptor::with_config`].
+impl From<Identity> for tls::Identity {
+    fn from(identity: Identity) -> Self {
+        identity.0
+    }
+}
+
 impl Identity {
     /// Read every certificate in `chain` and one unencrypted private key in
     /// PKCS#8, SEC1 or PKCS#1 form. Fails if the key is not the leaf's.
@@ -177,11 +184,18 @@ impl Identity {
                 return Err(identity_input(IdentityField::PrivateKey, error));
             }
         };
-        let identity = tls::Identity::new(chain, key);
-        identity.check_key_matches_leaf().map_err(|error| {
+        let empty = chain.iter().position(Vec::is_empty);
+        let largest = (0..chain.len()).max_by_key(|&index| chain[index].len());
+        let identity = tls::Identity::new(chain, key).map_err(|error| {
             let field = match error {
                 tls::ConfigError::IdentityKeyMismatch => IdentityField::LeafAndKey,
-                // There is no leaf, or none that can be read.
+                tls::ConfigError::IdentityChainEmpty => {
+                    IdentityField::Certificate(empty.unwrap_or(0))
+                }
+                tls::ConfigError::IdentityChainTooLarge => {
+                    IdentityField::Certificate(largest.unwrap_or(0))
+                }
+                // The leaf cannot be read.
                 _ => IdentityField::Certificate(0),
             };
             identity_input(field, error)
@@ -189,7 +203,7 @@ impl Identity {
         Ok(Self(identity))
     }
 
-    /// Generate a P-256 key and a certificate for these DNS names and IP
+    /// Generate a P-384 key and a certificate for these DNS names and IP
     /// addresses. 127.0.0.1 is always included. It is valid from yesterday
     /// and for a year, so a process that lives longer has to renew it with
     /// [`Acceptor::set_identity`].
@@ -225,12 +239,7 @@ impl Identity {
 
     /// The chain as PEM, for a client to trust. Never contains the key.
     pub fn certificate_pem(&self) -> String {
-        let blocks = self
-            .0
-            .cert_chain
-            .as_ref()
-            .into_iter()
-            .flat_map(tls::CertChain::as_slice);
+        let blocks = self.0.chain().as_slice().iter();
         blocks.map(|der| pem_encode("CERTIFICATE", der)).collect()
     }
 }
@@ -282,41 +291,52 @@ impl Info {
 
 /// Starts TLS on accepted connections. Clones share one configuration.
 #[derive(Clone)]
-pub struct Acceptor(Arc<RwLock<Arc<Config>>>);
+pub struct Acceptor(Arc<RwLock<Arc<ServerConfig>>>);
 
 impl Acceptor {
-    /// TLS 1.2 and 1.3 with the default algorithms and no client certificates.
+    /// For clients of others: [`ServerPolicy::public`], and no client certificates.
+    ///
+    /// Fails if the policy does not let `identity` sign: one with a P-521 key, or RSA below
+    /// 2048 bits.
     pub fn new(identity: Identity) -> io::Result<Self> {
-        Self::with_config(&Config::default(), identity)
+        Self::under(ServerPolicy::public(), identity)
     }
 
-    /// Serve `identity` with other settings, such as `ClientAuth` or versions.
-    pub fn with_config(config: &Config, identity: Identity) -> io::Result<Self> {
-        let config = config.to_builder().identity(
-            identity
-                .0
-                .cert_chain
-                .map(tls::CertChain::into_vec)
-                .unwrap_or_default(),
-            identity.0.key,
-        );
+    /// For clients of our own alone: [`ServerPolicy::private`], so TLS 1.3 with
+    /// X25519MLKEM768. `identity` needs a P-384 key, which [`Identity::self_signed`] has.
+    /// The clients need
+    /// [`ClientPolicy::private`](straumr_tls::tls::ClientPolicy::private) or something close to it.
+    pub fn private(identity: Identity) -> io::Result<Self> {
+        Self::under(ServerPolicy::private(), identity)
+    }
+
+    fn under(policy: ServerPolicy, identity: Identity) -> io::Result<Self> {
+        let config = ServerConfig::builder(policy, identity.0);
+        Self::with_config(&config.build().map_err(invalid)?)
+    }
+
+    /// Serve with a policy and settings of your own, such as `ClientAuth`. The identity is
+    /// that of `config`. `config` may name no ALPN protocol but `http/1.1`, and no signer
+    /// outside of this process.
+    pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
         Ok(Self(Arc::new(RwLock::new(prepare(config)?))))
     }
 
     /// Swap the certificate. Handshakes that start later use it. Connections
     /// and handshakes under way keep the old one. Whatever was stapled to the
-    /// old certificate goes with it. On error nothing changes.
+    /// old certificate goes with it. The policy stays, and one that does not let the new
+    /// identity sign is an error. On error nothing changes.
     pub fn set_identity(&self, identity: Identity) -> io::Result<()> {
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let config = slot.to_builder().replace_identity(identity.0);
-        *slot = prepare(config)?;
+        let config = slot.to_builder().identity(identity.0).build();
+        *slot = prepare(&config.map_err(invalid)?)?;
         Ok(())
     }
 
-    pub(crate) fn connection(&self) -> io::Result<Connection> {
+    pub(crate) fn connection(&self) -> Connection {
         // Building the connection must not hold up a swap.
         let config = Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner));
-        Connection::server(&config).map_err(io::Error::other)
+        Connection::server(&config)
     }
 
     /// Perform the handshake on a socket within `budget`. The stream makes it
@@ -337,7 +357,7 @@ impl Acceptor {
     ) -> io::Result<Stream> {
         let end = crate::time::Deadline::after(clock(), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
-        Stream::accept(self.connection()?, Arc::new(socket), None, end, clock)
+        Stream::accept(self.connection(), Arc::new(socket), None, end, clock)
     }
 
     /// Perform the handshake on any Tokio stream. Put a timeout around it.
@@ -346,25 +366,19 @@ impl Acceptor {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let stream = straumr_tls::TlsStream::new_async(io, self.connection()?).await?;
+        let stream = straumr_tls::TlsStream::new_async(io, self.connection()).await?;
         let info = Info::new(stream.connection())?;
         Ok((stream, info))
     }
 }
 
-fn prepare(builder: ConfigBuilder) -> io::Result<Arc<Config>> {
-    // Every builder here starts from a built `Config`, which has an
-    // entropy source: `build` refuses one without.
-    let config = builder.build().map_err(invalid)?;
+fn prepare(config: &ServerConfig) -> io::Result<Arc<ServerConfig>> {
     // Waiting for an external signer has no deadline and no async driver.
-    if config.has_handshake_signer() {
+    if config.identity().is_external() {
         return Err(invalid("external signers are not supported"));
     }
-    let builder = config
-        .to_builder()
-        .alpn(crate::exchange::listener_alpn(config.alpn_protocols())?);
-    let config = builder.build().map_err(invalid)?;
-    Connection::server(&config).map_err(invalid)?;
+    let alpn = crate::exchange::listener_alpn(config.alpn_protocols())?;
+    let config = config.to_builder().alpn(alpn).build().map_err(invalid)?;
     Ok(Arc::new(config))
 }
 
@@ -372,13 +386,78 @@ fn prepare(builder: ConfigBuilder) -> io::Result<Arc<Config>> {
 mod tests {
     use super::*;
 
+    fn config_error(error: &io::Error) -> Option<&tls::ConfigError> {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        error.get_ref()?.downcast_ref()
+    }
+
+    /// One with a P-256 key, which the public profile takes and the private one does not.
+    fn p256() -> Identity {
+        use straumr_tls::ec::CurveId;
+        use straumr_tls::x509::{CertSigner, DistinguishedName};
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2044, 1, 1, 0, 0, 0),
+        );
+        let name = DistinguishedName::common_name("localhost");
+        let signer = CertSigner::Ecdsa(&key);
+        let cert =
+            Certificate::self_signed_general(&signer, &name, &validity, 1, false, &["localhost"])
+                .unwrap();
+        Identity::checked(vec![cert.to_der().to_vec()], AnyPrivateKey::Ecdsa(key)).unwrap()
+    }
+
     #[test]
     fn a_refused_identity_leaves_the_old_one() {
-        let identity = Identity::self_signed(&["localhost"]).unwrap();
-        let acceptor = Acceptor::new(identity.clone()).unwrap();
+        let generated = || Identity::self_signed(&["localhost"]).unwrap();
+        let acceptor = Acceptor::private(generated()).unwrap();
         let before = Arc::clone(&acceptor.0.read().unwrap());
-        let bare = Identity(tls::Identity::new(Vec::new(), identity.0.key));
-        acceptor.set_identity(bare).unwrap_err();
+        let refused = Some(&tls::ConfigError::IdentityNotPermitted);
+        let error = acceptor.set_identity(p256()).unwrap_err();
+        assert_eq!(config_error(&error), refused);
         assert!(Arc::ptr_eq(&before, &acceptor.0.read().unwrap()));
+        acceptor.set_identity(generated()).unwrap();
+        // The policy is still the private one.
+        let error = acceptor.set_identity(p256()).unwrap_err();
+        assert_eq!(config_error(&error), refused);
+        assert_eq!(
+            config_error(&Acceptor::private(p256()).err().unwrap()),
+            refused
+        );
+        Acceptor::new(p256()).unwrap();
+    }
+
+    /// Whoever would have to be asked for the signature, no listener can wait for it.
+    #[test]
+    fn an_external_key_is_refused() {
+        let identity = tls::Identity::from(Identity::self_signed(&["localhost"]).unwrap());
+        let chain = identity.chain().as_slice().to_vec();
+        struct Device;
+        impl tls::HandshakeSigner for Device {
+            fn schemes(&self) -> Vec<straumr_tls::signature_registry::SignatureScheme> {
+                vec![straumr_tls::signature_registry::SignatureScheme::ECDSA_SECP384R1_SHA384]
+            }
+            fn start_sign(
+                &self,
+                _: straumr_tls::signature_registry::SignatureScheme,
+                _: &[u8],
+                _: &dyn tls::EntropySource,
+            ) -> Result<Box<dyn tls::SignOp>, tls::Error> {
+                Err(tls::Error::InappropriateState)
+            }
+        }
+        let schemes = tls::HandshakeSigner::schemes(&Device);
+        for identity in [
+            tls::Identity::new(chain.clone(), SigningKey::External { schemes }),
+            tls::Identity::with_signer(chain, Arc::new(Device)),
+        ] {
+            let config = ServerConfig::builder(ServerPolicy::private(), identity.unwrap());
+            let error = Acceptor::with_config(&config.build().unwrap())
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "external signers are not supported");
+        }
     }
 }

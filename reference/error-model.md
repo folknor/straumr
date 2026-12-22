@@ -97,6 +97,20 @@ both, also on the errors of straumr-proxy and on the dial errors of straumr-ws. 
 that it is not known. A login provider, a body's reader or a TLS factory can fail with the
 TLS error of another connection, which is why nothing searches for one.
 
+A connection cannot fail over its configuration. What is wrong with one is a `ConfigError`, of
+the constructor of the identity or the limit that is at fault by itself, and of `build` for how
+the policy, the identity and the trust go together. What is left for
+`Connection::client` is a missing server name and a failure of the entropy source, and
+`Connection::server` cannot fail.
+
+An alert is all that a peer says, and nobody guesses the reason behind it. Whoever finds
+that two ends have nothing in common, which is always the server, says in what
+(`NothingInCommon`). A client that is turned away before the server's hello returns
+`OfferRefused`: the alert, what was offered, and what a retry had asked for. After the hello
+it is `AlertReceived`. Which of the two is decided by the engine having settled on a suite,
+after it has dealt with the alert, so nothing in the engines depends on it. `peer_alert()`
+answers for both, and is what to ask whose doing the end was.
+
 A refused certificate is one variant, `Error::Certificate`, whatever refused it. Its
 reason, its position in the chain and its alert are settled where the fault is found.
 Positions are evidence from one attempted path. A verifier that could not check gives

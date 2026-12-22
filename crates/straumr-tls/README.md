@@ -10,12 +10,12 @@ a source. An explicit
 `RootCertStore::new()` starts empty.
 
 ```rust,no_run
-use straumr_tls::{TlsStream, tls::{Config, Connection, RootCertStore}};
+use straumr_tls::{TlsStream, tls::{ClientConfig, ClientPolicy, Connection, RootCertStore}};
 use std::{io::Write, net::TcpStream};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let roots = RootCertStore::configured()?;
-    let config = Config::builder().os_rng().roots(roots)
+    let config = ClientConfig::builder(ClientPolicy::public()).roots(roots)
         .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build()?;
     let tcp = TcpStream::connect("example.com:443")?;
     let mut tls = TlsStream::new(tcp, Connection::client(&config)?)?;
@@ -27,8 +27,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Use `RootCertStore::add_der` or `add_pem` for a private CA. For a server,
-pass a leaf-first DER chain and a `tls::SigningKey` to `ConfigBuilder::try_identity`
-and call `Connection::server`. See `tests/support/mod.rs` for self-signing.
+make a `tls::Identity` of a leaf-first DER chain and a `tls::SigningKey`, hand it to
+`ServerConfig::builder` with a policy and call `Connection::server`. See
+`tests/support/mod.rs` for self-signing.
+
+A policy says which versions, key exchanges, suites and signatures are permitted.
+`ClientPolicy::public()` and `ServerPolicy::public()` are for peers of others.
+Where both ends are yours, `private()` guarantees a post-quantum hybrid key exchange and no
+authentication by a curve of 256 bits. Both can be narrowed and never widened:
+
+```rust
+use straumr_tls::tls::{ClientConfig, ClientPolicy};
+
+let policy = ClientPolicy::public().tls13_only().no_256_bit_key_exchange();
+let config = ClientConfig::builder(policy).build().unwrap();
+println!("{:?}", config.offer());
+```
+
+What a narrowed policy offers, and what it cannot, is in `HANDSHAKE.md`.
 For virtual hosting, call `tls::ClientHelloPeeker::default()` once per
 connection. Pass the entire growing buffer to `feed` until it returns
 `Some(info)`, then feed the original bytes to the selected server connection.
@@ -151,7 +167,7 @@ them.
 because a system call failed for one, and `Error::NoVerificationTime` that there
 was no time to check at. Neither says anything about the certificate, and the
 peer hears `internal_error`. A handshake signature that does not verify, or that
-the signature policy refuses, says nothing about the certificate either:
+the policy refuses, says nothing about the certificate either:
 `Error::DecryptError` and `Error::DisallowedSignature`.
 
 Each error describes its own layer, and the cause is only in `source()`. This
@@ -268,13 +284,13 @@ publish only CRLs with an issuing distribution point, which are among those.
 Chrome and Firefox stop accepting certificate authorities with P-256 keys in
 public chains on 2027-03-15. `tls::IssuerPolicy` is that rule. It is off by
 default for now, and the default will change in a release. Set it with
-`issuer_policy` on the core builder or `TlsConnector`, or `with_issuer_policy` on
-a `CertificatePolicy`:
+`issuers` on a policy or the builder of a configuration, `issuer_policy` on `TlsConnector`,
+or `with_issuer_policy` on a `CertificatePolicy`:
 
 ```rust
-use straumr_tls::tls::{Config, IssuerPolicy};
+use straumr_tls::tls::{ClientPolicy, IssuerPolicy};
 
-let builder = Config::builder().issuer_policy(IssuerPolicy::refuse_p256());
+let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
 ```
 
 It is about whoever issued a certificate of the path, the trust anchor included,
@@ -288,7 +304,8 @@ A root you add is not private for that. Name a private authority with a P-256 ke
 by the SHA-256 fingerprint of its certificate, in
 `IssuerPolicy::only_private_p256([fingerprint])`. This exempts everything below that
 one trust anchor, trusts nobody by itself, and has to be done again for a reissued
-certificate. `refuse_p256()` knows no exception.
+certificate. `refuse_p256()` knows no exception, and is the only rule of the private profile
+and of a policy with `no_256_bit_authentication`.
 
 To reach a server whose authority has not moved, pin its certificate: one that is
 trusted as itself has no issuer. Do that in a store of its own. A pin beside
@@ -312,6 +329,11 @@ an `AlertDescription` converts into a refusal, and
 that chooses the alert `internal_error` counts as that too. One that chooses a
 closure code (0 or 90) is sent as `internal_error` and stays a refusal.
 
+Beside the built-in verification this is a second judgement and not a look at the first. It
+searches the chain anew under the policy it is given and nothing else, so it can accept
+another path than the handshake did. It can only refuse a server that the handshake
+accepted.
+
 That judges at the handshake's own verification time and covers the stapled
 OCSP responses and CRL. The service name is compared unless the configuration of
 the handshake exempts it, see `dangerously_accept_invalid_hostnames` below.
@@ -322,15 +344,19 @@ application still authorizes the client.
 For a chain from elsewhere, `verify_server_chain` checks the path and the
 service name at the time given, `verify_server_path` omits the name and
 `verify_client_chain` checks the client purpose. They know nothing of staples,
-so they do not replace the calls above. `Config::server_policy` and
-`client_policy` return what a configuration checks with. `server_policy` is
+so they do not replace the calls above. `ClientConfig::server_policy` and
+`ServerConfig::client_policy` return what a configuration checks with. `server_policy` is
 `None` if a platform verifier decides or verification is off, `client_policy`
 without `client_auth`.
-`ConfigBuilder::platform_verifier` and `TlsConnector::with_platform_verifier`
+`ClientConfigBuilder::platform_verifier` and `TlsConnector::with_platform_verifier`
 delegate server trust, time and revocation to a mandatory X.509 verifier.
 The TLS layer checks leaf syntax, usage, SAN and proof of possession. This
-mode excludes separate roots, CRLs, custom time or signature policy, an issuer
-policy that refuses anything, a request for a stapled CRL and a second verifier.
+mode excludes separate roots, CRLs, a custom time, an issuer
+policy that refuses anything, a request for a stapled CRL where TLS 1.3 is offered, and a second verifier. Nobody tells
+that verifier of a policy, so one that permits less on certificates than the public profile
+is excluded as well: `private()`, `no_256_bit_authentication()` and a higher `min_rsa_bits`.
+The same goes for `SystemTrust` on Windows and macOS, but for the issuer policy, which is
+applied to the path that it reports.
 
 With the `system-trust` feature, `SystemTrust` asks the machine. One line
 serves every platform:
@@ -338,7 +364,7 @@ serves every platform:
 ```rust,ignore
 let trust = straumr_tls::SystemTrust::new()?; // or with_extra_roots(ders)
 let connector = straumr_tls::TlsConnector::with_system_trust(&trust);
-let builder = straumr_tls::tls::Config::builder().system_trust(&trust);
+let builder = ClientConfig::builder(ClientPolicy::public()).system_trust(&trust);
 ```
 
 On Windows CryptoAPI decides in every handshake, with the trusted and
@@ -368,7 +394,7 @@ To reach a server under a name its certificate does not carry, such as a mail
 server behind an alias, keep the trust and drop the name:
 
 ```rust,ignore
-let builder = straumr_tls::tls::Config::builder().system_trust(&trust)
+let builder = ClientConfig::builder(ClientPolicy::public()).system_trust(&trust)
     .dangerously_accept_invalid_hostnames(); // after choosing the trust
 ```
 
@@ -395,7 +421,7 @@ key and no Ed25519 certificate. See
 ## Local identities and signing
 
 `x509::Certificate::loopback_server(&validity, &["localhost", "::1"])`
-generates a self-signed P-256 certificate and private key. The IP SAN
+generates a self-signed P-384 certificate and private key. The IP SAN
 127.0.0.1 is always present. Pass the key as `tls::SigningKey::Ecdsa` and
 install the exact certificate in the client's store.
 

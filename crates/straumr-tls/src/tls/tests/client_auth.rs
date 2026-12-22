@@ -14,33 +14,37 @@ fn client_mtls_external_signing_round_trips() {
     // client's self-signed cert as trust anchor.
     let mut roots = crate::tls::RootCertStore::new();
     roots.add_der(client_leaf.clone()).unwrap();
-    let server_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .identity(
+    let server_cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(
             alloc::vec![server_leaf],
-            crate::tls::config::SigningKey::Ecdsa(server_key),
+            crate::tls::SigningKey::Ecdsa(server_key),
         )
-        .client_auth(crate::tls::ClientAuth::new(roots, true))
-        .build()
-        .unwrap();
+        .unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .client_auth(crate::tls::ClientAuth::new(roots, true))
+    .build()
+    .unwrap();
 
     // Client: external identity; does not verify the server here.
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+    let client_cfg = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .verify_certificates(false)
         .server_name("srv.example")
         .identity(
-            alloc::vec![client_leaf],
-            crate::tls::config::SigningKey::External {
-                schemes: alloc::vec![ECDSA_SECP256R1_SHA256],
-            },
+            Identity::new(
+                alloc::vec![client_leaf],
+                crate::tls::SigningKey::External {
+                    schemes: alloc::vec![ECDSA_SECP256R1_SHA256],
+                },
+            )
+            .unwrap(),
         )
         .build()
         .unwrap();
 
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
     let mut signed = false;

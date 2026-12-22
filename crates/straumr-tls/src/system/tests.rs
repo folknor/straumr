@@ -430,8 +430,7 @@ fn system_trust_replaces_roots() {
     crate::tls::CertificatePolicy::new(roots.clone())
         .verify_server_path(&chain, &wall())
         .unwrap();
-    let config = crate::tls::Config::builder()
-        .os_rng()
+    let config = crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public())
         .server_name("server.example")
         .roots(roots)
         .system_trust(&SystemTrust::new().unwrap())
@@ -592,8 +591,8 @@ fn ask_under(
     {
         let ders = extras.iter().map(|c| c.to_der().to_vec());
         let trust = SystemTrust::with_extra_roots(ders).unwrap();
-        let config = crate::tls::Config::builder()
-            .issuer_policy(issuers.clone())
+        let config = crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public())
+            .issuers(issuers.clone())
             .system_trust(&trust)
             .build()
             .unwrap();
@@ -957,7 +956,10 @@ fn system_applies_the_issuer_policy() {
 /// `SystemTrust` can be combined with the rule, whose verdict the handshake gets.
 #[test]
 fn system_trust_applies_the_rule_in_a_handshake() {
-    use crate::tls::{Config, Connection, ProtocolVersion::*, SigningKey};
+    use crate::tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, ServerConfig,
+        ServerPolicy, SigningKey,
+    };
     /// Accepts the server on the path given.
     struct Accepts(Vec<Vec<Vec<u8>>>);
     impl crate::tls::config::PathVerifier for Accepts {
@@ -976,12 +978,13 @@ fn system_trust_applies_the_rule_in_a_handshake() {
         path,
     ))));
     for version in [TLSv1_2, TLSv1_3] {
-        let server = Config::builder()
-            .os_rng()
-            .versions(version, version)
-            .identity(vec![der.clone()], SigningKey::Ecdsa(key.clone()))
-            .build()
-            .unwrap();
+        let server = ServerConfig::builder(
+            ServerPolicy::public(),
+            Identity::new(vec![der.clone()], SigningKey::Ecdsa(key.clone())).unwrap(),
+        )
+        .policy(|p| p.between(version, version))
+        .build()
+        .unwrap();
         for (issuers, expected) in [
             (IssuerPolicy::accept_p256(), Ok(())),
             (
@@ -990,21 +993,20 @@ fn system_trust_applies_the_rule_in_a_handshake() {
             ),
         ] {
             // In either order: replacing the trust keeps the rule.
-            let first = Config::builder()
-                .issuer_policy(issuers.clone())
+            let first = ClientConfig::builder(ClientPolicy::public())
+                .issuers(issuers.clone())
                 .system_trust(&trust);
-            let last = Config::builder()
+            let last = ClientConfig::builder(ClientPolicy::public())
                 .system_trust(&trust)
-                .issuer_policy(issuers);
+                .issuers(issuers);
             for client in [first, last] {
                 let client = client
-                    .os_rng()
-                    .versions(version, version)
+                    .policy(|p| p.between(version, version))
                     .server_name("localhost")
                     .build()
                     .unwrap();
                 let mut client = Connection::client(&client).unwrap();
-                let mut server = Connection::server(&server).unwrap();
+                let mut server = Connection::server(&server);
                 assert!(client.verifier_blocks());
                 let out = crate::tls::pair::run(&mut client, &mut server);
                 assert_eq!(out.client, expected, "{version:?}");
@@ -1024,7 +1026,7 @@ fn system_from_sources() {
     std::fs::write(&file, crate::der::pem_encode("CERTIFICATE", cert.to_der())).unwrap();
     let none = Vec::<Vec<u8>>::new;
     let trust = SystemTrust::from_sources(Some(&file), Some(&[]), none()).unwrap();
-    crate::tls::Config::builder()
+    crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public())
         .system_trust(&trust)
         .build()
         .unwrap()

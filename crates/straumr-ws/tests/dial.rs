@@ -22,7 +22,10 @@ use straumr_tls::{
     TlsStream,
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
-    tls::{Config, Connection, RootCertStore, SigningKey},
+    tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
+        ServerPolicy, SigningKey,
+    },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
 use straumr_ws::{
@@ -88,7 +91,7 @@ fn echo<S: Read + Write>(stream: S) {
 }
 
 /// A server certificate for localhost and the policy that trusts only it.
-fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
+fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
@@ -104,12 +107,13 @@ fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
     .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
-    let config = Config::builder()
-        .os_rng()
-        .alpn(alpn.iter().map(|p| p.to_vec()).collect())
-        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build()
-        .unwrap();
+    let config = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
+    )
+    .alpn(alpn.iter().map(|p| p.to_vec()).collect())
+    .build()
+    .unwrap();
     (config, TlsPolicy::with_roots(roots))
 }
 
@@ -117,7 +121,7 @@ fn secure_echo() -> (SocketAddr, TlsPolicy) {
     // Prefers HTTP/2, which a client must not have offered.
     let (config, policy) = identity(&[b"h2", b"http/1.1"]);
     let addr = serve(move |s| {
-        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config).unwrap()) {
+        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config)) {
             assert_eq!(s.connection().alpn_selected(), Some(&b"http/1.1"[..]));
             echo(&mut s);
             // The WebSocket Close completes the upgrade protocol. The TLS
@@ -265,8 +269,7 @@ impl Write for Choked {
 /// The blocking driver over blocking TLS, open and greeted.
 fn choked(full: io::ErrorKind) -> blocking::WebSocket<TlsStream<Choked>> {
     let (addr, _) = secure_echo();
-    let config = Config::builder()
-        .os_rng()
+    let config = ClientConfig::builder(ClientPolicy::public())
         .alpn(vec![b"http/1.1".to_vec()])
         .server_name("localhost")
         .dangerously_accept_invalid_certificates()
@@ -560,7 +563,7 @@ fn test_a_missing_client_certificate_is_a_failure_of_tls() {
         .unwrap();
     let addr = serve(move |s| {
         let mut open = s.try_clone().unwrap();
-        assert!(TlsStream::new(s, Connection::server(&strict).unwrap()).is_err());
+        assert!(TlsStream::new(s, Connection::server(&strict)).is_err());
         drop(io::copy(&mut open, &mut io::sink()));
     });
     let anyone = TlsPolicy::dangerously_accept_invalid_certificates;
@@ -598,7 +601,7 @@ fn test_an_upgrade_cut_off_over_tls_keeps_its_owner() {
     use straumr_tls::tls::Error as TlsError;
     let (server, policy) = identity(&[b"http/1.1"]);
     let addr = serve(move |s| {
-        let mut s = TlsStream::new(s, Connection::server(&server).unwrap()).unwrap();
+        let mut s = TlsStream::new(s, Connection::server(&server)).unwrap();
         read_head(&mut s);
     });
     let url = format!("wss://localhost:{}/", addr.port());

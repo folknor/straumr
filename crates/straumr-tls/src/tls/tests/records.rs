@@ -6,7 +6,7 @@ use super::*;
 /// accepted byte.
 #[test]
 fn send_without_pop_is_bounded() {
-    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg());
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     drive_pair(&mut client, &mut server);
     let chunk = alloc::vec![0x61u8; 64 * 1024];
@@ -41,7 +41,7 @@ fn send_without_pop_is_bounded() {
 fn tls12_initial_record_uses_compatibility_version_only_for_client_hello() {
     for minor in [0, 1, 3, 255] {
         let mut client = Connection::client(&tls12_client_cfg()).unwrap();
-        let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+        let mut server = Connection::server(&tls12_server_cfg());
         let mut ch = client.pop().unwrap();
         ch[2] = minor;
         server.feed(&ch).unwrap();
@@ -60,7 +60,7 @@ fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
         (tls13_client_cfg(), tls13_server_cfg()),
     ] {
         let mut client = Connection::client(&c).unwrap();
-        let mut server = Connection::server(&s).unwrap();
+        let mut server = Connection::server(&s);
         drive_pair(&mut client, &mut server);
         let payload = alloc::vec![0x41;65537];
         client.send(&payload).unwrap();
@@ -84,7 +84,7 @@ fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
 #[test]
 fn auto_server_resolves_a_client_hello_in_one_byte_records_fed_bytewise() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg());
     drop(client.drive());
     let ch = client.pop().unwrap();
     let wire = refragment_handshake_record(&ch, 1);

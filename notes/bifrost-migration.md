@@ -53,19 +53,32 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
     stops the crate from compiling (bifrost#37).
   - `Error::is_certificate_error` is gone: `source.certificate().is_some()` in
     `protocol`.
-  - `Identity::check_key_matches_leaf` gives a `ConfigError`, and
-    `NativeRoots::source_error` a `RootsError`. `TlsError::config` takes both.
+  - `Identity::from_pem`: `tls::Identity::new(certs, key)` does the check itself and gives a
+    `ConfigError`, so the call of `check_key_matches_leaf` goes. `NativeRoots::source_error`
+    is a `RootsError`. `TlsError::config` takes both.
+  - `build_with_native_roots`: `ClientConfig::builder(policy)` stands for `Config::builder()`,
+    without `os_rng`. `min_version` moves into the policy: `ClientPolicy::public()` for
+    TLS 1.2 and up, and `ClientPolicy::public().tls13_only()` for `Tlsv13`.
+    `replace_identity(id)` is `identity(id)`. `TlsConnector` holds a `ClientConfig`. The rest
+    of the builder is as it was.
+  - `TlsError::protocol` has an arm for `tls::Error::Config`, which is gone: `Connection::client`
+    cannot fail over the configuration any more, only for `MissingServerName` and `Entropy`.
   - `TlsError::handshake` uses `tls::Error::of`. `protocol` keeps the certificate's
     reason, and an unavailable verifier is not `Certificate`.
   - `ChainOnly` calls `Config::verify_server_path`, which is gone, reads `peer.chain`,
     which is private, and answers with an alert where a `VerifierError` is wanted. It can
-    go: `ConfigBuilder::dangerously_accept_invalid_hostnames` with the intended roots
+    go: `ClientConfigBuilder::dangerously_accept_invalid_hostnames` with the intended roots
     installed does the same and keeps the reason of a refusal. It works with
     `system_trust` as well, so the refusal of `invalid_names` on Windows and macOS is a
     choice now and no necessity.
   - The error of explicit roots is typed. `tls/tests.rs` builds a textual one, and calls
     `Config::verify_server_path` too: the method is on `CertificatePolicy` now and takes a
     time.
+- The tests of `crates/net-core`, `crates/imap` and `crates/smtp` that run a TLS server build
+  it with `ServerConfig::builder(ServerPolicy::public(), identity)`, where the identity is
+  `tls::Identity::new(chain, key)?`. `Connection::server(&config)` returns the connection
+  itself, so its `unwrap()` goes. A client that is refused before the server's hello gets
+  `Error::OfferRefused` in place of `AlertReceived`: ask `peer_alert()`.
 - `crates/net/src/proxy.rs`: `establish_connect` drives `Handshake` itself, whose errors are
   still `straumr_proxy::Error`, and `tunnel_error` translates them. Its arm for
   `AuthenticationRejected` needs `{ .. }`. The loop over `Step` has two more: `Flush`, answered with
@@ -81,7 +94,7 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
 - `crates/net/src/test_support.rs`: a foreign `io::Error` becomes `Io`, no longer
   `Transport`.
 - TLS policies: the one factory of bifrost, `TlsPolicy::custom` in `wire.rs`, still
-  compiles. `TlsPolicy::client` returns a `TlsSession`, with `open` for the handshake,
+  compiles, with a `ClientConfig` from it. `TlsPolicy::client` returns a `TlsSession`, with `open` for the handshake,
   and `TlsPolicy::handshake` is gone. A factory given to `TlsPolicy::custom` must not offer
   more ALPN protocols than it is asked to. `tls::certificate_rejection` is gone, for
   `tls()`. `Target::origin_session` and `OriginSession::open` stand for `Target::origin`.
@@ -114,6 +127,65 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
   asynchronous read still gives what the transport has at that moment, such as an early
   answer, and does not wait for more.
 
+- A client certificate whose key the policy does not permit, such as P-521, fails when the
+  configuration is built and no longer in the handshake.
+
+## Every TLS setting that changed, and what stands for it
+
+For all projects. There is one policy for each role, which starts from a profile and can only be
+narrowed, and one configuration for each role. The default offer of a client is what it was.
+
+`Config` is `ClientConfig` or `ServerConfig`, and `ConfigBuilder` likewise:
+
+| Before | Now |
+|---|---|
+| `Config::builder()` for a client | `ClientConfig::builder(ClientPolicy::public())` |
+| `Config::builder()` for a server | `ServerConfig::builder(ServerPolicy::public(), identity)` |
+| the same with both ends ours | `ClientPolicy::private()` and `ServerPolicy::private()` |
+| `os_rng()` | nothing: it was the default already |
+| `min_version(TLSv1_3)`, `versions(TLSv1_3, TLSv1_3)` | `policy.tls13_only()` |
+| `max_version(TLSv1_2)`, `versions(TLSv1_2, TLSv1_2)` | `policy.versions(&[TLSv1_2])` |
+| `tls_only()`, `versions(TLSv1_2, TLSv1_3)` | nothing: the public profile has both |
+| `cipher_suites(&list)` | `policy.cipher_suites(&list)` |
+| `key_exchange_groups(&list)` | `policy.key_exchange_groups(&list)`: a set, in the order of the profile. Also `hybrid_only()` and `no_256_bit_key_exchange()` |
+| P-256 for the key exchange of a server | none: not in its profile |
+| `key_shares(&list)` | `ClientPolicy::first_shares(&list)`, only less than by default. A share for X25519 or P-256 is possible only if neither the hybrid nor P-384 is permitted |
+| `prefer_server_cipher_order(false)` | `ServerPolicy::follow_client_cipher_order()` |
+| `min_rsa_key_bits(n)` | `policy.min_rsa_bits(n)`, from 2048 up. Less is not possible any more |
+| `signature_policy(p)` | none. `policy.no_256_bit_authentication()` and `min_rsa_bits` narrow the profile. `SignaturePolicy` stays for `CertificatePolicy` and X.509 checks of one's own |
+| `issuer_policy(rule)` | `issuers(rule)`, on the policy or on the builder |
+| `identity(chain, key)`, `try_identity(chain, key)?` | `Identity::new(chain, key)?`, then `identity(id)` for a client, or the second argument of `ServerConfig::builder` |
+| `private_key(chain, signer)`, `try_private_key(chain, signer)?` | `Identity::with_signer(chain, signer)?`, likewise |
+| `replace_identity(id)` | `config.to_builder().identity(id)`, which drops the staples |
+| `Identity { cert_chain, key }`, `check_key_matches_leaf()` | private fields, `chain()` and `is_external()`; `Identity::new` checks |
+| `has_handshake_signer()` | `is_external()` of the `Identity`, which `ServerConfig::identity()` gives. It is true for a manual `SigningKey::External` too, and nothing tells the two apart |
+| `min_version(TLSv1_3)` for an external key | nothing: TLS 1.2 is off by itself |
+| `roots`, `server_name`, `system_trust`, `platform_verifier`, `request_stapled_crl` and `dangerously_accept_invalid_*` | the same, on the builder of a client alone |
+| `client_auth`, `stapled_crl`, `stapled_ocsp_response` | the same, on the builder of a server alone |
+| `clock`, `rng`, `crls`, `verification_time`, `alpn`, `record_size_limit`, `require_extended_master_secret`, `key_log`, `certificate_verifier` | the same, on both |
+| `Config::default()` | none: a server needs an identity |
+| `entropy_source()` as an `Option` | a reference, since `build` fails without one |
+| `Connection::server(&config)?` | `Connection::server(&config)`, which cannot fail |
+| `TlsPolicy::custom` with a `Config` | with a `ClientConfig` and a policy of its own |
+| a TLS setting in straumr-http, short of a factory | `TlsPolicy::with_client_policy(policy)`; not beside `custom` |
+| one in the ureq connector | `TlsConnector::with_policy(policy)` |
+| `Acceptor::with_config(&config, identity)` | `Acceptor::with_config(&server_config)`, with the identity in it |
+| a listener for our own clients | `Acceptor::private(identity)` |
+
+Settings that go together badly are now refused by `build`: `h2` in the ALPN list of a client that
+offers TLS 1.2 without P-256 or without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`; the private
+profile with certificates or names unchecked, Extended Master Secret off, `SystemTrust` on
+Windows and macOS or a `platform_verifier`; those two with `no_256_bit_authentication()` or a
+higher `min_rsa_bits`. A `certificate_verifier` goes with every policy.
+
+What else is different:
+
+- A server never chooses `h2` over TLS 1.2.
+- A server that only serves TLS 1.3 tells a TLS 1.2 client `protocol_version`, where it was
+  `handshake_failure`.
+- What this crate generates, `Certificate::loopback_server` and `Identity::self_signed` of
+  straumr-server, has a P-384 key and no longer one on P-256.
+
 ## Every public API change since `e1bf72e`
 
 Those marked with * are used by bifrost, by a search for the names. The list was made from
@@ -132,24 +204,34 @@ still find one that is not here. Variants of a new type are not listed one by on
   `OcspRefusal`, `NameForm`, `PathLimit`, `RootsError`*,
   `RootSetting`, `SkipReason`, `ExtraRootError`, `ExtraRootFault`, `PlatformError`,
   `CrlError`, `ConfigError::{IdentityChainEmpty, IdentityLeaf, IdentityKeyMismatch,
-  SignerKey, KeyShareNotOffered, NoUsableSignatureSchemes, StapledCrl, StaplesTooLarge}`,
+  SignerKey, NoUsableSignatureSchemes, StapledCrl, StaplesTooLarge, StapledOcspEmpty,
+  IdentityChainTooLarge, IdentityNotPermitted, Http2NeedsTls13, Alpn}`,
   `OcspCheckError::{Unsuccessful, ResponderId}`, `RngError::HostUnwritten(rng::Unwritten)`.
-- `CertificateVerifier::verify` returns `VerifierError`*. `try_identity`, `try_private_key`
-  and `check_key_matches_leaf`* return `ConfigError`.
+- Also gone, with what they were about: `Error::Config`* and its `From<ConfigError>`,
+  `ConfigError::{UnsupportedVersion, InvertedVersions, MissingIdentity, NoSigningScheme,
+  ExternalSigningRequiresTls13}`.
+- What two ends have in common: `Error::NothingInCommon(Negotiated)` from a server and
+  `Error::OfferRefused(OfferRefused)` from a client, where they were `HandshakeFailure` and
+  `AlertReceived`; `RetryRequest`; `Error::peer_alert()` for either kind of alert.
+- `CertificateVerifier::verify` returns `VerifierError`*. `Connection::verifier_blocks` is true
+  for a server as well, if it asks for certificates and its verifier blocks.
 - Streams: `transport_error`, `TlsStream::{output_owed, read_past_output}`. `WouldBlock`
   from a write, flush or close can be continued. A write timeout that ends the stream is
   `ConnectionAborted`. `into_parts` refuses a failed stream.
 - Key exchange: `HandshakeInfo`, `Connection::handshake_info`, `TlsConnector::on_handshake`,
   `Secured`. Gone: `ConfigBuilder::preferred_key_exchange_group`,
-  `ConfigError::UnsupportedGroup`. `NamedGroup::ALL` sets no default, `key_shares(&[])` sends
-  none, and a suite list for one version turns the other off.
-- Issuers: `IssuerPolicy`, `ConfigBuilder::issuer_policy`, `TlsConnector::issuer_policy`,
+  `ConfigError::UnsupportedGroup`. `NamedGroup::ALL` sets no default, and a suite list for one
+  version turns the other off.
+- Issuers: `IssuerPolicy`, `issuers` on policies and builders, `TlsConnector::issuer_policy`,
   `CertificatePolicy::with_issuer_policy`, `CertificateReason::P256Issuer`.
-- Policies: `ClientPolicy` with `offer()`, `Offer`, `PolicySetting`, `SignaturePolicy::private`,
-  `ConfigError::{NotInProfile, NoUsableVersions}`. No configuration takes a
-  `ClientPolicy` yet.
+- Policies and configurations*, see the table above: `ClientPolicy` with `offer()`,
+  `ServerPolicy`, `Offer`, `PolicySetting`, `SignaturePolicy::private`,
+  `ConfigError::{NotInProfile, NoUsableVersions}`; `ClientConfig`, `ClientConfigBuilder`,
+  `ServerConfig` and `ServerConfigBuilder` in place of `Config` and `ConfigBuilder`;
+  `ClientConfig::offer`; `Identity::{with_signer, chain, is_external}`;
+  `TlsConnector::with_policy`.
 - Stapling: `peer_ocsp_response(index)`, `PeerCertificates::ocsp_response(index)`,
-  `PeerCertificates::stapled_crl`, `ConfigBuilder::request_stapled_crl`, off by default;
+  `PeerCertificates::stapled_crl`, `ClientConfigBuilder::request_stapled_crl`, off by default;
   `AlertDescription::BadCertificateStatusResponse`.
 - Signatures: `find_by_tls_scheme(version, usage, scheme)`; `SignaturePolicy::permits` needs a
   key; `SignaturePolicy::{admit_key, key_from_spki}` need a `Use`;
@@ -196,7 +278,7 @@ still find one that is not here. Variants of a new type are not listed one by on
 - Dialling: `socket::DialError::{Silent, lookup, io}`; `DialError::source()` is the
   `io::Error`, where there is one.
 - TLS: `TlsPolicy::client` returns a `TlsSession` with `open` and `into_connection`; `TlsPeer`; `TlsPolicy::handshake` and
-  `tls::certificate_rejection` are gone; `UnofferedProtocol`; `TlsPolicy::with_issuer_policy`.
+  `tls::certificate_rejection` are gone; `UnofferedProtocol`; `TlsPolicy::{with_issuer_policy, with_client_policy}`; `PolicyBesideFactory`.
 - `Response::handshake`. A response as a reader never says `TimedOut`, and one that failed
   stays failed.
 
@@ -255,8 +337,9 @@ still find one that is not here. Variants of a new type are not listed one by on
   reply can be made from.
 - `runtime::Server::with_events`. `serve_connection` and `App::exchange` return a
   `ConnectionError`.
-- `tls::{IdentityError, IdentityField}`; `tls::Info::handshake` in place of `version` and
-  `cipher_suite`. Clients with only P-256 key exchange are refused.
+- `tls::{IdentityError, IdentityField}`; `Acceptor::private`; `Acceptor::with_config` takes a
+  `ServerConfig`; `From<tls::Identity>` for the identity of straumr-tls;
+  `tls::Info::handshake` in place of `version` and `cipher_suite`. Clients with only P-256 key exchange are refused.
 
 ### straumr-sftp, not used by bifrost
 

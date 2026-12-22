@@ -43,8 +43,8 @@ use crate::tls::limits::MAX_HRR_COOKIE_LEN;
 
 /// Configuration for a TLS client.
 ///
-/// `pub(crate)`: external users build a [`crate::tls::Config`] and call
-/// [`crate::tls::Connection::client`], which derives this internal config.
+/// `pub(crate)`: external users build a [`crate::tls::ClientConfig`], from which
+/// [`crate::tls::Connection::client`] makes this one.
 #[derive(Clone)]
 pub(crate) struct ClientConfig {
     pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
@@ -280,6 +280,12 @@ impl ClientConnection {
     }
 
     /// `true` once a HelloRetryRequest has been processed (RFC 8446 §4.1.4).
+    pub(crate) fn retry_request(&self) -> Option<crate::tls::RetryRequest> {
+        use crate::tls::{NamedGroup, RetryRequest};
+        let group = self.hrr?.group.and_then(NamedGroup::from_wire);
+        Some(group.map_or(RetryRequest::Cookie, RetryRequest::Group))
+    }
+
     pub fn hello_retry_request_seen(&self) -> bool {
         self.hrr.is_some()
     }
@@ -1625,7 +1631,7 @@ impl ClientConnection {
             .common
             .identity
             .as_deref()?
-            .scheme_for_request(&self.cr_signature_algorithms)
+            .negotiate(ProtocolVersion::TLSv1_3, &self.cr_signature_algorithms)
     }
 
     /// mTLS: emit a `Certificate` carrying our configured chain, or an empty

@@ -164,7 +164,8 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
                 assert_eq!(server.take_received_plaintext(), b"pkcs1-ping");
             }
             None => {
-                assert!(matches!(r, Err((false, Error::HandshakeFailure))), "{r:?}");
+                let expected = Error::NothingInCommon(crate::tls::Negotiated::SignatureScheme);
+                assert_eq!(r.unwrap_err(), (false, expected));
             }
         }
     }

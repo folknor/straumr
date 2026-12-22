@@ -38,7 +38,7 @@ use crate::tls::crypto::{
     finished_verify_data, kex, tls_exporter,
 };
 use crate::tls::plan::CertificateRequestPlan;
-use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
+use crate::tls::{AlertDescription, Error, Negotiated, ProtocolVersion, SigningKey};
 use alloc::vec::Vec;
 
 use std::sync::Arc;
@@ -46,21 +46,21 @@ use std::sync::Arc;
 use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
 /// Configuration for a TLS server: a certificate chain and its signing key.
 ///
-/// `pub(crate)`: external users build a [`crate::tls::Config`] and call
-/// [`crate::tls::Connection::server`], which derives this internal config.
+/// `pub(crate)`: external users build a [`crate::tls::ServerConfig`], which makes this
+/// one for the connections of [`crate::tls::Connection::server`].
 pub(crate) struct ServerConfig {
     pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
     identity: Arc<crate::tls::opts::EngineIdentity>,
     /// The DER-encoded CRL to staple on an X.509 leaf for a client that asks
     /// for one (this crate's private extension `STAPLED_CRL`).
-    /// `Config::validate` made sure that a client can read it and that it
+    /// The `build` of the configuration made sure that a client can read it and that it
     /// fits.
     pub(crate) stapled_crl: Option<Vec<u8>>,
-    /// See the field of the same name in [`crate::tls::Config`].
+    /// See the field of the same name in the settings of [`crate::tls::ServerConfig`].
     #[cfg(test)]
     pub(crate) chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     /// Key-exchange groups this server accepts, in its preference order, as
-    /// `crate::tls::groups` resolved them. The first one the client supports
+    /// its plan has them. The first one the client supports
     /// is used. If the client sent no share for it, the server asks for one
     /// with a HelloRetryRequest (RFC 8446 §4.1.4) rather than take a worse
     /// group. With none in common the handshake fails.
@@ -143,9 +143,7 @@ impl ServerConfig {
 
     /// No overlap with the client offer aborts the certificate handshake.
     fn negotiate_sig_scheme(&self, offered: &[SignatureScheme]) -> Option<SignatureScheme> {
-        self.identity
-            .key
-            .negotiate(ProtocolVersion::TLSv1_3, self.identity.form, offered)
+        self.identity.negotiate(ProtocolVersion::TLSv1_3, offered)
     }
 }
 
@@ -889,6 +887,13 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             ext::check_client_pre_shared_key(body)?;
         }
 
+        // Require TLS 1.3, before anything of the hello is measured by it.
+        let sv = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS)
+            .ok_or(Error::UnsupportedVersion)?;
+        if !ext::client_offers_tls13(sv)? {
+            return Err(Error::UnsupportedVersion);
+        }
+
         // On retry, we reuse the suite picked at CH1 - the §4.1.4 immutability
         // check guarantees CH2's `cipher_suites` is byte-identical to CH1's, so
         // re-negotiation would produce the same result, but using the cached
@@ -902,15 +907,9 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                 &ch.cipher_suites,
                 self.config.common.prefer_client_order,
             )
-            .ok_or(Error::HandshakeFailure)?
+            .ok_or(Error::NothingInCommon(Negotiated::CipherSuite))?
         };
 
-        // Require TLS 1.3.
-        let sv = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS)
-            .ok_or(Error::UnsupportedVersion)?;
-        if !ext::client_offers_tls13(sv)? {
-            return Err(Error::UnsupportedVersion);
-        }
         // RFC 8446 §4.1.2: a TLS 1.3 ClientHello MUST carry exactly one
         // `legacy_compression_method`, null (0); a server negotiating 1.3
         // MUST abort with `illegal_parameter` otherwise. Checked only once
@@ -967,7 +966,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             let psk_ke_offered =
                 offered_psk.is_some() && psk_modes.is_some_and(|modes| modes.contains(&PSK_KE));
             return Err(if psk_ke_offered {
-                Error::HandshakeFailure
+                Error::NothingInCommon(Negotiated::PskOnly)
             } else {
                 Error::MissingExtension
             });
@@ -985,7 +984,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         let scheme = self
             .config
             .negotiate_sig_scheme(&offered)
-            .ok_or(Error::HandshakeFailure)?;
+            .ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))?;
         self.negotiated_sig_scheme = Some(scheme);
 
         // SNI: stash the client's offered host_name so multi-tenant servers can
@@ -1069,7 +1068,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                 let supported = ext::parse_supported_groups(supported)?;
                 let mut ours = self.config.groups.iter().copied();
                 ours.find(|g| supported.contains(g))
-                    .ok_or(Error::HandshakeFailure)?
+                    .ok_or(Error::NothingInCommon(Negotiated::Group))?
             }
         };
         // In answer to CH1: CH2 cannot offer early data (see above).
@@ -2126,7 +2125,7 @@ mod tests {
             (NamedGroup::SECP256R1, &p256),
         ] {
             let (server, res) = default_server_after_ch(&[group], shares);
-            assert_eq!(res, Err(Error::HandshakeFailure));
+            assert_eq!(res, Err(Error::NothingInCommon(Negotiated::Group)));
             assert!(server.hrr.is_none());
         }
     }
@@ -2180,7 +2179,8 @@ mod tests {
             .cloned()
             .collect();
         for exts in [exts, bare] {
-            assert_eq!(forged_ch_result(exts), Err(Error::HandshakeFailure));
+            let expected = Err(Error::NothingInCommon(Negotiated::PskOnly));
+            assert_eq!(forged_ch_result(exts), expected);
         }
     }
 

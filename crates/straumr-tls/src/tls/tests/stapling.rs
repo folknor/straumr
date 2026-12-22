@@ -5,8 +5,8 @@ use super::options::*;
 use crate::ec::BoxedEcdsaPrivateKey;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
-    CertificatePolicy, Config, ConfigBuilder, Connection, Error, ProtocolVersion, RootCertStore,
-    SigningKey,
+    CertificatePolicy, ClientConfigBuilder, Connection, Error, ProtocolVersion, RootCertStore,
+    ServerConfig, SigningKey,
 };
 use crate::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder, Time,
@@ -116,15 +116,13 @@ enum Says {
 }
 
 /// A server that sends `chain`, with a response on each entry that has one.
-fn server(chain: Vec<Vec<u8>>, key: &SigningKey, staples: Vec<Option<Vec<u8>>>) -> Config {
-    let mut server = server_builder(V13, V13, chain, key.clone())
-        .build()
-        .unwrap();
-    server.chain_ocsp_responses = staples;
-    server
+fn server(chain: Vec<Vec<u8>>, key: &SigningKey, staples: Vec<Option<Vec<u8>>>) -> ServerConfig {
+    let mut server = server_builder(V13, V13, chain, key.clone());
+    server.settings.chain_ocsp_responses = staples;
+    server.build().unwrap()
 }
 
-fn client(roots: &RootCertStore) -> ConfigBuilder {
+fn client(roots: &RootCertStore) -> ClientConfigBuilder {
     verifying_client(V13, V13, roots.clone())
 }
 
@@ -139,7 +137,7 @@ fn unreliable(check: OcspCheckError, position: usize, entry: usize) -> Error {
 
 /// The verdict on a server of the built-in verification, which has to be that
 /// of a verifier with a policy of its own too.
-fn verdict(roots: &RootCertStore, server: &Config) -> Result<(), Error> {
+fn verdict(roots: &RootCertStore, server: &ServerConfig) -> Result<(), Error> {
     let (built_in, _) = connect(client(roots), server);
     assert_eq!(judged(roots, server), built_in);
     built_in
@@ -148,7 +146,7 @@ fn verdict(roots: &RootCertStore, server: &Config) -> Result<(), Error> {
 /// The verdict of a verifier with a policy of its own, on a client that verifies
 /// nothing itself. Such a client always asks for responses, so this one judges all
 /// that the server has.
-fn judged(roots: &RootCertStore, server: &Config) -> Result<(), Error> {
+fn judged(roots: &RootCertStore, server: &ServerConfig) -> Result<(), Error> {
     let delegate = Delegate::new(CertificatePolicy::new(roots.clone()));
     let unchecked = unverifying_client(V13, V13)
         .verification_time(now())
@@ -440,7 +438,7 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
         .stapled_ocsp_response(staple)
         .build()
         .unwrap();
-    let mut server = Connection::server(&config).unwrap();
+    let mut server = Connection::server(&config);
     server.feed(&asking).unwrap();
     let answer = quiet.feed(&server.pop().unwrap());
     assert_eq!(answer, Err(Error::UnsupportedExtension));

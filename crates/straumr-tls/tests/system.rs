@@ -9,8 +9,8 @@ use std::{
 use straumr_tls::{
     SystemTrust, TlsStream,
     tls::{
-        AlertDescription, CertificateReason, Config, Connection, Error, ProtocolVersion::*,
-        SigningKey,
+        AlertDescription, CertificateReason, ClientConfig, ClientPolicy, Connection, Error,
+        Identity, ProtocolVersion::*, ServerConfig, ServerPolicy, SigningKey,
     },
     x509::{Certificate, Time, Validity},
 };
@@ -33,17 +33,18 @@ fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     let (cert, key) = Certificate::loopback_server(&valid, &["localhost"]).unwrap();
     let key = SigningKey::Ecdsa(key);
     let der = cert.to_der().to_vec();
-    let config = Config::builder()
-        .os_rng()
-        .identity(vec![der.clone()], key)
-        .build()
-        .unwrap();
+    let config = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![der.clone()], key).unwrap(),
+    )
+    .build()
+    .unwrap();
     let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer = thread::spawn(move || {
         let socket = timed(listener.accept().unwrap().0);
         // The client may refuse.
-        let Ok(mut tls) = TlsStream::new(socket, Connection::server(&config).unwrap()) else {
+        let Ok(mut tls) = TlsStream::new(socket, Connection::server(&config)) else {
             return;
         };
         let mut request = Vec::new();
@@ -94,9 +95,7 @@ fn system_handshakes() {
         ] {
             let (port, der, peer) = serve();
             let trust = SystemTrust::with_extra_roots(known.then_some(der)).unwrap();
-            let mut config = Config::builder()
-                .os_rng()
-                .versions(version, version)
+            let mut config = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                 .server_name(name)
                 .system_trust(&trust);
             if exempt {

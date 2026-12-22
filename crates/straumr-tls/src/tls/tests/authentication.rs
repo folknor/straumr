@@ -58,7 +58,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     .to_der()
     .to_vec();
     let signer: Arc<dyn HandshakeSigner> =
-        Arc::new(LocalSigner::new(crate::tls::config::SigningKey::Rsa(boxed)));
+        Arc::new(LocalSigner::new(crate::tls::SigningKey::Rsa(boxed)));
     assert_eq!(
         signer.schemes(),
         [0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B].map(SignatureScheme)
@@ -81,22 +81,22 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     ] {
         let entropy = Arc::new(CountingEntropy(AtomicUsize::new(0)));
         let source = Arc::clone(&entropy);
-        let server_cfg = Config::builder()
-            .rng(source)
-            .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-            .try_private_key(alloc::vec![leaf], Arc::clone(&signer))
-            .unwrap()
-            .build()
-            .unwrap();
-        let client_cfg = Config::builder()
-            .rng(Arc::new(crate::rng::OsRng))
-            .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-            .signature_policy(policy)
+        let server_cfg = ServerConfig::builder(
+            ServerPolicy::public(),
+            Identity::with_signer(alloc::vec![leaf], Arc::clone(&signer)).unwrap(),
+        )
+        .rng(source)
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+        .build()
+        .unwrap();
+        let client_cfg = ClientConfig::builder(ClientPolicy::public())
+            .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+            .policy(|p| p.with_signatures(policy))
             .verify_certificates(false)
             .server_name("ext.example")
             .build()
             .unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let mut client = Connection::client(&client_cfg).unwrap();
         // The server side goes through `drive()`, which brokers the
         // signer; the client through the plain loop.
@@ -147,13 +147,14 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
 #[test]
 fn platform_verifier_requires_a_name() {
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
-        let mut server = tls13_server_cfg();
-        server.edit(|c| c.min_version = version);
-        server.edit(|c| c.max_version = version);
+        let server = if version == ProtocolVersion::TLSv1_2 {
+            tls12_server_cfg()
+        } else {
+            tls13_server_cfg()
+        };
         let cfg = |ok| {
-            Config::builder()
-                .os_rng()
-                .versions(version, version)
+            ClientConfig::builder(ClientPolicy::public())
+                .policy(|p| p.between(version, version))
                 .platform_verifier(Arc::new(TestPlatform(ok)))
         };
         assert!(matches!(
@@ -172,7 +173,7 @@ fn platform_verifier_requires_a_name() {
         ] {
             let mut client =
                 Connection::client(&cfg(ok).server_name(name).build().unwrap()).unwrap();
-            let mut peer = Connection::server(&server).unwrap();
+            let mut peer = Connection::server(&server);
             if ok && matches!(name, "tls.example" | "TLS.Example.") {
                 drive_pair(&mut client, &mut peer);
                 assert_eq!(peer.peer_server_name(), Some("tls.example"));
@@ -185,25 +186,17 @@ fn platform_verifier_requires_a_name() {
                 assert_eq!(try_drive_pair(&mut client, &mut peer).err(), Some(expected));
             }
         }
-        // A conflicting trust input is refused at `build`, and again at
-        // construction for a configuration edited after `build`. A store that
-        // only distrusts is one too.
+        // A conflicting trust input is refused. A store that only distrusts is one too.
         let mut distrusting = crate::tls::RootCertStore::new();
         distrusting.distrust_spki_sha256([7; 32]);
         assert_eq!(
             cfg(true)
                 .server_name("tls.example")
-                .roots(distrusting.clone())
+                .roots(distrusting)
                 .build()
                 .err(),
             Some(ConfigError::PlatformVerifierConflict)
         );
-        let mut conflict = cfg(true).server_name("tls.example").build().unwrap();
-        conflict.edit(|c| c.roots = distrusting);
-        assert!(matches!(
-            Connection::client(&conflict),
-            Err(Error::Config(ConfigError::PlatformVerifierConflict))
-        ));
     }
 }
 
@@ -230,13 +223,15 @@ fn platform_verifier_hostname_exemption() {
         }
     }
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
-        let mut server = tls13_server_cfg();
-        server.edit(|c| c.min_version = version);
-        server.edit(|c| c.max_version = version);
-        let connect = |builder: crate::tls::ConfigBuilder| {
+        let server = if version == ProtocolVersion::TLSv1_2 {
+            tls12_server_cfg()
+        } else {
+            tls13_server_cfg()
+        };
+        let connect = |builder: crate::tls::ClientConfigBuilder| {
             let config = builder.build().unwrap();
             let mut client = Connection::client(&config).unwrap();
-            let mut peer = Connection::server(&server).unwrap();
+            let mut peer = Connection::server(&server);
             let result = try_drive_pair(&mut client, &mut peer).err();
             (
                 result,
@@ -244,9 +239,8 @@ fn platform_verifier_hostname_exemption() {
             )
         };
         let exempt = |verdict| {
-            Config::builder()
-                .os_rng()
-                .versions(version, version)
+            ClientConfig::builder(ClientPolicy::public())
+                .policy(|p| p.between(version, version))
                 .server_name("alias.example")
                 .platform_verifier(Arc::new(Exempt(verdict)))
                 .dangerously_accept_invalid_hostnames()

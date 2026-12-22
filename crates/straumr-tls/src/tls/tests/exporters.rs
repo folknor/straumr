@@ -8,7 +8,7 @@ fn tls_exporter_agrees_across_peers() {
     let server_cfg = tls13_server_cfg();
     let client_cfg = tls13_client_cfg();
     let mut client = Connection::client(&client_cfg).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     drive_pair(&mut client, &mut server);
 
     let mut ce = [0u8; 32];

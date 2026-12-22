@@ -15,8 +15,9 @@ fn client_reports_entropy_failure_during_key_generation() {
         }
     }
 
-    for mut config in [tls13_client_cfg(), tls12_client_cfg()] {
-        config.edit(|c| c.rng = Some(Arc::new(Unavailable)));
+    for config in [tls13_client_cfg(), tls12_client_cfg()] {
+        let config = config.to_builder().rng(Arc::new(Unavailable));
+        let config = config.build().unwrap();
         assert!(matches!(
             Connection::client(&config),
             Err(Error::Entropy(RngError::Unavailable))
@@ -27,7 +28,7 @@ fn client_reports_entropy_failure_during_key_generation() {
 /// A caller-supplied [`EntropySource`] (here an HMAC-DRBG behind a mutex)
 /// must feed every server-side random draw - server random, ephemeral
 /// (EC)DHE key, signature salts - so a full TLS 1.3 handshake completes
-/// with `Config::rng` set instead of the default `OsRng`.
+/// with `rng` set instead of the default `OsRng`.
 #[test]
 fn server_drives_handshake_from_injected_entropy_source() {
     struct DrbgSource(std::sync::Mutex<HmacDrbg<Sha256>>);
@@ -57,25 +58,26 @@ fn server_drives_handshake_from_injected_entropy_source() {
     let source: alloc::sync::Arc<dyn EntropySource> = alloc::sync::Arc::new(DrbgSource(
         std::sync::Mutex::new(HmacDrbg::<Sha256>::new(b"entropy-source", b"nonce", &[])),
     ));
-    let server_cfg = Config::builder()
-        .tls_only()
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .identity(
+    let server_cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(
             alloc::vec![cert.to_der().to_vec()],
-            crate::tls::config::SigningKey::Ecdsa(key),
+            crate::tls::SigningKey::Ecdsa(key),
         )
-        .rng(source)
-        .build()
-        .unwrap();
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+        .unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .rng(source)
+    .build()
+    .unwrap();
+    let client_cfg = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .verify_certificates(false)
         .server_name("rng.example")
         .build()
         .unwrap();
 
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
     // Pump client <-> server until both sides finish (TLS 1.3 is 1-RTT, so

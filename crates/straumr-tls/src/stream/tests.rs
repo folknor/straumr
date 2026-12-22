@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    tls::{Config, ProtocolVersion, SigningKey},
+    tls::{
+        ClientConfig, ClientPolicy, Identity, ProtocolVersion, ServerConfig, ServerPolicy,
+        SigningKey,
+    },
     x509::{Certificate, Time, Validity},
 };
 use alloc::collections::VecDeque;
@@ -103,21 +106,21 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
         Time::utc(2045, 1, 1, 0, 0, 0),
     );
     let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
-    let server = Config::builder()
-        .os_rng()
-        .versions(version, version)
-        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build()
-        .unwrap();
-    let client = Config::builder()
-        .os_rng()
-        .versions(version, version)
+    let server = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
+    )
+    .policy(|p| p.between(version, version))
+    .build()
+    .unwrap();
+    let client = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(version, version))
         .server_name("localhost")
         .dangerously_accept_invalid_certificates()
         .build()
         .unwrap();
     let pipe = Pipe {
-        peer: Connection::server(&server).unwrap(),
+        peer: Connection::server(&server),
         unflushed: Vec::new(),
         inbox: Vec::new(),
         room: usize::MAX,

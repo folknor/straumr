@@ -4,34 +4,37 @@ use super::*;
 fn hybrid_only_groups_exclude_tls12_before_building_engines() {
     use crate::tls::codec::{ClientHello, ExtensionType, extension as ext};
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    let hybrid = &[NamedGroup::X25519MlKem768];
     let client = || {
-        tls13_client_builder()
-            .versions(TLSv1_2, TLSv1_3)
-            .key_exchange_groups(&[NamedGroup::X25519MlKem768])
+        auto_client_cfg()
+            .to_builder()
+            .policy(|p| p.key_exchange_groups(hybrid))
     };
     assert_eq!(
-        client().max_version(TLSv1_2).build().err(),
+        client().policy(|p| p.versions(&[TLSv1_2])).build().err(),
         Some(ConfigError::NoUsableGroups)
     );
     assert_eq!(
         client()
-            .cipher_suites(&[SupportedCipherSuite::EcdheRsaAes128GcmSha256])
+            .policy(|p| p.cipher_suites(&[SupportedCipherSuite::EcdheRsaAes128GcmSha256]))
             .build()
             .err(),
         Some(ConfigError::NoUsableGroups)
     );
 
     let client_cfg = client().build().unwrap();
-    let server_cfg = tls13_server_builder()
-        .versions(TLSv1_2, TLSv1_3)
-        .key_exchange_groups(&[NamedGroup::X25519MlKem768])
+    let server_cfg = auto_server_cfg()
+        .to_builder()
+        .policy(|p| p.key_exchange_groups(hybrid))
         .build()
         .unwrap();
-    for cfg in [&client_cfg, &server_cfg] {
-        assert_eq!(cfg.versions().unwrap(), Versions::Tls13);
-    }
+    assert_eq!(client_cfg.offer().versions, [TLSv1_3]);
+    assert!(matches!(
+        server_cfg.engines.engine,
+        translate::ServerEngine::Tls13(_)
+    ));
     let mut client = Connection::client(&client_cfg).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let flight = client.pop().unwrap();
     let hello = ClientHello::decode(&flight[9..]).unwrap();
     assert_eq!(
@@ -59,14 +62,14 @@ fn suites_decide_the_versions_of_both_roles() {
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
     const OLD: &[SupportedCipherSuite] = &[SupportedCipherSuite::EcdheEcdsaAes128GcmSha256];
     const NEW: &[SupportedCipherSuite] = &[SupportedCipherSuite::Aes128GcmSha256];
-    let limited = |config: Config, suites| {
-        let config = config.to_builder().cipher_suites(suites).build();
-        config.unwrap()
-    };
     let (both_client, both_server) = (auto_client_cfg(), auto_server_cfg());
-    let old_client = limited(both_client.clone(), OLD);
-    let old_server = limited(both_server.clone(), OLD);
-    let new_client = limited(both_client.clone(), NEW);
+    let limited = |suites| {
+        let client = both_client.to_builder();
+        client.policy(|p| p.cipher_suites(suites)).build().unwrap()
+    };
+    let (old_client, new_client) = (limited(OLD), limited(NEW));
+    let old_server = both_server.to_builder();
+    let old_server = old_server.policy(|p| p.cipher_suites(OLD)).build().unwrap();
     // The last eight bytes of the random, behind the headers and the version.
     let sentinel = |flight: &[u8]| &flight[35..43] == b"DOWNGRD\x01";
     const BOTH: &[u8] = &[4, 3, 4, 3, 3];
@@ -84,7 +87,7 @@ fn suites_decide_the_versions_of_both_roles() {
         ),
     ] {
         let mut client = Connection::client(client).unwrap();
-        let mut server = Connection::server(server).unwrap();
+        let mut server = Connection::server(server);
         let first = client.pop().unwrap();
         let hello = ClientHello::decode(&first[9..]).unwrap();
         let versions = ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS);
@@ -97,13 +100,13 @@ fn suites_decide_the_versions_of_both_roles() {
         assert_eq!(client.handshake_info().unwrap().version, version);
     }
     let mut client = Connection::client(&new_client).unwrap();
-    let mut server = Connection::server(&old_server).unwrap();
+    let mut server = Connection::server(&old_server);
     server.feed(&client.pop().unwrap()).unwrap_err();
     assert_eq!(
         both_client
             .to_builder()
-            .cipher_suites(OLD)
-            .key_exchange_groups(&[NamedGroup::X25519MlKem768])
+            .policy(|p| p.cipher_suites(OLD))
+            .policy(|p| p.with_groups(&[NamedGroup::X25519MlKem768]))
             .build()
             .err(),
         Some(ConfigError::NoUsableGroups)
@@ -114,7 +117,7 @@ fn suites_decide_the_versions_of_both_roles() {
 #[test]
 fn auto_server_completes_with_tls13_client() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg());
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
     assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
@@ -126,7 +129,7 @@ fn auto_server_completes_with_tls13_client() {
 #[test]
 fn auto_server_completes_with_tls12_client() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
-    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg());
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
     assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
@@ -143,14 +146,14 @@ fn auto_server_completes_with_tls12_client() {
 #[test]
 fn pinned_tls13_server_rejects_tls12_client() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg());
     drop(client.drive());
     let ch = client.pop().unwrap();
     assert!(!ch.is_empty());
     // The pinned 1.3 engine cannot negotiate the 1.2-only ClientHello: it
-    // rejects with handshake_failure (and emits a fatal alert) rather than
-    // silently downgrading.
-    assert!(matches!(server.feed(&ch), Err(Error::HandshakeFailure)));
+    // rejects with protocol_version rather than silently downgrading. The suites have
+    // nothing in common either, but that is only a consequence.
+    assert_eq!(server.feed(&ch), Err(Error::UnsupportedVersion));
 }
 
 /// The auto detector must not resolve on a partial ClientHello: feeding the
@@ -160,7 +163,7 @@ fn pinned_tls13_server_rejects_tls12_client() {
 #[test]
 fn auto_server_resolves_on_fragmented_client_hello() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
-    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg());
     drop(client.drive());
     let ch = client.pop().unwrap();
     assert!(ch.len() > 8);
@@ -184,7 +187,7 @@ fn auto_server_resolves_on_fragmented_client_hello() {
 #[test]
 fn auto_server_rejects_zero_length_handshake_fragment() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg());
     drop(client.drive());
     let ch = client.pop().unwrap();
     let mut wire = alloc::vec![22u8, 0x03, 0x01, 0x00, 0x00];
@@ -197,7 +200,7 @@ fn auto_server_rejects_zero_length_handshake_fragment() {
 #[test]
 fn auto_client_completes_with_tls13_server() {
     let mut client = Connection::client(&auto_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg());
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
     assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
@@ -209,7 +212,7 @@ fn auto_client_completes_with_tls13_server() {
 #[test]
 fn auto_client_completes_with_tls12_server() {
     let mut client = Connection::client(&auto_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls12_server_cfg());
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
     assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
@@ -225,7 +228,7 @@ fn auto_client_completes_with_tls12_server() {
 #[test]
 fn auto_client_auto_server_prefers_tls13() {
     let mut client = Connection::client(&auto_client_cfg()).unwrap();
-    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg());
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
     assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
@@ -237,7 +240,7 @@ fn auto_client_auto_server_prefers_tls13() {
 #[test]
 fn pinned_tls13_client_rejects_tls12_server() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls12_server_cfg());
     // The pure-1.3 ClientHello offers no 1.2 suite, so the 1.2-only server
     // (or the client, on the server's alert) MUST error out - they cannot
     // negotiate. Drive a bounded loop and require that a feed fails.
@@ -273,7 +276,7 @@ fn pinned_tls13_client_rejects_tls12_server() {
 fn auto_client_aborts_on_downgrade_sentinel() {
     // 1.3-capable server forced to 1.2 by a stripped (pure-1.2) ClientHello:
     // it negotiates 1.2 and sets the sentinel.
-    let mut server = Connection::server(&auto_server_cfg()).unwrap();
+    let mut server = Connection::server(&auto_server_cfg());
     let mut stripped = Connection::client(&tls12_client_cfg()).unwrap();
     drop(stripped.drive());
     let ch12 = stripped.pop().unwrap();

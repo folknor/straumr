@@ -17,9 +17,9 @@ use straumr_server::{
 use straumr_tls::{
     TlsStream,
     tls::{
-        ClientAuth, Config, ConfigBuilder, Connection,
+        ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection,
         ProtocolVersion::{TLSv1_2, TLSv1_3},
-        RootCertStore, SigningKey,
+        RootCertStore, ServerConfig, ServerPolicy, SigningKey,
     },
 };
 use straumr_ws::ServerHandshake;
@@ -265,13 +265,21 @@ async fn echo(up: web::Upgraded<straumr_server::tls::AsyncStream>) -> io::Result
     Ok(())
 }
 
-fn trust(identity: &Identity) -> ConfigBuilder {
+fn trust(identity: &Identity) -> ClientConfigBuilder {
+    trust_under(ClientPolicy::public(), identity)
+}
+
+fn trust_under(policy: ClientPolicy, identity: &Identity) -> ClientConfigBuilder {
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
-    Config::builder()
-        .os_rng()
+    ClientConfig::builder(policy)
         .roots(roots)
         .server_name("localhost")
+}
+
+/// A client for this version alone.
+fn only(version: straumr_tls::tls::ProtocolVersion) -> ClientPolicy {
+    ClientPolicy::public().versions(&[version])
 }
 
 fn tcp(addr: SocketAddr) -> TcpStream {
@@ -285,7 +293,7 @@ fn tcp(addr: SocketAddr) -> TcpStream {
     clippy::unwrap_in_result,
     reason = "Invalid fixture configuration must fail independently of the transport result"
 )]
-fn connect(addr: SocketAddr, config: ConfigBuilder) -> io::Result<TlsStream<TcpStream>> {
+fn connect(addr: SocketAddr, config: ClientConfigBuilder) -> io::Result<TlsStream<TcpStream>> {
     TlsStream::new(
         tcp(addr),
         Connection::client(&config.build().unwrap()).unwrap(),
@@ -312,7 +320,7 @@ fn versions_names_alpn_and_clean_close() {
         let id = identity();
         let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
         for (version, alpn) in [(TLSv1_2, true), (TLSv1_3, true), (TLSv1_3, false)] {
-            let mut config = trust(&id).versions(version, version);
+            let mut config = trust_under(only(version), &id);
             if alpn {
                 config = config.alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
             }
@@ -339,24 +347,49 @@ fn versions_names_alpn_and_clean_close() {
 /// nothing for a client that only knows P-256.
 #[test]
 fn a_retry_is_reported_and_p256_alone_is_refused() {
-    use straumr_tls::tls::NamedGroup::{Secp256r1, Secp384r1, X25519};
+    use straumr_tls::tls::NamedGroup::{Secp256r1, Secp384r1};
     for kind in ALL {
         let id = identity();
         let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
-        let classic = trust(&id)
-            .key_exchange_groups(&[X25519, Secp384r1])
-            .key_shares(&[X25519]);
+        // It has a key for P-384, which the server would take, and none for what it prefers.
+        let policy = ClientPolicy::public().first_shares(&[Secp384r1]);
+        let classic = trust_under(policy, &id);
         let mut s = connect(server.addr, classic).unwrap();
-        assert!(ask(&mut s).contains("group=secp384r1(retried) "));
-        let old = trust(&id).key_exchange_groups(&[Secp256r1]);
+        assert!(ask(&mut s).contains("group=X25519MLKEM768(retried) "));
+        let old = trust_under(
+            ClientPolicy::public().key_exchange_groups(&[Secp256r1]),
+            &id,
+        );
         let error = connect(server.addr, old).err().unwrap();
         assert_eq!(
-            straumr_tls::tls::Error::of(&error),
-            Some(&straumr_tls::tls::Error::AlertReceived(
-                straumr_tls::tls::AlertDescription::HandshakeFailure
-            )),
+            straumr_tls::tls::Error::of(&error).and_then(straumr_tls::tls::Error::peer_alert),
+            Some(straumr_tls::tls::AlertDescription::HandshakeFailure),
             "{kind:?}: {error:?}"
         );
+        drop(s);
+        server.finish();
+    }
+}
+
+/// The private profile at both ends of every listener, and nothing for anybody else.
+#[test]
+fn a_private_acceptor_serves_private_clients() {
+    use straumr_tls::tls::{Error, NamedGroup};
+    for kind in ALL {
+        let id = identity();
+        let server = start(kind, Acceptor::private(id.clone()).unwrap(), TIME, 8);
+        let ours = trust_under(ClientPolicy::private(), &id);
+        let mut s = connect(server.addr, ours).unwrap();
+        assert!(ask(&mut s).contains("group=X25519MLKEM768 "));
+        // The public profile has what it asks for, too.
+        ask(&mut connect(server.addr, trust(&id)).unwrap());
+        let classic = [NamedGroup::Secp384r1, NamedGroup::X25519];
+        for policy in [only(TLSv1_2), only(TLSv1_3).key_exchange_groups(&classic)] {
+            let error = connect(server.addr, trust_under(policy, &id))
+                .err()
+                .unwrap();
+            assert!(Error::of(&error).unwrap().peer_alert().is_some());
+        }
         drop(s);
         server.finish();
     }
@@ -660,7 +693,7 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
     let stop = server.shutdown_handle();
     let join = thread::spawn(move || server.serve());
     for version in [TLSv1_2, TLSv1_3] {
-        let mut peer = connect(addr, trust(&id).versions(version, version)).unwrap();
+        let mut peer = connect(addr, trust_under(only(version), &id)).unwrap();
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
         )
@@ -900,23 +933,22 @@ fn client_certificates_reach_the_handler() {
     )
     .unwrap();
     let chain = vec![cert.to_der().to_vec()];
+    let own = straumr_tls::tls::Identity::new(chain.clone(), SigningKey::Ecdsa(key)).unwrap();
     for kind in ALL {
         let id = identity();
         let mut roots = RootCertStore::new();
         roots.add_der(chain[0].clone()).unwrap();
-        let config = Config::builder()
+        let config = ServerConfig::builder(ServerPolicy::public(), id.clone().into())
             .client_auth(ClientAuth::new(roots, true))
             .build()
             .unwrap();
-        let acceptor = Acceptor::with_config(&config, id.clone()).unwrap();
+        let acceptor = Acceptor::with_config(&config).unwrap();
         let server = start(kind, acceptor, TIME, 8);
         for version in [TLSv1_2, TLSv1_3] {
-            let config = trust(&id)
-                .versions(version, version)
-                .identity(chain.clone(), SigningKey::Ecdsa(key.clone()));
+            let config = trust_under(only(version), &id).identity(own.clone());
             let out = ask(&mut connect(server.addr, config).unwrap());
             assert!(out.contains("certs=1"), "{out}");
-            let anonymous = connect(server.addr, trust(&id).versions(version, version));
+            let anonymous = connect(server.addr, trust_under(only(version), &id));
             // A TLS 1.3 client learns of the refusal with its first read.
             let refused = anonymous.and_then(|mut s| {
                 s.write_all(GET)?;
@@ -1121,11 +1153,11 @@ fn identities_and_configuration() {
         }
         assert!(Identity::from_pem(&cert, &cert).is_err());
     }
-    let h2 = Config::builder()
+    let h2 = ServerConfig::builder(ServerPolicy::public(), identity().into())
         .alpn(vec![b"h2".to_vec()])
         .build()
         .unwrap();
-    assert!(Acceptor::with_config(&h2, identity()).is_err());
+    assert!(Acceptor::with_config(&h2).is_err());
     assert!(Identity::self_signed(&["not a name"]).is_err());
 }
 

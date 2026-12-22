@@ -460,7 +460,8 @@ impl Error {
 
     /// The peer said over TLS why it goes away.
     pub(crate) fn is_peer_alert(&self) -> bool {
-        matches!(self.tls(), Some((_, tls::Error::AlertReceived(_))))
+        self.tls()
+            .is_some_and(|(_, error)| error.peer_alert().is_some())
     }
 
     /// The upload stopped at `failure`, whose TLS is that of this connection.

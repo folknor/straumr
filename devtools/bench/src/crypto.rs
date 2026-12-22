@@ -29,8 +29,8 @@ use straumr_tls::hash::{
 };
 use straumr_tls::mlkem::{MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey};
 use straumr_tls::tls::{
-    Config, ConfigBuilder, Connection, NamedGroup, ProtocolVersion, RootCertStore, SigningKey,
-    SupportedCipherSuite,
+    self, ClientConfig, ClientPolicy, Connection, NamedGroup, ProtocolVersion, RootCertStore,
+    ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite,
 };
 use straumr_tls::x509::{AnyPrivateKey, Pkcs8ReadOptions};
 
@@ -93,8 +93,7 @@ fn hex(bytes: &[u8]) -> String {
 /// A server identity and the trust anchor for it, read from the fixture
 /// directory's three files.
 struct Identity {
-    leaf: Vec<u8>,
-    key: SigningKey,
+    own: tls::Identity,
     roots: RootCertStore,
     kind: &'static str,
 }
@@ -115,12 +114,8 @@ impl Identity {
         roots
             .add_der(root)
             .map_err(|e| format!("root certificate: {e:?}"))?;
-        Ok(Self {
-            leaf,
-            key,
-            roots,
-            kind,
-        })
+        let own = tls::Identity::new(vec![leaf], key).map_err(|e| format!("identity: {e:?}"))?;
+        Ok(Self { own, roots, kind })
     }
 
     fn from_args(args: &mut Args) -> Result<Self, Failure> {
@@ -149,48 +144,18 @@ const BULK_SUITES: &[(&str, SupportedCipherSuite)] = &[
     ),
 ];
 
-fn client_builder(
-    identity: &Identity,
-    version: ProtocolVersion,
-    suites: &[SupportedCipherSuite],
-) -> ConfigBuilder {
-    Config::builder()
-        .os_rng()
-        .versions(version, version)
-        .cipher_suites(suites)
+fn client_config(identity: &Identity, policy: ClientPolicy) -> Result<ClientConfig, Failure> {
+    ClientConfig::builder(policy)
         .roots(identity.roots.clone())
         .server_name("localhost")
-}
-
-fn client_config(
-    identity: &Identity,
-    version: ProtocolVersion,
-    suites: &[SupportedCipherSuite],
-) -> Result<Config, Failure> {
-    client_builder(identity, version, suites)
         .build()
         .map_err(|e| format!("client config: {e:?}"))
 }
 
-fn server_config(
-    identity: &Identity,
-    version: ProtocolVersion,
-    suites: Option<&[SupportedCipherSuite]>,
-    groups: Option<&[NamedGroup]>,
-) -> Result<Config, Failure> {
-    let builder = Config::builder()
-        .os_rng()
-        .versions(version, version)
-        .identity(vec![identity.leaf.clone()], identity.key.clone());
-    let builder = match suites {
-        Some(suites) => builder.cipher_suites(suites),
-        None => builder,
-    };
-    let builder = match groups {
-        Some(groups) => builder.key_exchange_groups(groups),
-        None => builder,
-    };
-    builder.build().map_err(|e| format!("server config: {e:?}"))
+fn server_config(identity: &Identity, policy: ServerPolicy) -> Result<ServerConfig, Failure> {
+    ServerConfig::builder(policy, identity.own.clone())
+        .build()
+        .map_err(|e| format!("server config: {e:?}"))
 }
 
 /// Moves whatever `from` has to send into `to`. Returns the bytes moved.
@@ -250,10 +215,10 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
         .map(|(_, suite)| *suite)
         .ok_or("unknown suite")?;
     let version = suite.version();
-    let client = client_config(&identity, version, &[suite])?;
-    let server = server_config(&identity, version, Some(&[suite]), None)?;
+    let client = client_config(&identity, ClientPolicy::public().cipher_suites(&[suite]))?;
+    let server = server_config(&identity, ServerPolicy::public().cipher_suites(&[suite]))?;
     let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
-    let mut s = Connection::server(&server).map_err(|e| format!("server: {e:?}"))?;
+    let mut s = Connection::server(&server);
     let mut wire = Vec::new();
     handshake(&mut c, &mut s, &mut wire)?;
     // Whatever follows the handshake, so the window carries only
@@ -350,11 +315,14 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
         [CHACHA, AES]
     };
     let version = ProtocolVersion::TLSv1_2;
-    let client = client_config(&identity, version, &offer)?;
+    let client = client_config(&identity, ClientPolicy::public().cipher_suites(&offer))?;
     // The server keeps its own suite list and order: which suite it picks
     // from the offer is the question. The group is X25519, so that the cost does
     // not follow the server's default.
-    let server = server_config(&identity, version, None, Some(&[NamedGroup::X25519]))?;
+    let policy = ServerPolicy::public()
+        .versions(&[version])
+        .key_exchange_groups(&[NamedGroup::X25519]);
+    let server = server_config(&identity, policy)?;
     report.put("order", order.as_str());
     report.put(
         "offered",
@@ -373,7 +341,7 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     phases.open_window();
     for _ in 0..count {
         let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
-        let mut s = Connection::server(&server).map_err(|e| format!("server: {e:?}"))?;
+        let mut s = Connection::server(&server);
         handshake(&mut c, &mut s, &mut wire)?;
         if c.negotiated_version() != Some(version) {
             return Err(format!("negotiated {:?}", c.negotiated_version()));
@@ -392,23 +360,15 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     Ok(())
 }
 
-/// The key shares `tls-key-exchange` takes, by its `--shares` name.
+/// The key shares `tls-key-exchange` takes, by its `--shares` name: all that a client of the
+/// public profile can be told to send.
 const SHARES: &[(&str, &[NamedGroup])] = &[
     ("hybrid", &[NamedGroup::X25519MlKem768]),
     (
         "hybrid-p384",
         &[NamedGroup::X25519MlKem768, NamedGroup::Secp384r1],
     ),
-    (
-        "hybrid-x25519-p256",
-        &[
-            NamedGroup::X25519MlKem768,
-            NamedGroup::X25519,
-            NamedGroup::Secp256r1,
-        ],
-    ),
     ("p384", &[NamedGroup::Secp384r1]),
-    ("x25519", &[NamedGroup::X25519]),
 ];
 
 /// The groups its server accepts, by its `--server` name.
@@ -441,19 +401,13 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
         .find(|(name, _)| *name == server_name)
         .map(|(_, group)| *group)
         .ok_or("unknown server group")?;
-    let version = ProtocolVersion::TLSv1_3;
-    // The offer is the same for all shares, and as long as the default one.
-    let client = client_builder(&identity, version, &[SUITE])
-        .key_exchange_groups(&[
-            NamedGroup::X25519MlKem768,
-            NamedGroup::Secp384r1,
-            NamedGroup::X25519,
-            NamedGroup::Secp256r1,
-        ])
-        .key_shares(shares)
-        .build()
-        .map_err(|e| format!("client config: {e:?}"))?;
-    let server = server_config(&identity, version, Some(&[SUITE]), Some(&[accepted]))?;
+    // The offer is the default one for all shares.
+    let policy = ClientPolicy::public().cipher_suites(&[SUITE]);
+    let client = client_config(&identity, policy.first_shares(shares))?;
+    let policy = ServerPolicy::public()
+        .cipher_suites(&[SUITE])
+        .key_exchange_groups(&[accepted]);
+    let server = server_config(&identity, policy)?;
     report.put("work", work.as_str());
     report.put("shares", shares_name.as_str());
     report.put("server", server_name.as_str());
@@ -471,7 +425,7 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
             black_box(&wire);
             continue;
         }
-        let mut s = Connection::server(&server).map_err(|e| format!("server: {e:?}"))?;
+        let mut s = Connection::server(&server);
         handshake(&mut c, &mut s, &mut wire)?;
         if c.negotiated_group() != Some(accepted) {
             return Err(format!("negotiated {:?}", c.negotiated_group()));

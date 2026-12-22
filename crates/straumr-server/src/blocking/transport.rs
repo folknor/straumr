@@ -351,7 +351,7 @@ impl Transport {
             conn.left(end).map_err(Failed::wire)?;
             let tcp = slot.tcp().ok_or(io::ErrorKind::Unsupported);
             let stream = crate::tls::Stream::accept(
-                acceptor.connection().map_err(Failed::internal)?,
+                acceptor.connection(),
                 tcp.map_err(|kind| Failed::internal(kind.into()))?,
                 Some((Arc::clone(slot), conn.drain)),
                 end.min(conn.total),

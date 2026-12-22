@@ -211,6 +211,23 @@ pub(crate) fn try_alpn_protocols(protocols: &[&[u8]]) -> Result<RawExtension, Er
     Ok(alpn_protocols(protocols))
 }
 
+/// Whether each of `protocols` can be named in an ALPN extension (RFC 7301 section 3.1).
+pub(crate) fn alpn_names(protocols: &[Vec<u8>]) -> bool {
+    let named = |p: &Vec<u8>| (1..=usize::from(u8::MAX)).contains(&p.len());
+    protocols.iter().all(named)
+}
+
+/// Whether every hello of a client can offer `protocols` whatever else it has to say, which is
+/// 49151 bytes with one for the length of each. Its extensions
+/// have 16 bits for their length (RFC 8446 section 4.1.2). A cookie of the server's can be
+/// among them, and the rest, with the longest name and every key share, is far below
+/// 8 KiB.
+pub(crate) fn alpn_fits(protocols: &[Vec<u8>]) -> bool {
+    const MOST: usize = u16::MAX as usize - crate::tls::limits::MAX_HRR_COOKIE_LEN - 8 * 1024;
+    let size = protocols.iter().map(|p| 1 + p.len());
+    size.fold(0, usize::saturating_add) <= MOST
+}
+
 /// Parses an ALPN extension body. Returns the list of protocol names.
 pub(crate) fn parse_alpn(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     let mut outer = ReadCursor::new(body);
@@ -385,6 +402,12 @@ pub(crate) fn staples_fit(ocsp: Option<&[u8]>, crl: Option<&[u8]>) -> bool {
         staple.map_or(0, |der| der.len().saturating_add(framing))
     };
     block(ocsp, 8).saturating_add(block(crl, 4)) <= usize::from(u16::MAX)
+}
+
+/// The same for TLS 1.2, which has a message for an OCSP response, with a type before it, and
+/// 24 bits for either length.
+pub(crate) fn status_fits(ocsp: Option<&[u8]>) -> bool {
+    ocsp.is_none_or(|der| der.len() < (1 << 24) - 4)
 }
 
 /// `status_request` for a TLS 1.2 ServerHello (RFC 6066 §8): an empty body

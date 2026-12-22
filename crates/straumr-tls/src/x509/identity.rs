@@ -31,7 +31,7 @@ impl Certificate {
         .unwrap()
     }
 
-    /// Create an ephemeral P-256 server identity with an IP SAN for 127.0.0.1.
+    /// Create an ephemeral P-384 server identity with an IP SAN for 127.0.0.1.
     /// Additional names may be DNS names or IPv4/IPv6 addresses.
     pub fn loopback_server(
         validity: &Validity,
@@ -62,7 +62,7 @@ impl Certificate {
                 names.push(san);
             }
         }
-        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
         let mut serial = [0; 8];
         rng.try_fill_bytes(&mut serial).map_err(Error::Entropy)?;
         let cert = Self::self_signed_with_extensions(

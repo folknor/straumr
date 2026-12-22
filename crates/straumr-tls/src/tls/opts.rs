@@ -5,10 +5,9 @@
 use super::ProtocolVersion;
 use super::SigningKey;
 use super::codec::SignatureScheme;
-use super::config::{CertificateVerification, ChainStatus, NameCheck};
-use super::crypto::sign::LeafRsaForm;
+use super::config::{CertificateVerification, ChainStatus, Common, NameCheck};
 use super::{
-    CertificateVerifier, ClientAuth, Clock, Config, CrlStore, IssuerPolicy, KeyLog,
+    CertificateVerifier, ClientAuth, Clock, CrlStore, Identity, IssuerPolicy, KeyLog,
     RecordSizeLimit, RootCertStore,
 };
 use crate::signature_registry::SignaturePolicy;
@@ -42,71 +41,51 @@ pub(crate) struct EngineCommon {
 }
 
 impl EngineCommon {
-    pub(crate) fn new(
-        config: &Config,
-        client_verifier: Option<Arc<dyn CertificateVerifier>>,
-    ) -> Self {
-        let Config {
+    /// What both roles have. The rest is that of a client or a server with nothing else
+    /// set, and for the role to fill in.
+    pub(crate) fn of(common: &Common, signatures: SignaturePolicy, issuers: IssuerPolicy) -> Self {
+        // Exhaustive, so that no setting is forgotten.
+        let Common {
             clock,
-            identity,
-            roots,
+            rng: _,
             crls,
-            signature_policy,
-            issuer_policy,
-            server_auth,
             verification_time,
-            client_auth,
-            stapled_ocsp_response,
-            request_stapled_crl,
             alpn_protocols,
-            prefer_server_cipher_order,
             record_size_limit,
             require_extended_master_secret,
             key_log,
             certificate_verifier,
-            // The facade, version planning and version-specific engines
-            // consume these fields directly. Keep the match exhaustive.
-            min_version: _,
-            max_version: _,
-            server_name: _,
-            stapled_crl: _,
-            #[cfg(test)]
-                chain_ocsp_responses: _,
-            cipher_suites: _,
-            key_shares: _,
-            key_exchange_groups: _,
-            rng: _,
-            signer: _,
-            // Worked out from the options above, not one of them.
-            engines: _,
-        } = config;
-
+        } = common;
         Self {
             clock: Arc::clone(clock),
-            roots: roots.clone(),
             crls: crls.clone(),
-            signature_policy: signature_policy.clone(),
-            issuer_policy: issuer_policy.clone(),
+            signature_policy: signatures,
+            issuer_policy: issuers,
             verification_time: verification_time.clone(),
             alpn_protocols: alpn_protocols.clone(),
             record_size_limit: *record_size_limit,
             key_log: key_log.clone(),
             certificate_verifier: certificate_verifier.clone(),
-            client_auth: client_auth.clone(),
-            stapled_ocsp_response: stapled_ocsp_response.clone(),
-            request_stapled_crl: *request_stapled_crl,
             require_extended_master_secret: *require_extended_master_secret,
 
-            client_verifier,
-            chain_status: server_auth.chain_status(),
-            name_check: server_auth.name_check(),
-            identity: identity.as_ref().and_then(|id| {
-                // `Config::validate` refuses an identity without a chain.
-                let chain = id.cert_chain.clone()?;
-                Some(Arc::new(EngineIdentity::from_key(chain, id.key.clone())))
-            }),
-            prefer_client_order: !prefer_server_cipher_order,
+            roots: RootCertStore::new(),
+            client_auth: None,
+            stapled_ocsp_response: None,
+            request_stapled_crl: false,
+            client_verifier: None,
+            chain_status: ChainStatus::Verified,
+            name_check: NameCheck::Required,
+            identity: None,
+            prefer_client_order: false,
         }
+    }
+
+    /// The rules that a peer is judged by, with these roots.
+    pub(crate) fn policy_over(&self, roots: &RootCertStore) -> super::CertificatePolicy {
+        super::CertificatePolicy::new(roots.clone())
+            .with_crls(self.crls.clone())
+            .with_signature_policy(self.signature_policy.clone())
+            .with_issuer_policy(self.issuer_policy.clone())
     }
 
     /// Whether a client asks for OCSP responses. It has to refuse the server over one
@@ -131,7 +110,11 @@ impl EngineCommon {
 #[cfg(test)]
 impl Default for EngineCommon {
     fn default() -> Self {
-        Self::new(&Config::default(), None)
+        Self::of(
+            &Common::default(),
+            SignaturePolicy::modern(),
+            IssuerPolicy::default(),
+        )
     }
 }
 
@@ -142,7 +125,9 @@ pub(crate) struct EngineIdentity {
     chain: crate::tls::CertChain,
     /// Signing key paired with the leaf certificate.
     pub(crate) key: SigningKey,
-    pub(crate) form: LeafRsaForm,
+    /// What it signs with and the policy permits, by version. Its own order counts.
+    pub(crate) schemes12: Vec<SignatureScheme>,
+    pub(crate) schemes13: Vec<SignatureScheme>,
     /// See [`chain_is_listed`](Self::chain_is_listed). `None` within if nothing that a
     /// server lists would do.
     needed: std::sync::OnceLock<Option<Vec<SignatureScheme>>>,
@@ -152,9 +137,9 @@ pub(crate) struct EngineIdentity {
 fn needed_schemes(chain: &[Vec<u8>]) -> Option<Vec<SignatureScheme>> {
     use crate::rsa::RsaPolicy;
     use crate::x509::Certificate;
-    let certs = chain
-        .iter()
-        .map(|der| Certificate::from_der(der.clone()).ok());
+    // All of a certificate has to be readable. Its outer algorithm alone could name one that
+    // it does not have inside.
+    let certs = chain.iter().map(|der| Certificate::parse_der(der).ok());
     let certs: Vec<Certificate> = certs.collect::<Option<_>>()?;
     let key = |cert: &Certificate| {
         cert.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
@@ -181,9 +166,23 @@ fn needed_schemes(chain: &[Vec<u8>]) -> Option<Vec<SignatureScheme>> {
 }
 
 impl EngineIdentity {
-    pub(crate) fn from_key(chain: crate::tls::CertChain, key: SigningKey) -> Self {
+    pub(crate) fn new(identity: &Identity, policy: &SignaturePolicy) -> Self {
         Self {
-            form: key.leaf_form(chain.as_slice()),
+            schemes12: identity.schemes(ProtocolVersion::TLSv1_2, policy),
+            schemes13: identity.schemes(ProtocolVersion::TLSv1_3, policy),
+            chain: identity.chain().clone(),
+            key: identity.key().clone(),
+            needed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// One that no policy was asked about, and whose certificates need not be any.
+    #[cfg(test)]
+    pub(crate) fn from_key(chain: crate::tls::CertChain, key: SigningKey) -> Self {
+        let form = key.leaf_form(chain.as_slice());
+        Self {
+            schemes12: key.schemes(ProtocolVersion::TLSv1_2, Some(form)),
+            schemes13: key.schemes(ProtocolVersion::TLSv1_3, Some(form)),
             chain,
             key,
             needed: std::sync::OnceLock::new(),
@@ -214,13 +213,19 @@ impl EngineIdentity {
         )
     }
 
-    /// No overlap with the CertificateRequest means an empty Certificate.
-    pub(crate) fn scheme_for_request(
+    /// What to sign a handshake of `version` with, for a peer that takes `offered`. With
+    /// nothing in common a client sends no certificate, and a server refuses.
+    pub(crate) fn negotiate(
         &self,
+        version: ProtocolVersion,
         offered: &[SignatureScheme],
     ) -> Option<SignatureScheme> {
-        self.key
-            .negotiate(ProtocolVersion::TLSv1_3, self.form, offered)
+        let own = if version == ProtocolVersion::TLSv1_2 {
+            &self.schemes12
+        } else {
+            &self.schemes13
+        };
+        own.iter().copied().find(|s| offered.contains(s))
     }
 
     /// Whether a TLS 1.2 server listed what every certificate is signed with (RFC 5246

@@ -16,7 +16,7 @@ use straumr_proxy::{
         TlsStream,
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::OsRng,
-        tls::{Config, Connection, RootCertStore, SigningKey},
+        tls::{Connection, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     },
 };
@@ -24,7 +24,7 @@ use straumr_proxy::{
 pub const LIMIT: Duration = Duration::from_secs(20);
 
 /// A server certificate for localhost and the policy that trusts only it.
-pub fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
+pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
@@ -40,12 +40,13 @@ pub fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
     .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
-    let config = Config::builder()
-        .os_rng()
-        .alpn(alpn.iter().map(|p| p.to_vec()).collect())
-        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build()
-        .unwrap();
+    let config = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
+    )
+    .alpn(alpn.iter().map(|p| p.to_vec()).collect())
+    .build()
+    .unwrap();
     (config, TlsPolicy::with_roots(roots))
 }
 
@@ -113,7 +114,7 @@ pub fn https_origin() -> (SocketAddr, Log, TlsPolicy) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |s| {
-        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config).unwrap()) {
+        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config)) {
             http(&mut s, &seen);
         }
     });
@@ -125,7 +126,7 @@ pub fn https_origin() -> (SocketAddr, Log, TlsPolicy) {
 pub struct Rules {
     /// The exact `Proxy-Authorization` value, or `user\0password` for SOCKS.
     pub login: Option<String>,
-    pub tls: Option<Config>,
+    pub tls: Option<ServerConfig>,
     pub door: Arc<Door>,
 }
 
@@ -155,7 +156,7 @@ pub fn proxy(rules: Rules) -> (SocketAddr, Log) {
                 let mut client = s.try_clone().unwrap();
                 tunnel(&mut client, &rules, &seen).map(|up| splice(s, up))
             }
-            Some(config) => TlsStream::new(s, Connection::server(config).unwrap())
+            Some(config) => TlsStream::new(s, Connection::server(config))
                 .and_then(|mut tls| tunnel(&mut tls, &rules, &seen).map(|up| relay(tls, up))),
         });
     });

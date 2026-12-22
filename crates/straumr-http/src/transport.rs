@@ -570,7 +570,8 @@ mod tests {
         use std::net::TcpListener;
         use straumr_tls::{
             tls::{
-                AlertDescription, Config, Connection, Error as TlsError, RootCertStore, SigningKey,
+                AlertDescription, Connection, Error as TlsError, Identity, RootCertStore,
+                ServerConfig, ServerPolicy, SigningKey,
             },
             x509::{Certificate, Time, Validity},
         };
@@ -586,18 +587,19 @@ mod tests {
         let (cert, key) = Certificate::loopback_server(&validity, &["2001:db8::1"]).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_der(cert.to_der().to_vec()).unwrap();
-        let server = Config::builder()
-            .os_rng()
-            .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-            .build()
-            .unwrap();
+        let server = ServerConfig::builder(
+            ServerPolicy::public(),
+            Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
+        )
+        .build()
+        .unwrap();
         let peer = std::thread::spawn(move || {
             let accept = || {
                 let socket = listener.accept().unwrap().0;
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                TlsStream::new(socket, Connection::server(&server).unwrap())
+                TlsStream::new(socket, Connection::server(&server))
             };
             assert_eq!(accept().unwrap().connection().peer_server_name(), None);
             let error = accept().unwrap_err();

@@ -1,6 +1,10 @@
-use crate::tls::{ConfigBuilder, RootCertStore};
-impl ConfigBuilder {
+use crate::tls::{ClientConfigBuilder, RootCertStore};
+impl ClientConfigBuilder {
     /// Disables authentication of the peer. Exposes traffic to active interception.
+    ///
+    /// The policy still decides about the key of the leaf and the handshake signature, and
+    /// its rule for issuers is not applied. The private profile does not permit this:
+    /// [`ConfigError::NotInProfile`](crate::tls::ConfigError::NotInProfile).
     pub fn dangerously_accept_invalid_certificates(self) -> Self {
         self.verify_certificates(false)
     }
@@ -19,10 +23,11 @@ impl ConfigBuilder {
     /// `system_trust` bring the name check back, and
     /// `dangerously_accept_invalid_certificates` before it is undone, which
     /// leaves the configured roots. It holds for every connection made from
-    /// the configuration, whatever name [`Config::with_server_name`] gives
-    /// it, so keep a separate configuration for the server that needs it.
+    /// the configuration, whatever name [`ClientConfig::with_server_name`] gives
+    /// it, so keep a separate configuration for the server that needs it. The private
+    /// profile does not permit it.
     ///
-    /// [`Config::with_server_name`]: crate::tls::Config::with_server_name
+    /// [`ClientConfig::with_server_name`]: crate::tls::ClientConfig::with_server_name
     pub fn dangerously_accept_invalid_hostnames(self) -> Self {
         self.exempt_name()
     }

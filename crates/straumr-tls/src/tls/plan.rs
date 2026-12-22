@@ -35,6 +35,7 @@ impl Wanted<'_> {
         self.versions.each().contains(&version)
     }
 
+    /// Without repetitions, for the versions wanted.
     fn suites(&self) -> Vec<SuiteParams> {
         let all = match self.suites {
             Some(list) => list.iter().map(|suite| suite.params()).collect(),
@@ -52,13 +53,12 @@ impl Wanted<'_> {
         suites
     }
 
-    /// The versions that the range, the suites and the groups leave, before
+    /// The versions that the range, `suites` and the groups leave, before
     /// anything is asked about signatures. The same for both roles.
-    pub(crate) fn negotiable(&self) -> Result<Versions, ConfigError> {
+    fn negotiable(&self, suites: &[SuiteParams]) -> Result<Versions, ConfigError> {
         if self.groups.is_empty() {
             return Err(ConfigError::NoUsableGroups);
         }
-        let suites = self.suites();
         let has = |version| suites.iter().any(|s| s.version() == version);
         let (new, old) = (has(ProtocolVersion::TLSv1_3), has(ProtocolVersion::TLSv1_2));
         if !new && !old {
@@ -143,6 +143,8 @@ impl ClientPlan {
     /// The requested groups stay as they are, then TLS 1.3 has precedence, and then
     /// as much as possible is offered.
     ///
+    /// `shares` are some of those by default, or `None` for all of them.
+    ///
     /// This does not work by striking out what is not acceptable until nothing
     /// changes. An ECDSA scheme can be unacceptable because of the suites of TLS 1.2,
     /// and is what TLS 1.3 needs once those are gone.
@@ -151,14 +153,13 @@ impl ClientPlan {
         shares: Option<&[NamedGroup]>,
     ) -> Result<Self, ConfigError> {
         let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
-        let shares = groups::first_shares(wanted.groups, shares)?;
-        let negotiable = wanted.negotiable()?;
+        let suites = wanted.suites();
+        let negotiable = wanted.negotiable(&suites)?;
         let new = if negotiable == Versions::Tls12 {
             Vec::new()
         } else {
             wanted.schemes(v13)
         };
-        let suites = wanted.suites();
         let has =
             |kind| negotiable != Versions::Tls13 && suites.iter().any(|s| s.sig_kind == Some(kind));
 
@@ -206,7 +207,7 @@ impl ClientPlan {
             shares: if versions == Versions::Tls12 {
                 Vec::new()
             } else {
-                shares
+                shares.map_or_else(|| groups::first_shares(wanted.groups), <[_]>::to_vec)
             },
             suites: suites
                 .iter()
@@ -240,26 +241,21 @@ pub(crate) struct ServerPlan {
     pub versions: Versions,
     /// Best first.
     pub groups: Vec<NamedGroup>,
+    /// Those of TLS 1.2 are of the kind that the server's key needs.
     pub suites: Vec<SuiteParams>,
 }
 
 impl ServerPlan {
-    /// If it asks for certificates, a version in which no client could sign is off.
-    pub(crate) fn new(wanted: &Wanted<'_>, asks_clients: bool) -> Result<Self, ConfigError> {
-        let negotiable = wanted.negotiable()?;
-        let signs = |version| {
-            negotiable.each().contains(&version)
-                && (!asks_clients || !wanted.schemes(version).is_empty())
-        };
-        let versions = Versions::from_flags(
-            signs(ProtocolVersion::TLSv1_2),
-            signs(ProtocolVersion::TLSv1_3),
-        )
-        .ok_or(ConfigError::NoUsableSignatureSchemes)?;
+    /// For a server whose key goes with suites of this `kind`. The versions wanted are
+    /// those in which it can sign, so there is a permitted signature in each. That is also
+    /// one that a client could make, if the server asks for certificates.
+    pub(crate) fn new(wanted: &Wanted<'_>, kind: SigKind) -> Result<Self, ConfigError> {
+        let mut suites = wanted.suites();
+        suites.retain(|s| s.sig_kind.is_none_or(|needed| needed == kind));
         Ok(Self {
-            versions,
+            versions: wanted.negotiable(&suites)?,
             groups: wanted.groups.to_vec(),
-            suites: wanted.suites(),
+            suites,
         })
     }
 

@@ -10,7 +10,7 @@
 //!
 //! [`KeyLog`] is the trait every TLS engine in this crate calls into
 //! when it derives a logged secret. The sink is registered once, on the
-//! [`super::Config`], and the engine invokes
+//! [`super::ClientConfig`] or [`super::ServerConfig`], and the engine invokes
 //! [`KeyLog::log`] right after each derivation. When no sink is registered
 //! (the default), nothing is logged and the engine fast-paths the
 //! [`Option::is_some`] check.
@@ -32,11 +32,11 @@
 //!
 //! ```ignore
 //! use std::sync::Arc;
-//! use straumr_tls::tls::{Config, WriterKeyLog};
+//! use straumr_tls::tls::{ClientConfig, ClientPolicy, WriterKeyLog};
 //!
 //! let f = std::fs::OpenOptions::new()
 //!     .create(true).append(true).open("keys.log").unwrap();
-//! let cfg = Config::builder()
+//! let cfg = ClientConfig::builder(ClientPolicy::public())
 //!     .key_log(Arc::new(WriterKeyLog::new(f)))
 //!     .build()
 //!     .unwrap();
@@ -50,7 +50,7 @@ use alloc::sync::Arc;
 /// cheap: don't block on the network, don't take a slow lock. A
 /// `Mutex<impl Write>` is fine.
 ///
-/// `Send + Sync` because the same [`super::Config`] (and therefore the same
+/// `Send + Sync` because the same configuration (and therefore the same
 /// `Arc<dyn KeyLog>`) can back multiple concurrent connections.
 pub trait KeyLog: Send + Sync {
     /// Record a secret. `label` is the NSS canonical label (e.g.
@@ -104,7 +104,7 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
 
 /// Opens `path` with `O_CREATE | O_APPEND` and (on Unix) mode `0o600`,
 /// returning a [`WriterKeyLog`] ready to register on a
-/// [`super::ConfigBuilder`]. The 0o600 mode keeps the file readable only
+/// `key_log` of a configuration. The 0o600 mode keeps the file readable only
 /// by its owner - these secrets are sensitive.
 ///
 /// The path is opened without following a symbolic link at `path` itself

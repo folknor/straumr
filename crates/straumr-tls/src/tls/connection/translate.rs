@@ -1,19 +1,25 @@
-//! From a [`Config`] to the engines' own configurations: one translator per
-//! (version, role), each built once per configuration and shared by every
-//! connection made from it, plus the verifier a client engine runs.
+//! What connections share: everything the engines need, worked out once when a
+//! configuration is built, plus the verifier a client engine runs. Nothing in here can
+//! fail for a peer.
 
 use crate::tls::ReferenceName;
 use alloc::sync::Arc;
 
 use super::super::config::{
-    Config, ConfigError, NameCheck, PlatformVerifier, ServerAuth, Versions,
+    ClientSettings, Common, NameCheck, PlatformVerifier, ServerAuth, ServerSettings, Versions,
 };
+use super::super::conn;
 use super::super::error::{AlertDescription, Error};
 use super::super::groups;
-use super::super::opts::EngineCommon;
+use super::super::opts::{EngineCommon, EngineIdentity};
+use super::super::plan::{ClientPlan, ServerPlan};
+use super::super::policy::{Offer, Resolved};
 use super::super::version::ProtocolVersion;
-use super::super::{CertificateError, CertificateReason, VerifierError};
-use super::{ConfigRng, config_rng};
+use super::super::{
+    CertificateError, CertificateReason, CertificateVerifier, ConfigError, EntropySource,
+    HandshakeSigner, VerifierError,
+};
+use super::ConfigRng;
 
 /// A platform verifier with what the configuration adds to it.
 struct Platform {
@@ -35,7 +41,7 @@ impl Platform {
         }
     }
 }
-impl super::super::CertificateVerifier for Platform {
+impl CertificateVerifier for Platform {
     fn blocks(&self) -> bool {
         match &self.verifier {
             PlatformVerifier::Opaque(verifier) => verifier.blocks(),
@@ -83,80 +89,102 @@ fn issuer_unknown(refusal: &CertificateError) -> bool {
         }
 }
 
-/// The verifier a client engine runs: a platform verifier wrapped with the
-/// configuration's policies, or the configured one.
-/// `Config::validate` already refused a platform verifier beside any other
-/// trust input.
-fn client_verifier(cfg: &Config) -> Option<Arc<dyn super::super::CertificateVerifier>> {
-    match &cfg.server_auth {
-        ServerAuth::Platform(verifier, _) => Some(Arc::new(Platform {
-            verifier: verifier.clone(),
-            policy: cfg.signature_policy.clone(),
-            #[cfg(feature = "system-trust")]
-            issuers: cfg.issuer_policy.clone(),
-        })),
-        _ => cfg.certificate_verifier.clone(),
+fn entropy(common: &Common) -> Result<Arc<dyn EntropySource>, ConfigError> {
+    common.rng.clone().ok_or_else(|| {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
+        ConfigError::MissingEntropySource
+    })
+}
+
+/// What every connection of a [`ClientConfig`](super::super::ClientConfig) is made from.
+pub(crate) struct ClientEngines {
+    pub(crate) common: Arc<EngineCommon>,
+    pub(crate) plan: ClientPlan,
+    /// The plan again, for whoever asks.
+    pub(crate) offer: Arc<Offer>,
+    pub(crate) signer: Option<Arc<dyn HandshakeSigner>>,
+    pub(crate) rng: Arc<dyn EntropySource>,
+}
+
+impl ClientEngines {
+    pub(crate) fn new(
+        settings: &ClientSettings,
+        resolved: Resolved<ClientPlan>,
+    ) -> Result<Self, ConfigError> {
+        let Resolved {
+            plan,
+            signatures,
+            issuers,
+        } = resolved;
+        // The verifier that runs: that of the platform with what this adds to it, or the
+        // one of the caller's that stands beside the built-in check.
+        let verifier: Option<Arc<dyn CertificateVerifier>> = match &settings.server_auth {
+            ServerAuth::Platform(verifier, _) => Some(Arc::new(Platform {
+                verifier: verifier.clone(),
+                policy: signatures.clone(),
+                #[cfg(feature = "system-trust")]
+                issuers: issuers.clone(),
+            })),
+            _ => settings.common.certificate_verifier.clone(),
+        };
+        let identity = settings.identity.as_ref();
+        let common = EngineCommon {
+            roots: settings.roots.clone(),
+            request_stapled_crl: settings.request_stapled_crl,
+            client_verifier: verifier,
+            chain_status: settings.server_auth.chain_status(),
+            name_check: settings.server_auth.name_check(),
+            identity: identity.map(|id| Arc::new(EngineIdentity::new(id, &signatures))),
+            ..EngineCommon::of(&settings.common, signatures, issuers)
+        };
+        Ok(Self {
+            common: Arc::new(common),
+            offer: Arc::new(Offer::of(&plan)),
+            plan,
+            signer: identity.and_then(|id| id.signer().cloned()),
+            rng: entropy(&settings.common)?,
+        })
     }
-}
 
-pub(super) fn common(cfg: &Config) -> Arc<EngineCommon> {
-    Arc::clone(
-        cfg.engines
-            .common
-            .get_or_init(|| Arc::new(EngineCommon::new(cfg, client_verifier(cfg)))),
-    )
-}
+    pub(super) fn tls13(
+        &self,
+        server_name: Option<ReferenceName>,
+    ) -> Result<conn::ClientConnection, Error> {
+        let config = conn::ClientConfig::new(Arc::clone(&self.common), self.plan.clone());
+        conn::ClientConnection::new(config, server_name, &mut ConfigRng::new(&self.rng))
+    }
 
-fn tls13_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig, Error> {
-    let plan = cfg.client_plan()?;
-    Ok(super::super::conn::ClientConfig::new(common(cfg), plan))
-}
+    fn tls12_config(&self) -> conn::ClientConfig12 {
+        conn::ClientConfig12::new(Arc::clone(&self.common), self.plan.clone())
+    }
 
-pub(super) fn build_tls13_client(
-    cfg: &Config,
-) -> Result<super::super::conn::ClientConnection, Error> {
-    let cc = cfg
-        .engines
-        .client13
-        .get_or_init(|| tls13_client_config(cfg))
-        .clone()?;
-    super::super::conn::ClientConnection::new(cc, cfg.server_name.clone(), &mut config_rng(cfg)?)
-}
+    pub(super) fn tls12(
+        &self,
+        server_name: Option<ReferenceName>,
+    ) -> Result<conn::ClientConnection12, Error> {
+        let config = self.tls12_config();
+        conn::ClientConnection12::new(config, server_name, &mut ConfigRng::new(&self.rng))
+    }
 
-/// Assembles the per-engine TLS 1.2 client config from the public `Config`.
-/// Shared by [`build_tls12_client`] (fresh handshake) and
-/// [`Downgrade::adopt`] (version-spanning downgrade).
-fn tls12_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig12, Error> {
-    let plan = cfg.client_plan()?;
-    Ok(super::super::conn::ClientConfig12::new(common(cfg), plan))
-}
-
-fn client12(cfg: &Config) -> Result<super::super::conn::ClientConfig12, Error> {
-    cfg.engines
-        .client12
-        .get_or_init(|| tls12_client_config(cfg))
-        .clone()
+    pub(super) fn downgrade(&self, server_name: Option<ReferenceName>) -> Downgrade {
+        Downgrade {
+            config: self.tls12_config(),
+            server_name,
+            rng: ConfigRng::new(&self.rng),
+        }
+    }
 }
 
 /// What a version-spanning client keeps to build its TLS 1.2 engine should
 /// the server pick 1.2: built when the connection is, so the downgrade needs
 /// no configuration.
 pub(super) struct Downgrade {
-    config: super::super::conn::ClientConfig12,
+    config: conn::ClientConfig12,
     server_name: Option<ReferenceName>,
     rng: ConfigRng,
 }
 
 impl Downgrade {
-    /// What a version-spanning client keeps for a downgrade, or why it
-    /// cannot have one: that fails only a server that does pick TLS 1.2.
-    pub(super) fn new(cfg: &Config) -> Result<Self, Error> {
-        Ok(Downgrade {
-            config: client12(cfg)?,
-            server_name: cfg.server_name.clone(),
-            rng: config_rng(cfg)?,
-        })
-    }
     /// A TLS 1.2 client that adopts an already-sent (hybrid) ClientHello. No
     /// new ClientHello is emitted; the engine resumes at `WaitServerHello`
     /// with the transcript seeded by `sent_ch`.
@@ -164,13 +192,13 @@ impl Downgrade {
         self,
         sent_ch: &[u8],
         signing_seed: Option<super::super::crypto::sign::SigningSeed>,
-    ) -> Result<super::super::conn::ClientConnection12, Error> {
+    ) -> Result<conn::ClientConnection12, Error> {
         let Downgrade {
             config,
             server_name,
             mut rng,
         } = self;
-        super::super::conn::ClientConnection12::adopt_sent_client_hello(
+        conn::ClientConnection12::adopt_sent_client_hello(
             config,
             server_name,
             sent_ch,
@@ -180,77 +208,76 @@ impl Downgrade {
     }
 }
 
-pub(super) fn build_tls12_client(
-    cfg: &Config,
-) -> Result<super::super::conn::ClientConnection12, Error> {
-    let cc = client12(cfg)?;
-    super::super::conn::ClientConnection12::new(cc, cfg.server_name.clone(), &mut config_rng(cfg)?)
+/// The engines of the versions that a server serves.
+pub(crate) enum ServerEngine {
+    Tls12(Arc<conn::ServerConfig12>),
+    Tls13(Arc<conn::ServerConfig>),
+    /// The hello of the client decides.
+    Both {
+        tls13: Arc<conn::ServerConfig>,
+        tls12: Arc<conn::ServerConfig12>,
+    },
 }
 
-fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig, Error> {
-    let common = common(cfg);
-    let identity = common
-        .identity
-        .clone()
-        .ok_or(ConfigError::MissingIdentity)?;
-    let mut sc = super::super::conn::ServerConfig::from_common(common, identity);
-    sc.stapled_crl = cfg.stapled_crl.clone();
-    #[cfg(test)]
-    sc.chain_ocsp_responses
-        .clone_from(&cfg.chain_ocsp_responses);
-    let plan = cfg.server_plan()?;
-    sc.groups = groups::wire(&plan.groups);
-    sc.cipher_suites = plan.suites(ProtocolVersion::TLSv1_3);
-    Ok(sc)
+/// What every connection of a [`ServerConfig`](super::super::ServerConfig) is made from.
+pub(crate) struct ServerEngines {
+    pub(crate) common: Arc<EngineCommon>,
+    pub(crate) engine: ServerEngine,
+    pub(crate) signer: Option<Arc<dyn HandshakeSigner>>,
+    pub(crate) rng: Arc<dyn EntropySource>,
 }
 
-/// The TLS 1.3 server engine configuration, translated once per `Config`
-/// and shared by every connection built from it.
-pub(super) fn server13(cfg: &Config) -> Result<Arc<super::super::conn::ServerConfig>, Error> {
-    cfg.engines
-        .server13
-        .get_or_init(|| tls13_server_config(cfg).map(Arc::new))
-        .clone()
-}
-
-/// [`server13`] for the TLS 1.2 engine.
-pub(super) fn server12(cfg: &Config) -> Result<Arc<super::super::conn::ServerConfig12>, Error> {
-    cfg.engines
-        .server12
-        .get_or_init(|| tls12_server_config(cfg).map(Arc::new))
-        .clone()
-}
-
-pub(super) fn build_tls13_server(
-    cfg: &Config,
-) -> Result<super::super::conn::ServerConnection<ConfigRng>, Error> {
-    Ok(super::super::conn::ServerConnection::new(
-        server13(cfg)?,
-        config_rng(cfg)?,
-    ))
-}
-
-pub(super) fn build_tls12_server(
-    cfg: &Config,
-) -> Result<super::super::conn::ServerConnection12<ConfigRng>, Error> {
-    Ok(super::super::conn::ServerConnection12::new(
-        server12(cfg)?,
-        config_rng(cfg)?,
-    ))
-}
-
-/// The TLS 1.2 engine configuration for a server built from `cfg`.
-fn tls12_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig12, Error> {
-    let common = common(cfg);
-    let identity = common
-        .identity
-        .clone()
-        .ok_or(ConfigError::MissingIdentity)?;
-    let mut sc = super::super::conn::ServerConfig12::from_common(common, identity);
-    let plan = cfg.server_plan()?;
-    sc.groups = groups::wire12(&plan.groups);
-    sc.cipher_suites = plan.suites(ProtocolVersion::TLSv1_2);
-    // The sentinel describes the original offer, before projecting onto 1.2.
-    sc.supports_tls13 = plan.versions != Versions::Tls12;
-    Ok(sc)
+impl ServerEngines {
+    pub(crate) fn new(
+        settings: &ServerSettings,
+        resolved: Resolved<ServerPlan>,
+    ) -> Result<Self, ConfigError> {
+        let Resolved {
+            plan,
+            signatures,
+            issuers,
+        } = resolved;
+        let identity = Arc::new(EngineIdentity::new(&settings.identity, &signatures));
+        let common = Arc::new(EngineCommon {
+            client_auth: settings.client_auth.clone(),
+            stapled_ocsp_response: settings.stapled_ocsp_response.clone(),
+            prefer_client_order: settings.policy.follows_client_order(),
+            ..EngineCommon::of(&settings.common, signatures, issuers)
+        });
+        let tls13 = || {
+            let mut config =
+                conn::ServerConfig::from_common(Arc::clone(&common), Arc::clone(&identity));
+            config.stapled_crl.clone_from(&settings.stapled_crl);
+            #[cfg(test)]
+            config
+                .chain_ocsp_responses
+                .clone_from(&settings.chain_ocsp_responses);
+            config.groups = groups::wire(&plan.groups);
+            config.cipher_suites = plan.suites(ProtocolVersion::TLSv1_3);
+            Arc::new(config)
+        };
+        let tls12 = || {
+            let mut config =
+                conn::ServerConfig12::from_common(Arc::clone(&common), Arc::clone(&identity));
+            config.groups = groups::wire12(&plan.groups);
+            config.cipher_suites = plan.suites(ProtocolVersion::TLSv1_2);
+            // The sentinel is about what the server could have done.
+            config.supports_tls13 = plan.versions != Versions::Tls12;
+            Arc::new(config)
+        };
+        let engine = match plan.versions {
+            Versions::Tls12 => ServerEngine::Tls12(tls12()),
+            Versions::Tls13 => ServerEngine::Tls13(tls13()),
+            Versions::Both => ServerEngine::Both {
+                tls13: tls13(),
+                tls12: tls12(),
+            },
+        };
+        Ok(Self {
+            engine,
+            signer: settings.identity.signer().cloned(),
+            rng: entropy(&settings.common)?,
+            common,
+        })
+    }
 }

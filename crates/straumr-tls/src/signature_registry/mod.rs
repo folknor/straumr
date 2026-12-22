@@ -698,8 +698,19 @@ mod policy {
     }
 
     impl SignaturePolicy {
-        pub(crate) fn is_modern(&self) -> bool {
-            *self == Self::modern()
+        /// Whether it permits on certificates what [`modern`](Self::modern) does, sizes
+        /// included. A verifier that is not told of a policy can stand for that and no
+        /// other.
+        pub(crate) fn has_public_chains(&self) -> bool {
+            let public = Self::modern();
+            let chains = |policy: &Self| -> Vec<AlgorithmId> {
+                let chain = policy
+                    .permitted
+                    .iter()
+                    .filter(|(_, with)| *with == Use::Chain);
+                chain.map(|(id, _)| *id).collect()
+            };
+            self.min_rsa_bits == public.min_rsa_bits && chains(self) == chains(&public)
         }
     }
 
@@ -830,7 +841,7 @@ mod tests {
         assert!(
             SignaturePolicy::modern()
                 .permit(Id::EcdsaP384Sha256)
-                .is_modern()
+                .has_public_chains()
         );
         let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"pairs", b"n", &[]);
         let [p256, p384] = [CurveId::P256, CurveId::P384].map(|curve| {
@@ -1002,11 +1013,17 @@ mod tests {
             modern
                 .clone()
                 .permit(AlgorithmId::EcdsaP384Sha384)
-                .is_modern()
+                .has_public_chains()
         );
-        assert!(!modern.clone().permit(AlgorithmId::Pkcs1Sha512).is_modern());
-        assert!(!modern.clone().with_min_rsa_bits(4096).is_modern());
-        assert!(!modern.permit(AlgorithmId::Pkcs1Sha1).is_modern());
+        // It is permitted on certificates already, and a handshake is another matter.
+        assert!(
+            modern
+                .clone()
+                .permit(AlgorithmId::Pkcs1Sha512)
+                .has_public_chains()
+        );
+        assert!(!modern.clone().with_min_rsa_bits(4096).has_public_chains());
+        assert!(!modern.permit(AlgorithmId::Pkcs1Sha1).has_public_chains());
     }
 
     #[test]

@@ -257,7 +257,7 @@ mod whose_tls {
     };
     use straumr_tls::{
         TlsStream,
-        tls::{Config as TlsConfig, Connection, Error as TlsError},
+        tls::{Connection, Error as TlsError, ServerConfig},
         transport_error,
     };
 
@@ -286,10 +286,14 @@ mod whose_tls {
 
     /// `replies` are given by the proxy in turn, and `origin` is the TLS that is
     /// spoken inside the tunnel after the first of them.
-    fn breaking(replies: &'static [&'static [u8]], origin: Option<TlsConfig>, end: End) -> Route {
+    fn breaking(
+        replies: &'static [&'static [u8]],
+        origin: Option<ServerConfig>,
+        end: End,
+    ) -> Route {
         let (server, policy) = identity(&[b"http/1.1"]);
         let addr = serve(move |socket| {
-            let session = Connection::server(&server).unwrap();
+            let session = Connection::server(&server);
             let mut outer = TlsStream::new(socket, session).unwrap();
             let Some(origin) = &origin else {
                 for reply in replies {
@@ -299,7 +303,7 @@ mod whose_tls {
                 return break_off(outer.get_mut(), end);
             };
             say(&mut outer, OPEN);
-            let mut inner = TlsStream::new(outer, Connection::server(origin).unwrap()).unwrap();
+            let mut inner = TlsStream::new(outer, Connection::server(origin)).unwrap();
             say(&mut inner, PART);
             break_off(inner.get_mut().get_mut(), end);
         });

@@ -14,7 +14,7 @@
 //! 8-byte nonce per record) are different enough that sharing a single type
 //! would obscure both paths.
 //!
-//! Supports mTLS via [`crate::tls::ConfigBuilder::identity`] (sharing the same
+//! Supports mTLS via [`crate::tls::ClientConfigBuilder::identity`] (sharing the same
 //! [`crate::tls::opts::EngineIdentity`] type as the TLS 1.3 client). Every
 //! handshake is a full one. The client offers no session and asks for no
 //! ticket, so a server that sends one all the same breaks the protocol (RFC
@@ -220,22 +220,16 @@ fn key_matches_sig_kind(key: &AnyPublicKey, kind: SigKind) -> bool {
     }
 }
 
-/// RFC 8422 §5.3 constrains the signing curve independently of ECDHE.
-pub(super) fn check_signing_curve(
-    curve: crate::ec::CurveId,
-    groups: &[NamedGroup],
-) -> Result<(), Error> {
+/// Whether a client with these groups can be shown a certificate on `curve`. RFC 8422
+/// §5.3 has them limit it, whatever the key exchange uses.
+pub(super) fn admits_signing_curve(groups: &[NamedGroup], curve: crate::ec::CurveId) -> bool {
     use crate::ec::CurveId;
     let named = match curve {
         CurveId::P256 => NamedGroup::SECP256R1,
         CurveId::P384 => NamedGroup::SECP384R1,
         CurveId::P521 => NamedGroup::SECP521R1,
     };
-    if groups.contains(&named) {
-        Ok(())
-    } else {
-        Err(Error::HandshakeFailure)
-    }
+    groups.contains(&named)
 }
 
 /// The client handshake progress.
@@ -1216,8 +1210,11 @@ impl ClientConnection12 {
                     return Err(Error::HandshakeFailure);
                 }
                 match key {
-                    AnyPublicKey::Ecdsa(key) => {
-                        check_signing_curve(key.curve(), &self.offered_groups)
+                    // Not a lack of common ground: the server saw our groups.
+                    AnyPublicKey::Ecdsa(key)
+                        if !admits_signing_curve(&self.offered_groups, key.curve()) =>
+                    {
+                        Err(Error::HandshakeFailure)
                     }
                     _ => Ok(()),
                 }
@@ -1394,9 +1391,7 @@ impl ClientConnection12 {
         if !cc.chain_is_listed(&cr.sig_schemes) {
             return Ok(None);
         }
-        Ok(cc
-            .key()
-            .negotiate(ProtocolVersion::TLSv1_2, cc.form, &cr.sig_schemes))
+        Ok(cc.negotiate(ProtocolVersion::TLSv1_2, &cr.sig_schemes))
     }
 
     /// mTLS: emit our `Certificate` (TLS 1.2 RFC 5246 §7.4.6). The chain is

@@ -10,7 +10,10 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
 };
-use straumr_tls::tls::{Config, Connection, ProtocolVersion::*};
+use straumr_tls::tls::{
+    ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, ServerConfig,
+    ServerPolicy,
+};
 
 struct Counting;
 
@@ -67,20 +70,19 @@ fn allocations(f: impl FnOnce()) -> usize {
 
 fn pair(version: straumr_tls::tls::ProtocolVersion) -> (Connection, Connection) {
     let (key, cert, _, roots) = support::identity("p256");
-    let server = Config::builder()
-        .os_rng()
-        .identity(vec![cert.to_der().to_vec()], key)
-        .build()
-        .unwrap();
-    let client = Config::builder()
-        .os_rng()
-        .versions(version, version)
+    let server = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
+    )
+    .build()
+    .unwrap();
+    let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
         .roots(roots)
         .server_name("localhost")
         .build()
         .unwrap();
     let mut c = Connection::client(&client).unwrap();
-    let mut s = Connection::server(&server).unwrap();
+    let mut s = Connection::server(&server);
     while !(c.is_handshake_complete() && s.is_handshake_complete()) {
         let a = c.pop().unwrap();
         if !a.is_empty() {

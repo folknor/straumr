@@ -6,8 +6,8 @@ fn malformed_alert_level_sends_decode_error_on_every_engine() {
     for mut peer in [
         Connection::client(&tls12_client_cfg()).unwrap(),
         Connection::client(&tls13_client_cfg()).unwrap(),
-        Connection::server(&tls12_server_cfg()).unwrap(),
-        Connection::server(&tls13_server_cfg()).unwrap(),
+        Connection::server(&tls12_server_cfg()),
+        Connection::server(&tls13_server_cfg()),
     ] {
         // Drain the ClientHello, if any.
         drop(peer.pop());
@@ -38,12 +38,11 @@ fn injected_close_notify_before_handshake_never_completes() {
         let mut c = Connection::client(&cfg).unwrap();
         // Drain the ClientHello so `drive` cannot report `WantWrite`.
         let _ = c.pop().unwrap();
-        assert!(
-            matches!(
-                c.feed(CLOSE_NOTIFY),
-                Err(Error::AlertReceived(AlertDescription::CloseNotify))
-            ),
-            "{name}: pre-handshake close_notify must be fatal"
+        let error = c.feed(CLOSE_NOTIFY).unwrap_err();
+        assert_eq!(
+            error.peer_alert(),
+            Some(AlertDescription::CloseNotify),
+            "{name}"
         );
         assert!(!c.is_handshake_complete(), "{name}");
         assert!(!c.received_close_notify(), "{name}");
@@ -58,7 +57,7 @@ fn injected_close_notify_before_handshake_never_completes() {
         ("server-1.3", tls13_server_cfg()),
     ];
     for (name, cfg) in servers {
-        let mut s = Connection::server(&cfg).unwrap();
+        let mut s = Connection::server(&cfg);
         assert!(
             matches!(
                 s.feed(CLOSE_NOTIFY),
@@ -74,7 +73,7 @@ fn injected_close_notify_before_handshake_never_completes() {
 
     // The version-spanning server never even resolves an engine: it must
     // report neither completion nor progress.
-    let mut auto = Connection::server(&auto_server_cfg()).unwrap();
+    let mut auto = Connection::server(&auto_server_cfg());
     drop(auto.feed(CLOSE_NOTIFY));
     assert!(!auto.is_handshake_complete());
     assert!(auto.send(b"secret").is_err());
@@ -86,7 +85,7 @@ fn injected_close_notify_before_handshake_never_completes() {
 fn close_notify_mid_handshake_is_fatal() {
     const CLOSE_NOTIFY: &[u8] = &[21, 0x03, 0x03, 0, 2, 1, 0];
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls12_server_cfg());
     drop(client.drive());
     let ch = client.pop().unwrap();
     server.feed(&ch).unwrap();
@@ -114,7 +113,7 @@ fn close_notify_mid_handshake_is_fatal() {
 #[test]
 fn close_notify_after_handshake_is_graceful() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls12_server_cfg());
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
     server.close().unwrap();

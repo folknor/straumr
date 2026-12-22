@@ -9,8 +9,9 @@
 use super::codec::SignatureScheme;
 use super::config::{ConfigError, Versions};
 use super::groups::{self, NamedGroup};
+use super::identity::Identity;
 use super::pki::IssuerPolicy;
-use super::plan::{ClientPlan, Wanted};
+use super::plan::{ClientPlan, ServerPlan, Wanted};
 use super::{ProtocolVersion, SupportedCipherSuite};
 use crate::ec::CurveId;
 use crate::signature_registry::{SignaturePolicy, Use};
@@ -20,13 +21,15 @@ use alloc::vec::Vec;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Profile {
     PublicClient,
+    PublicServer,
+    /// The same for both roles.
     Private,
 }
 
 impl Profile {
     const fn versions(self) -> Versions {
         match self {
-            Self::PublicClient => Versions::Both,
+            Self::PublicClient | Self::PublicServer => Versions::Both,
             Self::Private => Versions::Tls13,
         }
     }
@@ -35,6 +38,7 @@ impl Profile {
     const fn groups(self) -> &'static [NamedGroup] {
         match self {
             Self::PublicClient => &NamedGroup::CLIENT,
+            Self::PublicServer => &NamedGroup::SERVER,
             Self::Private => &NamedGroup::PRIVATE,
         }
     }
@@ -46,21 +50,22 @@ impl Profile {
 
     const fn has_rsa(self) -> bool {
         match self {
-            Self::PublicClient => true,
+            Self::PublicClient | Self::PublicServer => true,
             Self::Private => false,
         }
     }
 
     fn signatures(self) -> SignaturePolicy {
         match self {
-            Self::PublicClient => SignaturePolicy::modern(),
+            Self::PublicClient | Self::PublicServer => SignaturePolicy::modern(),
             Self::Private => SignaturePolicy::private(),
         }
     }
 }
 
-/// The part of a policy that goes beyond its profile, in
-/// [`ConfigError::NotInProfile`].
+/// The setting that goes beyond the profile of a policy, in
+/// [`ConfigError::NotInProfile`]. Those that are named after a method of [`ClientPolicy`]
+/// are about [`ServerPolicy`] too, where it has the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PolicySetting {
@@ -77,6 +82,13 @@ pub enum PolicySetting {
     /// [`ClientPolicy::issuers`] accepts issuers with P-256 keys, which this policy
     /// refuses.
     Issuers,
+    /// `require_extended_master_secret(false)`, which the private profile does without.
+    ExtendedMasterSecret,
+    /// `dangerously_accept_invalid_certificates`. The private profile authenticates every
+    /// server.
+    UncheckedCertificates,
+    /// `dangerously_accept_invalid_hostnames`, likewise.
+    UncheckedNames,
 }
 
 impl PolicySetting {
@@ -87,6 +99,15 @@ impl PolicySetting {
             Self::CipherSuites => "a cipher suite is not in the profile of the policy",
             Self::FirstShares => "a first key share is for a group not shared by default",
             Self::Issuers => "the policy refuses every P-256 issuer, and its issuer rule does not",
+            Self::ExtendedMasterSecret => {
+                "the private profile requires Extended Master Secret, and it is switched off"
+            }
+            Self::UncheckedCertificates => {
+                "the private profile checks certificates, and that is switched off"
+            }
+            Self::UncheckedNames => {
+                "the private profile checks server names, and that is switched off"
+            }
         }
     }
 }
@@ -138,7 +159,7 @@ impl Requested {
         if only.iter().any(|version| !has.contains(version)) {
             self.beyond(PolicySetting::Versions);
         }
-        match self.versions.intersect(only) {
+        match self.versions.filter(|version| only.contains(&version)) {
             Some(left) => self.versions = left,
             None => self.fail(ConfigError::NoUsableVersions),
         }
@@ -219,7 +240,7 @@ impl Requested {
         let Some(chosen) = &self.first_shares else {
             return Ok(None);
         };
-        let by_default = groups::first_shares(&self.groups, None)?;
+        let by_default = groups::first_shares(&self.groups);
         if chosen.iter().all(|group| by_default.contains(group)) {
             Ok(Some(chosen))
         } else {
@@ -227,21 +248,50 @@ impl Requested {
         }
     }
 
-    fn client_plan(&self) -> Result<ClientPlan, ConfigError> {
+    /// The versions in which `identity` can sign with something that is permitted. Asked of
+    /// all that are requested, whatever their suites and groups come to: only then is it the
+    /// identity that is not permitted.
+    fn versions_for(&self, identity: Option<&Identity>) -> Result<Versions, ConfigError> {
+        let Some(identity) = identity else {
+            return Ok(self.versions);
+        };
+        let signs = |version| !identity.schemes(version, &self.signatures).is_empty();
+        self.versions
+            .filter(signs)
+            .ok_or(ConfigError::IdentityNotPermitted)
+    }
+
+    /// Works out what this comes to with `identity`. `plan` is the role's part.
+    fn resolve<P>(
+        &self,
+        identity: Option<&Identity>,
+        plan: impl FnOnce(&Wanted<'_>) -> Result<P, ConfigError>,
+    ) -> Result<Resolved<P>, ConfigError> {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
         let issuers = self.resolved_issuers()?;
-        let shares = self.resolved_shares()?;
-        let wanted = Wanted {
-            versions: self.versions,
+        let plan = plan(&Wanted {
+            versions: self.versions_for(identity)?,
             groups: &self.groups,
             suites: self.suites.as_deref(),
             signatures: &self.signatures,
             issuers: &issuers,
-        };
-        ClientPlan::new(&wanted, shares)
+        })?;
+        Ok(Resolved {
+            plan,
+            signatures: self.signatures.clone(),
+            issuers,
+        })
     }
+}
+
+/// What a policy comes to: what to say, and what to hold the peer to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Resolved<P> {
+    pub plan: P,
+    pub signatures: SignaturePolicy,
+    pub issuers: IssuerPolicy,
 }
 
 /// Which versions, key exchanges, cipher suites and signatures a TLS client permits.
@@ -252,8 +302,8 @@ impl Requested {
 /// fails by itself. What cannot be used, or goes beyond the profile, is an error where the
 /// policy is used, and the first one found is told.
 ///
-/// No configuration takes a `ClientPolicy` yet. It can be asked what it comes to with
-/// [`offer`](Self::offer).
+/// [`ClientConfig::builder`](super::ClientConfig::builder) takes it, and
+/// [`offer`](Self::offer) says what it comes to.
 ///
 /// ```
 /// use straumr_tls::tls::{ClientPolicy, NamedGroup, ProtocolVersion};
@@ -382,8 +432,24 @@ impl ClientPolicy {
     ///
     /// It is as much as can be offered so that every answer to it is permitted, as far as
     /// the wire has words for that. TLS 1.3 comes first if both versions do not fit.
+    ///
+    /// [`ClientConfig::offer`](super::ClientConfig::offer) has what a configuration makes of
+    /// it: an identity can turn a version off.
     pub fn offer(&self) -> Result<Offer, ConfigError> {
-        self.0.client_plan().map(|plan| Offer::of(&plan))
+        self.resolve(None).map(|resolved| Offer::of(&resolved.plan))
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        identity: Option<&Identity>,
+    ) -> Result<Resolved<ClientPlan>, ConfigError> {
+        let shares = self.0.resolved_shares();
+        self.0
+            .resolve(identity, |wanted| ClientPlan::new(wanted, shares?))
+    }
+
+    pub(crate) fn is_private(&self) -> bool {
+        self.0.profile == Profile::Private
     }
 }
 
@@ -391,6 +457,190 @@ impl ClientPolicy {
 impl Default for ClientPolicy {
     fn default() -> Self {
         Self::public()
+    }
+}
+
+/// Which versions, key exchanges, cipher suites and signatures a TLS server permits.
+///
+/// It is narrowed like a [`ClientPolicy`], with the same rules and errors. The profiles
+/// differ in what they have. The signatures are those of client certificates, and the server
+/// itself signs with nothing else.
+///
+/// [`ServerConfig::builder`](super::ServerConfig::builder) takes it, with the identity of the
+/// server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerPolicy {
+    requested: Requested,
+    follow_client: bool,
+}
+
+impl ServerPolicy {
+    fn new(profile: Profile) -> Self {
+        Self {
+            requested: Requested::new(profile),
+            follow_client: false,
+        }
+    }
+
+    /// For clients of others.
+    ///
+    /// - TLS 1.3 and 1.2, with every suite of this crate.
+    /// - Key exchange with X25519MLKEM768, P-384 and X25519. The server decides: it takes the
+    ///   first that the client has, and asks for a key share if there is none for it. A
+    ///   client that has only P-256 is refused.
+    /// - Signatures as in [`SignaturePolicy::modern`], so its own key can be RSA from 2048
+    ///   bits, P-256 or P-384.
+    pub fn public() -> Self {
+        Self::new(Profile::PublicServer)
+    }
+
+    /// For clients of our own: TLS 1.3, X25519MLKEM768 and P-384 certificates, its own
+    /// included. See [`ClientPolicy::private`].
+    pub fn private() -> Self {
+        Self::new(Profile::Private)
+    }
+
+    /// See [`ClientPolicy::versions`].
+    pub fn versions(mut self, only: &[ProtocolVersion]) -> Self {
+        self.requested.versions(only);
+        self
+    }
+
+    /// The same as [`versions`](Self::versions) with TLS 1.3 alone.
+    pub fn tls13_only(self) -> Self {
+        self.versions(&[ProtocolVersion::TLSv1_3])
+    }
+
+    /// Permits no other groups than these, which keep the order of the profile. See
+    /// [`ClientPolicy::key_exchange_groups`]. They say nothing about certificates here: in
+    /// TLS 1.2 the list of the client does.
+    pub fn key_exchange_groups(mut self, only: &[NamedGroup]) -> Self {
+        self.requested.groups(only);
+        self
+    }
+
+    /// See [`ClientPolicy::hybrid_only`].
+    pub fn hybrid_only(mut self) -> Self {
+        self.requested.keep_groups(NamedGroup::is_hybrid);
+        self
+    }
+
+    /// See [`ClientPolicy::no_256_bit_key_exchange`].
+    pub fn no_256_bit_key_exchange(mut self) -> Self {
+        self.requested
+            .keep_groups(|group| !group.is_256_bit_curve());
+        self
+    }
+
+    /// Permits no signature by a P-256 key, neither of clients nor of the server itself. See
+    /// [`ClientPolicy::no_256_bit_authentication`].
+    pub fn no_256_bit_authentication(mut self) -> Self {
+        self.requested.without_p256_signatures();
+        self
+    }
+
+    /// Permits no other suites than these, and prefers them in this order. See
+    /// [`ClientPolicy::cipher_suites`]. In TLS 1.2 only those of the kind of the server's key
+    /// are of use, and with none of them that version is off.
+    pub fn cipher_suites(mut self, only: &[SupportedCipherSuite]) -> Self {
+        self.requested.suites(only);
+        self
+    }
+
+    /// Takes the first suite of the client's list that is permitted, not the first of
+    /// its own.
+    pub fn follow_client_cipher_order(mut self) -> Self {
+        self.follow_client = true;
+        self
+    }
+
+    /// Permits no RSA keys below this size, of clients, of their issuers and of the server
+    /// itself. See [`ClientPolicy::min_rsa_bits`].
+    pub fn min_rsa_bits(mut self, bits: u32) -> Self {
+        self.requested.min_rsa_bits(bits);
+        self
+    }
+
+    /// Decides which keys the issuers of client certificates may have. See
+    /// [`ClientPolicy::issuers`].
+    pub fn issuers(mut self, rule: IssuerPolicy) -> Self {
+        self.requested.issuers = Some(rule);
+        self
+    }
+
+    pub(crate) fn resolve(&self, identity: &Identity) -> Result<Resolved<ServerPlan>, ConfigError> {
+        let kind = identity.sig_kind();
+        self.requested
+            .resolve(Some(identity), |wanted| ServerPlan::new(wanted, kind))
+    }
+
+    pub(crate) fn is_private(&self) -> bool {
+        self.requested.profile == Profile::Private
+    }
+
+    pub(crate) fn follows_client_order(&self) -> bool {
+        self.follow_client
+    }
+}
+
+/// [`ServerPolicy::public`].
+impl Default for ServerPolicy {
+    fn default() -> Self {
+        Self::public()
+    }
+}
+
+/// What no profile has, for tests of what either end does with such a peer.
+#[cfg(test)]
+mod widened {
+    use super::{
+        ClientPolicy, NamedGroup, ProtocolVersion, Requested, ServerPolicy, SignaturePolicy,
+    };
+
+    impl Requested {
+        fn between(&mut self, lowest: ProtocolVersion, highest: ProtocolVersion) {
+            if lowest == highest {
+                self.versions(&[lowest]);
+            }
+        }
+    }
+
+    impl ClientPolicy {
+        pub(crate) fn with_signatures(mut self, signatures: SignaturePolicy) -> Self {
+            self.0.signatures = signatures;
+            self
+        }
+        /// In this order.
+        pub(crate) fn with_groups(mut self, groups: &[NamedGroup]) -> Self {
+            self.0.groups = groups.to_vec();
+            self
+        }
+        pub(crate) fn with_rsa_from(self, bits: u32) -> Self {
+            self.with_signatures(SignaturePolicy::modern().with_min_rsa_bits(bits))
+        }
+        pub(crate) fn between(mut self, low: ProtocolVersion, high: ProtocolVersion) -> Self {
+            self.0.between(low, high);
+            self
+        }
+    }
+
+    impl ServerPolicy {
+        pub(crate) fn with_signatures(mut self, signatures: SignaturePolicy) -> Self {
+            self.requested.signatures = signatures;
+            self
+        }
+        /// In this order.
+        pub(crate) fn with_groups(mut self, groups: &[NamedGroup]) -> Self {
+            self.requested.groups = groups.to_vec();
+            self
+        }
+        pub(crate) fn with_rsa_from(self, bits: u32) -> Self {
+            self.with_signatures(SignaturePolicy::modern().with_min_rsa_bits(bits))
+        }
+        pub(crate) fn between(mut self, low: ProtocolVersion, high: ProtocolVersion) -> Self {
+            self.requested.between(low, high);
+            self
+        }
     }
 }
 
@@ -417,7 +667,7 @@ pub struct Offer {
 }
 
 impl Offer {
-    fn of(plan: &ClientPlan) -> Self {
+    pub(crate) fn of(plan: &ClientPlan) -> Self {
         let certificates = &plan.certificate_schemes;
         Self {
             versions: plan.versions.each().to_vec(),
@@ -524,12 +774,14 @@ mod tests {
     /// The default offer did not change when it became a policy.
     #[test]
     fn the_public_profile_is_what_a_configuration_offers_by_default() {
-        let config = crate::tls::Config::builder()
-            .os_rng()
-            .server_name("tls.example")
-            .build()
-            .unwrap();
-        assert_eq!(config.client_plan(), ClientPolicy::public().0.client_plan());
+        let config = crate::tls::ClientConfig::builder(ClientPolicy::default());
+        let config = config.build().unwrap();
+        assert_eq!(*config.offer(), ClientPolicy::public().offer().unwrap());
+        // The order of the suites goes by the CPU, TLS 1.3 first, and by nothing else.
+        let suites = [TLSv1_3, TLSv1_2].into_iter();
+        let suites = suites.flat_map(crate::tls::crypto::default_suites);
+        let suites: Vec<_> = suites.map(|suite| suite.id).collect();
+        assert_eq!(config.offer().cipher_suites, suites);
     }
 
     /// The hello that the engine of `plan` sends, read again.
@@ -600,7 +852,11 @@ mod tests {
             ClientPolicy::private(),
         ] {
             let offer = in_numbers(&policy.offer().unwrap());
-            assert_eq!(sent(policy.0.client_plan().unwrap()), offer, "{policy:?}");
+            assert_eq!(
+                sent(policy.resolve(None).unwrap().plan),
+                offer,
+                "{policy:?}"
+            );
         }
     }
 

@@ -285,7 +285,7 @@ fn a_socket_option_that_fails_never_falls_through() {
 #[test]
 fn a_deadline_is_judged_by_what_it_interrupted() {
     use straumr_proxy::straumr_tls::tls::{
-        CertificateVerifier, Config, PeerCertificates, VerifierError,
+        CertificateVerifier, ClientConfig, ClientPolicy, PeerCertificates, VerifierError,
     };
     struct Slow;
     impl CertificateVerifier for Slow {
@@ -304,8 +304,7 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
         ..Rules::default()
     });
     let slow = TlsPolicy::custom(|name, offer| {
-        Config::builder()
-            .os_rng()
+        ClientConfig::builder(ClientPolicy::public())
             .server_name(name)
             .alpn(offer.iter().map(|p| p.to_vec()).collect())
             .platform_verifier(Arc::new(Slow))
@@ -592,7 +591,7 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
 #[test]
 fn a_proxy_reached_too_late_is_not_blamed() {
     use straumr_proxy::straumr_tls::tls::{
-        CertificateVerifier, Config, PeerCertificates, VerifierError,
+        CertificateVerifier, ClientConfig, ClientPolicy, PeerCertificates, VerifierError,
     };
     struct Any;
     impl CertificateVerifier for Any {
@@ -612,8 +611,7 @@ fn a_proxy_reached_too_late_is_not_blamed() {
     let late = std::sync::Once::new();
     let policy = TlsPolicy::custom(move |name, offer| {
         late.call_once(|| jump.jump(Duration::from_secs(60)));
-        Config::builder()
-            .os_rng()
+        ClientConfig::builder(ClientPolicy::public())
             .server_name(name)
             .alpn(offer.iter().map(|p| p.to_vec()).collect())
             .platform_verifier(Arc::new(Any))
@@ -636,11 +634,12 @@ fn a_share_spent_before_the_dial_dials_nobody() {
     let jump = Arc::clone(&clock);
     let policy = TlsPolicy::custom(move |name, _| {
         jump.jump(Duration::from_secs(6));
-        straumr_proxy::straumr_tls::tls::Config::builder()
-            .os_rng()
-            .server_name(name)
-            .build()
-            .map_err(std::io::Error::other)
+        straumr_proxy::straumr_tls::tls::ClientConfig::builder(
+            straumr_proxy::straumr_tls::tls::ClientPolicy::public(),
+        )
+        .server_name(name)
+        .build()
+        .map_err(std::io::Error::other)
     });
     let quiet = [(); 2].map(|()| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -773,7 +772,7 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
     let (server, policy) = identity(&[]);
     let secure = serve(move |s| {
         use straumr_proxy::straumr_tls::{TlsStream, tls::Connection};
-        let mut s = TlsStream::new(s, Connection::server(&server).unwrap()).unwrap();
+        let mut s = TlsStream::new(s, Connection::server(&server)).unwrap();
         head(&mut s);
         // One record, so the session decrypts all of it at once.
         s.write_all(REPLY).unwrap();
@@ -857,7 +856,7 @@ fn tls_traffic_without_data_comes_to_an_end() {
     use straumr_proxy::straumr_tls::tls::{Connection, Step};
     let (server, policy) = identity(&[]);
     let addr = serve(move |mut s| {
-        let mut conn = Connection::server(&server).unwrap();
+        let mut conn = Connection::server(&server);
         let mut buf = [0; 16384];
         while !conn.is_handshake_complete() {
             match conn.drive().unwrap() {

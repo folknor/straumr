@@ -34,15 +34,30 @@ only has no room (`WouldBlock`) has not failed: the next call sends the rest.
 
 ## Negotiation
 
-Pass an ordered slice of `tls::SupportedCipherSuite` to
-`ConfigBuilder::cipher_suites`. Decode numeric configuration with
-`SupportedCipherSuite::from_codepoint`. An empty restriction fails at
-construction. A version for which the suites or the groups leave nothing is off
-for both roles: a client does not offer it. A hybrid-only group list excludes
-TLS 1.2 this way. External signing still requires setting the minimum version to
-TLS 1.3 explicitly.
+One policy per role decides versions, groups, suites and signatures. It starts from a
+profile, `ClientPolicy::public` and `ServerPolicy::public` for peers of others or
+`private` for a connection with both ends our own, and can only be narrowed.
+`ClientConfig::builder` and `ServerConfig::builder` take it, and `build` works out what
+comes of it. A combination that cannot be used fails there, before there is a peer.
+`ClientConfig::offer` says what the first hello offers.
 
-Without a configured list, each version's suites are ranked for the CPU:
+| | Public | Private |
+| --- | --- | --- |
+| Versions | TLS 1.3 and 1.2 | TLS 1.3 |
+| Key exchange | see below | X25519MLKEM768 |
+| Handshake signatures | RSA from 2048 bits, P-256, P-384 | P-384 with SHA-384 |
+| Certificates | the same, P-521 and RSA PKCS#1 with SHA-512 | P-384 |
+| Verification | can be switched off, in part or in whole | always |
+| Extended Master Secret | can be switched off for TLS 1.2 | not needed, and cannot be switched off |
+
+A version for which the suites, the groups or the identity leave nothing is off
+for both roles: a client does not offer it. A hybrid-only policy excludes
+TLS 1.2 this way, and so does an external signing key, which TLS 1.2 cannot wait for.
+
+`cipher_suites` takes an ordered slice of `tls::SupportedCipherSuite`. Decode numeric
+configuration with `SupportedCipherSuite::from_codepoint`. An empty list fails.
+
+Without a list, each version's suites are ranked for the CPU:
 AES-128-GCM, AES-256-GCM, then ChaCha20-Poly1305 where AES-GCM runs on
 hardware instructions, and ChaCha20-Poly1305 first where it does not. A
 client offering both versions lists the TLS 1.3 suites first. An observer
@@ -54,10 +69,11 @@ Use its `codepoint()` or `name()` for diagnostics. Signers, pending requests
 and `Connection::peer_signature_scheme` use
 `signature_registry::SignatureScheme`.
 
-`ConfigBuilder::signature_policy` decides which signatures of the peer count. A key
-with which it permits none for the use at hand is refused as a key. By default
-handshakes are signed with RSA, P-256 or P-384, and not with ECDSA and SHA-512. P-521
-counts in certificate chains only.
+The policy decides which signatures of the peer count, and which this side makes. A key
+with which it permits none for the use at hand is refused as a key. In the public profile
+handshakes are signed with RSA, P-256 or P-384, and not with ECDSA and SHA-512 or PKCS#1 and
+SHA-512. P-521 counts in certificate chains only. An identity that may sign in no version
+fails at `build` with `ConfigError::IdentityNotPermitted`.
 
 The offer follows from the policy, the groups and the suites together. A scheme can
 mean different things: in TLS 1.2 `0x0403` is ECDSA with SHA-256 and any curve, in
@@ -66,13 +82,14 @@ groups. So a client offers the ECDSA suites of TLS 1.2 only if every scheme it l
 acceptable with every curve among its groups, and in TLS 1.3 as well if it offers that. It
 keeps its groups and TLS 1.3 before it keeps those suites. A list of groups without
 P-256 and P-384 leaves the RSA suites of TLS 1.2. A version for which nothing is left is
-off for clients and for servers that ask for a certificate. Without any left the
-connection cannot be made: `ConfigError::NoUsableSignatureSchemes`.
+off. Without any left the configuration cannot be built:
+`ConfigError::NoUsableSignatureSchemes`.
 
 Two things cannot be said on the wire and are checked on the key alone: the size of an
-RSA key, and in TLS 1.2 the curve of a client's key. A client that signs with a curve
-the policy does not have for that hash is refused with `Error::DisallowedSignature`, which
-names the pair.
+RSA key, and in TLS 1.2 the curve of a client's key. A client with a key that may make no
+signature at all is refused with `CertificateReason::DisallowedKey`. One that signs with a
+curve the policy does not have for that hash is refused with `Error::DisallowedSignature`,
+which names the pair.
 
 A TLS 1.2 client sends its certificates only if the server listed the algorithms they
 are signed with, as [RFC 5246 section 7.4.4](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4.4)
@@ -81,6 +98,21 @@ has it. Self-signed ones are exempt.
 Check `peer_certificates()` for the credentials presented, once the handshake has
 completed.
 
+HTTP/2 has demands of its own on TLS 1.2
+([RFC 9113 section 9.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-9.2.2)).
+A client that offers `h2` and TLS 1.2 without P-256 or without
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` fails at `build` with `Http2NeedsTls13`. A server
+chooses `h2` in TLS 1.3 alone. In TLS 1.2 it takes another protocol of its list. A client
+that offers ALPN and none of those gets `no_application_protocol`, and one that offers no ALPN
+is served.
+
+A server that has nothing in common with a client returns `Error::NothingInCommon`, with
+what is missing: the group, the suite, the signature scheme, or any key exchange beside a
+pre-shared key. The client only hears `handshake_failure`. If a fatal alert comes before
+the server's hello, the client returns `Error::OfferRefused`, with the alert, the offer and
+what the server had asked for in a retry. `Error::peer_alert` has the alert of the peer in
+either case, before the hello or after it.
+
 ## Key exchange
 
 | | Client | Server |
@@ -88,19 +120,20 @@ completed.
 | TLS 1.3 | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
 | TLS 1.2 | P-384, X25519, P-256 | P-384, X25519 |
 
-These are the defaults, best first. `ConfigBuilder::key_exchange_groups` takes
-others, and the order of its list is the preference.
+These are the groups of the public profile, best first. The private one has
+X25519MLKEM768 alone. `key_exchange_groups`, `hybrid_only` and `no_256_bit_key_exchange` of a
+policy take some of them away. The order stays.
 
 * A server uses its first group that the client supports. In TLS 1.3 it asks for a
   key share if the client sent none for that group, even if it has one for a worse
   group. So a client that supports P-384 and shares only X25519 pays a round trip.
 * A client can only prefer. Its first hello has key shares for X25519MLKEM768 and
   P-384, and none for X25519 and P-256, since a server may take any share it gets. A
-  server that wants one of these asks for it and gets it. `ConfigBuilder::key_shares`
-  changes what is shared.
+  server that wants one of these asks for it and gets it. `ClientPolicy::first_shares`
+  leaves out some of what is shared.
 * So the defaults do not rule out a key exchange over a curve of 256 bits alone: a
   server without the hybrid and P-384 gets one. Check the group where that
-  matters, or leave X25519 and P-256 out of the list.
+  matters, or narrow the policy with `no_256_bit_key_exchange`.
 * In TLS 1.2 the client's list limits the curves of certificates as well. That is
   why P-256 is in it. A server without P-256 in its own list can still have a P-256
   certificate.
@@ -142,7 +175,7 @@ the next data they send. So there is no telling when a silent peer follows.
 
 Both roles require EMS by default in TLS 1.2. A missing extension gives
 `Error::ExtendedMasterSecretRequired`. For a known legacy peer only, set
-`require_extended_master_secret(false)` on its `ConfigBuilder` or ureq
+`require_extended_master_secret(false)` on the builder of its configuration or the ureq
 `TlsConnector`. The client still sends the extension. There is no automatic
 retry. Certificate checks and the version range remain independent.
 
@@ -204,7 +237,6 @@ Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that
 supports X25519MLKEM768, the EMS switch and `s_server -status_all` (3.6). The local peers exchange data
 in both directions. The suite tests cross compatible group and signing
 choices, check client certificates per suite, and force a retry on each
-TLS 1.3 suite. The TLS 1.2 PKCS#1 SHA-512 case expects refusal
-by the default client signature policy and successful server signing, and a P-521
-identity is refused likewise.
-Run `brokkr test -p straumr-tls tokio_starttls` for the one-byte duplex test.
+TLS 1.3 suite. A peer that wants PKCS#1 with SHA-512 is refused in either role. An OpenSSL
+server with a P-521 key is refused, and a server of ours with one cannot be built.
+Run `brokkr test -p straumr-tls tokio_` for the tests on a duplex of one byte.

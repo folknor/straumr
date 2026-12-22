@@ -18,11 +18,10 @@ use super::engine::{Negotiated, SessionEngine};
 use super::translate::Downgrade;
 
 /// What a version-spanning server builds its engine from once the
-/// ClientHello names the version. A configuration one engine refuses fails
-/// only a client that asks for that version.
+/// ClientHello names the version.
 pub(super) struct PendingServer {
-    pub(super) tls13: Result<Arc<super::super::conn::ServerConfig>, Error>,
-    pub(super) tls12: Result<Arc<super::super::conn::ServerConfig12>, Error>,
+    pub(super) tls13: Arc<super::super::conn::ServerConfig>,
+    pub(super) tls12: Arc<super::super::conn::ServerConfig12>,
     pub(super) rng: ConfigRng,
 }
 
@@ -75,10 +74,9 @@ impl ServerSelector {
             self.pending.take().ok_or(Error::InappropriateState)?;
         let buffered = core::mem::take(&mut self.buffered);
         let mut engine: Box<dyn SessionEngine> = if offers13 {
-            Box::new(ServerConnection::new(tls13?, rng))
+            Box::new(ServerConnection::new(tls13, rng))
         } else {
-            let config = tls12?;
-            Box::new(ServerConnection12::new(config, rng))
+            Box::new(ServerConnection12::new(tls12, rng))
         };
         let r = engine.feed(&buffered);
         self.resolved = Some(engine);
@@ -173,9 +171,8 @@ pub(super) struct ClientSelector {
     tls13: Option<Box<ClientConnection>>,
     /// The engine the decision settled on, until the facade takes it.
     decided: Option<Box<dyn SessionEngine>>,
-    /// The 1.2 engine's configuration (or why there is none), until a
-    /// downgrade spends it.
-    downgrade: Option<Result<Downgrade, Error>>,
+    /// The 1.2 engine's configuration, until a downgrade spends it.
+    downgrade: Option<Downgrade>,
     /// The exact ClientHello handshake-message bytes the 1.3 engine emitted -
     /// used to seed the 1.2 engine's transcript on downgrade.
     sent_ch: Vec<u8>,
@@ -185,7 +182,7 @@ pub(super) struct ClientSelector {
 }
 
 impl ClientSelector {
-    pub(super) fn new(tls13: ClientConnection, downgrade: Result<Downgrade, Error>) -> Self {
+    pub(super) fn new(tls13: ClientConnection, downgrade: Downgrade) -> Self {
         // The hybrid ClientHello was emitted at construction; capture it to
         // seed the 1.2 engine on downgrade.
         let sent_ch = tls13.sent_client_hello().to_vec();
@@ -251,7 +248,7 @@ impl SessionEngine for ClientSelector {
             // Server selected TLS 1.2: build a 1.2 engine adopting our sent
             // ClientHello, then replay the full buffered server flight into
             // it. It is installed even if the replay fails, with its alert.
-            let downgrade = self.downgrade.take().ok_or(Error::InappropriateState)??;
+            let downgrade = self.downgrade.take().ok_or(Error::InappropriateState)?;
             let mut t12 = Box::new(downgrade.adopt(&self.sent_ch, c.signing_seed.take())?);
             let mut buffered = core::mem::take(&mut self.recv_buffer);
             buffered.extend_from_slice(wire);

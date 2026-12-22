@@ -17,7 +17,7 @@
 //! `Finished` and emits its own `ChangeCipherSpec` + `Finished`.
 //!
 //! Supports mTLS (RFC 5246 §7.4.4 + §7.4.6 + §7.4.8) via
-//! [`crate::tls::ConfigBuilder::client_auth`]. Every handshake is a full one:
+//! [`crate::tls::ServerConfigBuilder::client_auth`]. Every handshake is a full one:
 //! a client's `session_ticket` extension is ignored, and its session id is
 //! never echoed.
 //!
@@ -63,7 +63,7 @@ use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, Ve
 
 use crate::tls::crypto::verify_signature;
 use crate::tls::plan::CertificateRequestPlan;
-use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
+use crate::tls::{Alert, AlertDescription, ContentType, Error, Negotiated, ProtocolVersion};
 use crate::x509::AnyPublicKey;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -71,7 +71,7 @@ use alloc::vec::Vec;
 /// Configuration for a TLS 1.2 server connection.
 ///
 /// Parallels [`super::server::ServerConfig`], including mTLS via
-/// [`crate::tls::ConfigBuilder::client_auth`]. The server key is RSA or ECDSA.
+/// [`crate::tls::ServerConfigBuilder::client_auth`]. The server key is RSA or ECDSA.
 pub(crate) struct ServerConfig12 {
     pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
     /// Certificate chain (leaf first) presented to the peer.
@@ -81,11 +81,11 @@ pub(crate) struct ServerConfig12 {
     /// server). Per RFC 8446 §4.1.3 ONLY a 1.3-capable server sets the
     /// `DOWNGRD\x01` sentinel in `server_random`; a pure 1.2 server must NOT,
     /// or 1.3-capable clients abort with `illegal_parameter`. Defaults to
-    /// `false`; set by `build_tls12_server` when `Config::max_version` is 1.3.
+    /// `false`; set if the plan of the server has TLS 1.3 as well.
     pub(crate) supports_tls13: bool,
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<SuiteParams>,
-    /// The groups accepted, best first, as `crate::tls::groups` resolved them.
+    /// The groups accepted, best first, as its plan has them.
     pub(crate) groups: Vec<NamedGroup>,
     /// What is asked of a client that has to authenticate.
     pub(crate) request: CertificateRequestPlan,
@@ -157,9 +157,8 @@ impl ServerConfig12 {
     /// RFC 5246 §7.4.3 requires a pair from the client's signature_algorithms.
     fn signature_scheme(&self, offered: &[SignatureScheme]) -> Result<SignatureScheme, Error> {
         self.identity
-            .key
-            .negotiate(ProtocolVersion::TLSv1_2, self.identity.form, offered)
-            .ok_or(Error::HandshakeFailure)
+            .negotiate(ProtocolVersion::TLSv1_2, offered)
+            .ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))
     }
 }
 
@@ -236,7 +235,7 @@ pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     /// RFC 6066 §8: whether the peer offered `status_request` in its CH.
     /// Drives whether we echo the empty extension in SH and emit a
     /// `CertificateStatus` handshake message after `Certificate`. Effective
-    /// only when [`crate::tls::ConfigBuilder::stapled_ocsp_response`] is set.
+    /// only when [`crate::tls::ServerConfigBuilder::stapled_ocsp_response`] is set.
     peer_offered_ocsp_staple: bool,
 
     /// RFC 7627 §5.1 - set when the client offered
@@ -623,6 +622,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
                     .common
                     .alpn_protocols
                     .iter()
+                    // Not in TLS 1.2, whose suites and groups HTTP/2 restricts.
+                    .filter(|p| *p != crate::tls::config::H2)
                     .find(|p| offered_alpn.iter().any(|o| o == *p))
                     .ok_or(Error::NoApplicationProtocol)?;
                 self.alpn_negotiated = Some(pick.clone());
@@ -698,9 +699,16 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             return Err(Error::ExtendedMasterSecretRequired);
         }
 
+        // First, or a client that has no curve for our certificate and so offers no scheme
+        // for it either would be told of the schemes.
+        if let (Some(gs), SigningKey::Ecdsa(key)) = (&groups, &self.config.identity.key)
+            && !super::client12::admits_signing_curve(gs, key.curve())
+        {
+            return Err(Error::NothingInCommon(Negotiated::Group));
+        }
         // Without signature_algorithms RFC 5246 §7.4.1.4.1 defaults
         // to SHA-1, which this profile does not support.
-        let offered = offered.ok_or(Error::HandshakeFailure)?;
+        let offered = offered.ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))?;
         self.ske_scheme = Some(self.config.signature_scheme(&offered)?);
         let group = self
             .config
@@ -708,10 +716,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             .iter()
             .copied()
             .find(|g| groups.as_ref().is_none_or(|gs| gs.contains(g)))
-            .ok_or(Error::HandshakeFailure)?;
-        if let (Some(gs), SigningKey::Ecdsa(key)) = (&groups, &self.config.identity.key) {
-            super::client12::check_signing_curve(key.curve(), gs)?;
-        }
+            .ok_or(Error::NothingInCommon(Negotiated::Group))?;
         let sig_kind = self.config.sig_kind().ok_or(Error::UnsupportedKeyType)?;
         let candidates: Vec<SuiteParams> = self
             .config
@@ -726,7 +731,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             &ch.cipher_suites,
             self.config.common.prefer_client_order,
         )
-        .ok_or(Error::HandshakeFailure)?;
+        .ok_or(Error::NothingInCommon(Negotiated::CipherSuite))?;
 
         // Pin the transcript hash now that we know the suite.
         self.transcript.set_alg(suite.hash);
@@ -1276,15 +1281,17 @@ mod tests {
         );
         assert!(matches!(
             cfg.signature_scheme(&s(&[0x0403, 0x0807])),
-            Err(Error::HandshakeFailure)
+            Err(Error::NothingInCommon(Negotiated::SignatureScheme))
         ));
         let mut pss = cfg;
-        Arc::make_mut(&mut pss.identity).form = LeafRsaForm::RsaPss(
-            crate::x509::PssRestriction::for_hash(crate::hash::HashId::Sha256),
-        );
+        let identity = Arc::make_mut(&mut pss.identity);
+        let form = LeafRsaForm::RsaPss(crate::x509::PssRestriction::for_hash(
+            crate::hash::HashId::Sha256,
+        ));
+        identity.schemes12 = identity.key.schemes(ProtocolVersion::TLSv1_2, Some(form));
         assert!(matches!(
             pss.signature_scheme(&s(&[0x0401, 0x0804])),
-            Err(Error::HandshakeFailure)
+            Err(Error::NothingInCommon(Negotiated::SignatureScheme))
         ));
         assert_eq!(
             pss.signature_scheme(&s(&[0x0401, 0x0809])).unwrap(),
@@ -1383,7 +1390,7 @@ mod tests {
         s.read_tls(&rec);
         assert!(matches!(
             s.process_new_packets(),
-            Err(Error::HandshakeFailure)
+            Err(Error::NothingInCommon(Negotiated::CipherSuite))
         ));
     }
 
@@ -1453,7 +1460,7 @@ mod tests {
         s.read_tls(&rec);
         assert!(matches!(
             s.process_new_packets(),
-            Err(Error::HandshakeFailure)
+            Err(Error::NothingInCommon(Negotiated::SignatureScheme))
         ));
     }
 

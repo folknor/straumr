@@ -19,9 +19,12 @@ connection of the default policy fails as well. Enabled root sources combine acr
 and set `Config::connector` to `Arc::new(Direct(TlsPolicy::with_roots(roots)))`.
 With the `system-trust` feature, `TlsPolicy::with_system_trust` lets the system
 decide on Windows and macOS and uses the installed root bundle elsewhere.
+`TlsPolicy::with_client_policy` sets which versions, key exchanges and signatures are
+permitted: `ClientPolicy::private()` for a server of your own, for example.
 `TlsPolicy::with_issuer_policy` sets which keys the authorities above a certificate
 may have, for any policy.
-`TlsPolicy::custom` supplies the complete config for a name and ALPN offer. It may
+`TlsPolicy::custom` supplies the complete config for a name and ALPN offer, with a
+`ClientPolicy` of its own, so the two do not go together. It may
 offer less than it was asked to, and offering more is a setting that cannot be used.
 Whatever built the policy, a verifier whose `CertificateVerifier::blocks` is
 true runs on the blocking pool, off the executor.

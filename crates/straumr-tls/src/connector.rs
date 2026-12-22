@@ -4,8 +4,8 @@ use crate::{
     TlsStream,
     stream::{invalid, transport_error},
     tls::{
-        CertificateVerifier, Config, Connection, HandshakeInfo, IssuerPolicy, ReferenceName,
-        RootCertStore,
+        CertificateVerifier, ClientConfig, ClientPolicy, Connection, HandshakeInfo, IssuerPolicy,
+        ReferenceName, RootCertStore,
     },
 };
 use alloc::{boxed::Box, sync::Arc, vec};
@@ -29,11 +29,13 @@ use ureq::{
 pub struct TlsConnector {
     trust: Trust,
     allow_legacy_ems: bool,
-    issuers: IssuerPolicy,
+    policy: ClientPolicy,
+    /// In place of the rule in `policy`, if it was set.
+    issuers: Option<IssuerPolicy>,
     observer: Option<Arc<Observer>>,
     /// The configuration every connection starts from, built on first use and
     /// shared by clones. Each connection only adds its server name.
-    base: Arc<OnceLock<Config>>,
+    base: Arc<OnceLock<ClientConfig>>,
 }
 
 type Observer = dyn Fn(&Secured<'_>) + Send + Sync;
@@ -91,10 +93,19 @@ impl TlsConnector {
         self.base = Arc::default();
         self
     }
+    /// Which versions, groups, suites and signatures to permit, in place of
+    /// [`ClientPolicy::public`]. One that cannot be used fails every request with
+    /// `InvalidInput`.
+    pub fn with_policy(mut self, policy: ClientPolicy) -> Self {
+        self.policy = policy;
+        self.base = Arc::default();
+        self
+    }
     /// Decide which keys the issuers of a server's certificate may have, see
-    /// [`ConfigBuilder::issuer_policy`](crate::tls::ConfigBuilder::issuer_policy).
+    /// [`ClientPolicy::issuers`]. It counts instead of the rule in the policy, whichever
+    /// is set first.
     pub fn issuer_policy(mut self, policy: IssuerPolicy) -> Self {
-        self.issuers = policy;
+        self.issuers = Some(policy);
         self.base = Arc::default();
         self
     }
@@ -118,7 +129,8 @@ impl TlsConnector {
             ..Self::default()
         }
     }
-    /// Delegate trust to the platform as in ConfigBuilder::platform_verifier.
+    /// Delegate trust to the platform as in
+    /// [`ClientConfigBuilder::platform_verifier`](crate::tls::ClientConfigBuilder::platform_verifier).
     pub fn with_platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
         Self::delegating(PlatformVerifier::Opaque(verifier))
     }
@@ -145,7 +157,7 @@ impl TlsConnector {
     /// Accept certificates issued for another name, from every server this
     /// connector reaches, redirects included. The rest of the trust chosen
     /// before still counts, see
-    /// [`ConfigBuilder::dangerously_accept_invalid_hostnames`](crate::tls::ConfigBuilder::dangerously_accept_invalid_hostnames).
+    /// [`ClientConfigBuilder::dangerously_accept_invalid_hostnames`](crate::tls::ClientConfigBuilder::dangerously_accept_invalid_hostnames).
     ///
     /// After `dangerously_accept_invalid_certificates` there is no trust left
     /// to keep, so every certificate is refused.
@@ -165,14 +177,16 @@ impl TlsConnector {
         }
     }
 
-    fn base(&self) -> io::Result<&Config> {
+    fn base(&self) -> io::Result<&ClientConfig> {
         if let Some(config) = self.base.get() {
             return Ok(config);
         }
-        let cfg = Config::builder()
-            .os_rng()
+        let policy = match &self.issuers {
+            Some(issuers) => self.policy.clone().issuers(issuers.clone()),
+            None => self.policy.clone(),
+        };
+        let cfg = ClientConfig::builder(policy)
             .require_extended_master_secret(!self.allow_legacy_ems)
-            .issuer_policy(self.issuers.clone())
             .alpn(vec![crate::ALPN_HTTP_11.to_vec()]);
         let cfg = match &self.trust.auth {
             ServerAuth::Dangerous => cfg.dangerously_accept_invalid_certificates(),
@@ -385,14 +399,14 @@ mod tests {
             .dangerously_accept_invalid_certificates()
             .dangerously_accept_invalid_hostnames();
         let config = narrowed.base().unwrap();
-        assert!(config.roots.is_empty());
+        assert!(config.settings.roots.is_empty());
         assert!(matches!(
-            config.server_auth,
+            config.settings.server_auth,
             ServerAuth::Builtin(NameCheck::Exempt)
         ));
         let widened = narrowed.dangerously_accept_invalid_certificates();
         let config = widened.base().unwrap();
-        assert!(matches!(config.server_auth, ServerAuth::Dangerous));
+        assert!(matches!(config.settings.server_auth, ServerAuth::Dangerous));
     }
 
     /// What is chosen later about the trust keeps the rule for issuers.
@@ -402,19 +416,60 @@ mod tests {
             TlsConnector::with_roots(RootCertStore::new())
                 .issuer_policy(IssuerPolicy::refuse_p256())
         };
+        let rule = |config: &ClientConfig| config.engines.common.issuer_policy.clone();
         for connector in [
             strict(),
+            strict().with_policy(ClientPolicy::public().issuers(IssuerPolicy::accept_p256())),
             strict().require_extended_master_secret(false),
             strict().dangerously_accept_invalid_hostnames(),
             strict().dangerously_accept_invalid_certificates(),
         ] {
             let config = connector.base().unwrap();
-            assert_eq!(config.issuer_policy, IssuerPolicy::refuse_p256());
+            assert_eq!(rule(config), IssuerPolicy::refuse_p256());
             // A changed clone has a configuration of its own.
             let lax = connector.clone().issuer_policy(IssuerPolicy::accept_p256());
             let changed = lax.base().unwrap();
-            assert_eq!(changed.issuer_policy, IssuerPolicy::accept_p256());
-            assert_eq!(config.issuer_policy, IssuerPolicy::refuse_p256());
+            assert_eq!(rule(changed), IssuerPolicy::accept_p256());
+            assert_eq!(rule(config), IssuerPolicy::refuse_p256());
+        }
+    }
+    /// The policy decides what is offered, also for a connector that was used before, and one
+    /// that cannot be used fails before anything is said to a server.
+    #[test]
+    fn a_policy_replaces_the_offer() {
+        use crate::tls::{ConfigError, NamedGroup, PolicySetting};
+        let connector = TlsConnector::with_roots(RootCertStore::new());
+        let offer = |connector: &TlsConnector| connector.base().unwrap().offer().groups.clone();
+        assert_eq!(offer(&connector).len(), 4);
+        let private = connector.clone().with_policy(ClientPolicy::private());
+        assert_eq!(offer(&private), [NamedGroup::X25519MlKem768]);
+        assert_eq!(offer(&connector).len(), 4);
+        // No rule was set for the connector, so that of the policy stays.
+        let rule = &private.base().unwrap().engines.common.issuer_policy;
+        assert_eq!(*rule, IssuerPolicy::refuse_p256());
+
+        for (refused, setting) in [
+            (
+                private.clone().issuer_policy(IssuerPolicy::accept_p256()),
+                PolicySetting::Issuers,
+            ),
+            (
+                private.clone().require_extended_master_secret(false),
+                PolicySetting::ExtendedMasterSecret,
+            ),
+            (
+                private.clone().dangerously_accept_invalid_certificates(),
+                PolicySetting::UncheckedCertificates,
+            ),
+            (
+                private.dangerously_accept_invalid_hostnames(),
+                PolicySetting::UncheckedNames,
+            ),
+        ] {
+            let error = refused.base().err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let cause = error.get_ref().unwrap().downcast_ref::<ConfigError>();
+            assert_eq!(cause, Some(&ConfigError::NotInProfile(setting)));
         }
     }
 }

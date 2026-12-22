@@ -3,24 +3,25 @@ use super::*;
 #[test]
 fn tls12_group_policy_covers_exchange_and_signing_curve() {
     use crate::tls::NamedGroup::{Secp256r1, Secp384r1, X25519};
-    let mut c = tls12_client_cfg();
-    let mut s = tls12_server_cfg();
-    for (offer, accept) in [
-        (alloc::vec![X25519], X25519),
-        (alloc::vec![X25519, Secp256r1], Secp384r1),
-    ] {
-        c.edit(|c| c.key_exchange_groups = Some(offer));
-        s.edit(|c| c.key_exchange_groups = Some(alloc::vec![accept]));
-        let mut client = Connection::client(&c).unwrap();
-        let mut server = Connection::server(&s).unwrap();
+    let accepting = |group| {
+        let server = tls12_server_cfg().to_builder();
+        let server = server.policy(|p| p.with_groups(&[group])).build().unwrap();
+        Connection::server(&server)
+    };
+    let offering = |groups: &[NamedGroup]| {
+        let client = tls12_client_cfg().to_builder();
+        let client = client.policy(|p| p.with_groups(groups)).build().unwrap();
+        Connection::client(&client).unwrap()
+    };
+    // The first leaves out the curve of the certificate, the second that of the server.
+    for (offer, accept) in [(&[X25519][..], X25519), (&[X25519, Secp256r1], Secp384r1)] {
         assert_eq!(
-            drive_until_error(&mut client, &mut server),
-            Error::HandshakeFailure
+            drive_until_error(&mut offering(offer), &mut accepting(accept)),
+            Error::NothingInCommon(Negotiated::Group)
         );
     }
-    s.edit(|c| c.key_exchange_groups = Some(alloc::vec![X25519]));
-    let mut client = Connection::client(&c).unwrap();
-    let mut server = Connection::server(&s).unwrap();
+    let mut client = offering(&[X25519, Secp256r1]);
+    let mut server = accepting(X25519);
     drive_pair(&mut client, &mut server);
     assert_eq!(client.negotiated_group(), Some(X25519));
 }
@@ -33,20 +34,20 @@ fn auto_server_p384_serves_tls13_and_tls12() {
     let cfgs = [(
         auto_server_cfg_with_key(
             &CertSigner::Ecdsa(&key),
-            crate::tls::config::SigningKey::Ecdsa(key.clone()),
+            crate::tls::SigningKey::Ecdsa(key.clone()),
         ),
         SignatureScheme::ECDSA_SECP384R1_SHA384,
     )];
     for (cfg, scheme) in &cfgs {
         let mut c13 = Connection::client(&tls13_client_cfg()).unwrap();
-        let mut s13 = Connection::server(cfg).unwrap();
+        let mut s13 = Connection::server(cfg);
         drive_pair(&mut c13, &mut s13);
         assert!(c13.is_handshake_complete() && s13.is_handshake_complete());
         assert_eq!(s13.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
         assert_eq!(c13.peer_signature_scheme(), Some(*scheme));
 
         let mut c12 = Connection::client(&tls12_client_cfg()).unwrap();
-        let mut s12 = Connection::server(cfg).unwrap();
+        let mut s12 = Connection::server(cfg);
         drive_pair(&mut c12, &mut s12);
         assert!(c12.is_handshake_complete() && s12.is_handshake_complete());
         assert_eq!(s12.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
@@ -75,26 +76,27 @@ fn server_external_signing_round_trips() {
     const ECDSA_SECP256R1_SHA256: SignatureScheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
     let (key, leaf) = ecdsa_p256_identity();
 
-    let server_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .identity(
+    let server_cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(
             alloc::vec![leaf],
-            crate::tls::config::SigningKey::External {
+            crate::tls::SigningKey::External {
                 schemes: alloc::vec![ECDSA_SECP256R1_SHA256],
             },
         )
-        .build()
-        .unwrap();
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+        .unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .build()
+    .unwrap();
+    let client_cfg = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .verify_certificates(false)
         .server_name("ext.example")
         .build()
         .unwrap();
 
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
     let mut signed = false;
@@ -142,38 +144,41 @@ fn server_external_signing_rejects_disjoint_schemes() {
     // The server has a valid P-256 scheme but the client only offers P-384.
     const UNOFFERED: SignatureScheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
     let (_key, leaf) = ecdsa_p256_identity();
-    let server_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .identity(
+    let server_cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(
             alloc::vec![leaf],
-            crate::tls::config::SigningKey::External {
+            crate::tls::SigningKey::External {
                 schemes: alloc::vec![UNOFFERED],
             },
         )
-        .build()
-        .unwrap();
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .signature_policy(
-            crate::signature_registry::SignaturePolicy::empty()
-                .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384),
-        )
+        .unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .build()
+    .unwrap();
+    let client_cfg = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+        .policy(|p| {
+            p.with_signatures(
+                crate::signature_registry::SignaturePolicy::empty()
+                    .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384),
+            )
+        })
         .verify_certificates(false)
         .server_name("ext.example")
         .build()
         .unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
     let ch = client.pop().unwrap();
     // The server rejects the ClientHello: no scheme its key can produce was
     // offered. It must error, not suspend awaiting a signature.
     let res = server.feed(&ch);
-    assert!(
-        res.is_err(),
-        "disjoint signature schemes must fail the handshake"
+    assert_eq!(
+        res,
+        Err(Error::NothingInCommon(Negotiated::SignatureScheme))
     );
     assert!(server.signature_request().is_none());
 }
@@ -187,24 +192,25 @@ fn drive_with_local_signer_completes_without_signer_step() {
     use alloc::sync::Arc;
 
     let (key, leaf) = ecdsa_p256_identity();
-    let server_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .private_key(
+    let server_cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::with_signer(
             alloc::vec![leaf],
-            Arc::new(LocalSigner::new(crate::tls::config::SigningKey::Ecdsa(key))),
+            Arc::new(LocalSigner::new(crate::tls::SigningKey::Ecdsa(key))),
         )
-        .build()
-        .unwrap();
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+        .unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .build()
+    .unwrap();
+    let client_cfg = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .verify_certificates(false)
         .server_name("ext.example")
         .build()
         .unwrap();
 
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
     // Drive the server via drive(); the client via the plain loop.
@@ -363,21 +369,21 @@ fn drive_with_device_signer_round_trips() {
     let mut socket = UnixStream::from(token.as_fd().try_clone_to_owned().unwrap());
     std::io::Read::read_exact(&mut socket, &mut byte).unwrap();
     assert_eq!(&byte, b"x");
-    let server_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .private_key(alloc::vec![leaf], Arc::new(DeviceKey { key }))
-        .build()
-        .unwrap();
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+    let server_cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::with_signer(alloc::vec![leaf], Arc::new(DeviceKey { key })).unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .build()
+    .unwrap();
+    let client_cfg = ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .verify_certificates(false)
         .server_name("ext.example")
         .build()
         .unwrap();
 
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
     let mut waited = false;

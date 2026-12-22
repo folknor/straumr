@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn key_update_round_trips_and_is_counted() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg());
     drive_pair(&mut client, &mut server);
     client.request_key_update().unwrap();
     client.send(b"after rekey").unwrap();

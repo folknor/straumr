@@ -1,6 +1,6 @@
 //! Trust from the platform verifier or an installed root bundle.
 use crate::tls::{
-    ConfigBuilder, RootCertStore,
+    ClientConfigBuilder, RootCertStore,
     config::{PathVerifier, PlatformVerifier},
 };
 use crate::x509::Certificate;
@@ -24,9 +24,9 @@ pub(crate) use path::judge;
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use straumr_tls::{SystemTrust, tls::Config};
+/// use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy}};
 /// let trust = SystemTrust::new()?;
-/// let config = Config::builder().os_rng().server_name("example.com")
+/// let config = ClientConfig::builder(ClientPolicy::public()).server_name("example.com")
 ///     .system_trust(&trust).build()?;
 /// # Ok(()) }
 /// ```
@@ -55,20 +55,23 @@ pub(crate) use path::judge;
 ///
 /// To reach a server whose certificate is for another name, follow
 /// `system_trust` with
-/// [`dangerously_accept_invalid_hostnames`](crate::tls::ConfigBuilder::dangerously_accept_invalid_hostnames).
+/// [`dangerously_accept_invalid_hostnames`](crate::tls::ClientConfigBuilder::dangerously_accept_invalid_hostnames).
 /// Everything above still counts, including what the machine trusts or
 /// distrusts for that name in particular. On macOS this relies on the layout
 /// of the list of faults Security.framework gives, which Apple does not
 /// document; a list that looks different is a refusal.
 ///
 /// With platform trust on Windows or macOS, other trust settings in the same
-/// configuration, such as roots, CRLs, a fixed time or a changed
-/// signature policy, make [`ConfigBuilder::build`] fail with
-/// [`PlatformVerifierConflict`](crate::tls::ConfigError::PlatformVerifierConflict).
-/// An [`issuer_policy`](ConfigBuilder::issuer_policy) is applied everywhere. On
+/// configuration, such as roots, CRLs or a fixed time, make [`ClientConfigBuilder::build`]
+/// fail with
+/// [`PlatformVerifierConflict`](crate::tls::ConfigError::PlatformVerifierConflict). So does
+/// a policy that permits less on certificates than the public profile, such as the private
+/// one: what the system knows of revocation and of its own trust lists cannot be held to
+/// it.
+/// The rule for [`issuers`](ClientConfigBuilder::issuers) is applied everywhere. On
 /// Windows and macOS that is after the system has accepted, on the path it chose,
 /// and a refusal is final even if another path would have done. The keys of that
-/// path and the algorithms of its signatures are held to the default policy in the
+/// path and the algorithms of its signatures are held to the public profile in the
 /// same way: one with SHA-1, or with an RSA key below 2048 bits, is refused although
 /// the system takes it.
 #[derive(Clone)]
@@ -184,7 +187,7 @@ impl SystemTrust {
     }
 }
 
-impl ConfigBuilder {
+impl ClientConfigBuilder {
     /// Authenticate the server as this machine would. Replaces roots, verifier
     /// or exemption set before.
     pub fn system_trust(self, trust: &SystemTrust) -> Self {

@@ -1,4 +1,4 @@
-//! Round trips through the public [`Connection`] for the per-`Config`
+//! Round trips through the public [`Connection`] for the per-configuration
 //! policy knobs: the RSA key-size floor, server cipher-suite selection and
 //! the fatal alerts a rejected certificate produces.
 //!
@@ -15,8 +15,9 @@ use crate::hash::Sha256;
 use crate::rng::HmacDrbg;
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::tls::{
-    AlertDescription, CertificateVerification, Config, ConfigBuilder, Connection, Error,
-    ProtocolVersion, RootCertStore, SigningKey,
+    AlertDescription, CertificateVerification, ClientConfig, ClientConfigBuilder, ClientPolicy,
+    Connection, Error, Identity, Negotiated, ProtocolVersion, RootCertStore, ServerConfig,
+    ServerConfigBuilder, ServerPolicy, SigningKey,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 
@@ -74,11 +75,9 @@ pub(super) fn server_builder(
     max: ProtocolVersion,
     chain: Vec<Vec<u8>>,
     key: SigningKey,
-) -> ConfigBuilder {
-    Config::builder()
-        .os_rng()
-        .versions(min, max)
-        .identity(chain, key)
+) -> ServerConfigBuilder {
+    ServerConfig::builder(ServerPolicy::public(), Identity::new(chain, key).unwrap())
+        .policy(|p| p.between(min, max))
 }
 
 /// Client builder for `min..=max` that verifies against `roots` at [`now`].
@@ -86,20 +85,21 @@ pub(super) fn verifying_client(
     min: ProtocolVersion,
     max: ProtocolVersion,
     roots: RootCertStore,
-) -> ConfigBuilder {
-    Config::builder()
-        .os_rng()
-        .versions(min, max)
+) -> ClientConfigBuilder {
+    ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(min, max))
         .server_name(HOST)
         .roots(roots)
         .verification_time(now())
 }
 
 /// Client builder for `min..=max` with verification off.
-pub(super) fn unverifying_client(min: ProtocolVersion, max: ProtocolVersion) -> ConfigBuilder {
-    Config::builder()
-        .os_rng()
-        .versions(min, max)
+pub(super) fn unverifying_client(
+    min: ProtocolVersion,
+    max: ProtocolVersion,
+) -> ClientConfigBuilder {
+    ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(min, max))
         .server_name(HOST)
         .verify_certificates(false)
 }
@@ -109,20 +109,20 @@ use crate::tls::pair::run;
 /// A 1024-bit RSA server certificate is refused under the default 2048-bit
 /// floor, and accepted once the client opts in with `min_rsa_key_bits` -
 /// for TLS 1.3 (`CertificateVerify`) and TLS 1.2 (`ServerKeyExchange`). The
-/// override is per-`Config`: a second client without it still refuses.
+/// override is per configuration: a second client without it still refuses.
 #[test]
 fn min_rsa_key_bits_admits_small_rsa_keys_per_config() {
     let key = rsa_key(b"rsa-1024-floor", 1024);
     let leaf = self_signed(&CertSigner::Rsa(&key), &validity());
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let server_cfg = server_builder(v, v, vec![leaf.clone()], SigningKey::Rsa(key.clone()))
-            .min_rsa_key_bits(1024)
+            .policy(|p| p.with_rsa_from(1024))
             .build()
             .unwrap();
 
         let strict = verifying_client(v, v, roots_of(&leaf)).build().unwrap();
         let mut client = Connection::client(&strict).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         assert_eq!(
             why(out.client.clone()),
@@ -140,12 +140,12 @@ fn min_rsa_key_bits_admits_small_rsa_keys_per_config() {
         );
 
         let relaxed = verifying_client(v, v, roots_of(&leaf))
-            .min_rsa_key_bits(1024)
+            .policy(|p| p.with_rsa_from(1024))
             .build()
             .unwrap();
-        assert_eq!(relaxed.signature_policy.min_rsa_bits, 1024);
+        assert_eq!(relaxed.engines.common.signature_policy.min_rsa_bits, 1024);
         let mut client = Connection::client(&relaxed).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         out.client.unwrap();
         out.server.unwrap();
@@ -172,19 +172,22 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
             .client_auth(crate::tls::ClientAuth::new(roots_of(&client_leaf), true))
             .verification_time(now());
             if relax {
-                b = b.min_rsa_key_bits(1024);
+                b = b.policy(|p| p.with_rsa_from(1024));
             }
             let server_cfg = b.build().unwrap();
             let client_cfg = unverifying_client(v, v)
                 .identity(
-                    vec![client_leaf.clone()],
-                    SigningKey::Rsa(client_key.clone()),
+                    Identity::new(
+                        vec![client_leaf.clone()],
+                        SigningKey::Rsa(client_key.clone()),
+                    )
+                    .unwrap(),
                 )
-                .min_rsa_key_bits(1024)
+                .policy(|p| p.with_rsa_from(1024))
                 .build()
                 .unwrap();
             let mut client = Connection::client(&client_cfg).unwrap();
-            let mut server = Connection::server(&server_cfg).unwrap();
+            let mut server = Connection::server(&server_cfg);
             let out = run(&mut client, &mut server);
             assert_eq!(
                 out.server.is_ok(),
@@ -219,9 +222,12 @@ fn ecdsa_identity() -> (Vec<Vec<u8>>, SigningKey) {
     clippy::unwrap_in_result,
     reason = "The fixture client must construct before negotiation can be checked"
 )]
-fn negotiate(server_cfg: &Config, client_cfg: &Config) -> Result<SupportedCipherSuite, Error> {
+fn negotiate(
+    server_cfg: &ServerConfig,
+    client_cfg: &ClientConfig,
+) -> Result<SupportedCipherSuite, Error> {
     let mut client = Connection::client(client_cfg).unwrap();
-    let mut server = Connection::server(server_cfg)?;
+    let mut server = Connection::server(server_cfg);
     let out = run(&mut client, &mut server);
     out.server?;
     out.client.unwrap();
@@ -231,7 +237,7 @@ fn negotiate(server_cfg: &Config, client_cfg: &Config) -> Result<SupportedCipher
     Ok(suite)
 }
 
-/// Issue #85: `prefer_server_cipher_order(false)` makes the TLS 1.3 and
+/// Issue #85: `ServerPolicy::follow_client_cipher_order` makes the TLS 1.3 and
 /// TLS 1.2 servers follow the client's order (OpenSSL's default, PHP's
 /// `honor_cipher_order = false`); the default keeps the server's.
 #[test]
@@ -250,14 +256,20 @@ fn server_can_follow_the_client_cipher_order() {
         ),
     ] {
         let client_cfg = unverifying_client(v, v)
-            .cipher_suites(client_list)
+            .policy(|p| p.cipher_suites(client_list))
             .build()
             .unwrap();
         for (server_order, expect) in [(true, server_list[0]), (false, client_list[0])] {
             // With an explicit server list...
             let server_cfg = server_builder(v, v, chain.clone(), key.clone())
-                .cipher_suites(server_list)
-                .prefer_server_cipher_order(server_order)
+                .policy(|p| p.cipher_suites(server_list))
+                .policy(|p| {
+                    if server_order {
+                        p
+                    } else {
+                        p.follow_client_cipher_order()
+                    }
+                })
                 .build()
                 .unwrap();
             assert_eq!(
@@ -269,12 +281,12 @@ fn server_can_follow_the_client_cipher_order() {
         // ...and with the engine's built-in order: the client's first choice
         // wins once the server follows the client.
         let server_cfg = server_builder(v, v, chain.clone(), key.clone())
-            .prefer_server_cipher_order(false)
+            .policy(ServerPolicy::follow_client_cipher_order)
             .build()
             .unwrap();
         assert_eq!(negotiate(&server_cfg, &client_cfg).unwrap(), client_list[0]);
     }
-    assert!(Config::default().prefer_server_cipher_order);
+    assert!(!ServerPolicy::default().follows_client_order());
 }
 
 /// The same switch through a version-spanning server (the deferred engine
@@ -288,7 +300,7 @@ fn auto_server_follows_the_client_cipher_order() {
         chain,
         key,
     )
-    .prefer_server_cipher_order(false)
+    .policy(ServerPolicy::follow_client_cipher_order)
     .build()
     .unwrap();
     for (v, client_list) in [
@@ -302,14 +314,14 @@ fn auto_server_follows_the_client_cipher_order() {
         ),
     ] {
         let client_cfg = unverifying_client(v, v)
-            .cipher_suites(client_list)
+            .policy(|p| p.cipher_suites(client_list))
             .build()
             .unwrap();
         assert_eq!(negotiate(&server_cfg, &client_cfg).unwrap(), client_list[0]);
     }
 }
 
-/// Issue #89: `Config::cipher_suites` restricts the TLS 1.2 server too. It
+/// Issue #89: the suites of a policy restrict the TLS 1.2 server too. It
 /// used to be inert there, so a server configured for AES-256-GCM only
 /// still negotiated AES-128-GCM with a client offering both.
 #[test]
@@ -317,41 +329,39 @@ fn tls12_server_honours_cipher_suites_restriction() {
     let (chain, key) = ecdsa_identity();
     let v = ProtocolVersion::TLSv1_2;
     let server_cfg = server_builder(v, v, chain.clone(), key.clone())
-        .cipher_suites(&[ECDSA_AES_256])
+        .policy(|p| p.cipher_suites(&[ECDSA_AES_256]))
         .build()
         .unwrap();
 
     let both = unverifying_client(v, v)
-        .cipher_suites(&[ECDSA_AES_128, ECDSA_AES_256])
+        .policy(|p| p.cipher_suites(&[ECDSA_AES_128, ECDSA_AES_256]))
         .build()
         .unwrap();
     assert_eq!(negotiate(&server_cfg, &both).unwrap(), ECDSA_AES_256);
 
     // A client offering only an excluded suite is refused, and told so.
     let excluded = unverifying_client(v, v)
-        .cipher_suites(&[ECDSA_AES_128])
+        .policy(|p| p.cipher_suites(&[ECDSA_AES_128]))
         .build()
         .unwrap();
     let mut client = Connection::client(&excluded).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     let out = run(&mut client, &mut server);
-    assert!(
-        matches!(out.server, Err(Error::HandshakeFailure)),
-        "{:?}",
-        out.server
+    assert_eq!(
+        out.server,
+        Err(Error::NothingInCommon(Negotiated::CipherSuite))
     );
-    assert!(
-        matches!(
-            out.client,
-            Err(Error::AlertReceived(AlertDescription::HandshakeFailure))
-        ),
-        "{:?}",
-        out.client
-    );
+    // All that the client knows is the alert and what it had offered.
+    let Err(Error::OfferRefused(refusal)) = out.client else {
+        panic!("{:?}", out.client)
+    };
+    assert_eq!(refusal.alert(), AlertDescription::HandshakeFailure);
+    assert_eq!(refusal.offer(), excluded.offer());
+    assert_eq!(refusal.after_retry(), None);
 
     // Fail closed: a list naming no suite this engine implements.
     let tls13_only = server_builder(v, v, chain, key)
-        .cipher_suites(&[TLS13_AES_128])
+        .policy(|p| p.cipher_suites(&[TLS13_AES_128]))
         .build();
     assert_eq!(
         tls13_only.err(),
@@ -370,11 +380,11 @@ fn version_spanning_server_follows_its_suite_list() {
     let default_client = unverifying_client(lo, hi).build().unwrap();
 
     let only12 = server_builder(lo, hi, chain.clone(), key.clone())
-        .cipher_suites(&[ECDSA_AES_256])
+        .policy(|p| p.cipher_suites(&[ECDSA_AES_256]))
         .build()
         .unwrap();
     let mut client = Connection::client(&default_client).unwrap();
-    let mut server = Connection::server(&only12).unwrap();
+    let mut server = Connection::server(&only12);
     let out = run(&mut client, &mut server);
     out.client.unwrap();
     out.server.unwrap();
@@ -382,7 +392,7 @@ fn version_spanning_server_follows_its_suite_list() {
     assert_eq!(server.negotiated_cipher_suite(), Some(ECDSA_AES_256));
 
     let only13 = server_builder(lo, hi, chain.clone(), key.clone())
-        .cipher_suites(&[TLS13_AES_256])
+        .policy(|p| p.cipher_suites(&[TLS13_AES_256]))
         .build()
         .unwrap();
     assert_eq!(negotiate(&only13, &default_client).unwrap(), TLS13_AES_256);
@@ -390,7 +400,7 @@ fn version_spanning_server_follows_its_suite_list() {
     assert!(negotiate(&only13, &client12).is_err());
 
     let neither = server_builder(lo, hi, chain, key)
-        .cipher_suites(&[])
+        .policy(|p| p.cipher_suites(&[]))
         .build();
     assert_eq!(
         neither.err(),
@@ -477,7 +487,7 @@ impl CaFixture {
         store
     }
 
-    fn crl_der_revoking(&self, serial: u8) -> Vec<u8> {
+    pub(super) fn crl_der_revoking(&self, serial: u8) -> Vec<u8> {
         let mut b =
             crate::x509::CrlBuilder::new(&self.ca_name, Time::utc(2030, 1, 1, 0, 0, 0), None);
         b.revoke(&[serial], Time::utc(2030, 1, 2, 0, 0, 0), None);
@@ -604,7 +614,7 @@ fn client_verification_failures_send_matching_alerts() {
             }
             let client_cfg = b.build().unwrap();
             let mut client = Connection::client(&client_cfg).unwrap();
-            let mut server = Connection::server(&server_cfg).unwrap();
+            let mut server = Connection::server(&server_cfg);
             let out = run(&mut client, &mut server);
             assert_eq!(out.client, Err(case.local.clone()), "{v:?} {}", case.what);
             assert_eq!(case.local.certificate().unwrap().alert(), case.alert);
@@ -621,7 +631,7 @@ fn client_verification_failures_send_matching_alerts() {
             .unwrap();
         let client_cfg = verifying_client(v, v, ca.roots()).build().unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         out.client.unwrap();
         out.server.unwrap();
@@ -650,13 +660,13 @@ fn hostname_exemption_forgives_the_name_alone() {
         (TLSv1_3, TLSv1_3, TLSv1_3),
         (TLSv1_2, TLSv1_3, TLSv1_2),
     ] {
-        let connect = |client: ConfigBuilder, chain: &[u8], key: &SigningKey, staple| {
+        let connect = |client: ClientConfigBuilder, chain: &[u8], key: &SigningKey, staple| {
             let mut server = server_builder(TLSv1_2, server_max, vec![chain.to_vec()], key.clone());
             if let Some(staple) = staple {
                 server = server.stapled_ocsp_response(staple);
             }
             let mut client = Connection::client(&client.build().unwrap()).unwrap();
-            let mut server = Connection::server(&server.build().unwrap()).unwrap();
+            let mut server = Connection::server(&server.build().unwrap());
             let result = run(&mut client, &mut server).client;
             (
                 result,
@@ -748,8 +758,7 @@ fn hostname_exemption_forgives_the_name_alone() {
     }
     assert!(matches!(
         Connection::client(
-            &Config::builder()
-                .os_rng()
+            &ClientConfig::builder(ClientPolicy::public())
                 .roots(ca.roots())
                 .dangerously_accept_invalid_hostnames()
                 .build()
@@ -798,11 +807,11 @@ fn server_client_auth_failures_send_matching_alerts() {
                 .build()
                 .unwrap();
             let client_cfg = unverifying_client(v, v)
-                .identity(vec![chain], key)
+                .identity(Identity::new(vec![chain], key).unwrap())
                 .build()
                 .unwrap();
             let mut client = Connection::client(&client_cfg).unwrap();
-            let mut server = Connection::server(&server_cfg).unwrap();
+            let mut server = Connection::server(&server_cfg);
             let out = run(&mut client, &mut server);
             assert_eq!(out.server, Err(local), "{v:?} {what}");
             assert_eq!(out.client, Err(Error::AlertReceived(alert)), "{v:?} {what}");
@@ -862,9 +871,8 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
     let (chain, key) = ecdsa_identity();
     for (min, max) in [(TLSv1_2, TLSv1_2), (TLSv1_3, TLSv1_3), (TLSv1_2, TLSv1_3)] {
-        let base = Config::builder()
-            .os_rng()
-            .versions(min, max)
+        let base = ClientConfig::builder(ClientPolicy::public())
+            .policy(|p| p.between(min, max))
             .build()
             .unwrap();
         for cfg in [
@@ -886,7 +894,7 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
                 .build()
                 .unwrap();
             let mut client = Connection::client(&unchecked).unwrap();
-            let mut peer = Connection::server(&server).unwrap();
+            let mut peer = Connection::server(&server);
             let out = run(&mut client, &mut peer);
             out.client.unwrap();
             out.server.unwrap();
@@ -921,7 +929,7 @@ fn client_certificate_verifier_chooses_the_alert() {
             .build()
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         assert_eq!(
             out.client,
@@ -955,7 +963,7 @@ fn client_certificate_verifier_chooses_the_alert() {
             .build()
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         out.client.unwrap();
         out.server.unwrap();
@@ -972,7 +980,7 @@ fn client_certificate_verifier_chooses_the_alert() {
             .build()
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         assert_eq!(why(out.client.clone()), Fault::at(Reason::UnknownIssuer, 0));
         assert_eq!(bystander.calls(), 0);
@@ -996,11 +1004,11 @@ fn server_certificate_verifier_chooses_the_alert() {
             .build()
             .unwrap();
         let client_cfg = unverifying_client(v, v)
-            .identity(vec![client_leaf.clone()], client_key.clone())
+            .identity(Identity::new(vec![client_leaf.clone()], client_key.clone()).unwrap())
             .build()
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         assert_eq!(
             out.server,
@@ -1034,7 +1042,7 @@ fn closure_codes_cannot_turn_an_abort_into_eof_or_continuation() {
     for code in [CloseNotify, Unknown(0), UserCanceled, Unknown(90)] {
         let client_cfg = unverifying_client(v, v).build().unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         assert_eq!(out.client, Ok(()));
         assert_eq!(out.server, Ok(()));
@@ -1049,7 +1057,7 @@ fn closure_codes_cannot_turn_an_abort_into_eof_or_continuation() {
             .build()
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
         assert_eq!(out.client, Err(by_alert(code)));
         assert_eq!(out.server, Err(Error::AlertReceived(InternalError)));
@@ -1068,7 +1076,7 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
             .unwrap();
         let client_cfg = unverifying_client(v, v).build().unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut server = Connection::server(&server_cfg);
 
         // Run until the client has the server's certificate.
         client.drive().unwrap();
@@ -1150,13 +1158,13 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
                 ca.roots()
             };
             let mut client_cfg = verifying_client(v, v, roots)
-                .identity(vec![client_leaf.clone()], client_key.clone());
+                .identity(Identity::new(vec![client_leaf.clone()], client_key.clone()).unwrap());
             if case == "client verifier" {
                 client_cfg = client_cfg.certificate_verifier(refusal());
             }
             let mut ends = [
                 Connection::client(&client_cfg.build().unwrap()).unwrap(),
-                Connection::server(&server_cfg.build().unwrap()).unwrap(),
+                Connection::server(&server_cfg.build().unwrap()),
             ];
             let mut first_error = None;
             // An end held a certificate that it did not report yet.
@@ -1256,7 +1264,7 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
         .build()
         .unwrap();
     let mut client = Connection::client(&unverifying_client(v, v).build().unwrap()).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg);
     client.drive().unwrap();
     server.feed(&client.pop().unwrap()).unwrap();
     let _flight = server.pop().unwrap();
@@ -1279,7 +1287,7 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
     )
     .build()
     .unwrap();
-    let mut server = Connection::server(&auto_cfg).unwrap();
+    let mut server = Connection::server(&auto_cfg);
     server
         .abort_with_alert(AlertDescription::UnknownCa)
         .unwrap();
@@ -1295,10 +1303,8 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
     .unwrap();
     client.drive().unwrap();
     let _ch = client.pop().unwrap();
-    assert_eq!(
-        client.feed(&alert),
-        Err(Error::AlertReceived(AlertDescription::UnknownCa))
-    );
+    let error = client.feed(&alert).unwrap_err();
+    assert_eq!(error.peer_alert(), Some(AlertDescription::UnknownCa));
 }
 
 /// Every alert code the new error variants map to round-trips through the
@@ -1346,6 +1352,7 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
     assert!(BoxedRsaPrivateKey::from_pkcs8_pem(RSA512_KEY_PEM).is_err());
     let v = ProtocolVersion::TLSv1_2;
     let server_cfg = server_builder(v, v, vec![leaf.clone()], SigningKey::Rsa(key))
+        .policy(|p| p.with_rsa_from(512))
         .build()
         .unwrap();
 
@@ -1357,11 +1364,11 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
                 unverifying_client(v, v)
             };
             if let Some(bits) = floor {
-                b = b.min_rsa_key_bits(bits);
+                b = b.policy(|p| p.with_rsa_from(bits));
             }
             let client_cfg = b.build().unwrap();
             let mut client = Connection::client(&client_cfg).unwrap();
-            let mut server = Connection::server(&server_cfg).unwrap();
+            let mut server = Connection::server(&server_cfg);
             let out = run(&mut client, &mut server);
             if ok {
                 out.server.unwrap();
@@ -1570,7 +1577,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 server = server.stapled_crl(der);
             }
             let server = server.build().unwrap();
-            let connect = |client: ConfigBuilder| {
+            let connect = |client: ClientConfigBuilder| {
                 let clock = alloc::sync::Arc::new(OneReading::default());
                 let client = client
                     .clock(std::sync::Arc::<OneReading>::clone(&clock))
@@ -1579,11 +1586,10 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                     .unwrap();
                 let mut client = Connection::client(&client).unwrap();
                 clock.wind();
-                run(&mut client, &mut Connection::server(&server).unwrap()).client
+                run(&mut client, &mut Connection::server(&server)).client
             };
-            let direct = Config::builder()
-                .os_rng()
-                .versions(v, v)
+            let direct = ClientConfig::builder(ClientPolicy::public())
+                .policy(|p| p.between(v, v))
                 .server_name(HOST)
                 .roots(roots)
                 .crls(crls)
@@ -1629,7 +1635,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 .build()
                 .unwrap();
             let mut client = Connection::client(&client).unwrap();
-            let out = run(&mut client, &mut Connection::server(&server).unwrap());
+            let out = run(&mut client, &mut Connection::server(&server));
             assert_eq!(delegate.verdict(), Some(expected.clone()), "{v:?}");
             assert_eq!(out.client, expected, "{v:?}");
         }
@@ -1665,7 +1671,7 @@ fn a_verifier_with_a_policy_gets_the_staples_after_the_built_in_check() {
                 client = client.certificate_verifier(verifier);
             }
             let mut client = Connection::client(&client.build().unwrap()).unwrap();
-            let out = run(&mut client, &mut Connection::server(&server).unwrap());
+            let out = run(&mut client, &mut Connection::server(&server));
             assert_eq!(out.client, result, "{serial}");
         }
         assert_eq!(delegate.verdict(), Some(expected), "{serial}");
@@ -1689,29 +1695,26 @@ impl Stapling {
     }
 
     /// A server that staples `crl`, readable or not.
-    fn server(&self, crl: Option<Vec<u8>>) -> Config {
+    fn server(&self, crl: Option<Vec<u8>>) -> ServerConfig {
         let mut server = server_builder(
             ProtocolVersion::TLSv1_2,
             V13,
             vec![self.leaf.clone()],
             self.key.clone(),
-        )
-        .build()
-        .unwrap();
-        // `build` would refuse the unreadable ones, and so would the engine
-        // pick, which asks `plan` again: the verdict of the good one is kept.
-        server.versions().unwrap();
-        server.stapled_crl = crl;
-        server
+        );
+        // `build` would refuse the unreadable ones.
+        server.settings.unchecked_staples = true;
+        server.settings.stapled_crl = crl;
+        server.build().unwrap()
     }
 
     /// Trusts the CA and asks for a CRL.
-    fn client(&self) -> ConfigBuilder {
+    fn client(&self) -> ClientConfigBuilder {
         verifying_client(V13, V13, self.ca.roots()).request_stapled_crl(true)
     }
 
     /// Trusts the leaf itself, which leaves its issuer's CRLs unconsulted.
-    fn pinned(&self) -> ConfigBuilder {
+    fn pinned(&self) -> ClientConfigBuilder {
         verifying_client(V13, V13, roots_of(&self.leaf)).request_stapled_crl(true)
     }
 
@@ -1724,9 +1727,12 @@ impl Stapling {
     }
 }
 
-pub(super) fn connect(client: ConfigBuilder, server: &Config) -> (Result<(), Error>, Connection) {
+pub(super) fn connect(
+    client: ClientConfigBuilder,
+    server: &ServerConfig,
+) -> (Result<(), Error>, Connection) {
     let mut client = Connection::client(&client.build().unwrap()).unwrap();
-    let out = run(&mut client, &mut Connection::server(server).unwrap());
+    let out = run(&mut client, &mut Connection::server(server));
     (out.client, client)
 }
 
@@ -1835,8 +1841,9 @@ fn an_unreadable_stapled_crl_is_refused() {
         let (result, _) = connect(client.request_stapled_crl(true), &server);
         assert_eq!(result, Err(expected));
     }
-    let mut server = s.server(Some(garbage));
-    server.stapled_ocsp_response = Some(s.ca.ocsp(&s.leaf, true));
+    let server = s.server(Some(garbage)).to_builder();
+    let server = server.stapled_ocsp_response(s.ca.ocsp(&s.leaf, true));
+    let server = server.build().unwrap();
     assert_eq!(
         why(connect(s.client(), &server).0),
         why_err(stapled(Reason::Revoked, 0, 0))
@@ -1868,17 +1875,17 @@ fn a_crl_is_stapled_on_request_only() {
     let crl = s.crl(9, None);
     let server = s.server(Some(crl.clone()));
     let taking = |group| {
-        let builder = server.to_builder().key_exchange_groups(&[group]);
+        let builder = server.to_builder().policy(|p| p.with_groups(&[group]));
         builder.build().unwrap()
     };
-    let (direct, retrying) = (taking(X25519), taking(Secp384r1));
+    // The client has a key for the first and none for the second.
+    let (direct, retrying) = (taking(Secp384r1), taking(X25519));
     for (server, retried) in [(&direct, false), (&retrying, true)] {
         for ask in [true, false] {
             let seen = std::sync::Arc::new(Seen::default());
             let client = s
                 .client()
                 .request_stapled_crl(ask)
-                .key_shares(&[X25519])
                 .certificate_verifier(std::sync::Arc::<Seen>::clone(&seen));
             let (result, client) = connect(client, server);
             assert_eq!(result, Ok(()));
@@ -1889,8 +1896,12 @@ fn a_crl_is_stapled_on_request_only() {
     }
 
     let tls12 = ProtocolVersion::TLSv1_2;
-    let old = server.to_builder().max_version(tls12).build().unwrap();
-    let spanning = || s.client().min_version(tls12);
+    let old = server
+        .to_builder()
+        .policy(|p| p.versions(&[tls12]))
+        .build()
+        .unwrap();
+    let spanning = || verifying_client(tls12, V13, s.ca.roots()).request_stapled_crl(true);
     let (result, client) = connect(spanning(), &old);
     assert_eq!(result, Ok(()));
     assert_eq!(client.negotiated_version(), Some(tls12));
@@ -1933,9 +1944,8 @@ fn stapled_crl_configuration_is_checked_at_build() {
     server(V13).stapled_crl(s.crl(9, None)).build().unwrap();
 
     let platform = |max| {
-        Config::builder()
-            .os_rng()
-            .versions(tls12, max)
+        ClientConfig::builder(ClientPolicy::public())
+            .policy(|p| p.between(tls12, max))
             .server_name(HOST)
             .platform_verifier(std::sync::Arc::new(Platform))
             .request_stapled_crl(true)
@@ -1974,13 +1984,15 @@ fn a_verifier_with_a_policy_judges_clients_too() {
     let client_key = SigningKey::Ecdsa(client_key);
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let config = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-            .roots(stranger.roots())
             .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
             .build()
             .unwrap();
         for (policy, expected) in [
             (config.client_policy(), Ok(())),
-            (config.server_policy(), Err(refused(Reason::UnknownIssuer))),
+            (
+                Some(crate::tls::CertificatePolicy::new(stranger.roots())),
+                Err(refused(Reason::UnknownIssuer)),
+            ),
             (
                 config
                     .client_policy()
@@ -1997,10 +2009,10 @@ fn a_verifier_with_a_policy_judges_clients_too() {
                 .build()
                 .unwrap();
             let client = unverifying_client(v, v)
-                .identity(vec![client_leaf.clone()], client_key.clone())
+                .identity(Identity::new(vec![client_leaf.clone()], client_key.clone()).unwrap())
                 .build()
                 .unwrap();
-            let mut server = Connection::server(&server).unwrap();
+            let mut server = Connection::server(&server);
             clock.wind();
             let out = run(&mut Connection::client(&client).unwrap(), &mut server);
             assert_eq!(delegate.verdict(), Some(expected.clone()), "{v:?}");
@@ -2063,11 +2075,10 @@ fn a_configuration_gives_the_policies_it_uses() {
         }
     }
     let ca = CaFixture::new(b"policy-mode-ca");
-    let build = |b: ConfigBuilder| b.build().unwrap();
-    let roots = || Config::builder().os_rng().roots(ca.roots());
+    let build = |b: ClientConfigBuilder| b.build().unwrap();
+    let roots = || ClientConfig::builder(ClientPolicy::public()).roots(ca.roots());
     let strict = build(roots());
     assert!(strict.server_policy().is_some());
-    assert!(strict.client_policy().is_none());
     assert!(
         build(roots().dangerously_accept_invalid_hostnames())
             .server_policy()
@@ -2075,9 +2086,8 @@ fn a_configuration_gives_the_policies_it_uses() {
     );
     // The roots are still configured, but nothing is checked against them.
     let dangerous = build(roots().dangerously_accept_invalid_certificates());
-    assert!(!dangerous.roots.is_empty() && dangerous.server_policy().is_none());
-    let platform = Config::builder()
-        .os_rng()
+    assert!(!dangerous.settings.roots.is_empty() && dangerous.server_policy().is_none());
+    let platform = ClientConfig::builder(ClientPolicy::public())
         .platform_verifier(alloc::sync::Arc::new(Nobody));
     assert!(build(platform).server_policy().is_none());
 
@@ -2086,33 +2096,36 @@ fn a_configuration_gives_the_policies_it_uses() {
         .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384);
     let (leaf, _) = ca.issue(b"policy-mode", HOST, 6, &validity());
     let chain = [leaf];
+    let own_key = crate::test_util::p384_key(b"policy-mode-own");
+    let own = self_signed(&CertSigner::Ecdsa(&own_key), &validity());
+    let own = Identity::new(vec![own], SigningKey::Ecdsa(own_key)).unwrap();
+    let serve = |policy: ServerPolicy| {
+        let server = ServerConfig::builder(policy, own.clone());
+        // Without client authentication there is none to give.
+        let quiet = server.build().unwrap();
+        assert!(quiet.client_policy().is_none());
+        let server = quiet.to_builder();
+        let server = server.client_auth(crate::tls::ClientAuth::new(ca.roots(), true));
+        server.build().unwrap().client_policy().unwrap()
+    };
     for (policy, ok) in [(Default::default(), true), (without_p256, false)] {
-        let config = build(
-            roots()
-                .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
-                .signature_policy(policy),
-        );
-        let server = config.server_policy().unwrap();
-        let client = config.client_policy().unwrap();
-        assert_eq!(server.verify_server_path(&chain, &now()).is_ok(), ok);
-        assert_eq!(client.verify_client_chain(&chain, &now()).is_ok(), ok);
+        let client = build(roots().policy(|p| p.with_signatures(policy.clone())));
+        let of_servers = client.server_policy().unwrap();
+        let of_clients = serve(ServerPolicy::public().with_signatures(policy));
+        assert_eq!(of_servers.verify_server_path(&chain, &now()).is_ok(), ok);
+        assert_eq!(of_clients.verify_client_chain(&chain, &now()).is_ok(), ok);
     }
     // So does the rule for issuers.
-    let config = build(
-        roots()
-            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
-            .issuer_policy(crate::tls::IssuerPolicy::refuse_p256()),
-    );
+    let rule = crate::tls::IssuerPolicy::refuse_p256;
     let refusal = Err(Fault::from(Reason::P256Issuer).into());
-    let server = config.server_policy().unwrap();
-    assert_eq!(server.verify_server_path(&chain, &now()), refusal);
-    let client = config.client_policy().unwrap();
-    assert_eq!(client.verify_client_chain(&chain, &now()), refusal);
+    let of_servers = build(roots().issuers(rule())).server_policy().unwrap();
+    assert_eq!(of_servers.verify_server_path(&chain, &now()), refusal);
+    let of_clients = serve(ServerPolicy::public().issuers(rule()));
+    assert_eq!(of_clients.verify_client_chain(&chain, &now()), refusal);
     // And where the path stays unknown, nobody promises to apply it.
     let opaque = |policy| {
-        Config::builder()
-            .os_rng()
-            .issuer_policy(policy)
+        ClientConfig::builder(ClientPolicy::public())
+            .issuers(policy)
             .platform_verifier(alloc::sync::Arc::new(Nobody))
             .build()
             .err()
@@ -2143,19 +2156,21 @@ fn a_handshake_applies_the_issuer_policy() {
                 .verification_time(now())
                 .client_auth(ClientAuth::new(ca.roots(), true))
         };
-        let client =
-            || verifying_client(v, v, ca.roots()).identity(vec![leaf.clone()], key.clone());
-        let run = |client: ConfigBuilder, server: ConfigBuilder| {
+        let client = || {
+            verifying_client(v, v, ca.roots())
+                .identity(Identity::new(vec![leaf.clone()], key.clone()).unwrap())
+        };
+        let run = |client: ClientConfigBuilder, server: ServerConfigBuilder| {
             let mut client = Connection::client(&client.build().unwrap()).unwrap();
-            let mut server = Connection::server(&server.build().unwrap()).unwrap();
+            let mut server = Connection::server(&server.build().unwrap());
             let out = run(&mut client, &mut server);
             (out.client, out.server)
         };
         let accepted = (Ok(()), Ok(()));
         assert_eq!(run(client(), server()), accepted);
         let either = run(
-            client().issuer_policy(private.clone()),
-            server().issuer_policy(private.clone()),
+            client().issuers(private.clone()),
+            server().issuers(private.clone()),
         );
         assert_eq!(either, accepted);
         // Somebody else being private helps nobody.
@@ -2165,16 +2180,21 @@ fn a_handshake_applies_the_issuer_policy() {
         ] {
             for client in [
                 client(),
-                client().versions(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3),
+                verifying_client(
+                    ProtocolVersion::TLSv1_2,
+                    ProtocolVersion::TLSv1_3,
+                    ca.roots(),
+                )
+                .identity(Identity::new(vec![leaf.clone()], key.clone()).unwrap()),
             ] {
                 assert_eq!(
-                    run(client.issuer_policy(strict.clone()), server()),
+                    run(client.issuers(strict.clone()), server()),
                     (Err(refusal.clone()), Err(told.clone())),
                     "{v:?}"
                 );
             }
             assert_eq!(
-                run(client(), server().issuer_policy(strict)).1,
+                run(client(), server().issuers(strict)).1,
                 Err(refusal.clone()),
                 "{v:?}"
             );

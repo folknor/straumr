@@ -438,13 +438,17 @@ server.tls(listener, acceptor, stop).await?;
 The small blocking server takes it with `with_tls(acceptor)`.
 
 `Identity::from_pem(chain, key)` loads a real certificate, and
-`acceptor.set_identity(identity)` replaces it while the server runs. Use
-`Acceptor::with_config` for client certificates or to limit the versions. If an
-identity cannot be used, `IdentityError::of` finds the part at fault in the error.
+`acceptor.set_identity(identity)` replaces it while the server runs.
+`Acceptor::new` serves whoever comes. Where all clients are yours, `Acceptor::private`
+takes only a post-quantum hybrid key exchange and P-384 certificates over TLS 1.3, which
+`ClientPolicy::private()` of straumr-tls is made for. Use
+`Acceptor::with_config` with a `ServerConfig` of your own for client certificates or a
+narrower policy. If a chain or a key cannot be used, `IdentityError::of` finds the part at
+fault in the error.
 Handlers read the server name, ALPN answer and client certificates from
 `request.info.tls` or `Context::tls()`, and in its `handshake` the version, the
 cipher suite and the group of the key exchange. A client that supports only P-256
-there is refused, see `ConfigBuilder::key_exchange_groups`.
+there is refused.
 
 Handshakes count against `max_connections` and have their own
 `handshake_timeout`. For an accept loop of your own, call `Acceptor::accept` on

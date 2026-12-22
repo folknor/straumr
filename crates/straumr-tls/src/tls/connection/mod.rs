@@ -6,7 +6,7 @@
 //! [`recv`](Connection::recv). The facade drives them through one
 //! interface (`engine`); a version-spanning connection starts on a version
 //! selector (`select`) that hands over the engine the peer's hello decides
-//! on. `translate` turns a [`Config`] into the engines' configurations.
+//! on. `translate` has what the connections of one configuration share.
 
 use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
@@ -15,9 +15,8 @@ use alloc::vec::Vec;
 
 use crate::rng::{CryptoRng, RngCore};
 
-use super::config::Versions;
-use super::config::{Config, ConfigError};
-use super::error::{AlertDescription, Error};
+use super::config::{ClientConfig, ServerConfig, Versions};
+use super::error::{AlertDescription, Error, OfferRefused};
 use super::groups::NamedGroup;
 use super::version::ProtocolVersion;
 use alloc::sync::Arc;
@@ -39,6 +38,12 @@ use engine::SessionEngine;
 /// The protocol engines receive the selected source through their constructors.
 pub(super) struct ConfigRng(alloc::sync::Arc<dyn super::config::EntropySource>);
 
+impl ConfigRng {
+    pub(super) fn new(source: &Arc<dyn super::EntropySource>) -> Self {
+        Self(Arc::clone(source))
+    }
+}
+
 impl RngCore for ConfigRng {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
         self.0.fill(dest);
@@ -55,19 +60,6 @@ impl RngCore for ConfigRng {
 // `EntropySource` is cryptographically secure - so it is valid wherever the
 // engines require `CryptoRng`.
 impl CryptoRng for ConfigRng {}
-
-/// The engine RNG for `cfg`. Errors with
-/// [`ConfigError::MissingEntropySource`] when the caller did not install one:
-/// the engine never falls back to a default.
-pub(super) fn config_rng(cfg: &Config) -> Result<ConfigRng, Error> {
-    match &cfg.rng {
-        Some(src) => Ok(ConfigRng(std::sync::Arc::<_>::clone(src))),
-        None => {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
-            Err(ConfigError::MissingEntropySource.into())
-        }
-    }
-}
 
 /// What [`Connection::drive`] needs next. The same loop services peer I/O
 /// and signing-device readiness regardless of the configured key.
@@ -129,16 +121,17 @@ pub struct HandshakeInfo {
 /// A unified TLS connection (client or server, any supported
 /// version).
 ///
-/// Construct via [`Connection::client`] or [`Connection::server`], passing a
-/// shared [`super::Config`]. The internal engine is picked from
-/// `config.max_version`.
+/// Construct via [`Connection::client`] or [`Connection::server`], passing the shared
+/// configuration of that role.
 pub struct Connection {
     /// The engine, or the version selector standing in for one.
     engine: Box<dyn SessionEngine>,
-    /// Transparent pluggable signer (from [`Config::signer`]), brokered by
-    /// [`Connection::drive`]. `None` when the identity signs in-process.
+    /// Transparent pluggable signer (from [`Identity::with_signer`](super::Identity::with_signer)),
+    /// brokered by [`Connection::drive`]. `None` when the identity signs in-process.
     signer: Option<alloc::sync::Arc<dyn super::signer::HandshakeSigner>>,
-    signer_entropy: Option<Arc<dyn super::EntropySource>>,
+    signer_entropy: Arc<dyn super::EntropySource>,
+    /// What a client offered in its first hello.
+    offer: Option<Arc<super::Offer>>,
     /// The in-flight external signing operation, while [`Connection::drive`] is
     /// waiting on the signer's device.
     active_sign: Option<Box<dyn super::signer::SignOp>>,
@@ -172,84 +165,95 @@ enum Lifecycle {
 }
 
 impl Connection {
-    /// Build a client connection for the versions with usable groups, suites and
-    /// signatures.
-    pub fn client(config: &Config) -> Result<Self, Error> {
-        let versions = config.client_plan()?.versions;
-        if config.server_auth.requires_name() && config.server_name.is_none() {
+    /// A client that offers what [`ClientConfig::offer`] says.
+    ///
+    /// Fails with [`Error::MissingServerName`] for a configuration that verifies and has no
+    /// name, and with [`Error::Entropy`] if there is no randomness for the first hello.
+    pub fn client(config: &ClientConfig) -> Result<Self, Error> {
+        if config.settings.server_auth.requires_name() && config.server_name.is_none() {
             return Err(Error::MissingServerName);
         }
-        let blocks = translate::common(config)
-            .client_verifier
-            .as_ref()
-            .is_some_and(|v| v.blocks());
-        let engine: Box<dyn SessionEngine> = match versions {
+        let engines = &config.engines;
+        let name = config.server_name.clone();
+        let blocks = engines.common.client_verifier.as_ref();
+        let engine: Box<dyn SessionEngine> = match engines.plan.versions {
             // When the configuration can do TLS 1.2 and 1.3, the client speaks first and so must offer
             // both versions in one ClientHello and pick the engine from the
             // ServerHello. Start a 1.3 client emitting a hybrid ClientHello;
             // it downgrades to a 1.2 engine if the server selects 1.2.
             Versions::Both => {
-                let t13 = translate::build_tls13_client(config)?;
-                let downgrade = translate::Downgrade::new(config);
-                Box::new(select::ClientSelector::new(t13, downgrade))
+                let t13 = engines.tls13(name.clone())?;
+                Box::new(select::ClientSelector::new(t13, engines.downgrade(name)))
             }
-            Versions::Tls13 => Box::new(translate::build_tls13_client(config)?),
-            Versions::Tls12 => Box::new(translate::build_tls12_client(config)?),
+            Versions::Tls13 => Box::new(engines.tls13(name)?),
+            Versions::Tls12 => Box::new(engines.tls12(name)?),
         };
-        Ok(Self::assemble(engine, config, blocks))
-    }
-
-    /// The one place a `Connection` is built: every constructor picks its
-    /// engine and hands it here, so the signer, entropy and state flags are
-    /// set by a single rule.
-    fn assemble(engine: Box<dyn SessionEngine>, config: &Config, blocks: bool) -> Self {
-        Connection {
+        Ok(Connection {
             engine,
-            signer: config.signer.clone(),
-            signer_entropy: config.rng.clone(),
+            signer: engines.signer.clone(),
+            signer_entropy: Arc::clone(&engines.rng),
+            offer: Some(Arc::clone(&engines.offer)),
             active_sign: None,
             lifecycle: Lifecycle::Open,
             heard: false,
-            blocks,
-        }
+            blocks: blocks.is_some_and(|v| v.blocks()),
+        })
     }
 
     /// Whether [`feed`](Self::feed) can wait on disk or network during the
-    /// handshake, because the configured platform verifier
+    /// handshake, because the verifier that is asked about the peer
     /// [blocks](super::CertificateVerifier::blocks). An async driver then
     /// feeds handshake bytes on another thread.
     pub fn verifier_blocks(&self) -> bool {
         self.blocks
     }
 
-    /// Build a server connection for the versions with usable groups and suites.
-    /// Requires `config.identity.is_some()`.
-    pub fn server(config: &Config) -> Result<Self, Error> {
-        let versions = config.server_plan()?.versions;
-        if config.identity.is_none() {
-            return Err(ConfigError::MissingIdentity.into());
-        }
+    /// A server that waits for a client. Everything it could fail for was found when the
+    /// configuration was built.
+    pub fn server(config: &ServerConfig) -> Self {
+        use translate::ServerEngine;
+        let engines = &config.engines;
+        let rng = ConfigRng::new(&engines.rng);
+        // A client is only judged if it is asked for a certificate.
+        let verifier = engines.common.certificate_verifier.as_ref();
+        let verifier = verifier.filter(|_| engines.common.client_auth.is_some());
         // When the server serves both versions, the engine cannot be
         // chosen from config alone - a 1.2-only client offers no
         // `supported_versions`, so the version is decided from the first
         // ClientHello. Defer construction: hold both shared engine
         // configurations and let the selector build the ONE matching engine
         // after peeking the ClientHello.
-        let engine: Box<dyn SessionEngine> = match versions {
-            Versions::Both => Box::new(select::ServerSelector::new(select::PendingServer {
-                tls13: translate::server13(config),
-                tls12: translate::server12(config),
-                rng: config_rng(config)?,
-            })),
-            Versions::Tls13 => Box::new(translate::build_tls13_server(config)?),
-            Versions::Tls12 => Box::new(translate::build_tls12_server(config)?),
+        let engine: Box<dyn SessionEngine> = match &engines.engine {
+            ServerEngine::Both { tls13, tls12 } => {
+                Box::new(select::ServerSelector::new(select::PendingServer {
+                    tls13: Arc::clone(tls13),
+                    tls12: Arc::clone(tls12),
+                    rng,
+                }))
+            }
+            ServerEngine::Tls13(config) => {
+                Box::new(super::conn::ServerConnection::new(Arc::clone(config), rng))
+            }
+            ServerEngine::Tls12(config) => Box::new(super::conn::ServerConnection12::new(
+                Arc::clone(config),
+                rng,
+            )),
         };
-        Ok(Self::assemble(engine, config, false))
+        Connection {
+            engine,
+            signer: engines.signer.clone(),
+            signer_entropy: Arc::clone(&engines.rng),
+            offer: None,
+            active_sign: None,
+            lifecycle: Lifecycle::Open,
+            heard: false,
+            blocks: verifier.is_some_and(|v| v.blocks()),
+        }
     }
 
     /// Drive the handshake forward, transparently brokering the identity
-    /// signature through the [`HandshakeSigner`](super::HandshakeSigner) installed via
-    /// [`ConfigBuilder::private_key`](super::ConfigBuilder::private_key).
+    /// signature through the [`HandshakeSigner`](super::HandshakeSigner) of an
+    /// [`Identity::with_signer`](super::Identity::with_signer).
     ///
     /// Service peer I/O on `WantRead` or `WantWrite`. On `WantSigner`, wait
     /// for device readiness when available, then call `drive` again.
@@ -327,11 +331,7 @@ impl Connection {
         {
             let op = {
                 let signer = self.signer.as_ref().ok_or(Error::InappropriateState)?;
-                let entropy = self
-                    .signer_entropy
-                    .as_deref()
-                    .ok_or(Error::Config(ConfigError::MissingEntropySource))?;
-                signer.start_sign(req.scheme, &req.message, entropy)?
+                signer.start_sign(req.scheme, &req.message, &*self.signer_entropy)?
             };
             self.active_sign = Some(op);
         }
@@ -352,7 +352,7 @@ impl Connection {
     }
 
     /// If the handshake is suspended awaiting an external `CertificateVerify`
-    /// signature (an [`SigningKey::External`](super::config::SigningKey::External)
+    /// signature (an [`SigningKey::External`](super::SigningKey::External)
     /// identity), returns the [`SignatureRequest`] describing what to sign;
     /// otherwise `None`.
     ///
@@ -444,7 +444,23 @@ impl Connection {
         if let Some(engine) = self.engine.resolve() {
             self.engine = engine;
         }
-        r
+        r.map_err(|error| self.explained(error))
+    }
+
+    /// Says what was offered beside an alert that came before the server's hello. The engine
+    /// has dealt with the alert by now, and this changes nothing but the report. One feed can
+    /// have both the hello and the alert, so what the engine has settled decides: the suite,
+    /// since a retry alone does not settle that.
+    fn explained(&self, error: Error) -> Error {
+        match (error, &self.offer) {
+            (Error::AlertReceived(alert), Some(offer))
+                if self.engine.negotiated().cipher_suite.is_none() =>
+            {
+                let retry = self.engine.negotiated().retry_request;
+                Error::OfferRefused(OfferRefused::new(alert, Arc::clone(offer), retry))
+            }
+            (error, _) => error,
+        }
     }
 
     /// Wire bytes the engine wants to send to the peer. This is a

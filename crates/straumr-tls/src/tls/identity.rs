@@ -1,0 +1,374 @@
+//! Who this end is: a certificate chain and what signs for its leaf.
+
+use super::codec::SignatureScheme;
+use super::config::ConfigError;
+use super::crypto::SigKind;
+use super::signer::HandshakeSigner;
+use super::{CertChain, ProtocolVersion};
+use crate::ec::BoxedEcdsaPrivateKey;
+use crate::rsa::BoxedRsaPrivateKey;
+use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
+use crate::x509::{AnyPublicKey, Certificate};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+/// A signing key for the local endpoint (server certificate signing, or
+/// client mTLS signing).
+///
+/// This enum is held once per [`Identity`], so any variant-size disparity
+/// `clippy::large_enum_variant` flags is a non-issue.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum SigningKey {
+    /// RSA key; signs RSASSA-PSS under the scheme family the leaf
+    /// certificate's SPKI calls for (RFC 8446 §4.2.3): `rsa_pss_rsae_*`
+    /// when the leaf carries the key as `rsaEncryption`, `rsa_pss_pss_*`
+    /// when as `id-RSASSA-PSS` (RFC 4055) - over the digest the SPKI's
+    /// restriction names, preferring SHA-256 when unrestricted. TLS 1.2
+    /// also supports PKCS#1 v1.5 for rsaEncryption.
+    Rsa(BoxedRsaPrivateKey),
+    /// ECDSA key; the scheme is chosen from the curve at sign time.
+    Ecdsa(BoxedEcdsaPrivateKey),
+    /// An **external** signing key: no key material is held in-process. When the
+    /// handshake needs the `CertificateVerify` signature it suspends; the caller fetches the bytes via
+    /// [`Connection::signature_request`](crate::tls::Connection::signature_request),
+    /// signs them out-of-band (e.g. on a TPM/HSM, synchronously or `.await`ed),
+    /// and resumes with
+    /// [`Connection::provide_signature`](crate::tls::Connection::provide_signature).
+    ///
+    /// This is the low-level seam. For a transparent, key-agnostic experience -
+    /// where the caller installs a [`HandshakeSigner`] and
+    /// drives the handshake with [`Connection::drive`](crate::tls::Connection::drive),
+    /// never hand-managing the signature - use [`Identity::with_signer`] instead.
+    ///
+    /// `schemes` lists the IANA `SignatureScheme` code points the external key
+    /// can produce (RFC 8446 §4.2.3 - e.g. `0x0804` rsa_pss_rsae_sha256,
+    /// `0x0809` rsa_pss_pss_sha256, `0x0403` ecdsa_secp256r1_sha256), most-preferred
+    /// first. What does not fit the key of the leaf is dropped, so an RSA signer may
+    /// list both PSS families. The endpoint signs with the first one that its policy
+    /// permits and the peer offered; the handshake fails if there is none. TLS 1.2
+    /// cannot wait for such a signature, so it is off with this key.
+    External {
+        /// IANA `SignatureScheme` code points the key can produce, preferred
+        /// first.
+        schemes: Vec<SignatureScheme>,
+    },
+}
+
+impl SigningKey {
+    /// The public half of this key as an algorithm-agnostic [`AnyPublicKey`], or
+    /// `None` for [`SigningKey::External`], which holds no key material in-process.
+    pub fn public_key(&self) -> Option<AnyPublicKey> {
+        Some(match self {
+            SigningKey::Rsa(k) => AnyPublicKey::Rsa(k.public_key()),
+            SigningKey::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
+            SigningKey::External { .. } => return None,
+        })
+    }
+}
+
+/// A certificate chain and the key of its leaf, which go together.
+///
+/// Whether a policy lets it sign is for the `build` of a configuration to say. It is
+/// held to what the policy permits the *peer* in a handshake: neither end can
+/// authenticate with less than it asks for.
+#[derive(Clone)]
+pub struct Identity {
+    chain: CertChain,
+    key: SigningKey,
+    signer: Option<Arc<dyn HandshakeSigner>>,
+    /// The key of the leaf, with the restrictions that it has there.
+    leaf: AnyPublicKey,
+}
+
+/// What a `Certificate` message can hold: a 24-bit length, less some room for what may
+/// be stapled.
+const MAX_CHAIN: usize = (1 << 24) - (1 << 17);
+
+impl Identity {
+    /// DER certificates, leaf first, and the key of the leaf.
+    ///
+    /// It checks that
+    ///
+    /// * there is a leaf and no certificate is empty
+    ///   ([`ConfigError::IdentityChainEmpty`]), and all of them fit a message
+    ///   ([`ConfigError::IdentityChainTooLarge`]);
+    /// * the leaf can be read ([`ConfigError::IdentityLeaf`]). The others are sent as they
+    ///   are;
+    /// * `key` is that of the leaf ([`ConfigError::IdentityKeyMismatch`]). Differences
+    ///   in encoding do not matter, as between `id-RSASSA-PSS` and `rsaEncryption`. A
+    ///   [`SigningKey::External`] says nothing of its key, so there only the peer can
+    ///   find out.
+    ///
+    /// A peer can take less than fits a message. This crate reads 64 certificates and
+    /// 128 KiB at most.
+    pub fn new(chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, ConfigError> {
+        let public = key.public_key();
+        Self::checked(chain, key, None, public.as_ref())
+    }
+
+    /// The same with a [`HandshakeSigner`], such as a device, that signs for the leaf.
+    /// [`Connection::drive`](super::Connection::drive) asks it when it is time, so nobody
+    /// has to handle the signature by hand. TLS 1.2 cannot wait for it and is off.
+    ///
+    /// If the signer tells its public key, with
+    /// [`HandshakeSigner::public_key_spki`], that has to be the leaf's. An RSA key can always
+    /// be told as `rsaEncryption`. One told as `id-RSASSA-PSS`, for such a leaf, has to have
+    /// the same restrictions. One that cannot be read is [`ConfigError::SignerKey`].
+    pub fn with_signer(
+        chain: Vec<Vec<u8>>,
+        signer: Arc<dyn HandshakeSigner>,
+    ) -> Result<Self, ConfigError> {
+        // Our own key: it is only compared, so its size does not matter here.
+        let declared = signer.public_key_spki().map(|spki| {
+            AnyPublicKey::from_spki_der_with_rsa_policy(&spki, &crate::rsa::RsaPolicy::LEGACY)
+        });
+        let declared = declared.transpose().map_err(ConfigError::SignerKey)?;
+        let key = SigningKey::External {
+            schemes: signer.schemes(),
+        };
+        Self::checked(chain, key, Some(signer), declared.as_ref())
+    }
+
+    fn checked(
+        chain: Vec<Vec<u8>>,
+        key: SigningKey,
+        signer: Option<Arc<dyn HandshakeSigner>>,
+        public: Option<&AnyPublicKey>,
+    ) -> Result<Self, ConfigError> {
+        if chain.iter().any(Vec::is_empty) {
+            return Err(ConfigError::IdentityChainEmpty);
+        }
+        // Each has three bytes of length, and two for its extensions in TLS 1.3.
+        let size = chain.iter().map(|der| der.len().saturating_add(5));
+        if size.fold(0, usize::saturating_add) > MAX_CHAIN {
+            return Err(ConfigError::IdentityChainTooLarge);
+        }
+        let chain = CertChain::new(chain).ok_or(ConfigError::IdentityChainEmpty)?;
+        let certificate =
+            Certificate::parse_der(chain.leaf()).map_err(ConfigError::IdentityLeaf)?;
+        let leaf = certificate
+            .subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)
+            .map_err(ConfigError::IdentityLeaf)?;
+        if let Some(public) = public
+            && !certificate
+                .subject_public_key_matches(public)
+                .map_err(ConfigError::IdentityLeaf)?
+        {
+            return Err(ConfigError::IdentityKeyMismatch);
+        }
+        Ok(Self {
+            chain,
+            key,
+            signer,
+            leaf,
+        })
+    }
+
+    /// The certificates, leaf first.
+    pub fn chain(&self) -> &CertChain {
+        &self.chain
+    }
+
+    /// Whether the key is outside of this process, so that a handshake can have to wait for
+    /// it: a [`SigningKey::External`] or a [`HandshakeSigner`].
+    pub fn is_external(&self) -> bool {
+        matches!(self.key, SigningKey::External { .. })
+    }
+
+    pub(crate) fn key(&self) -> &SigningKey {
+        &self.key
+    }
+
+    pub(crate) fn signer(&self) -> Option<&Arc<dyn HandshakeSigner>> {
+        self.signer.as_ref()
+    }
+
+    /// The suites of TLS 1.2 that the leaf goes with.
+    pub(crate) fn sig_kind(&self) -> SigKind {
+        match self.leaf {
+            AnyPublicKey::Ecdsa(_) => SigKind::Ecdsa,
+            _ => SigKind::Rsa,
+        }
+    }
+
+    /// What this identity can sign a handshake of `version` with and `policy` permits, in
+    /// the order of the key. The real key decides, as it does where the peer checks the
+    /// signature: a scheme alone says nothing of sizes, and in TLS 1.2 not which curve.
+    pub(crate) fn schemes(
+        &self,
+        version: ProtocolVersion,
+        policy: &SignaturePolicy,
+    ) -> Vec<SignatureScheme> {
+        let form = self.key.leaf_form(self.chain.as_slice());
+        let mut schemes = self.key.schemes(version, Some(form));
+        schemes.retain(|&scheme| {
+            find_by_tls_scheme(version, Use::Handshake, scheme)
+                .is_some_and(|algo| policy.permits(Use::Handshake, algo, &self.leaf))
+        });
+        schemes
+    }
+
+    /// An identity whose leaf is somebody else's or no certificate at all, to see what
+    /// the peer makes of it.
+    #[cfg(test)]
+    pub(crate) fn unchecked(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
+        Self {
+            chain: CertChain::new(chain).unwrap(),
+            leaf: key.public_key().unwrap(),
+            key,
+            signer: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ec::CurveId;
+    use crate::test_util::p384_key;
+    use crate::tls::{EntropySource, Error, LocalSigner, SignOp};
+    use crate::x509::{CertSigner, DistinguishedName, Time, Validity};
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    use alloc::vec;
+
+    fn leaf_of(signer: &CertSigner<'_>) -> Vec<u8> {
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let name = DistinguishedName::common_name("id.example");
+        Certificate::self_signed_general(signer, &name, &validity, 1, false, &["id.example"])
+            .unwrap()
+            .to_der()
+            .to_vec()
+    }
+
+    fn numbers(schemes: &[SignatureScheme]) -> Vec<u16> {
+        schemes.iter().map(|s| s.0).collect()
+    }
+
+    /// The chain, the leaf and the key are judged together, with a reason for each.
+    #[test]
+    fn a_key_that_is_not_the_leafs_makes_no_identity() {
+        let (right, wrong) = (p384_key(b"right"), p384_key(b"wrong"));
+        let leaf = leaf_of(&CertSigner::Ecdsa(&right));
+        let of = |chain: Vec<Vec<u8>>, key: &BoxedEcdsaPrivateKey| {
+            Identity::new(chain, SigningKey::Ecdsa(key.clone())).err()
+        };
+        assert_eq!(of(vec![leaf.clone()], &right), None);
+        assert_eq!(
+            of(vec![leaf.clone()], &wrong),
+            Some(ConfigError::IdentityKeyMismatch)
+        );
+        for chain in [vec![], vec![vec![]], vec![leaf.clone(), vec![]]] {
+            assert_eq!(of(chain, &right), Some(ConfigError::IdentityChainEmpty));
+        }
+        assert_eq!(
+            of(vec![leaf.clone(), vec![0; 1 << 24]], &right),
+            Some(ConfigError::IdentityChainTooLarge)
+        );
+        assert!(matches!(
+            of(vec![vec![0x30, 0]], &right),
+            Some(ConfigError::IdentityLeaf(_))
+        ));
+        // Nobody reads an intermediate before it is sent.
+        assert_eq!(of(vec![leaf, vec![0x30, 0]], &right), None);
+    }
+
+    /// A device that cannot read its public key back.
+    struct Device(Option<Vec<u8>>);
+    impl HandshakeSigner for Device {
+        fn schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ECDSA_SECP384R1_SHA384]
+        }
+        fn start_sign(
+            &self,
+            _: SignatureScheme,
+            _: &[u8],
+            _: &dyn EntropySource,
+        ) -> Result<alloc::boxed::Box<dyn SignOp>, Error> {
+            Err(Error::InappropriateState)
+        }
+        fn public_key_spki(&self) -> Option<Vec<u8>> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn a_signer_is_held_to_the_key_that_it_declares() {
+        let (right, wrong) = (p384_key(b"right"), p384_key(b"wrong"));
+        let leaf = leaf_of(&CertSigner::Ecdsa(&right));
+        let of =
+            |signer: Arc<dyn HandshakeSigner>| Identity::with_signer(vec![leaf.clone()], signer);
+        let local =
+            |key: &BoxedEcdsaPrivateKey| Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())));
+        for signer in [
+            of(local(&right)),
+            of(Arc::new(Device(None))),
+            Identity::new(
+                vec![leaf.clone()],
+                SigningKey::External {
+                    schemes: vec![SignatureScheme::ECDSA_SECP384R1_SHA384],
+                },
+            ),
+        ] {
+            let identity = signer.unwrap();
+            assert!(identity.is_external());
+            let policy = SignaturePolicy::modern();
+            assert_eq!(identity.schemes(TLSv1_2, &policy), []);
+            assert_eq!(numbers(&identity.schemes(TLSv1_3, &policy)), [0x0503]);
+        }
+        assert_eq!(
+            of(local(&wrong)).err(),
+            Some(ConfigError::IdentityKeyMismatch)
+        );
+        assert!(matches!(
+            of(Arc::new(Device(Some(vec![0x30, 0])))).err(),
+            Some(ConfigError::SignerKey(_))
+        ));
+    }
+
+    /// The real key with each scheme, by the policies that there are.
+    #[test]
+    fn an_identity_signs_only_with_what_the_policy_permits_a_peer() {
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"curves", b"n", &[]);
+        let mut on = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+        let ecdsa = |key: BoxedEcdsaPrivateKey| {
+            let leaf = leaf_of(&CertSigner::Ecdsa(&key));
+            Identity::new(vec![leaf], SigningKey::Ecdsa(key)).unwrap()
+        };
+        let (p256, p384, p521) = (on(CurveId::P256), on(CurveId::P384), on(CurveId::P521));
+        let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
+        let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
+        let of_rsa = |leaf| Identity::new(vec![leaf], SigningKey::Rsa(rsa.clone())).unwrap();
+        let sha384 = CertSigner::RsaPss(&rsa, crate::hash::HashId::Sha384);
+
+        const PSS: [u16; 3] = [0x0804, 0x0805, 0x0806];
+        // PKCS#1 with SHA-512 is none that PUBLIC permits.
+        let pkcs1 = [&PSS[..], &[0x0401, 0x0501]].concat();
+        for (identity, old, new, private) in [
+            (ecdsa(p256), &[0x0403][..], &[0x0403][..], &[][..]),
+            (ecdsa(p384), &[0x0503], &[0x0503], &[0x0503]),
+            (ecdsa(p521), &[], &[], &[]),
+            (of_rsa(leaf_of(&CertSigner::Rsa(&rsa))), &pkcs1, &PSS, &[]),
+            (of_rsa(leaf_of(&sha384)), &[0x080a], &[0x080a], &[]),
+        ] {
+            let schemes =
+                |version, policy: SignaturePolicy| numbers(&identity.schemes(version, &policy));
+            assert_eq!(schemes(TLSv1_2, SignaturePolicy::modern()), old);
+            assert_eq!(schemes(TLSv1_3, SignaturePolicy::modern()), new);
+            assert_eq!(schemes(TLSv1_3, SignaturePolicy::private()), private);
+            let floor = SignaturePolicy::modern().with_min_rsa_bits(3072);
+            let rsa = identity.sig_kind() == SigKind::Rsa;
+            assert_eq!(schemes(TLSv1_3, floor).is_empty(), rsa || new.is_empty());
+        }
+        // A device that lists what its key cannot do is not believed.
+        let leaf = leaf_of(&CertSigner::Ecdsa(&p384_key(b"device")));
+        let schemes = [0x0403, 0x0804, 0x0503].map(SignatureScheme).to_vec();
+        let device = Identity::new(vec![leaf], SigningKey::External { schemes }).unwrap();
+        let policy = SignaturePolicy::modern();
+        assert_eq!(numbers(&device.schemes(TLSv1_3, &policy)), [0x0503]);
+    }
+}

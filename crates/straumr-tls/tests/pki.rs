@@ -1,18 +1,17 @@
 use std::fs;
 use straumr_tls::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+#[cfg(feature = "webpki-roots")]
+use straumr_tls::tls::{ClientConfig, ClientPolicy};
 use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{OsRng, RngCore},
     rsa::Ps256Signer,
-    tls::{CertificatePolicy, Config, ReferenceName, RootCertStore},
+    tls::{CertificatePolicy, Identity, ReferenceName, RootCertStore, ServerConfig, ServerPolicy},
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
         KeyUsageBits as Ku, Time, Validity, extension::*, oid,
     },
 };
-
-#[cfg(feature = "webpki-roots")]
-use straumr_tls::tls::ConfigBuilder;
 
 fn validity() -> Validity {
     Validity::new(
@@ -69,9 +68,13 @@ fn pki_names_and_loopback() {
             .verify_server_chain(&chain, &attacker, &now())
             .is_err()
     );
-    Config::builder()
-        .try_identity(chain.to_vec(), straumr_tls::tls::SigningKey::Ecdsa(k))
-        .unwrap();
+    let key = straumr_tls::tls::SigningKey::Ecdsa(k);
+    let identity = Identity::new(chain.to_vec(), key).unwrap();
+    // What is generated is fit for both profiles.
+    for policy in [ServerPolicy::public(), ServerPolicy::private()] {
+        let server = ServerConfig::builder(policy, identity.clone());
+        server.build().unwrap();
+    }
     assert!(policy.verify_client_chain(&chain, &now()).is_err());
 }
 
@@ -420,8 +423,7 @@ fn pki_public_hosts() {
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let cfg = Config::builder()
-            .os_rng()
+        let cfg = ClientConfig::builder(ClientPolicy::public())
             .server_name(name)
             .roots(roots)
             .build()
@@ -479,11 +481,14 @@ fn pki_public_hosts() {
 }
 
 /// One handshake with every server of the list in SURVEY_HOSTS, one after the other
-/// and a second apart, with a configuration that `configure` completes. It prints
+/// and a second apart, under `policy` and with a configuration that `configure` completes. It prints
 /// what comes of them and judges nothing, but that the list can be read. A line of
 /// the list is `host:port`, with `/smtp` behind it for STARTTLS.
 #[cfg(feature = "webpki-roots")]
-fn survey(configure: impl Fn(ConfigBuilder) -> ConfigBuilder) {
+fn survey(
+    policy: &ClientPolicy,
+    configure: impl Fn(straumr_tls::tls::ClientConfigBuilder) -> straumr_tls::tls::ClientConfigBuilder,
+) {
     use std::{
         io::{self, BufRead, BufReader, Write},
         net::{TcpStream, ToSocketAddrs},
@@ -533,7 +538,7 @@ fn survey(configure: impl Fn(ConfigBuilder) -> ConfigBuilder) {
             tcp.write_all(b"STARTTLS\r\n")?;
             reply(&mut lines, "220")?;
         }
-        let config = configure(Config::builder().os_rng().server_name(host))
+        let config = configure(ClientConfig::builder(policy.clone()).server_name(host))
             .build()
             .map_err(io::Error::other)?;
         let connection = Connection::client(&config).map_err(io::Error::other)?;
@@ -578,32 +583,29 @@ fn survey(configure: impl Fn(ConfigBuilder) -> ConfigBuilder) {
 #[ignore = "requires public internet and a list of servers in SURVEY_HOSTS"]
 fn survey_of_p256_issuers() {
     use straumr_tls::tls::IssuerPolicy;
-    survey(|config| {
-        config
-            .roots(RootCertStore::mozilla())
-            .issuer_policy(IssuerPolicy::refuse_p256())
-    });
+    let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
+    survey(&policy, |config| config.roots(RootCertStore::mozilla()));
 }
 
 /// Which group, cipher suite and signature servers choose: from our default offer,
-/// or from the groups named in SURVEY_GROUPS, separated by commas. Certificates are
+/// or with no other groups than those named in SURVEY_GROUPS, separated by commas. Certificates are
 /// not checked, since nothing is sent and an unknown root would hide the answer.
 #[cfg(feature = "webpki-roots")]
 #[test]
 #[ignore = "requires public internet and a list of servers in SURVEY_HOSTS"]
 fn survey_of_key_exchange() {
     use straumr_tls::tls::NamedGroup;
-    let groups: Option<Vec<_>> = std::env::var("SURVEY_GROUPS").ok().map(|names| {
-        let named = names.split(',').map(NamedGroup::from_name);
-        named.collect::<Option<_>>().unwrap()
-    });
-    survey(|config| {
-        let config = config
-            .dangerously_accept_invalid_certificates()
-            .require_extended_master_secret(false);
-        match &groups {
-            Some(groups) => config.key_exchange_groups(groups),
-            None => config,
+    let policy = match std::env::var("SURVEY_GROUPS") {
+        Ok(names) => {
+            let named = names.split(',').map(NamedGroup::from_name);
+            let groups = named.collect::<Option<Vec<_>>>().unwrap();
+            ClientPolicy::public().key_exchange_groups(&groups)
         }
+        Err(_) => ClientPolicy::public(),
+    };
+    survey(&policy, |config| {
+        config
+            .dangerously_accept_invalid_certificates()
+            .require_extended_master_secret(false)
     });
 }

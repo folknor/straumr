@@ -423,7 +423,7 @@ fn tls12_cipher_suite_restriction_is_honoured() {
 }
 
 /// A client offering only an unknown cipher suite is rejected with
-/// `HandshakeFailure`.
+/// `NothingInCommon`.
 #[test]
 fn tls12_rejects_client_with_no_overlap_suite() {
     let (server_config, _cert_der) = rsa_server12();
@@ -432,7 +432,7 @@ fn tls12_rejects_client_with_no_overlap_suite() {
 
     // The client offers TLS 1.2 suites, but they're all in the ECDSA half
     // (no RSA match for an RSA-keyed server). The server picks none →
-    // HandshakeFailure.
+    // NothingInCommon.
     let mut client = ClientConnection12::new_with_offer(
         client_config12(RootCertStore::new()),
         loopback(),
@@ -450,7 +450,9 @@ fn tls12_rejects_client_with_no_overlap_suite() {
     server.read_tls(&c);
     assert!(matches!(
         server.process_new_packets(),
-        Err(crate::tls::Error::HandshakeFailure)
+        Err(crate::tls::Error::NothingInCommon(
+            crate::tls::Negotiated::CipherSuite
+        ))
     ));
 }
 

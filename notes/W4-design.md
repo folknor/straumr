@@ -254,21 +254,8 @@ public error types are listed in `straumr-family-tests/tests/errors.rs`. Every p
 change goes into `notes/bifrost-migration.md`.
 
 1. **The plan.** Done, see "State" below.
-2. **The policy of a client.** Done, see "State" below. Nothing uses it yet but `offer()`. The old
-   builder is as it was: it can say things that no profile has, and cannot be built on
-   `Requested`.
-3. **The two configurations** (large, every crate). `ServerPolicy`, `Identity`, `Config` and
-   `ConfigBuilder` go with every caller in the same change; rulings 2, 8, 9, 10, 13 and 14;
-   `Acceptor`, `TlsPolicy`, `TlsConnector`, P-384 for what is generated. Callers beyond the
-   obvious: `straumr-tls/src/{roots.rs, system/mod.rs, tls/signer.rs, x509/identity.rs}`;
-   `tests/openssl.rs`, which forces P-256 on both ends (a success for our client, a refusal by
-   our server) and signs with P-521 and PKCS#1 SHA-512 (refusals in both directions now); the
-   retry test of `straumr-server/tests/tls.rs` (no first shares instead of X25519);
-   `devtools/bench` (the share sets `x25519` and `hybrid-x25519-p256` cannot be said any more:
-   remove them and their documentation, and tell the user, who was to run them on the Xeon).
-   Crate tests that need more than a profile get a `#[cfg(test)]` constructor of a policy.
-   Integration tests cannot use it. If this link is too large for one agent, it is split by
-   crate last: straumr-tls has to be whole first, and the tree is red until the end.
+2. **The policy of a client.** Done, see "State" below.
+3. **The two configurations.** Done, see "State" below.
 4. **Exact tests per profile** (medium): the offer, and the refusal of P-256, X25519 and
    Ed25519 as leaf, issuer, handshake signature and key exchange, in each version where they
    apply. Delegated OCSP responders with P-256 under PRIVATE and the ban. A CRL is signed by the issuer
@@ -307,43 +294,47 @@ Link 2 built the policy of a client in `tls/policy.rs`, on session
 when they encode. So an `Offer` is a copy of the plan with nothing lost, and
 `an_offer_is_what_the_hello_says` reads the hello back to compare.
 
-## Where link 3 starts
+Link 3 built both configurations and moved every caller, on session
+`01a29efb-f8c3-7442-a4b1-4a297b163e19`. `the_public_profile_is_what_a_configuration_offers_by_default`
+still holds, so the survey was not repeated. Where the code is, and what was decided beside the
+rulings:
 
-The tree is green, and `Config` with its builder is untouched. In this order:
+- `tls/config.rs` has the settings, the builders and the checks of `build`; `tls/identity.rs` the
+  identity; `connection/translate.rs` what a built configuration holds. `build` makes all that the
+  connections share, `EngineCommon` and the engine configurations of a server included. Only the
+  algorithms of our own chain, for ruling 12, are read when a TLS 1.2 server first asks. `Connection::server` returns the connection itself, and
+  `Error::Config` is gone, as nothing makes one any more.
+- One rule turns versions off for an identity, the same for both roles: `Identity::schemes` is
+  empty. A TLS 1.2 that an external key cannot sign in is no special case. A client's optional
+  identity turns a version off as well, instead of not being shown there.
+  `Requested::versions_for` asks it of all the versions requested, before their suites. So a server
+  with a key that can sign in TLS 1.3 alone and suites for TLS 1.2 alone is `NoUsableCipherSuites`.
+- That a server which asks for certificates needs a version in which clients can sign follows
+  from its own identity being permitted there, so the planner is not told of it.
+- `EngineIdentity::{schemes12, schemes13}` are the filtered lists, and
+  `EngineIdentity::negotiate` is the one place that chooses.
+- `build` also refuses what could not be encoded: ALPN names, and lists of a client that leave no
+  room for the largest cookie and the longest name (`Alpn`), chains and staples beyond a message
+  (`IdentityChainTooLarge`, `StaplesTooLarge` for TLS 1.2 too), an empty OCSP response
+  (`StapledOcspEmpty`).
+- `os_rng` is gone: it set the default.
+- A TLS 1.3 server looks at the version before the suites, so a TLS 1.2 client is
+  `UnsupportedVersion`. A TLS 1.2 server looks at the curve of its certificate before the schemes,
+  so a client without that curve is `NothingInCommon(Group)`.
+- A client that is shown a certificate on a curve it did not list answers `HandshakeFailure`: that
+  is the server's fault and no lack of common ground.
+- `RetryRequest` is `Group(NamedGroup)` or `Cookie`, and `after_retry()` an `Option` of it.
+- For ruling 12 every certificate has to be readable as a whole, its key included, and the
+  algorithm inside it has to be the one outside. It went by the outer one alone.
+- `verifier_blocks` is true for a server too, if it asks for certificates and its verifier
+  blocks. The asynchronous handshake that runs a verifier on another thread now reads while its
+  output waits: with such verifiers at both ends the two could wait for each other.
+- `with_client_policy` beside a factory fails with `PolicyBesideFactory`, a public type.
+- Crate tests reach beyond a profile with `with_signatures`, `with_groups` and `with_rsa_from` of
+  either policy, and change the policy of a builder with `policy(|p| ..)`.
+  `Identity::unchecked` and `ServerSettings::unchecked_staples` make bad servers.
 
-1. `policy.rs`: `Profile::PublicServer` with `NamedGroup::SERVER`, `ServerPolicy` over the same
-   `Requested`, and the order of the client's suites. Its setters are one line each, like those of
-   `ClientPolicy`. The rustdoc of `ClientPolicy` and `notes/bifrost-migration.md` say that no
-   configuration takes one yet: those sentences go.
-2. `config.rs`: the two configurations. `Requested::client_plan` becomes the place that takes the
-   versions which the identity leaves, and there is one like it for servers. Everything that asks
-   `Config::{client_plan, server_plan, validate}` moves to the plan that `build` keeps.
-3. The callers, in the order of the list under link 3 above.
-
-What the code does today that a direct translation would get wrong:
-
-- `ClientConfig::offer` is the plan of the configuration and never `policy.offer()`. An external
-  signer turns TLS 1.2 off, which takes the PKCS#1 schemes out of the list for handshakes. They
-  stay in the advice on certificates. Under the ban, 0x0403 leaves that advice as well.
-- That an identity has some permitted signature is not enough. `SigningKey::schemes` still lists
-  PKCS#1 with SHA-512, and `negotiate` takes it if the peer lists nothing else. The schemes of the
-  real leaf that the handshake set permits go into the plan for each version, and the four places
-  that choose read those: `ServerConfig12::signature_scheme`,
-  `ClientConnection12::suitable_client_cert_scheme`, `ServerConfig::negotiate_sig_scheme`,
-  `EngineIdentity::scheme_for_request`. They are not `ClientPlan::schemes`, which is about the
-  server's signature: a client that offers RSA suites alone can still sign with P-384.
-- `TlsConnector::base` applies its `IssuerPolicy` always, by default the one that accepts P-256.
-  Under PRIVATE that would fail, and a refusal in the policy would be lost. It has to be an
-  `Option`, as in straumr-http.
-- straumr-http's `TlsPolicy::config` builds first and applies the issuer rule after. A rule that
-  is needed for the policy to build has to be in before the first `build`.
-- `TlsPolicy::{with_roots, with_system_trust, dangerously_accept_invalid_certificates}` go through
-  `custom` inside. A test for "has a factory" would refuse a `ClientPolicy` beside all of them.
-- Ruling 10 compares the chain set of PUBLIC with the RSA floor in it. The floor is not among the
-  permitted pairs of a `SignaturePolicy`, so `min_rsa_bits(4096)` beside a native verifier has to
-  be looked for.
-- After a retry that names a group, the share is for that one, even where `first_shares` left it
-  out. A retry with nothing but a cookie repeats the shares. `offer()` is about the first hello.
-- Ruling 13 needs to know whether a real ServerHello was processed. The negotiated suite says so.
-  The version does not: a TLS 1.3 client reports it from the start, and a retry alone commits
-  `ClientSelector` to TLS 1.3.
+Link 4 finds in `tls/tests/configs.rs` what holds for whole configurations already: which versions
+an identity leaves, the refusals of `build`, h2, the errors of both ends and two private ends that
+meet. `policy.rs` has the exact offers. What is missing is the refusal of each algorithm at each
+place, by profile, version and role.

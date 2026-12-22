@@ -7,26 +7,28 @@ use std::{
 };
 use straumr_tls::{
     TlsStream,
-    tls::{Config, Connection, ProtocolVersion::*, RootCertStore},
+    tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, RootCertStore,
+        ServerConfig, ServerPolicy,
+    },
 };
 
-fn local() -> (TcpListener, Config, RootCertStore) {
+fn local() -> (TcpListener, ServerConfig, RootCertStore) {
     let (key, cert, _, roots) = support::identity("p256");
-    let cfg = Config::builder()
-        .os_rng()
-        .identity(vec![cert.to_der().to_vec()], key)
-        .build()
-        .unwrap();
+    let cfg = ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
+    )
+    .build()
+    .unwrap();
     (TcpListener::bind("127.0.0.1:0").unwrap(), cfg, roots)
 }
-fn cfg_versions(
-    cfg: &Config,
-    (min, max): (
-        straumr_tls::tls::ProtocolVersion,
-        straumr_tls::tls::ProtocolVersion,
-    ),
-) -> Config {
-    cfg.to_builder().versions(min, max).build().unwrap()
+/// The same with a certificate of its own and these versions alone.
+fn serving(versions: &[straumr_tls::tls::ProtocolVersion]) -> ServerConfig {
+    let (key, cert, _, _) = support::identity("p256");
+    let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
+    let policy = ServerPolicy::public().versions(versions);
+    ServerConfig::builder(policy, identity).build().unwrap()
 }
 fn limited(socket: TcpStream) -> TcpStream {
     socket
@@ -46,7 +48,7 @@ fn drivers_close_and_truncation() {
             let peer = thread::spawn(move || {
                 let mut s = TlsStream::new(
                     limited(listener.accept().unwrap().0),
-                    Connection::server(&cfg).unwrap(),
+                    Connection::server(&cfg),
                 )
                 .unwrap();
                 s.write_all(&[5; 40000]).unwrap();
@@ -55,9 +57,7 @@ fn drivers_close_and_truncation() {
                     assert_eq!(s.read(&mut [0]).unwrap(), 0);
                 }
             });
-            let cfg = Config::builder()
-                .os_rng()
-                .versions(version, version)
+            let cfg = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                 .roots(roots)
                 .server_name("localhost")
                 .build()
@@ -100,8 +100,7 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
         // Keep the socket open until the client has decided.
         finished.recv_timeout(Duration::from_secs(5)).ok();
     });
-    let cfg = Config::builder()
-        .os_rng()
+    let cfg = ClientConfig::builder(ClientPolicy::public())
         .roots(roots)
         .server_name("localhost")
         .build()
@@ -124,10 +123,9 @@ fn drivers_reject_bad_name_and_dates() {
         ("localhost", 2046),
     ] {
         let (_, cfg, roots) = local();
-        let mut server = Connection::server(&cfg).unwrap();
+        let mut server = Connection::server(&cfg);
         let mut client = Connection::client(
-            &Config::builder()
-                .os_rng()
+            &ClientConfig::builder(ClientPolicy::public())
                 .roots(roots)
                 .server_name(name)
                 .verification_time(Time::utc(year, 1, 1, 0, 0, 0))
@@ -148,8 +146,8 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
             let io = limited(listener.accept().unwrap().0);
-            let err = TlsStream::new(io, Connection::server(&cfg).unwrap())
-                .expect_err("untrusted handshake");
+            let err =
+                TlsStream::new(io, Connection::server(&cfg)).expect_err("untrusted handshake");
             assert!(
                 matches!(
                     err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
@@ -158,10 +156,8 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
                 "{err:?}"
             );
         });
-        let client = Config::builder()
-            .os_rng()
+        let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
             .server_name("localhost")
-            .versions(version, version)
             .build()
             .unwrap();
         let io = limited(TcpStream::connect(addr).unwrap());
@@ -265,11 +261,13 @@ fn drivers_tell_certificate_failures_apart() {
                 unknown,
             ),
         ] {
-            let server = Config::builder()
-                .os_rng()
-                .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key.clone()))
-                .build()
-                .unwrap();
+            let server = ServerConfig::builder(
+                ServerPolicy::public(),
+                Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key.clone()))
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
             let time = Time::utc(year, 1, 1, 0, 0, 0);
             let alone = CertificatePolicy::new(roots.clone())
                 .verify_server_chain(
@@ -278,15 +276,13 @@ fn drivers_tell_certificate_failures_apart() {
                     &time,
                 )
                 .unwrap_err();
-            let client = Config::builder()
-                .os_rng()
-                .versions(version, version)
+            let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                 .roots(roots)
                 .server_name(name)
                 .verification_time(time)
                 .build()
                 .unwrap();
-            let mut server = Connection::server(&server).unwrap();
+            let mut server = Connection::server(&server);
             let mut client = Connection::client(&client).unwrap();
             server.feed(&client.pop().unwrap()).unwrap();
             let got = client.feed(&server.pop().unwrap()).unwrap_err();
@@ -324,14 +320,12 @@ fn drivers_tell_platform_failures_apart() {
             ("localhost", CertificateReason::SelfSigned),
         ] {
             let (_, cfg, _) = local();
-            let client = Config::builder()
-                .os_rng()
-                .versions(version, version)
+            let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                 .server_name(name)
                 .platform_verifier(Arc::new(Unknown))
                 .build()
                 .unwrap();
-            let mut server = Connection::server(&cfg).unwrap();
+            let mut server = Connection::server(&cfg);
             let mut client = Connection::client(&client).unwrap();
             server.feed(&client.pop().unwrap()).unwrap();
             let error = client.feed(&server.pop().unwrap()).unwrap_err();
@@ -345,12 +339,10 @@ fn drivers_tell_platform_failures_apart() {
 #[test]
 fn drivers_refuse_plain_text() {
     use straumr_tls::tls::{AlertDescription, Error, peek_client_hello};
-    let (_, cfg, roots) = local();
-    for versions in [(TLSv1_2, TLSv1_2), (TLSv1_3, TLSv1_3), (TLSv1_2, TLSv1_3)] {
-        let server = cfg_versions(&cfg, versions);
-        let client = Config::builder()
-            .os_rng()
-            .versions(versions.0, versions.1)
+    let (_, _, roots) = local();
+    for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
+        let server = serving(versions);
+        let client = ClientConfig::builder(ClientPolicy::public().versions(versions))
             .roots(roots.clone())
             .server_name("localhost")
             .build()
@@ -363,7 +355,7 @@ fn drivers_refuse_plain_text() {
         ] {
             assert_eq!(peek_client_hello(text.as_bytes()), Err(Error::NotTls));
             for mut conn in [
-                Connection::server(&server).unwrap(),
+                Connection::server(&server),
                 Connection::client(&client).unwrap(),
             ] {
                 conn.pop().unwrap();
@@ -382,7 +374,7 @@ fn drivers_refuse_plain_text() {
     plain.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
     let error = TlsStream::new(
         limited(listener.accept().unwrap().0),
-        Connection::server(&cfg).unwrap(),
+        Connection::server(&cfg),
     )
     .unwrap_err();
     assert_eq!(
@@ -395,13 +387,11 @@ fn drivers_refuse_plain_text() {
 fn drivers_tamper() {
     for v in [TLSv1_2, TLSv1_3] {
         let (_, cfg, roots) = local();
-        let mut server = Connection::server(&cfg).unwrap();
+        let mut server = Connection::server(&cfg);
         let mut client = Connection::client(
-            &Config::builder()
-                .os_rng()
+            &ClientConfig::builder(ClientPolicy::public().versions(&[v]))
                 .roots(roots)
                 .server_name("localhost")
-                .versions(v, v)
                 .build()
                 .unwrap(),
         )
@@ -505,7 +495,7 @@ mod http {
                     thread::sleep(Duration::from_secs(1));
                     return;
                 }
-                let mut s = TlsStream::new(socket, Connection::server(&cfg).unwrap()).unwrap();
+                let mut s = TlsStream::new(socket, Connection::server(&cfg)).unwrap();
                 let mut req = Vec::new();
                 while !req.ends_with(b"\r\n\r\n") {
                     let mut x = [0];
@@ -561,18 +551,20 @@ mod http {
 #[test]
 fn drivers_excluded_configuration() {
     use straumr_tls::tls::NamedGroup;
-    let cfg = || Config::builder().os_rng().server_name("localhost");
     for code in [0x19, 0x11eb, 0x11ed, 0x100, 0x101, 0x102, 0x103, 0x104] {
         assert_eq!(NamedGroup::from_codepoint(code), None);
     }
     for code in [0x002f, 0x009c] {
         assert!(straumr_tls::tls::SupportedCipherSuite::from_codepoint(code).is_none());
     }
-    {
-        let config = cfg().versions(TLSv1_1, TLSv1_3);
-        // Refused when built, or failing that when connected.
-        assert!(!config.build().is_ok_and(|c| Connection::client(&c).is_ok()));
-    }
+    let policy = ClientPolicy::public().versions(&[TLSv1_1, TLSv1_3]);
+    let config = ClientConfig::builder(policy).server_name("localhost");
+    assert_eq!(
+        config.build().err(),
+        Some(straumr_tls::tls::ConfigError::NotInProfile(
+            straumr_tls::tls::PolicySetting::Versions
+        ))
+    );
 }
 
 #[cfg(feature = "webpki-roots")]
@@ -580,9 +572,7 @@ fn drivers_excluded_configuration() {
 #[ignore = "requires public internet"]
 fn public_versions() {
     for version in [TLSv1_2, TLSv1_3] {
-        let cfg = Config::builder()
-            .os_rng()
-            .versions(version, version)
+        let cfg = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
             .roots(RootCertStore::configured().unwrap())
             .server_name("example.com")
             .alpn(vec![b"http/1.1".to_vec()])
@@ -615,28 +605,25 @@ fn cpu_handshakes() {
     for (v, suite) in [(TLSv1_2, 0xc02b), (TLSv1_3, 0x1301)] {
         let suite = straumr_tls::tls::SupportedCipherSuite::from_codepoint(suite).unwrap();
         let (key, cert, _, roots) = support::identity("p256");
-        let cfg = || {
-            Config::builder()
-                .os_rng()
-                .versions(v, v)
-                .cipher_suites(&[suite])
-        };
-        let server = cfg()
-            .key_exchange_groups(&[X25519])
-            .try_identity(vec![cert.to_der().to_vec()], key)
-            .unwrap()
-            .build()
-            .unwrap();
+        let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
+        let policy = ServerPolicy::public()
+            .versions(&[v])
+            .cipher_suites(&[suite])
+            .key_exchange_groups(&[X25519]);
+        let server = ServerConfig::builder(policy, identity).build().unwrap();
         // P-256 is there for the certificate, which TLS 1.2 checks against it.
-        let client = cfg()
-            .key_exchange_groups(&[X25519, Secp256r1])
+        let policy = ClientPolicy::public()
+            .versions(&[v])
+            .cipher_suites(&[suite])
+            .key_exchange_groups(&[X25519, Secp256r1]);
+        let client = ClientConfig::builder(policy)
             .roots(roots)
             .server_name("localhost")
             .build()
             .unwrap();
         let run = || {
             let mut c = Connection::client(&client).unwrap();
-            let mut s = Connection::server(&server).unwrap();
+            let mut s = Connection::server(&server);
             while !(c.is_handshake_complete() && s.is_handshake_complete()) {
                 let a = c.pop().unwrap();
                 if !a.is_empty() {
@@ -681,15 +668,14 @@ fn tokio_starttls_and_truncation() {
             for version in [TLSv1_2, TLSv1_3] {
                 for clean in [false, true] {
                     let (key, cert, _, roots) = support::identity("p384");
-                    let server = Config::builder()
-                        .os_rng()
-                        .identity(vec![cert.to_der().to_vec()], key)
-                        .build()
-                        .unwrap();
-                    let client = Config::builder()
-                        .os_rng()
+                    let server = ServerConfig::builder(
+                        ServerPolicy::public(),
+                        Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
+                    )
+                    .build()
+                    .unwrap();
+                    let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                         .roots(roots)
-                        .versions(version, version)
                         .server_name("localhost")
                         .build()
                         .unwrap();
@@ -699,7 +685,7 @@ fn tokio_starttls_and_truncation() {
                         a.read_exact(&mut start).await.unwrap();
                         assert_eq!(&start, b"STARTTLS\r\n");
                         a.write_all(b"OK\r\n").await.unwrap();
-                        let mut tls = TlsStream::new_async(a, Connection::server(&server).unwrap())
+                        let mut tls = TlsStream::new_async(a, Connection::server(&server))
                             .await
                             .unwrap();
                         let mut data = [0; 9];
@@ -745,6 +731,61 @@ fn tokio_starttls_and_truncation() {
     });
 }
 
+/// Both ends have verifiers that block, on a transport that holds one byte each way. The
+/// flights cross, so each has to read while its own output cannot leave.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
+    use std::sync::Arc;
+    use straumr_tls::tls::{CertificateVerifier, ClientAuth, PeerCertificates, VerifierError};
+    struct Anyone;
+    impl CertificateVerifier for Anyone {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+            Ok(())
+        }
+        fn blocks(&self) -> bool {
+            true
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for version in [TLSv1_2, TLSv1_3] {
+        let (key, cert, _, roots) = support::identity("p384");
+        let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
+        let server = ServerConfig::builder(ServerPolicy::public(), own.clone())
+            .client_auth(ClientAuth::new(roots.clone(), true))
+            .certificate_verifier(Arc::new(Anyone))
+            .build()
+            .unwrap();
+        let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
+            .roots(roots)
+            .server_name("localhost")
+            .identity(own)
+            .certificate_verifier(Arc::new(Anyone))
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (a, b) = tokio::io::duplex(1);
+            let peer =
+                tokio::spawn(
+                    async move { TlsStream::new_async(a, Connection::server(&server)).await },
+                );
+            let ends = async {
+                let client = TlsStream::new_async(b, Connection::client(&client).unwrap()).await;
+                (peer.await.unwrap(), client)
+            };
+            let (server, client) = tokio::time::timeout(Duration::from_secs(12), ends)
+                .await
+                .unwrap();
+            let served = server.unwrap();
+            assert!(served.connection().peer_certificates().is_some());
+            client.unwrap();
+        });
+    }
+}
+
 /// A verifier that blocks runs off the executor: on a single-threaded
 /// runtime it waits for a task that can only run if the executor is free.
 #[cfg(feature = "tokio")]
@@ -775,15 +816,14 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
         for version in [TLSv1_2, TLSv1_3] {
             let (tx, rx) = mpsc::channel();
             let (key, cert, _, roots) = support::identity("p384");
-            let server = Config::builder()
-                .os_rng()
-                .identity(vec![cert.to_der().to_vec()], key)
-                .build()
-                .unwrap();
-            let client = Config::builder()
-                .os_rng()
+            let server = ServerConfig::builder(
+                ServerPolicy::public(),
+                Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
+            )
+            .build()
+            .unwrap();
+            let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                 .roots(roots)
-                .versions(version, version)
                 .server_name("localhost")
                 .certificate_verifier(Arc::new(Waits(Mutex::new(rx))))
                 .build()
@@ -792,7 +832,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
             assert!(client.verifier_blocks());
             let (a, b) = duplex(1 << 16);
             let peer = tokio::spawn(async move {
-                TlsStream::new_async(a, Connection::server(&server).unwrap())
+                TlsStream::new_async(a, Connection::server(&server))
                     .await
                     .map(|_| ())
             });
@@ -825,21 +865,20 @@ fn tokio_protocol_error_sends_the_alert() {
         tokio::time::timeout(Duration::from_secs(12), async {
             for version in [TLSv1_2, TLSv1_3] {
                 let (key, cert, _, roots) = support::identity("p384");
-                let server = Config::builder()
-                    .os_rng()
-                    .identity(vec![cert.to_der().to_vec()], key)
-                    .build()
-                    .unwrap();
-                let client = Config::builder()
-                    .os_rng()
+                let server = ServerConfig::builder(
+                    ServerPolicy::public(),
+                    Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
+                )
+                .build()
+                .unwrap();
+                let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                     .roots(roots)
-                    .versions(version, version)
                     .server_name("localhost")
                     .build()
                     .unwrap();
                 let (a, b) = duplex(65536);
                 let peer = tokio::spawn(async move {
-                    TlsStream::new_async(a, Connection::server(&server).unwrap())
+                    TlsStream::new_async(a, Connection::server(&server))
                         .await
                         .unwrap()
                 });
@@ -902,15 +941,13 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         let peer = thread::spawn(move || {
             let mut s = TlsStream::new(
                 limited(listener.accept().unwrap().0),
-                Connection::server(&cfg).unwrap(),
+                Connection::server(&cfg),
             )
             .unwrap();
             s.write_all(&[3; 1000]).unwrap();
             s.close().unwrap();
         });
-        let cfg = Config::builder()
-            .os_rng()
-            .versions(version, version)
+        let cfg = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
             .roots(roots)
             .server_name("localhost")
             .build()
@@ -949,21 +986,20 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             tokio::time::timeout(Duration::from_secs(12), async {
                 for version in [TLSv1_2, TLSv1_3] {
                     let (key, cert, _, roots) = support::identity("p384");
-                    let server = Config::builder()
-                        .os_rng()
-                        .identity(vec![cert.to_der().to_vec()], key)
-                        .build()
-                        .unwrap();
-                    let client = Config::builder()
-                        .os_rng()
+                    let server = ServerConfig::builder(
+                        ServerPolicy::public(),
+                        Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
+                    )
+                    .build()
+                    .unwrap();
+                    let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                         .roots(roots)
-                        .versions(version, version)
                         .server_name("localhost")
                         .build()
                         .unwrap();
                     let (a, b) = duplex(65536);
                     let peer = tokio::spawn(async move {
-                        let mut tls = TlsStream::new_async(a, Connection::server(&server).unwrap())
+                        let mut tls = TlsStream::new_async(a, Connection::server(&server))
                             .await
                             .unwrap();
                         tls.write_all(&[3; 1000]).await.unwrap();
@@ -1043,15 +1079,14 @@ fn drivers_count_accepted_bytes_when_the_flush_fails() {
     let peer = thread::spawn(move || {
         let mut s = TlsStream::new(
             limited(listener.accept().unwrap().0),
-            Connection::server(&cfg).unwrap(),
+            Connection::server(&cfg),
         )
         .unwrap();
         let mut got = [0; 5];
         s.read_exact(&mut got).unwrap();
         got
     });
-    let cfg = Config::builder()
-        .os_rng()
+    let cfg = ClientConfig::builder(ClientPolicy::public())
         .roots(roots)
         .server_name("localhost")
         .build()
@@ -1121,20 +1156,20 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (key, cert, _, roots) = support::identity("p384");
-            let server = Config::builder()
-                .os_rng()
-                .identity(vec![cert.to_der().to_vec()], key)
-                .build()
-                .unwrap();
-            let client = Config::builder()
-                .os_rng()
+            let server = ServerConfig::builder(
+                ServerPolicy::public(),
+                Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
+            )
+            .build()
+            .unwrap();
+            let client = ClientConfig::builder(ClientPolicy::public())
                 .roots(roots)
                 .server_name("localhost")
                 .build()
                 .unwrap();
             let (a, b) = duplex(1 << 16);
             let peer = tokio::spawn(async move {
-                let mut tls = TlsStream::new_async(a, Connection::server(&server).unwrap())
+                let mut tls = TlsStream::new_async(a, Connection::server(&server))
                     .await
                     .unwrap();
                 let mut got = [0; 5];

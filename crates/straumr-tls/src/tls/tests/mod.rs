@@ -10,11 +10,12 @@ use crate::signature_registry::SignatureScheme;
 use crate::tls::AlertDescription;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::pair::{drive_pair, drive_until_error, try_drive_pair};
+use crate::tls::{ClientPolicy, ConfigError, Identity, Negotiated, ServerPolicy};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 
-/// Minimal TLS 1.3 server [`Config`] (P-256 ECDSA self-signed leaf for
+/// Minimal TLS 1.3 server configuration (P-256 ECDSA self-signed leaf for
 /// `tls.example`).
-fn tls13_server_cfg() -> Config {
+fn tls13_server_cfg() -> ServerConfig {
     tls13_server_builder().build().unwrap()
 }
 
@@ -41,14 +42,14 @@ impl crate::tls::CertificateVerifier for TestPlatform {
     }
 }
 
-/// Matching TLS 1.3 client `Config` (verification off, SNI `tls.example`).
-fn tls13_client_cfg() -> Config {
+/// Matching TLS 1.3 client configuration (verification off, SNI `tls.example`).
+fn tls13_client_cfg() -> ClientConfig {
     tls13_client_builder().build().unwrap()
 }
 
 /// The builder behind [`tls13_server_cfg`], for tests that add options of
 /// their own.
-fn tls13_server_builder() -> super::super::ConfigBuilder {
+fn tls13_server_builder() -> super::super::ServerConfigBuilder {
     let mut rng = HmacDrbg::<Sha256>::new(b"tls13-conn-test", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
@@ -65,28 +66,29 @@ fn tls13_server_builder() -> super::super::ConfigBuilder {
         &["tls.example"],
     )
     .unwrap();
-    Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .identity(
+    ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(
             alloc::vec![cert.to_der().to_vec()],
-            super::super::config::SigningKey::Ecdsa(key),
+            crate::tls::SigningKey::Ecdsa(key),
         )
+        .unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
 }
 
 /// The builder behind [`tls13_client_cfg`].
-fn tls13_client_builder() -> super::super::ConfigBuilder {
-    Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+fn tls13_client_builder() -> super::super::ClientConfigBuilder {
+    ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .server_name("tls.example")
         .verify_certificates(false)
 }
 
-/// Server `Config` whose version range spans TLS 1.2 and 1.3 (the
-/// `Config::default` shape): `Connection::server` builds the deferred
+/// Server configuration whose version range spans TLS 1.2 and 1.3 (the
+/// shape of the public profile): `Connection::server` builds the deferred
 /// `ServerSelector` engine. P-256 ECDSA self-signed leaf for `tls.example`.
-fn auto_server_cfg() -> Config {
+fn auto_server_cfg() -> ServerConfig {
     let mut rng = HmacDrbg::<Sha256>::new(b"tls-auto-test", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
@@ -103,22 +105,23 @@ fn auto_server_cfg() -> Config {
         &["tls.example"],
     )
     .unwrap();
-    Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3)
-        .identity(
+    ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(
             alloc::vec![cert.to_der().to_vec()],
-            super::super::config::SigningKey::Ecdsa(key),
+            crate::tls::SigningKey::Ecdsa(key),
         )
-        .build()
-        .unwrap()
+        .unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3))
+    .build()
+    .unwrap()
 }
 
-/// TLS 1.2-only client `Config` (verification off, SNI `tls.example`).
-fn tls12_client_cfg() -> Config {
-    Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2)
+/// TLS 1.2-only client configuration (verification off, SNI `tls.example`).
+fn tls12_client_cfg() -> ClientConfig {
+    ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2))
         .server_name("tls.example")
         .verify_certificates(false)
         .build()
@@ -143,12 +146,9 @@ fn refragment_handshake_record(rec: &[u8], chunk: usize) -> Vec<u8> {
     out
 }
 
-/// A version-spanning server `Config` (TLS 1.2..=1.3) with a
+/// A version-spanning server configuration (TLS 1.2..=1.3) with a
 /// self-signed leaf for `tls.example` issued by `signer` over `key`.
-fn auto_server_cfg_with_key(
-    signer: &CertSigner<'_>,
-    key: super::super::config::SigningKey,
-) -> Config {
+fn auto_server_cfg_with_key(signer: &CertSigner<'_>, key: crate::tls::SigningKey) -> ServerConfig {
     let name = DistinguishedName::common_name("tls.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -157,28 +157,28 @@ fn auto_server_cfg_with_key(
     let cert =
         Certificate::self_signed_general(signer, &name, &validity, 1, false, &["tls.example"])
             .unwrap();
-    Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3)
-        .identity(alloc::vec![cert.to_der().to_vec()], key)
-        .build()
-        .unwrap()
+    ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(alloc::vec![cert.to_der().to_vec()], key).unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3))
+    .build()
+    .unwrap()
 }
 
-/// A version-spanning (auto) client `Config`: default min 1.2 / max 1.3,
+/// A version-spanning (auto) client configuration: default min 1.2 / max 1.3,
 /// verification off, SNI `tls.example`. Builds a client version selector.
-fn auto_client_cfg() -> Config {
-    Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3)
+fn auto_client_cfg() -> ClientConfig {
+    ClientConfig::builder(ClientPolicy::public())
+        .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3))
         .server_name("tls.example")
         .verify_certificates(false)
         .build()
         .unwrap()
 }
 
-/// A pinned TLS 1.2-only server `Config` (ECDSA P-256 leaf for `tls.example`).
-fn tls12_server_cfg() -> Config {
+/// A pinned TLS 1.2-only server configuration (ECDSA P-256 leaf for `tls.example`).
+fn tls12_server_cfg() -> ServerConfig {
     let mut rng = HmacDrbg::<Sha256>::new(b"tls12-server-test", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
@@ -195,15 +195,17 @@ fn tls12_server_cfg() -> Config {
         &["tls.example"],
     )
     .unwrap();
-    Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2)
-        .identity(
+    ServerConfig::builder(
+        ServerPolicy::public(),
+        Identity::new(
             alloc::vec![cert.to_der().to_vec()],
-            super::super::config::SigningKey::Ecdsa(key),
+            crate::tls::SigningKey::Ecdsa(key),
         )
-        .build()
-        .unwrap()
+        .unwrap(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2))
+    .build()
+    .unwrap()
 }
 
 /// A self-signed ECDSA P-256 leaf + its key (seeded for reproducibility),
@@ -238,6 +240,7 @@ fn ecdsa_p256_identity() -> (BoxedEcdsaPrivateKey, Vec<u8>) {
 mod alerts;
 mod authentication;
 mod client_auth;
+mod configs;
 mod entropy;
 mod exporters;
 mod key_update;

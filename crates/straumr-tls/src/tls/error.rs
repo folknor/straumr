@@ -161,6 +161,100 @@ impl AlertDescription {
     }
 }
 
+/// What a server and a client have to have in common, in
+/// [`Error::NothingInCommon`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Negotiated {
+    /// The group of the key exchange. In TLS 1.2 the client's list says which curves a
+    /// certificate can be on as well, and one that leaves out the server's is this too.
+    Group,
+    CipherSuite,
+    /// What the server can sign with, or a TLS 1.2 client that lists none.
+    SignatureScheme,
+    /// The client offers nothing but a pre-shared key without a key exchange. No PSK is ever
+    /// accepted.
+    PskOnly,
+}
+
+/// What a TLS 1.3 server asked for with a HelloRetryRequest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum RetryRequest {
+    /// A key share for this group.
+    Group(super::NamedGroup),
+    /// Its cookie back, and no other change.
+    Cookie,
+}
+
+/// A server that ended the handshake before a hello of its own, in
+/// [`Error::OfferRefused`].
+///
+/// An alert has no words for what was wrong. This has what there is to go by: the alert,
+/// what was offered, and how far the server came.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OfferRefused {
+    alert: AlertDescription,
+    offer: alloc::sync::Arc<super::Offer>,
+    after_retry: Option<RetryRequest>,
+}
+
+impl OfferRefused {
+    pub(crate) fn new(
+        alert: AlertDescription,
+        offer: alloc::sync::Arc<super::Offer>,
+        after_retry: Option<RetryRequest>,
+    ) -> Self {
+        Self {
+            alert,
+            offer,
+            after_retry,
+        }
+    }
+
+    /// The server's alert.
+    pub fn alert(&self) -> AlertDescription {
+        self.alert
+    }
+
+    /// What the first hello offered.
+    pub fn offer(&self) -> &super::Offer {
+        &self.offer
+    }
+
+    /// What the server had asked for before the alert, if it asked for a second hello. It had
+    /// found a version and a suite then.
+    pub fn after_retry(&self) -> Option<RetryRequest> {
+        self.after_retry
+    }
+}
+
+impl core::fmt::Display for OfferRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "the server refused the offer with the alert {:?}",
+            self.alert
+        )?;
+        match self.after_retry {
+            None => f.write_str(". Offered: ")?,
+            Some(RetryRequest::Cookie) => f.write_str(" after a retry for a cookie. Offered: ")?,
+            Some(RetryRequest::Group(group)) => {
+                write!(f, " after a retry for {}. Offered: ", group.name())?;
+            }
+        }
+        for version in &self.offer.versions {
+            write!(f, "{version:?}, ")?;
+        }
+        for group in &self.offer.groups {
+            write!(f, "{}, ", group.name())?;
+        }
+        let suites = self.offer.cipher_suites.len();
+        let schemes = self.offer.signature_schemes.len();
+        write!(f, "{suites} cipher suites, {schemes} signature schemes")
+    }
+}
+
 /// Errors produced by the TLS state machine.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -171,8 +265,16 @@ pub enum Error {
     UnexpectedMessage,
     /// Record decryption / AEAD authentication failed (`bad_record_mac`).
     BadRecordMac,
-    /// The peer offered no acceptable parameters (`handshake_failure`).
+    /// The handshake cannot go on, for a reason that has no name of its own here
+    /// (`handshake_failure`).
     HandshakeFailure,
+    /// A server that has nothing in common with what the client offers, and in what. Maps to
+    /// `handshake_failure`.
+    NothingInCommon(Negotiated),
+    /// The server answered the first hello with a fatal alert instead of its own, so
+    /// something in the offer did not suit it. An alert after the server's hello is
+    /// [`AlertReceived`](Self::AlertReceived).
+    OfferRefused(OfferRefused),
     /// The negotiated/offered version is unsupported.
     UnsupportedVersion,
     /// The peer's certificate was refused, or a chain that
@@ -248,7 +350,7 @@ pub enum Error {
     /// there it is `handshake_failure` (RFC 5246 §7.4.6).
     CertificateRequired,
     /// There is no time to check the peer's certificate validity at: no
-    /// [`Config::verification_time`](crate::tls::Config::verification_time)
+    /// [`verification_time`](crate::tls::ClientConfigBuilder::verification_time)
     /// is pinned and the [`Clock`](crate::tls::Clock) has no reading (a
     /// `no_std` build without one). Says nothing about the certificate.
     /// Maps to `internal_error`.
@@ -256,12 +358,6 @@ pub enum Error {
     /// A verifying client was configured without a reference identity.
     /// Neither a missing name nor an empty string identifies a peer.
     MissingServerName,
-    /// The [`Config`](crate::tls::Config) handed to a connection constructor
-    /// cannot be used: the same refusal
-    /// [`ConfigBuilder::build`](crate::tls::ConfigBuilder::build) gives, for
-    /// a configuration edited after `build`, plus the rules that depend on
-    /// the role. Never caused by the peer.
-    Config(super::config::ConfigError),
     /// The configured entropy source could not fulfill a request.
     Entropy(crate::rng::RngError),
     /// The signing key cannot produce a handshake signature for this version.
@@ -287,6 +383,19 @@ impl core::fmt::Display for Error {
             Error::UnexpectedMessage => f.write_str("unexpected TLS message"),
             Error::BadRecordMac => f.write_str("TLS record authentication failed"),
             Error::HandshakeFailure => f.write_str("TLS handshake failure"),
+            Error::NothingInCommon(what) => f.write_str(match what {
+                Negotiated::Group => {
+                    "the client offers no key-exchange group of this server, or in TLS 1.2 not the curve of its certificate"
+                }
+                Negotiated::CipherSuite => "the client offers no cipher suite of this server",
+                Negotiated::SignatureScheme => {
+                    "the client offers no signature scheme that this server can sign with"
+                }
+                Negotiated::PskOnly => {
+                    "the client offers a pre-shared key without a key exchange, and none is accepted"
+                }
+            }),
+            Error::OfferRefused(refusal) => refusal.fmt(f),
             Error::UnsupportedVersion => f.write_str("unsupported TLS version"),
             Error::Certificate(refusal) => refusal.fmt(f),
             Error::VerifierUnavailable(cause) => cause.fmt(f),
@@ -317,9 +426,8 @@ impl core::fmt::Display for Error {
                 f.write_str("no clock reading or verification_time to check certificates at")
             }
             Error::MissingServerName => {
-                f.write_str("client Config has no server_name (SNI / verify reference)")
+                f.write_str("the client configuration has no server name to verify")
             }
-            Error::Config(_) => f.write_str("the TLS configuration cannot be used"),
             Error::Entropy(_) => f.write_str("no entropy for the TLS connection"),
             Error::UnsupportedSignatureScheme(scheme) => {
                 write!(f, "signing key cannot sign under scheme {scheme:#06x}")
@@ -342,7 +450,6 @@ impl core::error::Error for Error {
         match self {
             Self::Certificate(refusal) => refusal.source(),
             Self::VerifierUnavailable(cause) => cause.source(),
-            Self::Config(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
             _ => None,
         }
@@ -365,13 +472,18 @@ impl From<super::pki::Fault> for Error {
     }
 }
 
-impl From<super::config::ConfigError> for Error {
-    fn from(error: super::config::ConfigError) -> Self {
-        Error::Config(error)
-    }
-}
-
 impl Error {
+    /// The fatal alert that the peer ended the connection with, whether it had read more
+    /// than the first hello ([`AlertReceived`](Self::AlertReceived)) or not
+    /// ([`OfferRefused`](Self::OfferRefused)). `None` if the fault was found on this side.
+    pub fn peer_alert(&self) -> Option<AlertDescription> {
+        match self {
+            Error::AlertReceived(alert) => Some(*alert),
+            Error::OfferRefused(refusal) => Some(refusal.alert()),
+            _ => None,
+        }
+    }
+
     /// The TLS error that a [`TlsStream`](crate::TlsStream) returned `error`
     /// for, the first time or any later one. `None` if `error` is about the
     /// connection under it, even if TLS runs there too, as in a tunnel through
@@ -402,7 +514,9 @@ impl Error {
             Self::Decode => A::DecodeError,
             Self::UnexpectedMessage | Self::NotTls => A::UnexpectedMessage,
             Self::BadRecordMac => A::BadRecordMac,
-            Self::HandshakeFailure | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
+            Self::HandshakeFailure
+            | Self::NothingInCommon(_)
+            | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
             Self::UnsupportedVersion => A::ProtocolVersion,
             Self::Certificate(refusal) => refusal.alert(),
             Self::PeerFlood | Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
@@ -417,12 +531,12 @@ impl Error {
             | Self::Truncated
             | Self::OutputQueued
             | Self::AlertReceived(_)
+            | Self::OfferRefused(_)
             | Self::InappropriateState
             | Self::TooManyRecords
             | Self::NoVerificationTime
             | Self::VerifierUnavailable(_)
             | Self::MissingServerName
-            | Self::Config(_)
             | Self::Entropy(_)
             | Self::UnsupportedSignatureScheme(_)
             | Self::UnsupportedKeyType

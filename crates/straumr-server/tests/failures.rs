@@ -1250,9 +1250,13 @@ fn an_identity_says_which_part_is_wrong() {
         (cert.to_der().to_vec(), key.to_pkcs8_der())
     };
     let ((leaf, key), (another, _)) = (pair(), pair());
-    assert!(Identity::from_der(vec![leaf], &key).is_ok());
+    assert!(Identity::from_der(vec![leaf.clone()], &key).is_ok());
     for (chain, field) in [
         (Vec::new(), IdentityField::Certificate(0)),
+        (
+            vec![leaf.clone(), leaf, Vec::new()],
+            IdentityField::Certificate(2),
+        ),
         (vec![b"secret".to_vec()], IdentityField::Certificate(0)),
         (vec![another], IdentityField::LeafAndKey),
     ] {
