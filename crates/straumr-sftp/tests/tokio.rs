@@ -814,7 +814,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         assert_eq!(clock.time() - begun, 60 * second);
 
         let clock = HandClock::new();
-        let command = common::process("exec sleep 30 >&-", &marker);
+        let command = common::process(common::HANGS_UP, &marker);
         let mut sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
         let begun = clock.time();
         clock.run_out(2 * second, || true);
@@ -822,6 +822,22 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Closed(_)), "{error}");
+        assert_eq!(clock.time() - begun, 2 * second);
+        assert_eq!(clock.sleeps(), 0);
+
+        // The same while connecting.
+        let clock = HandClock::new();
+        let begun = clock.time();
+        clock.run_out(2 * second, || true);
+        let command = common::shell(common::NEVER_SPEAKS, &marker);
+        let options = on(&clock);
+        let error = in_a_task(async move { Sftp::from_command(command, options).await })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Connect(failure) if failure.exit_code.is_none()),
+            "{error}"
+        );
         assert_eq!(clock.time() - begun, 2 * second);
         assert_eq!(clock.sleeps(), 0);
     });
@@ -1401,12 +1417,13 @@ fn an_executor_that_polls_while_it_is_woken_gets_the_last_words() {
 async fn last_words_inline() {
     let dir = Scratch::new();
     let marker = dir.path("marker");
-    // The end of stderr completes the last words, once the marker is there.
-    let rest = "exec >&-; \
+    // The end of stderr completes the last words, once the marker is there. It
+    // goes only when it is asked something: until then there is a session.
+    let rest = "take 1 >/dev/null; exec >&-; \
             (n=0; while [ ! -e \"$1\" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; \
             echo bye >&2) & exit 7";
     let command = common::process(rest, &marker);
-    // On a clock that stands still, so that only stderr can end the wait.
+    // On a clock that stands still, so that time cannot end the wait.
     let clock = HandClock::new();
     let mut sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
     let (send, result) = tokio::sync::oneshot::channel();

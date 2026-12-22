@@ -6,9 +6,9 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use common::{HandClock, attrs, on, quick, read_request, remote, scripted, version};
 #[cfg(unix)]
-use common::{STAYS, process};
+use common::{HANGS_UP, NEVER_SPEAKS, STAYS, process, shell};
+use common::{HandClock, attrs, on, quick, read_request, remote, scripted, version};
 use straumr_sftp::{
     Clock, Error, SessionOptions, SessionTimeout, Sftp, Sleep, Timeout, UploadCheckpoint,
     UploadOptions,
@@ -316,13 +316,25 @@ fn a_moved_clock_ends_the_wait_for_a_process() {
 
     // It closes its output and stays, so its last words do not end.
     let clock = HandClock::new();
-    let command = process("exec sleep 30 >&-", &marker);
+    let command = process(HANGS_UP, &marker);
     let mut sftp = Sftp::from_command(command, on(&clock)).unwrap();
     let begun = clock.time();
     clock.run_out(2 * SECOND, || true);
     let error = sftp.stat(remote("/a")).unwrap_err();
     assert!(matches!(error, Error::Closed(_)), "{error}");
     assert_eq!(clock.time() - begun, 2 * SECOND);
-    assert!(started.elapsed() < 20 * SECOND);
     assert_eq!(clock.sleeps(), 0);
+
+    // The same while connecting.
+    let clock = HandClock::new();
+    let begun = clock.time();
+    clock.run_out(2 * SECOND, || true);
+    let error = Sftp::from_command(shell(NEVER_SPEAKS, &marker), on(&clock)).unwrap_err();
+    assert!(
+        matches!(&error, Error::Connect(failure) if failure.exit_code.is_none()),
+        "{error}"
+    );
+    assert_eq!(clock.time() - begun, 2 * SECOND);
+    assert_eq!(clock.sleeps(), 0);
+    assert!(started.elapsed() < 20 * SECOND);
 }

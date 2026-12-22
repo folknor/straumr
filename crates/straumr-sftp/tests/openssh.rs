@@ -581,11 +581,15 @@ fn unusable_settings_fail_before_anything_runs() {
 #[test]
 fn text_after_the_server_has_spoken_is_not_about_the_login() {
     let world = World::new();
-    // Says VERSION with the limits extension, then poses as ssh.
+    // Says VERSION with the limits extension, then poses as ssh. The request for
+    // the limits shows that the client has read VERSION, and the opening message
+    // is taken first, or the client could find the process gone before either.
     let limits = straumr_sftp::proto::Extension::LIMITS.name;
     fs::write(world.dir.path("version"), common::version(&[(limits, "1")])).unwrap();
     let body = format!(
-        "cat '{}'\necho 'Host key verification failed.' >&2\nexit 255",
+        "take() {{ dd bs=1 count=\"$1\" 2>/dev/null || exit 1; }}\n\
+         take 9 >/dev/null\ncat '{}'\ntake 1 >/dev/null\n\
+         echo 'Host key verification failed.' >&2\nexit 255",
         world.dir.remote("version"),
     );
     let config = world

@@ -140,7 +140,9 @@ impl<T: Transport> Client<T> {
         };
         let mut result = client.handshake().await;
         client.notice_end();
-        // The last answer can have come together with the end.
+        // The last answer can have come together with the end. Where the blocking
+        // driver still holds bytes that came behind that answer, they are not taken
+        // here to find the end: no request is unanswered, so no answer is in them.
         if !client.is_usable() && result.is_ok() {
             result = Err(client.ended().await);
         }

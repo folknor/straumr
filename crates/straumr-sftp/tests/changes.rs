@@ -1273,18 +1273,27 @@ fn an_endless_delivery_does_not_keep_a_dead_connection() {
 fn last_words_that_nobody_waits_for_are_kept() {
     run(async {
         let dir = common::Scratch::new();
+        let clock = common::HandClock::new();
         let options = SessionOptions {
             last_words_timeout: straumr_sftp::SessionTimeout::new(Duration::from_secs(15)).unwrap(),
-            ..quick()
+            ..common::on(&clock)
         };
-        // Closes its output and stays.
-        let rest = "echo no more space >&2; exec sleep 30 >&-";
+        // Closes its outputs and stays.
+        let rest = "echo no more space >&2; exec sleep 30 >&- 2>&-";
         let command = common::process(rest, &dir.path("unused"));
         let mut sftp = Sftp::from_command(command, options).await.unwrap();
-        let call = stat(&mut sftp);
-        tokio::time::timeout(Duration::from_millis(500), call)
-            .await
-            .unwrap_err();
+        // The clock stands still, so no other call can wait to the end.
+        let waited_for = async {
+            // The one task there is reads the words, and ends when it has them.
+            let tasks = tokio::runtime::Handle::current().metrics();
+            while !clock.waits(Duration::from_secs(15)) || tasks.num_alive_tasks() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            result = stat(&mut sftp) => panic!("{result:?}"),
+            () = waited_for => {}
+        }
         let result = stat(&mut sftp).await;
         let Err(Error::Closed(failure)) = result else {
             panic!("{result:?}");
@@ -1427,11 +1436,8 @@ fn a_short_reply_is_delivered_before_the_last_words() {
         data(3, b"ef"),
     ];
     std::fs::write(&replies, bytes.concat()).unwrap();
-    // Each reply once its request has come, then the end of the output. `head -c`
-    // may take more than it passes on, and does so on macOS, so that nothing is
-    // left for the next one.
-    let rest = "take() { dd bs=1 count=\"$1\" 2>/dev/null; }; \
-        take 9 >/dev/null; exec 3<\"$1\"; \
+    // Each reply once its request has come, then the end of the output.
+    let rest = "exec 3<\"$1\"; \
         take 23 >/dev/null; take 14 <&3; take 14 >/dev/null; take 29 <&3; \
         take 26 >/dev/null; take 17 <&3; take 26 >/dev/null; take 15 <&3; \
         exec sleep 30 >&-";
@@ -1817,28 +1823,57 @@ fn a_checkpoint_learns_from_an_incomplete_answer() {
     });
 }
 
+/// Tells when it is dropped. The blocking driver drops its reader after it has
+/// noted the end.
+struct TellsEnd<R>(R, std::sync::mpsc::Sender<()>);
+
+impl<R: io::Read> io::Read for TellsEnd<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl<R> Drop for TellsEnd<R> {
+    fn drop(&mut self) {
+        // The test can be over.
+        let _heard = self.1.send(());
+    }
+}
+
 /// The server hangs up right behind its first message. The blocking
 /// driver has seen both when it takes them.
 #[test]
 fn a_blocking_session_is_not_usable_behind_a_known_end() {
-    /// Holds the caller at its first look at the clock, until the reader has
-    /// long been at its end.
-    struct Late(Arc<common::HandClock>);
+    /// Stands still. Its first reading is made before the reader begins, and the
+    /// next one lasts until the reader is gone.
+    struct Late {
+        time: std::time::Instant,
+        begun: AtomicBool,
+        gone: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
     impl straumr_sftp::Clock for Late {
         fn now(&self) -> std::time::Instant {
-            std::thread::sleep(Duration::from_millis(30));
-            self.0.time()
+            if self.begun.swap(true, Ordering::SeqCst)
+                && let Some(gone) = self.gone.lock().unwrap().take()
+            {
+                gone.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            self.time
         }
         fn sleep_until(&self, _: std::time::Instant) -> straumr_sftp::Sleep {
             Box::pin(std::future::pending())
         }
     }
-    let clock = common::HandClock::new();
+    let (reader, gone) = std::sync::mpsc::channel();
     let options = SessionOptions {
-        clock: Some(Arc::new(Late(clock))),
+        clock: Some(Arc::new(Late {
+            time: std::time::Instant::now(),
+            begun: AtomicBool::new(false),
+            gone: Mutex::new(Some(gone)),
+        })),
         ..quick()
     };
-    let read = io::Cursor::new(common::version(&[]));
+    let read = TellsEnd(io::Cursor::new(common::version(&[])), reader);
     let result = straumr_sftp::Sftp::from_io(read, io::sink(), None, options);
     assert!(matches!(result, Err(Error::Connect(_))), "{result:?}");
 }
@@ -1847,58 +1882,100 @@ fn a_blocking_session_is_not_usable_behind_a_known_end() {
 /// next part is then known to be useless, and is not sent.
 #[test]
 fn a_blocking_session_sends_nothing_behind_a_known_end() {
-    /// Gives the answers once what they answer has been written. With the last
-    /// one comes the end.
-    struct Answers(std::sync::mpsc::Receiver<()>, Vec<Vec<u8>>);
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// Gives the answers once what they answer has been written, and the last one
+    /// once the caller waits for it. With that comes the end.
+    struct Answers {
+        written: Receiver<()>,
+        waited_for: Receiver<()>,
+        answers: Vec<Vec<u8>>,
+    }
     impl io::Read for Answers {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.1.is_empty() {
+            if self.answers.is_empty() {
                 return Ok(0);
             }
-            self.0.recv().map_err(io::Error::other)?;
-            let answer = self.1.remove(0);
+            self.written.recv().map_err(io::Error::other)?;
+            if self.answers.len() == 1 {
+                self.waited_for.recv().map_err(io::Error::other)?;
+            }
+            let answer = self.answers.remove(0);
             buf[..answer.len()].copy_from_slice(&answer);
             Ok(answer.len())
         }
     }
-    struct Counted(std::sync::mpsc::Sender<()>, Arc<AtomicUsize>);
+    struct Counted {
+        written: Sender<()>,
+        writes: Arc<AtomicUsize>,
+        gone: Sender<()>,
+    }
     impl io::Write for Counted {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.1.fetch_add(1, Ordering::SeqCst);
+            self.writes.fetch_add(1, Ordering::SeqCst);
             // Nobody listens any more after the last answer.
-            let _sent = self.0.send(());
+            let _sent = self.written.send(());
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    /// Looks at the time so slowly that everything there is has arrived.
-    struct Slow;
-    impl straumr_sftp::Clock for Slow {
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            let _heard = self.gone.send(());
+        }
+    }
+    /// Stands still. Once it has a gate, the next sleep lets the last answer go,
+    /// and holds the caller until the reader is gone.
+    struct Gated {
+        time: std::time::Instant,
+        gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    }
+    impl straumr_sftp::Clock for Gated {
         fn now(&self) -> std::time::Instant {
-            std::thread::sleep(Duration::from_millis(20));
-            std::time::Instant::now()
+            self.time
         }
         fn sleep_until(&self, _: std::time::Instant) -> straumr_sftp::Sleep {
+            if let Some((waits, ended)) = self.gate.lock().unwrap().take() {
+                waits.send(()).unwrap();
+                ended.recv_timeout(PATIENCE).unwrap();
+            }
             Box::pin(std::future::pending())
         }
     }
+    let clock = Arc::new(Gated {
+        time: std::time::Instant::now(),
+        gate: Mutex::new(None),
+    });
     let options = SessionOptions {
-        clock: Some(Arc::new(Slow)),
+        clock: Some(Arc::<Gated>::clone(&clock)),
         chunk_size: std::num::NonZeroU32::new(2).unwrap(),
         ..quick()
     };
-    let (sender, sent) = std::sync::mpsc::channel();
-    let answers = vec![common::version(&[]), handle(0, b"h"), status(1, 0)];
+    let (writer_wrote, written) = channel();
+    let (waits, waited_for) = channel();
+    let (reader_gone, ended) = channel();
+    let (writer_gone, finished) = channel();
+    let reader = Answers {
+        written,
+        waited_for,
+        answers: vec![common::version(&[]), handle(0, b"h"), status(1, 0)],
+    };
     let writes = Arc::new(AtomicUsize::new(0));
-    let writer = Counted(sender, Arc::clone(&writes));
-    let mut sftp =
-        straumr_sftp::Sftp::from_io(Answers(sent, answers), writer, None, options).unwrap();
+    let writer = Counted {
+        written: writer_wrote,
+        writes: Arc::clone(&writes),
+        gone: writer_gone,
+    };
+    let reader = TellsEnd(reader, reader_gone);
+    let mut sftp = straumr_sftp::Sftp::from_io(reader, writer, None, options).unwrap();
     let file = sftp
         .open(remote("/a"), OpenOptions::write(), &Attrs::default())
         .unwrap();
     assert!(sftp.is_usable());
+    *clock.gate.lock().unwrap() = Some((waits, ended));
     let result = sftp.write_at(&file, 0, b"abcd");
     let Err(Error::PartialWrite {
         confirmed: 2,
@@ -1909,7 +1986,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
     };
     assert!(matches!(*source, Error::Closed(_)), "{source}");
     assert!(!sftp.is_usable());
-    std::thread::sleep(Duration::from_millis(20));
+    finished.recv_timeout(PATIENCE).unwrap();
     // The opening message, the open and the first part.
     assert_eq!(writes.load(Ordering::SeqCst), 3);
 }

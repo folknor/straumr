@@ -265,19 +265,39 @@ pub fn pattern(length: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Speaks SFTP and then does `rest`, with `$1` as `arg`.
-pub fn process(rest: &str, arg: &std::path::Path) -> Command {
+/// Runs `script`, with `$1` as `arg`. There, `take N` passes on the next N bytes
+/// of the input and leaves what follows. `head -c` may take more than that.
+pub fn shell(script: &str, arg: &std::path::Path) -> Command {
     let mut command = straumr_test_support::require_peer("sh");
     command
         .arg("-c")
-        .arg(format!("printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'; {rest}"))
+        .arg(format!(
+            "take() {{ dd bs=1 count=\"$1\" 2>/dev/null || exit 1; }}; {script}"
+        ))
         .arg("sh")
         .arg(arg);
     command
 }
 
+/// As [`shell`]: speaks SFTP and then does `rest`.
+///
+/// It takes the opening message first, as a server does. One that ended without
+/// that could be gone before the client had said anything.
+pub fn process(rest: &str, arg: &std::path::Path) -> Command {
+    let version = "printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'";
+    shell(&format!("take 9 >/dev/null; {version}; {rest}"), arg)
+}
+
 /// Says in the file `$1` that its input has ended, and stays.
 pub const STAYS: &str = "cat >/dev/null; : > \"$1\"; exec sleep 30";
+
+/// Closes its output once the first request comes, and stays. Closed any earlier,
+/// it could be found closed while still connecting, and no session came about.
+pub const HANGS_UP: &str = "take 1 >/dev/null; exec sleep 30 >&-";
+
+/// For [`shell`]: closes its output instead of answering the opening message, and
+/// stays.
+pub const NEVER_SPEAKS: &str = "take 9 >/dev/null; exec sleep 30 >&-";
 
 /// A short-lived descendant probes the stderr pipe after the session closes.
 /// The probe is a shell of its own: where `sh` is bash 3.2, as on macOS, what a
