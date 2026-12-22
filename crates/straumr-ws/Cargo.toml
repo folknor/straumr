@@ -48,6 +48,7 @@ name = "dial"
 required-features = ["dial", "tokio"]
 
 [dev-dependencies]
+straumr-test-support.workspace = true
 straumr-proxy = { workspace = true, features = ["http-connector"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
 proptest = { workspace = true, features = ["std"] }

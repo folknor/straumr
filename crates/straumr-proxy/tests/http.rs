@@ -1,7 +1,7 @@
 //! The connector under a straumr-http client, and PAC scripts over HTTP.
 #![cfg(feature = "http-connector")]
 mod support;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver, TlsPolicy, straumr_tls};
 use support::*;
@@ -34,7 +34,7 @@ fn requests_through_every_proxy() {
     let (server, proxy_tls) = identity(&[b"http/1.1"]);
     let rules = |login: &str| Rules {
         login: Some(login.into()),
-        tls: None,
+        ..Rules::default()
     };
     let (plain, plain_log) = proxy(rules("Basic dTpw"));
     let (socks, socks_log) = proxy(rules("u\0p"));
@@ -84,7 +84,7 @@ fn requests_through_every_proxy() {
 fn errors_hold_no_secrets() {
     let (addr, _) = proxy(Rules {
         login: Some("other".into()),
-        tls: None,
+        ..Rules::default()
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = std::sync::Arc::<_>::clone(&seen);
@@ -401,7 +401,8 @@ mod pac {
     #[test]
     fn scripts_that_cannot_be_had() {
         let target = Target::parse("https://a.x/").unwrap();
-        let gone = format!("http://{}/proxy.pac", dead());
+        let closed = straumr_test_support::ClosedPort::new();
+        let gone = format!("http://{}/proxy.pac", closed.address());
         let manual = system(&gone, PacFailure::NextSource).lookup(&target);
         assert!(matches!(&manual.unwrap()[..], [Route::Proxy(p)] if p.host() == "manual"));
         let strict = system(&gone, PacFailure::Error).lookup(&target);
@@ -422,7 +423,7 @@ mod pac {
         }
         let url = script_server(format!(
             "HTTP/1.1 302 Found\r\nLocation: http://{}/private-pac-token\r\nContent-Length: 0\r\n\r\n",
-            dead(),
+            closed.address(),
         ));
         let error = system(&url, PacFailure::NextSource)
             .lookup(&target)
@@ -543,30 +544,37 @@ fn forward_absolute_form_and_redirect_isolation() {
 
 #[test]
 fn forward_health_tracks_establishing_the_proxy_connection() {
-    use std::{io::Write, net::TcpListener};
+    use std::io::Write;
     use straumr_proxy::{Proxy, Route};
-    let first = dead();
+    let (server, policy) = identity(&[]);
+    // With TLS, so that one that hangs up at once was never reached.
+    let rules = Rules {
+        tls: Some(server),
+        ..Rules::default()
+    };
+    let door = Arc::clone(&rules.door);
+    door.shut.store(true, SeqCst);
+    let (first, _) = proxy(rules);
     let second = serve(|mut socket| {
         head(&mut socket);
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
             .unwrap();
     });
-    let client = forward(ProxyConnector::new(Resolver::routes(
-        [first, second]
-            .into_iter()
-            .map(|addr| Route::Proxy(Proxy::parse(&format!("http://{addr}")).unwrap()))
-            .collect(),
-    )));
+    let routes = [
+        format!("https://localhost:{}", first.port()),
+        format!("http://{second}"),
+    ]
+    .map(|url| Route::Proxy(Proxy::parse(&url).unwrap()));
+    let connector = ProxyConnector::new(Resolver::routes(routes.to_vec()));
+    let client = forward(connector.with_proxy_tls(policy));
     let request = || Request::get("http://origin.invalid/").unwrap();
     assert_eq!(client.send(request()).unwrap().text().unwrap(), "ok");
-    let reappeared = TcpListener::bind(first).unwrap();
-    reappeared.set_nonblocking(true).unwrap();
+    assert_eq!(door.knocks.load(SeqCst), 1);
+    // Back up, and it has to wait behind the proxy that works.
+    door.shut.store(false, SeqCst);
     assert_eq!(client.send(request()).unwrap().text().unwrap(), "ok");
-    assert_eq!(
-        reappeared.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    assert_eq!(door.knocks.load(SeqCst), 1);
 }
 
 #[test]

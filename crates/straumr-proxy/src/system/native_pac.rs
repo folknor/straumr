@@ -33,17 +33,6 @@ pub(super) fn discovered(
     }
 }
 
-/// CFNetwork takes no WebSocket URL, so a script sees the HTTP one, as in
-/// Chromium.
-pub(super) fn query(url: String) -> String {
-    for (web_socket, http) in [("ws://", "http://"), ("wss://", "https://")] {
-        if let Some(rest) = url.strip_prefix(web_socket) {
-            return format!("{http}{rest}");
-        }
-    }
-    url
-}
-
 /// How one evaluation ended.
 #[derive(Debug)]
 pub(super) enum Outcome {
@@ -123,19 +112,6 @@ mod tests {
             discovered(true, true, Some(None)),
             Err(Error::NativePac(NativePacFailure::ScriptLocation))
         ));
-    }
-
-    #[test]
-    fn a_script_sees_no_web_socket_url() {
-        for (url, expected) in [
-            ("ws://a.x/chat", "http://a.x/chat"),
-            ("ws://a.x:443/", "http://a.x:443/"),
-            ("wss://[::1]:8443/", "https://[::1]:8443/"),
-            ("https://a.x/", "https://a.x/"),
-            ("http://a.x/ws://", "http://a.x/ws://"),
-        ] {
-            assert_eq!(query(url.into()), expected);
-        }
     }
 
     /// What a script that ran and failed can look like is never unreachable.

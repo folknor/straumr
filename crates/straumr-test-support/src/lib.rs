@@ -1,5 +1,9 @@
-//! Host dependencies and filesystem isolation for workspace tests.
+//! Host dependencies, filesystem isolation and closed ports for workspace
+//! tests.
 #![forbid(unsafe_code)]
+
+mod net;
+pub use net::ClosedPort;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

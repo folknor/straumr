@@ -1,31 +1,41 @@
 //! Transport adapters supply only a read and a flushed write. Both sides
 //! stop on a complete head before asking the transport for another byte.
 
-use std::io;
+use std::{
+    future::poll_fn,
+    io,
+    task::{Context, Poll, ready},
+};
 
 use crate::{AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error};
 
 pub(crate) trait OpeningIo {
-    async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize>;
+    fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>>;
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
 }
 
+/// What is read is parsed before the poll ends, so the buffer is on the stack
+/// and not in the future. A task that opens a connection and then serves it
+/// would keep that room for as long as it runs.
 async fn receive<T>(
     io: &mut impl OpeningIo,
     mut parse: impl FnMut(&[u8]) -> Option<T>,
 ) -> io::Result<T> {
-    let mut chunk = [0; 4096];
-    loop {
-        let n = match io.read(&mut chunk).await {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if let Some(result) = parse(chunk.get(..n).ok_or(io::ErrorKind::InvalidData)?) {
-            return Ok(result);
+    poll_fn(|cx| {
+        let mut chunk = [0; 4096];
+        loop {
+            let n = match ready!(io.poll_read(cx, &mut chunk)) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            if let Some(result) = parse(chunk.get(..n).ok_or(io::ErrorKind::InvalidData)?) {
+                return Poll::Ready(Ok(result));
+            }
         }
-    }
+    })
+    .await
 }
 
 pub(crate) async fn accept(

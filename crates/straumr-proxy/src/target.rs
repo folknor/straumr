@@ -114,29 +114,43 @@ impl Target {
 
     /// What a PAC script may see. Never userinfo, a query or a fragment, and
     /// only the origin of a secure URL.
-    #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
+    #[cfg(any(test, feature = "pac"))]
     pub(crate) fn pac_url(&self) -> String {
-        let (path, default) = match self.scheme {
-            TargetScheme::Web(scheme) => {
-                let transport = scheme.transport();
-                let path = if transport == straumr_http_core::Transport::Plain {
-                    self.path.as_str()
-                } else {
-                    "/"
-                };
-                (path, transport.default_port())
-            }
-            TargetScheme::Other(_) => ("/", 0),
+        let default = match self.scheme {
+            TargetScheme::Web(scheme) => scheme.transport().default_port(),
+            TargetScheme::Other(_) => 0,
         };
-        if self.port == default {
-            format!("{}://{}{path}", self.scheme().as_str(), self.host)
+        self.shown_as(self.scheme.as_str(), default)
+    }
+    /// The same for the engines of the system, which take web pages only: for
+    /// other schemes CFNetwork answers with an empty list, and WinHTTP is
+    /// known to refuse them. As in Chromium a WebSocket is shown as `http` or
+    /// `https`. Every other protocol is `https`, which a proxy has to tunnel
+    /// too.
+    #[cfg(any(test, windows, target_os = "macos"))]
+    pub(crate) fn native_pac_url(&self) -> String {
+        let transport = match self.scheme {
+            TargetScheme::Web(scheme) => scheme.transport(),
+            TargetScheme::Other(_) => straumr_http_core::Transport::Tls,
+        };
+        let scheme = match transport {
+            straumr_http_core::Transport::Plain => "http",
+            straumr_http_core::Transport::Tls => "https",
+        };
+        self.shown_as(scheme, transport.default_port())
+    }
+    #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
+    fn shown_as(&self, scheme: &str, default_port: u16) -> String {
+        let path = match self.scheme {
+            TargetScheme::Web(web) if web.transport() == straumr_http_core::Transport::Plain => {
+                self.path.as_str()
+            }
+            _ => "/",
+        };
+        if self.port == default_port {
+            format!("{scheme}://{}{path}", self.host)
         } else {
-            format!(
-                "{}://{}:{}{path}",
-                self.scheme().as_str(),
-                self.host,
-                self.port
-            )
+            format!("{scheme}://{}:{}{path}", self.host, self.port)
         }
     }
 }
@@ -170,5 +184,22 @@ mod tests {
         );
         assert!(Target::new("imap", "a\r\nb", 143).is_err());
         assert!(Target::new("imap", "a\0b", 143).is_err());
+    }
+    #[test]
+    fn the_engines_of_the_system_see_a_web_page() {
+        for (url, expected) in [
+            ("http://u:p@a.x:81/path?token=1#f", "http://a.x:81/path"),
+            ("http://a.x/ws://", "http://a.x/ws://"),
+            ("https://a.x/secret", "https://a.x/"),
+            ("ws://a.x/chat?token=1", "http://a.x/chat"),
+            ("ws://a.x:443/", "http://a.x:443/"),
+            ("wss://[::1]:8443/secret", "https://[::1]:8443/"),
+            ("wss://a.x:80/", "https://a.x:80/"),
+            ("imap://a.x:143/secret", "https://a.x:143/"),
+            ("imap://a.x:443/", "https://a.x/"),
+            ("ftp://[::1]/secret", "https://[::1]:21/"),
+        ] {
+            assert_eq!(Target::parse(url).unwrap().native_pac_url(), expected);
+        }
     }
 }

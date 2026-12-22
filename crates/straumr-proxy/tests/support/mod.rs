@@ -3,7 +3,10 @@
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
     thread,
     time::Duration,
 };
@@ -61,13 +64,6 @@ pub fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
         }
     });
     addr
-}
-/// An address nothing listens on.
-pub fn dead() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
 }
 pub fn head(io: &mut impl Read) -> Vec<u8> {
     let mut head = Vec::new();
@@ -130,6 +126,18 @@ pub struct Rules {
     /// The exact `Proxy-Authorization` value, or `user\0password` for SOCKS.
     pub login: Option<String>,
     pub tls: Option<Config>,
+    pub door: Arc<Door>,
+}
+
+/// Whether a proxy talks to those who connect. One that listens and hangs up
+/// before it says a word is down for a client that waits for its TLS, and
+/// comes back without giving up its port. For a client without TLS to the
+/// proxy it is up.
+#[derive(Default)]
+pub struct Door {
+    pub shut: AtomicBool,
+    /// Connections so far, counted before anything is said.
+    pub knocks: AtomicUsize,
 }
 
 /// A proxy that speaks HTTP and SOCKS 4, 4a and 5, by the first byte. The log
@@ -138,6 +146,10 @@ pub fn proxy(rules: Rules) -> (SocketAddr, Log) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |s| {
+        rules.door.knocks.fetch_add(1, SeqCst);
+        if rules.door.shut.load(SeqCst) {
+            return;
+        }
         drop(match &rules.tls {
             None => {
                 let mut client = s.try_clone().unwrap();
@@ -196,14 +208,32 @@ fn counted(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
     }
     Ok(String::from_utf8(out).unwrap())
 }
-#[expect(
-    clippy::unwrap_in_result,
-    reason = "Poisoning the shared test transcript indicates a fixture failure"
-)]
+/// What one client sent. It is in the log before the client gets the last
+/// answer, so whoever has that answer can look.
+struct Sent<'a> {
+    bytes: Vec<u8>,
+    log: Option<&'a Log>,
+}
+impl Sent<'_> {
+    fn keep(&mut self) {
+        if let Some(log) = self.log.take() {
+            log.lock().unwrap().push(std::mem::take(&mut self.bytes));
+        }
+    }
+    fn answer(&mut self, io: &mut impl Write, last: &[u8]) -> io::Result<()> {
+        self.keep();
+        io.write_all(last)?;
+        io.flush()
+    }
+}
 fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<TcpStream> {
-    let mut sent = Vec::new();
+    let mut sent = Sent {
+        bytes: Vec::new(),
+        log: Some(log),
+    };
     let result = negotiate(io, rules, &mut sent);
-    log.lock().unwrap().push(sent);
+    // One that went away in the middle counts too.
+    sent.keep();
     result
 }
 #[expect(
@@ -213,8 +243,9 @@ fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<
 fn negotiate(
     io: &mut (impl Read + Write),
     rules: &Rules,
-    log: &mut Vec<u8>,
+    sent: &mut Sent<'_>,
 ) -> io::Result<TcpStream> {
+    let log = &mut sent.bytes;
     let refuse = || Err(io::Error::other("refused"));
     match take(io, log)? {
         [4] => {
@@ -226,10 +257,10 @@ fn negotiate(
                 format!("{a}.{b}.{c}.{d}")
             };
             let Ok(up) = dial(&host, u16::from_be_bytes([p0, p1])) else {
-                io.write_all(&[0, 91, 0, 0, 0, 0, 0, 0])?;
+                sent.answer(io, &[0, 91, 0, 0, 0, 0, 0, 0])?;
                 return refuse();
             };
-            io.write_all(&[0, 90, 1, 2, 3, 4, 5, 6])?;
+            sent.answer(io, &[0, 90, 1, 2, 3, 4, 5, 6])?;
             Ok(up)
         }
         [5] => {
@@ -240,14 +271,14 @@ fn negotiate(
             }
             if let Some(login) = &rules.login {
                 if !offered.contains(&2) {
-                    io.write_all(&[5, 0xff])?;
+                    sent.answer(io, &[5, 0xff])?;
                     return refuse();
                 }
                 io.write_all(&[5, 2])?;
                 take::<1>(io, log)?;
                 let given = format!("{}\0{}", counted(io, log)?, counted(io, log)?);
                 if given != *login {
-                    io.write_all(&[1, 1])?;
+                    sent.answer(io, &[1, 1])?;
                     return refuse();
                 }
                 io.write_all(&[1, 0])?;
@@ -262,10 +293,10 @@ fn negotiate(
             };
             let port = u16::from_be_bytes(take(io, log)?);
             let Ok(up) = dial(&host, port) else {
-                io.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])?;
+                sent.answer(io, &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])?;
                 return refuse();
             };
-            io.write_all(&[5, 0, 0, 3, 4, b'n', b'a', b'm', b'e', 0, 1])?;
+            sent.answer(io, &[5, 0, 0, 3, 4, b'n', b'a', b'm', b'e', 0, 1])?;
             Ok(up)
         }
         _ => {
@@ -274,7 +305,8 @@ fn negotiate(
             if let Some(login) = &rules.login
                 && !text.contains(&format!("\r\nProxy-Authorization: {login}\r\n"))
             {
-                io.write_all(
+                sent.answer(
+                    io,
                     b"HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"x\"\r\n\
                     Content-Length: 2\r\n\r\nno",
                 )?;
@@ -284,11 +316,13 @@ fn negotiate(
             let (host, port) = place.rsplit_once(':').unwrap_or((place, "0"));
             let host = host.trim_matches(['[', ']']);
             let Ok(up) = dial(host, port.parse().unwrap_or(0)) else {
-                io.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?;
+                sent.answer(io, b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?;
                 return refuse();
             };
-            io.write_all(b"HTTP/1.1 200 Connection established\r\nX-Proxy: yes\r\n\r\n")?;
-            io.flush()?;
+            sent.answer(
+                io,
+                b"HTTP/1.1 200 Connection established\r\nX-Proxy: yes\r\n\r\n",
+            )?;
             Ok(up)
         }
     }

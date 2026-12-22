@@ -228,7 +228,7 @@ impl Session {
             waiting.senders.get_or_insert_default().insert(id, tx);
             id
         };
-        let asked = wide(&target.pac_url());
+        let asked = wide(&target.native_pac_url());
         // SAFETY: the resolver is open. WinHTTP copies the URL and options,
         // and both outlive this function's wait in any case.
         let code = unsafe { WinHttpGetProxyForUrlEx(resolver.0, asked.as_ptr(), &options, id) };

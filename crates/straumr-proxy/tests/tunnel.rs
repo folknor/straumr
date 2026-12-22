@@ -15,6 +15,7 @@ use std::{
 use straumr_proxy::{
     Error, Proxy, ProxyConnector, ProxyTlsFault, Resolver, Route, Target, TlsPolicy,
 };
+use straumr_test_support::ClosedPort;
 use support::*;
 
 fn resolver(routes: &[&str]) -> Resolver {
@@ -355,7 +356,11 @@ fn connect_password_verdict_matches_the_blocking_handshake() {
 fn failover() {
     let origin = greeter();
     let (live, _) = proxy(Rules::default());
-    let (live, down) = (format!("http://{live}"), format!("http://{}", dead()));
+    let closed = ClosedPort::new();
+    let (live, down) = (
+        format!("http://{live}"),
+        format!("http://{}", closed.address()),
+    );
     let counted = |reply: &'static [u8]| {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = std::sync::Arc::<_>::clone(&count);
@@ -390,22 +395,33 @@ fn failover() {
 #[test]
 fn a_proxy_that_is_down_goes_last_but_not_behind_direct() {
     let origin = greeter();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    let first = format!("http://{addr}");
-    let (second, seen) = proxy(Rules::default());
-    let c = through(&[&first, &format!("http://{second}"), "direct"]);
-    c.connect_blocking(&at(origin)).unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 1);
-    // Back up, and it has to wait behind the proxy that works.
-    let Ok(listener) = TcpListener::bind(addr) else {
-        return;
+    let (server, policy) = identity(&[]);
+    // With TLS, so that one that hangs up at once is down.
+    let [first, second] = [(); 2].map(|()| {
+        let rules = Rules {
+            tls: Some(server.clone()),
+            ..Rules::default()
+        };
+        let door = Arc::clone(&rules.door);
+        let (addr, log) = proxy(rules);
+        (format!("https://localhost:{}", addr.port()), door, log)
+    });
+    let c = through(&[&first.0, &second.0, "direct"]).with_proxy_tls(policy);
+    // How often each was asked, and how often each opened a tunnel.
+    let connect = |asked: [usize; 2], opened: [usize; 2]| {
+        talk(&mut c.connect_blocking(&at(origin)).unwrap());
+        let both = [&first, &second];
+        assert_eq!(both.map(|(_, door, _)| door.knocks.load(SeqCst)), asked);
+        assert_eq!(both.map(|(.., log)| log.lock().unwrap().len()), opened);
     };
-    listener.set_nonblocking(true).unwrap();
-    c.connect_blocking(&at(origin)).unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 2);
-    assert!(listener.accept().is_err());
+    first.1.shut.store(true, SeqCst);
+    connect([1, 1], [0, 1]);
+    // Back up, and it has to wait behind the proxy that works.
+    first.1.shut.store(false, SeqCst);
+    connect([1, 2], [0, 2]);
+    // And it still comes before no proxy at all.
+    second.1.shut.store(true, SeqCst);
+    connect([2, 3], [1, 2]);
 }
 #[test]
 fn socks_tries_the_other_addresses() {
@@ -647,8 +663,9 @@ fn a_timeout_can_be_off_or_huge() {
         drop(s.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello\n"));
         drop(s.read(&mut [0]));
     });
+    let closed = ClosedPort::new();
     for timeout in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
-        let routes = [format!("http://{}", dead()), format!("http://{slow}")];
+        let routes = [closed.address(), slow].map(|a| format!("http://{a}"));
         let c = through(&[&routes[0], &routes[1]]).with_timeout(timeout);
         let hello = |s: &mut dyn Read| {
             let mut hello = [0; 6];

@@ -352,7 +352,7 @@ pub(crate) fn evaluate(
 }
 
 fn execute(script: String, target: &Target, budget: &straumr_http::Cutoff) -> Result<Outcome> {
-    let asked = native_pac::query(target.pac_url());
+    let asked = target.native_pac_url();
     let budget = budget.clone();
     // A thread of its own has no other run loop sources.
     thread::spawn(move || {
@@ -424,25 +424,46 @@ mod tests {
         }
     }
 
-    /// A target need not be a web page.
+    /// Expects the one proxy that the scripts here name.
+    #[track_caller]
+    fn names_the_proxy((said, answer): (String, Result<Pac>)) {
+        let proxy = Route::Proxy(Proxy::parse("http://pac.example:3128").unwrap());
+        assert!(
+            matches!(&answer, Ok(Pac::Routes(routes)) if *routes == [proxy]),
+            "{said}"
+        );
+    }
+
+    /// A target need not be a web page. The script sees one all the same.
     #[test]
     fn a_script_is_asked_about_other_schemes() {
         let server = serving(
             "200 OK",
-            "function FindProxyForURL(url, host) { return 'PROXY pac.example:3128'; }",
+            "function FindProxyForURL(url, host) {
+                return url == 'https://a.example:143/' && host == 'a.example'
+                    ? 'PROXY pac.example:3128' : 'PROXY other.example:1'; }",
         );
-        let (said, answer) = ask(&location(&server), "imap://a.example:143/", LONG);
-        assert!(matches!(answer, Ok(Pac::Routes(_))), "{said}");
+        names_the_proxy(ask(&location(&server), "imap://a.example:143/", LONG));
+    }
+
+    /// CFNetwork goes on after a script has thrown, and the function is there:
+    /// a declaration counts before the first statement runs. Nothing says
+    /// here that the script threw.
+    #[test]
+    fn a_function_declared_by_a_script_that_throws_is_asked() {
+        let server = serving(
+            "200 OK",
+            "throw 1; function FindProxyForURL(url, host) {
+                return host == 'a.example' ? 'PROXY pac.example:3128' : 'DIRECT'; }",
+        );
+        names_the_proxy(ask(&location(&server), "http://a.example/", LONG));
     }
 
     #[test]
     fn no_way_to_a_script_is_unreachable() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = straumr_test_support::ClosedPort::new();
         for script in [
-            format!("http://{closed}/proxy.pac"),
+            format!("http://{}/proxy.pac", closed.address()),
             "http://name.invalid/proxy.pac".into(),
         ] {
             let (said, answer) = ask(&script, "http://a.example/", LONG);
@@ -450,27 +471,44 @@ mod tests {
         }
     }
 
+    /// Told by CFNetwork, and not by a wait that ended or never began. One
+    /// test for each document, so that each one's result is seen.
+    #[track_caller]
+    fn is_an_error(status: &'static str, body: &'static str) {
+        let server = serving(status, body);
+        let (said, answer) = ask(&location(&server), "http://a.example/", LONG);
+        let told = matches!(
+            answer,
+            Err(Error::NativePac(NativePacFailure::CfNetwork { .. }) | Error::Script(_))
+        );
+        assert!(told, "{said}");
+    }
+
     #[test]
-    fn what_a_server_gives_that_is_no_working_script_is_an_error() {
-        const THROWS: &str = "function FindProxyForURL(url, host) { throw 1; }";
-        for (status, body) in [
-            ("200 OK", THROWS),
-            (
-                "200 OK",
-                "throw 1; function FindProxyForURL(u, h) { return 'DIRECT'; }",
-            ),
-            ("200 OK", "<html>no script</html>"),
-            ("404 Not Found", "gone"),
-        ] {
-            let server = serving(status, body);
-            let (said, answer) = ask(&location(&server), "http://a.example/", LONG);
-            // Told by CFNetwork, and not by a wait that ended or never began.
-            let told = matches!(
-                answer,
-                Err(Error::NativePac(NativePacFailure::CfNetwork { .. }) | Error::Script(_))
-            );
-            assert!(told, "{status} {body}: {said}");
-        }
+    fn a_function_that_throws_is_an_error() {
+        is_an_error("200 OK", "function FindProxyForURL(url, host) { throw 1; }");
+    }
+
+    #[test]
+    fn a_script_that_never_gets_to_its_function_is_an_error() {
+        is_an_error(
+            "200 OK",
+            "throw 1; var FindProxyForURL = function (url, host) { return 'DIRECT'; };",
+        );
+    }
+
+    #[test]
+    fn a_page_is_an_error() {
+        is_an_error("200 OK", "<html>no script</html>");
+    }
+
+    /// Whatever comes with it: the script would work.
+    #[test]
+    fn a_status_that_refuses_is_an_error() {
+        is_an_error(
+            "404 Not Found",
+            "function FindProxyForURL(url, host) { return 'PROXY pac.example:3128'; }",
+        );
     }
 
     #[test]

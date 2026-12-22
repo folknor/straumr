@@ -34,6 +34,17 @@ declared body is not empty, for the server and the HTTP/2 side alike. To settle:
 whether one declared as chunked is refused as well, which nobody can judge before
 it ends. From reading, not run.
 
+## HTTP
+
+## STR-520 - Two HTTP tests wait for a timeout on macOS where they mean a refusal
+
+`a_dead_address_gives_way` in `straumr-http/src/socket.rs` and `driver_policy` in
+`tests/driver.rs` hold a socket that is bound and does not listen, for an address
+that refuses. macOS drops what comes for such a socket, so the connection times
+out: the first took 8 seconds in a macOS run, where Linux takes none. Both pass,
+since they take any failure to connect, but what they show there is silence.
+Move: `ClosedPort` of `straumr-test-support`, which refuses on every system.
+
 ## TLS
 
 ## STR-500 - The ResponderID of an OCSP response is neither checked nor always right
@@ -110,18 +121,6 @@ on to the next source, while one that is silent is an error (`judge` in
 server with both kinds of address can so be passed over. With the default three
 seconds the deadline is first, and that is an error already. Move: silence
 outweighs a refusal in `weight`, or is a kind of its own. From reading, not run.
-
-## STR-470 - Two proxy tests count on getting a freed port back
-
-`a_proxy_that_is_down_goes_last_but_not_behind_direct` in
-`straumr-proxy/tests/tunnel.rs` binds a port, frees it to have a proxy that is
-down, and binds it again to bring the proxy back. If something else took the port
-in between, it returns, and passes without its second half.
-`forward_health_tracks_establishing_the_proxy_connection` in `tests/http.rs` has
-the same pattern. Test binaries run side by side in the local gate and in the
-Windows and macOS workflows, so another test can take the port. Move: a proxy
-that is down by other means, or a new attempt with another port, never a silent
-pass. From reading, not run.
 
 ## SFTP
 

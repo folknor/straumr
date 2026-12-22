@@ -92,6 +92,17 @@ async fn serve(
     let _ = served.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Holds the room of its largest state to the end, also that of the opening.
+async fn open_and_serve(
+    stream: DuplexStream,
+    updates: broadcast::Receiver<PreparedMessage>,
+    served: Arc<AtomicUsize>,
+) {
+    if let Ok(ws) = straumr_ws::tokio::accept(stream).await {
+        serve(ws, updates, served).await;
+    }
+}
+
 #[tokio::test]
 async fn test_ten_thousand_idle_connections() {
     let (send, _) = broadcast::channel::<PreparedMessage>(4);
@@ -122,7 +133,16 @@ async fn test_ten_thousand_idle_connections() {
     settle().await;
     let idle = (heap() - before) / CONNECTIONS;
     println!("heap per idle connection: {idle} bytes, task included ({size} before tokio's part)");
-    assert!(idle <= 2048, "{idle} bytes per idle connection");
+    let (a, _b) = duplex(64);
+    let whole = size_of_val(&open_and_serve(a, send.subscribe(), Arc::clone(&done)));
+    println!("a task that opens and serves: {whole} bytes before tokio's part");
+    // Room for a buffer to read the head into would be 4096 bytes more.
+    assert!(whole <= 4096, "{whole}");
+    // An `async fn` holds two of these for each socket it is given.
+    assert!(size_of::<WebSocket<DuplexStream>>() <= 2 * size_of::<usize>());
+    // More than Linux needs: tokio rounds a task up to 128 bytes, and a `Mutex`
+    // on macOS allocates its lock.
+    assert!(idle <= 1536, "{idle} bytes per idle connection");
 
     // Idle means idle: nothing is polled, nothing allocated.
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);

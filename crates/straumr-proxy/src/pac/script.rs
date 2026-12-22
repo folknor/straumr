@@ -1558,7 +1558,7 @@ mod tests {
             84, 168, 86, 40, 74, 45, 41, 45, 202, 83, 80, 119, 241, 12, 114, 117, 14, 81, 183, 86,
             168, 5, 0, 115, 161, 240, 85, 51, 0, 0, 0,
         ];
-        let dead = crate::testing::Server::new(drop).address();
+        let dead = straumr_test_support::ClosedPort::new();
         let ok = |body: &str| plain("200 OK", "", body);
         let to = |place: &str| plain("302 Found", &format!("Location: {place}\r\n"), "");
         let gzipped = [
@@ -1648,7 +1648,7 @@ mod tests {
             ("to-closes", to("/closes"), REDIRECT, REDIRECT),
             (
                 "to-dead",
-                to(&format!("http://{dead}/")),
+                to(&format!("http://{}/", dead.address())),
                 REDIRECT,
                 REDIRECT,
             ),

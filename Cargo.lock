@@ -1628,6 +1628,9 @@ dependencies = [
 [[package]]
 name = "straumr-test-support"
 version = "0.1.0"
+dependencies = [
+ "socket2",
+]
 
 [[package]]
 name = "straumr-time"
@@ -1667,6 +1670,7 @@ dependencies = [
  "straumr-http",
  "straumr-http-core",
  "straumr-proxy",
+ "straumr-test-support",
  "straumr-time",
  "straumr-tls",
  "sync_wrapper",

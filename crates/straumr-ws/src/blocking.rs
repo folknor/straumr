@@ -81,6 +81,7 @@
 use std::{
     fmt, io,
     io::{Read, Write},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -100,8 +101,8 @@ pub use crate::dial::blocking::{Stream, dial};
 struct Blocking<'a, S>(&'a mut S);
 
 impl<S: Read + Write> OpeningIo for Blocking<'_, S> {
-    async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
-        self.0.read(chunk)
+    fn poll_read(&mut self, _: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.0.read(chunk))
     }
 
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -113,10 +114,7 @@ impl<S: Read + Write> OpeningIo for Blocking<'_, S> {
 // Blocking's two operations always complete on the first poll. No
 // executor or runtime is needed for this instantiation of the driver.
 fn complete<T>(work: impl Future<Output = T>) -> T {
-    use std::{
-        pin::pin,
-        task::{Context, Poll, Waker},
-    };
+    use std::{pin::pin, task::Waker};
     match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => result,
         Poll::Pending => unreachable!("blocking I/O never yields"),

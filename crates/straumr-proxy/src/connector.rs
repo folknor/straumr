@@ -1368,14 +1368,14 @@ mod tests {
                 }
             }
         }
-        // Before the proxy's port is chosen, which has to stay closed here.
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         // `localhost` is 127.0.0.1 and then ::1, without a lookup.
-        let second = loop {
-            let second = TcpListener::bind("[::1]:0").expect("an IPv6 loopback address");
-            let port = second.local_addr().unwrap().port();
-            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                break second;
+        let (_first, second) = loop {
+            let first = straumr_test_support::ClosedPort::new();
+            match TcpListener::bind(("::1", first.address().port())) {
+                Ok(second) => break (first, second),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("no IPv6 loopback address: {e}"),
             }
         };
         let (tx, seen) = std::sync::mpsc::channel();

@@ -323,8 +323,8 @@ struct Opening {
 struct DialIo(Box<dyn Duplex>);
 
 impl OpeningIo for DialIo {
-    async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
-        poll_fn(|cx| Pin::new(&mut self.0).poll_read(cx, chunk)).await
+    fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_read(cx, chunk)
     }
 
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {

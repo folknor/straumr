@@ -17,6 +17,7 @@ use std::{
 
 use straumr_http::{Clock, Connect, Protocol, Sleep, Target, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
+use straumr_test_support::ClosedPort;
 use straumr_tls::{
     TlsStream,
     ec::{BoxedEcdsaPrivateKey, CurveId},
@@ -267,8 +268,8 @@ fn test_ws_and_wss_through_a_connect_proxy() {
         }
     }
     // A proxy that will not.
-    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
-    let url = format!("ws://{}/", gone.unwrap());
+    let gone = ClosedPort::new();
+    let url = format!("ws://{}/", gone.address());
     fails(&url, &request(), &dialer, |e| {
         let refused = straumr_http::ErrorKind::ProxyRefused(straumr_http::StatusCode::BAD_GATEWAY);
         assert!(
@@ -365,8 +366,8 @@ fn test_bad_switch_and_broken_streams() {
             assert!(matches!(e, DialError::Io(_)), "{e:?}");
         },
     );
-    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
-    let url = format!("ws://{}/", gone.unwrap());
+    let gone = ClosedPort::new();
+    let url = format!("ws://{}/", gone.address());
     fails(&url, &request(), &Dialer::new(), |e| {
         assert!(
             matches!(e, DialError::Connect(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tcp)),

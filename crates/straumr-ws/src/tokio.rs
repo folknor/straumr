@@ -653,13 +653,10 @@ impl Item<'_> {
 struct TokioIo<'a, S>(&'a mut S);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
-    async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
-        poll_fn(|cx| {
-            let mut buf = ReadBuf::new(chunk);
-            ready!(Pin::new(&mut *self.0).poll_read(cx, &mut buf))?;
-            Poll::Ready(Ok(buf.filled().len()))
-        })
-        .await
+    fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut buf = ReadBuf::new(chunk);
+        ready!(Pin::new(&mut *self.0).poll_read(cx, &mut buf))?;
+        Poll::Ready(Ok(buf.filled().len()))
     }
 
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -888,7 +885,9 @@ fn too_late() -> Error {
 ///
 /// See the [module](self).
 pub struct WebSocket<S> {
-    core: Core<S>,
+    /// Boxed, since an `async fn` that is given a socket has room for it twice,
+    /// as argument and as local, and so has each one that wraps it.
+    core: Box<Core<S>>,
     wakers: Arc<Wakers>,
 }
 
@@ -999,14 +998,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            core: Core {
+            // budget: fixed: the connection, inline in its box
+            core: Box::new(Core {
                 stream,
                 driver: Driver::new(connection, leftover),
                 start: clock.now(),
                 clock,
                 timer: None,
                 wanted: [None; 2],
-            },
+            }),
             wakers: Arc::default(),
         }
     }
@@ -1040,7 +1040,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     pub fn split(self) -> (RecvHalf<S>, SendHalf<S>) {
         // budget: fixed: one allocation
         let shared = Arc::new(Shared {
-            core: Mutex::new(self.core),
+            core: Mutex::new(*self.core),
             wakers: self.wakers,
         });
         (RecvHalf(Arc::clone(&shared)), SendHalf(shared))
@@ -1101,7 +1101,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         cx: &mut Context<'_>,
         run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<R>,
     ) -> Poll<R> {
-        let core = &mut self.core;
+        let core = &mut *self.core;
         drive(&self.wakers, side, cx, move || core, run)
     }
 }
