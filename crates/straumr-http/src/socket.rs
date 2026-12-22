@@ -1,5 +1,5 @@
 //! Dialling, and the one socket type over both reactors.
-use crate::{Clock, Deadline, clock::Alarm};
+use crate::Cutoff;
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
 mod connect;
 mod tuning;
@@ -14,6 +14,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use straumr_time::Alarm;
 
 /// Which reactor sockets belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,7 +130,7 @@ impl DnsPool {
                 crate::offload::run(move || {
                     use std::net::ToSocketAddrs;
                     let _permit = permit;
-                    waits.on(Wait::Network);
+                    waits.on(Wait::Resolver);
                     Ok((host.as_str(), port)
                         .to_socket_addrs()
                         .map(Iterator::collect))
@@ -162,26 +163,24 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 /// The first address to accept wins. Another attempt joins whenever one fails
 /// or 250 ms pass, as in RFC 8305. If none does, a [`DialError::Local`] among
-/// the failures is the result, then a [`DialError::Unreachable`].
+/// the failures is the result, then a [`DialError::Expired`], then a
+/// [`DialError::Unreachable`].
 ///
-/// `waits` hears `Network` as the dial starts, and `Local` for good at the
+/// Past `cutoff` no further address is tried. It does not end the tries under
+/// way: the caller waits for it.
+///
+/// `waits` hears `Peer` at the first address, and `Local` for good at the
 /// first local failure: from then on a deadline cuts short a dial that this
 /// side had already spoiled.
 pub async fn dial(
     list: Vec<SocketAddr>,
     reactor: Driver,
     keepalive: Option<Duration>,
+    cutoff: &Cutoff,
     waits: &Waits,
 ) -> Result<Socket, DialError> {
-    dial_with_delay(
-        list,
-        reactor,
-        keepalive,
-        DEFAULT_ATTEMPT_DELAY,
-        &crate::SystemClock,
-        waits,
-    )
-    .await
+    let delay = DEFAULT_ATTEMPT_DELAY;
+    dial_with_delay(list, reactor, keepalive, delay, cutoff, waits).await
 }
 
 pub(crate) async fn dial_with_delay(
@@ -189,32 +188,38 @@ pub(crate) async fn dial_with_delay(
     reactor: Driver,
     keepalive: Option<Duration>,
     delay: Duration,
-    clock: &dyn Clock,
+    cutoff: &Cutoff,
     waits: &Waits,
 ) -> Result<Socket, DialError> {
     let connect =
         |addr| -> Attempt<Socket> { Box::pin(connect::connect(addr, reactor, keepalive)) };
-    race(list, reactor, delay, clock, waits, connect).await
+    race(list, delay, cutoff, waits, connect).await
 }
 
 type Attempt<T> = Pin<Box<dyn Future<Output = Result<T, DialError>> + Send>>;
 
 async fn race<T>(
     list: Vec<SocketAddr>,
-    reactor: Driver,
     delay: Duration,
-    clock: &dyn Clock,
+    cutoff: &Cutoff,
     waits: &Waits,
     connect: impl Fn(SocketAddr) -> Attempt<T>,
 ) -> Result<T, DialError> {
-    waits.on(Wait::Network);
     let mut waiting = interleave(list).into_iter();
     let mut running: Vec<Attempt<T>> = Vec::new();
-    let mut stagger = Deadline::NEVER;
-    let mut alarm = Alarm::default();
+    let mut stagger: Option<Alarm> = None;
     let mut next = true;
     let mut started = false;
     let mut failed: Option<DialError> = None;
+    let worse = |failed: &mut Option<DialError>, e| {
+        if matches!(e, DialError::Local(_)) {
+            waits.on(Wait::Local);
+        }
+        *failed = Some(match failed.take() {
+            Some(first) => first.or(e),
+            None => e,
+        });
+    };
     std::future::poll_fn(|cx| {
         loop {
             let mut i = 0;
@@ -222,42 +227,44 @@ async fn race<T>(
                 match running[i].poll(cx) {
                     Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
                     Poll::Ready(Err(e)) => {
-                        if matches!(e, DialError::Local(_)) {
-                            waits.on(Wait::Local);
-                        }
-                        failed = Some(match failed.take() {
-                            Some(first) => first.or(e),
-                            None => e,
-                        });
+                        worse(&mut failed, e);
                         next = true;
                         drop(running.swap_remove(i));
                     }
                     Poll::Pending => i += 1,
                 }
             }
-            if !next
-                && alarm
-                    .poll(
-                        cx,
-                        stagger,
-                        || clock.now_on(reactor),
-                        |at| clock.sleep_on(at, reactor),
-                    )
-                    .is_pending()
-            {
+            if !next && stagger.as_mut().is_none_or(|s| s.poll(cx).is_pending()) {
                 return Poll::Pending;
             }
             next = false;
-            stagger = Deadline::NEVER;
-            alarm = Alarm::default();
+            stagger = None;
+            if waiting.len() > 0 && cutoff.expired() {
+                waiting = Vec::new().into_iter();
+                worse(&mut failed, DialError::Expired);
+            }
             if let Some(addr) = waiting.next() {
+                // The first poll is what dials, so nothing comes in between,
+                // the caller's own code least of all.
+                let mut attempt = connect(addr);
+                let dialled = attempt.poll(cx);
                 if std::mem::replace(&mut started, true) {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpAlternateAddress);
+                } else {
+                    waits.on(Wait::Peer);
                 }
-                running.push(connect(addr));
+                match dialled {
+                    Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
+                    Poll::Ready(Err(e)) => {
+                        worse(&mut failed, e);
+                        next = true;
+                    }
+                    Poll::Pending => running.push(attempt),
+                }
                 // Nothing to start after the last one, so nothing to wake for.
-                if waiting.len() > 0 {
-                    stagger = Deadline::after(clock.now_on(reactor), delay);
+                if !next && waiting.len() > 0 {
+                    let clock = std::sync::Arc::clone(cutoff.clock());
+                    stagger = Some(Cutoff::after(clock, delay).alarm());
                 }
             } else if running.is_empty() {
                 return Poll::Ready(Err(failed
@@ -272,7 +279,13 @@ async fn race<T>(
 #[cfg(all(test, feature = "blocking"))]
 mod tests {
     use super::*;
-    use std::{net::TcpListener, time::Instant};
+    use crate::Clock;
+    use std::{net::TcpListener, sync::Arc, time::Instant};
+
+    fn long() -> Cutoff {
+        Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(60))
+    }
+
     #[test]
     fn a_dead_address_gives_way() {
         let live = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -284,14 +297,14 @@ mod tests {
         futures_lite::future::block_on(async {
             let start = Instant::now();
             let waits = Waits::default();
-            let s = dial(vec![dead, live], Driver::Blocking, None, &waits)
+            let s = dial(vec![dead, live], Driver::Blocking, None, &long(), &waits)
                 .await
                 .unwrap();
             assert_eq!(s.into_std().unwrap().peer_addr().unwrap(), live);
             assert!(start.elapsed() < Duration::from_secs(5));
             for list in [vec![dead], vec![]] {
                 assert!(matches!(
-                    dial(list, Driver::Blocking, None, &waits).await,
+                    dial(list, Driver::Blocking, None, &long(), &waits).await,
                     Err(DialError::Unreachable(_))
                 ));
             }
@@ -312,7 +325,7 @@ mod tests {
     #[test]
     fn a_local_failure_outlives_the_race_it_happened_in() {
         use futures_lite::future::{block_on, pending, poll_once, ready};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
         #[derive(Clone, Copy)]
         enum Do {
             Local,
@@ -339,14 +352,8 @@ mod tests {
                     Win => Box::pin(ready(Ok(()))),
                 }
             };
-            let result = block_on(poll_once(race(
-                list,
-                Driver::Blocking,
-                Duration::from_secs(60),
-                &crate::SystemClock,
-                &waits,
-                connect,
-            )));
+            let delay = Duration::from_secs(60);
+            let result = block_on(poll_once(race(list, delay, &long(), &waits, connect)));
             let last = *heard.lock().unwrap().last().unwrap();
             (result, last)
         };
@@ -359,16 +366,79 @@ mod tests {
         for steps in [&[NoRoute, Refuse][..], &[Refuse, NoRoute]] {
             assert!(matches!(
                 run(steps),
-                (Some(Err(DialError::Unreachable(_))), Wait::Network)
+                (Some(Err(DialError::Unreachable(_))), Wait::Peer)
             ));
         }
         assert!(matches!(
             run(&[NoRoute, NoRoute]),
-            (Some(Err(DialError::NoRoute(_))), Wait::Network)
+            (Some(Err(DialError::NoRoute(_))), Wait::Peer)
         ));
         assert!(matches!(run(&[Local, Stall]), (None, Wait::Local)));
-        assert!(matches!(run(&[Refuse, Stall]), (None, Wait::Network)));
+        assert!(matches!(run(&[Refuse, Stall]), (None, Wait::Peer)));
         assert!(matches!(run(&[Local, Win]), (Some(Ok(())), _)));
+    }
+
+    /// The clock runs out by itself: each reading takes a second.
+    #[test]
+    fn no_address_is_tried_without_time_for_it() {
+        use futures_lite::future::{block_on, pending, poll_once};
+        use std::sync::Mutex;
+        struct Ticking(Mutex<Instant>);
+        impl Clock for Ticking {
+            fn now(&self) -> Instant {
+                let mut now = self.0.lock().unwrap();
+                *now += Duration::from_secs(1);
+                *now
+            }
+            fn sleep_until(&self, _: Instant) -> crate::Sleep {
+                Box::pin(pending())
+            }
+        }
+        type Fail = fn() -> DialError;
+        let local: Fail = || DialError::Local(io::Error::other("no socket"));
+        let refused: Fail = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
+        // The time there is, how the first try fails, how many begin, and
+        // what is reported.
+        for (seconds, fail, tried, expected) in [
+            (1, refused, 0, "expired"),
+            (2, refused, 1, "expired"),
+            (2, local, 1, "local"),
+            (60, refused, 2, "refused"),
+        ] {
+            let started = Arc::new(Mutex::new(0));
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&heard);
+            let clock = Arc::new(Ticking(Mutex::new(Instant::now())));
+            // What the caller does with the news takes time too.
+            let slow = Arc::clone(&clock);
+            let waits = Waits::new(move |w| {
+                let _ = slow.now();
+                log.lock().unwrap().push(w);
+            });
+            let cutoff = Cutoff::after(Arc::<Ticking>::clone(&clock), Duration::from_secs(seconds));
+            let end = cutoff.end();
+            let list = vec![([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 2).into()];
+            // Nothing is tried until it is polled.
+            let connect = |_| -> Attempt<()> {
+                let (started, clock) = (Arc::clone(&started), Arc::clone(&clock));
+                Box::pin(async move {
+                    *started.lock().unwrap() += 1;
+                    assert!(!end.passed(*clock.0.lock().unwrap()));
+                    Err(fail())
+                })
+            };
+            let delay = Duration::from_secs(60);
+            let result = block_on(poll_once(race(list, delay, &cutoff, &waits, connect)));
+            let got = match result.expect("nothing to wait for").unwrap_err() {
+                DialError::Expired => "expired",
+                DialError::Local(_) => "local",
+                DialError::Unreachable(_) => "refused",
+                DialError::NoRoute(_) => "no route",
+            };
+            assert_eq!((got, *started.lock().unwrap()), (expected, tried));
+            // Without a try there was no wait for a peer.
+            assert_eq!(heard.lock().unwrap().contains(&Wait::Peer), tried > 0);
+        }
     }
 
     /// Attempts that only ever wait, on a clock whose sleeps are ready at once
@@ -398,7 +468,8 @@ mod tests {
             (3, Duration::MAX, vec![]),
             (2, MAX_WAIT + hour, vec![MAX_WAIT, hour]),
         ] {
-            let clock = Leaping(Mutex::new((Instant::now(), Vec::new())));
+            let clock = Arc::new(Leaping(Mutex::new((Instant::now(), Vec::new()))));
+            let cutoff = Cutoff::after(Arc::<Leaping>::clone(&clock), Duration::MAX);
             let started = Mutex::new(0);
             let list = (0..addresses)
                 .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
@@ -408,7 +479,7 @@ mod tests {
                 Box::pin(pending())
             };
             let waits = Waits::default();
-            let mut dial = Box::pin(race(list, Driver::Blocking, delay, &clock, &waits, connect));
+            let mut dial = Box::pin(race(list, delay, &cutoff, &waits, connect));
             // More polls than there are steps to take.
             block_on(async {
                 for _ in 0..8 {

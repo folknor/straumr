@@ -7,5 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# `TokioClock`, the time of a Tokio runtime.
+tokio = ["dep:tokio"]
+
+[dependencies]
+tokio = { workspace = true, optional = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+futures-lite.workspace = true
+tokio = { workspace = true, features = ["rt", "test-util", "time"] }
+
 [lints]
 workspace = true

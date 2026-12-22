@@ -22,14 +22,4 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ---
 
-## Time
-
-## CON-150 - The HTTP client has its own `NonZeroDuration`
-
-`straumr-time` has the type, and `straumr-server` re-exports it. The definition
-in `straumr-http/src/client.rs` is the same. Remove it there and re-export
-`straumr_time::NonZeroDuration`, as `lib.rs` does with `Deadline`.
-
----
-
 ## SFTP

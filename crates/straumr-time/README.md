@@ -10,5 +10,13 @@ What a timeout means in the straumr crates that use it:
   continued after it timed out gets the longest timeout it takes instead.
 
 `Deadline` holds the first two rules and `Deadline::wake` the third.
-`NonZeroDuration` is for an interval that would spin if it were zero. The crate
-has no clock, no timer and no dependencies.
+`NonZeroDuration` is for an interval that would spin if it were zero.
+
+A deadline means something only on the clock it was made with. `Cutoff` is a
+deadline with its `Clock`, and what crosses from one crate or task to another
+is a `Cutoff`. A bare `Deadline` is for a state machine that is given the time,
+always from the same clock, and between parts that are known to share one.
+
+`Clock` is implemented by the drivers, and by applications that want a time of
+their own. The one clock here is `TokioClock`, with the feature `tokio`.
+Without it the crate has no dependencies.

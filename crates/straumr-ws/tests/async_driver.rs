@@ -20,6 +20,7 @@ use std::{
 
 use common::{client_frame, close_payload, raw, server_frame};
 use futures_util::{SinkExt, StreamExt, stream};
+use straumr_time::{Clock, Sleep};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message,
@@ -551,12 +552,12 @@ impl Wake for Count {
 struct ManualClock(Arc<Mutex<Time>>);
 
 struct Time {
-    now: Instant,
-    alarm: Option<(Instant, Waker)>,
+    now: std::time::Instant,
+    alarm: Option<(std::time::Instant, Waker)>,
 }
 
 impl ManualClock {
-    fn advance_to(&self, now: Instant) {
+    fn advance_to(&self, now: std::time::Instant) {
         let mut time = self.0.lock().unwrap();
         assert!(now >= time.now);
         time.now = now;
@@ -567,12 +568,12 @@ impl ManualClock {
     }
 }
 
-impl ws::Clock for ManualClock {
-    fn now(&self) -> Instant {
+impl Clock for ManualClock {
+    fn now(&self) -> std::time::Instant {
         self.0.lock().unwrap().now
     }
 
-    fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    fn sleep_until(&self, at: std::time::Instant) -> Sleep {
         let clock = self.clone();
         Box::pin(poll_fn(move |cx| {
             let mut time = clock.0.lock().unwrap();
@@ -590,7 +591,7 @@ impl ws::Clock for ManualClock {
 /// Ping timer, then both halves wait for one rounded close deadline.
 #[test]
 fn test_async_split_uses_one_injected_clock() {
-    let origin = Instant::now() + Duration::from_secs(3600);
+    let origin = std::time::Instant::now() + Duration::from_secs(3600);
     let clock = ManualClock(Arc::new(Mutex::new(Time {
         now: origin,
         alarm: None,
@@ -600,7 +601,8 @@ fn test_async_split_uses_one_injected_clock() {
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_ping_interval(Duration::from_secs(2)));
     let (mut recv, mut send) =
-        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.clone()).split();
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
+            .split();
     let reads = Arc::new(Count(AtomicUsize::new(0)));
     let writes = Arc::new(Count(AtomicUsize::new(0)));
     let reader = Waker::from(Arc::clone(&reads));
@@ -640,7 +642,7 @@ fn test_async_split_uses_one_injected_clock() {
 #[test]
 fn test_async_distant_deadline_is_waited_for_in_steps() {
     const DAY: Duration = straumr_time::MAX_WAIT;
-    let origin = Instant::now();
+    let origin = std::time::Instant::now();
     let clock = ManualClock(Arc::new(Mutex::new(Time {
         now: origin,
         alarm: None,
@@ -654,7 +656,8 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
             .with_close_timeout(DAY * 3),
     );
     let (mut recv, mut send) =
-        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.clone()).split();
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
+            .split();
     let count = Arc::new(Count(AtomicUsize::new(0)));
     let wake = Waker::from(Arc::clone(&count));
     let mut cx = Context::from_waker(&wake);
@@ -704,12 +707,12 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
 fn test_async_dropped_half_or_call_takes_its_timer_along() {
     /// Sleeps are ready at once and move the time.
     #[derive(Clone)]
-    struct Leaping(Arc<Mutex<(Instant, usize)>>);
-    impl ws::Clock for Leaping {
-        fn now(&self) -> Instant {
+    struct Leaping(Arc<Mutex<(std::time::Instant, usize)>>);
+    impl Clock for Leaping {
+        fn now(&self) -> std::time::Instant {
             self.0.lock().unwrap().0
         }
-        fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        fn sleep_until(&self, at: std::time::Instant) -> Sleep {
             let mut state = self.0.lock().unwrap();
             state.0 = at;
             state.1 += 1;
@@ -717,14 +720,15 @@ fn test_async_dropped_half_or_call_takes_its_timer_along() {
         }
     }
     for keep_half in [false, true] {
-        let clock = Leaping(Arc::new(Mutex::new((Instant::now(), 0))));
+        let clock = Leaping(Arc::new(Mutex::new((std::time::Instant::now(), 0))));
         let armed = || clock.0.lock().unwrap().1;
         let stream = Eager::default();
         stream.set(|s| s.stuck_write = true);
         let huge = Duration::MAX - Duration::from_nanos(1);
         let conn = Connection::server().with_keepalive(Keepalive::new().with_ping_interval(huge));
         let (mut recv, mut send) =
-            WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.clone()).split();
+            WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
+                .split();
         let count = Arc::new(Count(AtomicUsize::new(0)));
         let wake = Waker::from(Arc::clone(&count));
         let mut cx = Context::from_waker(&wake);
@@ -749,15 +753,15 @@ fn test_async_dropped_half_or_call_takes_its_timer_along() {
 fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
     /// The idle timeout passes while its sleep is made. A later one pends.
     struct Passing {
-        now: Mutex<Instant>,
-        idle: Instant,
+        now: Mutex<std::time::Instant>,
+        idle: std::time::Instant,
         armed: Arc<()>,
     }
-    impl ws::Clock for Passing {
-        fn now(&self) -> Instant {
+    impl Clock for Passing {
+        fn now(&self) -> std::time::Instant {
             *self.now.lock().unwrap()
         }
-        fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        fn sleep_until(&self, at: std::time::Instant) -> Sleep {
             if at <= self.idle {
                 *self.now.lock().unwrap() = at;
                 return Box::pin(std::future::ready(()));
@@ -770,7 +774,7 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
         }
     }
     for interrupts in 0..100 {
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let idle = Duration::from_secs(2);
         let armed = Arc::new(());
         let clock = Passing {
@@ -785,7 +789,7 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
         });
         let conn = Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(idle));
         let (mut recv, mut send) =
-            WebSocket::from_upgraded_with_clock(stream, &[], conn, clock).split();
+            WebSocket::from_upgraded_with_clock(stream, &[], conn, Arc::new(clock)).split();
         let woken = Arc::new(Count(AtomicUsize::new(0)));
         let sender = Waker::from(Arc::clone(&woken));
         let mut close = pin!(send.close(CloseCode::NORMAL, ""));
@@ -797,6 +801,34 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
             Arc::strong_count(&armed) == 3 || woken.0.load(Ordering::SeqCst) > 0,
             "{interrupts}"
         );
+    }
+}
+
+/// Each half on a runtime of its own, whose clocks are far apart: the shared
+/// state knows only the one the connection was made with.
+#[test]
+fn test_async_halves_on_two_runtimes_have_one_time() {
+    let runtime = |paused| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(paused)
+            .build()
+            .unwrap()
+    };
+    let (one, two) = (runtime(false), runtime(true));
+    two.block_on(tokio::time::advance(Duration::from_secs(3600)));
+    let stream = Eager::default();
+    stream.set(|s| s.stuck_write = true);
+    let idle = Duration::from_secs(60);
+    let conn = Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(idle));
+    let (mut recv, mut send) =
+        one.block_on(async { WebSocket::from_upgraded(stream, &[], conn).split() });
+    let mut receive = pin!(recv.recv());
+    let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+    // Whose hour ahead would be past the close timeout of the first poll.
+    for runtime in [&one, &two] {
+        assert!(runtime.block_on(once(close.as_mut())).is_pending());
+        assert!(runtime.block_on(once(receive.as_mut())).is_pending());
     }
 }
 

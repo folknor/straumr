@@ -1,16 +1,16 @@
 //! The programs that Unix systems keep their settings behind.
 use crate::{
     Error, Result, SettingsProgramFailure as Failure,
-    tuning::{Budget, HELPER_OUTPUT, HELPER_POLL},
+    tuning::{HELPER_OUTPUT, HELPER_POLL, NoAnswer, answer},
 };
 use std::{
     io::{self, Read},
     process::{Command, Stdio},
-    sync::mpsc,
     thread,
     time::Duration,
 };
 
+use straumr_http::{Cutoff, Driver};
 use straumr_tls::Zeroizing;
 
 // A reader whose pipe is still held by a descendant keeps its permit.
@@ -25,7 +25,7 @@ pub(crate) fn run(
     timeout: Duration,
 ) -> Result<Option<Zeroizing<String>>> {
     let fail = |cause| Error::SettingsProgram { program, cause };
-    let budget = Budget::new(std::sync::Arc::new(straumr_http::SystemClock), timeout);
+    let budget = Cutoff::after(Driver::Blocking.clock(), timeout);
     if timeout.is_zero() {
         return Err(fail(Failure::Deadline));
     }
@@ -50,7 +50,7 @@ pub(crate) fn run(
     let Some(mut stdout) = child.stdout.take() else {
         return Err(fail(Failure::MissingOutput));
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = async_channel::bounded(1);
     // Not joined: a grandchild can hold the pipe open past the kill.
     thread::spawn(move || {
         let _slot = slot;
@@ -66,20 +66,19 @@ pub(crate) fn run(
                 Err(_) => return,
             }
         }
-        drop(tx.send((out, len)));
+        drop(tx.try_send((out, len)));
     });
-    let out = match budget.recv(&rx) {
-        Ok(out) => Ok(out),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Failure::ReadOutput),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(Failure::Deadline),
-    };
+    let out = answer(&budget, &rx).map_err(|why| match why {
+        NoAnswer::Gone => Failure::ReadOutput,
+        NoAnswer::Expired => Failure::Deadline,
+    });
     let result = out.and_then(|out| {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok((out, status)),
                 // It can close its output and stay.
-                Ok(None) if !budget.remaining().is_zero() => {
-                    thread::sleep(HELPER_POLL.min(budget.remaining()));
+                Ok(None) if !budget.expired() => {
+                    thread::sleep(HELPER_POLL.min(budget.left()));
                 }
                 Ok(None) => break Err(Failure::Deadline),
                 Err(_) => break Err(Failure::Wait),

@@ -110,7 +110,11 @@ struct System {
     failure: PacFailure,
 }
 struct Inner {
+    /// Of the caches, which outlive every lookup and are filled on the
+    /// blocking pool.
     clock: Arc<dyn straumr_http::Clock>,
+    /// The same if the application gave it.
+    given_clock: Option<Arc<dyn straumr_http::Clock>>,
     kind: Kind,
     engine: Arc<Engine>,
     pool: Runner,
@@ -153,6 +157,9 @@ impl Resolver {
     }
     pub(crate) fn clock(&self) -> &Arc<dyn straumr_http::Clock> {
         &self.0.clock
+    }
+    pub(crate) fn given_clock(&self) -> Option<&Arc<dyn straumr_http::Clock>> {
+        self.0.given_clock.as_ref()
     }
 
     fn plain(kind: Kind) -> Self {
@@ -307,7 +314,7 @@ impl Resolver {
         };
         let reader = Arc::clone(&system.reader);
         let read = entry.join(runner, time, move |budget| {
-            let result = reader(budget.remaining()).map_err(Arc::new);
+            let result = reader(budget.left()).map_err(Arc::new);
             straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySettingsRefreshed {
                 succeeded: result.is_ok()
             });
@@ -366,7 +373,7 @@ impl Inner {
 }
 
 struct Options {
-    clock: Arc<dyn straumr_http::Clock>,
+    clock: Option<Arc<dyn straumr_http::Clock>>,
     pac_timeout: Duration,
     auto_logon: bool,
     #[cfg(feature = "pac")]
@@ -376,7 +383,7 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            clock: Arc::new(straumr_http::SystemClock),
+            clock: None,
             pac_timeout: crate::tuning::PAC_TIMEOUT,
             auto_logon: false,
             #[cfg(feature = "pac")]
@@ -387,6 +394,8 @@ impl Default for Options {
 }
 impl Options {
     fn build(self, kind: Kind) -> Resolver {
+        let system = || straumr_http::Driver::Blocking.clock();
+        let clock = self.clock.clone().unwrap_or_else(system);
         Resolver(Arc::new(Inner {
             kind,
             pool: Runner::pool(),
@@ -394,11 +403,12 @@ impl Options {
                 self.pac_timeout,
                 self.auto_logon,
                 #[cfg(feature = "pac")]
-                Arc::clone(&self.clock),
+                Arc::clone(&clock),
                 #[cfg(feature = "pac")]
                 self.pac_tuning,
             )),
-            clock: self.clock,
+            clock,
+            given_clock: self.clock,
             timeout: self.pac_timeout,
             logins: self.logins,
         }))
@@ -417,9 +427,13 @@ pub struct ResolverBuilder {
     options: Options,
 }
 impl ResolverBuilder {
-    /// Supplies the clock for proxy caches and connector deadlines.
+    /// Supplies the clock for what is kept here and for the time a lookup may
+    /// take, and for a [`ProxyConnector`](crate::ProxyConnector) made with
+    /// this resolver. All of these outlive a connection, and a lookup can
+    /// block the thread that asked, so a clock whose timers need that thread
+    /// will not do.
     pub fn clock(mut self, clock: Arc<dyn straumr_http::Clock>) -> Self {
-        self.options.clock = clock;
+        self.options.clock = Some(clock);
         self
     }
 

@@ -10,10 +10,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     ptr,
-    sync::{
-        Mutex, MutexGuard,
-        mpsc::{self, SyncSender},
-    },
+    sync::{Mutex, MutexGuard},
     time::Duration,
 };
 use windows_sys::Win32::{
@@ -99,7 +96,7 @@ impl Drop for Handle {
 #[derive(Default)]
 struct Waiting {
     last: usize,
-    senders: Option<HashMap<usize, SyncSender<u32>>>,
+    senders: Option<HashMap<usize, async_channel::Sender<u32>>>,
 }
 static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
     last: 0,
@@ -179,7 +176,7 @@ impl Session {
         url: Option<&str>,
         target: &Target,
         auto_logon: bool,
-        budget: &crate::tuning::Budget,
+        budget: &straumr_http::Cutoff,
     ) -> Result<Pac> {
         let url = url.map(wide);
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
@@ -223,7 +220,7 @@ impl Session {
             return Err(Error::NativePac(crate::NativePacFailure::WinHttpStart));
         }
 
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = async_channel::bounded(1);
         let id = {
             let mut waiting = waiting();
             waiting.last = waiting.last.wrapping_add(1);
@@ -237,17 +234,17 @@ impl Session {
         let code = unsafe { WinHttpGetProxyForUrlEx(resolver.0, asked.as_ptr(), &options, id) };
         const ERROR_IO_PENDING: u32 = 997;
         let answer = match code {
-            0 | ERROR_IO_PENDING => budget.recv(&rx),
+            0 | ERROR_IO_PENDING => crate::tuning::answer(budget, &rx),
             code => Ok(code),
         };
         if let Some(senders) = waiting().senders.as_mut() {
             senders.remove(&id);
         }
         match answer {
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(crate::tuning::NoAnswer::Expired) => {
                 return Err(Error::NativePac(crate::NativePacFailure::WinHttpWait));
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(crate::tuning::NoAnswer::Gone) => {
                 return Err(Error::NativePac(
                     crate::NativePacFailure::WinHttpCallbackLost,
                 ));

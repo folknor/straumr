@@ -24,8 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::tuning::{Budget, pac as limits};
-use straumr_http::Deadline;
+use crate::tuning::{answer, pac as limits};
+use straumr_http::Cutoff;
 
 /// The date and time functions, which follow Chromium.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -51,13 +51,13 @@ impl Default for Runtime {
 struct Question {
     url: String,
     host: String,
-    reply: Sender<Result<String>>,
-    budget: Budget,
+    reply: async_channel::Sender<Result<String>>,
+    budget: Cutoff,
 }
 enum Worker {
     Running(Sender<Question>),
     /// Refused until then, so that a looping script costs one thread.
-    Stuck(Deadline),
+    Stuck(Cutoff),
 }
 
 /// A loaded script. Calls run one at a time.
@@ -85,7 +85,8 @@ impl PacScript {
         Self::load_inline(text, timeout, Runtime::default())
     }
 
-    /// Supplies a clock and cache lifetimes for a standalone PAC script.
+    /// Supplies a clock and cache lifetimes for a standalone PAC script. The
+    /// clock has to wake a thread that is blocked by the call.
     pub fn with_runtime(
         text: &str,
         timeout: Duration,
@@ -99,12 +100,12 @@ impl PacScript {
         if text.len() > limits::SCRIPT_BYTES {
             return Err(Error::Script(crate::ScriptFailure::TooLong));
         }
-        let budget = Budget::new(Arc::clone(&runtime.clock), timeout);
+        let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
         Self::load(text, timeout, &budget, runtime)
     }
 
     // Callers bound the input in bytes before any character decoding.
-    fn load(text: &str, timeout: Duration, budget: &Budget, runtime: Runtime) -> Result<Self> {
+    fn load(text: &str, timeout: Duration, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
         let text: Arc<str> = text.into();
         let worker = Mutex::new(Worker::Running(start(
             Arc::clone(&text),
@@ -124,7 +125,7 @@ impl PacScript {
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
         self.find_with_budget(
             target,
-            Budget::new(Arc::clone(&self.runtime.clock), self.timeout),
+            Cutoff::after(Arc::clone(&self.runtime.clock), self.timeout),
         )
     }
 
@@ -143,15 +144,15 @@ impl PacScript {
             .await
     }
 
-    fn find_with_budget(&self, target: &Target, budget: Budget) -> Result<String> {
+    fn find_with_budget(&self, target: &Target, budget: Cutoff) -> Result<String> {
         // One mutable JavaScript context lives on the worker. Serialize
         // sending and receiving so a timeout quarantines that exact context.
         let mut worker = crate::util::lock(&self.worker);
-        if budget.remaining().is_zero() {
+        if budget.expired() {
             return Err(Error::Script(crate::ScriptFailure::BudgetSpent));
         }
-        if let Worker::Stuck(until) = *worker {
-            if !until.passed(self.runtime.clock.now()) {
+        if let Worker::Stuck(until) = &*worker {
+            if !until.expired() {
                 return Err(Error::Script(crate::ScriptFailure::Quarantined));
             }
             *worker = Worker::Running(start(
@@ -163,7 +164,7 @@ impl PacScript {
         let Worker::Running(tx) = &*worker else {
             return Err(Error::Script(crate::ScriptFailure::Stopped));
         };
-        let (reply, rx) = mpsc::channel();
+        let (reply, rx) = async_channel::bounded(1);
         let wait_budget = budget.clone();
         let question = Question {
             url: target.pac_url(),
@@ -171,12 +172,12 @@ impl PacScript {
             reply,
             budget,
         };
-        let answer = tx.send(question).ok().map(|()| wait_budget.recv(&rx));
-        match answer {
+        let asked = tx.send(question).ok();
+        match asked.map(|()| answer(&wait_budget, &rx)) {
             Some(Ok(answer)) => answer,
             _ => {
-                let now = self.runtime.clock.now();
-                *worker = Worker::Stuck(Deadline::after(now, self.runtime.tuning.quarantine));
+                let clock = Arc::clone(&self.runtime.clock);
+                *worker = Worker::Stuck(Cutoff::after(clock, self.runtime.tuning.quarantine));
                 drop(worker);
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacWorkerQuarantined);
                 Err(Error::Script(crate::ScriptFailure::NoAnswer))
@@ -185,15 +186,15 @@ impl PacScript {
     }
 }
 
-fn start(text: Arc<str>, budget: &Budget, runtime: Runtime) -> Result<Sender<Question>> {
-    if budget.remaining().is_zero() {
+fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Question>> {
+    if budget.expired() {
         return Err(Error::Script(crate::ScriptFailure::LoadTimeout));
     }
     let slot = SCRIPT_WORKERS
         .try_acquire()
         .ok_or(Error::Script(crate::ScriptFailure::WorkerCapacity))?;
     let (tx, rx) = mpsc::channel();
-    let (ready_tx, ready) = mpsc::channel();
+    let (ready_tx, ready) = async_channel::bounded(1);
     let worker_budget = budget.clone();
     thread::Builder::new()
         .name("straumr-pac".into())
@@ -204,29 +205,32 @@ fn start(text: Arc<str>, budget: &Budget, runtime: Runtime) -> Result<Sender<Que
             work(&text, worker_budget, &ready_tx, &rx);
         })
         .map_err(Error::Io)?;
-    budget
-        .recv(&ready)
-        .map_err(|_| Error::Script(crate::ScriptFailure::LoadTimeout))??;
+    answer(budget, &ready).map_err(|_| Error::Script(crate::ScriptFailure::LoadTimeout))??;
     Ok(tx)
 }
-fn work(text: &str, budget: Budget, ready: &Sender<Result<()>>, questions: &Receiver<Question>) {
+fn work(
+    text: &str,
+    budget: Cutoff,
+    ready: &async_channel::Sender<Result<()>>,
+    questions: &Receiver<Question>,
+) {
     // Top-level code may call the host functions too.
     arm(budget);
     let mut context = match load(text) {
         Ok(context) => context,
         Err(_) => {
-            drop(ready.send(Err(Error::Script(crate::ScriptFailure::DoesNotLoad))));
+            drop(ready.try_send(Err(Error::Script(crate::ScriptFailure::DoesNotLoad))));
             return;
         }
     };
-    drop(ready.send(Ok(())));
+    drop(ready.try_send(Ok(())));
     while let Ok(q) = questions.recv() {
         arm(q.budget);
         // What a script throws can quote the URL, so it is not passed on.
         let answer = ask(&mut context, &q.url, &q.host)
             .map_err(|_| Error::Script(crate::ScriptFailure::Threw))
             .and_then(|a| a.ok_or(Error::Script(crate::ScriptFailure::NotText)));
-        drop(q.reply.send(answer));
+        drop(q.reply.try_send(answer));
     }
 }
 fn entry(context: &mut Context) -> JsResult<JsFunction> {
@@ -406,7 +410,7 @@ struct WorkBudget {
     /// Names sent to the resolver. Repeats are answered from `NAMES`.
     lookups: u32,
     /// After this no host function does any more work.
-    deadline: Budget,
+    deadline: Cutoff,
 }
 thread_local! {
     /// Of the one script that runs on this thread.
@@ -421,12 +425,12 @@ impl WorkBudget {
         let Self {
             steps, deadline, ..
         } = self;
-        let deadline: &Budget = deadline;
-        Meter::new(steps, move || deadline.remaining().is_zero())
+        let deadline: &Cutoff = deadline;
+        Meter::new(steps, move || deadline.expired())
     }
 }
 /// A fresh budget for the call about to run.
-fn arm(deadline: Budget) {
+fn arm(deadline: Cutoff) {
     BUDGET.set(Some(WorkBudget {
         steps: limits::GLOB_STEPS,
         lookups: limits::LOOKUPS_PER_CALL,
@@ -442,7 +446,7 @@ fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> JsResult<T> {
     };
     BUDGET.with_borrow_mut(|budget| {
         let budget = budget.as_mut().ok_or_else(exhausted)?;
-        if budget.deadline.remaining().is_zero() {
+        if budget.deadline.expired() {
             return Err(exhausted());
         }
         work(budget).ok_or_else(exhausted)
@@ -542,18 +546,18 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
         let slot = DNS_LOOKUPS
             .try_acquire()
             .ok_or_else(|| JsError::from_opaque(JsValue::undefined()))?;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = async_channel::bounded(1);
         let name = host.to_string();
         let spawned = thread::Builder::new().spawn(move || {
             let _slot = slot;
             let list = (name.as_str(), 0)
                 .to_socket_addrs()
                 .map_or_else(|_| Vec::new(), |l| l.map(|a| a.ip()).collect());
-            drop(tx.send(list));
+            drop(tx.try_send(list));
         });
         let list = spawned
             .ok()
-            .and_then(|_| wait.recv(&rx).ok())
+            .and_then(|_| answer(&wait, &rx).ok())
             .unwrap_or_default();
         // An exhausted evaluation deadline must never produce a false DNS predicate.
         spend(|_| Some(()))?;
@@ -655,7 +659,7 @@ impl Cache {
             )));
         }
         let (named, runtime) = (source.clone(), self.runtime.clone());
-        let load = move |budget: &Budget| load_source(&named, budget, &runtime);
+        let load = move |budget: &Cutoff| load_source(&named, budget, &runtime);
         match entry.join(runner, time, load).await {
             Loaded::Script(script) => script
                 .find_on(target, runner, time)
@@ -672,15 +676,14 @@ impl Cache {
         }
     }
 }
-fn load_source(source: &Source, budget: &Budget, runtime: &Runtime) -> Loaded {
-    let loaded =
-        |text: &str| match PacScript::load(text, budget.remaining(), budget, runtime.clone()) {
-            Ok(script) => Loaded::Script(Arc::new(script)),
-            Err(Error::Script(why)) => Loaded::Failed(crate::PacFailureCause::Evaluate(why)),
-            Err(_) => Loaded::Failed(crate::PacFailureCause::Evaluate(
-                crate::ScriptFailure::DoesNotLoad,
-            )),
-        };
+fn load_source(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
+    let loaded = |text: &str| match PacScript::load(text, budget.left(), budget, runtime.clone()) {
+        Ok(script) => Loaded::Script(Arc::new(script)),
+        Err(Error::Script(why)) => Loaded::Failed(crate::PacFailureCause::Evaluate(why)),
+        Err(_) => Loaded::Failed(crate::PacFailureCause::Evaluate(
+            crate::ScriptFailure::DoesNotLoad,
+        )),
+    };
     match source {
         Source::Text(text) => loaded(text),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
@@ -724,13 +727,13 @@ enum FetchFailure {
 
 /// Fetch directly, without proxy credentials.
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-fn fetch(location: &str, budget: &Budget) -> std::result::Result<Vec<u8>, FetchFailure> {
+fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchFailure> {
     use crate::http::HttpConnector;
     use FetchFailure::{Failed, Unreachable};
     use std::error::Error as _;
     use straumr_http::ErrorKind;
     use straumr_http::{BlockingClient, Config, Redirect, Request};
-    let timeout = budget.remaining();
+    let timeout = budget.left();
     if timeout.is_zero() {
         return Err(Failed(crate::PacFetchFailure::Deadline));
     }
@@ -752,17 +755,15 @@ fn fetch(location: &str, budget: &Budget) -> std::result::Result<Vec<u8>, FetchF
         }
         return Ok(bytes);
     }
-    let connector = crate::ProxyConnector::new(crate::Resolver::direct())
-        .with_clock(budget.clock())
-        .with_timeout(timeout);
+    let connector = crate::ProxyConnector::new(crate::Resolver::direct()).with_timeout(timeout);
     let client = BlockingClient::new(Config {
         connector: Arc::new(HttpConnector::new(connector)),
-        clock: budget.clock(),
+        clock: Some(Arc::clone(budget.clock())),
         // The budget is the only limit, also when it is long or off.
         connect_timeout: timeout,
         head_timeout: timeout,
         idle_timeout: timeout,
-        total_timeout: budget.remaining(),
+        total_timeout: budget.left(),
         redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::REDIRECTS).unwrap()),
         decode: false,
         body_limit: limits::SCRIPT_BYTES as u64,
@@ -1045,7 +1046,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let Loaded::Script(script) = load_source(
             &source,
-            &Budget::new(Arc::clone(&runtime.clock), timeout),
+            &Cutoff::after(Arc::clone(&runtime.clock), timeout),
             &runtime,
         ) else {
             panic!("a Latin-1 PAC file at the byte limit should load");
@@ -1057,7 +1058,7 @@ mod tests {
         assert!(matches!(
             load_source(
                 &source,
-                &Budget::new(Arc::clone(&runtime.clock), timeout),
+                &Cutoff::after(Arc::clone(&runtime.clock), timeout),
                 &runtime
             ),
             Loaded::Failed(crate::PacFailureCause::Fetch(
@@ -1108,7 +1109,7 @@ mod tests {
     }
     #[test]
     fn host_function_budget() {
-        arm(Budget::new(
+        arm(Cutoff::after(
             Arc::new(straumr_http::SystemClock),
             Duration::from_secs(5),
         ));
@@ -1127,7 +1128,7 @@ mod tests {
         assert!(resolve("cached.x").unwrap().is_empty());
         // A spent budget throws before asking the resolver.
         assert!(resolve("never.asked.invalid").is_err());
-        arm(Budget::new(
+        arm(Cutoff::after(
             Arc::new(straumr_http::SystemClock),
             Duration::from_secs(5),
         ));
@@ -1139,7 +1140,7 @@ mod tests {
             limits::GLOB_STEPS - 1
         );
         // Past the deadline no host function works.
-        arm(Budget::new(
+        arm(Cutoff::after(
             Arc::new(straumr_http::SystemClock),
             Duration::ZERO,
         ));

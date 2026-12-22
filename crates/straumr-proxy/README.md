@@ -36,6 +36,12 @@ HTTP connections are pooled by path since PAC scripts can choose different
 routes within an origin.
 
 The HTTP client's connect deadline bounds the complete route and TLS setup.
+It brings the client's clock, on which the connector's own limit and the
+shares of its routes are judged too. What outlives a connection has a clock of
+its own: the caches of a resolver that given to `ResolverBuilder::clock`, and
+the memory of refused logins and proxies that are down that given to
+`ProxyConnector::new_with_clock`, or else the resolver's. Without either both
+use the operating system's.
 A 407 from a forward proxy or CONNECT maps to `ProxyAuthenticationRequired`
 or `ProxyAuthenticationRejected`. The HTTP error exposes the original
 `straumr_proxy::Error` through `std::error::Error::source`. No request is replayed. The first use of
@@ -163,7 +169,8 @@ are final. So is every failure on this side: a TLS policy that cannot build a
 session (`Error::ProxyTlsSetup`, before the proxy is dialled, as when the
 roots fail to load), a TLS handshake that fails here before the proxy sends
 anything, and a deadline that runs out while this side is still working, such
-as waiting for a login slot or verifying a certificate. A direct route is used
+as waiting for a login slot or verifying a certificate. An address that there
+was no time left to try counts for nothing. A direct route is used
 only where the list of routes has one.
 
 The handshake itself is `Handshake`, which does no IO. `drive` runs it on a

@@ -1,6 +1,5 @@
 //! Route and negotiation boundary. A connector is fixed for a pool's lifetime.
 use super::*;
-use crate::clock::Cutoff;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{net::SocketAddr, pin::Pin, sync::Arc};
 
@@ -51,9 +50,9 @@ pub struct Target {
     /// As [`Config::tcp_keepalive`].
     pub keepalive: Option<Duration>,
     pub driver: Driver,
-    /// Absolute budget shared by resolution, every route and both TLS layers.
-    /// A `&dyn Clock` waits for it with `wait_on`.
-    pub deadline: Deadline,
+    /// The time for resolution, every route and both TLS layers together,
+    /// with the clock that all of them are judged by.
+    pub deadline: Cutoff,
     /// The stream will carry more than HTTP, such as a WebSocket after its
     /// upgrade. A proxy has to tunnel it, so `Transport::forward` stays empty.
     pub requirement: RouteRequirement,
@@ -147,18 +146,20 @@ pub trait Connector: Send + Sync {
     fn path_dependent(&self, _url: &Url) -> bool {
         false
     }
+    /// This may leave it to [`Self::connect_until`] to end it at the target's
+    /// deadline.
     fn connect(&self, target: Target) -> Connect;
 
     /// Enforce the target deadline. Custom connectors own their DNS policy.
     fn connect_until<'a>(
         &'a self,
         target: Target,
-        clock: &'a dyn Clock,
         _resolver: Option<&'a dyn Resolver>,
         _limits: &'a ClientLimits,
     ) -> ConnectUntil<'a> {
         Box::pin(async move {
-            Cutoff::new(target.deadline, clock, target.driver)
+            let deadline = target.deadline.clone();
+            deadline
                 .race(
                     async { self.connect(target).await },
                     Error::timeout(ConnectStage::Connector),
@@ -174,7 +175,7 @@ pub struct Tcp;
 impl Connector for Tcp {
     fn connect(&self, target: Target) -> Connect {
         Box::pin(async move {
-            Tcp.connect_until(target, &SystemClock, None, &ClientLimits::default())
+            Tcp.connect_until(target, None, &ClientLimits::default())
                 .await
         })
     }
@@ -182,7 +183,6 @@ impl Connector for Tcp {
     fn connect_until<'a>(
         &'a self,
         target: Target,
-        clock: &'a dyn Clock,
         resolver: Option<&'a dyn Resolver>,
         limits: &'a ClientLimits,
     ) -> ConnectUntil<'a> {
@@ -190,7 +190,7 @@ impl Connector for Tcp {
             if target.origin.url().scheme() != "http" {
                 return Err(Error::new(ErrorKind::Connect));
             }
-            let io = target.dial(clock, resolver, limits).await?;
+            let io = target.dial(resolver, limits).await?;
             Ok(Transport::origin(io, target.protocol))
         })
     }
@@ -204,7 +204,7 @@ impl Connector for Direct {
         let direct = self.clone();
         Box::pin(async move {
             direct
-                .connect_until(target, &SystemClock, None, &ClientLimits::default())
+                .connect_until(target, None, &ClientLimits::default())
                 .await
         })
     }
@@ -212,7 +212,6 @@ impl Connector for Direct {
     fn connect_until<'a>(
         &'a self,
         target: Target,
-        clock: &'a dyn Clock,
         resolver: Option<&'a dyn Resolver>,
         limits: &'a ClientLimits,
     ) -> ConnectUntil<'a> {
@@ -220,12 +219,12 @@ impl Connector for Direct {
             target
                 .validate_origin_scheme()
                 .map_err(|e| Error::with_source(ErrorKind::Invalid, e))?;
-            let io = target.dial(clock, resolver, limits).await?;
+            let io = target.dial(resolver, limits).await?;
             if target.origin.url().scheme() == "http" {
                 return Ok(Transport::origin(io, target.protocol));
             }
             target
-                .phase(clock, ConnectStage::Tls, target.origin(io, &self.0))
+                .phase(ConnectStage::Tls, target.origin(io, &self.0))
                 .await
         })
     }
@@ -315,42 +314,45 @@ impl Target {
 
     async fn dial(
         &self,
-        clock: &dyn Clock,
         resolver: Option<&dyn Resolver>,
         limits: &ClientLimits,
     ) -> Result<socket::Socket> {
         let list = match self.address {
             Some(addr) => vec![addr],
             None => {
-                self.phase(
-                    clock,
-                    ConnectStage::Resolve,
-                    self.resolve(resolver, &limits.dns),
-                )
-                .await?
+                self.phase(ConnectStage::Resolve, self.resolve(resolver, &limits.dns))
+                    .await?
             }
         };
-        self.phase(clock, ConnectStage::Tcp, async {
-            Ok(socket::dial_with_delay(
-                list,
-                self.driver,
-                self.keepalive,
-                limits.attempt_delay,
-                clock,
-                &socket::Waits::default(),
-            )
-            .await?)
-        })
-        .await
+        let mut expired = false;
+        let dialled = self
+            .phase(ConnectStage::Tcp, async {
+                let waits = socket::Waits::default();
+                let socket = socket::dial_with_delay(
+                    list,
+                    self.driver,
+                    self.keepalive,
+                    limits.attempt_delay,
+                    &self.deadline,
+                    &waits,
+                )
+                .await;
+                expired = matches!(socket, Err(socket::DialError::Expired));
+                Ok(socket?)
+            })
+            .await;
+        if expired {
+            return Err(Error::timeout(ConnectStage::Tcp));
+        }
+        dialled
     }
 
     async fn phase<T>(
         &self,
-        clock: &dyn Clock,
         stage: ConnectStage,
         work: impl Future<Output = io::Result<T>>,
     ) -> Result<T> {
-        Cutoff::new(self.deadline, clock, self.driver)
+        self.deadline
             .race(
                 async {
                     work.await.map_err(|e| {
@@ -400,6 +402,7 @@ impl Target {
 mod tests {
     use crate::*;
     use futures_lite::future;
+    use std::sync::Arc;
     #[test]
     fn origin_views_keep_wire_and_dial_identity() {
         assert!(OriginHost::from_url(Url::parse("https://example.test../").unwrap()).is_none());
@@ -437,12 +440,7 @@ mod tests {
     }
 
     fn run(connector: &dyn Connector, target: Target) -> Result<Transport> {
-        future::block_on(connector.connect_until(
-            target,
-            &SystemClock,
-            None,
-            &ClientLimits::default(),
-        ))
+        future::block_on(connector.connect_until(target, None, &ClientLimits::default()))
     }
 
     struct FailingConnector(Error);
@@ -461,7 +459,7 @@ mod tests {
             protocol: Protocol::Http1,
             keepalive: None,
             driver: Driver::Blocking,
-            deadline: Deadline::after(Instant::now(), Duration::from_secs(1)),
+            deadline: Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(1)),
             requirement: RouteRequirement::Any,
         }
     }
@@ -558,6 +556,34 @@ mod tests {
             run(&route, target("https://example.test")),
             Err(error) if error.kind() == ErrorKind::Connect
         ));
+    }
+
+    /// Without a client around it, too: the target says whose time it is.
+    #[test]
+    fn the_built_in_connectors_judge_the_deadline_on_its_own_clock() {
+        struct Behind(Instant);
+        impl Clock for Behind {
+            fn now(&self) -> Instant {
+                self.0
+            }
+            fn sleep_until(&self, _: Instant) -> Sleep {
+                Box::pin(future::pending())
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let short = Duration::from_millis(20);
+        let clock = Arc::new(Behind(Instant::now()));
+        std::thread::sleep(short * 2);
+        let direct = Direct::default();
+        for connector in [&Tcp as &dyn Connector, &direct] {
+            for (left, open) in [(short, true), (Duration::ZERO, false)] {
+                let mut target = target("http://example.test");
+                target.address = Some(listener.local_addr().unwrap());
+                target.deadline = Cutoff::after(Arc::<Behind>::clone(&clock), left);
+                let result = future::block_on(connector.connect(target));
+                assert_eq!(result.is_ok(), open);
+            }
+        }
     }
 
     #[test]

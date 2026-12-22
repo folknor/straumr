@@ -3,11 +3,10 @@ use straumr_http_core::{self as h1, h2};
 mod pool;
 
 use super::*;
-use crate::clock::{Alarm, Cutoff};
 use crate::limits::{BODY_BLOCK, BodyBudget, BodyFailure, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
-    session::{self, Entry, Reservation, Slot, Slots},
+    session::{self, Entry, Home, Reservation, Slot, Slots},
 };
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
@@ -23,6 +22,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use straumr_time::Alarm;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub enum Redirect {
@@ -52,24 +52,6 @@ pub enum SchemePolicy {
     HttpsOrLoopback,
 }
 
-/// A strictly positive duration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NonZeroDuration(Duration);
-
-impl NonZeroDuration {
-    pub const fn new(duration: Duration) -> Option<Self> {
-        if duration.is_zero() {
-            None
-        } else {
-            Some(Self(duration))
-        }
-    }
-
-    pub const fn get(self) -> Duration {
-        self.0
-    }
-}
-
 /// Retention policy for idle pooled connections.
 #[derive(Debug, Clone, Copy)]
 pub struct IdlePool {
@@ -86,7 +68,11 @@ pub struct IdlePool {
 #[derive(Clone)]
 pub struct Config {
     pub limits: crate::ClientLimits,
-    pub clock: Arc<dyn Clock>,
+    /// Every time here runs on this clock, except what the system does by itself
+    /// for [`Self::tcp_keepalive`]. Without one it is the driver's own, which
+    /// is [`Driver::clock`]. A connector gets it with
+    /// [`Target::deadline`](crate::Target::deadline).
+    pub clock: Option<Arc<dyn Clock>>,
     pub protocol: Protocol,
     /// Not zero: every request needs a connection.
     pub connect_timeout: Duration,
@@ -240,7 +226,7 @@ impl Default for Config {
         let secs = Duration::from_secs;
         Self {
             limits: crate::ClientLimits::default(),
-            clock: Arc::new(SystemClock),
+            clock: None,
             protocol: Protocol::Http1,
             connect_timeout: crate::socket::DEFAULT_CONNECT_TIMEOUT,
             head_timeout: secs(120),
@@ -292,6 +278,10 @@ impl Hop {
     }
 }
 
+/// Pools its connections. One is used again only from the Tokio runtime it was
+/// opened in, since that has to run for the connection to go on. A runtime
+/// that is neither run nor shut down also keeps the places its connections
+/// have in [`Config::limits`].
 #[derive(Clone)]
 pub struct Client {
     cfg: Arc<Settings>,
@@ -303,8 +293,9 @@ pub struct Client {
 pub struct BlockingClient(Client);
 
 impl Client {
+    /// Construct a client, to be used inside a Tokio runtime. Panics if the
+    /// configuration is invalid.
     #[cfg(feature = "tokio")]
-    /// Construct a client. Panics if the configuration is invalid.
     pub fn tokio(cfg: Config) -> Self {
         Self::try_tokio(cfg).expect("invalid HTTP client configuration")
     }
@@ -325,14 +316,13 @@ impl Client {
     async fn acquire(
         &self,
         host: &OriginHost,
-        total: Deadline,
+        total: &Cutoff,
+        home: &Home,
         route: Route,
         origin: &Arc<url::Origin>,
     ) -> Result<Reservation> {
         let cfg = &self.cfg;
-        let started = cfg.clock.now_on(self.driver);
-        let end = Deadline::after(started, cfg.connect_timeout).min(total);
-        let deadline = Cutoff::new(end, cfg.clock.as_ref(), self.driver);
+        let deadline = total.within(cfg.connect_timeout);
         let url = host.url();
         let partition =
             if matches!(route, Route::Configured(_)) && cfg.connector.path_dependent(url) {
@@ -342,7 +332,7 @@ impl Client {
             };
         let ticket = match self
             .pool
-            .checkout(origin, partition, started, &deadline)
+            .checkout(origin, partition, home, &deadline)
             .await?
         {
             Checkout::Reused(r) => return Ok(r),
@@ -350,7 +340,7 @@ impl Client {
         };
         let target = Target {
             origin: host.clone(),
-            deadline: end,
+            deadline: deadline.clone(),
             address: match route {
                 Route::Configured(addr) | Route::Loopback(addr) => addr,
             },
@@ -363,44 +353,48 @@ impl Client {
             Route::Loopback(_) => (&Tcp, None),
             Route::Configured(_) => (cfg.connector.as_ref(), cfg.resolver.as_deref()),
         };
-        let transport = connector
-            .connect_until(target, cfg.clock.as_ref(), resolver, &cfg.limits)
-            .await;
-        if Cutoff::new(total, cfg.clock.as_ref(), self.driver).expired() {
+        let dial = async { connector.connect_until(target, resolver, &cfg.limits).await };
+        let transport = home.run(dial).await;
+        if total.expired() {
             return Err(Error::new(ErrorKind::TotalTimeout));
         }
         let stream = match transport {
             Ok(t) if !deadline.expired() => t,
             Ok(_) => return Err(Error::new(ErrorKind::ConnectTimeout)),
             Err(e) => {
-                ticket.failed(cfg.clock.now_on(self.driver), e.clone())?;
+                ticket.failed(e.clone())?;
                 return Err(e);
             }
         };
-        ticket.connected(stream, cfg, self.driver)
+        ticket.connected(stream, cfg, total.clock())
     }
 
     pub async fn send(&self, req: Request) -> Result<Response> {
-        let end = Deadline::after(
-            self.cfg.clock.now_on(self.driver),
-            req.timeout.unwrap_or(self.cfg.total_timeout),
-        );
-        let deadline = Cutoff::new(end, self.cfg.clock.as_ref(), self.driver);
+        // Once for the whole request: what it leaves with a connection is
+        // judged there, on the same time.
+        let home = Home::current(self.driver);
+        let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
+        let total = Cutoff::after(clock, req.timeout.unwrap_or(self.cfg.total_timeout));
         let mut hop = Hop {
             origin: Arc::new(req.url.origin()),
             pipe: None,
             redirects: RedirectPolicy::new(req.redirects.unwrap_or(self.cfg.redirects)),
         };
-        let result = or(self.follow(req, end, &mut hop), async {
-            deadline.wait().await;
+        let result = or(self.follow(req, &total, &home, &mut hop), async {
+            total.wait().await;
             Err(Error::new(ErrorKind::TotalTimeout))
         })
         .await;
         result.map_err(|error| hop.failure(error))
     }
-    async fn follow(&self, mut req: Request, end: Deadline, hop: &mut Hop) -> Result<Response> {
+    async fn follow(
+        &self,
+        mut req: Request,
+        total: &Cutoff,
+        home: &Home,
+        hop: &mut Hop,
+    ) -> Result<Response> {
         let cfg = &self.cfg;
-        let deadline = Cutoff::new(end, cfg.clock.as_ref(), self.driver);
         loop {
             let mut admitted = RequestPolicy::admit(req, cfg, hop.redirects.left_origin)?;
             let request = &mut admitted.request;
@@ -414,15 +408,18 @@ impl Client {
                     .map_err(|_| Error::new(ErrorKind::Upload))?;
                 request.expect_continue = false;
             }
-            if deadline.expired() {
+            if total.expired() {
                 return Err(Error::new(ErrorKind::TotalTimeout));
             }
             let sent = admitted.sent();
             let reserve = self
-                .acquire(&admitted.host, end, admitted.route, &hop.origin)
+                .acquire(&admitted.host, total, home, admitted.route, &hop.origin)
                 .await?;
             hop.pipe = Some(reserve.pipe());
-            let (mut head, reader) = reserve.start(admitted.request, admitted.host, end).await?;
+            // The pool gave out a connection on the same time as `total`.
+            let (mut head, reader) = reserve
+                .start(admitted.request, admitted.host, total.end())
+                .await?;
             let expected = sent.expected(&head)?;
             let redirect_refused = match hop.redirects.next(&sent, &hop.origin, &mut head)? {
                 RedirectStep::Final => None,
@@ -459,8 +456,7 @@ impl Client {
                 redirect_refused,
                 progress: head.progress,
                 reader: Some(reader),
-                alarm: Alarm::default(),
-                deadline: Cutoff::new(end, Arc::clone(&cfg.clock), self.driver),
+                total: total.alarm(),
                 budget: BodyBudget::new(sent.decoded_limit, expected, cfg.limits.buffered_body),
             });
         }
@@ -479,8 +475,7 @@ pub struct Response {
     pub redirect_refused: Option<RedirectRefusal>,
     progress: Arc<session::Progress>,
     reader: Option<Reader>,
-    deadline: Cutoff<Arc<dyn Clock>>,
-    alarm: Alarm,
+    total: Alarm,
     budget: BodyBudget,
 }
 impl std::fmt::Debug for Response {
@@ -562,7 +557,7 @@ impl Response {
         if out.is_empty() || self.reader.is_none() {
             return Poll::Ready(Ok(0));
         }
-        if self.deadline.expired() {
+        if self.total.cutoff().expired() {
             self.reader = None;
             return Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
         }
@@ -570,7 +565,7 @@ impl Response {
         let max = self.budget.probe().min(out.len());
         let n = match Pin::new(reader).poll_read(cx, &mut out[..max]) {
             Poll::Ready(Ok(n)) => n,
-            Poll::Pending if self.deadline.poll(&mut self.alarm, cx).is_ready() => {
+            Poll::Pending if self.total.poll(cx).is_ready() => {
                 self.reader = None;
                 return Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
             }
@@ -700,10 +695,10 @@ mod clock_tests {
         let armed = Arc::new(Mutex::new(Vec::new()));
         let time = Instant::now();
         let cfg = Config {
-            clock: Arc::new(TestClock {
+            clock: Some(Arc::new(TestClock {
                 time: Arc::new(Mutex::new(time)),
                 armed: Arc::clone(&armed),
-            }),
+            })),
             total_timeout: Duration::from_secs(2),
             ..Config::default()
         };

@@ -21,6 +21,9 @@ pub enum DialError {
     /// standard library reports a resolver that ran out of memory as any
     /// other failed lookup, so that is here too.
     Unreachable(io::Error),
+    /// The time ran out before every address was tried, and no try that had
+    /// begun gave a connection. It says nothing about those that were left.
+    Expired,
 }
 
 impl DialError {
@@ -48,12 +51,14 @@ impl DialError {
 
     /// How much this says when no address worked. A local failure leaves its
     /// address untried, so another address that was refused does not outweigh
-    /// it. An address without a route is outweighed by anything.
+    /// it. An address without a route is outweighed by anything. Addresses
+    /// that were never tried outweigh those that failed.
     fn weight(&self) -> u8 {
         match self {
             Self::NoRoute(_) => 0,
             Self::Unreachable(_) => 1,
-            Self::Local(_) => 2,
+            Self::Expired => 2,
+            Self::Local(_) => 3,
         }
     }
 
@@ -66,27 +71,32 @@ impl DialError {
         }
     }
 
-    fn io(&self) -> &io::Error {
+    fn io(&self) -> Option<&io::Error> {
         match self {
-            Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) => e,
+            Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) => Some(e),
+            Self::Expired => None,
         }
     }
 }
 
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.io().fmt(f)
+        match self.io() {
+            Some(e) => e.fmt(f),
+            None => f.write_str("no time was left to try every address"),
+        }
     }
 }
 impl std::error::Error for DialError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.io().source()
+        self.io()?.source()
     }
 }
 impl From<DialError> for io::Error {
     fn from(e: DialError) -> Self {
         match e {
             DialError::Local(e) | DialError::NoRoute(e) | DialError::Unreachable(e) => e,
+            DialError::Expired => Self::new(io::ErrorKind::TimedOut, e),
         }
     }
 }
@@ -97,8 +107,12 @@ pub enum Wait {
     /// This side: a place in the lookup queue, or a dial that already had a
     /// local failure and is only waiting for its other addresses.
     Local,
-    /// The resolver or the peer.
-    Network,
+    /// The resolver, which a worker thread is about to ask. Whether there was
+    /// still time for that is for the caller to say.
+    Resolver,
+    /// The peer. The first address has been tried, for which the dial had
+    /// found that there was still time.
+    Peer,
 }
 
 /// Hears what a lookup or a dial is waiting on as that changes, so that a
@@ -262,6 +276,7 @@ mod tests {
             DialError::Local(_) => "local",
             DialError::NoRoute(_) => "no route",
             DialError::Unreachable(_) => "unreachable",
+            DialError::Expired => "expired",
         };
         for (kind, expected) in [
             (ConnectionRefused, "unreachable"),

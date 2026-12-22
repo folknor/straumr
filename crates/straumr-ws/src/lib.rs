@@ -134,6 +134,8 @@ pub use keys::{AcceptKey, accept_key};
 pub use limits::Limits;
 pub use message::{Message, MessageKind, Received, Stats};
 pub use prepared::PreparedMessage;
+pub use straumr_time::{Clock, Cutoff, Sleep};
+
 pub use server::ServerHandshake;
 pub use server::{
     AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, ResponseFields, accept, write_refusal,

@@ -27,8 +27,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use straumr_http::{
-    BlockingResponse, ClientLimits, Clock, Config, Connect, ConnectUntil, Connector, Protocol,
-    Resolver, StatusCode, Target, Tcp,
+    BlockingResponse, ClientLimits, Config, Connect, ConnectUntil, Connector, Protocol, Resolver,
+    StatusCode, Target, Tcp,
 };
 
 /// This family's subcommands.
@@ -176,13 +176,12 @@ impl Connector for Dialer {
     fn connect_until<'a>(
         &'a self,
         target: Target,
-        clock: &'a dyn Clock,
         resolver: Option<&'a dyn Resolver>,
         limits: &'a ClientLimits,
     ) -> ConnectUntil<'a> {
         const TCP: &Tcp = &Tcp;
         self.dialed.fetch_add(1, Relaxed);
-        TCP.connect_until(target, clock, resolver, limits)
+        TCP.connect_until(target, resolver, limits)
     }
 }
 

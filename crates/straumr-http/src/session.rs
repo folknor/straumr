@@ -3,7 +3,6 @@ use super::*;
 use crate::{
     body::Reader,
     client::Settings,
-    clock::Alarm,
     limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL},
 };
 use futures_lite::{AsyncRead, AsyncWrite};
@@ -19,9 +18,12 @@ use std::{
 use straumr_diagnostics::HttpRetirement as Retirement;
 use straumr_http_core::h2::frame::StreamId;
 
+mod home;
 mod http1;
 mod http2;
 mod slots;
+
+pub(crate) use home::Home;
 
 use pipe::{Capacity, Expiry, IdleSince, Job, Line, Next};
 pub(crate) use pipe::{Entry, Head, Pipe, Progress, Reservation};
@@ -1229,7 +1231,8 @@ pub(super) fn spawn(
     slot: Slot,
     transport: Transport,
     cfg: Arc<Settings>,
-    driver: Driver,
+    home: &Home,
+    clock: Arc<dyn Clock>,
 ) -> Result<(Entry, Reservation)> {
     let single = if transport.forward.is_some() {
         Some(Retirement::ForwardProxy)
@@ -1241,12 +1244,12 @@ pub(super) fn spawn(
     match transport.protocol {
         Protocol::Http1 => {
             let wire = http1::H1Engine::new(&cfg, transport.forward);
-            launch(slot, wire, transport.io, cfg, driver, single)
+            launch(slot, wire, transport.io, cfg, home, clock, single)
         }
         Protocol::Http2 if transport.forward.is_some() => Err(Error::new(ErrorKind::Invalid)),
         Protocol::Http2 => {
-            let wire = http2::H2Engine::new(&cfg, cfg.clock.now_on(driver));
-            launch(slot, wire, transport.io, cfg, driver, single)
+            let wire = http2::H2Engine::new(&cfg, clock.now());
+            launch(slot, wire, transport.io, cfg, home, clock, single)
         }
     }
 }
@@ -1256,7 +1259,8 @@ fn launch<E: Engine>(
     wire: E,
     io: Box<dyn Duplex>,
     cfg: Arc<Settings>,
-    driver: Driver,
+    home: &Home,
+    clock: Arc<dyn Clock>,
     single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
     let (entry, reservation, line) = Entry::open(wire.limit(), single, E::RESET)?;
@@ -1275,20 +1279,7 @@ fn launch<E: Engine>(
         io,
         _slot: slot,
     };
-    let task = pump(work, driver);
-    match driver {
-        #[cfg(feature = "blocking")]
-        Driver::Blocking => {
-            std::thread::Builder::new()
-                .name("straumr-http".into())
-                .spawn(move || futures_lite::future::block_on(task))
-                .map_err(|e| Error::with_source(crate::ErrorKind::Spawn, e))?;
-        }
-        #[cfg(feature = "tokio")]
-        Driver::Tokio => {
-            tokio::spawn(task);
-        }
-    }
+    home.spawn(pump(work, clock))?;
     Ok((entry, reservation))
 }
 
@@ -1302,23 +1293,22 @@ struct Pump<E: Engine> {
     _slot: Slot,
 }
 
-async fn pump<E: Engine>(mut work: Pump<E>, driver: Driver) {
+/// `clock` is that of every request it is given, whose ends it judges.
+async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     let Pump {
         line,
         session: s,
         io,
         ..
     } = &mut work;
-    // The timer, and the deadline it is for.
-    let mut alarm = Alarm::default();
-    let mut awaited = Deadline::NEVER;
+    let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
     let mut buf = vec![0; BODY_BLOCK];
     let mut flush = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
         s.cap.wake.register(cx.waker());
         // Limit work per wake even when both ends are continuously ready.
         for _ in 0..PUMP_STEPS_PER_POLL {
-            let now = s.cfg.clock.now_on(driver);
+            let now = clock.now();
             let mut progress = false;
             let Some(next) = s.tick(now)? else {
                 return Poll::Ready(Ok(()));
@@ -1407,14 +1397,8 @@ async fn pump<E: Engine>(mut work: Pump<E>, driver: Driver) {
             if !progress {
                 // Never arms no timer: the wakers registered above are all
                 // that can change anything.
-                if awaited != next {
-                    awaited = next;
-                    alarm = Alarm::default();
-                }
-                // The time of this step will do: the next one reads the clock
-                // and judges every deadline again.
-                let clock = &s.cfg.clock;
-                std::task::ready!(alarm.poll(cx, next, || now, |at| clock.sleep_on(at, driver)));
+                alarm.set(next);
+                std::task::ready!(alarm.poll(cx));
             }
         }
         cx.waker().wake_by_ref();

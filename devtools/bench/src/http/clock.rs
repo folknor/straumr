@@ -2,7 +2,7 @@
 //! the system clock, so the idle workload can say how many timers its
 //! connections armed and how many of them fired.
 //!
-//! * `armed`: every timer constructed (`sleep_on` and `sleep_until`).
+//! * `armed`: every timer constructed.
 //! * `cancelled`: every timer dropped before it fired. The session pump
 //!   replaces its timer whenever its next deadline moves, and that drops
 //!   the old one, so replacements are counted here, as are timers dropped
@@ -11,7 +11,7 @@
 //!   that found it ready.
 //! * `polls`: every poll of a timer, ready or not: how often a task looked
 //!   at one, whatever woke it.
-//! * `reads`: every `now` and `now_on`.
+//! * `reads`: every `now`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Instant;
-use straumr_http::{Clock, Driver, Sleep, SystemClock};
+use straumr_http::{Clock, Sleep, SystemClock};
 
 /// The counts, shared by the clock and every timer it made.
 #[derive(Default)]
@@ -97,15 +97,6 @@ impl Clock for CountingClock {
 
     fn sleep_until(&self, deadline: Instant) -> Sleep {
         self.arm(SystemClock.sleep_until(deadline))
-    }
-
-    fn now_on(&self, driver: Driver) -> Instant {
-        self.timers.reads.fetch_add(1, Relaxed);
-        SystemClock.now_on(driver)
-    }
-
-    fn sleep_on(&self, deadline: Instant, driver: Driver) -> Sleep {
-        self.arm(SystemClock.sleep_on(deadline, driver))
     }
 }
 

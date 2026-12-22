@@ -15,7 +15,7 @@ webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
 blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:async-lock", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2", "dep:rustix"]
-tokio = ["dep:straumr-http-core", "dep:straumr-time", "dep:async-lock", "dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio","dep:async-lock", "dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
 straumr-diagnostics.workspace = true
@@ -47,7 +47,7 @@ getrandom = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 async-channel.workspace = true
 straumr-test-support.workspace = true
 straumr-http-core = { workspace = true, features = ["client"] }

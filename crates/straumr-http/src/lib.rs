@@ -65,8 +65,7 @@ pub use client::{BlockingClient, BlockingResponse};
     any(feature = "blocking", feature = "tokio")
 ))]
 pub use client::{
-    Client, Config, IdlePool, NonZeroDuration, Redirect, RedirectRefusal, ReservedHeader, Response,
-    SchemePolicy,
+    Client, Config, IdlePool, Redirect, RedirectRefusal, ReservedHeader, Response, SchemePolicy,
 };
 #[cfg(all(
     feature = "high-level-client",
@@ -127,10 +126,10 @@ use {
 
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod clock;
+#[cfg(feature = "blocking")]
+pub use clock::SystemClock;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
-pub use clock::{Clock, Sleep, SystemClock};
-#[cfg(any(feature = "blocking", feature = "tokio"))]
-pub use straumr_time::Deadline;
+pub use straumr_time::{Clock, Cutoff, Deadline, NonZeroDuration, Sleep};
 
 #[cfg(all(
     feature = "high-level-client",

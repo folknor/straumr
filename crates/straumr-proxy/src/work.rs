@@ -1,6 +1,6 @@
 //! The parts of a route lookup that block: where they run, what time they
 //! have, and how callers share one result.
-use crate::tuning::{Budget, LOOKUP_CAPACITY, LOOKUP_PLACES};
+use crate::tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES};
 use async_lock::{
     Mutex as Gate, MutexGuardArc, OnceCell, Semaphore, SemaphoreGuard, SemaphoreGuardArc,
 };
@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_http::Clock;
+use straumr_http::{Clock, Cutoff};
 
 // The blocking pool is shared with the rest of the application, which also
 // chooses its size. A place is held until the work returns, also when nobody
@@ -29,12 +29,12 @@ impl Allowance {
     pub(crate) fn new(clock: Arc<dyn Clock>, left: Duration) -> Self {
         Self { clock, left }
     }
-    #[cfg(feature = "pac")]
+    #[cfg(any(windows, target_os = "macos", feature = "pac"))]
     pub(crate) fn is_spent(&self) -> bool {
         self.left.is_zero()
     }
-    fn budget(&self) -> Budget {
-        Budget::new(Arc::clone(&self.clock), self.left)
+    fn budget(&self) -> Cutoff {
+        Cutoff::after(Arc::clone(&self.clock), self.left)
     }
     fn charge(&mut self, spent: Duration) {
         if let Some(left) = straumr_time::limit(self.left) {
@@ -126,7 +126,7 @@ impl Claim {
     pub(crate) async fn run<T: Send + 'static>(
         self,
         time: &mut Allowance,
-        work: impl FnOnce(&Budget) -> T + Send + 'static,
+        work: impl FnOnce(&Cutoff) -> T + Send + 'static,
     ) -> T {
         let own = time.clone();
         let pooled = self.places.is_some();
@@ -185,7 +185,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         self: &Arc<Self>,
         runner: &Runner,
         time: &mut Allowance,
-        work: impl FnOnce(&Budget) -> T + Send + 'static,
+        work: impl FnOnce(&Cutoff) -> T + Send + 'static,
     ) -> &T {
         if let Some(done) = self.done.get() {
             return &done.value;
@@ -201,7 +201,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
             && self.done.get().is_none()
         {
             let (this, clock) = (Arc::clone(self), Arc::clone(&time.clock));
-            let fill = move |budget: &Budget| {
+            let fill = move |budget: &Cutoff| {
                 let started = clock.now();
                 let value = work(budget);
                 let at = clock.now();
@@ -266,7 +266,7 @@ mod tests {
         let time = Allowance::new(clock, Duration::MAX);
         let work = || {
             let (runs, started, hold) = (Arc::clone(&runs), started_tx.clone(), Arc::clone(&hold));
-            move |_: &Budget| {
+            move |_: &Cutoff| {
                 runs.fetch_add(1, SeqCst);
                 started.send(()).unwrap();
                 hold.lock().unwrap().recv().unwrap();
@@ -407,7 +407,7 @@ mod tests {
             let [first, second] = &mut times;
             let seen = Arc::clone(&asked);
             let mut first = Box::pin(flight.join(&runner, first, move |budget| {
-                *seen.lock().unwrap() = Some(budget.remaining());
+                *seen.lock().unwrap() = Some(budget.left());
                 started_tx.send(()).unwrap();
                 hold.recv().unwrap();
             }));

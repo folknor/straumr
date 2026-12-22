@@ -46,7 +46,7 @@ fn download() -> straumr_http::Result<()> {
 ```
 
 Enable the optional `tokio` feature to use the Tokio driver within a runtime
-with socket support.
+that has its IO and time drivers enabled.
 
 ```rust,no_run
 # #[cfg(feature = "tokio")]
@@ -70,6 +70,9 @@ async fn fetch() -> straumr_http::Result<()> {
 
 Clone the client to share its pool. A blocking connection has one background
 thread. A Tokio connection has one task. Both drive the same HTTP engines.
+A Tokio connection is used again only from the runtime its task is in. A
+client can be shared by several runtimes, but they do not share connections,
+and a runtime that is not run keeps the places of those it has open.
 The blocking reader adapter reads ahead on a worker. Dropping an upload
 cannot interrupt an arbitrary synchronous read already in progress.
 Use an owned, finite reader for a known length, including each multipart
@@ -126,6 +129,9 @@ timer. What the timer would have done then never happens: with
 other limits ends the request, with `attempt_delay` off the next address is tried only when one fails,
 and with `ping_timeout` off an unanswered HTTP/2 ping is never followed by
 another. Any other value is a limit, however large.
+
+All of them run on `Config::clock`. Without one that is the operating system's
+clock for the blocking client, and that of the runtime for the Tokio client.
 
 The HTTP/2 control budget counts window updates and limits accumulated credit.
 Very long quiet sessions with frequent peer pings can reach the limit.
@@ -211,7 +217,9 @@ for Graph. Never advance on the basis of local read progress.
 `straumr_http_core::ClientConn` and `straumr_http_core::h2::conn::ClientConn` are the sans-IO protocol engines.
 A custom `Connector` establishes the route and returns a `Transport` with an
 origin stream implementing futures-io and the negotiated protocol.
-HTTP and WebSocket drivers call `Connector::connect_until` with an absolute
-deadline. `Error::connect_stage()` identifies where setup failed when known.
+HTTP and WebSocket drivers call `Connector::connect_until`, which ends the
+attempt at `Target::deadline`. That is a `Cutoff`, a deadline with the clock
+it is judged by. A connector with limits of its own takes them from it with
+`Cutoff::within`, so that one clock judges all of them. `Error::connect_stage()` identifies where setup failed when known.
 Use separate clients for different trust or proxy policies. Address
 overrides affect dialing only. The URL retains the logical authority.

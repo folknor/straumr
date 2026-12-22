@@ -24,33 +24,20 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## Server
 
-## STR-260 - An async handler moved off the blocking server blocks where it reads
+## STR-330 - A layer cannot wrap a reply's body without starting it
 
-`Borrowed::poll_read` in `straumr-server/src/web/blocking.rs` reads the upload
-from the socket in place, blocking, whoever polls it. Synchronous handlers no
-longer run on a thread that may not block, but an async layer or handler of
-`web::blocking::Server` that does `tokio::spawn` with the request reads the body
-on an executor thread, which then waits for the peer. Move: a read outside the
-connection's own scope (`sync::Leave`) asks the connection's thread for the
-data, as the other drivers' upload channel does. From reading, not run.
-
-## STR-261 - `into_reader` inside a layer leaves the app's worker limit
-
-`App::serve` attaches the app's `Offload` to a reply after the last layer. A
-layer that wraps a synchronous body, `next.run(req).await.into_reader()`, finds
-none yet and gets the process-wide workers: not under `App::max_workers`, not on
-the server's threads. A start that fails there is hidden in the new reader, so
-the client gets a cut-off 200 and not a 503. Move: `Next::run` attaches the
-`Offload` to a reply that has none, and the reader conversion can fail. From
-reading, not run.
-
-## STR-262 - A handler panic can go unreported when its waiter is cancelled
-
-`launch` in `straumr-server/src/web/sync.rs` reports a handler's panic itself
-only if handing it to the waiting exchange fails. If the exchange is cancelled
-after the panic was queued and before it was received, by a request timeout for
-one, the queue is dropped with it and nobody reports it. Move: the receiving side
-reports what it drops unread. From reading, not run.
+`Reply::into_reader` in `straumr-server/src/web/reply.rs` is the only way for a
+layer to put something around a body, and it starts a synchronous one there and
+then. So a producer runs for a HEAD request, for a head that the driver then
+refuses, and for a reply that an outer layer throws away, all of which the
+driver itself avoids, and a synchronous layer holds one place under
+`App::max_workers` while its body needs a second. The layer also has to build the
+head again. Move: a lazy `Reply::map_body` over the deferred start that `compress`
+already uses (`Source::Transform`), with `compress` as its first user. To settle:
+what it does with a buffered reply (one that answers a failed upload has to stay
+buffered, and a 204 has no body), when a known length survives, how the check of
+a body declared empty goes through it, and whether the blocking server can still
+run a wrapped synchronous source in place. From reading, not run.
 
 ## STR-300 - A parked session waits for a peer that takes no output
 
@@ -66,57 +53,30 @@ record already, the blocking one does not. From reading, not run.
 
 ---
 
-## TLS
-
-## STR-280 - `Config`'s offline checks read the clock a verifier was already given
-
-`Config::verify_server_chain`, `verify_server_path` and `verify_client_chain`
-in `tls/pki/verify.rs` take their time from the configuration. The README sends
-verifier callbacks to the first, though a callback is handed
-`PeerCertificates::verification_time`, so one that follows it judges the chain
-at a second reading. That is the split the handshake itself no longer has. Only
-`RootCertStore::verify_server` takes a time, and that one ignores the
-configuration's CRLs and signature policy. Move: let the three take the time,
-or a `PeerCertificates`. From reading, not run.
-
----
-
 ## HTTP
 
-## STR-150 - A connection's deadline is judged on two clocks
+## STR-320 - A PAC fetch gets the time again that passed before its request
 
-The HTTP client computes `Target::deadline` with its own clock on the driver's
-timebase. `HttpConnector` in `straumr-proxy` implements `Connector::connect`,
-not `connect_until`, so the clock it is given is lost, and `ProxyConnector`
-compares the deadline with its own `clock.now()`. Two clocks that disagree, or
-Tokio's paused time against the system clock, make a fresh deadline expired or
-a late one fresh. Clones of a `ProxyConnector` given another clock have the
-same trouble with the login and down lists they share. Move: the clock and the
-driver travel with the deadline through `Plan`, and the shared lists keep the
-clock they were made with. From reading, not run.
+`fetch` in `straumr-proxy/src/pac/script.rs` hands what is left of its cutoff to
+an HTTP client as a duration, and `Client::send` starts that from a new reading.
+A worker held up in between by longer than was left fetches past the cutoff, and
+what comes of it is kept for every caller. The clock is the same one, so only
+the time in between is granted twice. Move: a `Request` can carry a `Cutoff`
+that ends it beside its timeout, and the fetch passes its own on. From reading,
+not run.
 
-## STR-240 - Two public clock traits, joined by an adapter
+## STR-350 - The empty lines before a request travel with its head
 
-`straumr_http::Clock` takes a `Driver` on every call; `straumr_ws::tokio::Clock`
-takes none and speaks Tokio's `Instant`. `DialClock` in `straumr-ws/src/dial.rs`
-turns the first into the second, so a caller's clock serves a dialled
-connection, but a clock for both dialled and accepted ones has to implement
-both. Move, together with STR-150: one trait without a driver in `straumr-time`
-(`now`, `sleep_until`, and the bounded `wait_until` nobody can replace), chosen
-once where a driver starts (the caller's clock, or that runtime's own) and
-carried with the deadline from there. `Driver` then only picks the sockets. The
-blocking WebSocket can go on taking a function, since a plain `Read + Write`
-cannot promise wakeups.
-
-## STR-251 - A stray empty line makes an idle connection look busy
-
-`ServerConn` skips empty lines before a request line but counts them as the
-start of a head. After a complete request, a client that sends one more CR LF,
-as some old ones do after a POST, leaves `progress()` at `Head`, and closing then
-is `UnexpectedEof`. `straumr-server` with `HeadErrors::Detailed` answers that with
-a 400, or with a 408 when the idle time is over, to a client that asked for
-nothing. Move: while only empty lines have arrived, the connection stays `Idle`
-and the end of input is a clean close, with their bytes still counted against the
-start-line budget. The reference in `tests/common/reference.rs` states today's
-rule and changes with it. The engine's part is tested; the server's is from
-reading.
+`ServerConn` and `parse_request_head` keep the empty lines a client may send
+before a request in the head's bytes (`RawHead`), and in the input buffer until
+the request is done. Two things follow. An idle connection that got a stray
+empty line cannot free its input buffer or its field index
+(`Buffer::shrink` refuses unread bytes), whatever `idle_buffer_bytes` says, and
+each such line starts `idle_buffer_timeout` again for the response buffers. And
+`straumr-ws` refuses a WebSocket opening handed over by an HTTP server if an
+empty line came before it (`is_http11` in `src/head.rs` wants the start line at
+offset 0, and a row in `straumr-family-tests` pins that), though that line may
+belong to the request before. Move: the engine consumes the lines and only
+counts them, a head starts with its request line everywhere, `from_parts`
+accepts nothing else, and the check in `straumr-ws` goes. To settle: whether a
+standalone opening may then have them too. From reading, not run.

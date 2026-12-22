@@ -138,6 +138,14 @@ impl Engine {
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Pac> {
+        // Time that was spent before says nothing about a script, so nobody is
+        // asked for one, and this is not a network without one either.
+        #[cfg(any(windows, target_os = "macos"))]
+        if !matches!(source, Source::Text(_)) && time.is_spent() {
+            return Err(source.failure(crate::PacFailureCause::Evaluate(
+                crate::ScriptFailure::BudgetSpent,
+            )));
+        }
         // Native auto-detection returns one result for the whole search.
         // Only the script engine sees the individual WPAD candidates.
         #[cfg(windows)]
@@ -147,7 +155,7 @@ impl Engine {
                 _ => None,
             };
             let (this, target) = (Arc::clone(self), target.clone());
-            let ask = move |budget: &crate::tuning::Budget| {
+            let ask = move |budget: &straumr_http::Cutoff| {
                 this.session
                     .as_ref()
                     .ok_or(Error::NativePac(crate::NativePacFailure::WinHttpStart))

@@ -2,21 +2,34 @@
 use crate::{Proxy, Route, proxy::ProxyAddr};
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use straumr_http::Clock;
 
-#[derive(Default)]
-pub(crate) struct DownList(Mutex<HashMap<ProxyAddr, Instant>>);
+/// Proxies that could not be reached, and when, on the list's own clock: the
+/// attempts that report and ask need not be on the same one.
+pub(crate) struct DownList {
+    clock: Arc<dyn Clock>,
+    since: Mutex<HashMap<ProxyAddr, Instant>>,
+}
 
 impl DownList {
-    pub fn recovered(&self, proxy: &Proxy) {
-        crate::util::lock(&self.0).remove(&proxy.address());
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            since: Mutex::default(),
+        }
     }
 
-    pub fn mark(&self, proxy: &Proxy, now: Instant) {
+    pub fn recovered(&self, proxy: &Proxy) {
+        crate::util::lock(&self.since).remove(&proxy.address());
+    }
+
+    pub fn mark(&self, proxy: &Proxy) {
         let key = proxy.address();
-        let mut down = crate::util::lock(&self.0);
+        let now = self.clock.now();
+        let mut down = crate::util::lock(&self.since);
         if down.len() >= crate::tuning::DOWN_CAPACITY
             && !down.contains_key(&key)
             && let Some(oldest) = down
@@ -30,8 +43,9 @@ impl DownList {
     }
 
     /// A failure must never move a proxy behind a direct route.
-    pub fn order(&self, routes: &mut [Route], now: Instant, ttl: Duration) {
-        let mut down = crate::util::lock(&self.0);
+    pub fn order(&self, routes: &mut [Route], ttl: Duration) {
+        let now = self.clock.now();
+        let mut down = crate::util::lock(&self.since);
         down.retain(|_, at| now.saturating_duration_since(*at) < ttl);
         if !down.is_empty() {
             for proxies in routes.split_mut(|r| *r == Route::Direct) {

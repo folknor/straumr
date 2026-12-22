@@ -17,7 +17,7 @@ use straumr_proxy::{
 };
 use support::*;
 
-fn through(routes: &[&str]) -> ProxyConnector {
+fn resolver(routes: &[&str]) -> Resolver {
     let routes = routes
         .iter()
         .map(|r| match *r {
@@ -25,7 +25,14 @@ fn through(routes: &[&str]) -> ProxyConnector {
             url => Route::Proxy(Proxy::parse(url).unwrap()),
         })
         .collect();
-    ProxyConnector::new(Resolver::routes(routes)).with_timeout(Duration::from_secs(10))
+    Resolver::routes(routes)
+}
+const TEN: Duration = Duration::from_secs(10);
+fn through(routes: &[&str]) -> ProxyConnector {
+    ProxyConnector::new(resolver(routes)).with_timeout(TEN)
+}
+fn through_on(clock: Arc<Ahead>, routes: &[&str]) -> ProxyConnector {
+    ProxyConnector::new_with_clock(resolver(routes), clock).with_timeout(TEN)
 }
 fn at(addr: SocketAddr) -> Target {
     Target::new("smtp", "localhost", addr.port()).unwrap()
@@ -500,7 +507,7 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
     let second_addr = second.local_addr().unwrap();
     let (third, log) = proxy(Rules::default());
     let routes = [first, second_addr, third].map(|a| format!("http://{a}"));
-    let c = through(&[&routes[0], &routes[1], &routes[2]]).with_clock(clock);
+    let c = through_on(clock, &[&routes[0], &routes[1], &routes[2]]);
     let e = c.connect_blocking(&at(origin)).unwrap_err();
     assert!(matches!(e, Error::Timeout), "{e:?}");
     let dialled = second.accept().map(|(_, from)| from);
@@ -545,9 +552,7 @@ fn a_proxy_reached_too_late_is_not_blamed() {
             .map_err(std::io::Error::other)
     });
     let first = format!("https://localhost:{}", first.port());
-    let c = through(&[&first, &format!("http://{second}")])
-        .with_proxy_tls(policy)
-        .with_clock(clock);
+    let c = through_on(clock, &[&first, &format!("http://{second}")]).with_proxy_tls(policy);
     let e = c.connect_blocking(&at(origin)).unwrap_err();
     assert!(matches!(e, Error::Timeout), "{e:?}");
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
@@ -574,9 +579,7 @@ fn a_share_spent_before_the_dial_dials_nobody() {
         listener
     });
     let [proxy, origin] = quiet.each_ref().map(|l| l.local_addr().unwrap());
-    let c = through(&[&format!("https://{proxy}"), "direct"])
-        .with_proxy_tls(policy)
-        .with_clock(clock);
+    let c = through_on(clock, &[&format!("https://{proxy}"), "direct"]).with_proxy_tls(policy);
     let e = c.connect_blocking(&at(origin)).unwrap_err();
     assert!(matches!(e, Error::Timeout), "{e:?}");
     for listener in quiet {
@@ -601,7 +604,7 @@ fn an_answer_that_comes_too_late_is_not_followed_up() {
         drop(s.read_to_end(&mut rest));
         tx.send(rest).unwrap();
     });
-    let c = through(&[&format!("socks5h://u:p@{addr}")]).with_clock(clock);
+    let c = through_on(clock, &[&format!("socks5h://u:p@{addr}")]);
     let target = Target::new("x", "o.x", 1).unwrap();
     let e = c.connect_blocking(&target).unwrap_err();
     assert!(matches!(e, Error::Timeout), "{e:?}");

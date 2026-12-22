@@ -100,7 +100,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let pool_size = NonZeroUsize::new(opened_usize).ok_or("no connections")?;
     let base = config(wire, &dialed);
     let cfg = straumr_http::Config {
-        clock: Arc::new(CountingClock::new(&timers)),
+        clock: Some(Arc::new(CountingClock::new(&timers))),
         idle_pool: Some(IdlePool {
             timeout: pool_timeout,
             max_per_host: pool_size,

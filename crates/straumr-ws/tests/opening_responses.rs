@@ -176,13 +176,20 @@ async fn test_tokio_opening_deadline() {
     use tokio::time::Instant;
 
     let (server, _client) = tokio::io::duplex(4096);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let error = straumr_ws::tokio::accept_until(server, &straumr_ws::AcceptPolicy::new(), deadline)
-        .await
-        .err()
-        .unwrap();
+    let (start, limit) = (Instant::now(), Duration::from_secs(2));
+    let error =
+        straumr_ws::tokio::accept_until(server, &straumr_ws::AcceptPolicy::new(), &within(limit))
+            .await
+            .err()
+            .unwrap();
     assert!(error.is_timeout());
-    assert!(Instant::now() >= deadline);
+    assert!(start.elapsed() >= limit);
+}
+
+#[cfg(feature = "tokio")]
+fn within(limit: std::time::Duration) -> straumr_ws::Cutoff {
+    let clock = std::sync::Arc::new(straumr_ws::tokio::TokioClock::current());
+    straumr_ws::Cutoff::after(clock, limit)
 }
 
 /// The last instants of the clock, in both drivers. The opening is late, so
@@ -221,7 +228,7 @@ fn test_opening_deadline_can_be_the_last_instant() {
         .block_on(async {
             stream.set_nonblocking(true).unwrap();
             let stream = tokio::net::TcpStream::from_std(stream).unwrap();
-            straumr_ws::tokio::accept_until(stream, &policy, last.into())
+            straumr_ws::tokio::accept_until(stream, &policy, &within(huge))
                 .await
                 .unwrap();
         });
@@ -232,14 +239,11 @@ fn test_opening_deadline_can_be_the_last_instant() {
 #[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn test_tokio_opening_survives_the_steps_of_its_wait() {
-    use tokio::time::Instant;
-
     let (server, mut client) = tokio::io::duplex(4096);
-    let start = Instant::now();
-    let deadline = start + straumr_time::MAX_WAIT * 3;
+    let deadline = within(straumr_time::MAX_WAIT * 3);
     let request = b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
     let policy = straumr_ws::AcceptPolicy::new();
-    let accept = straumr_ws::tokio::accept_until(server, &policy, deadline);
+    let accept = straumr_ws::tokio::accept_until(server, &policy, &deadline);
     let send = async {
         use tokio::io::AsyncWriteExt;
         client.write_all(&request[..40]).await.unwrap();
@@ -249,7 +253,7 @@ async fn test_tokio_opening_survives_the_steps_of_its_wait() {
     };
     let (accepted, _client) = tokio::join!(accept, send);
     accepted.unwrap();
-    assert!(Instant::now() < deadline);
+    assert!(!deadline.expired());
 }
 
 #[test]

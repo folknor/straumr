@@ -13,7 +13,7 @@ default = ["public-suffix"]
 public-suffix = ["straumr-http?/public-suffix"]
 # The async driver. It needs tokio for its traits, its timer, and to ask
 # whether a task has used its share of a turn.
-tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "straumr-http?/tokio"]
+tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "straumr-time/tokio", "straumr-http?/tokio"]
 # Open connections from a URL, with the sockets and TLS of straumr-http.
 dial = ["dep:straumr-http", "dep:futures-lite"]
 # Whom `dial` trusts by default.

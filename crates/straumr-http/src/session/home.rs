@@ -1,0 +1,80 @@
+//! Where the task of a connection runs.
+use super::*;
+
+/// What runs the task of a connection: a thread of its own, or a Tokio
+/// runtime, which has to be run itself for the connection to go on.
+#[derive(Clone)]
+pub(crate) enum Home {
+    #[cfg(feature = "blocking")]
+    Thread,
+    #[cfg(feature = "tokio")]
+    Runtime(tokio::runtime::Handle),
+}
+
+impl PartialEq for Home {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(feature = "blocking")]
+            (Self::Thread, Self::Thread) => true,
+            #[cfg(feature = "tokio")]
+            (Self::Runtime(a), Self::Runtime(b)) => a.id() == b.id(),
+            #[cfg(all(feature = "blocking", feature = "tokio"))]
+            _ => false,
+        }
+    }
+}
+
+impl Home {
+    pub(crate) fn current(driver: Driver) -> Self {
+        match driver {
+            #[cfg(feature = "blocking")]
+            Driver::Blocking => Self::Thread,
+            #[cfg(feature = "tokio")]
+            Driver::Tokio => Self::Runtime(tokio::runtime::Handle::current()),
+        }
+    }
+
+    /// The driver's own clock, that of this runtime.
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        match self {
+            #[cfg(feature = "blocking")]
+            Self::Thread => Driver::Blocking.clock(),
+            #[cfg(feature = "tokio")]
+            Self::Runtime(runtime) => Arc::new(straumr_time::TokioClock::from(runtime.clone())),
+        }
+    }
+
+    /// Runs `work` here whatever thread polls it: a socket is served by the
+    /// runtime it was opened in, which has to be the one with its task.
+    pub(crate) async fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| {
+            #[cfg(feature = "tokio")]
+            let _entered = match self {
+                #[cfg(feature = "blocking")]
+                Self::Thread => None,
+                Self::Runtime(runtime) => Some(runtime.enter()),
+            };
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// The caller may have been moved to another runtime since.
+    pub(super) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Result<()> {
+        match self {
+            #[cfg(feature = "blocking")]
+            Self::Thread => {
+                std::thread::Builder::new()
+                    .name("straumr-http".into())
+                    .spawn(move || futures_lite::future::block_on(task))
+                    .map_err(|e| Error::with_source(ErrorKind::Spawn, e))?;
+            }
+            #[cfg(feature = "tokio")]
+            Self::Runtime(runtime) => {
+                runtime.spawn(task);
+            }
+        }
+        Ok(())
+    }
+}

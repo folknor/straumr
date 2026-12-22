@@ -125,16 +125,21 @@ fn driver_expect() {
         t.join().unwrap();
     }
 }
-/// The system clock, and how far ahead each timer was armed.
-#[derive(Default)]
-struct Recorder(std::sync::Mutex<Vec<Duration>>);
+/// The driver's own clock, and how far ahead each timer was armed.
+struct Recorder {
+    clock: Arc<dyn Clock>,
+    armed: std::sync::Mutex<Vec<Duration>>,
+}
 impl Recorder {
-    fn arm(&self, at: std::time::Instant, now: std::time::Instant) {
-        self.0.lock().unwrap().push(at.duration_since(now));
+    fn new(driver: Driver) -> Arc<Self> {
+        Arc::new(Self {
+            clock: driver.clock(),
+            armed: std::sync::Mutex::default(),
+        })
     }
     /// None for a timeout that is off. A finite one is armed, in steps.
     fn check(&self, timeout: Duration) {
-        let armed = self.0.lock().unwrap();
+        let armed = self.armed.lock().unwrap();
         assert_eq!(armed.is_empty(), timeout == Duration::MAX, "{armed:?}");
         let day = Duration::from_secs(24 * 60 * 60);
         assert!(armed.iter().all(|ahead| *ahead <= day), "{armed:?}");
@@ -142,24 +147,18 @@ impl Recorder {
 }
 impl Clock for Recorder {
     fn now(&self) -> std::time::Instant {
-        SystemClock.now()
+        self.clock.now()
     }
     fn sleep_until(&self, at: std::time::Instant) -> Sleep {
-        self.arm(at, self.now());
-        SystemClock.sleep_until(at)
-    }
-    fn now_on(&self, driver: Driver) -> std::time::Instant {
-        SystemClock.now_on(driver)
-    }
-    fn sleep_on(&self, at: std::time::Instant, driver: Driver) -> Sleep {
-        self.arm(at, self.now_on(driver));
-        SystemClock.sleep_on(at, driver)
+        let ahead = at.duration_since(self.now());
+        self.armed.lock().unwrap().push(ahead);
+        self.clock.sleep_until(at)
     }
 }
 /// Every timeout off, or as long as a finite one can be.
 fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Config {
     let mut cfg = Config {
-        clock: Arc::<Recorder>::clone(clock),
+        clock: Some(Arc::<Recorder>::clone(clock)),
         protocol,
         connect_timeout: timeout,
         head_timeout: timeout,
@@ -236,7 +235,7 @@ fn driver_timeouts_can_be_off_or_huge() {
             (Protocol::Http1, late_h1_peer()),
             (Protocol::Http2, late_h2_peer()),
         ] {
-            let clock = Arc::default();
+            let clock = Recorder::new(Driver::Blocking);
             let client = BlockingClient::new(patient(protocol, timeout, &clock));
             let mut request = first_request(protocol, &url);
             request.timeout = Some(timeout);
@@ -264,7 +263,7 @@ fn tokio_timeouts_can_be_off_or_huge() {
             (Protocol::Http1, late_h1_peer()),
             (Protocol::Http2, late_h2_peer()),
         ] {
-            let clock = Arc::default();
+            let clock = runtime.block_on(async { Recorder::new(Driver::Tokio) });
             runtime.block_on(async {
                 let client = Client::tokio(patient(protocol, timeout, &clock));
                 let response = client.send(first_request(protocol, &url)).await.unwrap();
@@ -280,6 +279,95 @@ fn tokio_timeouts_can_be_off_or_huge() {
             clock.check(timeout);
         }
     }
+}
+/// The first runtime still exists, but nobody runs it, nor the connection it
+/// has open. The request goes out on a new one. A response read elsewhere
+/// keeps the clock of the runtime it came from.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_client_does_not_wait_for_a_runtime_that_stands_still() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let peer = thread::spawn(move || {
+        let open: Vec<_> = (0..2)
+            .map(|_| {
+                let mut s = accept(&listener);
+                head(&mut s);
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+                s
+            })
+            .collect();
+        drop(open);
+    });
+    let runtimes = [(); 2].map(|()| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    });
+    // The second runtime's time is far behind the first's.
+    let long = Duration::from_secs(3600);
+    runtimes[0].block_on(async {
+        tokio::time::pause();
+        tokio::time::advance(long).await;
+        tokio::time::resume();
+    });
+    let client = Client::tokio(setup());
+    let get = || Request::get(&url).unwrap();
+    let ask = |runtime: &tokio::runtime::Runtime| runtime.block_on(client.send(get())).unwrap();
+    let text = |runtime: &tokio::runtime::Runtime, response: Response| {
+        assert_eq!(runtime.block_on(response.text()).unwrap(), "ok");
+    };
+    let [first, second] = &runtimes;
+    let response = ask(first);
+    text(first, response);
+    let response = ask(second);
+    // All of it has arrived, so any runtime can hand it out.
+    second.block_on(async { tokio::time::sleep(T).await });
+    text(first, response);
+    peer.join().unwrap();
+}
+/// The request is polled elsewhere for a while, on a runtime that serves no
+/// sockets. The connection is opened where the request began all the same.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_socket_belongs_to_the_runtime_of_its_connection() {
+    use futures_lite::future::{poll_once, yield_now};
+    struct Slow(std::net::SocketAddr);
+    impl Resolver for Slow {
+        fn resolve(&self, _: &str, _: u16) -> Resolve {
+            let addr = self.0;
+            Box::pin(async move {
+                yield_now().await;
+                Ok(vec![addr])
+            })
+        }
+    }
+    let (url, peer) = server(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+    let port = Url::parse(&url).unwrap().port().unwrap();
+    let home = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let other = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let client = Client::tokio(Config {
+        resolver: Some(Arc::new(Slow(([127, 0, 0, 1], port).into()))),
+        ..setup()
+    });
+    let mut send = Box::pin(client.send(Request::get("http://o.test/").unwrap()));
+    assert!(home.block_on(poll_once(&mut send)).is_none());
+    // It resolves and dials here.
+    assert!(other.block_on(poll_once(&mut send)).is_none());
+    let page = home.block_on(async { send.await.unwrap().text().await });
+    assert_eq!(page.unwrap(), "ok");
+    peer.join().unwrap();
 }
 struct Never(AtomicUsize);
 impl Connector for Never {
@@ -1529,7 +1617,7 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
     struct Slow;
     impl Connector for Slow {
         fn connect(&self, target: Target) -> Connect {
-            assert!(target.deadline.left(std::time::Instant::now()) <= T);
+            assert!(target.deadline.left() <= T);
             Box::pin(async move {
                 thread::sleep(T * 2);
                 Ok(Transport::origin(

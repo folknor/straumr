@@ -19,15 +19,16 @@ use std::{
         atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use straumr_http::Deadline;
+use straumr_http::{Clock, Cutoff};
+use straumr_time::Limit;
 
 type Observer = dyn Fn(&Target, &Error) + Send + Sync;
-#[derive(Default)]
+/// Both lists keep the one clock they were made with. An attempt can be on
+/// any other, which nobody else could compare with.
 struct Shared {
     logins: Logins,
-    /// Proxies that could not be reached, and when.
     down: DownList,
 }
 
@@ -40,7 +41,8 @@ struct Shared {
 #[derive(Clone)]
 pub struct ProxyConnector {
     pub(crate) entropy: Arc<dyn straumr_tls::tls::EntropySource>,
-    pub(crate) clock: Arc<dyn straumr_http::Clock>,
+    /// Of the connections opened here. An HTTP client brings its own.
+    clock: Option<Arc<dyn Clock>>,
     resolver: Resolver,
     timeout: Duration,
     keepalive: Option<Duration>,
@@ -72,27 +74,18 @@ pub(crate) enum Budget {
     Shared,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Plan {
-    pub end: Deadline,
+    pub end: Cutoff,
     pub budget: Budget,
     pub mode: Mode,
 }
 
 impl Plan {
-    fn tunnel(end: Deadline) -> Self {
-        Self {
-            end,
-            budget: Budget::Full,
-            mode: Mode::Tunnel,
-        }
-    }
-
-    fn share(self, now: Instant, remaining: usize) -> Self {
+    fn share(&self, remaining: usize) -> Self {
         let count = u32::try_from(remaining).unwrap_or(u32::MAX);
         Self {
-            end: self.end.share(now, count),
-            ..self
+            end: self.end.share(count),
+            ..*self
         }
     }
 }
@@ -153,8 +146,7 @@ enum Phase {
 /// start another one, and whatever begins that late is no evidence about the
 /// peer: only a wait on the network that began in time is.
 struct Attempt {
-    clock: Arc<dyn straumr_http::Clock>,
-    end: Deadline,
+    end: Cutoff,
     waiting: AtomicU8,
 }
 
@@ -164,17 +156,15 @@ impl Attempt {
     /// Something began after the time was up. It stays that way.
     const LATE: u8 = 2;
 
-    fn new(clock: Arc<dyn straumr_http::Clock>, end: Deadline) -> Self {
+    fn new(end: Cutoff) -> Self {
         Self {
-            clock,
             end,
             waiting: AtomicU8::new(Self::LOCAL),
         }
     }
-    /// The only place the clock is read for an attempt. A lookup worker's
-    /// thread asks too, so the clock must not depend on the thread.
+    /// A lookup worker's thread asks too.
     fn expired(&self) -> bool {
-        self.end.passed(self.clock.now())
+        self.end.expired()
     }
     /// Asked before each operation of the attempt.
     fn start(&self) -> Result<()> {
@@ -214,6 +204,11 @@ impl Attempt {
             self.change(Self::LOCAL, next);
         }
     }
+    /// The first address of a dial was tried. The dial had found that it was
+    /// not too late, and a second look could only contradict it.
+    fn peer(&self) {
+        self.change(Self::LOCAL, Self::NETWORK);
+    }
     /// A lookup's worker thread and the attempt never write at the same time:
     /// the attempt waits for the worker.
     fn change(&self, from: u8, to: u8) {
@@ -226,7 +221,8 @@ impl Attempt {
         let this = Arc::clone(self);
         Waits::new(move |wait| match wait {
             Wait::Local => this.local(),
-            Wait::Network => this.network(),
+            Wait::Resolver => this.network(),
+            Wait::Peer => this.peer(),
         })
     }
     /// An error with what it interrupted. The result of an operation that
@@ -253,7 +249,7 @@ impl Attempt {
                 work.await.map_err(|e| self.judge(e))
             },
             async {
-                self.clock.wait_until(self.end).await;
+                self.end.wait().await;
                 Err(self.judge(Error::Timeout))
             },
         )
@@ -303,36 +299,28 @@ impl Error {
     }
 }
 
-/// Run `f` until `end`. Once the time is up it is neither started nor polled.
-pub(crate) async fn until<T>(
-    clock: &dyn straumr_http::Clock,
-    end: Deadline,
-    f: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let late = async {
-        clock.wait_until(end).await;
-        Err(Error::Timeout)
-    };
-    let mut f = std::pin::pin!(f);
-    // The timer only wakes. It can be behind a clock that was moved.
-    let work = std::future::poll_fn(|cx| {
-        if end.passed(clock.now()) {
-            return Poll::Ready(Err(Error::Timeout));
-        }
-        f.as_mut().poll(cx)
-    });
-    let result = future::or(late, work).await;
-    // The time can run out during the poll that ends the work.
-    if result.is_ok() && end.passed(clock.now()) {
-        return Err(Error::Timeout);
-    }
-    result
-}
-
 impl ProxyConnector {
+    /// On the clock that the resolver was given, if any.
     pub fn new(resolver: Resolver) -> Self {
+        let lists = Arc::clone(resolver.clock());
+        let own = resolver.given_clock().cloned();
+        Self::on(resolver, lists, own)
+    }
+
+    /// `clock` times the connections opened here, and what is remembered of
+    /// refused logins and of proxies that are down. The latter outlives a
+    /// connection and is shared by every clone, so the clock has to as well.
+    ///
+    /// Through an [`HttpConnector`](crate::HttpConnector) a connection runs on
+    /// the clock of the HTTP client or the WebSocket dialer that asks for it,
+    /// this connector's own time limit included.
+    pub fn new_with_clock(resolver: Resolver, clock: Arc<dyn Clock>) -> Self {
+        Self::on(resolver, Arc::clone(&clock), Some(clock))
+    }
+
+    fn on(resolver: Resolver, lists: Arc<dyn Clock>, clock: Option<Arc<dyn Clock>>) -> Self {
         Self {
-            clock: Arc::clone(resolver.clock()),
+            clock,
             resolver,
             entropy: Arc::new(straumr_tls::rng::OsRng),
             // Let the proxy report its own timeout before the HTTP client does.
@@ -347,18 +335,15 @@ impl ProxyConnector {
             origin_tls: TlsPolicy::default(),
             provider: None,
             observer: None,
-            shared: Arc::default(),
+            shared: Arc::new(Shared {
+                logins: Logins::new(Arc::clone(&lists)),
+                down: DownList::new(lists),
+            }),
         }
     }
     /// Supplies entropy for tunnel and forwarding Digest authentication.
     pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::tls::EntropySource>) -> Self {
         self.entropy = entropy;
-        self
-    }
-
-    /// Supplies timestamps and deadline wakeups for connection attempts.
-    pub fn with_clock(mut self, clock: Arc<dyn straumr_http::Clock>) -> Self {
-        self.clock = clock;
         self
     }
 
@@ -446,36 +431,22 @@ impl ProxyConnector {
     /// Open a stream to the target on async-io sockets. It works under any
     /// executor. TLS to the origin is up to the caller.
     pub async fn connect(&self, target: &Target) -> Result<Tunnel> {
-        let end = self.deadline();
-        self.report(
-            target,
-            self.open(
-                target,
-                None,
-                Driver::Blocking,
-                self.keepalive,
-                Plan::tunnel(end),
-            )
-            .await
-            .map(|(t, _)| t),
-        )
+        self.tunnel(target, Driver::Blocking).await
     }
     /// The same on sockets of the tokio runtime this is called in.
     #[cfg(feature = "tokio")]
     pub async fn connect_tokio(&self, target: &Target) -> Result<Tunnel> {
-        let end = self.deadline();
-        self.report(
-            target,
-            self.open(
-                target,
-                None,
-                Driver::Tokio,
-                self.keepalive,
-                Plan::tunnel(end),
-            )
-            .await
-            .map(|(t, _)| t),
-        )
+        self.tunnel(target, Driver::Tokio).await
+    }
+    async fn tunnel(&self, target: &Target, reactor: Driver) -> Result<Tunnel> {
+        let clock = self.clock.clone().unwrap_or_else(|| reactor.clock());
+        let plan = Plan {
+            end: Cutoff::after(clock, self.timeout),
+            budget: Budget::Full,
+            mode: Mode::Tunnel,
+        };
+        let opened = self.open(target, None, reactor, self.keepalive, plan);
+        self.report(target, opened.await.map(|(t, _)| t))
     }
     /// The same for blocking code. The socket has no timeouts set.
     pub fn connect_blocking(&self, target: &Target) -> Result<BlockingTunnel> {
@@ -489,8 +460,15 @@ impl ProxyConnector {
         }
         result
     }
-    pub(crate) fn deadline(&self) -> Deadline {
-        Deadline::after(self.clock.now(), self.timeout)
+    /// The time under a deadline from outside, and whose limit it is.
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn within(&self, outer: &Cutoff) -> (Cutoff, Budget) {
+        let (end, first) = outer.cap(self.timeout);
+        let budget = match first {
+            Limit::Added => Budget::Full,
+            Limit::Outer => Budget::Shared,
+        };
+        (end, budget)
     }
     /// `address` replaces the resolved address of the origin. A proxy is
     /// asked for that address then.
@@ -503,20 +481,17 @@ impl ProxyConnector {
         plan: Plan,
     ) -> Result<Opened> {
         let lookup = self.resolver.lookup_async(target);
-        let mut routes = until(self.clock.as_ref(), plan.end, lookup).await?;
-        self.shared
-            .down
-            .order(&mut routes, self.clock.now(), self.down_ttl);
+        let mut routes = plan.end.race(lookup, Error::Timeout).await?;
+        self.shared.down.order(&mut routes, self.down_ttl);
         let asked = match address {
             Some(a) => target.at_address(a)?,
             None => target.clone(),
         };
         let mut last = Error::Timeout;
         for (index, route) in routes.iter().enumerate() {
-            let now = self.clock.now();
-            let share = plan.share(now, routes.len() - index);
+            let share = plan.share(routes.len() - index);
             // Without time a route is not tried, so it has not failed either.
-            if share.end.passed(now) {
+            if share.end.expired() {
                 return Err(Error::Timeout);
             }
             let failure = match self.attempt(route, &asked, reactor, keepalive, share).await {
@@ -543,7 +518,7 @@ impl ProxyConnector {
         keepalive: Option<Duration>,
         plan: Plan,
     ) -> std::result::Result<Opened, Failure> {
-        let current = Arc::new(Attempt::new(Arc::clone(&self.clock), plan.end));
+        let current = Arc::new(Attempt::new(plan.end));
         let Route::Proxy(proxy) = route else {
             let work = async {
                 let waits = current.waits();
@@ -551,7 +526,7 @@ impl ProxyConnector {
                     .await
                     .map_err(Error::origin_dial)?;
                 current.start()?;
-                let socket = dial(list, reactor, keepalive, &waits)
+                let socket = dial(list, reactor, keepalive, &current.end, &waits)
                     .await
                     .map_err(Error::origin_dial)?;
                 Ok((Tunnel(Inner::Tcp(socket)), None))
@@ -576,7 +551,7 @@ impl ProxyConnector {
             Err((error, phase)) => {
                 let reach = seen.reach.get();
                 if error.marks_down(reach, plan.budget, phase) {
-                    self.shared.down.mark(proxy, self.clock.now());
+                    self.shared.down.mark(proxy);
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
                 }
                 Err(error.fallback(reach, seen.refusal, phase))
@@ -585,10 +560,7 @@ impl ProxyConnector {
     }
 
     pub(crate) async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
-        self.shared
-            .logins
-            .admit_with_clock(proxy, &self.clock, self.login_backoff)
-            .await
+        self.shared.logins.admit(proxy, self.login_backoff).await
     }
 
     async fn via_proxy(
@@ -692,7 +664,7 @@ impl ProxyConnector {
             .await
             .map_err(Error::proxy_dial)?;
         seen.attempt.start()?;
-        let socket = dial(list, reactor, keepalive, &waits)
+        let socket = dial(list, reactor, keepalive, &seen.attempt.end, &waits)
             .await
             .map_err(Error::proxy_dial)?;
         let Some(session) = session else {
@@ -1220,13 +1192,54 @@ mod tests {
         }
     }
 
+    /// An address that nobody tried is no evidence, and what was found out
+    /// about others before the time ran out is not all there is to know.
+    #[test]
+    fn a_dial_without_time_is_a_timeout() {
+        use straumr_http::socket::DialError::Expired;
+        for error in [Error::proxy_dial(Expired), Error::origin_dial(Expired)] {
+            assert!(matches!(error, Error::Timeout));
+        }
+    }
+
+    /// The limit that is first decides whether a timeout is the proxy's.
+    #[cfg(feature = "http-connector")]
+    #[test]
+    fn a_shorter_deadline_from_outside_is_shared() {
+        struct Still(std::time::Instant);
+        impl Clock for Still {
+            fn now(&self) -> std::time::Instant {
+                self.0
+            }
+            fn sleep_until(&self, _: std::time::Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let clock = Arc::new(Still(crate::tuning::monotonic_now()));
+        let second = Duration::from_secs(1);
+        for (own, outer, budget) in [
+            (second, second * 2, Budget::Full),
+            (second, second, Budget::Full),
+            (second * 2, second, Budget::Shared),
+            (second, Duration::MAX, Budget::Full),
+            (Duration::MAX, second, Budget::Shared),
+            (Duration::MAX, Duration::MAX, Budget::Full),
+        ] {
+            let c = ProxyConnector::default().with_timeout(own);
+            let (end, first) = c.within(&Cutoff::after(Arc::<Still>::clone(&clock), outer));
+            assert!(first == budget, "{own:?} {outer:?}");
+            assert_eq!(end.left(), own.min(outer));
+        }
+    }
+
     /// Only a wait on the network that began in time is evidence, and it stays
     /// that when it is polled late. What begins late counts for nothing, not
     /// even with a failure of its own.
     #[test]
     fn what_begins_too_late_is_no_evidence() {
+        use std::time::Instant;
         struct Manual(std::sync::Mutex<Instant>);
-        impl straumr_http::Clock for Manual {
+        impl Clock for Manual {
             fn now(&self) -> Instant {
                 *self.0.lock().unwrap()
             }
@@ -1238,6 +1251,8 @@ mod tests {
         // Whether each step comes before or after the end, and the verdict on
         // a refusal and on a timeout.
         let begin = |a: &Attempt| a.network();
+        // The dial judged the time itself.
+        let peer = |a: &Attempt| a.peer();
         let answered = |a: &Attempt| a.local();
         let next = |a: &Attempt| drop(a.start());
         let message = |a: &Attempt| drop(a.start_message());
@@ -1257,13 +1272,14 @@ mod tests {
             // A message begun in time and never taken, and one begun late.
             (&[&message], &[&more], true, true),
             (&[&begin], &[&message], false, false),
-        ] as [(&[Do<'_>], &[Do<'_>], bool, bool); 12]
+            (&[], &[&peer], true, true),
+            (&[&begin], &[&next, &peer], false, false),
+        ] as [(&[Do<'_>], &[Do<'_>], bool, bool); 14]
         {
             let start = crate::tuning::monotonic_now();
             let clock = Arc::new(Manual(std::sync::Mutex::new(start)));
             let second = Duration::from_secs(1);
-            let attempt =
-                Attempt::new(Arc::<Manual>::clone(&clock), Deadline::after(start, second));
+            let attempt = Attempt::new(Cutoff::after(Arc::<Manual>::clone(&clock), second));
             early.iter().for_each(|step| step(&attempt));
             *clock.0.lock().unwrap() += second;
             late.iter().for_each(|step| step(&attempt));

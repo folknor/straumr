@@ -209,6 +209,119 @@ async fn the_tokio_client() {
     assert_eq!(page.text().await.unwrap(), "origin");
 }
 
+/// The connector judges the client's deadline on the client's clock.
+mod clocks {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use straumr_http::{Clock, Sleep, SystemClock};
+    use straumr_proxy::{Proxy, Route};
+
+    /// Stands still, so on the system's clock its deadlines are soon past.
+    struct Still(Instant);
+    impl Clock for Still {
+        fn now(&self) -> Instant {
+            self.0
+        }
+        fn sleep_until(&self, _: Instant) -> Sleep {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    /// An hour ahead, so on the system's clock its deadlines are far off.
+    struct Ahead;
+    impl Clock for Ahead {
+        fn now(&self) -> Instant {
+            SystemClock.now() + HOUR
+        }
+        fn sleep_until(&self, at: Instant) -> Sleep {
+            SystemClock.sleep_until(at - HOUR)
+        }
+    }
+
+    fn config(resolver: Resolver, timeout: Duration) -> Config {
+        Config {
+            connector: Arc::new(HttpConnector::new(ProxyConnector::new(resolver))),
+            connect_timeout: timeout,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn a_fresh_deadline_is_not_taken_for_a_late_one() {
+        let (origin, _) = http_origin();
+        let (addr, _) = proxy(Rules::default());
+        let timeout = Duration::from_millis(50);
+        let clock = Arc::new(Still(SystemClock.now()));
+        std::thread::sleep(timeout * 2);
+        let c = BlockingClient::new(Config {
+            clock: Some(clock),
+            ..config(explicit(&format!("http://{addr}")), timeout)
+        });
+        let url = format!("http://localhost:{}/", origin.port());
+        let page = c.send(Request::get(&url).unwrap()).unwrap();
+        assert_eq!(page.text().unwrap(), "origin");
+    }
+
+    /// The first proxy never answers. Its share of the time is a share of what
+    /// the client gives, not of the connector's own longer limit.
+    #[test]
+    fn a_silent_proxy_leaves_time_on_the_clients_clock() {
+        let (origin, _) = http_origin();
+        let (live, _) = proxy(Rules::default());
+        let silent = serve(|_s| std::thread::sleep(LIMIT));
+        let routes = [silent, live]
+            .map(|a| Route::Proxy(Proxy::parse(&format!("http://{a}")).unwrap()))
+            .to_vec();
+        let c = BlockingClient::new(Config {
+            clock: Some(Arc::new(Ahead)),
+            ..config(Resolver::routes(routes), Duration::from_secs(2))
+        });
+        let url = format!("http://localhost:{}/", origin.port());
+        let page = c.send(Request::get(&url).unwrap()).unwrap();
+        assert_eq!(page.text().unwrap(), "origin");
+    }
+
+    /// The time that ran out was the client's. The connector says so itself.
+    #[test]
+    fn a_deadline_of_the_client_is_reported_with_its_cause() {
+        let silent = serve(|_s| std::thread::sleep(LIMIT));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let routes = ProxyConnector::new(explicit(&format!("http://{silent}")))
+            .on_failure(move |_, e| log.lock().unwrap().push(format!("{e:?}")));
+        let c = BlockingClient::new(Config {
+            clock: Some(Arc::new(Ahead)),
+            connector: Arc::new(HttpConnector::new(routes)),
+            ..config(Resolver::direct(), Duration::from_millis(100))
+        });
+        let error = c.send(Request::get("http://o.x/").unwrap()).err().unwrap();
+        assert_eq!(error.kind(), straumr_http::ErrorKind::ConnectTimeout);
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(matches!(
+            source.downcast_ref::<straumr_proxy::Error>(),
+            Some(straumr_proxy::Error::Timeout)
+        ));
+        assert_eq!(*seen.lock().unwrap(), ["Timeout"]);
+    }
+
+    /// Tokio's clock stood still for a while and runs again.
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn the_runtimes_clock_need_not_be_the_systems() {
+        let (origin, _) = http_origin();
+        let (addr, _) = proxy(Rules::default());
+        let timeout = Duration::from_secs(1);
+        tokio::time::pause();
+        std::thread::sleep(timeout * 2);
+        tokio::time::resume();
+        let c = straumr_http::Client::tokio(config(explicit(&format!("http://{addr}")), timeout));
+        let url = format!("http://localhost:{}/", origin.port());
+        let page = c.send(Request::get(&url).unwrap()).await.unwrap();
+        assert_eq!(page.text().await.unwrap(), "origin");
+    }
+}
+
 #[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
 mod pac {
     use super::*;

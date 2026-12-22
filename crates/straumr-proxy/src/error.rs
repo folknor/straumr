@@ -102,6 +102,7 @@ impl Error {
     pub(crate) fn origin_dial(e: DialError) -> Self {
         match e {
             DialError::Local(e) => Self::LocalSocket(e),
+            DialError::Expired => Self::Timeout,
             e => Self::OriginDial(e.into()),
         }
     }
@@ -109,6 +110,7 @@ impl Error {
         match e {
             DialError::Local(e) => Self::LocalSocket(e),
             DialError::NoRoute(e) => Self::ProxyNoRoute(e),
+            DialError::Expired => Self::Timeout,
             e => Self::ProxyDial(e.into()),
         }
     }

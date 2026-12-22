@@ -3,6 +3,11 @@
 
 use std::time::{Duration, Instant};
 
+mod clock;
+#[cfg(feature = "tokio")]
+pub use clock::TokioClock;
+pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep};
+
 /// The longest step in waiting for a deadline. Some timers refuse or overflow
 /// on a distant instant, though the clock can represent it.
 pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);

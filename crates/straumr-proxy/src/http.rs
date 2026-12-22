@@ -1,12 +1,12 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
     Error, ProxyConnector, Target, TargetScheme,
-    connector::{Budget, Plan, until},
+    connector::Plan,
     forward::{Forward, Mode},
 };
 use straumr_http::{
-    Connect, ConnectStage, Connector, Error as HttpError, ErrorKind, ForwardProxy, Protocol,
-    Transport,
+    ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Error as HttpError, ErrorKind,
+    ForwardProxy, Protocol, Transport,
 };
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -40,15 +40,10 @@ impl HttpConnector {
         request: &straumr_http::Target,
         target: &Target,
     ) -> crate::Result<Transport> {
-        let limit = self.routes.deadline();
-        let end = request.deadline.min(limit);
+        let (end, budget) = self.routes.within(&request.deadline);
         let plan = Plan {
-            end,
-            budget: if end == limit {
-                Budget::Full
-            } else {
-                Budget::Shared
-            },
+            end: end.clone(),
+            budget,
             mode: Mode::for_request(self.forward, request, target),
         };
         let (tunnel, forward) = self
@@ -72,13 +67,13 @@ impl HttpConnector {
                 })),
             });
         }
-        until(self.routes.clock.as_ref(), end, async {
+        let ready = async {
             request
                 .origin(tunnel, &self.routes.origin_tls)
                 .await
                 .map_err(Error::OriginTls)
-        })
-        .await
+        };
+        end.race(ready, Error::Timeout).await
     }
 }
 struct Exchange {
@@ -122,6 +117,17 @@ impl Connector for HttpConnector {
     fn connect(&self, target: straumr_http::Target) -> Connect {
         let this = self.clone();
         Box::pin(async move { this.open(target).await })
+    }
+
+    /// Every step of `open` ends at the deadline by itself. Ended from outside
+    /// it would leave no error to report, nor to say what took so long.
+    fn connect_until<'a>(
+        &'a self,
+        target: straumr_http::Target,
+        _: Option<&'a dyn straumr_http::Resolver>,
+        _: &'a ClientLimits,
+    ) -> ConnectUntil<'a> {
+        Box::pin(self.open(target))
     }
 }
 /// A failure while opening the connection, before any request on it: it

@@ -88,23 +88,23 @@
 
 use std::{
     fmt,
-    future::{Future, poll_fn},
+    future::poll_fn,
     io,
     mem::MaybeUninit,
     ops::DerefMut,
-    pin::{Pin, pin},
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Wake, Waker, ready},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ::tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     task::coop::has_budget_remaining,
-    time::{Instant, sleep_until},
 };
 
-use straumr_time::Deadline;
+pub use straumr_time::TokioClock;
+use straumr_time::{Clock, Cutoff, Deadline, Sleep};
 
 use crate::{
     AcceptPolicy, ClientHandshake, ServerHandshake,
@@ -348,54 +348,18 @@ impl Turn<'_, '_> {
 // ---------------------------------------------------------------------------
 // The connection and its stream
 
-/// A monotonic clock and its timers for an upgraded WebSocket.
-///
-/// Both halves use the same clock. Calls run under the connection lock, and
-/// so do the polls and the drop of a sleep: none may block or reenter the
-/// connection. A clock must release its own locks before it wakes a task,
-/// which may read the clock at once.
-pub trait Clock: Send + Sync {
-    /// A nondecreasing timestamp.
-    fn now(&self) -> Instant;
-
-    /// Wake the polling task and complete when [`Self::now`] reaches
-    /// `deadline`, which is at most [`straumr_time::MAX_WAIT`] ahead. The
-    /// driver may drop the timer early.
-    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-}
-
-struct TokioClock;
-
-impl Clock for TokioClock {
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        // budget: fixed: one timer
-        Box::pin(sleep_until(deadline))
-    }
-}
-
-/// The instant to arm a timer for, which can come before `end`.
-fn wake(now: Instant, end: Instant) -> Instant {
-    Deadline::at(end.into_std())
-        .wake(now.into_std())
-        .map_or(end, Instant::from_std)
-}
-
 struct Timer {
     /// What the sleep is armed for, not always what a side wants.
     at: Instant,
     /// Never locked, only reached through `&mut`: the mutex keeps a
     /// [`WebSocket`] `Sync` without asking that of a clock's sleep.
-    sleep: Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    sleep: Mutex<Sleep>,
 }
 
 struct Core<S> {
     stream: S,
     driver: Driver,
-    clock: Box<dyn Clock>,
+    clock: Arc<dyn Clock>,
     start: Instant,
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
@@ -421,7 +385,8 @@ impl<S> Core<S> {
                 self.timer = None;
             }
             let timer = self.timer.get_or_insert_with(|| {
-                let at = wake(self.clock.now(), first);
+                // Can come before `first`.
+                let at = Deadline::at(first).wake(self.clock.now()).unwrap_or(first);
                 Timer {
                     at,
                     sleep: Mutex::new(self.clock.sleep_until(at)),
@@ -712,8 +677,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
 /// ([`AcceptPolicy::new`]: same-origin): reads the request head, writes the
 /// `101` or the refusal, and returns the connection.
 ///
-/// There is no timeout on the peer's request: wrap this in
-/// `tokio::time::timeout`.
+/// There is no timeout on the peer's request: use [`accept_until`].
+///
+/// This and the openings below run on the clock of the runtime they are called
+/// in, and panic outside one.
 ///
 /// # Errors
 ///
@@ -758,15 +725,32 @@ where
 /// # }
 /// ```
 pub async fn accept_with<S>(
-    mut stream: S,
+    stream: S,
     policy: &AcceptPolicy,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    accept_on(stream, policy, own_clock()).await
+}
+
+async fn accept_on<S>(
+    mut stream: S,
+    policy: &AcceptPolicy,
+    clock: Arc<dyn Clock>,
+) -> Result<(WebSocket<S>, ServerHandshake), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let accepted = opening::accept(&mut TokioIo(&mut stream), policy).await?;
-    let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
+    let ws = WebSocket::from_upgraded_with_clock(stream, &[], accepted.connection, clock);
     Ok((ws, accepted.handshake))
+}
+
+/// That of the runtime this is called in.
+fn own_clock() -> Arc<dyn Clock> {
+    // budget: fixed: one clock handle
+    Arc::new(TokioClock::current())
 }
 
 /// Opens a WebSocket over `stream` as a client: writes the request for `path`
@@ -801,7 +785,7 @@ where
 ///
 /// See [`accept_with`].
 pub async fn connect_with<S>(
-    mut stream: S,
+    stream: S,
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
@@ -809,13 +793,27 @@ pub async fn connect_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    connect_on(stream, host, path, handshake, own_clock()).await
+}
+
+async fn connect_on<S>(
+    mut stream: S,
+    host: &str,
+    path: &str,
+    handshake: &ClientHandshake,
+    clock: Arc<dyn Clock>,
+) -> Result<(WebSocket<S>, Option<String>), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (connection, protocol) =
         opening::connect(&mut TokioIo(&mut stream), host, path, handshake).await?;
-    let ws = WebSocket::from_upgraded(stream, &[], connection);
+    let ws = WebSocket::from_upgraded_with_clock(stream, &[], connection, clock);
     Ok((ws, protocol))
 }
 
-/// Accepts an upgrade within one absolute deadline, including the reply.
+/// Accepts an upgrade within one absolute deadline, including the reply. The
+/// connection goes on with the clock of the deadline.
 ///
 /// # Errors
 ///
@@ -823,19 +821,35 @@ where
 ///
 /// # Examples
 ///
-/// See [`accept_with`].
+/// ```
+/// use std::{sync::Arc, time::Duration};
+/// use straumr_ws::{AcceptPolicy, Cutoff, tokio as ws};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let (_silent, server) = tokio::io::duplex(1024);
+/// let clock = Arc::new(ws::TokioClock::current());
+/// let deadline = Cutoff::after(clock, Duration::from_millis(10));
+/// let accepted = ws::accept_until(server, &AcceptPolicy::new(), &deadline).await;
+/// assert!(accepted.unwrap_err().is_timeout());
+/// # }
+/// ```
 pub async fn accept_until<S>(
     stream: S,
     policy: &AcceptPolicy,
-    deadline: Instant,
+    deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    opening_until(deadline, accept_with(stream, policy)).await
+    let clock = Arc::clone(deadline.clock());
+    deadline
+        .race(accept_on(stream, policy, clock), too_late())
+        .await
 }
 
-/// Opens a client handshake within one absolute deadline.
+/// Opens a client handshake within one absolute deadline. The connection goes
+/// on with the clock of the deadline.
 ///
 /// # Errors
 ///
@@ -843,35 +857,25 @@ where
 ///
 /// # Examples
 ///
-/// See [`connect_with`].
+/// See [`accept_until`].
 pub async fn connect_until<S>(
     stream: S,
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
-    deadline: Instant,
+    deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Option<String>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    opening_until(deadline, connect_with(stream, host, path, handshake)).await
+    let clock = Arc::clone(deadline.clock());
+    deadline
+        .race(connect_on(stream, host, path, handshake, clock), too_late())
+        .await
 }
 
-async fn opening_until<T>(
-    deadline: Instant,
-    opening: impl Future<Output = Result<T, Error>>,
-) -> Result<T, Error> {
-    let mut opening = pin!(opening);
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
-        }
-        let at = wake(now, deadline);
-        if let Ok(result) = ::tokio::time::timeout_at(at, opening.as_mut()).await {
-            return result;
-        }
-    }
+fn too_late() -> Error {
+    io::Error::from(io::ErrorKind::TimedOut).into()
 }
 
 // ---------------------------------------------------------------------------
@@ -954,7 +958,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// Continues on a stream whose handshake was done elsewhere, such as an
     /// HTTP server's upgrade: `leftover` are the bytes it read past the head,
     /// all of which are taken, and `connection` is
-    /// [`AcceptPolicy::connection`] or [`ClientHandshake::connection`].
+    /// [`AcceptPolicy::connection`] or [`ClientHandshake::connection`]. It
+    /// goes on in the runtime this is called in, whose clock it keeps.
+    ///
+    /// # Panics
+    ///
+    /// Outside a runtime.
     ///
     /// # Examples
     ///
@@ -972,24 +981,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # }
     /// ```
     pub fn from_upgraded(stream: S, leftover: &[u8], connection: Connection) -> Self {
-        Self::from_upgraded_with_clock(stream, leftover, connection, TokioClock)
+        Self::from_upgraded_with_clock(stream, leftover, connection, own_clock())
     }
 
     /// Continues an upgraded stream with a caller-supplied [`Clock`] for
     /// both elapsed time and wakeups, including after [`Self::split`].
+    ///
+    /// Calls run under the connection lock, and so do the polls and the drop
+    /// of a sleep: none may block or reenter the connection. The clock must
+    /// release its own locks before it wakes a task, which may read the clock
+    /// at once.
     pub fn from_upgraded_with_clock(
         stream: S,
         leftover: &[u8],
         connection: Connection,
-        clock: impl Clock + 'static,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             core: Core {
                 stream,
                 driver: Driver::new(connection, leftover),
                 start: clock.now(),
-                // budget: caller: one clock handle
-                clock: Box::new(clock),
+                clock,
                 timer: None,
                 wanted: [None; 2],
             },

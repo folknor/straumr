@@ -4,16 +4,18 @@ use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    task::{Context, Poll},
     thread,
     time::{Duration, Instant},
 };
 
-use straumr_http::{Clock, Connect, Driver, Protocol, Sleep, Target, Transport};
+use straumr_http::{Clock, Connect, Protocol, Sleep, Target, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_tls::{
     TlsStream,
@@ -484,29 +486,17 @@ fn test_timeouts_can_be_off_or_huge() {
 }
 
 /// Stands still until told to leap, and then jumps to whatever is waited for.
-/// Answers for one driver only.
 struct Leap {
-    driver: Driver,
     now: Mutex<Instant>,
     leaping: AtomicBool,
 }
 
 impl Clock for Leap {
     fn now(&self) -> Instant {
-        panic!("asked without the driver");
-    }
-
-    fn sleep_until(&self, _: Instant) -> Sleep {
-        panic!("asked without the driver");
-    }
-
-    fn now_on(&self, driver: Driver) -> Instant {
-        assert_eq!(driver, self.driver);
         *self.now.lock().unwrap()
     }
 
-    fn sleep_on(&self, at: Instant, driver: Driver) -> Sleep {
-        assert_eq!(driver, self.driver);
+    fn sleep_until(&self, at: Instant) -> Sleep {
         if !self.leaping.load(Ordering::SeqCst) {
             return Box::pin(std::future::pending());
         }
@@ -521,16 +511,15 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
     const HOUR: Duration = Duration::from_secs(3600);
     let url = format!("ws://{}/ws?v=1", serve(echo));
     let request = request().with_keepalive(Keepalive::new().with_idle_timeout(HOUR));
-    let leap = |driver| {
+    let leap = || {
         Arc::new(Leap {
-            driver,
             now: Mutex::new(Instant::now()),
             leaping: AtomicBool::new(false),
         })
     };
     let begun = Instant::now();
 
-    let clock = leap(Driver::Blocking);
+    let clock = leap();
     let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
     let (mut ws, _) = blocking::dial(&url, &request, &dialer).unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
@@ -548,7 +537,7 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
     );
 
     runtime().block_on(async {
-        let clock = leap(Driver::Tokio);
+        let clock = leap();
         let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
         let (mut ws, _) = ws::dial(&url, &request, &dialer).await.unwrap();
         let first = ws.recv().await.transpose().unwrap();
@@ -562,6 +551,69 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
         );
     });
     assert!(begun.elapsed() < LIMIT);
+}
+
+/// The `101` is read in a poll that begins in time and ends too late.
+#[test]
+fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
+    struct Jump(Arc<Leap>);
+    impl Connector for Jump {
+        fn connect(&self, target: Target) -> Connect {
+            let clock = Arc::clone(&self.0);
+            Box::pin(async move {
+                let transport = straumr_http::Tcp.connect(target).await?;
+                Ok(Transport::origin(
+                    Late(transport.io, clock),
+                    transport.protocol,
+                ))
+            })
+        }
+    }
+    struct Late(Box<dyn straumr_http::Duplex>, Arc<Leap>);
+    impl futures_util::AsyncRead for Late {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let read = Pin::new(&mut self.0).poll_read(cx, buf);
+            if read.is_ready() {
+                *self.1.now.lock().unwrap() += LIMIT;
+            }
+            read
+        }
+    }
+    impl futures_util::AsyncWrite for Late {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_close(cx)
+        }
+    }
+    let clock = Arc::new(Leap {
+        now: Mutex::new(Instant::now()),
+        leaping: AtomicBool::new(false),
+    });
+    let dialer = Dialer::new()
+        .with_connector(Arc::new(Jump(Arc::clone(&clock))))
+        .with_timeout(LIMIT)
+        .with_clock(clock);
+    fails(
+        &format!("ws://{}/", serve(echo)),
+        &request(),
+        &dialer,
+        |e| {
+            assert!(matches!(e, DialError::Timeout(Stage::Upgrade)), "{e:?}");
+        },
+    );
 }
 
 /// A listener whose queue is full leaves the next SYN unanswered.

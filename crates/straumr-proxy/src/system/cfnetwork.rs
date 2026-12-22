@@ -200,7 +200,7 @@ extern "C" fn answered(info: *mut c_void, list: Ref, error: Ref) {
     }));
 }
 /// Run a script on this thread, which must have no other run loop sources.
-fn run(script: &str, target: &str, budget: &crate::tuning::Budget) -> Option<Vec<Entry>> {
+fn run(script: &str, target: &str, budget: &straumr_http::Cutoff) -> Option<Vec<Entry>> {
     let (script, target) = (url(script)?, url(target)?);
     let mut answer: Answer = None;
     let info = ptr::from_mut(&mut answer);
@@ -220,7 +220,7 @@ fn run(script: &str, target: &str, budget: &crate::tuning::Budget) -> Option<Vec
     unsafe {
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source.0, kCFRunLoopDefaultMode);
         while (*info).is_none() {
-            let remaining = budget.remaining();
+            let remaining = budget.left();
             if remaining.is_zero() {
                 break;
             }
@@ -242,7 +242,7 @@ fn run(script: &str, target: &str, budget: &crate::tuning::Budget) -> Option<Vec
 pub(crate) fn evaluate(
     script: Option<&str>,
     target: &Target,
-    budget: &crate::tuning::Budget,
+    budget: &straumr_http::Cutoff,
 ) -> Result<Pac> {
     let asked = target.pac_url();
     let found = match script {
