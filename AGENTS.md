@@ -69,7 +69,8 @@ CPU and wake-ups per phase come from `brokkr sidecar UUID`, window phase.
 record and the sidecar, not the wall.
 
 **CI before a release.** The workflows in `.github/workflows/` cover what the
-local gate cannot: other platforms and the oldest Rust version we promise. None
+local gate cannot: the tests on Windows and macOS, and the oldest Rust version we
+promise, on which the tests run on Linux too, built for the baseline CPU. None
 of them runs on a push. Before any release, start every one of them by hand on
 the commit to be released (`gh workflow run FILE --ref main`), and release only
 when all have passed. They see only what has been pushed.

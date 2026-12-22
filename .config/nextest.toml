@@ -1,4 +1,4 @@
-# How the Windows and macOS workflows run the tests. The local gate is
+# How the workflows run the tests. The local gate is
 # `brokkr check`, which never reads this file: with `harness = "nextest"` too it
 # runs nextest on a configuration of its own. There is no default profile here
 # either, so nothing below holds for a run that does not ask for `ci`.

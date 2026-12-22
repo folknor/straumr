@@ -1,7 +1,8 @@
 name: Rust 1.95
 
 # Cargo.toml promises this version as `rust-version`. Everything has to compile
-# on it, tests and benches included. This checks types only and runs no tests.
+# on it, tests and benches included, and the tests have to pass on Linux. The
+# local gate runs them on another toolchain, for the CPU of its own machine.
 
 on:
   workflow_dispatch:
@@ -29,3 +30,118 @@ jobs:
       - name: Check with default features
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         run: cargo check --locked --workspace --all-targets --keep-going
+
+  tests:
+    runs-on: ubuntu-24.04
+    # More than the limits of the steps together. A job that reaches its own
+    # limit is cancelled, and the steps that report on the tests are skipped.
+    timeout-minutes: 120
+    defaults:
+      run:
+        # With pipefail, which the default shell does not have.
+        shell: bash
+    env:
+      RUST_BACKTRACE: '1'
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-unknown-linux-gnu
+      CARGO_TERM_COLOR: never
+      # A backtrace needs no more than lines, and no later build edits a source
+      # and would gain from incremental state.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        id: rust
+        timeout-minutes: 10
+        run: |
+          mkdir -p linux-logs
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal 2>&1 |
+            tee linux-logs/rust.txt
+      - name: Install pinned nextest
+        id: nextest
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          VERSION: 0.9.154
+          SHA256: 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
+        run: |
+          archive="$RUNNER_TEMP/nextest.tar.gz"
+          bin="$RUNNER_TEMP/nextest"
+          release="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$VERSION"
+          curl -fsSL --retry 3 -o "$archive" "$release/cargo-nextest-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          printf '%s  %s\n' "$SHA256" "$archive" | sha256sum -c -
+          mkdir -p "$bin"
+          tar -xzf "$archive" -C "$bin"
+          printf '%s\n' "$bin" >> "$GITHUB_PATH"
+          "$bin/cargo-nextest" nextest --version
+      - name: Prepare interop peers
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        # The image's own OpenSSL is 3.0, too old for some of the TLS tests. Its
+        # Homebrew is not in PATH, and only this one formula goes there. The last
+        # lines are the loopback addresses that some tests listen on.
+        run: |
+          mkdir -p linux-logs
+          {
+            brew=/home/linuxbrew/.linuxbrew/bin/brew
+            "$brew" install openssl@4
+            openssl_bin="$("$brew" --prefix openssl@4)/bin"
+            printf '%s\n' "$openssl_bin" >> "$GITHUB_PATH"
+            export PATH="$openssl_bin:$PATH"
+            command -v openssl curl node gzip zstd ssh ssh-keygen
+            test -x /usr/sbin/sshd
+            test -x /usr/lib/openssh/sftp-server
+            openssl version
+            curl --version
+            python3 -c 'import socket; socket.create_server(("127.0.0.2", 0)); socket.create_server(("::1", 0), family=socket.AF_INET6)'
+          } 2>&1 | tee linux-logs/peers.txt
+      - name: Build the workspace and its tests
+        id: build
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        timeout-minutes: 30
+        # The steps below select the same packages and features, so cargo finds
+        # these built. Only the doctests are compiled later, by rustdoc.
+        run: |
+          cargo test --no-run --locked --workspace --all-features 2>&1 |
+            tee linux-logs/build.txt
+      - name: Workspace tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        # Above the global-timeout in .config/nextest.toml.
+        timeout-minutes: 36
+        run: |
+          cargo nextest run --profile ci --locked --workspace --all-features 2>&1 |
+            tee linux-logs/workspace.txt
+      - name: Require the platform's test results
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        timeout-minutes: 2
+        # The script names the tests. The copy fails if they left no report.
+        run: |
+          cp target/nextest/ci/junit.xml linux-logs/junit.xml
+          python3 scripts/ci_required_tests.py linux-logs/junit.xml
+      - name: Documentation tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: python3 ${{ github.workspace }}/scripts/ci_doctest_runner.py
+          DOCTEST_TIMEOUTS: ${{ github.workspace }}/linux-logs/doctest-timeouts.txt
+        # One at a time, libtest prints a test's name before it runs it, so a
+        # hanging one is named.
+        run: |
+          status=0
+          cargo test --doc --locked --workspace --all-features --no-fail-fast -- --format pretty --test-threads=1 --nocapture 2>&1 |
+            tee linux-logs/doctests.txt || status=$?
+          if [ -e "$DOCTEST_TIMEOUTS" ]; then
+            cat "$DOCTEST_TIMEOUTS"
+            exit 1
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: linux-logs
+          path: linux-logs/
+          if-no-files-found: error

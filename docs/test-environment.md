@@ -7,7 +7,8 @@ tests also use the usual Unix utilities. The test support crate checks the peer
 paths in the full sweep. Its resolver searches PATH and the customary OpenSSH
 server directories. Tests that support standalone skips print a missing-peer
 message. Required peers fail with the program name. The proxy tests need `::1`
-as well as `127.0.0.1` on the loopback interface.
+as well as `127.0.0.1` on the loopback interface, and on Linux a TLS test needs
+`127.0.0.2`.
 
 Tests create private scratch directories under the OS temporary directory and
 remove them on scope exit, including during unwinding. Set the platform's

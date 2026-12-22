@@ -16,12 +16,6 @@ import xml.etree.ElementTree as ElementTree
 OUTPUT = {"system-out", "system-err"}
 
 EVERYWHERE = [
-    # The certificate checks of CryptoAPI and Security.framework. The fixtures
-    # give SystemTrust their own roots.
-    "straumr-tls system::tests::system_hostname_exemption",
-    "straumr-tls system::tests::system_private_root",
-    "straumr-tls system::tests::system_self_signed_server",
-    "straumr-tls system::tests::system_stapled_response",
     "straumr-tls::system http::system_ureq",
     "straumr-tls::system system_handshakes",
     # Only a recent enough OpenSSL can do this one.
@@ -35,13 +29,30 @@ EVERYWHERE = [
     "straumr-family-tests::sftp_process stderr_is_let_go_while_a_descendant_holds_it_on_tokio",
 ]
 
+# The certificate checks of CryptoAPI and Security.framework. The fixtures give
+# SystemTrust their own roots.
+VERIFIERS = [
+    "straumr-tls system::tests::system_hostname_exemption",
+    "straumr-tls system::tests::system_private_root",
+    "straumr-tls system::tests::system_self_signed_server",
+    "straumr-tls system::tests::system_stapled_response",
+]
+
 # By `sys.platform`.
 REQUIRED = {
-    "darwin": EVERYWHERE + [
+    "linux": EVERYWHERE + [
+        # The local gate builds for the CPU of its machine, which this leaves out.
+        "straumr-tls cpu::tests::build_stays_within_sandy_bridge",
+        "straumr-tls::system http::system_ureq_hostname_exemption",
+        # epoll here.
+        "straumr-server web::park::tests::native_backend",
+        "straumr-sftp::openssh a_key_opens_a_working_session",
+    ],
+    "darwin": EVERYWHERE + VERIFIERS + [
         "straumr-server web::park::tests::native_backend",
         "straumr-server web::park::tests::parks_expires_notifies_and_stops",
     ],
-    "win32": EVERYWHERE + [
+    "win32": EVERYWHERE + VERIFIERS + [
         "straumr-tls system::tests::on_windows::system_many_checks",
         "straumr-tls system::tests::on_windows::system_verification_time",
     ],
