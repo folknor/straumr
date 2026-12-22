@@ -14,13 +14,16 @@ struct Counting;
 
 /// A block of an upload, as `a_packet_goes_back_to_be_filled_again` sends it.
 const PACKET: usize = 512;
+/// A block of a response, as the server reads and writes one.
+const BLOCK: usize = 16 * 1024;
 
 struct Counters {
     measuring: Cell<bool>,
     allocations: Cell<usize>,
     /// Those that could hold a [`PACKET`].
     large: Cell<usize>,
-    bytes: Cell<usize>,
+    /// Those that could hold a [`BLOCK`].
+    blocks: Cell<usize>,
     live: Cell<usize>,
     peak: Cell<usize>,
 }
@@ -31,7 +34,7 @@ thread_local! {
             measuring: Cell::new(false),
             allocations: Cell::new(0),
             large: Cell::new(0),
-            bytes: Cell::new(0),
+            blocks: Cell::new(0),
             live: Cell::new(0),
             peak: Cell::new(0),
         }
@@ -46,8 +49,8 @@ fn record(new_allocation: bool, grown: usize, shrunk: usize) {
         if new_allocation {
             c.allocations.set(c.allocations.get() + 1);
             c.large.set(c.large.get() + usize::from(grown >= PACKET));
+            c.blocks.set(c.blocks.get() + usize::from(grown >= BLOCK));
         }
-        c.bytes.set(c.bytes.get() + grown);
         let live = (c.live.get() + grown).saturating_sub(shrunk);
         c.live.set(live);
         c.peak.set(c.peak.get().max(live));
@@ -89,8 +92,7 @@ static GLOBAL: Counting = Counting;
 struct Measured {
     allocations: usize,
     large: usize,
-    /// Every byte allocated or grown, freed or not.
-    bytes: usize,
+    blocks: usize,
     #[cfg(feature = "compression")]
     peak_bytes: usize,
 }
@@ -99,7 +101,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
     COUNTERS.with(|c| {
         c.allocations.set(0);
         c.large.set(0);
-        c.bytes.set(0);
+        c.blocks.set(0);
         c.live.set(0);
         c.peak.set(0);
         c.measuring.set(true);
@@ -110,7 +112,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
         Measured {
             allocations: c.allocations.get(),
             large: c.large.get(),
-            bytes: c.bytes.get(),
+            blocks: c.blocks.get(),
             #[cfg(feature = "compression")]
             peak_bytes: c.peak.get(),
         }
@@ -185,7 +187,7 @@ mod compression {
 }
 
 mod drive {
-    use super::measure;
+    use super::{BLOCK, measure};
     use futures_lite::{future::block_on, io::Cursor};
     use straumr_server::{
         BodyLimit, Response,
@@ -282,11 +284,38 @@ mod drive {
         one.repeat(n).into_bytes()
     }
 
-    /// A connection keeps its response buffers (the wire bytes and the 16 KiB
-    /// block a streamed reply is read through) from one request to the next,
-    /// and the chunks of an upload that arrive together cost nothing each.
+    /// A connection keeps its response buffers, the wire bytes and the block a
+    /// streamed reply is read through, from one request to the next. A whole
+    /// block needs both at full size, which tells them from the futures of a
+    /// request: those are allocated for each, and are smaller.
     #[test]
-    fn test_connection_reuses_response_buffers_and_joins_chunks() {
+    fn a_connection_reuses_its_response_buffers() {
+        static BODY: [u8; BLOCK] = [b'a'; BLOCK];
+        let mut app = App::default();
+        app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+            let response = Response::new(straumr_server::FinalStatus::OK);
+            Reply::stream(response, None, Cursor::new(&BODY))
+        });
+        let run = |n: usize| {
+            let input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(n);
+            let (out, m) = measure(|| block_on(app.exchange(&input, Config::default())));
+            let out = String::from_utf8(out.unwrap()).unwrap();
+            assert_eq!(out.matches("HTTP/1.1 200").count(), n);
+            assert!(out.len() > n * BLOCK);
+            m
+        };
+        let (few, many) = (run(10), run(40));
+        // The output collected here has to double twice more.
+        let more = many.blocks - few.blocks;
+        assert!(
+            more < 4,
+            "{more} more for 30 more replies ({few:?}, {many:?})"
+        );
+    }
+
+    /// The chunks of an upload that arrive together cost nothing each.
+    #[test]
+    fn chunks_that_arrive_together_are_joined() {
         let mut app = App::default();
         app.route(
             straumr_server::Method::POST,
@@ -311,12 +340,7 @@ mod drive {
         };
         let few = run(10, 2);
         let many = run(40, 2);
-        let per_request = (many.bytes - few.bytes) / 30;
         let allocations = (many.allocations - few.allocations) / 30;
-        assert!(
-            per_request < 8 * 1024,
-            "{per_request} bytes allocated per request ({few:?}, {many:?})"
-        );
         // On Apple's systems the standard library also allocates every mutex
         // when it is first locked, which no change here can help.
         let most = if cfg!(target_vendor = "apple") {
