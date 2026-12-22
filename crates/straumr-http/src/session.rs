@@ -577,6 +577,7 @@ mod pipe {
         pub headers: HeaderMap,
         pub request_headers: HeaderMap,
         pub protocol: Protocol,
+        pub handshake: Option<straumr_tls::tls::HandshakeInfo>,
     }
     impl Reservation {
         #[cfg(test)]
@@ -1104,6 +1105,8 @@ impl<Upload: Copy> Exchange<Upload> {
             headers,
             protocol,
             request_headers: std::mem::take(&mut self.job.req.headers),
+            // The session knows it.
+            handshake: None,
         })
     }
     /// How long the exchange may go on without progress.
@@ -1258,6 +1261,8 @@ struct Session<E: Engine> {
     dead: Option<Error>,
     /// Whose TLS the errors are that come directly from the transport.
     tls_peer: Option<TlsPeer>,
+    /// That of the origin, which every response here came over.
+    handshake: Option<straumr_tls::tls::HandshakeInfo>,
     bin: Arc<Bin>,
 }
 
@@ -1274,6 +1279,7 @@ impl<E: Engine> Session<E> {
             departed: Vec::new(),
             dead: None,
             tls_peer: None,
+            handshake: None,
             bin: Arc::default(),
         }
     }
@@ -1433,7 +1439,8 @@ impl<E: Engine> Session<E> {
                     end,
                 } => {
                     let waits = self.wire.head_waits();
-                    let head = x.head(E::PROTOCOL, status, headers, waits)?;
+                    let mut head = x.head(E::PROTOCOL, status, headers, waits)?;
+                    head.handshake = self.handshake;
                     if x.stopped {
                         self.wire.stop_upload();
                     }
@@ -1699,41 +1706,37 @@ pub(super) fn spawn(
     } else {
         None
     };
+    let laid = Laid {
+        io: transport.io,
+        tls_peer: transport.tls_peer,
+        handshake: transport.origin_handshake,
+    };
     match transport.protocol {
         Protocol::Http1 => {
             let wire = http1::H1Engine::new(&cfg, transport.forward);
-            launch(
-                slot,
-                wire,
-                (transport.io, transport.tls_peer),
-                cfg,
-                home,
-                clock,
-                single,
-            )
+            launch(slot, wire, laid, cfg, home, clock, single)
         }
         Protocol::Http2 if transport.forward.is_some() => {
             Err(Error::invalid(InvalidRequest::Route))
         }
         Protocol::Http2 => {
             let wire = http2::H2Engine::new(&cfg, clock.now());
-            launch(
-                slot,
-                wire,
-                (transport.io, transport.tls_peer),
-                cfg,
-                home,
-                clock,
-                single,
-            )
+            launch(slot, wire, laid, cfg, home, clock, single)
         }
     }
+}
+
+/// The stream of a new connection and what its connector said of it.
+struct Laid {
+    io: Box<dyn Duplex>,
+    tls_peer: Option<TlsPeer>,
+    handshake: Option<straumr_tls::tls::HandshakeInfo>,
 }
 
 fn launch<E: Engine>(
     slot: Slot,
     wire: E,
-    (io, tls_peer): (Box<dyn Duplex>, Option<TlsPeer>),
+    laid: Laid,
     cfg: Arc<Settings>,
     home: &Home,
     clock: Arc<dyn Clock>,
@@ -1742,8 +1745,9 @@ fn launch<E: Engine>(
     let (entry, reservation, line) = Entry::open(wire.limit(), single, E::RESET);
     slot.serve(entry.capacity());
     let mut session = Session::new(wire, cfg, entry.capacity());
-    session.tls_peer = tls_peer;
-    let work = Pump::new(line, session, io, slot);
+    session.tls_peer = laid.tls_peer;
+    session.handshake = laid.handshake;
+    let work = Pump::new(line, session, laid.io, slot);
     home.spawn(pump(work, clock))?;
     Ok((entry, reservation))
 }

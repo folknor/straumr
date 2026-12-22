@@ -2,6 +2,7 @@
 use super::*;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{net::SocketAddr, pin::Pin, sync::Arc};
+use straumr_tls::tls::HandshakeInfo;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Protocol {
@@ -150,6 +151,10 @@ pub struct Transport {
     /// `None` without TLS, or if it is not known, and then such an error is only
     /// [`ErrorKind::Transport`].
     pub tls_peer: Option<TlsPeer>,
+    /// What the TLS handshake with the origin settled, for
+    /// [`Response::handshake`](crate::Response::handshake). `None` without one, and
+    /// never that with a proxy.
+    pub origin_handshake: Option<HandshakeInfo>,
 }
 /// A lookup used by the built-in direct connectors for unpinned hosts.
 ///
@@ -324,13 +329,14 @@ impl Connector for Unix {
 impl Transport {
     /// A stream to the origin that says nothing about TLS. One that runs it
     /// itself comes from [`Target::origin_session`], or has to set
-    /// [`tls_peer`](Self::tls_peer).
+    /// [`tls_peer`](Self::tls_peer) and [`origin_handshake`](Self::origin_handshake).
     pub fn origin(io: impl Duplex + 'static, protocol: Protocol) -> Self {
         Self {
             io: Box::new(io),
             protocol,
             forward: None,
             tls_peer: None,
+            origin_handshake: None,
         }
     }
 }
@@ -487,6 +493,7 @@ impl OriginSession {
         let protocol = self.protocol.negotiated(tls.protocol())?;
         Ok(Transport {
             tls_peer: Some(TlsPeer::Origin),
+            origin_handshake: tls.connection().handshake_info(),
             ..Transport::origin(tls, protocol)
         })
     }

@@ -1399,3 +1399,42 @@ fn plain_http_never_runs_out_of_time_in_tls() {
         assert!(named, "{url} {error:?}");
     }
 }
+
+/// Whoever asks which group a response came over is told of the origin's TLS, through
+/// a proxy too, and never of the proxy's own.
+#[test]
+fn a_response_has_the_handshake_of_its_origin() {
+    use straumr_http::Direct;
+    let (plain, _) = http_origin();
+    let (secure, _, trust) = https_origin();
+    let (server, proxy_trust) = identity(&[b"http/1.1"]);
+    let (outer, _) = proxy(Rules {
+        tls: Some(server),
+        ..Rules::default()
+    });
+    let routes = ProxyConnector::new(explicit(&format!("https://localhost:{}", outer.port())))
+        .with_proxy_tls(proxy_trust)
+        .with_origin_tls(trust.clone());
+    let connectors: [Arc<dyn straumr_http::Connector>; 2] = [
+        Arc::new(Direct(trust)),
+        Arc::new(HttpConnector::new(routes)),
+    ];
+    for connector in connectors {
+        let c = BlockingClient::new(Config {
+            connector,
+            ..Config::default()
+        });
+        let get = |url: String| c.send(Request::get(&url).unwrap()).unwrap();
+        let response = get(format!("http://localhost:{}/", plain.port()));
+        assert_eq!(response.handshake, None);
+        assert_eq!(response.text().unwrap(), "origin");
+        // The second is on the same connection.
+        for _ in 0..2 {
+            let response = get(format!("https://localhost:{}/", secure.port()));
+            let settled = response.handshake.unwrap();
+            assert_eq!(settled.version, straumr_tls::tls::ProtocolVersion::TLSv1_3);
+            assert!(!settled.retried);
+            assert_eq!(response.text().unwrap(), "origin");
+        }
+    }
+}

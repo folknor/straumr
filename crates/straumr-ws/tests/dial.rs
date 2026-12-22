@@ -622,6 +622,7 @@ fn test_a_dialled_stream_says_whose_tls_it_runs() {
         let dialer = Dialer::new().with_tls(policy.clone());
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
         assert_eq!(ws.get_mut().tls_peer(), peer);
+        assert_eq!(ws.get_mut().handshake().is_some(), peer.is_some());
         assert!(Error::Closed.tls().is_none());
     }
 }

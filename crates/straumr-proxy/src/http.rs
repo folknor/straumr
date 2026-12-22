@@ -107,6 +107,7 @@ impl HttpConnector {
                 io: Box::new(tunnel),
                 protocol: Protocol::Http1,
                 tls_peer,
+                origin_handshake: None,
                 forward: Some(Box::new(Exchange {
                     login,
                     routes: self.routes.clone(),

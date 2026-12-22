@@ -16,7 +16,7 @@ use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
     ClientLimits, ConnectStage, Connector, Direct, Driver, Duplex, Error as HttpError, ErrorKind,
     InvalidRequest, LocalKind, Protocol, Target, TlsPeer, TlsPolicy,
-    straumr_tls::tls::Error as TlsError,
+    straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
 use straumr_time::{Clock, Cutoff};
 
@@ -278,7 +278,7 @@ impl Dialer {
                 InvalidRequest::Route,
             )));
         }
-        let tls_peer = transport.tls_peer;
+        let (tls_peer, handshake) = (transport.tls_peer, transport.origin_handshake);
         let mut io = DialIo(transport.io);
         let upgrade = async {
             opening::drive_client(&mut io, client)
@@ -293,6 +293,7 @@ impl Dialer {
         Ok(Opened {
             io: io.0,
             tls_peer,
+            handshake,
             clock: Arc::clone(deadline.clock()),
             connection,
             protocol,
@@ -375,6 +376,7 @@ fn opening_error(error: Error) -> DialError {
 struct Opened {
     io: Box<dyn Duplex>,
     tls_peer: Option<TlsPeer>,
+    handshake: Option<HandshakeInfo>,
     /// The one it was opened on.
     clock: Arc<dyn Clock>,
     connection: Connection,
@@ -594,6 +596,7 @@ pub(crate) mod blocking {
         let stream = Stream {
             io: opened.io,
             tls_peer: opened.tls_peer,
+            handshake: opened.handshake,
             clock: Arc::clone(&opened.clock),
             read_timeout: None,
             write_timeout: None,
@@ -625,6 +628,7 @@ pub(crate) mod blocking {
     pub struct Stream {
         io: Box<dyn Duplex>,
         tls_peer: Option<TlsPeer>,
+        handshake: Option<HandshakeInfo>,
         clock: Arc<dyn Clock>,
         read_timeout: Option<Duration>,
         write_timeout: Option<Duration>,
@@ -649,6 +653,14 @@ pub(crate) mod blocking {
         #[must_use]
         pub fn tls_peer(&self) -> Option<TlsPeer> {
             self.tls_peer
+        }
+
+        /// What the TLS handshake with the server settled: the version, the cipher
+        /// suite, the group of the key exchange and more. `None` for `ws`, or if the
+        /// connector did not say.
+        #[must_use]
+        pub fn handshake(&self) -> Option<HandshakeInfo> {
+            self.handshake
         }
 
         /// The longest one read waits on the clock of the
@@ -827,6 +839,7 @@ pub(crate) mod blocking {
             let mut stream = Stream {
                 io: Box::new(Says(says)),
                 tls_peer: None,
+                handshake: None,
                 clock: Driver::Blocking.clock(),
                 read_timeout: Some(Duration::from_millis(1)),
                 write_timeout: Some(Duration::from_millis(1)),
@@ -848,6 +861,7 @@ pub(crate) mod blocking {
         let mut stream = Stream {
             io: Box::new(futures_lite::io::Cursor::new(vec![42])),
             tls_peer: None,
+            handshake: None,
             clock: Driver::Blocking.clock(),
             read_timeout: Some(Duration::ZERO),
             write_timeout: Some(Duration::ZERO),
@@ -912,6 +926,7 @@ pub(crate) mod tokio {
         let stream = Stream {
             io: opened.io,
             tls_peer: opened.tls_peer,
+            handshake: opened.handshake,
         };
         let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, clock);
         Ok((ws, opened.protocol))
@@ -931,6 +946,7 @@ pub(crate) mod tokio {
     pub struct Stream {
         io: Box<dyn Duplex>,
         tls_peer: Option<TlsPeer>,
+        handshake: Option<HandshakeInfo>,
     }
 
     impl Stream {
@@ -940,6 +956,14 @@ pub(crate) mod tokio {
         #[must_use]
         pub fn tls_peer(&self) -> Option<TlsPeer> {
             self.tls_peer
+        }
+
+        /// What the TLS handshake with the server settled: the version, the cipher
+        /// suite, the group of the key exchange and more. `None` for `ws`, or if the
+        /// connector did not say.
+        #[must_use]
+        pub fn handshake(&self) -> Option<HandshakeInfo> {
+            self.handshake
         }
     }
 

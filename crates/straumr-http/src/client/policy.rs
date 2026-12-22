@@ -495,6 +495,7 @@ mod tests {
             headers: HeaderMap::new(),
             request_headers: admitted.request.headers,
             protocol: Protocol::Http1,
+            handshake: None,
         };
         for value in locations {
             head.headers.append(
@@ -519,6 +520,7 @@ mod tests {
             headers: HeaderMap::from_iter([(LOCATION, HeaderValue::from_str(location).unwrap())]),
             request_headers: admitted.request.headers,
             protocol: Protocol::Http1,
+            handshake: None,
         };
         match policy.next(&sent, &sent.url.origin(), &mut head, cfg) {
             RedirectStep::Follow { next, .. } => next,
@@ -674,6 +676,7 @@ mod tests {
                 headers: HeaderMap::from_iter([(LOCATION, location)]),
                 request_headers: admitted.request.headers,
                 protocol: Protocol::Http2,
+                handshake: None,
             };
             let next = policy.next(&sent, &sent.url.origin(), &mut head, &cfg);
             let RedirectStep::Follow { next, .. } = next else {

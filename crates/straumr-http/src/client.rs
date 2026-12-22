@@ -527,6 +527,7 @@ impl Client {
                 status: head.status.into(),
                 url: sent.url,
                 protocol: head.protocol,
+                handshake: head.handshake,
                 headers: head.headers,
                 redirect_refused,
                 body: ResponseBody::Reading(Reading {
@@ -591,6 +592,10 @@ pub struct Response {
     pub status: StatusCode,
     pub url: Url,
     pub protocol: Protocol,
+    /// What the TLS handshake with the origin settled, on the connection that this
+    /// response came over: the version, the cipher suite, the group of the key
+    /// exchange and more. `None` for `http`, or if a custom connector does not say.
+    pub handshake: Option<straumr_tls::tls::HandshakeInfo>,
     pub headers: HeaderMap,
     /// The reason automatic redirect handling stopped at this response, if refused.
     pub redirect_refused: Option<RedirectRefusal>,
@@ -602,6 +607,7 @@ impl std::fmt::Debug for Response {
         f.debug_struct("Response")
             .field("status", &self.status)
             .field("protocol", &self.protocol)
+            .field("handshake", &self.handshake)
             .field("redirect_refused", &self.redirect_refused)
             .field("headers", &crate::request::DebugHeaders(&self.headers))
             .finish_non_exhaustive()
@@ -804,6 +810,7 @@ mod body_tests {
             status: StatusCode::OK,
             url,
             protocol: Protocol::Http1,
+            handshake: None,
             headers: HeaderMap::new(),
             redirect_refused: None,
             body: ResponseBody::Reading(Reading {

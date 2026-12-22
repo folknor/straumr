@@ -221,6 +221,10 @@ redirects. It does not hide the URL from anyone.
 The `Debug` output of a request or a response has the names of its headers and no
 values, since any of them can hold a token or a signed URL.
 
+`Response::handshake` has what the TLS handshake with the origin settled: the version,
+the cipher suite, the group of the key exchange and whether it took a second hello. It
+is `None` for `http`.
+
 Classify failures with `Error::kind()`, which says what happened, also behind a
 redirect. For a failed request, `origin()`
 identifies the failing hop without credentials, path or query. On HTTP/2,
@@ -308,7 +312,7 @@ for Graph. Never advance on the basis of local read progress.
 A custom `Connector` establishes the route and returns a `Transport` with an
 origin stream implementing futures-io and the negotiated protocol. If that stream
 runs TLS itself, `Transport::tls_peer` says with whom, or its TLS errors are only
-`Transport`. `Target::origin_session` builds the session for an `https` origin, best
+`Transport`, and `Transport::origin_handshake` is what `Response::handshake` gives. `Target::origin_session` builds the session for an `https` origin, best
 before anything is dialled, and `OriginSession::open` runs its handshake.
 `Error::from_dial` makes the error of a failed lookup or dial.
 `Error::from_tls` makes the error of a TLS stream. Use it where that TLS runs, never
