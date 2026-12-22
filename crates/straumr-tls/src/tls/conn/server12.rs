@@ -1268,12 +1268,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         if rpk {
             // RFC 7250 §4.4 leaves trust in a client raw key to the
             // application - here the configured allowlist, checked through
-            // the helper the TLS 1.3 engine uses. Negotiation never selects
-            // `RawPublicKey` with an empty allowlist, so `verify` is
-            // unconditionally on.
+            // the helper every engine uses. Negotiation never selects
+            // `RawPublicKey` with an empty allowlist.
             let spki = chain.leaf();
-            super::peer::RawKeyTrust::pins(&self.config.common.expected_client_raw_public_keys)
-                .check(spki)?;
+            super::peer::check_raw_key(&self.config.common.expected_client_raw_public_keys, spki)?;
             let leaf_key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
             self.transcript.update(raw);
             self.client_cert_chain = Some(chain);

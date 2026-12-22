@@ -91,7 +91,24 @@ is added to `allow` only after reading its licence, with the crate named in a
 comment if only one crate needs it.
 
 The separate `workspace` script checks dependency inheritance, production
-features that mention dev-only dependencies, and the all-feature sweep inventory.
+features that mention dev-only dependencies, and that the sweeps with every
+feature (`all`, `windows-all`, `macos-all`) list every package and feature.
+
+## Other platforms
+
+`brokkr check` lints for the host only. Code for another platform is
+type-checked by hand when it changes, with `brokkr clippy --sweep NAME`:
+
+- `windows` and `windows-all`, `aarch64`, `riscv64`: their targets have to be
+  installed.
+- `macos` and `macos-all`: cargo builds the standard library from source, so
+  they need no installed target, but a nightly toolchain with `rust-src`. This
+  is the real target, tests included, so every `cfg` for macOS is compiled.
+
+The `-all` sweeps are the ones that reach code behind a feature, such as system
+trust. A clean sweep says that the code compiles and passes the lints. It does
+not link or run anything, so it does not show that a declaration of a system
+function is right.
 
 ## Text conventions
 

@@ -429,9 +429,10 @@ pub struct Config {
     /// the server's CertificateEntry body must constant-time match one of
     /// these entries - there is no X.509 PKI to fall back on, so trust must
     /// be established out-of-band. Hostname verification is skipped under
-    /// RawPublicKey. A non-empty allowlist is enforced even when
-    /// certificate checks are disabled. With verification
-    /// on and no allowlist a raw key is refused. On TLS 1.2 (and a
+    /// RawPublicKey. The allowlist decides alone: neither disabling
+    /// certificate checks nor a certificate verifier changes what it
+    /// accepts, and a client that offers `RawPublicKey` without one is
+    /// refused when the connection is built. On TLS 1.2 (and a
     /// version-spanning connection that negotiates 1.2) the same allowlist
     /// authenticates the server exactly as on TLS 1.3, and a
     /// `server_cert_type_preference` without `X509` fails closed against a
@@ -561,9 +562,10 @@ pub struct Config {
     /// even when built-in verification is disabled. For delegated trust
     /// use [`ConfigBuilder::platform_verifier`]. Server role: called with a client's chain under
     /// [`client_auth`](Self::client_auth) once it validated against the
-    /// client-auth roots. Not called for an RFC 7250 raw public key, for a
-    /// resumed session (no certificate is exchanged), or when the peer sent
-    /// no certificate.
+    /// client-auth roots. Not called for an RFC 7250 raw public key, which
+    /// only its pin can authenticate, for a resumed session or an external
+    /// PSK (no certificate is exchanged), or when the peer sent no
+    /// certificate.
     ///
     /// Applies to both versions.
     pub(crate) certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
@@ -629,8 +631,7 @@ pub trait CertificateVerifier: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CertificateVerification {
-    /// Nothing: verification is off, delegated to a platform verifier, or
-    /// does not apply.
+    /// Nothing: verification is off or delegated to a platform verifier.
     Unchecked,
     /// The built-in verification accepted the chain (trust anchor, validity,
     /// revocation), and no name was compared: the chain is a client's, or
@@ -667,12 +668,15 @@ pub struct PeerCertificates<'a> {
     /// when [`verification`](Self::verification) is `Unchecked`. `None` when the server
     /// stapled nothing and on the server role.
     pub ocsp_response: Option<&'a [u8]>,
-    /// The time the chain is to be valid at, the same one the built-in
-    /// verification uses: [`Config::verification_time`] when pinned, else a
-    /// reading of [`Config::clock`]. `None` when neither gives a time, which
-    /// the built-in verification refuses with
-    /// [`Error::NoVerificationTime`](super::Error::NoVerificationTime). A
-    /// platform verifier checks validity at this time, not its own clock.
+    /// The time the chain is to be valid at: [`Config::verification_time`]
+    /// when pinned, else a reading of [`Config::clock`]. `None` when neither
+    /// gives a time, which the built-in verification refuses with
+    /// [`Error::NoVerificationTime`](super::Error::NoVerificationTime). It is
+    /// the reading the built-in verification used, except in a TLS 1.2 client.
+    /// There the verifier waits for the staple and the clock is read again
+    /// for it, so the time can differ or be missing although the chain
+    /// passed. A platform verifier checks validity at this time, not its own
+    /// clock.
     pub verification_time: Option<&'a Time>,
 }
 
@@ -1025,6 +1029,10 @@ pub enum ConfigError {
     /// A server role was asked for without an identity, and the
     /// configuration is not a TLS 1.3 server serving external PSKs only.
     MissingIdentity,
+    /// A client role was asked for that accepts a raw public key from the
+    /// server ([`ConfigBuilder::server_cert_type_preference`]), without
+    /// naming one ([`ConfigBuilder::add_expected_raw_public_key`]).
+    MissingRawPublicKeyPin,
 }
 
 impl core::fmt::Display for ConfigError {
@@ -1057,6 +1065,9 @@ impl core::fmt::Display for ConfigError {
             }
             ConfigError::MissingIdentity => {
                 "a server needs an identity (or external PSKs on TLS 1.3)"
+            }
+            ConfigError::MissingRawPublicKeyPin => {
+                "a client that offers raw public keys needs the keys to expect"
             }
         })
     }
@@ -1459,7 +1470,14 @@ impl ConfigBuilder {
     /// allowlist (RFC 7250 §4.2). When `RawPublicKey` is negotiated, the
     /// server's CertificateEntry body must constant-time match one of these
     /// entries. There is no PKI fallback under RawPublicKey, so this list
-    /// is the entire trust root.
+    /// is the entire trust root, whatever is configured for certificates. A
+    /// client that offers `RawPublicKey` without an entry is
+    /// [`ConfigError::MissingRawPublicKeyPin`].
+    ///
+    /// No name is compared: every server this configuration reaches, also
+    /// through [`Config::with_server_name`], may present any of the keys. And
+    /// an entry says nothing about a server that picks X.509 where that was
+    /// offered too. Its chain is held to what is configured for certificates.
     pub fn add_expected_raw_public_key(mut self, spki_der: Vec<u8>) -> Self {
         self.inner.expected_raw_public_keys.push(spki_der);
         self

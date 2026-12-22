@@ -387,6 +387,64 @@ features = [
     "straumr-ws/public-suffix",
 ]
 
+# macOS without its target installed: cargo builds the standard library from
+# source for these two. That is unstable cargo, so they need a nightly
+# toolchain with the matching `rust-src` component. Nothing is linked, so no
+# Apple SDK is involved, and nothing here shows that a framework has the
+# functions declared or behaves as expected.
+[[lint_sweep]]
+name = "macos"
+target = "aarch64-apple-darwin"
+when = "off"
+env = { CARGO_UNSTABLE_BUILD_STD = "std,panic_abort,test" }
+
+# macOS with every feature of "all". `system-trust` is in no default set, so
+# this is the one that reaches the Security.framework code.
+[[lint_sweep]]
+name = "macos-all"
+target = "aarch64-apple-darwin"
+when = "off"
+env = { CARGO_UNSTABLE_BUILD_STD = "std,panic_abort,test" }
+packages = [
+    "straumr-bench",
+    "straumr-diagnostics",
+    "straumr-family-tests",
+    "straumr-fuzz",
+    "straumr-fuzz-engine",
+    "straumr-http",
+    "straumr-http-core",
+    "straumr-proxy",
+    "straumr-server",
+    "straumr-sftp",
+    "straumr-test-support",
+    "straumr-time",
+    "straumr-tls",
+    "straumr-ws",
+    "straumr-ws-fuzz",
+]
+features = [
+    "straumr-diagnostics/observer", "straumr-diagnostics/log",
+    "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
+    "straumr-http/native-roots", "straumr-http/system-trust",
+    "straumr-http/tokio", "straumr-http/public-suffix",
+    "straumr-http-core/client",
+    "straumr-proxy/http-connector", "straumr-proxy/tokio", "straumr-proxy/pac",
+    "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
+    "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
+    "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
+    "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
+    "straumr-server/files", "straumr-server/compression",
+    "straumr-server/stub",
+    "straumr-sftp/tokio",
+    "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-tls/native-roots",
+    "straumr-tls/system-trust", "straumr-tls/tokio",
+    "straumr-tls/futures-io", "straumr-tls/public-suffix", "straumr-tls/legacy-digests",
+    "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
+    "straumr-ws/native-roots", "straumr-ws/system-trust",
+    "straumr-ws/public-suffix",
+]
+
 [[lint_sweep]]
 name = "aarch64"
 target = "aarch64-unknown-linux-musl"

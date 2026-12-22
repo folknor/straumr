@@ -2275,19 +2275,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             // is no chain and no PKI behind a raw key. Without a match any
             // key pair a client generates on the spot would satisfy
             // `client_auth.required` (and be stamped into resumption
-            // tickets), so fail closed. The comparison is constant time and
-            // length-independent (lengths are public).
-            let trusted = self
-                .config
-                .common
-                .expected_client_raw_public_keys
-                .iter()
-                .any(|allowed| {
-                    allowed.len() == spki.len() && allowed.as_slice().ct_eq(spki).declassify()
-                });
-            if !trusted {
-                return Err(Error::BadCertificate);
-            }
+            // tickets), so fail closed.
+            super::peer::check_raw_key(&self.config.common.expected_client_raw_public_keys, spki)?;
             let leaf_key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
             self.client_cert_chain = Some(chain);
             self.client_leaf_key = Some(leaf_key);

@@ -25,7 +25,6 @@ use crate::tls::codec::{
     NewSessionTicket as NstWire, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
     read_handshake, with_len_u16, with_len_u24,
 };
-use crate::tls::config::NameCheck;
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
     finished_verify_data, kex, lookup_suite, psk_binder, psk_from_resumption, tls_exporter,
@@ -2368,14 +2367,7 @@ impl ClientConnection {
         if self.negotiated_server_cert_type == CertType::RawPublicKey {
             let spki = chain.leaf();
             let leaf_key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
-            // The allowlist decision is shared with the TLS 1.2 engine
-            // (`RawKeyTrust`): a configured pin is always
-            // enforced, and verification-on with no pin is refused.
-            super::peer::RawKeyTrust::client(
-                self.config.common.chain_status,
-                &self.config.common.expected_raw_public_keys,
-            )
-            .check(spki)?;
+            super::peer::check_raw_key(&self.config.common.expected_raw_public_keys, spki)?;
             let th = self.core.transcript.current_hash();
             let content = certificate_verify_content(true, th.as_slice());
             verify_signature(
@@ -2427,17 +2419,12 @@ impl ClientConnection {
                 let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
                 super::peer::peer_key(spki, &self.config.common.signature_policy)?
             };
-        super::peer::run_certificate_verifier(
-            &self.config.common.client_verifier,
-            &crate::tls::PeerCertificates {
-                chain,
-                server_name: self.server_name.as_ref(),
-                verification: self.config.common.server_verification(),
-                name_exempt: self.config.common.name_check == NameCheck::Exempt,
-                peer_is_server: true,
-                ocsp_response: self.peer_ocsp_response.as_deref(),
-                verification_time: now.as_ref().ok(),
-            },
+        super::peer::run_server_verifier(
+            &self.config.common,
+            chain,
+            self.server_name.as_ref(),
+            self.peer_ocsp_response.as_deref(),
+            now.as_ref().ok(),
         )?;
 
         let th = self.core.transcript.current_hash();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the gate's package and feature inventory against Cargo manifests."""
+"""Check the full sweeps' package and feature inventory against Cargo manifests."""
 
 from pathlib import Path
 import re
@@ -9,6 +9,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
+# The gate's sweep over everything, and its shape for the foreign targets.
+FULL_SWEEPS = ("all", "windows-all", "macos-all")
 
 
 def read(path):
@@ -21,8 +23,9 @@ def main():
                 for path in ROOT.glob(pattern)}
     paths = {path / "Cargo.toml" for pattern in workspace["members"]
              for path in ROOT.glob(pattern) if path not in excluded}
-    sweep = next(entry for entry in read(ROOT / "brokkr.toml")["check"]
-                 if entry["name"] == "all")
+    config = read(ROOT / "brokkr.toml")
+    sweeps = [entry for entry in config["check"] + config["lint_sweep"]
+              if entry["name"] in FULL_SWEEPS]
 
     packages = set()
     features = set()
@@ -68,16 +71,20 @@ def main():
                 if (entry.startswith("dep:") or "/" in entry) and dependency in development - normal:
                     errors.append(f"{name}/{feature}: uses dev-only dependency {dependency}")
 
-    for field, expected in (("packages", packages), ("features", features)):
-        entries = sweep[field]
-        actual = set(entries)
-        if len(entries) != len(actual):
-            errors.append(f"all sweep: duplicate {field}")
-        for label, difference in (("missing", expected - actual), ("stale", actual - expected)):
-            if difference:
-                errors.append(f"all sweep: {label} {field}: {', '.join(sorted(difference))}")
-    if sweep.get("no_default_features"):
-        errors.append("all sweep: defaults must be enabled")
+    for name in sorted(set(FULL_SWEEPS) - {sweep["name"] for sweep in sweeps}):
+        errors.append(f"{name} sweep: missing")
+    for sweep in sweeps:
+        name = sweep["name"]
+        for field, expected in (("packages", packages), ("features", features)):
+            entries = sweep.get(field, [])
+            actual = set(entries)
+            if len(entries) != len(actual):
+                errors.append(f"{name} sweep: duplicate {field}")
+            for label, difference in (("missing", expected - actual), ("stale", actual - expected)):
+                if difference:
+                    errors.append(f"{name} sweep: {label} {field}: {', '.join(sorted(difference))}")
+        if sweep.get("no_default_features"):
+            errors.append(f"{name} sweep: defaults must be enabled")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)

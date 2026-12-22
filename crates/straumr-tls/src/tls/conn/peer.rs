@@ -2,10 +2,10 @@
 //! chain, raw public key or client chain trusted, and the caller's
 //! verifier hook. The record layer and handshake drivers call these checks.
 //!
-//! The engines keep their own mode decisions (verification off, raw public
-//! keys, the TLS 1.2 key/suite and curve checks, which CRLs are in effect);
-//! this module owns the verification steps those modes share, so the
-//! engines and resumption run the same sequence.
+//! The engines keep their own mode decisions (verification off, whether a raw
+//! public key was negotiated, the TLS 1.2 key/suite and curve checks, which
+//! CRLs are in effect); this module owns the verification steps those modes
+//! share, so the engines and resumption run the same sequence.
 
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
@@ -168,64 +168,53 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
     })
 }
 
-/// RFC 7250 trust decision for a peer's raw public key, shared by every
-/// engine that negotiates `RawPublicKey`: `spki` is the bare
-/// `SubjectPublicKeyInfo` DER the peer put in its `Certificate`, `allowlist`
-/// the operator-configured pins. A raw key has no chain to validate, so the
-/// allowlist is the entire trust root:
+/// The RFC 7250 trust decision for a peer's raw public key, for both roles
+/// and versions: `spki` is the bare `SubjectPublicKeyInfo` DER the peer put in
+/// its `Certificate`, `pins` the keys configured for that role. A raw key has
+/// no chain, so the pins are all there is to trust it by, and without one it
+/// is refused. Nothing said about certificates changes that: turning their
+/// verification off, or installing a verifier for them, does not vouch for a
+/// key.
 ///
-/// * a non-empty allowlist must contain `spki` - checked in constant time
-///   over every entry so the match position does not leak (lengths are
-///   public), and enforced whether or not X.509 verification is on, since a
-///   configured pin is the out-of-band authentication that
-///   `verify_certificates(false)` defers to;
-/// * an empty allowlist with verification on has nothing to establish trust
-///   against, so the key is refused;
-/// * an empty allowlist with verification off accepts the key unverified,
-///   exactly as an X.509 leaf is accepted in that mode.
-///
-/// Errors with [`Error::BadCertificate`].
-pub(super) enum RawKeyTrust<'a> {
-    Pinned(&'a [Vec<u8>]),
-    RefuseAll,
-    AcceptUnverified,
+/// Every pin is compared, in constant time (lengths are public), so the
+/// position of a match does not leak. Errors with [`Error::BadCertificate`].
+pub(super) fn check_raw_key(pins: &[Vec<u8>], spki: &[u8]) -> Result<(), Error> {
+    use crate::ct::ConstantTimeEq;
+    let mut matched = crate::ct::Choice::from(0u8);
+    for pin in pins {
+        if pin.len() == spki.len() {
+            matched |= pin.as_slice().ct_eq(spki);
+        }
+    }
+    if matched.declassify() {
+        Ok(())
+    } else {
+        Err(Error::BadCertificate)
+    }
 }
-impl<'a> RawKeyTrust<'a> {
-    pub(super) fn pins(keys: &'a [Vec<u8>]) -> Self {
-        if keys.is_empty() {
-            Self::RefuseAll
-        } else {
-            Self::Pinned(keys)
-        }
-    }
 
-    pub(super) fn client(status: crate::tls::config::ChainStatus, keys: &'a [Vec<u8>]) -> Self {
-        if keys.is_empty() && status == crate::tls::config::ChainStatus::Unchecked {
-            Self::AcceptUnverified
-        } else {
-            Self::pins(keys)
-        }
-    }
-
-    pub(super) fn check(self, spki: &[u8]) -> Result<(), Error> {
-        use crate::ct::ConstantTimeEq;
-        let allowlist = match self {
-            Self::Pinned(keys) => keys,
-            Self::RefuseAll => return Err(Error::BadCertificate),
-            Self::AcceptUnverified => return Ok(()),
-        };
-        let mut matched = crate::ct::Choice::from(0u8);
-        for accepted in allowlist {
-            if accepted.len() == spki.len() {
-                matched |= accepted.as_slice().ct_eq(spki);
-            }
-        }
-        if matched.declassify() {
-            Ok(())
-        } else {
-            Err(Error::BadCertificate)
-        }
-    }
+/// Shows a server's X.509 chain to the verifier a client runs, for both
+/// versions, once the built-in checks `common` asks for have passed. Never
+/// called for a raw public key.
+pub(super) fn run_server_verifier(
+    common: &crate::tls::opts::EngineCommon,
+    chain: &crate::tls::CertChain,
+    server_name: Option<&crate::tls::ReferenceName>,
+    ocsp_response: Option<&[u8]>,
+    verification_time: Option<&Time>,
+) -> Result<(), Error> {
+    run_certificate_verifier(
+        &common.client_verifier,
+        &crate::tls::PeerCertificates {
+            chain,
+            server_name,
+            verification: common.server_verification(),
+            name_exempt: common.name_check == NameCheck::Exempt,
+            peer_is_server: true,
+            ocsp_response,
+            verification_time,
+        },
+    )
 }
 
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)

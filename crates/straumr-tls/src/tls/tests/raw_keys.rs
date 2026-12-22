@@ -42,6 +42,104 @@ fn pinned_raw_public_key_authenticates_over_tls12() {
     assert!(!client.is_handshake_complete());
 }
 
+/// Refuses everything, and counts how often it was asked.
+struct Refuses(core::sync::atomic::AtomicUsize);
+impl crate::tls::CertificateVerifier for Refuses {
+    fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Err(AlertDescription::AccessDenied)
+    }
+}
+
+/// A certificate verifier is asked about certificates and never about a raw
+/// key: under one configuration a pinned key is accepted although the verifier
+/// would refuse it, and the certificate the same server could send instead is
+/// refused. Both versions, a version-spanning client that lands on 1.2, and a
+/// server that staples an OCSP response, which moves the verifier to a later
+/// message on TLS 1.2.
+#[test]
+fn the_certificate_verifier_judges_certificates_and_never_raw_keys() {
+    use crate::tls::{CertType, CertTypePreference};
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    let (server_cfg, spki) = rpk_auto_server_cfg();
+    for (client_max, server_max) in [(TLSv1_2, TLSv1_3), (TLSv1_3, TLSv1_2), (TLSv1_3, TLSv1_3)] {
+        for staple in [false, true] {
+            for raw in [true, false] {
+                let refuses = Arc::new(Refuses(Default::default()));
+                let mut config = pinned_client_cfg(client_max, spki.clone());
+                config.edit(|config| {
+                    config.server_cert_type_preference =
+                        CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
+                    config.certificate_verifier = Some(Arc::<Refuses>::clone(&refuses));
+                });
+                let mut server_cfg = server_cfg.clone();
+                server_cfg.edit(|config| {
+                    config.max_version = server_max;
+                    config.stapled_ocsp_response = staple.then(|| alloc::vec![0x30, 0x00]);
+                    if !raw {
+                        config.raw_public_key_spki = None;
+                    }
+                });
+                let mut client = Connection::client(&config).unwrap();
+                let mut server = Connection::server(&server_cfg).unwrap();
+                let outcome = try_drive_pair(&mut client, &mut server);
+                let calls = refuses.0.load(core::sync::atomic::Ordering::Relaxed);
+                let case = (client_max, server_max, staple, raw);
+                if raw {
+                    assert_eq!((outcome, calls), (Ok(()), 0), "{case:?}");
+                } else {
+                    let refused = Error::CertificateRejected(AlertDescription::AccessDenied);
+                    assert_eq!((outcome, calls), (Err(refused), 1), "{case:?}");
+                }
+                assert_eq!(client.is_handshake_complete(), raw, "{case:?}");
+            }
+        }
+    }
+}
+
+/// A client that offers to accept a raw key must say which. Neither turning
+/// certificate verification off nor installing a verifier stands in for that.
+/// Its own raw identity needs no such key.
+#[test]
+fn a_client_offering_raw_public_keys_needs_a_pin() {
+    use crate::tls::{CertType, CertTypePreference};
+    let offers = [
+        CertTypePreference::new(&[CertType::RawPublicKey]),
+        CertTypePreference::new(&[CertType::X509, CertType::RawPublicKey]),
+    ];
+    for max in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+        for offer in &offers {
+            for checked in [true, false] {
+                for verifier in [true, false] {
+                    let mut builder = Config::builder()
+                        .os_rng()
+                        .versions(ProtocolVersion::TLSv1_2, max)
+                        .server_name("tls.example")
+                        .verify_certificates(checked)
+                        .server_cert_type_preference(offer.clone());
+                    if verifier {
+                        builder =
+                            builder.certificate_verifier(Arc::new(Refuses(Default::default())));
+                    }
+                    let config = builder.build().unwrap();
+                    assert!(matches!(
+                        Connection::client(&config),
+                        Err(Error::Config(ConfigError::MissingRawPublicKeyPin))
+                    ));
+                }
+            }
+            let own = Config::builder()
+                .os_rng()
+                .versions(ProtocolVersion::TLSv1_2, max)
+                .server_name("tls.example")
+                .client_cert_type_preference(offer.clone())
+                .build()
+                .unwrap();
+            assert!(Connection::client(&own).is_ok());
+        }
+    }
+}
+
 /// The same pinned client, allowed up to TLS 1.3, still negotiates 1.3
 /// with the same server - wiring RFC 7250 into the 1.2 engine changed
 /// nothing about version selection or the 1.3 raw-key path.

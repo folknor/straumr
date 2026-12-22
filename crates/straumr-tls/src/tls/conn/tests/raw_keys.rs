@@ -271,37 +271,42 @@ fn server_raw_public_key_allowlist_mismatch() {
 }
 
 /// When the client opts into RPK but never adds anything to the SPKI
-/// allowlist, verification must refuse - there is no way to establish
-/// trust over a bare key without an out-of-band identity policy.
+/// allowlist, the engine refuses the key, with certificate verification on
+/// or off: there is no way to establish trust over a bare key without an
+/// out-of-band identity policy.
 #[test]
 fn server_raw_public_key_empty_allowlist_rejects() {
     use crate::tls::{CertType, CertTypePreference};
     use crate::x509::AnyPublicKey;
 
-    let mut keygen_rng = HmacDrbg::<Sha256>::new(b"rpk-server-key", b"nonce", &[]);
-    let key = Ed25519PrivateKey::generate(&mut keygen_rng);
-    let spki = AnyPublicKey::Ed25519(key.public_key()).to_spki_der();
-
-    let server_config = ServerConfig::with_ed25519(alloc::vec::Vec::new(), key)
-        .configure(|opts| opts.raw_public_key_spki = Some(spki))
-        .configure(|opts| {
+    for status in [
+        crate::tls::config::ChainStatus::Verified,
+        crate::tls::config::ChainStatus::Unchecked,
+    ] {
+        let mut keygen_rng = HmacDrbg::<Sha256>::new(b"rpk-server-key", b"nonce", &[]);
+        let key = Ed25519PrivateKey::generate(&mut keygen_rng);
+        let spki = AnyPublicKey::Ed25519(key.public_key()).to_spki_der();
+        let server_config =
+            ServerConfig::with_ed25519(alloc::vec::Vec::new(), key).configure(|opts| {
+                opts.raw_public_key_spki = Some(spki);
+                opts.server_cert_type_preference =
+                    CertTypePreference::new(&[CertType::RawPublicKey]);
+            });
+        let mut crng = HmacDrbg::<Sha256>::new(b"rpk-empty-client", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"rpk-empty-server", b"nonce", &[]);
+        // No add_expected_raw_public_key - allowlist intentionally empty.
+        let client_cfg = client_config(RootCertStore::new()).configure(|opts| {
             opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
+            opts.chain_status = status;
         });
-
-    let mut crng = HmacDrbg::<Sha256>::new(b"rpk-empty-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"rpk-empty-server", b"nonce", &[]);
-
-    let client_cfg = client_config(RootCertStore::new()).configure(|opts| {
-        opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
-    });
-    // No add_expected_raw_public_key - allowlist intentionally empty.
-    let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
-    let mut server = ServerConnection::new(server_config, srng);
-
-    assert_eq!(
-        drive_until_client_error(&mut client, &mut server),
-        crate::tls::Error::BadCertificate
-    );
+        let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
+        let mut server = ServerConnection::new(server_config, srng);
+        assert_eq!(
+            drive_until_client_error(&mut client, &mut server),
+            crate::tls::Error::BadCertificate,
+            "{status:?}"
+        );
+    }
 }
 
 /// RFC 7250 §4.2: a server that does not implement raw public keys
@@ -461,7 +466,7 @@ fn tls12_server_raw_public_key_loopback() {
 /// A pinned key that does not match the server's SPKI is refused with
 /// `bad_certificate` - with verification on and, since a configured pin
 /// is the out-of-band authentication that mode defers to, with it off.
-/// Verification on with no pin at all is refused the same way: there is
+/// No pin at all is refused the same way in both modes: there is
 /// nothing to establish trust against.
 #[test]
 fn tls12_wrong_pinned_raw_public_key_is_refused() {
@@ -506,6 +511,7 @@ fn tls12_wrong_pinned_raw_public_key_is_refused() {
         Err(Error::BadCertificate)
     ));
     assert!(matches!(attempt(true, None), Err(Error::BadCertificate)));
+    assert!(matches!(attempt(false, None), Err(Error::BadCertificate)));
     // The matching pin succeeds in either mode (control).
     attempt(true, Some(spki.clone())).unwrap();
     attempt(false, Some(spki)).unwrap();

@@ -169,6 +169,14 @@ impl Connection {
         if config.server_auth.requires_name() && config.server_name.is_none() {
             return Err(Error::MissingServerName);
         }
+        if config.expected_raw_public_keys.is_empty()
+            && config
+                .server_cert_type_preference
+                .as_slice()
+                .contains(&super::CertType::RawPublicKey)
+        {
+            return Err(ConfigError::MissingRawPublicKeyPin.into());
+        }
         let prepared = resumption::prepare_client(config);
         let blocks = translate::common(config)
             .client_verifier
