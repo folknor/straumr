@@ -19,7 +19,7 @@ use crate::common::{Args, Failure, Outcome};
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
-use straumr_http_core::h2::conn::{self, Event, ServerConn};
+use straumr_http_core::h2::conn::{self, Event, ResponsePlan, ServerConn};
 use straumr_http_core::h2::frame::StreamId;
 use straumr_http_core::h2::hpack::HeaderField;
 use straumr_server::blocking::{BodyError, Config, Decision, Server};
@@ -210,9 +210,12 @@ fn serve(conn: &mut ServerConn, send_continue: bool) -> Result<(), Failure> {
         };
         match action {
             Action::Nothing => {}
-            Action::Continue(stream) => conn
-                .send_headers(stream, straumr_http_core::status::CONTINUE, &[], false)
-                .map_err(|e| format!("100 Continue: {e}"))?,
+            Action::Continue(stream) => {
+                let plan = conn
+                    .send_headers(stream, straumr_http_core::status::CONTINUE, &[], false)
+                    .map_err(|e| format!("100 Continue: {e}"))?;
+                debug_assert_eq!(plan, ResponsePlan::Interim);
+            }
             Action::Answer(stream) => answer_h2(conn, stream)?,
             Action::Release(stream, n, end) => {
                 conn.release(stream, n);
@@ -226,13 +229,18 @@ fn serve(conn: &mut ServerConn, send_continue: bool) -> Result<(), Failure> {
 
 fn answer_h2(conn: &mut ServerConn, stream: StreamId) -> Result<(), Failure> {
     let length = ANSWER.len().to_string();
-    conn.send_headers(
-        stream,
-        straumr_http_core::status::OK,
-        &[HeaderField::new(b"content-length", length.as_bytes())],
-        false,
-    )
-    .map_err(|e| format!("response head: {e}"))?;
+    let plan = conn
+        .send_headers(
+            stream,
+            straumr_http_core::status::OK,
+            &[HeaderField::new(b"content-length", length.as_bytes())],
+            false,
+        )
+        .map_err(|e| format!("response head: {e}"))?;
+    if plan == ResponsePlan::Ended {
+        return Ok(());
+    }
+    debug_assert_eq!(plan, ResponsePlan::Body);
     let sent = conn
         .send_data(stream, ANSWER, true)
         .map_err(|e| format!("response body: {e}"))?;

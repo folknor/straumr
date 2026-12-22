@@ -28,7 +28,7 @@
 //! # Examples
 //!
 //! ```
-//! use straumr_http_core::h2::conn::{Config, Event, ServerConn};
+//! use straumr_http_core::h2::conn::{Config, Event, ResponsePlan, ServerConn};
 //! use straumr_http_core::h2::frame::{self, Frame, StreamId};
 //! use straumr_http_core::h2::hpack::{Encoder, HeaderField};
 //!
@@ -58,8 +58,10 @@
 //! while let Some(event) = conn.poll()? {
 //!     if let Event::Request { stream, head, .. } = event {
 //!         assert_eq!(head.view().path(), "/hello");
-//!         conn.send_headers(stream, straumr_http_core::status::OK, &[HeaderField::new(b"content-type", b"text/plain")], false)?;
-//!         conn.send_data(stream, b"hi", true)?;
+//!         let fields = [HeaderField::new(b"content-type", b"text/plain")];
+//!         if conn.send_headers(stream, straumr_http_core::status::OK, &fields, false)? == ResponsePlan::Body {
+//!             conn.send_data(stream, b"hi", true)?;
+//!         }
 //!         served += 1;
 //!     }
 //! }
@@ -74,6 +76,7 @@ mod client;
 mod server;
 pub use client::{Probe, RequestMarks, RequestParts};
 use sealed::Step;
+pub use server::ResponsePlan;
 mod error;
 mod fields;
 mod outgoing;

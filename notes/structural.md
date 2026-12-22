@@ -35,15 +35,6 @@ itself, tested by kind like the others. To settle: `Local`, after which a proxy
 connector tries no other route, or `NoRoute`; whether another try with another port is
 better than either. From reading XNU and this crate, not run.
 
-## STR-531 - An HTTP/2 server is not told that its head ended the stream
-
-`ServerConn::send_headers` in `straumr-http-core/src/h2/conn/server.rs` ends the stream
-by itself for `HEAD`, 204, 205 and 304, whatever `end_stream` said, and returns `()`. A
-driver that goes on to `send_data` gets `Ended` or `UnknownStream`, or has to know the
-rule itself. The HTTP/1.1 side answers with a `BodyPlan`. Move: return what follows, an
-interim head, nothing, a body or a tunnel, so that a driver starts no producer in vain.
-From reading, not run.
-
 ## Server
 
 ## STR-560 - Keepalive probes of an accepted connection have no pause on Windows

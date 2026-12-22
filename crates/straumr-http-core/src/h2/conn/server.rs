@@ -1,6 +1,23 @@
 //! Server stream state and request processing.
 use super::*;
 
+/// What the server may send next on this stream after [`ServerConn::send_headers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum ResponsePlan {
+    /// An informational head went out. A final response is still due.
+    Interim,
+    /// The head carried `END_STREAM`. Send nothing more, even if the peer
+    /// can still send request or tunnel data.
+    Ended,
+    /// Send the response body and end it with [`ServerConn::send_data`] or
+    /// [`ServerConn::send_trailers`]. Even a zero length needs an end.
+    Body,
+    /// Send tunnel bytes with [`ServerConn::send_data`] after a successful
+    /// `CONNECT`. No content length applies.
+    Tunnel,
+}
+
 #[derive(Debug, Default)]
 pub struct ServerStream {
     sent_final: bool,
@@ -128,7 +145,7 @@ impl Connection<Server> {
                 &[],
                 true,
             );
-            debug_assert_eq!(sent, Ok(()));
+            debug_assert_eq!(sent, Ok(ResponsePlan::Ended));
             if !end_stream {
                 // Ask the client to stop sending the body (RFC 9113 8.1).
                 self.reset_for_peer(stream, ErrorCode::NO_ERROR, false)?;
@@ -224,7 +241,7 @@ impl Connection<Server> {
         status: StatusField,
         fields: &[HeaderField<'_>],
         end_stream: bool,
-    ) -> Result<(), SendError> {
+    ) -> Result<ResponsePlan, SendError> {
         if self.state == State::Closed {
             return Err(SendError::Closed);
         }
@@ -238,13 +255,14 @@ impl Connection<Server> {
         let (section, framing) = Section::response(s.method, status, fields, end_stream)?;
         // The section may end the stream where the caller did not ask to.
         let end_stream = self.write_section(stream, section);
+        if status.status.is_informational() {
+            return Ok(ResponsePlan::Interim);
+        }
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            if !status.status.is_informational() {
-                s.role.sent_final = true;
-                s.send_length = framing.data_length();
-                if framing == ResponseFraming::Tunnel {
-                    s.content_length = None;
-                }
+            s.role.sent_final = true;
+            s.send_length = framing.data_length();
+            if framing == ResponseFraming::Tunnel {
+                s.content_length = None;
             }
             if end_stream {
                 s.local_ended = true;
@@ -253,8 +271,12 @@ impl Connection<Server> {
         }
         if end_stream {
             self.close_if_done(stream);
+            Ok(ResponsePlan::Ended)
+        } else if framing == ResponseFraming::Tunnel {
+            Ok(ResponsePlan::Tunnel)
+        } else {
+            Ok(ResponsePlan::Body)
         }
-        Ok(())
     }
 
     /// A connection that has accepted a socket (after TLS and ALPN `h2`,
@@ -283,8 +305,11 @@ impl Connection<Server> {
     /// fields. Names are lowercased and forbidden fields rejected.
     /// [`HeaderField::sensitive`] forces never-indexed HPACK encoding, and so
     /// does [`StatusField::sensitive`] for the status.
-    /// `end_stream` means no body follows,
-    /// it is forced for final responses to `HEAD` and for `204`, `205` and `304`,
+    ///
+    /// Use the returned [`ResponsePlan`] to decide whether to start a body
+    /// producer. Setting `end_stream` always gives [`ResponsePlan::Ended`]
+    /// on success, even for a tunnel. Final responses to `HEAD` and responses
+    /// with status `204`, `205` or `304` end the sending side automatically,
     /// except that every successful `CONNECT` opens a tunnel. A tunnel
     /// carries DATA without a content length. Supplying `content-length`
     /// on a tunnel, `1xx` or `204` is an error, and so is one that is not zero
@@ -299,7 +324,7 @@ impl Connection<Server> {
         status: impl Into<StatusField>,
         fields: &[HeaderField<'_>],
         end_stream: bool,
-    ) -> Result<(), SendError> {
+    ) -> Result<ResponsePlan, SendError> {
         self.send_head(stream, status.into(), fields, end_stream)
     }
 }

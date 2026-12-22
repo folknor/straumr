@@ -1,7 +1,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::super::{Client, ClientConn, Config, Connection, Role, Server, ServerConn};
+use super::super::{
+    Client, ClientConn, Config, Connection, ResponsePlan, Role, Server, ServerConn,
+};
 use super::*;
 use crate::h2::frame::{self, Decoded, Frame, SettingId, StreamId};
 use crate::h2::hpack::{Decoder, HeaderList};
@@ -221,10 +223,31 @@ fn a_refused_response_leaves_no_trace() {
         },
         |conn, round| {
             let stream = sid(1 + 2 * round);
-            conn.send_headers(stream, status::OK, &[plain(b"x-a", b"1")], true)
-                .unwrap();
+            assert_eq!(
+                conn.send_headers(stream, status::OK, &[plain(b"x-a", b"1")], true),
+                Ok(ResponsePlan::Ended)
+            );
         },
     );
+}
+
+#[test]
+fn a_zero_length_still_leaves_room_for_trailers() {
+    let mut conn = server();
+    let length = [plain(b"content-length", b"0")];
+    assert_eq!(
+        conn.send_headers(sid(1), status::OK, &length, false),
+        Ok(ResponsePlan::Body)
+    );
+    assert!(!sent(&mut conn).1);
+    conn.send_trailers(sid(1), &[plain(b"x-sum", b"0")])
+        .unwrap();
+    assert!(sent(&mut conn).1);
+    assert_eq!(
+        conn.send_headers(sid(3), status::OK, &length, true),
+        Ok(ResponsePlan::Ended)
+    );
+    assert!(sent(&mut conn).1);
 }
 
 #[test]
@@ -232,8 +255,10 @@ fn refused_trailers_leave_no_trace() {
     let open = || {
         let mut conn = server();
         for stream in [1, 3, 5] {
-            conn.send_headers(sid(stream), status::OK, &[], false)
-                .unwrap();
+            assert_eq!(
+                conn.send_headers(sid(stream), status::OK, &[], false),
+                Ok(ResponsePlan::Body)
+            );
         }
         conn.consume_output(conn.output().len());
         conn
@@ -295,8 +320,10 @@ fn a_205_ends_its_stream_unless_it_opens_a_tunnel() {
     }
 
     let mut conn = server();
-    conn.send_headers(sid(1), status::RESET_CONTENT, &[], false)
-        .unwrap();
+    assert_eq!(
+        conn.send_headers(sid(1), status::RESET_CONTENT, &[], false),
+        Ok(ResponsePlan::Ended)
+    );
     assert!(sent(&mut conn).1);
     assert_eq!(conn.open_streams(), 3);
 }
@@ -306,8 +333,10 @@ fn a_205_ends_its_stream_unless_it_opens_a_tunnel() {
 fn empty_trailers_carry_a_waiting_size_update() {
     let mut conn = server();
     for stream in [1, 3] {
-        conn.send_headers(sid(stream), status::OK, &[], false)
-            .unwrap();
+        assert_eq!(
+            conn.send_headers(sid(stream), status::OK, &[], false),
+            Ok(ResponsePlan::Body)
+        );
         conn.consume_output(conn.output().len());
     }
     conn.send_trailers(sid(1), &[]).unwrap();
@@ -350,8 +379,10 @@ fn a_sensitive_field_stays_so_in_every_section() {
 
     let mut conn = server();
     let mut decoder = Decoder::new(4096);
-    conn.send_headers(sid(1), status::OK, &marked, false)
-        .unwrap();
+    assert_eq!(
+        conn.send_headers(sid(1), status::OK, &marked, false),
+        Ok(ResponsePlan::Body)
+    );
     check(&mut decoder, &sent(&mut conn).0);
     assert_eq!(conn.encoder.table_size(), public);
     conn.send_trailers(sid(1), &marked).unwrap();
@@ -406,7 +437,7 @@ fn a_marked_pseudo_field_ignores_the_tables() {
         (3, status::OK, false, entry),
     ] {
         let field = StatusField { status, sensitive };
-        conn.send_headers(sid(stream), field, &[], false).unwrap();
+        let _plan = conn.send_headers(sid(stream), field, &[], false).unwrap();
         let list = decode(&mut decoder, &sent(&mut conn).0);
         assert_eq!(list.iter().next().map(|f| f.sensitive), Some(sensitive));
         assert_eq!(conn.encoder.table_size(), table);
@@ -482,8 +513,10 @@ fn the_first_fault_is_the_one_reported() {
     // A body that is still owed comes before any field.
     let mut conn = server();
     let length = [plain(b"content-length", b"2")];
-    conn.send_headers(sid(1), status::OK, &length, false)
-        .unwrap();
+    assert_eq!(
+        conn.send_headers(sid(1), status::OK, &length, false),
+        Ok(ResponsePlan::Body)
+    );
     assert_eq!(conn.send_data(sid(1), b"a", false), Ok(1));
     assert_eq!(
         conn.send_trailers(sid(1), &[plain(b"vary", b"x")]),

@@ -249,9 +249,14 @@ fn h2_server(data: &[u8]) {
                         .map(|(name, value)| (name.as_bytes(), value))
                         .filter(|f| !rendered(f.0));
                     assert!(lent.eq(read));
-                    let _outcome =
-                        s.send_headers(stream, straumr_http_core::status::OK, &[], false);
-                    let _outcome = s.send_data(stream, b"hello", true);
+                    let plan = s.send_headers(stream, straumr_http_core::status::OK, &[], false);
+                    let sent = s.send_data(stream, b"hello", true);
+                    if plan == Ok(conn::ResponsePlan::Ended) {
+                        assert!(matches!(
+                            sent,
+                            Err(conn::SendError::Ended | conn::SendError::UnknownStream)
+                        ));
+                    }
                 }
                 Ok(Some(Event::Data { stream, data, .. })) => {
                     let n = data.len();

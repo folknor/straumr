@@ -250,13 +250,15 @@ fn test_request_and_response_round_trip() {
             end: true
         }]
     );
-    s.send_headers(
-        stream,
-        crate::status::OK,
-        &[HeaderField::new(b"content-type", b"text/plain")],
-        false,
-    )
-    .unwrap();
+    assert_eq!(
+        s.send_headers(
+            stream,
+            crate::status::OK,
+            &[HeaderField::new(b"content-type", b"text/plain")],
+            false,
+        ),
+        Ok(ResponsePlan::Body)
+    );
     s.send_data(stream, b"hi", true).unwrap();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
@@ -316,15 +318,19 @@ fn test_request_body_informational_and_trailers() {
             }
         ]
     );
-    s.send_headers(
-        stream,
-        crate::status::EARLY_HINTS,
-        &[HeaderField::new(b"link", b"</a.css>; rel=preload")],
-        false,
-    )
-    .unwrap();
-    s.send_headers(stream, crate::status::OK, &[], false)
-        .unwrap();
+    assert_eq!(
+        s.send_headers(
+            stream,
+            crate::status::EARLY_HINTS,
+            &[HeaderField::new(b"link", b"</a.css>; rel=preload")],
+            false,
+        ),
+        Ok(ResponsePlan::Interim)
+    );
+    assert_eq!(
+        s.send_headers(stream, crate::status::OK, &[], false),
+        Ok(ResponsePlan::Body)
+    );
     s.send_data(stream, b"ok", false).unwrap();
     let pending = s.output().len();
     for name in ["Content-Length", "HOST", "Proxy-Authorization"] {
@@ -371,13 +377,15 @@ fn test_head_response_carries_no_body() {
     };
     let stream = c.send_request(&head, true).unwrap();
     pump(&mut c, &mut s);
-    s.send_headers(
-        stream,
-        crate::status::OK,
-        &[HeaderField::new(b"content-length", b"10")],
-        false,
-    )
-    .unwrap();
+    assert_eq!(
+        s.send_headers(
+            stream,
+            crate::status::OK,
+            &[HeaderField::new(b"content-length", b"10")],
+            false,
+        ),
+        Ok(ResponsePlan::Ended)
+    );
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
         ce,
@@ -410,8 +418,10 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
         ),
         Err(SendError::Field(Malformed::ContentLength))
     );
-    s.send_headers(stream, crate::status::NO_CONTENT, &[], false)
-        .unwrap();
+    assert_eq!(
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], false),
+        Ok(ResponsePlan::Tunnel)
+    );
     assert_eq!(
         pump(&mut c, &mut s).0,
         [C::Response {
@@ -472,8 +482,10 @@ fn test_early_no_content_does_not_end_the_request_upload() {
         Err(SendError::Body)
     );
     assert!(s.output().is_empty());
-    s.send_headers(stream, crate::status::NO_CONTENT, &[], false)
-        .unwrap();
+    assert_eq!(
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], false),
+        Ok(ResponsePlan::Ended)
+    );
     assert_eq!(
         pump(&mut c, &mut s).0,
         [C::Response {
@@ -499,8 +511,10 @@ fn test_the_peer_stream_limit_makes_the_client_wait() {
     let first = c.send_request(&get("/a"), true).unwrap();
     assert_eq!(c.send_request(&get("/b"), true), Err(SendError::Busy));
     pump(&mut c, &mut s);
-    s.send_headers(first, crate::status::NO_CONTENT, &[], true)
-        .unwrap();
+    assert_eq!(
+        s.send_headers(first, crate::status::NO_CONTENT, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
     pump(&mut c, &mut s);
     assert!(c.send_request(&get("/b"), true).is_ok());
 }
@@ -637,8 +651,10 @@ fn test_server_graceful_shutdown_seen_by_a_client() {
     s.shutdown();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(ce, [C::GoAway(ErrorCode::NO_ERROR)]);
-    s.send_headers(stream, crate::status::NO_CONTENT, &[], true)
-        .unwrap();
+    assert_eq!(
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
         ce,
@@ -661,8 +677,10 @@ fn test_client_shutdown() {
     let (_, se) = pump(&mut c, &mut s);
     assert!(matches!(se.first(), Some(S::Request { .. })));
     assert!(!c.is_done());
-    s.send_headers(stream, crate::status::NO_CONTENT, &[], true)
-        .unwrap();
+    assert_eq!(
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
     pump(&mut c, &mut s);
     assert!(c.is_done());
 }
@@ -1342,13 +1360,15 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
     let (mut c, mut s) = pair(Config::new());
     let stream = c.send_request(&get("/file"), true).unwrap();
     pump(&mut c, &mut s);
-    s.send_headers(
-        stream,
-        crate::status::OK,
-        &[HeaderField::new(b"content-length", b"10")],
-        false,
-    )
-    .unwrap();
+    assert_eq!(
+        s.send_headers(
+            stream,
+            crate::status::OK,
+            &[HeaderField::new(b"content-length", b"10")],
+            false,
+        ),
+        Ok(ResponsePlan::Body)
+    );
     s.send_data(stream, b"half", false).unwrap();
     s.reset(stream, ErrorCode::NO_ERROR);
     let (ce, _) = pump(&mut c, &mut s);
@@ -1377,8 +1397,10 @@ fn adaptive_window_keeps_growing_across_samples() {
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
     to_server(&mut c, &mut s);
-    s.send_headers(stream, crate::status::OK, &[], false)
-        .unwrap();
+    assert_eq!(
+        s.send_headers(stream, crate::status::OK, &[], false),
+        Ok(ResponsePlan::Body)
+    );
     let chunk = vec![7u8; 1 << 20];
     let mut windows = vec![c.config.stream_window];
     let mut per_trip = vec![];
@@ -1414,8 +1436,10 @@ fn adaptive_window_keeps_growing_across_samples() {
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
     to_server(&mut c, &mut s);
-    s.send_headers(stream, crate::status::OK, &[], false)
-        .unwrap();
+    assert_eq!(
+        s.send_headers(stream, crate::status::OK, &[], false),
+        Ok(ResponsePlan::Body)
+    );
     while s.send_data(stream, &chunk, false).unwrap() > 0 {}
     to_client(&mut s, &mut c);
     assert!(!c.output().windows(8).any(|w| w == BDP_PING));
@@ -1608,7 +1632,7 @@ fn a_status_mark_survives_forwarding() {
         for status in [crate::status::EARLY_HINTS, crate::status::OK] {
             let head = StatusField { status, sensitive };
             let end = !status.is_informational();
-            origin.send_headers(stream, head, &[], end).unwrap();
+            let _plan = origin.send_headers(stream, head, &[], end).unwrap();
             let wire = origin.output().to_vec();
             origin.consume_output(wire.len());
             assert_eq!(onward.feed(&wire), wire.len());
@@ -1618,7 +1642,7 @@ fn a_status_mark_survives_forwarding() {
                 other => panic!("{other:?}"),
             };
             assert_eq!(got, head);
-            proxy.send_headers(stream, got, &[], end).unwrap();
+            let _plan = proxy.send_headers(stream, got, &[], end).unwrap();
             let wire = proxy.output().to_vec();
             proxy.consume_output(wire.len());
             assert_eq!(near.feed(&wire), wire.len());

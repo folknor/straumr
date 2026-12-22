@@ -231,9 +231,10 @@ fn http2_connections_and_events_show_no_text() {
             }
             shown.extend(both(&server));
         }
-        server
-            .send_headers(id, straumr_http_core::status::OK, &fields, false)
-            .unwrap();
+        assert_eq!(
+            server.send_headers(id, straumr_http_core::status::OK, &fields, false),
+            Ok(conn::ResponsePlan::Body)
+        );
         server.send_data(id, mark.as_bytes(), true).unwrap();
         shown.extend(both(&server));
         assert_eq!(client.feed(server.output()), server.output().len());
