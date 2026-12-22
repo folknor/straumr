@@ -255,16 +255,6 @@ paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs
 exclude = ["crates/straumr-tls/src/tls/codec/record.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs"]
 message = "name the record-size constant from crates/straumr-tls/src/tls/codec/record.rs"
 
-# A TLS stream fails for good through `TlsStream::poisoning` alone, so no call
-# order can clear or skip the flag.
-[[textlint]]
-name = "tls-stream-poison-site"
-pattern = '\bfailed\s*=[^=]'
-paths = ["crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-region = "code"
-allow_marker = "// stream-poison-site"
-message = "fail the stream through TlsStream::poisoning"
-
 # Wire codepoints are named once, in the codec's `u16_id!` tables; the engines
 # use the names. Tests may build unnamed or bogus codepoints on purpose.
 [[textlint]]

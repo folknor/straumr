@@ -103,6 +103,17 @@ Move: do not ask if no path could judge the answer, or an explicit pin that waiv
 revocation. To settle: a store with pins and CAs both, where it is not known
 beforehand which one will count. Shown by `a_staple_on_a_pinned_leaf_needs_its_ca`.
 
+## STR-550 - Every requested key update gets an answer of its own
+
+RFC 8446 section 4.6.3 lets an endpoint that was asked for a KeyUpdate several times
+while it was silent answer once. The engine joins only the requests of one `feed`
+(`receive_key_update` in `tls/conn/record13.rs`). While output is blocked and input is
+still read, each request that comes with a little data adds another answer, up to the
+64 KiB at which the drivers stop reading. When the peer goes on, more than
+`MAX_CONSECUTIVE_KEY_UPDATES` of them arrive in a row, and a peer that is this crate
+fails with `PeerFlood`. Seen in a test of `TlsStream`. An answer that is still in the
+engine's queue could cover the later requests.
+
 ## Proxy
 
 ## STR-401 - An inline PAC script of macOS is not read

@@ -12,6 +12,9 @@ What a timeout means in the straumr crates that use it:
 `Deadline` holds the first two rules and `Deadline::wake` the third.
 `NonZeroDuration` is for an interval that would spin if it were zero.
 
+A stream says "go on" with `WouldBlock`, or `TimedOut` from a read. One that a
+timeout has ended must not, and `over` makes the error it gives instead.
+
 A deadline means something only on the clock it was made with. `Cutoff` is a
 deadline with its `Clock`, and what crosses from one crate or task to another
 is a `Cutoff`. A bare `Deadline` is for a state machine that is given the time,

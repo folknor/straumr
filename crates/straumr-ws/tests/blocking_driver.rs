@@ -285,7 +285,7 @@ fn test_blocking_timed_out_write_resumes() {
 /// `flush` alone completes it. Sending it again is a second message.
 #[test]
 fn test_blocking_timed_out_send_is_completed_by_flush() {
-    /// All bytes are taken; the first flushes time out.
+    /// All bytes are taken; the first flushes would block.
     struct Unflushed(Vec<u8>, u32);
     impl Read for Unflushed {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -301,7 +301,7 @@ fn test_blocking_timed_out_send_is_completed_by_flush() {
                 return Ok(());
             }
             self.1 -= 1;
-            Err(io::ErrorKind::TimedOut.into())
+            Err(io::ErrorKind::WouldBlock.into())
         }
     }
 
@@ -331,6 +331,48 @@ fn test_blocking_timed_out_send_is_completed_by_flush() {
     assert!(ws.flush().unwrap_err().is_timeout());
     ws.flush().unwrap();
     assert_eq!(ws.get_ref().0, server_frame(0x1, true, b"x"));
+}
+
+/// A write that says `TimedOut` has not merely waited: it is over, as on a
+/// socket of Windows. Whoever tries again after every timeout must notice.
+#[test]
+fn test_blocking_write_that_times_out_ends_the_connection() {
+    use std::error::Error as _;
+    let end = |error: Error| {
+        assert!(!error.is_timeout());
+        let source = error.source().unwrap().downcast_ref::<io::Error>();
+        assert_eq!(source.unwrap().kind(), io::ErrorKind::ConnectionAborted);
+        let cause = source.unwrap().source().unwrap();
+        cause.downcast_ref::<io::Error>().unwrap().raw_os_error()
+    };
+    /// The code of the system for a timeout.
+    const CODE: i32 = if cfg!(windows) {
+        10060
+    } else if cfg!(target_os = "linux") {
+        110
+    } else {
+        60
+    };
+    struct Late;
+    impl Read for Late {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read after the failure")
+        }
+    }
+    impl Write for Late {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(CODE))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut ws = WebSocket::from_upgraded(Late, &[], Connection::server());
+    assert_eq!(end(ws.send_text("x").unwrap_err()), Some(CODE));
+    assert_eq!(end(ws.flush().unwrap_err()), Some(CODE));
+    assert_eq!(end(ws.send_text("y").unwrap_err()), Some(CODE));
+    assert_eq!(end(ws.read().unwrap_err()), Some(CODE));
+    assert!(matches!(ws.read(), Err(Error::Closed)));
 }
 
 /// The peer's Close is returned once its echo is out, or given up.

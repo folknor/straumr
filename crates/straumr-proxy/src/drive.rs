@@ -10,7 +10,9 @@ pub enum Progress {
 }
 
 pub(crate) fn handshake_io_error(error: io::Error) -> Error {
-    match error.kind() {
+    // TLS to the proxy names a timeout that has ended it by another kind.
+    let said = straumr_tls::transport_error(&error).unwrap_or(&error);
+    match said.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
         _ => Error::Io(error),
     }
@@ -42,8 +44,12 @@ pub(crate) fn poll_drive(
             },
             Step::Receive(max) => {
                 if !*flushed {
-                    ready!(flush()).map_err(handshake_io_error)?;
-                    *flushed = true;
+                    match ready!(flush()) {
+                        Ok(()) => *flushed = true,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Poll::Ready(Err(handshake_io_error(e))),
+                    }
+                    continue;
                 }
                 let max = max.min(buf.len());
                 match ready!(read(&mut buf[..max])) {

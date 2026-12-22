@@ -685,20 +685,26 @@ fn test_server_target_origin_form_only() {
 }
 
 #[test]
-fn test_debug_omits_query_and_header_values() {
+fn test_debug_omits_targets_subprotocols_and_header_values() {
     let (h, _) = ServerHandshake::from_head(&request(
-        "/chat?token=s3cret",
-        "Cookie: id=s3cret\r\nAuthorization: Bearer s3cret",
+        "/s3cret/chat?token=s3cret",
+        "Sec-WebSocket-Protocol: chat, s3cret\r\nCookie: id=s3cret\r\nAuthorization: Bearer s3cret",
     ))
     .unwrap()
     .unwrap();
     let text = format!("{h:?}");
-    assert!(text.contains("/chat") && !text.contains("s3cret"), "{text}");
+    assert!(
+        text.contains("target_bytes: 25") && text.contains("protocols: 2"),
+        "{text}"
+    );
+    assert!(!text.contains("s3cret"), "{text}");
 
     let c = ClientHandshake::with_nonce([7; 16])
         .with_header("Authorization", b"Bearer s3cret")
         .unwrap()
         .with_header("Cookie", b"id=s3cret")
+        .unwrap()
+        .with_protocols(&["chat", "s3cret"])
         .unwrap();
     let text = format!("{c:?}");
     assert!(

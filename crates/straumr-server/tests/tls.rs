@@ -712,6 +712,57 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     assert_eq!(join.join().unwrap().unwrap(), 0);
 }
 
+/// The failure of the output comes back to the session through TLS, and is known
+/// there as what it is.
+#[test]
+fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
+    use straumr_server::web::blocking::{Event, Next};
+    let id = identity();
+    let mut app = App::default();
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        Reply::session(Response::switching_protocols("demo"), |up, _| {
+            let mut stream = up.stream;
+            stream.set_write_timeout(Duration::from_millis(100));
+            Ok(move |_: Event| -> io::Result<Next> {
+                // It can fail in here already, before TLS is asked.
+                drop(stream.write_all(&vec![7; 16 << 20]));
+                let limit = Instant::now() + TIME;
+                loop {
+                    assert!(Instant::now() < limit, "the peer has all the time it wants");
+                    if let Err(error) = stream.flush() {
+                        assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+                        let said = straumr_tls::transport_error(&error);
+                        assert_eq!(said.unwrap().kind(), ErrorKind::TimedOut);
+                        return Err(io::Error::other(error));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        })
+    });
+    let (tx, events) = mpsc::sync_channel(4);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = web::blocking::Server::new(app)
+        .tls(listener, Acceptor::new(id.clone()).unwrap())
+        .with_events(tx);
+    let stop = server.shutdown_handle();
+    let join = thread::spawn(move || server.serve());
+    let mut peer = connect(addr, trust(&id)).unwrap();
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
+        .unwrap();
+    match events.recv_timeout(TIME).unwrap() {
+        ListenerEvent::Failure { phase, cause, .. } => {
+            assert_eq!(phase, Phase::Upgrade);
+            assert_eq!(cause, blocking::FailureCause::Timeout);
+        }
+        other => panic!("{other:?}"),
+    }
+    stop.shutdown();
+    assert_eq!(join.join().unwrap().unwrap(), 0);
+    assert!(events.try_recv().is_err());
+}
+
 #[test]
 fn truncated_upload_and_disconnects() {
     let id = identity();

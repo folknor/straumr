@@ -25,8 +25,8 @@
 //! to the rest: the connection is never run or dropped there.
 //!
 //! The pump drains on a worker so a large queue cannot hold up the poller.
-//! When a session fills its own queue, its thread helps send. Returning
-//! `WouldBlock` from a write would end a blocking TLS stream.
+//! When a session fills its own queue, its thread helps send: a parked session
+//! is told of no `WouldBlock` for a write, since nobody would call it again.
 //!
 //! A pump that waits does not hold the outbox. The connection does, and once
 //! that is gone neither the socket nor the bytes stay behind for a thread to
@@ -41,10 +41,12 @@ use crate::{
         endpoint::{Endpoint, SAMPLE},
     },
     exchange::BLOCK,
-    time::{Deadline, expired, is_expired},
+    time::{Deadline, cancelled, expired},
 };
 use std::{
     collections::VecDeque,
+    error::Error,
+    fmt,
     io::{self, ErrorKind},
     net::Shutdown,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
@@ -77,10 +79,10 @@ struct State {
     admitted: bool,
     /// It was refused a read, and has had none since.
     deferred: bool,
-    /// The call has heard of the failure.
-    told: bool,
-    /// The write side is shut, or will be behind the queue.
+    /// The write side is to be shut behind the queue, and takes no more.
     fin: bool,
+    /// It is shut.
+    shut: bool,
     /// Nobody waits for the queue any more.
     over: bool,
     /// How long the peer may take nothing.
@@ -90,7 +92,7 @@ struct State {
     window: Duration,
     end: Deadline,
     /// Why the queue was not sent.
-    failed: Option<io::Error>,
+    failed: Option<Failure>,
     /// The connection, waiting for the end of the queue.
     after: Option<Job>,
 }
@@ -126,8 +128,8 @@ impl Outbox {
                 caller: None,
                 admitted: false,
                 deferred: false,
-                told: false,
                 fin: false,
+                shut: false,
                 over: false,
                 timeout,
                 window: timeout,
@@ -155,24 +157,26 @@ impl Outbox {
         state.usable()?;
         state.caller = Some(thread::current().id());
         state.admitted = false;
-        state.told = false;
         Ok(())
     }
 
     /// The connection is over because of `error`, whatever becomes of the
-    /// stream that found it.
-    pub fn fail(&self, error: &io::Error) {
-        self.fail_locked(self.lock(), error);
+    /// stream that found it. Returns the failure that counts, the first.
+    pub fn fail(&self, error: io::Error) -> io::Error {
+        self.fail_locked(self.lock(), error)
     }
-    fn fail_locked(&self, mut state: MutexGuard<'_, State>, error: &io::Error) {
-        if self.record(&mut state, error) {
-            drop(state);
+    fn fail_locked(&self, mut state: MutexGuard<'_, State>, error: io::Error) -> io::Error {
+        let first = self.record(&mut state, error);
+        let counts = state.usable().expect_err("recorded above");
+        drop(state);
+        if first {
             self.end();
         }
+        counts
     }
     /// Whether this is the first failure. Call [`end`](Self::end) then,
     /// without the lock.
-    fn record(&self, state: &mut State, error: &io::Error) -> bool {
+    fn record(&self, state: &mut State, error: io::Error) -> bool {
         if state.usable().is_err() {
             return false;
         }
@@ -180,9 +184,9 @@ impl Outbox {
         // ran out by itself.
         let error = match self.cutoff(self.now()) {
             Err(reason) => reason.into(),
-            Ok(_) => again(error),
+            Ok(_) => error,
         };
-        state.failed = Some(error);
+        state.failed = Some(Failure(Arc::new(error)));
         state.queue = VecDeque::new();
         self.settled.notify_all();
         true
@@ -202,7 +206,7 @@ impl Outbox {
         let mut state = self.lock();
         state.caller = None;
         match &state.failed {
-            Some(error) => Rest::Failed(again(error)),
+            Some(failure) => Rest::Failed(failure.error()),
             None if state.over => Rest::Failed(ErrorKind::ConnectionAborted.into()),
             None if state.pumping => Rest::Queued,
             None => Rest::Sent,
@@ -235,22 +239,15 @@ impl Outbox {
         self.lock().deferred
     }
 
-    /// The session gets `error` from its stream. It may be the failure here, or
-    /// one that comes before it: TLS keeps to what was wrong with the peer's
-    /// record when the alert for it cannot be sent.
-    pub fn tell(&self, error: &io::Error) {
-        let mut state = self.lock();
-        state.told |= state.called_here()
-            && state
-                .failed
-                .as_ref()
-                .is_some_and(|failed| alike(failed, error));
-    }
-
-    /// Whether the call was told that sending has failed. Its own error is
-    /// then no news.
-    pub fn told(&self) -> bool {
-        self.lock().told
+    /// Whether `error`, with which the session ends, only passes on that
+    /// sending has failed. It may have failed on something else before, or
+    /// have heard of something else from its stream: TLS keeps to what was
+    /// wrong with the peer's record when the alert for it cannot be sent.
+    pub fn is_behind(&self, error: &io::Error) -> bool {
+        // The error is the application's code, which is not to run under the
+        // lock.
+        let failed = self.lock().failed.clone();
+        failed.is_some_and(|failed| failed.is_behind(error))
     }
 
     /// Whether a read may go ahead. A peer that takes nothing is not heard, or
@@ -308,10 +305,7 @@ impl Outbox {
                 Ok(self.cutoff(now)?.min(window).min(left).min(SAMPLE))
             }) {
                 Ok(left) => left,
-                Err(error) => {
-                    self.fail_locked(state, &error);
-                    return self.check().map(|()| 0);
-                }
+                Err(error) => return Err(self.fail_locked(state, error)),
             };
             if state.queue.len() < self.limit {
                 continue;
@@ -345,10 +339,7 @@ impl Outbox {
             let outer = self.cutoff(now)?;
             let left = match crate::time::left(end, now) {
                 Ok(left) => left.min(outer),
-                Err(error) => {
-                    self.fail_locked(state, &error);
-                    return Err(error);
-                }
+                Err(error) => return Err(self.fail_locked(state, error)),
             };
             if !state.pumping {
                 return Ok(None);
@@ -399,14 +390,12 @@ impl Outbox {
     pub fn finish(&self) -> io::Result<()> {
         let mut state = self.lock();
         state.usable()?;
-        if state.fin {
-            return Ok(());
-        }
         state.fin = true;
-        if state.pumping {
-            return Ok(());
+        if !state.pumping && !state.shut {
+            self.socket.shutdown(Shutdown::Write)?;
+            state.shut = true;
         }
-        self.socket.shutdown(Shutdown::Write)
+        Ok(())
     }
 
     /// The connection is gone, and what is queued with it.
@@ -468,8 +457,8 @@ impl State {
         self.caller == Some(thread::current().id())
     }
     fn usable(&self) -> io::Result<()> {
-        if let Some(error) = &self.failed {
-            return Err(again(error));
+        if let Some(failure) = &self.failed {
+            return Err(failure.error());
         }
         if self.over {
             return Err(ErrorKind::ConnectionAborted.into());
@@ -478,28 +467,58 @@ impl State {
     }
 }
 
-fn cancelled(error: &io::Error) -> Option<Cancelled> {
-    let cause = error.get_ref()?.downcast_ref::<Cancelled>();
-    cause.copied()
-}
-/// Whether one may be the other once [`again`].
-fn alike(a: &io::Error, b: &io::Error) -> bool {
-    a.kind() == b.kind()
-        && cancelled(a) == cancelled(b)
-        && is_expired(a) == is_expired(b)
-        && a.raw_os_error() == b.raw_os_error()
-}
-/// The same error once more, as far as anybody can tell.
-fn again(error: &io::Error) -> io::Error {
-    if let Some(reason) = cancelled(error) {
-        return reason.into();
+/// Why the output of a session was not sent. It is the payload of the error
+/// that everybody gets, and is known again behind whatever wraps that.
+#[derive(Clone, Debug)]
+struct Failure(Arc<io::Error>);
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the output of the session was not sent")
     }
-    if is_expired(error) {
-        return expired();
+}
+impl Error for Failure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&*self.0)
     }
-    error
-        .raw_os_error()
-        .map_or_else(|| error.kind().into(), io::Error::from_raw_os_error)
+}
+
+impl Failure {
+    /// Applications look for a [`Cancelled`], so that is the payload itself.
+    fn error(&self) -> io::Error {
+        match cancelled(&self.0) {
+            Some(reason) => reason.into(),
+            None => io::Error::new(self.0.kind(), self.clone()),
+        }
+    }
+
+    /// Whether this is what `error` is or gives as its cause. An equal
+    /// cancellation counts as well.
+    fn is_behind(&self, error: &io::Error) -> bool {
+        // An error of the application's may have no end of causes.
+        const DEEPEST: usize = 64;
+        let reason = cancelled(&self.0);
+        let mut next: Option<&(dyn Error + 'static)> = Some(error);
+        for _ in 0..DEEPEST {
+            let Some(error) = next else { break };
+            if error
+                .downcast_ref::<Self>()
+                .is_some_and(|failure| Arc::ptr_eq(&failure.0, &self.0))
+                || reason.is_some() && error.downcast_ref() == reason.as_ref()
+            {
+                return true;
+            }
+            // Neither of these names what it holds as its source.
+            next = if let Some(held) = error.downcast_ref::<Arc<io::Error>>() {
+                Some(&**held)
+            } else if let Some(held) = error.downcast_ref().and_then(io::Error::get_ref) {
+                Some(held)
+            } else {
+                error.source()
+            };
+        }
+        false
+    }
 }
 
 /// The connection's hold on its outbox. Without it nothing more is sent.
@@ -578,6 +597,7 @@ impl Pump {
             let sent = outbox.advance(&mut state, 0).and_then(|progress| {
                 if state.queue.is_empty() && state.fin {
                     outbox.socket.shutdown(Shutdown::Write)?;
+                    state.shut = true;
                 }
                 Ok(progress)
             });
@@ -591,7 +611,7 @@ impl Pump {
                     return;
                 }
                 Ok(_) => {}
-                Err(error) => failed = outbox.record(&mut state, &error),
+                Err(error) => failed = outbox.record(&mut state, error),
             }
         }
         // Before anybody can start the next one.
@@ -634,7 +654,7 @@ impl Drop for Pump {
 #[cfg(test)]
 mod tests {
     use super::{super::Threads, *};
-    use crate::blocking::endpoint::Security;
+    use crate::{blocking::endpoint::Security, time::is_expired};
     use socket2::{Domain, Socket, Type};
     use std::{
         io::Read,
@@ -720,6 +740,11 @@ mod tests {
             self.poller.end(self.watcher);
         }
     }
+    /// Whether the time of the queue ran out, however the error got here.
+    fn late(error: &io::Error) -> bool {
+        let failure = error.get_ref().and_then(|e| e.downcast_ref::<Failure>());
+        error.kind() == ErrorKind::TimedOut && failure.is_some_and(|failure| is_expired(&failure.0))
+    }
 
     /// Without the session doing anything, which may be waiting for something
     /// else entirely.
@@ -755,22 +780,14 @@ mod tests {
         }
         assert!(rig.outbox.lock().failed.is_none());
         rig.push(LOTS);
-        assert!(!rig.outbox.told());
         // The call is still going on when it happens.
         rig.wait_for("the peer has all the time it wants", |rig| {
             rig.outbox.check().is_err()
         });
-        let error = rig.outbox.hear().unwrap_err();
-        assert!(is_expired(&error));
-        // The session may have an error of its own, which that is no part of.
-        rig.outbox.tell(&ErrorKind::InvalidData.into());
-        rig.outbox.tell(&ErrorKind::TimedOut.into());
-        assert!(!rig.outbox.told());
-        rig.outbox.tell(&error);
-        assert!(rig.outbox.told());
-        assert!(matches!(rig.settled(), Rest::Failed(error) if is_expired(&error)));
+        assert!(late(&rig.outbox.hear().unwrap_err()));
+        assert!(matches!(rig.settled(), Rest::Failed(error) if late(&error)));
         // There is no other call after that.
-        assert!(is_expired(&rig.outbox.begin().unwrap_err()));
+        assert!(late(&rig.outbox.begin().unwrap_err()));
         rig.finish();
     }
 
@@ -836,7 +853,7 @@ mod tests {
         let rig = Rig::new(BLOCK, SHORT);
         rig.threads.set_barren(true);
         rig.push(LOTS);
-        assert!(is_expired(&rig.outbox.room().unwrap_err()));
+        assert!(late(&rig.outbox.room().unwrap_err()));
         rig.finish();
     }
 
@@ -893,7 +910,7 @@ mod tests {
         assert_eq!(rig.outbox.push(b"x", SOON).unwrap(), None);
         // The queue is no reason any more, but the time is.
         let spent = rig.outbox.push(b"x", Duration::ZERO).unwrap_err();
-        assert!(is_expired(&spent));
+        assert!(late(&spent));
         assert!(rig.outbox.push(b"x", SOON).is_err());
         rig.finish();
     }
@@ -913,22 +930,22 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let job: Job = Box::new(move || tx.send(thread::current().id()).unwrap());
             assert!(rig.outbox.wait(job).is_none());
-            let late = rig.outbox.push(b"x", SHORT).unwrap_err();
+            let error = rig.outbox.push(b"x", SHORT).unwrap_err();
             if closed {
                 // Which is refused at once, and no failure. The end behind the
                 // queue must not be forgotten with it later.
-                assert_eq!(late.kind(), ErrorKind::BrokenPipe);
+                assert_eq!(error.kind(), ErrorKind::BrokenPipe);
                 assert!(rig.outbox.check().is_ok());
-                rig.outbox.fail(&expired());
+                drop(rig.outbox.fail(expired()));
             } else {
-                assert!(is_expired(&late));
+                assert!(late(&error));
             }
             if barren {
                 assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
             }
             rig.threads.set_barren(false);
             assert_ne!(rx.recv_timeout(SOON).unwrap(), thread::current().id());
-            assert!(matches!(rig.outbox.rest(), Rest::Failed(error) if is_expired(&error)));
+            assert!(matches!(rig.outbox.rest(), Rest::Failed(error) if late(&error)));
             assert!(rig.outbox.begin().is_err());
             // The peer hears of it although the socket is still held.
             assert!(rig.peer.read_to_end(&mut Vec::new()).unwrap() < LOTS);
@@ -949,7 +966,7 @@ mod tests {
         rig.outbox.rest();
         let job: Job = Box::new(move || tx.send(()).unwrap());
         assert!(rig.outbox.wait(job).is_none());
-        rig.outbox.fail(&expired());
+        drop(rig.outbox.fail(expired()));
         let pump = Pump {
             outbox: Arc::downgrade(&rig.outbox),
             paused: true,
@@ -996,7 +1013,7 @@ mod tests {
             drop(done);
             error
         });
-        assert!(is_expired(&error), "{error:?}");
+        assert!(late(&error), "{error:?}");
         assert!(start.elapsed() >= SHORT * 4);
         assert!(matches!(rig.settled(), Rest::Failed(_)));
         rig.finish();
@@ -1015,14 +1032,74 @@ mod tests {
             Instant::now,
             (usize::MAX, SOON),
         );
-        outbox.fail(&ErrorKind::TimedOut.into());
-        let error = outbox.check().unwrap_err();
-        assert_eq!(cancelled(&error), Some(Cancelled::ConnectionDeadline));
+        for error in [
+            outbox.fail(ErrorKind::TimedOut.into()),
+            outbox.check().unwrap_err(),
+        ] {
+            assert_eq!(cancelled(&error), Some(Cancelled::ConnectionDeadline));
+        }
 
-        rig.outbox.fail(&expired());
-        rig.outbox.fail(&ErrorKind::BrokenPipe.into());
-        assert!(is_expired(&rig.outbox.check().unwrap_err()));
+        for error in [
+            rig.outbox.fail(expired()),
+            rig.outbox.fail(ErrorKind::BrokenPipe.into()),
+            rig.outbox.check().unwrap_err(),
+        ] {
+            assert!(late(&error));
+        }
         rig.finish();
+    }
+
+    /// An application wraps errors as it likes, and has some of its own.
+    #[test]
+    fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
+        #[derive(Debug)]
+        struct Context(Option<io::Error>);
+        impl fmt::Display for Context {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("no news today")
+            }
+        }
+        impl Error for Context {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                match &self.0 {
+                    Some(error) => Some(error),
+                    // A cause of itself.
+                    None => Some(self),
+                }
+            }
+        }
+        let wrapped = |error| {
+            let websocket = straumr_ws::Error::from(straumr_time::over(error));
+            io::Error::other(Context(Some(io::Error::other(websocket))))
+        };
+        let rig = Rig::new(usize::MAX, SOON);
+        assert!(!rig.outbox.is_behind(&expired()), "nothing has failed");
+        let error = rig.outbox.fail(expired());
+        assert!(rig.outbox.is_behind(&error));
+        assert!(rig.outbox.is_behind(&wrapped(error)));
+        let again = rig.outbox.check().unwrap_err();
+        assert!(rig.outbox.is_behind(&io::Error::other(Arc::new(again))));
+        let again = rig.outbox.check().unwrap_err();
+        let kept = io::Error::new(ErrorKind::ConnectionAborted, again);
+        assert!(rig.outbox.is_behind(&kept));
+        for own in [
+            expired(),
+            wrapped(expired()),
+            ErrorKind::TimedOut.into(),
+            io::Error::other(Context(None)),
+            Cancelled::Forced.into(),
+        ] {
+            assert!(!rig.outbox.is_behind(&own), "{own:?}");
+        }
+
+        let cut = Rig::new(usize::MAX, SOON);
+        drop(cut.outbox.fail(Cancelled::DrainExpired.into()));
+        let error = cut.outbox.check().unwrap_err();
+        assert!(cut.outbox.is_behind(&wrapped(error)));
+        assert!(!cut.outbox.is_behind(&Cancelled::Forced.into()));
+        for rig in [rig, cut] {
+            rig.finish();
+        }
     }
 
     #[test]

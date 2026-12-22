@@ -416,6 +416,17 @@ impl From<super::config::ConfigError> for Error {
 }
 
 impl Error {
+    /// The TLS error that a [`TlsStream`](crate::TlsStream) returned `error`
+    /// for, the first time or any later one. `None` if `error` is about the
+    /// connection under it, even if TLS runs there too, as in a tunnel through
+    /// an https proxy: see [`transport_error`](crate::transport_error).
+    ///
+    /// It looks at the payload of `error` and never further down its chain, so
+    /// hand it the error as the stream returned it.
+    pub fn of(error: &std::io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
     /// `true` for every error that says the peer's certificate was not
     /// accepted: [`BadCertificate`](Self::BadCertificate),
     /// [`PathLimit`](Self::PathLimit),

@@ -1,5 +1,6 @@
 //! The server's side of a timeout. What one means is `straumr_time`'s to say.
 //! This says whose it was, and what may be tried again.
+use crate::blocking::Cancelled;
 use std::{
     fmt, io, thread,
     time::{Duration, Instant},
@@ -22,8 +23,25 @@ pub(crate) fn expired() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, Expired)
 }
 
+/// Only if `error` says so itself. It permits an answer, so an expiry that is
+/// the cause of something else, as of a TLS stream that is over, does not count.
 pub(crate) fn is_expired(error: &io::Error) -> bool {
     matches!(error.get_ref(), Some(cause) if cause.is::<Expired>())
+}
+
+/// Why the server has cancelled the connection, if that is what `error` says or
+/// what TLS passes on from the socket under it.
+pub(crate) fn cancelled(error: &io::Error) -> Option<Cancelled> {
+    said(error).get_ref()?.downcast_ref().copied()
+}
+
+/// What the socket said, if a TLS stream reports that as its own failure.
+pub(crate) fn said(error: &io::Error) -> &io::Error {
+    #[cfg(feature = "tls")]
+    if let Some(below) = straumr_tls::transport_error(error) {
+        return below;
+    }
+    error
 }
 
 /// What is left until `end`, or the error for a budget that ran out.
@@ -63,18 +81,28 @@ pub(crate) fn retry<T>(
 
 /// An error as the application gets it that has taken a stream over. It takes
 /// `TimedOut` and `WouldBlock` as a call to try again, so they are left to
-/// the budgets it set itself. A connection that is over says so by its kind.
+/// the budgets it set itself: an expired one stays `TimedOut` for a read, and
+/// a write says [`write_again`]. A connection that is over says so by its kind.
 #[cfg(any(feature = "tls", feature = "web"))]
 pub(crate) fn for_application(error: io::Error) -> io::Error {
-    use crate::blocking::Cancelled;
-    if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>()) {
-        return io::Error::new(io::ErrorKind::ConnectionAborted, *reason);
+    if let Some(reason) = cancelled(&error) {
+        return io::Error::new(io::ErrorKind::ConnectionAborted, reason);
     }
-    match error.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock if !is_expired(&error) => {
-            io::Error::new(io::ErrorKind::ConnectionAborted, error)
-        }
-        _ => error,
+    if is_expired(&error) {
+        error
+    } else {
+        straumr_time::over(error)
+    }
+}
+
+/// The same for a write, flush or close, for which only `WouldBlock` says that
+/// it can go on.
+#[cfg(feature = "web")]
+pub(crate) fn write_again(error: io::Error) -> io::Error {
+    if is_expired(&error) {
+        io::ErrorKind::WouldBlock.into()
+    } else {
+        for_application(error)
     }
 }
 
@@ -117,7 +145,8 @@ mod tests {
     #[cfg(any(feature = "tls", feature = "web"))]
     #[test]
     fn the_application_tries_again_only_after_its_own_timeout() {
-        use crate::blocking::Cancelled;
+        #[cfg(feature = "web")]
+        assert_eq!(write_again(expired()).kind(), io::ErrorKind::WouldBlock);
         assert_eq!(for_application(expired()).kind(), io::ErrorKind::TimedOut);
         let over = for_application(Cancelled::ConnectionDeadline.into());
         assert_eq!(over.kind(), io::ErrorKind::ConnectionAborted);
@@ -125,6 +154,9 @@ mod tests {
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
             let over = for_application(kind.into());
             assert_eq!(over.kind(), io::ErrorKind::ConnectionAborted);
+            let cause = std::error::Error::source(&over).unwrap();
+            let cause = cause.downcast_ref::<io::Error>().unwrap();
+            assert_eq!(cause.kind(), kind);
         }
         let reset = for_application(io::ErrorKind::ConnectionReset.into());
         assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);

@@ -2,7 +2,7 @@
 use crate::tls::config::{NameCheck, ServerAuth};
 use crate::{
     TlsStream,
-    stream::invalid,
+    stream::{invalid, transport_error},
     tls::{CertificateVerifier, Config, Connection, RootCertStore},
 };
 use alloc::{boxed::Box, sync::Arc, vec};
@@ -12,7 +12,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use ureq::{
-    Agent, Error,
+    Agent, Error, Timeout,
     unversioned::resolver::DefaultResolver,
     unversioned::transport::{
         Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, TcpConnector, Transport,
@@ -193,14 +193,14 @@ impl<T: Transport> Connector<T> for TlsConnector {
         // certificate error to downcast); wrapping them to add the host
         // would hide both, so the host is the caller's to add.
         let conn = Connection::client(&cfg).map_err(invalid)?;
-        let mut adapter = TransportAdapter::new(
+        let mut adapter = Wire(TransportAdapter::new(
             t.boxed(),
             std::sync::Arc::<
                 dyn core::ops::Fn() -> ureq::unversioned::transport::time::Instant
                     + core::marker::Send
                     + core::marker::Sync,
             >::clone(&d.current_time),
-        );
+        ));
         let mut timeout = d.timeout;
         if let (Duration::Exact(limit), Instant::Exact(start), Instant::Exact(now)) =
             (timeout.after, d.now, (d.current_time)())
@@ -211,7 +211,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
             }
             timeout.after = Duration::Exact(left);
         }
-        adapter.set_timeout(timeout);
+        adapter.0.set_timeout(timeout);
         let stream = TlsStream::new(adapter, conn)?;
         Ok(Some(Box::new(Secure {
             stream: Mutex::new(stream),
@@ -219,10 +219,58 @@ impl<T: Transport> Connector<T> for TlsConnector {
         })))
     }
 }
+/// ureq's transport as TLS needs it. ureq gives its timeouts the kind `Other`,
+/// and what TLS may ask for again goes by the kind.
+struct Wire(TransportAdapter);
+
+/// The limit that ureq's `error` says has run out.
+fn timeout(error: &io::Error) -> Option<Timeout> {
+    match error.get_ref()?.downcast_ref()? {
+        Error::Timeout(reason) => Some(*reason),
+        _ => None,
+    }
+}
+
+impl Read for Wire {
+    /// ureq goes on after some of its timeouts: it sends the body if no `100
+    /// Continue` has come in time.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|error| match timeout(&error) {
+            Some(reason) => io::Error::new(io::ErrorKind::TimedOut, Error::Timeout(reason)),
+            None => error,
+        })
+    }
+}
+impl Write for Wire {
+    /// A transport of ureq is given a block whole and cannot say how much of
+    /// it is gone, so no failure of its can be made up for by a second try.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf).map_err(|error| match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {
+                io::Error::other(Error::Io(error))
+            }
+            _ => error,
+        })
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// The error for ureq, which knows its own timeouts by their type.
+fn reported(error: io::Error) -> Error {
+    match transport_error(&error).and_then(timeout) {
+        // An answer to the peer could not be sent in that time. For ureq this
+        // limit would be the signal to send the body, on a stream that is over.
+        Some(Timeout::Await100) | None => Error::from(error),
+        Some(reason) => Error::Timeout(reason),
+    }
+}
+
 // An outstanding external signing operation is Send but need not be Sync.
 // Transport requires Sync, and all access here is exclusive.
 struct Secure {
-    stream: Mutex<TlsStream<TransportAdapter>>,
+    stream: Mutex<TlsStream<Wire>>,
     buffers: LazyBuffers,
 }
 impl fmt::Debug for Secure {
@@ -239,22 +287,25 @@ impl Transport for Secure {
             .stream
             .get_mut()
             .map_err(|_| io::Error::other("TLS stream lock poisoned"))?;
-        s.get_mut().set_timeout(timeout);
+        s.get_mut().0.set_timeout(timeout);
         s.write_all(
             self.buffers
                 .output()
                 .get(..n)
                 .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?,
-        )?;
-        Ok(())
+        )
+        .map_err(reported)?;
+        // The stream has taken the last record even if the transport has not.
+        // ureq starts another clock after this.
+        s.flush().map_err(reported)
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         let s = self
             .stream
             .get_mut()
             .map_err(|_| io::Error::other("TLS stream lock poisoned"))?;
-        s.get_mut().set_timeout(timeout);
-        let n = s.read(self.buffers.input_append_buf())?;
+        s.get_mut().0.set_timeout(timeout);
+        let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
         self.buffers.input_appended(n);
         Ok(n > 0)
     }
@@ -262,7 +313,9 @@ impl Transport for Secure {
         let Ok(s) = self.stream.get_mut() else {
             return false;
         };
-        !s.connection().received_close_notify() && s.get_mut().get_mut().is_open()
+        !s.has_failed()
+            && !s.connection().received_close_notify()
+            && s.get_mut().0.get_mut().is_open()
     }
     fn is_tls(&self) -> bool {
         true

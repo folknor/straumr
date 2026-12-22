@@ -17,13 +17,16 @@ Use `AsyncWriteExt::flush` before waiting for a response and
 `AsyncWriteExt::shutdown` for orderly closure. The blocking equivalents
 are `Write::flush` and `TlsStream::close`. The drivers treat transport EOF
 without close_notify as truncation. TLS 1.3 allows the two write sides to
-close independently. The blocking reader replies automatically on EOF.
+close independently. Before that a reader that reaches the end owes the peer a
+close_notify: the asynchronous one returns the end once it is out, the blocking
+one tries once and leaves the rest to the next call.
 
 A write that returns a count has handed that many bytes to the session,
 even when pushing their records to the transport then failed: the peer may
-have them. That failure is kept and reported, with its original kind, by
-every later operation (write, flush, close, shutdown, or a read before the
-end of the stream).
+have them. That failure is kept and reported, with its cause, by every later
+write, flush, close and shutdown, and by reads once they have returned what was
+already decrypted, unless the peer had said goodbye by then. A transport that
+only has no room (`WouldBlock`) has not failed: the next call sends the rest.
 
 ## Negotiation
 

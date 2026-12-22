@@ -37,7 +37,7 @@ mod zeroize;
 pub use zeroize::{SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod stream;
-pub use stream::TlsStream;
+pub use stream::{TlsStream, transport_error};
 #[cfg(feature = "ureq")]
 mod connector;
 mod roots;

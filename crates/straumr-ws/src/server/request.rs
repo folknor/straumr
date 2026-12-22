@@ -51,15 +51,15 @@ pub struct ServerHandshake {
     protocol_count: usize,
 }
 
+/// Shows how long the target is and how many subprotocols were offered. Either
+/// can carry a token, the latter from a browser that has no other way.
 impl fmt::Debug for ServerHandshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // budget: max_head: the request's protocols, at most `MAX_PROTOCOLS`.
         f.debug_struct("ServerHandshake")
-            // The path only: a query string can carry a token.
-            .field("path", &self.target().split('?').next().unwrap_or(""))
+            .field("target_bytes", &self.target().len())
             .field("host", &self.host())
             .field("origin", &self.origin())
-            .field("protocols", &self.protocols().collect::<Vec<_>>())
+            .field("protocols", &self.protocol_count)
             .finish_non_exhaustive()
     }
 }

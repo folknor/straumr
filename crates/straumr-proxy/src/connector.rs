@@ -780,6 +780,7 @@ impl std::error::Error for Wire {
 /// Where a failed proxy handshake failed. The transport is named only on
 /// evidence: an error `Heard` marked as the socket's, or the TLS driver's
 /// `Truncated`, which it makes from nothing but a socket read of zero bytes.
+/// A handshake that fails returns the socket's error as it was, mark and all.
 fn fault(e: &io::Error) -> crate::ProxyTlsFault {
     use crate::ProxyTlsFault;
     if certificate_rejection(e).is_some() {
@@ -1208,6 +1209,50 @@ mod tests {
         ] {
             assert_eq!(fault(&error), expected, "{error:?}");
         }
+    }
+
+    /// A timeout of the socket ends TLS for good, and is still the socket's.
+    #[test]
+    fn a_write_that_times_out_in_the_handshake_is_the_transports() {
+        struct Late;
+        impl AsyncRead for Late {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for Late {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let error = io::Error::from(io::ErrorKind::TimedOut);
+                Poll::Ready(Err(io::Error::new(error.kind(), Wire(error))))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let error = futures_lite::future::block_on(async {
+            let policy = TlsPolicy::dangerously_accept_invalid_certificates();
+            let session = policy.client("proxy.example", &[]).await.unwrap();
+            TlsPolicy::handshake(Late, session, &[]).await.unwrap_err()
+        });
+        let source = error;
+        let error = Error::ProxyTls {
+            fault: fault(&source),
+            source,
+        };
+        assert!(error.marks_down(Reach::Dialing, Budget::Full, Phase::Network));
+        let routed = error.fallback(Reach::Dialing, None, Phase::Network);
+        assert!(matches!(routed, Failure::Retry(_)));
     }
 
     /// An address that nobody tried is no evidence, and what was found out

@@ -1094,8 +1094,8 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FailingFlush<S>
     }
 }
 
-/// The asynchronous writer's form of the rule above: shutdown still closes
-/// the transport and then reports the latched failure.
+/// The asynchronous writer's form of the rule above: shutdown reports the
+/// latched failure as well.
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_counts_accepted_bytes_when_the_flush_fails() {

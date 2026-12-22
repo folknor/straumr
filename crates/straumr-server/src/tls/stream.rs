@@ -18,9 +18,10 @@ pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// One TLS operation can take many socket operations, and a read can write.
 /// They share two deadlines, so a trickling peer gains nothing. A read that
-/// runs out of time can go on later. A record that was not sent whole cannot:
-/// the TLS stream fails for good with any error of a write. So output has a
-/// deadline of its own, and nothing that merely wants to look up ends it.
+/// runs out of time can go on later. A record that was not sent whole in time
+/// ends the connection: a write here never says `WouldBlock`, which is all the
+/// TLS stream goes on from. So output has a deadline of its own, and nothing
+/// that merely wants to look up ends it.
 struct Wire {
     clock: fn() -> Instant,
     socket: Arc<TcpStream>,
@@ -146,7 +147,7 @@ impl Write for Wire {
                 return Ok(n);
             }
         }
-        // The TLS stream cannot resume half a record, so even a probe waits.
+        // Half a record is of no use to the peer, so even a probe waits.
         // A shut read side ends no wait for output, on any system.
         let step = if self.slot.is_some() {
             endpoint::SAMPLE
@@ -165,12 +166,14 @@ impl Write for Wire {
         // The TLS stream keeps this to itself if it has taken the plaintext,
         // and may never be called again. The system's own timeout has a code.
         #[cfg(feature = "web")]
-        if let (Some(outbox), Err(error)) = (&self.outbox, &result)
-            && error.kind() == ErrorKind::TimedOut
-            && error.raw_os_error().is_none()
-        {
-            outbox.fail(error);
-        }
+        let result = match (&self.outbox, result) {
+            (Some(outbox), Err(error))
+                if error.kind() == ErrorKind::TimedOut && error.raw_os_error().is_none() =>
+            {
+                Err(outbox.fail(error))
+            }
+            (_, result) => result,
+        };
         result
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -276,8 +279,9 @@ impl Stream {
         self.start(Duration::ZERO, left);
         self.tls.get_mut().closing = true;
         self.tls.close()?;
+        self.tls.get_mut().shut()?;
         self.finished = true;
-        self.tls.get_mut().shut()
+        Ok(())
     }
 
     #[cfg(feature = "web")]
@@ -548,11 +552,11 @@ mod tests {
             (1, DRAIN),
         );
         wire.outbox = Some(Arc::clone(&outbox));
-        outbox.fail(&expired());
+        drop(outbox.fail(expired()));
         for probe in [None, Some(1)] {
             wire.probe = probe;
             let error = wire.read(&mut [0; 4]).unwrap_err();
-            assert!(crate::time::is_expired(&error), "{error:?}");
+            assert_eq!(error.kind(), ErrorKind::TimedOut, "{error:?}");
         }
         poller.end(watcher);
     }

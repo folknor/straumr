@@ -1,8 +1,12 @@
-use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK};
+use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, MAX_BLOCKED_OUTPUT};
 use crate::tls::{Connection, Error, Step};
 use alloc::vec::Vec;
 use core::fmt;
 use std::io::{self, ErrorKind, Read, Write};
+
+mod failure;
+pub use failure::transport_error;
+use failure::{Failure, Latch, unmistaken};
 
 pub(crate) fn invalid(e: Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, e)
@@ -12,10 +16,6 @@ pub(crate) fn invalid(e: Error) -> io::Error {
 /// it counts bytes and how it relates to the engine's own counts.
 use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 
-/// TLS failures, including the first cause replayed on subsequent operations,
-/// can be inspected with
-/// `error.get_ref().and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())`.
-///
 /// TLS over blocking I/O or asynchronous I/O: tokio's `AsyncRead` and
 /// `AsyncWrite` with the `tokio` feature (`new_async`), the futures-io ones
 /// with the `futures-io` feature (`new_futures`). The stream implements the
@@ -23,79 +23,77 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// to tokio code. Use `close` on blocking streams, or `shutdown` (tokio) or
 /// `close` (futures-io) on async ones, to deliver close_notify before
 /// dropping the transport.
+///
+/// # Errors, and going on after one
+///
+/// [`tls::Error::of`](crate::tls::Error::of) gives the TLS error behind an
+/// `io::Error` of this stream, and [`transport_error`] what the transport said
+/// where it is not the error itself.
+///
+/// A write, flush or close that can go on gives
+/// [`WouldBlock`](ErrorKind::WouldBlock), if the transport's write or flush
+/// did. Make the same call again. What the transport has not taken yet is kept,
+/// and every later call sends it first. A write that gives `WouldBlock` has
+/// taken nothing.
+///
+/// After any other error of the transport no more can be written. All later
+/// writes report the same failure, and so do reads once the data that was already
+/// decrypted has been handed out. A transport that says
+/// [`TimedOut`](ErrorKind::TimedOut) to a write is over as well, and this is
+/// then [`ConnectionAborted`](ErrorKind::ConnectionAborted) with the original
+/// as its source. A [`BrokenPipe`](ErrorKind::BrokenPipe) after a close, and an
+/// `InvalidData` for a write that the session refuses, such as one past the
+/// last record of its keys, are answers to that call alone and took nothing.
+///
+/// A read that can be made again gives `WouldBlock` or `TimedOut`, whichever
+/// the transport said. It sends what is owed before it waits for input, so a
+/// blocking read can give `WouldBlock` for want of room as well: see
+/// [`output_owed`](Self::output_owed). A read that failed otherwise fails the
+/// same way from then on. Unless TLS itself failed, writes still work after
+/// that.
+///
+/// A constructor that fails leaves no stream to go on with. It gives the
+/// transport's own error as it was, a timeout included.
 pub struct TlsStream<S> {
     io: S,
     conn: Connection,
     plain: Vec<u8>,
     offset: usize,
-    closed: bool,
+    goodbye: Goodbye,
     /// The peer's close_notify was reached after the last of its data: every
     /// later read is the end of the stream.
     eof: bool,
-    /// The stream's own failure latch, holding the first cause. It cannot
-    /// be read off the connection's lifecycle instead: transport I/O
-    /// errors, an EOF without close_notify and the quiet-traffic limit all
-    /// fail the stream before, or without, the `Connection` seeing any
-    /// error.
-    failed: Option<Failure>,
+    /// That end asked for a close_notify of ours, which is not out yet.
+    answering: bool,
+    /// Why nothing more can be read. It cannot be read off the connection's
+    /// lifecycle instead: transport I/O errors, an EOF without close_notify
+    /// and the quiet-traffic limit all fail the stream before, or without,
+    /// the `Connection` seeing any error.
+    input: Latch,
+    /// Why nothing more can be sent. A failure of TLS sets both.
+    output: Latch,
     /// Bytes taken in since the last application data came out.
     quiet: usize,
     /// Ciphertext on its way to the transport.
     wire: WireQueue,
+    /// The transport took ciphertext and has not flushed it.
+    flush_owed: bool,
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    ending: asynchronous::Ending,
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    waiting: asynchronous::Waiting,
 }
 
-/// The first error that failed a stream. `io::Error` is not `Clone`, so
-/// every later operation reports a new error of the same kind and message.
-enum Failure {
-    Tls(ErrorKind, Error),
-    Transport(ErrorKind, alloc::string::String),
-}
-
-impl Failure {
-    fn capture(e: &io::Error) -> Self {
-        match e.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
-            Some(tls) => Self::Tls(e.kind(), tls.clone()),
-            None => Self::Transport(e.kind(), alloc::string::ToString::to_string(e)),
-        }
-    }
-
-    fn error(&self) -> io::Error {
-        match self {
-            Self::Tls(kind, e) => io::Error::new(*kind, e.clone()),
-            Self::Transport(kind, message) => io::Error::new(
-                *kind,
-                alloc::format!("TLS stream failed earlier: {message}"),
-            ),
-        }
-    }
-}
-
-#[test]
-fn latched_tls_causes_are_downcastable() {
-    for (kind, cause) in [
-        (ErrorKind::UnexpectedEof, Error::Truncated),
-        (ErrorKind::InvalidData, Error::QuietLimit),
-        (ErrorKind::InvalidData, Error::BadCertificate),
-    ] {
-        let cfg = crate::tls::Config::builder()
-            .server_name("tls.example")
-            .build()
-            .unwrap();
-        let mut stream = TlsStream::start((), Connection::client(&cfg).unwrap());
-        let first = match cause {
-            Error::Truncated => stream.feed(&[]),
-            Error::QuietLimit => stream.hear(MAX_QUIET + 1),
-            _ => stream.poisoning(|_| Err(invalid(cause.clone()))),
-        };
-        for e in [
-            first.unwrap_err(),
-            stream.check().unwrap_err(),
-            stream.fill().unwrap_err(),
-        ] {
-            assert_eq!(e.kind(), kind);
-            assert_eq!(e.get_ref().unwrap().downcast_ref::<Error>(), Some(&cause));
-        }
-    }
+/// How far our side's close_notify has come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goodbye {
+    Unsaid,
+    /// Asked for. Nothing else is taken any more, and what was taken before
+    /// goes out first.
+    Asked,
+    /// The engine has queued it, behind nothing. Output that fails from here
+    /// on is the goodbye and costs no application data.
+    Said,
 }
 
 /// Ciphertext the engine queued, and how much of it the transport has
@@ -146,59 +144,98 @@ impl<S> TlsStream<S> {
             conn,
             plain: Vec::new(),
             offset: 0,
-            closed: false,
+            goodbye: Goodbye::Unsaid,
             eof: false,
-            failed: None,
+            answering: false,
+            input: Latch::default(),
+            output: Latch::default(),
             quiet: 0,
             wire: WireQueue::default(),
+            flush_owed: false,
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            ending: asynchronous::Ending::Open,
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            waiting: asynchronous::Waiting::default(),
         }
     }
+
+    // The three ways to fail. Each returns the first failure of its
+    // direction, which every later operation repeats.
+
+    /// TLS itself failed: a step that stopped half way leaves nothing sound to
+    /// resume, in either direction.
+    fn fail(&mut self, kind: ErrorKind, error: Error) -> io::Error {
+        let failure = Failure::Own(kind, error);
+        self.output.set(failure.clone());
+        self.input.set(failure);
+        self.input.check().expect_err("latched above")
+    }
+    fn fail_input(&mut self, error: io::Error) -> io::Error {
+        self.input.set(Failure::input(error));
+        self.input.check().expect_err("latched above")
+    }
+    /// Part of a record may be gone, so no other can follow.
+    fn fail_output(&mut self, error: io::Error) -> io::Error {
+        self.output.set(Failure::output(error));
+        self.output.check().expect_err("latched above")
+    }
+    /// The error of a constructor, which nobody can ask for again.
+    fn never_opened(self, error: io::Error) -> io::Error {
+        let failure = self.input.into_failure().or(self.output.into_failure());
+        match failure {
+            Some(failure) => {
+                // It shares the original.
+                drop(error);
+                failure.into_original()
+            }
+            None => error,
+        }
+    }
+
+    /// What the transport's read returned, or that it can be made again.
+    fn heard(&mut self, result: io::Result<usize>) -> io::Result<usize> {
+        result.map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => unmistaken(error),
+            _ => self.fail_input(error),
+        })
+    }
+
+    /// Whether there is plaintext to hand out.
     fn fill(&mut self) -> io::Result<bool> {
-        self.check()?;
+        self.input.check()?;
         if self.offset == self.plain.len() {
             // The spent buffer goes back to the engine for the next records.
             self.plain.clear();
-            self.conn.recv_into(&mut self.plain).map_err(invalid)?;
             self.offset = 0;
+            if let Err(error) = self.conn.recv_into(&mut self.plain) {
+                return Err(self.fail(ErrorKind::InvalidData, error));
+            }
             if !self.plain.is_empty() {
                 self.quiet = 0;
             }
         }
         Ok(self.offset < self.plain.len())
     }
-    /// Runs `step`, failing the stream for good if it errs: a step that
-    /// stopped half way (a record fed, part of a record written) leaves
-    /// nothing sound to resume. Nothing ever clears `failed`, so whatever
-    /// order the steps run in, an error is never forgotten, and the first
-    /// cause is the one every later operation reports.
-    fn poisoning<T>(&mut self, step: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
-        let result = step(self);
-        if let Err(e) = &result
-            && self.failed.is_none()
-        {
-            let failure = Failure::capture(e);
-            self.failed = Some(failure); // stream-poison-site
-        }
-        result
-    }
     /// Count received bytes against the quiet limit.
     fn hear(&mut self, n: usize) -> io::Result<()> {
-        self.poisoning(|s| {
-            s.quiet += n;
-            if s.quiet > MAX_QUIET {
-                return Err(io::Error::new(ErrorKind::InvalidData, Error::QuietLimit));
-            }
-            Ok(())
-        })
+        self.quiet += n;
+        if self.quiet > MAX_QUIET {
+            return Err(self.fail(ErrorKind::InvalidData, Error::QuietLimit));
+        }
+        Ok(())
     }
     fn feed(&mut self, input: &[u8]) -> io::Result<()> {
-        self.poisoning(|s| {
-            if input.is_empty() {
-                return Err(io::Error::new(ErrorKind::UnexpectedEof, Error::Truncated));
-            }
-            s.hear(input.len())?;
-            s.conn.feed(input).map(drop).map_err(invalid)
-        })
+        if input.is_empty() {
+            return Err(self.fail(ErrorKind::UnexpectedEof, Error::Truncated));
+        }
+        self.hear(input.len())?;
+        self.fed(|conn| conn.feed(input))
+    }
+    fn fed<T>(&mut self, feed: impl FnOnce(&mut Connection) -> Result<T, Error>) -> io::Result<()> {
+        match feed(&mut self.conn) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(self.fail(ErrorKind::InvalidData, error)),
+        }
     }
     pub fn connection(&self) -> &Connection {
         &self.conn
@@ -218,12 +255,12 @@ impl<S> TlsStream<S> {
     }
     /// The transport, the session and the decrypted bytes nobody has read,
     /// to carry the session on over another driver, such as a blocking one.
-    /// Fails while ciphertext is still queued for the transport. Success
-    /// means the transport accepted every byte of ciphertext, not that it
-    /// flushed them: flush first if that matters.
+    /// Fails once the stream has failed in either direction, and while output
+    /// is [owed](Self::output_owed): flush first.
     pub fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
-        self.check()?;
-        if !self.wire.drained() || self.conn.pending_output() != 0 {
+        self.input.check()?;
+        self.output.check()?;
+        if self.output_owed() {
             return Err(io::Error::other(Error::OutputQueued));
         }
         self.plain.drain(..self.offset);
@@ -232,11 +269,32 @@ impl<S> TlsStream<S> {
     pub fn take_session(&mut self) -> Option<crate::tls::ResumptionSession> {
         self.conn.take_session()
     }
-    fn check(&self) -> io::Result<()> {
-        match &self.failed {
-            Some(failure) => Err(failure.error()),
-            None => Ok(()),
+    /// Whether the transport has still to take or flush something: the rest of
+    /// a write that returned its count, an answer to the peer, a close_notify.
+    /// The next call sends it, a flush for one. After a `WouldBlock` this tells
+    /// whether to wait for room or for input. False once the output has failed,
+    /// since nothing is sent then.
+    pub fn output_owed(&self) -> bool {
+        !self.output.is_set()
+            && (self.flush_owed || self.goodbye == Goodbye::Asked || self.backlog() > 0)
+    }
+    /// Take the next ciphertext from the engine, but not behind an unsent
+    /// suffix: what is sent already would never be let go of then.
+    fn restock(&mut self) -> io::Result<()> {
+        if self.wire.drained()
+            && let Err(error) = self.wire.refill(&mut self.conn)
+        {
+            return Err(self.fail(ErrorKind::InvalidData, error));
         }
+        Ok(())
+    }
+    /// Ciphertext the transport has not taken yet.
+    fn backlog(&self) -> usize {
+        self.wire.pending().len() + self.conn.pending_output()
+    }
+    #[cfg(feature = "ureq")]
+    pub(crate) fn has_failed(&self) -> bool {
+        self.input.is_set() || self.output.is_set()
     }
     /// Whether the peer's close_notify ends our write side too. TLS 1.3
     /// lets each side close on its own (RFC 8446 §6.1); every earlier
@@ -245,27 +303,60 @@ impl<S> TlsStream<S> {
     fn peer_close_ends_writes(&self) -> bool {
         self.conn.negotiated_version() != Some(crate::tls::ProtocolVersion::TLSv1_3)
     }
+    /// Whether neither side's close_notify stands in the way of a write.
+    fn writes_open(&self) -> bool {
+        self.goodbye == Goodbye::Unsaid
+            && !(self.conn.received_close_notify() && self.peer_close_ends_writes())
+    }
     fn writable(&self) -> io::Result<()> {
-        self.check()?;
-        if self.closed || (self.conn.received_close_notify() && self.peer_close_ends_writes()) {
+        self.output.check()?;
+        if !self.writes_open() {
             return Err(ErrorKind::BrokenPipe.into());
         }
         Ok(())
     }
+    /// Whether the transport may be asked for more input. Once output has
+    /// failed it may not: the peer could wait for what it will never get. A
+    /// goodbye that cannot be delivered takes nothing from the peer.
+    fn readable(&self) -> io::Result<()> {
+        if self.goodbye == Goodbye::Said {
+            return Ok(());
+        }
+        self.output.check()
+    }
+    fn ask_goodbye(&mut self) {
+        if self.goodbye == Goodbye::Unsaid {
+            self.goodbye = Goodbye::Asked;
+        }
+    }
+    /// Called with all output sent and flushed. Queues the close_notify if one
+    /// was asked for, which is then to be sent too.
+    fn say_goodbye(&mut self) -> io::Result<bool> {
+        if self.goodbye != Goodbye::Asked {
+            self.answering &= self.goodbye != Goodbye::Said;
+            return Ok(false);
+        }
+        if let Err(error) = self.conn.close() {
+            self.output.set(Failure::Own(ErrorKind::InvalidData, error));
+            self.output.check()?;
+        }
+        self.goodbye = Goodbye::Said;
+        Ok(true)
+    }
     /// Called once no decrypted data is left. Whether the stream has ended:
     /// the peer's close_notify has arrived, and both drivers then report the
     /// end of the stream, never an error. Where the version requires it, our
-    /// own close_notify is queued here; the driver sends it, and a peer that
-    /// already went away does not turn the end into a failure.
-    fn reached_end(&mut self) -> io::Result<bool> {
+    /// own close_notify is asked for here; the driver sends it, and a peer
+    /// that already went away does not turn the end into a failure.
+    fn reached_end(&mut self) -> bool {
         if !self.eof && self.conn.received_close_notify() {
             self.eof = true;
-            if !self.closed && self.peer_close_ends_writes() {
-                self.closed = true;
-                self.conn.close().map_err(invalid)?;
+            if self.peer_close_ends_writes() {
+                self.ask_goodbye();
+                self.answering = self.output_owed();
             }
         }
-        Ok(self.eof)
+        self.eof
     }
 }
 
@@ -294,73 +385,87 @@ impl<S: Read + Write> TlsStream<S> {
     /// this driver no way to interrupt. Bound it on the transport before the
     /// call (`TcpStream::set_read_timeout` / `set_write_timeout`, or a
     /// wrapper that fails after a deadline); a timeout surfaces as that
-    /// I/O error and fails the stream. Callers with an overall budget, such
+    /// I/O error and ends the handshake. Callers with an overall budget, such
     /// as the HTTP connectors, use the asynchronous stream instead.
     pub fn new(io: S, conn: Connection) -> io::Result<Self> {
-        let mut s = Self::start(io, conn);
+        let mut stream = Self::start(io, conn);
+        match stream.shake_hands() {
+            Ok(()) => Ok(stream),
+            Err(error) => Err(stream.never_opened(error)),
+        }
+    }
+    fn shake_hands(&mut self) -> io::Result<()> {
         let mut signer = SignerWait::default();
         loop {
-            match s.conn.drive().map_err(invalid)? {
-                Step::WantRead => s.receive()?,
-                Step::WantWrite => s.flush()?,
+            match self.conn.drive().map_err(invalid)? {
+                Step::WantRead => self.receive()?,
+                Step::WantWrite => self.push()?,
                 Step::WantSigner(Some(r)) => r.wait()?,
                 Step::WantSigner(None) => std::thread::sleep(signer.pause()),
-                Step::Complete => {
-                    s.flush()?;
-                    return Ok(s);
-                }
+                Step::Complete => return self.push(),
             }
         }
     }
+    /// Ask the peer for new keys and change our own. Taken like a write: a
+    /// [`WouldBlock`](ErrorKind::WouldBlock) means that earlier output is in
+    /// the way and nothing was asked. Once this returns, one update is on its
+    /// way, and a failure to send it is reported by the next write or flush.
     pub fn request_key_update(&mut self) -> io::Result<()> {
         self.writable()?;
+        self.push()?;
         self.conn.request_key_update().map_err(invalid)?;
-        self.flush()
+        drop(self.push());
+        Ok(())
     }
-    /// Writes whatever the engine has queued, without flushing the
-    /// transport. Returns whether there was anything.
-    fn send_queued(&mut self) -> io::Result<bool> {
-        self.check()?;
-        // Never resume a connection after losing part of an encrypted record.
-        self.poisoning(|s| {
-            s.wire.refill(&mut s.conn).map_err(invalid)?;
-            let any = !s.wire.drained();
-            while !s.wire.drained() {
-                match s.io.write(s.wire.pending()) {
-                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                    Ok(n) => s.wire.advance(n),
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
+    /// Sends and flushes everything owed. `WouldBlock` leaves the rest for the
+    /// next time, and any other failure is final.
+    fn push(&mut self) -> io::Result<()> {
+        loop {
+            self.output.check()?;
+            self.restock()?;
+            if !self.wire.drained() {
+                match self.io.write(self.wire.pending()) {
+                    Ok(0) => return Err(self.fail_output(ErrorKind::WriteZero.into())),
+                    Ok(n) => {
+                        self.wire.advance(n);
+                        self.flush_owed = true;
+                    }
+                    Err(error) => self.not_sent(error)?,
                 }
+            } else if self.flush_owed {
+                match self.io.flush() {
+                    Ok(()) => self.flush_owed = false,
+                    Err(error) => self.not_sent(error)?,
+                }
+            } else if !self.say_goodbye()? {
+                return Ok(());
             }
-            Ok(any)
-        })
+        }
     }
-    /// Flushes the transport, retrying an interrupted flush.
-    fn flush_transport(&mut self) -> io::Result<()> {
-        self.poisoning(|s| {
-            loop {
-                match s.io.flush() {
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    result => return result,
-                }
-            }
-        })
+    /// Ok if the transport is to be asked again at once.
+    fn not_sent(&mut self, error: io::Error) -> io::Result<()> {
+        match error.kind() {
+            ErrorKind::Interrupted => Ok(()),
+            ErrorKind::WouldBlock => Err(unmistaken(error)),
+            _ => Err(self.fail_output(error)),
+        }
     }
     fn receive(&mut self) -> io::Result<()> {
         let mut buf = [0; DRIVER_READ_CHUNK];
-        let n = loop {
+        let result = loop {
             match self.io.read(&mut buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                result => break result?,
+                result => break result,
             }
         };
+        let n = self.heard(result)?;
+        let usable = !self.output.is_set();
         if let Err(error) = self.feed(&buf[..n]) {
             // The engine may have queued a fatal alert. Preserve the
             // original protocol error even if the peer has gone away.
             // It goes behind any unsent suffix, so the peer never sees a
             // record cut short.
-            if self.wire.refill(&mut self.conn).is_ok() {
+            if usable && self.wire.refill(&mut self.conn).is_ok() {
                 drop(
                     self.io
                         .write_all(self.wire.pending())
@@ -371,62 +476,104 @@ impl<S: Read + Write> TlsStream<S> {
         }
         Ok(())
     }
-    /// Shut down the write side. Reading remaining peer records is still possible.
+    /// Shut down the write side. Reading remaining peer records is still
+    /// possible, also if the goodbye cannot be delivered. After a
+    /// [`WouldBlock`](ErrorKind::WouldBlock) nothing more can be written, and
+    /// another call goes on.
     pub fn close(&mut self) -> io::Result<()> {
-        self.check()?;
-        if !self.closed {
-            self.conn.close().map_err(invalid)?;
-            self.closed = true;
-            self.flush()?;
+        self.output.check()?;
+        self.ask_goodbye();
+        self.push()
+    }
+
+    /// As [`read`](Read::read), over a transport that never waits, although
+    /// output is [owed](Self::output_owed) that cannot be sent now. A read
+    /// sends first, so two peers that both write until neither has room would
+    /// wait for each other for ever. This is the way out.
+    ///
+    /// A transport that waits for input would do so while the peer waits for
+    /// the rest of a record. One that sends something of its own before it
+    /// reads, like another blocking `TlsStream`, is no better off than before.
+    /// With more than 64 KiB owed this reads no further and gives
+    /// [`WouldBlock`](ErrorKind::WouldBlock).
+    pub fn read_past_output(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.read_plain(out, false)
+    }
+
+    fn read_plain(&mut self, out: &mut [u8], send_first: bool) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
         }
-        Ok(())
+        // What came of sending since the last input. Whatever it is, data that
+        // is already decrypted comes first.
+        let mut sent = None;
+        loop {
+            if self.eof || !self.fill()? && self.reached_end() {
+                // Our answering close_notify is a courtesy to a peer that
+                // may have gone already; the stream ended either way. What is
+                // owed apart from that is no reader's business any more.
+                if send_first && self.answering {
+                    drop(self.push_owed());
+                }
+                return Ok(0);
+            }
+            if self.offset < self.plain.len() {
+                let n = out.len().min(self.plain.len() - self.offset);
+                out[..n].copy_from_slice(&self.plain[self.offset..self.offset + n]);
+                self.offset += n;
+                return Ok(n);
+            }
+            if send_first {
+                let sent = sent.take().unwrap_or_else(|| self.push_owed());
+                if !self.output.is_set() {
+                    sent?;
+                }
+            }
+            self.readable()?;
+            if !send_first && self.output_owed() && self.backlog() > MAX_BLOCKED_OUTPUT {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.receive()?;
+            // Answers the engine owes (a key update, an alert) go out now.
+            if send_first {
+                sent = Some(self.push_owed());
+            }
+        }
+    }
+    fn push_owed(&mut self) -> io::Result<()> {
+        if self.output_owed() {
+            self.push()
+        } else {
+            Ok(())
+        }
     }
 }
 impl<S: Read + Write> Write for TlsStream<S> {
     fn flush(&mut self) -> io::Result<()> {
-        self.check()?;
-        self.send_queued()?;
-        self.flush_transport()
+        self.flush_owed = true;
+        self.push()
     }
     /// Once the engine has accepted the bytes they are written: the count
     /// is returned even when pushing their records to the transport then
     /// fails, since the peer may already hold them. That failure is
-    /// latched and reported by the next write, flush, close or read.
+    /// latched and reported by the next write, flush or close, and by a read
+    /// unless the peer had closed its side.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writable()?;
         // Earlier output that cannot be delivered fails this call before
         // any of `buf` is taken.
-        self.send_queued()?;
+        self.push()?;
         let n = buf.len().min(DRIVER_WRITE_CHUNK);
         if n > 0 {
             self.conn.send(&buf[..n]).map_err(invalid)?;
-            drop(self.flush());
+            drop(self.push());
         }
         Ok(n)
     }
 }
 impl<S: Read + Write> Read for TlsStream<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() || self.eof {
-            return Ok(0);
-        }
-        while !self.fill()? {
-            if self.reached_end()? {
-                // Our answering close_notify is a courtesy to a peer that
-                // may have gone already; the stream ended either way.
-                drop(self.flush());
-                return Ok(0);
-            }
-            self.receive()?;
-            // Answers the engine owes (a key update, an alert) go out now.
-            if self.send_queued()? {
-                self.flush()?;
-            }
-        }
-        let n = out.len().min(self.plain.len() - self.offset);
-        out[..n].copy_from_slice(&self.plain[self.offset..self.offset + n]);
-        self.offset += n;
-        Ok(n)
+        self.read_plain(out, true)
     }
 }
 
@@ -434,3 +581,5 @@ impl<S: Read + Write> Read for TlsStream<S> {
 mod asynchronous;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod reactorless;
+#[cfg(test)]
+mod tests;

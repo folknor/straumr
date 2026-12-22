@@ -25,7 +25,7 @@ pub(crate) fn phase_timeout(error: &io::Error) -> bool {
 /// The connection itself is over, so there is nobody left to answer.
 #[cfg(feature = "web")]
 pub(crate) fn cancelled(error: &io::Error) -> bool {
-    matches!(error.get_ref(), Some(cause) if cause.is::<crate::blocking::Cancelled>())
+    crate::time::cancelled(error).is_some()
 }
 
 /// A handler answered with a 101, or a 2xx to CONNECT, that this driver

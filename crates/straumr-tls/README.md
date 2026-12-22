@@ -42,11 +42,21 @@ After the handshake, call `send` and `recv` for plaintext. Drain `pop`
 after every `feed`, including post-handshake messages. Handle transport
 EOF without `received_close_notify()` as truncation. The blocking stream
 does this automatically and returns `UnexpectedEof` with `tls::Error::Truncated`.
-Inspect TLS causes with `e.get_ref().and_then(|e| e.downcast_ref::<tls::Error>())`.
-The stream preserves the first TLS failure on subsequent operations.
+`tls::Error::of(&e)` gives the TLS cause of an error of the stream, and
+`transport_error(&e)` what the connection under it said, where that is not the
+error itself. A failure is repeated with its cause: one of TLS by every later
+operation, one of the transport by those of its direction, and one of the output
+by reads too, once they have returned what was already decrypted.
 Call `close()` explicitly
-before dropping the stream to send the alert. A failed write invalidates
-the stream.
+before dropping the stream to send the alert.
+
+A write, flush or `close()` that gives `WouldBlock` can be made again and goes
+on where it stopped. A transport that fails otherwise ends the output for good,
+with a timeout too: that is then `ConnectionAborted`, with the timeout as its source.
+A read can be made again after `WouldBlock` and `TimedOut`. It sends what is
+owed first, so it can give `WouldBlock` for want of room. `output_owed()` tells
+which it was, and `read_past_output` reads all the same if the transport never
+waits.
 
 With the `tokio` feature, `TlsStream::new_async(transport, connection).await?`
 does the same for either role over a Tokio transport, and the stream
@@ -91,12 +101,12 @@ below. The integration uses the public unversioned interface of ureq 3.6
 and turns ureq's default features off. Enable the ones you need, such as `json`
 or `gzip`, on your own ureq dependency.
 
-A TLS failure arrives as `ureq::Error::Io`. Downcast to get the reason:
+A TLS failure arrives as `ureq::Error::Io`, and a timeout of ureq as its own:
 
 ```rust,ignore
 fn tls_error(error: &ureq::Error) -> Option<&tls::Error> {
     match error {
-        ureq::Error::Io(io) => io.get_ref()?.downcast_ref(),
+        ureq::Error::Io(io) => tls::Error::of(io),
         _ => None,
     }
 }

@@ -980,6 +980,51 @@ fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
     }
 }
 
+/// A session that fails and tries to say so is not to have its reason replaced
+/// by what became of that.
+#[test]
+fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
+    use straumr_server::blocking::FailureCause;
+    for passed_on in [true, false] {
+        let (failed, events) = mpsc::sync_channel(4);
+        let (server, connect) = demo(
+            |server| {
+                *server =
+                    std::mem::replace(server, Server::new(App::default())).with_events(failed);
+            },
+            move |up, _| {
+                let mut stream = up.stream;
+                Ok(move |_: Event| -> io::Result<Next> {
+                    let own = io::Error::other("out of news");
+                    stream.set_write_timeout(Duration::ZERO);
+                    let output = stream.write(b"no more").unwrap_err();
+                    Err(if passed_on {
+                        io::Error::other(output)
+                    } else {
+                        own
+                    })
+                })
+            },
+        );
+        let _peer = connect(&server);
+        match events.recv_timeout(TIME).unwrap() {
+            ListenerEvent::Failure {
+                phase,
+                cause,
+                error,
+                ..
+            } => {
+                assert_eq!(phase, Phase::Upgrade);
+                assert_eq!(cause == FailureCause::Timeout, passed_on, "{error:?}");
+                assert_eq!(error.to_string() == "out of news", !passed_on);
+            }
+            other => panic!("{other:?}"),
+        }
+        server.finish();
+        assert!(events.try_recv().is_err());
+    }
+}
+
 /// It is not called while its output waits, whatever happens, and hears of it
 /// all then. The goodbye comes after what was sent before.
 #[test]

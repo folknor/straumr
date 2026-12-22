@@ -61,7 +61,8 @@
 //! ## The end
 //!
 //! One deadline, the close timeout of the keepalive, runs from the first of
-//! this end's Close, the peer's, and a failure. Past it nothing is written;
+//! this end's Close, the peer's, and a failure. Past it nothing more is handed
+//! to the stream, though a TLS stream may still send what it took before;
 //! receiving drops messages and looks only for the peer's Close, in at most
 //! 1024 reads and 1 MiB by default. If shutdown could flush abandoned
 //! bytes, drop the stream to tear it down. Otherwise the driver can still
@@ -361,6 +362,9 @@ struct Timer {
 struct Core<S> {
     stream: S,
     driver: Driver,
+    /// The stream says that it is shut down: the peer closed first. TLS can
+    /// mean its goodbye by that, and then its flush says so too.
+    shut_already: bool,
     clock: Arc<dyn Clock>,
     start: Instant,
     timer: Option<Timer>,
@@ -461,7 +465,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 }
                 Err(Request::Shutdown) => {
                     ready!(turn.spend());
-                    attempts.shutdown = Some(Pin::new(&mut self.stream).poll_shutdown(turn.cx));
+                    let mut stream = Pin::new(&mut self.stream);
+                    let mut result = None;
+                    if !self.shut_already {
+                        match stream.as_mut().poll_shutdown(turn.cx) {
+                            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::NotConnected => {
+                                self.shut_already = true;
+                            }
+                            other => result = Some(other),
+                        }
+                    }
+                    let result = result.unwrap_or_else(|| stream.poll_flush(turn.cx));
+                    attempts.shutdown = Some(result);
                 }
                 Err(Request::Wait(at)) => {
                     ready!(self.poll_sleep(at, turn));
@@ -1002,6 +1017,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             core: Box::new(Core {
                 stream,
                 driver: Driver::new(connection, leftover),
+                shut_already: false,
                 start: clock.now(),
                 clock,
                 timer: None,

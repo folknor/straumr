@@ -1,7 +1,7 @@
 //! Error types: protocol and usage errors on an open connection
 //! ([`WsError`]) and opening-handshake refusals ([`RequestRefusal`]).
 
-use std::{fmt, io};
+use std::{fmt, io, sync::Arc};
 
 use crate::{close::CloseCode, message::MessageKind};
 
@@ -529,8 +529,10 @@ impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
-    /// The stream failed.
-    Io(io::Error),
+    /// The stream failed. Every report of one failure holds the same error,
+    /// so its cause is there each time. For one of `straumr_tls::TlsStream` ask
+    /// `tls::Error::of`.
+    Io(Arc<io::Error>),
     /// The connection failed, with its Close frame sent if one could be; or
     /// a call was refused.
     Protocol(WsError),
@@ -566,11 +568,16 @@ impl Error {
         }
     }
 
-    /// Whether the stream timed out or would have blocked. In the blocking
-    /// driver the connection is intact then. A read, a flush or a finish is
-    /// called again to go on. A message being sent was accepted: go on with
+    /// Whether the stream timed out or would have blocked. The blocking driver
+    /// can go on then: call a read, a flush or a finish again. A message being
+    /// sent was accepted, so go on with
     /// [`flush`](crate::blocking::WebSocket::flush), since a second send can be
     /// a second message. See the [module](crate::blocking#timeouts).
+    ///
+    /// A timeout that ended an open connection is not one of these. It is
+    /// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted), with the
+    /// timeout as its source. An opening that ran out of time answers true, and
+    /// nothing is left to go on with.
     ///
     /// # Examples
     ///
@@ -590,15 +597,6 @@ pub(crate) fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
-/// The same error again: `io::Error` cannot be cloned.
-pub(crate) fn again(e: &io::Error) -> io::Error {
-    // budget: fixed: one error message
-    match e.raw_os_error() {
-        Some(code) => io::Error::from_raw_os_error(code),
-        None => io::Error::new(e.kind(), e.to_string()),
-    }
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -616,7 +614,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(e) => Some(e),
+            Self::Io(e) => Some(&**e),
             Self::Protocol(e) => Some(e),
             Self::Request(e) => Some(e),
             Self::Response(e) => Some(e),
@@ -628,7 +626,8 @@ impl std::error::Error for Error {
 
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        Self::Io(e)
+        // budget: fixed: one error
+        Self::Io(Arc::new(e))
     }
 }
 

@@ -47,14 +47,6 @@ failing to create the policy or set its date. All of them refuse the connection.
 Also: a custom verifier that returns `Unknown(80)` passes the test that excludes
 `InternalError`, though it is the same alert.
 
-**ERR-6 - A blocking stream that is dead for good reports a timeout for ever.** A
-failed write ends `TlsStream` (`send_queued` in `stream.rs`), and every later call
-repeats the first error with its kind. After a socket write timeout that is
-`WouldBlock` or `TimedOut`, which `straumr_ws::Error::is_timeout` takes for an intact
-connection, so a caller that flushes again as documented loops for ever. A
-`BlockingTunnel` through an https proxy has the same stream. straumr-server solved
-it for itself in `for_application` in `time.rs`.
-
 **ERR-7 - Errors that hold an error do not name it as their source.**
 `tls::Error::{Config, Entropy, StapledCrlInvalid}`, `ConfigError::StapledCrl`,
 `x509::Error` and `rsa::Error`. In straumr-http-core `ConnError` and
@@ -148,9 +140,6 @@ zero bytes is taken for the peer's end of input.
 
 ### straumr-ws
 
-**ERR-24 - A failed write loses its typed cause.** `again` in `error.rs` rebuilds an
-error from text, so a TLS cause seen on a read is gone on a write. Both.
-
 **ERR-25 - An untrusted server has another name behind a proxy.**
 `From<HttpError> for DialError` in `dial.rs` looks at the stage before the kind, so
 the same refusal is `Certificate` directly and `Connector` through a proxy.
@@ -217,11 +206,6 @@ upload replaces the handler's only in `App::serve`, after every layer has run.
 `web::serve_connection` and its Tokio twin return the error that ended the connection.
 One that was answered goes to the process-wide diagnostics as an `io::ErrorKind`.
 
-**ERR-56 - A replayed stream error loses its cause.** `again` in straumr-server's
-`web/outbox.rs` keeps the kind, and `Failure::Transport` in straumr-tls's `stream.rs`
-the kind and the text. The system's code and a typed cause are gone. Also when the
-first call to report a failed write is already a later one.
-
 **ERR-57 - A WebSocket dial timeout drops the connector's error.**
 `From<HttpError> for DialError` in straumr-ws keeps the stage only.
 
@@ -251,11 +235,6 @@ section 4.4.3). A TLS 1.2 server that misses a client certificate sends the aler
 security provider into `AuthenticationRejected`, also in the first step, before any
 credential was sent. The verdict is remembered, so later connections are refused too.
 
-**ERR-64 - The ureq connector reports a record as sent that may not be.**
-`transmit_output` in straumr-tls's `connector.rs` returns after `write_all`, and
-`TlsStream::write` keeps a failure of the last record for the next call. That is then the
-read, under another timeout.
-
 **ERR-65 - A good answer can fail as `Upload` after the wait for 100 is over.** The
 session in straumr-http clears `Exchange::waiting` when the continue timeout ends, while
 the core still waits for the first write of the body. If the reader is not ready until a
@@ -267,11 +246,6 @@ answer is still arriving.
 `drive.rs` starts every call with `flushed = true`. If a flush gives `WouldBlock` and the
 caller calls again, it goes straight to reading, and the proxy may still wait for the
 request.
-
-**ERR-68 - `WsUrl` prints its path and query.** The type in straumr-ws's `url.rs` derives
-`Debug`, target included. `ServerHandshake` in `server/request.rs` leaves the query out,
-because it can carry a token, and prints the path, which can as well. straumr-http and
-straumr-http-core show neither, nor any field value. From reading.
 
 ---
 

@@ -30,8 +30,8 @@ pub enum FailureCause {
 
 impl FailureCause {
     fn classify(phase: Phase, error: &io::Error) -> Self {
-        if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>()) {
-            return Self::Cancelled(*reason);
+        if let Some(reason) = crate::time::cancelled(error) {
+            return Self::Cancelled(reason);
         }
         if let Some(e) = error
             .get_ref()
@@ -56,7 +56,7 @@ impl FailureCause {
         if phase == Phase::Handler {
             // The application's own error, whatever its kind.
             Self::Internal
-        } else if error.kind() == io::ErrorKind::TimedOut {
+        } else if crate::time::said(error).kind() == io::ErrorKind::TimedOut {
             // Diagnostics include socket timeouts. Use exchange::phase_timeout
             // to decide whether a read error permits a 408, since the socket
             // itself may be dead.

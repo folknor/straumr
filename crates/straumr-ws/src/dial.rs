@@ -419,7 +419,7 @@ pub enum DialError {
     /// The server's answer is not HTTP/1.1, or a `101` that breaks the rules.
     Response(ResponseRejected),
     /// The stream broke during the upgrade.
-    Io(io::Error),
+    Io(Arc<io::Error>),
     /// [`Dialer::with_timeout`] passed, or a shorter limit of the connector.
     Timeout(Stage),
 }
@@ -454,7 +454,7 @@ impl std::error::Error for DialError {
             Self::Url(e) => Some(e),
             Self::Config(e) => Some(e),
             Self::Response(e) => Some(e),
-            Self::Io(e) => Some(e),
+            Self::Io(e) => Some(&**e),
             Self::Connect(e) | Self::Tls(e) | Self::Certificate(e) | Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
             Self::Refused(_) | Self::Timeout(_) => None,
@@ -465,6 +465,7 @@ impl std::error::Error for DialError {
 pub(crate) mod blocking {
     use super::*;
     use crate::blocking::WebSocket;
+    use std::task::ready;
 
     /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
     /// to use, with the subprotocol the server selected.
@@ -509,6 +510,7 @@ pub(crate) mod blocking {
             clock: Arc::clone(&opened.clock),
             read_timeout: None,
             write_timeout: None,
+            shut_already: false,
         };
         let clock = opened.clock;
         let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, move || {
@@ -538,6 +540,9 @@ pub(crate) mod blocking {
         clock: Arc<dyn Clock>,
         read_timeout: Option<Duration>,
         write_timeout: Option<Duration>,
+        /// The stream says that it is shut down: the peer closed first. An
+        /// earlier write that failed so is told of by its flush.
+        shut_already: bool,
     }
 
     impl fmt::Debug for Stream {
@@ -562,8 +567,9 @@ pub(crate) mod blocking {
             self.read_timeout = timeout;
         }
 
-        /// The same for one write or flush. A write that timed out took no
-        /// bytes.
+        /// The same for one write or flush, which is then
+        /// [`WouldBlock`](io::ErrorKind::WouldBlock) and took no bytes. Any
+        /// other error of theirs is the end of the stream.
         ///
         /// # Examples
         ///
@@ -579,7 +585,8 @@ pub(crate) mod blocking {
         ///
         /// # Errors
         ///
-        /// What the stream reports, or a timeout.
+        /// [`WouldBlock`](io::ErrorKind::WouldBlock) for the timeout, or what
+        /// the stream reports, as the failure of an earlier write.
         ///
         /// # Examples
         ///
@@ -591,27 +598,44 @@ pub(crate) mod blocking {
         /// # Ok::<(), Box<dyn std::error::Error>>(())
         /// ```
         pub fn shutdown(&mut self) -> io::Result<()> {
+            let mut shut = self.shut_already;
+            let result = self.output(|mut io, cx| {
+                if !shut {
+                    match ready!(io.as_mut().poll_close(cx)) {
+                        Err(e) if e.kind() == io::ErrorKind::NotConnected => shut = true,
+                        closed => return Poll::Ready(closed),
+                    }
+                }
+                io.poll_flush(cx)
+            });
+            self.shut_already = shut;
+            result
+        }
+
+        fn output<T>(
+            &mut self,
+            mut poll: impl FnMut(Pin<&mut Box<dyn Duplex>>, &mut Context<'_>) -> Poll<io::Result<T>>,
+        ) -> io::Result<T> {
             let io = &mut self.io;
-            match wait(&self.clock, self.write_timeout, |cx| {
-                Pin::new(&mut *io).poll_close(cx)
-            }) {
-                // The peer closed first: nothing is left to shut down.
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
-                result => result,
-            }
+            let expired = io::ErrorKind::WouldBlock;
+            wait(&self.clock, self.write_timeout, expired, |cx| {
+                poll(Pin::new(&mut *io), cx)
+            })
         }
     }
 
     /// Only a poll is ever abandoned. One that was pending took none of the
     /// caller's bytes and gave none, but the stream may have moved: TLS sends
     /// what it still holds and begins its close before it waits. It keeps how
-    /// far it got, so the same call made again goes on from there.
+    /// far it got, so the same call made again goes on from there, which
+    /// `expired` says. What the stream itself calls a timeout is its end.
     fn wait<T>(
         clock: &Arc<dyn Clock>,
         timeout: Option<Duration>,
+        expired: io::ErrorKind,
         poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> io::Result<T> {
-        let work = poll_fn(poll);
+        let work = async { poll_fn(poll).await.map_err(straumr_time::over) };
         match timeout {
             None => future::block_on(work),
             Some(timeout) => {
@@ -621,7 +645,7 @@ pub(crate) mod blocking {
                 // that success into a timeout.
                 future::block_on(future::or(work, async {
                     end.wait().await;
-                    Err(io::ErrorKind::TimedOut.into())
+                    Err(expired.into())
                 }))
             }
         }
@@ -630,7 +654,8 @@ pub(crate) mod blocking {
     impl io::Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let io = &mut self.io;
-            wait(&self.clock, self.read_timeout, |cx| {
+            let expired = io::ErrorKind::TimedOut;
+            wait(&self.clock, self.read_timeout, expired, |cx| {
                 Pin::new(&mut *io).poll_read(cx, buf)
             })
         }
@@ -638,17 +663,83 @@ pub(crate) mod blocking {
 
     impl io::Write for Stream {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let io = &mut self.io;
-            wait(&self.clock, self.write_timeout, |cx| {
-                Pin::new(&mut *io).poll_write(cx, buf)
-            })
+            self.output(|io, cx| io.poll_write(cx, buf))
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            let io = &mut self.io;
-            wait(&self.clock, self.write_timeout, |cx| {
-                Pin::new(&mut *io).poll_flush(cx)
-            })
+            self.output(AsyncWrite::poll_flush)
+        }
+    }
+
+    /// Its own time running out is a call to go on, and what the stream below
+    /// calls a timeout is not. TLS says it in a read too, of an answer that it
+    /// could not send.
+    #[test]
+    fn only_its_own_time_can_be_waited_out() {
+        use io::{ErrorKind, Read, Write};
+
+        struct Says(Option<ErrorKind>);
+        impl Says {
+            fn poll<T>(&self) -> Poll<io::Result<T>> {
+                self.0
+                    .map_or(Poll::Pending, |kind| Poll::Ready(Err(kind.into())))
+            }
+        }
+        impl AsyncRead for Says {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                self.poll()
+            }
+        }
+        impl AsyncWrite for Says {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.poll()
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.poll()
+            }
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.poll()
+            }
+        }
+        let over = Some(ErrorKind::ConnectionAborted);
+        for (says, read, write, close) in [
+            (
+                None,
+                Some(ErrorKind::TimedOut),
+                Some(ErrorKind::WouldBlock),
+                Some(ErrorKind::WouldBlock),
+            ),
+            (Some(ErrorKind::TimedOut), over, over, over),
+            (Some(ErrorKind::WouldBlock), over, over, over),
+            // A failed write that nobody has heard of, and no mere late close.
+            (
+                Some(ErrorKind::NotConnected),
+                Some(ErrorKind::NotConnected),
+                Some(ErrorKind::NotConnected),
+                Some(ErrorKind::NotConnected),
+            ),
+        ] {
+            // budget: fixed: one error kind in a box
+            let mut stream = Stream {
+                io: Box::new(Says(says)),
+                clock: Driver::Blocking.clock(),
+                read_timeout: Some(Duration::from_millis(1)),
+                write_timeout: Some(Duration::from_millis(1)),
+                shut_already: false,
+            };
+            let kind = |result: io::Result<()>| result.err().map(|e| e.kind());
+            assert_eq!(kind(stream.read(&mut [0]).map(drop)), read);
+            assert_eq!(kind(stream.write(b"x").map(drop)), write);
+            assert_eq!(kind(stream.flush()), write);
+            assert_eq!(kind(stream.shutdown()), close);
         }
     }
 
@@ -662,6 +753,7 @@ pub(crate) mod blocking {
             clock: Driver::Blocking.clock(),
             read_timeout: Some(Duration::ZERO),
             write_timeout: Some(Duration::ZERO),
+            shut_already: false,
         };
         let mut byte = [0];
         stream.read_exact(&mut byte).unwrap();

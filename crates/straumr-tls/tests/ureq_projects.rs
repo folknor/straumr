@@ -356,6 +356,126 @@ fn ureq_projects_streams() {
     task.join().unwrap();
 }
 
+/// The wait for a `100 Continue` ends with a timeout of a read, after which
+/// ureq sends the body and reads the answer over the same connection.
+#[test]
+fn ureq_projects_upload_without_a_100() {
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut tls = secure(accept(listener), cfg).unwrap();
+        assert_eq!(header(&head(&mut tls), "expect"), "100-continue");
+        let mut body = [0; 4];
+        tls.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"body");
+        tls.write_all(OK).unwrap();
+        tls.close().unwrap();
+    });
+    let client = agent(
+        config().timeout_await_100(Some(DEADLINE)).build(),
+        TlsConnector::with_roots(roots),
+    );
+    let mut response = client
+        .post(url)
+        .header("expect", "100-continue")
+        .send("body")
+        .unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+    task.join().unwrap();
+}
+
+/// How a transport fails to send, once told to.
+#[derive(Clone, Copy, Debug)]
+enum Stuck {
+    Slow,
+    Broken,
+    /// It may have sent some of it.
+    Interrupted,
+}
+type Told = std::sync::Arc<std::sync::Mutex<Option<Stuck>>>;
+fn stuck(told: &Told) -> Option<Stuck> {
+    *told.lock().unwrap()
+}
+#[derive(Debug)]
+struct Sticky(Told);
+#[derive(Debug)]
+struct WithSticky<T>(T, Told);
+
+impl<T: Transport> Connector<T> for Sticky {
+    type Out = WithSticky<T>;
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        previous: Option<T>,
+    ) -> Result<Option<Self::Out>, Error> {
+        let told = std::sync::Arc::clone(&self.0);
+        Ok(previous.map(|transport| WithSticky(transport, told)))
+    }
+}
+impl<T: Transport> Transport for WithSticky<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+    fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
+        match stuck(&self.1) {
+            None => self.0.transmit_output(n, timeout),
+            Some(Stuck::Slow) => Err(Error::Timeout(Timeout::PerWrite)),
+            Some(Stuck::Broken) => Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
+            Some(Stuck::Interrupted) => Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+        }
+    }
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        let stuck = stuck(&self.1);
+        assert!(stuck.is_none(), "it waits for the answer to {stuck:?}");
+        self.0.await_input(timeout)
+    }
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+}
+
+/// TLS takes the last record whether or not the transport does. That it did
+/// not is told while sending, and not under the clock of the answer.
+#[test]
+fn ureq_projects_hear_of_a_record_that_was_not_sent() {
+    for stuck in [Stuck::Slow, Stuck::Broken, Stuck::Interrupted] {
+        let (url, roots, _, task) = peer(|listener, cfg| {
+            let mut tls = secure(accept(listener), cfg).unwrap();
+            head(&mut tls);
+            tls.write_all(OK).unwrap();
+            assert!(tls.read(&mut [0; 1]).is_err());
+        });
+        let told = Told::default();
+        let client = Agent::with_parts(
+            config().build(),
+            ().chain(TcpConnector::default())
+                .chain(Sticky(std::sync::Arc::clone(&told)))
+                .chain(TlsConnector::with_roots(roots)),
+            DefaultResolver::default(),
+        );
+        let mut response = client.get(&url).call().unwrap();
+        assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+        *told.lock().unwrap() = Some(stuck);
+        // The head goes out by itself. Had its failure been left for the next
+        // call, the body would have been read by then.
+        let mut body = Cursor::new(b"body");
+        let error = client
+            .post(&url)
+            .send(SendBody::from_reader(&mut body))
+            .unwrap_err();
+        assert_eq!(body.position(), 0, "{stuck:?}");
+        match stuck {
+            Stuck::Slow => assert!(
+                matches!(error, Error::Timeout(Timeout::PerWrite)),
+                "{error:?}"
+            ),
+            Stuck::Broken | Stuck::Interrupted => {
+                assert!(matches!(error, Error::Io(_)), "{error:?}");
+            }
+        }
+        drop(client);
+        task.join().unwrap();
+    }
+}
+
 #[test]
 fn ureq_projects_gzip() {
     // gzip encoding of "hello from gzip". Decoding requires ureq's gzip feature.
@@ -473,7 +593,7 @@ fn ureq_projects_proxy_connect() {
 
 fn tls_error(error: &ureq::Error) -> Option<&TlsError> {
     match error {
-        ureq::Error::Io(io) => io.get_ref()?.downcast_ref::<TlsError>(),
+        ureq::Error::Io(io) => TlsError::of(io),
         _ => None,
     }
 }

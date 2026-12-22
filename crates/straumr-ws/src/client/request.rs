@@ -398,7 +398,8 @@ impl fmt::Debug for ClientHandshake {
         let names: Vec<&str> = self.headers.iter().map(|h| h.name.as_str()).collect();
         f.debug_struct("ClientHandshake")
             .field("key", &self.key())
-            .field("protocols", &self.protocols)
+            // Their number: some servers take a token that way.
+            .field("protocols", &self.protocols.len())
             .field("origin", &self.origin)
             .field("headers", &names)
             .finish_non_exhaustive()

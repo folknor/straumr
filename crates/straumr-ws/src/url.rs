@@ -68,13 +68,25 @@ impl Scheme {
 /// assert_eq!((local.authority(), local.target()), ("[::1]:9222", "/"));
 /// # Ok::<(), straumr_ws::UrlError>(())
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct WsUrl {
     scheme: Scheme,
     host_len: usize,
     port: u16,
     authority: String,
     target: String,
+}
+
+/// Shows how long the target is: its path and its query can carry a token.
+impl std::fmt::Debug for WsUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsUrl")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host())
+            .field("port", &self.port)
+            .field("target_bytes", &self.target.len())
+            .finish()
+    }
 }
 
 impl WsUrl {
@@ -282,6 +294,21 @@ mod tests {
                 (secure, host, port, authority, target),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn debug_shows_no_target() {
+        for target in ["/s3cret", "/a?s3cret=s3cret", "?s3cret?x", "/%3Fs3cret"] {
+            let url = WsUrl::parse(&format!("wss://a.example:8443{target}")).unwrap();
+            let bytes = url.target().len();
+            assert_eq!(
+                format!("{url:?}"),
+                format!(
+                    "WsUrl {{ scheme: Wss, host: \"a.example\", port: 8443, target_bytes: {bytes} }}"
+                )
+            );
+            assert!(!format!("{url:#?}").contains("s3cret"));
         }
     }
 

@@ -1,0 +1,199 @@
+//! Why a stream is over, kept so that every operation after it can say so.
+//! `io::Error` is not `Clone`, and rebuilding one from its kind and text
+//! would lose its cause.
+use crate::tls::Error;
+use alloc::sync::Arc;
+use core::fmt;
+use std::io::{self, ErrorKind};
+
+/// The payload of an error that is about the transport under TLS. Its source
+/// is what the transport said.
+struct TransportError(Arc<io::Error>);
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => "the connection under TLS timed out",
+            _ => "the connection under TLS failed",
+        })
+    }
+}
+
+/// A payload the transport made may quote anything, so only its kind is shown.
+impl fmt::Debug for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_struct("TransportError");
+        if self.0.get_ref().is_none() {
+            shown.field("source", &self.0).finish()
+        } else {
+            shown.field("kind", &self.0.kind()).finish_non_exhaustive()
+        }
+    }
+}
+
+impl core::error::Error for TransportError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// What the transport under a [`TlsStream`](crate::TlsStream) said, if the
+/// stream passed that on as its own error. `None` for an error that is the
+/// transport's own, as one with a code of the operating system is, and for an
+/// error of TLS, which [`tls::Error::of`](crate::tls::Error::of) finds.
+///
+/// It looks at this one error and never further down its chain.
+pub fn transport_error(error: &io::Error) -> Option<&io::Error> {
+    let payload = error.get_ref()?.downcast_ref::<TransportError>()?;
+    Some(&payload.0)
+}
+
+#[derive(Clone)]
+pub(super) enum Failure {
+    /// Of TLS itself.
+    Own(ErrorKind, Error),
+    /// Of the operating system, which its code says in full.
+    System(i32),
+    /// Anything else the transport said, under the kind it is reported with.
+    Below(ErrorKind, Arc<io::Error>),
+}
+
+impl Failure {
+    /// The transport has nothing more to read.
+    pub(super) fn input(error: io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(code) => Self::System(code),
+            None => Self::Below(error.kind(), Arc::new(error)),
+        }
+    }
+
+    /// The transport takes nothing more. For whoever writes a timeout is a
+    /// call to go on, which this is not.
+    pub(super) fn output(error: io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+                Self::Below(ErrorKind::ConnectionAborted, Arc::new(error))
+            }
+            _ => Self::input(error),
+        }
+    }
+
+    /// One and the same, however often it is asked for.
+    pub(super) fn error(&self) -> io::Error {
+        match self {
+            Self::Own(kind, error) => io::Error::new(*kind, error.clone()),
+            Self::System(code) => io::Error::from_raw_os_error(*code),
+            Self::Below(kind, error) => io::Error::new(*kind, TransportError(Arc::clone(error))),
+        }
+    }
+
+    /// The transport's error itself, for when nobody can ask again. One that
+    /// looks like an error of this TLS session stays wrapped.
+    pub(super) fn into_original(self) -> io::Error {
+        match self {
+            Self::Below(kind, error) => match Arc::try_unwrap(error) {
+                Ok(error) => unmistaken(error),
+                Err(error) => io::Error::new(kind, TransportError(error)),
+            },
+            failure => failure.error(),
+        }
+    }
+}
+
+/// An error of the transport on its way out, wrapped if it would be taken for
+/// one of this TLS session: the transport may be a TLS stream too.
+pub(super) fn unmistaken(error: io::Error) -> io::Error {
+    if Error::of(&error).is_some() {
+        io::Error::new(error.kind(), TransportError(Arc::new(error)))
+    } else {
+        error
+    }
+}
+
+/// The first failure of one direction. Nothing replaces or clears it.
+#[derive(Default)]
+pub(super) struct Latch(Option<Failure>);
+
+impl Latch {
+    pub(super) fn set(&mut self, failure: Failure) {
+        self.0.get_or_insert(failure);
+    }
+    pub(super) fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+    pub(super) fn check(&self) -> io::Result<()> {
+        match &self.0 {
+            Some(failure) => Err(failure.error()),
+            None => Ok(()),
+        }
+    }
+    pub(super) fn into_failure(self) -> Option<Failure> {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use core::error::Error as _;
+
+    #[test]
+    fn a_failure_is_the_same_every_time_and_keeps_its_cause() {
+        let mut latch = Latch::default();
+        latch.set(Failure::output(io::Error::new(
+            ErrorKind::TimedOut,
+            "secret",
+        )));
+        latch.set(Failure::System(1));
+        for _ in 0..2 {
+            let error = latch.check().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+            assert!(!std::format!("{error:?} {error}").contains("secret"));
+            let said = transport_error(&error).unwrap();
+            assert_eq!(said.kind(), ErrorKind::TimedOut);
+            assert_eq!(said.to_string(), "secret");
+            let source = error.source().unwrap().downcast_ref::<io::Error>();
+            assert!(core::ptr::eq(source.unwrap(), said));
+        }
+        let failure = latch.into_failure().unwrap();
+        assert_eq!(failure.into_original().kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_code_is_repeated_and_survives_a_conversion() {
+        let reset = io::Error::from_raw_os_error(104);
+        let kind = reset.kind();
+        let error = Failure::output(reset).error();
+        assert_eq!((error.kind(), error.raw_os_error()), (kind, Some(104)));
+        #[cfg(unix)]
+        {
+            // ETIMEDOUT.
+            let code = if cfg!(target_os = "linux") { 110 } else { 60 };
+            let error = Failure::output(io::Error::from_raw_os_error(code)).error();
+            assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+            let said = transport_error(&error).unwrap();
+            assert_eq!(said.raw_os_error(), Some(code));
+        }
+    }
+
+    /// TLS over TLS, as to an origin through an https proxy.
+    #[test]
+    fn an_error_of_tls_below_is_not_taken_for_our_own() {
+        let below = || io::Error::new(ErrorKind::InvalidData, Error::BadRecordMac);
+        assert_eq!(Error::of(&below()), Some(&Error::BadRecordMac));
+        for error in [
+            Failure::input(below()).error(),
+            Failure::output(below()).error(),
+            Failure::input(below()).into_original(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(Error::of(&error), None);
+            let said = transport_error(&error).unwrap();
+            assert_eq!(Error::of(said), Some(&Error::BadRecordMac));
+        }
+        let own = Failure::Own(ErrorKind::InvalidData, Error::QuietLimit).error();
+        assert_eq!(Error::of(&own), Some(&Error::QuietLimit));
+        assert!(transport_error(&own).is_none());
+    }
+}

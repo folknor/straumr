@@ -366,8 +366,7 @@ impl Ended {
     /// By what ended a parked session, whatever has run out since. The stream
     /// may be in use on another thread still, and that changes the phase.
     fn session(error: io::Error) -> Self {
-        let reason = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
-        let phase = if reason == Some(&Cancelled::ConnectionDeadline) {
+        let phase = if crate::time::cancelled(&error) == Some(Cancelled::ConnectionDeadline) {
             Phase::Connection
         } else {
             Phase::Upgrade
@@ -430,7 +429,10 @@ async fn parked(
     // The session's own error comes first, unless it only passes on that its
     // output cannot be sent. Asked before the session is dropped, which may
     // find out just then.
-    let own = |ended: io::Result<()>| if outbox.told() { Ok(()) } else { ended };
+    let own = |ended: io::Result<()>| match ended {
+        Err(error) if outbox.is_behind(&error) => Ok(()),
+        ended => ended,
+    };
     // What a session that is done with has sent goes out as well.
     let last = async |ended: io::Result<()>| {
         let sent = sent().await;
@@ -528,6 +530,11 @@ pub enum Next {
 /// call comes once the system has taken all of it. A session that has more to
 /// send rings its own [`Notify`] and returns [`Next::Wait`] to go on with it
 /// then.
+///
+/// An error it returns ends the connection, and is reported as the reason. If
+/// what it got from its stream is the error or among the first 64 of its causes,
+/// the reason is what happened to the stream. A [`Cancelled`] equal to that of
+/// the stream counts as the stream's.
 pub trait Session: Send + 'static {
     fn on(&mut self, event: Event) -> io::Result<Next>;
 }
@@ -1078,8 +1085,9 @@ impl Feed for Borrowed {
 /// loses what is not out yet. On another thread than that of the call a write
 /// waits for the peer as usual.
 ///
-/// Whatever returns `TimedOut` can be tried again. A connection that is over,
-/// by `connection_timeout` for one, returns
+/// A read that returns `TimedOut` can be tried again, and so can a write, flush
+/// or close that returns `WouldBlock`, having taken nothing. A connection that
+/// is over, by `connection_timeout` for one, returns
 /// [`ErrorKind::ConnectionAborted`] or what the system says. It is over as
 /// well if TLS could not send a record in time, or if the peer of a parked
 /// session took nothing for the write timeout. A parked session is not called
@@ -1104,8 +1112,9 @@ impl Stream {
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read = timeout;
     }
-    /// Bound every later write and the close. In a parked session this is how
-    /// long the peer may take none of what waits for it. What waits already
+    /// Bound every later write and the close, which say
+    /// [`ErrorKind::WouldBlock`] after that. A parked session is over instead:
+    /// there this is how long the peer may take none of what waits for it. What waits already
     /// keeps the time it had, but a write that has to wait for room behind it
     /// has this one. The default is the server's
     /// `transport.write_timeout`.
@@ -1133,7 +1142,7 @@ impl Stream {
             if let Some(outbox) = &self.outbox {
                 return over(outbox, error);
             }
-            crate::time::for_application(error)
+            crate::time::write_again(error)
         })
     }
 }
@@ -1142,17 +1151,11 @@ impl Stream {
 /// makes nothing of the error. What the system says is for the session to
 /// judge: a peer that takes no more may still send.
 fn over(outbox: &Outbox, mut error: io::Error) -> io::Error {
-    let late = crate::time::is_expired(&error);
-    if late {
-        outbox.fail(&error);
-    }
-    if late || crate::exchange::cancelled(&error) {
-        // What came first counts, and that may have been something else.
-        error = outbox.check().err().unwrap_or(error);
-    }
-    outbox.tell(&error);
+    // What came first counts, and that may have been something else.
     if crate::time::is_expired(&error) {
-        return io::Error::new(ErrorKind::ConnectionAborted, error);
+        error = outbox.fail(error);
+    } else if crate::exchange::cancelled(&error) {
+        error = outbox.check().err().unwrap_or(error);
     }
     crate::time::for_application(error)
 }

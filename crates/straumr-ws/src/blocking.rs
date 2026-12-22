@@ -32,10 +32,10 @@
 //!
 //! ## Timeouts
 //!
-//! A read or write that times out, or would block, returns that error
-//! ([`Error::is_timeout`]) and leaves the connection intact, even in the
-//! middle of a frame. So a stream with a deadline of its own ends a call when
-//! it wants to. To go on:
+//! A read that gives `WouldBlock` or `TimedOut`, and a write or flush that
+//! gives `WouldBlock`, return that error ([`Error::is_timeout`]) and leave the
+//! connection intact, even in the middle of a frame. So a stream with a
+//! deadline of its own ends a call when it wants to. To go on:
 //!
 //! - after [`read`](WebSocket::read), [`read_into`](WebSocket::read_into),
 //!   [`flush`](WebSocket::flush) or [`finish`](WebSocket::finish), call the
@@ -46,9 +46,12 @@
 //!   was accepted, and some or all of it may have been written. To send it
 //!   again can send it twice; to close again is [`Error::Closed`].
 //!
-//! The stream has to survive its timeout too. The one `dial` returns survives
-//! the timeouts set on it. A blocking `straumr_tls::TlsStream` fails for good
-//! when a write times out, and so can a socket on Windows after any timeout.
+//! A write that gives `TimedOut` has ended the connection, and so has any other
+//! error. The timeout is then the source of a `ConnectionAborted`. That is what
+//! a socket on Windows does. There it can fail for good after the timeout of a
+//! read as well, although that looks like one to go on from: use the stream
+//! that `dial` returns, which survives every timeout set on it. So does a
+//! blocking `straumr_tls::TlsStream` over a stream that says `WouldBlock`.
 //!
 //! The [`Keepalive`](crate::Keepalive) runs on `std::time::Instant` unless
 //! the connection was given another clock, around every read. While a read
@@ -59,7 +62,8 @@
 //! ## The end
 //!
 //! One deadline, the close timeout of the keepalive, runs from the first of
-//! this end's Close, the peer's, and a failure. Past it nothing is written;
+//! this end's Close, the peer's, and a failure. Past it nothing more is handed
+//! to the stream, though a TLS stream may still send what it took before;
 //! [`read`](WebSocket::read) drops messages and looks only for the peer's
 //! Close, in at most 1024 reads and 1 MiB. The deadline is looked at between
 //! calls to the stream: one that is already waiting ends by the stream's own

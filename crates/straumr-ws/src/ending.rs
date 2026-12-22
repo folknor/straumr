@@ -3,12 +3,14 @@
 //! Only the connection and its outcomes survive cancellation. The pump owns
 //! the attempts of one call, including which directions would block.
 
-use std::{io, task::Poll, time::Duration};
+use std::{io, sync::Arc, task::Poll, time::Duration};
+
+use straumr_time::over;
 
 use crate::{
     close::CloseCode,
     conn::{Connection, Drain, GiveUp, Polled, State},
-    error::{Error, WsError, again, is_timeout},
+    error::{Error, WsError},
     keepalive::Millis,
     message::Message,
 };
@@ -125,7 +127,8 @@ enum Delivery {
 }
 
 enum Abandoned {
-    Write(io::Error),
+    /// Shared by everybody who asks.
+    Write(Arc<io::Error>),
     Deadline,
     Transport,
 }
@@ -133,7 +136,7 @@ enum Abandoned {
 impl Abandoned {
     fn error(&self) -> Error {
         match self {
-            Self::Write(e) => Error::Io(again(e)),
+            Self::Write(e) => Error::Io(Arc::clone(e)),
             Self::Deadline => WsError::CloseTimeout.into(),
             Self::Transport => Error::Closed,
         }
@@ -201,9 +204,9 @@ impl Driver {
         true
     }
 
-    fn write_failure(&self) -> Option<&io::Error> {
+    fn write_failure(&self) -> Option<Error> {
         match &self.abandoned {
-            Some(Abandoned::Write(e)) => Some(e),
+            Some(why @ Abandoned::Write(_)) => Some(why.error()),
             _ => None,
         }
     }
@@ -211,7 +214,7 @@ impl Driver {
     pub(crate) fn sendable(&mut self, now: Duration) -> Result<(), Error> {
         self.watch(now);
         if let Some(error) = self.write_failure() {
-            return Err(Error::Io(again(error)));
+            return Err(error);
         }
         if self.conn.is_open() {
             Ok(())
@@ -249,12 +252,16 @@ impl Driver {
         if e.kind() == io::ErrorKind::Interrupted {
             return;
         }
-        if turn.blocking && is_timeout(&e) {
+        // Only this says that the call can be made again. A write that timed
+        // out has ended the stream, as on Windows, and a pollable one has no
+        // business blocking.
+        if turn.blocking && e.kind() == io::ErrorKind::WouldBlock {
             turn.write_timeout = Some(e);
             return;
         }
         self.conn.start_ending(now);
-        self.abandoned = Some(Abandoned::Write(e));
+        // budget: fixed: one error
+        self.abandoned = Some(Abandoned::Write(Arc::new(over(e))));
         if self.conn.state() == State::Closed {
             self.conn.give_up(GiveUp::Transport);
         }
@@ -304,10 +311,8 @@ impl Driver {
 
     fn hold(&mut self, now: Duration, outcome: Result<Message, WsError>) {
         self.conn.start_ending(now);
-        self.delivery = Delivery::Last(outcome.map_err(|e| {
-            self.write_failure()
-                .map_or(Error::Protocol(e), |first| Error::Io(again(first)))
-        }));
+        self.delivery =
+            Delivery::Last(outcome.map_err(|e| self.write_failure().unwrap_or(Error::Protocol(e))));
         if self.write_failure().is_some() {
             self.conn.give_up(GiveUp::Transport);
         }
@@ -315,9 +320,7 @@ impl Driver {
 
     fn give_up(&mut self, now: Duration, error: Error) {
         self.conn.start_ending(now);
-        let error = self
-            .write_failure()
-            .map_or(error, |first| Error::Io(again(first)));
+        let error = self.write_failure().unwrap_or(error);
         self.conn.give_up(match error {
             Error::Io(_) => GiveUp::Transport,
             _ => GiveUp::CloseTimeout,
@@ -359,7 +362,8 @@ impl Driver {
                 if lingering {
                     self.conn.give_up(GiveUp::Transport);
                 } else {
-                    self.give_up(now, e.into());
+                    // A blocking timeout is a `Timeout`, so this is the end.
+                    self.give_up(now, over(e).into());
                 }
             }
             ReadFeedback::Bytes(_) => {
@@ -538,10 +542,8 @@ impl Driver {
             Some(Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::Interrupted && !late => {
                 Err(Request::Shutdown)
             }
-            Some(Poll::Ready(Err(e))) if e.kind() != io::ErrorKind::NotConnected => {
-                Ok(Err(e.into()))
-            }
-            Some(Poll::Ready(_)) => {
+            Some(Poll::Ready(Err(e))) => Ok(Err(over(e).into())),
+            Some(Poll::Ready(Ok(()))) => {
                 self.shut = true;
                 Ok(Ok(()))
             }

@@ -64,6 +64,12 @@ pub(crate) const MAX_PENDING_PLAINTEXT: usize = 4 * 1024 * 1024;
 /// past this, sending fails with `OutputBufferFull` until the caller drains.
 pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 
+/// Output that may wait for the peer to take it while a driver still reads.
+/// Past this it stops, since what it reads can oblige it to answer, and the
+/// answers to a peer that takes nothing would pile up. The read that crosses
+/// it is the last one.
+pub(crate) const MAX_BLOCKED_OUTPUT: usize = 64 * 1024;
+
 /// Flood guard on post-handshake `KeyUpdate` messages (RFC 8446 §4.6.3),
 /// shared by both TLS 1.3 engines.
 ///
@@ -244,6 +250,8 @@ const _: () = assert!(MAX_QUIET_BYTES < MAX_QUIET_MESSAGES as usize * MAX_PLAINT
 // A run of key updates is cut off before the general message count.
 const _: () = assert!(MAX_CONSECUTIVE_KEY_UPDATES < MAX_QUIET_MESSAGES as u32);
 const _: () = assert!((MAX_EMPTY_RECORDS as u16) < MAX_QUIET_MESSAGES);
+// The one record a writer may leave behind does not stop the reader.
+const _: () = assert!(MAX_BLOCKED_OUTPUT >= 2 * DRIVER_WRITE_CHUNK);
 // The version peek holds at most one ClientHello or ServerHello, which is a
 // single handshake message.
 const _: () = assert!(MAX_HS_PEEK <= MAX_HANDSHAKE_REASSEMBLY);
