@@ -167,6 +167,15 @@ lost during the rename, nobody can tell whether it happened. That is
 else may rename or replace the temporary file meanwhile, since the protocol only
 knows names.
 
+A Tokio `download_file` that was dropped, or returned because its time ran out, can
+leave one step going on that opens the local file or writes to it. Any later `download_file` or
+`upload_file` with the same path waits for that before it opens the file, on whatever
+session and with either driver.
+Before you rename, read or remove the file yourself, wait for
+`tokio::local_file_at_rest`. A sink of your own looks after itself: a
+`tokio::fs::File` still writes what it has accepted, so flush it or go on with the
+same one.
+
 ## Memory allocator
 
 The crate never sets a global allocator and needs none in particular. A read

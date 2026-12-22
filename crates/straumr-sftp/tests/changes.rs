@@ -1427,10 +1427,13 @@ fn a_short_reply_is_delivered_before_the_last_words() {
         data(3, b"ef"),
     ];
     std::fs::write(&replies, bytes.concat()).unwrap();
-    // Each reply once its request has come, then the end of the output.
-    let rest = "head -c 9 >/dev/null; exec 3<\"$1\"; \
-        head -c 23 >/dev/null; head -c 14 <&3; head -c 14 >/dev/null; head -c 29 <&3; \
-        head -c 26 >/dev/null; head -c 17 <&3; head -c 26 >/dev/null; head -c 15 <&3; \
+    // Each reply once its request has come, then the end of the output. `head -c`
+    // may take more than it passes on, and does so on macOS, so that nothing is
+    // left for the next one.
+    let rest = "take() { dd bs=1 count=\"$1\" 2>/dev/null; }; \
+        take 9 >/dev/null; exec 3<\"$1\"; \
+        take 23 >/dev/null; take 14 <&3; take 14 >/dev/null; take 29 <&3; \
+        take 26 >/dev/null; take 17 <&3; take 26 >/dev/null; take 15 <&3; \
         exec sleep 30 >&-";
     let options = || SessionOptions {
         chunk_size: std::num::NonZeroU32::new(4).unwrap(),

@@ -10,6 +10,8 @@
 //! waits for what the dropped one had sent, closes its files and removes its
 //! temporary file. A request that changes something may have been carried out
 //! all the same. [`Sftp::take_dropped_changes`] says whether it was.
+//!
+//! With a named local file it is the same: see [`local_file_at_rest`].
 
 use std::future::Future;
 use std::io;
@@ -29,7 +31,7 @@ use super::Timer;
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
-use crate::local::{TokioFile, open_download, open_tokio_upload};
+use crate::local::{TokioFile, open_tokio_upload};
 use crate::process::ProcessFailure;
 use crate::session::Session;
 use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
@@ -353,6 +355,27 @@ macro_rules! wait {
     }};
 }
 
+/// Wait until no [`Sftp::download_file`] that was dropped before this, or returned
+/// because its time ran out, can change the file at `path` any more, or make it.
+///
+/// Such a call leaves at most one step going on, which is opening the file or a
+/// write, on a thread where nothing can stop it. `download_file` and `upload_file`,
+/// also those of the blocking driver, let it end before they open the same file,
+/// whatever session and checkpoint they are given. Before you do something else
+/// with the file, such as renaming, reading or removing it, wait for this.
+///
+/// The same file means the same path. A relative one counts from the working
+/// directory when the call begins to run. Another name of the file, by a link or in
+/// other letters where case makes no difference, is not recognised. A call whose
+/// future still exists goes on after this, even if you have given up on it.
+/// Nothing is said about whether the data is on the disk.
+///
+/// There is no time limit: a step can hang if the file system does. It is an
+/// error if the path is empty or the working directory cannot be found out.
+pub async fn local_file_at_rest(path: impl AsRef<Path>) -> io::Result<()> {
+    crate::local::at_rest(path.as_ref()).await
+}
+
 /// An SFTP session on a Tokio runtime.
 ///
 /// Dropping it ends the connection at once. Use [`Sftp::close`] to let the
@@ -545,8 +568,14 @@ impl Sftp {
 
     /// Download into a local file, from the start or from `checkpoint`.
     ///
-    /// The local file is opened only after the remote file passes validation.
-    /// A resumed file is truncated to the checkpoint before writing.
+    /// A fresh checkpoint creates or empties the file. Otherwise the file is
+    /// cut back to the checkpoint and continued; it must be the one written
+    /// before. It is not touched until the remote file is open and has passed
+    /// the checks. The data is not synced to disk.
+    ///
+    /// If the future is dropped, or this returns because time ran out, one step can still be going
+    /// on that changes the file. Calling this again with the same path is fine, on
+    /// any session. For anything else see [`local_file_at_rest`].
     pub async fn download_file(
         &mut self,
         path: impl std::borrow::Borrow<crate::RemotePath>,
@@ -555,11 +584,7 @@ impl Sftp {
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
         let local = local.as_ref();
-        let mut sink = TokioFile {
-            opening: Box::pin(open_download(local.to_owned(), checkpoint.offset)),
-            file: None,
-            pending_write: None,
-        };
+        let mut sink = TokioFile::new(local, checkpoint.offset);
         wait!(
             self.client,
             download(path.borrow(), &mut sink, options, checkpoint)
@@ -576,7 +601,7 @@ impl Sftp {
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<u64> {
         let local = local.as_ref();
-        let mut opening = std::pin::pin!(open_tokio_upload(local, checkpoint.offset()));
+        let mut opening = std::pin::pin!(open_tokio_upload(local.to_owned(), checkpoint.offset()));
         let open = |cx: &mut Context<'_>| opening.as_mut().poll(cx);
         wait!(
             self.client,

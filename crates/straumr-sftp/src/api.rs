@@ -238,7 +238,9 @@ macro_rules! shared_methods {
 
         /// Copy a remote file to `sink` and return its size. The sink is flushed.
         ///
-        /// On an error the sink has received part of the file.
+        /// On an error the sink has received part of the file. After that, and
+        /// after a dropped Tokio future, it can still be writing: see
+        /// [`Sftp::download_with`].
         pub $($async)? fn download(
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
@@ -254,6 +256,14 @@ macro_rules! shared_methods {
         /// keeping it up to date, including when a Tokio future is dropped. See
         /// [`DownloadCheckpoint`] for how to resume. Returns the size of the file,
         /// including what came before the resume.
+        ///
+        /// What the sink still has under way when a Tokio future is dropped, or
+        /// its time runs out, is between you and the sink. A `tokio::fs::File`
+        /// accepts bytes before it writes them, and goes on writing even after it
+        /// is dropped itself. Either resume with the same one, or flush it before
+        /// anybody opens the file again. If one of its writes failed, the checkpoint
+        /// counts bytes that are not there, and must not be used as it is. For a file with a name
+        /// [`Sftp::download_file`] sees to all this.
         pub $($async)? fn download_with(
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,

@@ -1,66 +1,130 @@
-use std::io::{self, SeekFrom};
+//! Named local files. How one is opened is written once for both drivers.
+//!
+//! What a dropped Tokio call has on its way to a file is the business of `gate`.
 
-/// The local file rules shared by the blocking and Tokio drivers.
-struct LocalResume {
-    offset: u64,
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+#[cfg(feature = "tokio")]
+use std::sync::Arc;
+
+fn go_to(file: &mut File, offset: u64) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset)).map(drop)
 }
 
-impl LocalResume {
-    pub(crate) fn create_download(&self) -> bool {
-        self.offset == 0
+fn check_length(file: &File, offset: u64) -> io::Result<()> {
+    if file.metadata()?.len() < offset {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the local file is shorter than the checkpoint",
+        ));
+    }
+    Ok(())
+}
+
+fn open_source(path: &Path, offset: u64) -> io::Result<File> {
+    let mut file = File::open(path)?;
+    check_length(&file, offset)?;
+    go_to(&mut file, offset)?;
+    Ok(file)
+}
+
+fn open_target(path: &Path, offset: u64) -> io::Result<File> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(offset == 0)
+        .truncate(false)
+        .open(path)?;
+    check_length(&file, offset)?;
+    file.set_len(offset)?;
+    go_to(&mut file, offset)?;
+    Ok(file)
+}
+
+/// The path of a local file, bound to the working directory of now.
+pub(crate) struct Place {
+    path: PathBuf,
+    #[cfg(feature = "tokio")]
+    gate: Arc<gate::Gate>,
+}
+
+impl Place {
+    pub(crate) fn new(path: &Path) -> io::Result<Self> {
+        // Joined to a directory it would be that directory.
+        if path.as_os_str().is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        // On Unix `absolute` makes `file` of `file/.`, which must not be opened as
+        // that.
+        #[cfg(unix)]
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        #[cfg(not(unix))]
+        let path = std::path::absolute(path)?;
+        Ok(Self {
+            #[cfg(feature = "tokio")]
+            gate: gate::Gate::of(&path)?,
+            path,
+        })
     }
 
-    pub(crate) fn checked_seek(&self, len: u64) -> io::Result<SeekFrom> {
-        if len < self.offset {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the local file is shorter than the checkpoint",
-            ));
-        }
-        Ok(SeekFrom::Start(self.offset))
+    /// Wait until no dropped call of the Tokio driver changes the file any more.
+    /// Without that driver there is none.
+    fn let_pass_blocking(&self) {
+        #[cfg(feature = "tokio")]
+        self.gate.pass_blocking();
     }
 }
 
 mod blocking {
-    use super::LocalResume;
-    use std::fs::{File, OpenOptions};
-    use std::io::{self, Seek, Write};
+    use std::fs::File;
+    use std::io::{self, Write};
     use std::path::Path;
+
+    use super::Place;
+
     pub(crate) fn open_upload(path: &Path, offset: u64) -> io::Result<File> {
-        let mut file = File::open(path)?;
-        let seek = LocalResume { offset }.checked_seek(file.metadata()?.len())?;
-        file.seek(seek)?;
-        Ok(file)
+        let place = Place::new(path)?;
+        place.let_pass_blocking();
+        super::open_source(&place.path, offset)
     }
 
     /// A local file that is opened by the first write or flush.
-    pub(crate) struct BlockingFile<'a> {
-        pub(crate) path: &'a Path,
-        pub(crate) offset: u64,
-        pub(crate) file: Option<File>,
+    pub(crate) enum BlockingFile {
+        /// With what was wrong with the path, for whoever opens it.
+        Closed(io::Result<Place>, u64),
+        Open(File),
     }
 
-    impl BlockingFile<'_> {
+    impl BlockingFile {
+        pub(crate) fn new(path: &Path, offset: u64) -> Self {
+            Self::Closed(Place::new(path), offset)
+        }
+
         fn file(&mut self) -> io::Result<&mut File> {
-            if self.file.is_none() {
-                let resume = LocalResume {
-                    offset: self.offset,
+            if let Self::Closed(place, offset) = self {
+                // This is asked again if opening is interrupted.
+                let place = match place {
+                    Ok(place) => place,
+                    Err(error) => {
+                        let gone = io::ErrorKind::NotFound.into();
+                        return Err(std::mem::replace(error, gone));
+                    }
                 };
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create(resume.create_download())
-                    .truncate(false)
-                    .open(self.path)?;
-                let seek = resume.checked_seek(file.metadata()?.len())?;
-                file.set_len(resume.offset)?;
-                file.seek(seek)?;
-                self.file = Some(file);
+                place.let_pass_blocking();
+                *self = Self::Open(super::open_target(&place.path, *offset)?);
             }
-            self.file.as_mut().ok_or(io::ErrorKind::NotFound.into())
+            match self {
+                Self::Open(file) => Ok(file),
+                Self::Closed(..) => Err(io::ErrorKind::NotFound.into()),
+            }
         }
     }
 
-    impl Write for BlockingFile<'_> {
+    impl Write for BlockingFile {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.file()?.write(buf)
         }
@@ -71,82 +135,364 @@ mod blocking {
     }
 }
 
+/// One step at a time for each path, in the whole process.
+///
+/// A step of a download, which opens the file or writes to it, runs on a blocking
+/// thread and cannot be stopped there. The call that wanted it can be dropped or
+/// run out of time meanwhile, and be made again, on another session, with another
+/// checkpoint or by the blocking driver. So the step is tied to the path and to
+/// nothing of the call:
+///
+/// - A step holds the gate from before it opens the file until it has changed it.
+/// - In there it looks first whether its call still exists, and does nothing if
+///   not.
+/// - Whoever opens the file passes through the gate before.
+///
+/// A step that comes to the gate after that finds its call gone, since the drop
+/// came before the passage. Only what holds the gate is waited for, never a step
+/// that still has no thread: whoever waits may be on the thread it needs.
+#[cfg(feature = "tokio")]
+mod gate {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+    use std::task::{Context, Wake, Waker};
+    use std::thread::Thread;
+
+    use ::tokio::sync::Notify;
+
+    #[derive(Default)]
+    pub(super) struct Gate {
+        held: AtomicBool,
+        released: Notify,
+    }
+
+    pub(super) struct Held<'a>(&'a Gate);
+
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            self.0.held.store(false, Ordering::Release);
+            self.0.released.notify_waiters();
+        }
+    }
+
+    impl Gate {
+        /// The gate of an absolute path. More than one spelling may share it.
+        pub(super) fn of(path: &Path) -> io::Result<Arc<Self>> {
+            let name = std::path::absolute(path)?;
+            let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+            gates.retain(|_, gate| gate.strong_count() != 0);
+            let known = gates.get(&name).and_then(Weak::upgrade);
+            Ok(known.unwrap_or_else(|| {
+                let gate = Arc::default();
+                gates.insert(name, Arc::downgrade(&gate));
+                gate
+            }))
+        }
+
+        pub(super) fn try_hold(&self) -> Option<Held<'_>> {
+            self.held
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+                // Made only then: dropping one opens the gate.
+                .then(|| Held(self))
+        }
+
+        /// Take the gate and let go of it, which orders all that was done before
+        /// this ahead of whoever takes it next. Looking whether it is free would
+        /// not. The gate is never handed to somebody who waits: a future that
+        /// nobody polls would keep it.
+        pub(super) async fn pass(&self) {
+            loop {
+                // It counts from here on, not from its first poll.
+                let released = self.released.notified();
+                if self.try_hold().is_some() {
+                    return;
+                }
+                released.await;
+            }
+        }
+
+        /// The step that is waited for is on a thread of its own already, so this
+        /// may even block the thread of a runtime.
+        pub(super) fn pass_blocking(&self) {
+            struct Unpark(Thread);
+            impl Wake for Unpark {
+                fn wake(self: Arc<Self>) {
+                    self.0.unpark();
+                }
+            }
+            let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+            // The budget of a task that this may be in is not renewed in here.
+            let mut passed = pin!(::tokio::task::unconstrained(self.pass()));
+            while passed
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+            {
+                std::thread::park();
+            }
+        }
+    }
+
+    /// Gates that somebody has. Two of them for one path cannot be: they are only
+    /// looked up and made under this lock.
+    static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<Gate>>>> = LazyLock::new(Mutex::default);
+}
+
 #[cfg(feature = "tokio")]
 mod tokio {
-    use super::LocalResume;
-    use crate::transport::Sink;
-    use ::tokio::io::{AsyncSeekExt, AsyncWrite};
-    use std::{
-        future::Future,
-        io,
-        path::PathBuf,
-        pin::Pin,
-        task::{Context, Poll, ready},
-    };
-    type OpenLocalFile = Pin<Box<dyn Future<Output = io::Result<::tokio::fs::File>> + Send>>;
+    use std::fs::File;
+    use std::future::Future;
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+    use std::pin::Pin;
+    use std::sync::{Arc, Weak};
+    use std::task::{Context, Poll, ready};
 
+    use ::tokio::task::{JoinError, spawn_blocking};
+
+    use super::{Place, open_source, open_target};
+    use crate::transport::{Sink, retry};
+
+    /// The file and what is to be done with it. It goes to a blocking thread and
+    /// comes back.
+    struct Work {
+        place: Place,
+        offset: u64,
+        file: Option<File>,
+        /// To write. Without anything the file is only opened.
+        data: Vec<u8>,
+    }
+
+    impl Work {
+        fn step(&mut self) -> io::Result<usize> {
+            if self.file.is_none() {
+                self.file = Some(retry(|| open_target(&self.place.path, self.offset))?);
+            }
+            let file = self.file.as_mut().ok_or(io::ErrorKind::NotFound)?;
+            if self.data.is_empty() {
+                return Ok(0);
+            }
+            retry(|| file.write(&self.data))
+        }
+
+        /// What was done, or `None` if somebody else has the gate.
+        fn try_step(&mut self, call: &Weak<()>) -> Option<io::Result<usize>> {
+            let gate = Arc::clone(&self.place.gate);
+            let _held = gate.try_hold()?;
+            // Nobody sees what a dropped call is told.
+            Some(if call.strong_count() == 0 {
+                Err(io::Error::other("the download was dropped"))
+            } else {
+                self.step()
+            })
+        }
+
+        async fn run(mut self, call: Weak<()>) -> io::Result<(Self, io::Result<usize>)> {
+            loop {
+                // Waiting is done here and not on the blocking thread, or a file
+                // that hangs would take one more with every attempt.
+                self.place.gate.pass().await;
+                let call = Weak::clone(&call);
+                let done = spawn_blocking(move || {
+                    let done = self.try_step(&call);
+                    (self, done)
+                });
+                match done.await.map_err(lost)? {
+                    (work, Some(result)) => return Ok((work, result)),
+                    (work, None) => self = work,
+                }
+            }
+        }
+    }
+
+    fn lost(error: JoinError) -> io::Error {
+        io::Error::other(error)
+    }
+
+    type Running = Pin<Box<dyn Future<Output = io::Result<(Work, io::Result<usize>)>> + Send>>;
+
+    /// A local file that is opened by the first write or flush.
     pub(crate) struct TokioFile {
-        pub(crate) opening: OpenLocalFile,
-        pub(crate) file: Option<::tokio::fs::File>,
-        pub(crate) pending_write: Option<usize>,
+        /// Its steps do nothing once this is gone.
+        call: Arc<()>,
+        idle: Option<io::Result<Work>>,
+        running: Option<Running>,
     }
 
     impl TokioFile {
-        fn poll_file(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut ::tokio::fs::File>> {
-            if self.file.is_none() {
-                self.file = Some(ready!(self.opening.as_mut().poll(cx))?);
+        pub(crate) fn new(path: &Path, offset: u64) -> Self {
+            let work = Place::new(path).map(|place| Work {
+                place,
+                offset,
+                file: None,
+                data: Vec::new(),
+            });
+            Self {
+                call: Arc::new(()),
+                idle: Some(work),
+                running: None,
             }
-            Poll::Ready(self.file.as_mut().ok_or(io::ErrorKind::NotFound.into()))
+        }
+
+        fn poll(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+            if let Some(work) = self.idle.take() {
+                let mut work = work?;
+                work.data.clear();
+                work.data.extend_from_slice(data);
+                self.running = Some(Box::pin(work.run(Arc::downgrade(&self.call))));
+            }
+            let Some(running) = &mut self.running else {
+                return Poll::Ready(Err(io::Error::other("the local file failed before")));
+            };
+            let ended = ready!(running.as_mut().poll(cx));
+            self.running = None;
+            let (work, result) = ended?;
+            self.idle = Some(Ok(work));
+            Poll::Ready(result)
         }
     }
 
+    /// Asked again with the same data until it is ready.
     impl Sink for TokioFile {
         fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-            if self.pending_write.is_none() {
-                let file = ready!(self.poll_file(cx))?;
-                self.pending_write = Some(ready!(Pin::new(file).poll_write(cx, data))?);
-            }
-            // Tokio can acknowledge the in-memory copy while its file write is
-            // still pending. Advance the checkpoint only after the write completes.
-            let file = ready!(self.poll_file(cx))?;
-            ready!(Pin::new(file).poll_flush(cx))?;
-            Poll::Ready(
-                self.pending_write
-                    .take()
-                    .ok_or(io::ErrorKind::WriteZero.into()),
-            )
+            self.poll(cx, data)
         }
 
         fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(ready!(self.poll_file(cx))?).poll_flush(cx)
+            // Nothing is held back in here, so an open file needs no thread for it.
+            if let Some(Ok(Work {
+                file: Some(file), ..
+            })) = &mut self.idle
+            {
+                return Poll::Ready(retry(|| file.flush()));
+            }
+            self.poll(cx, &[]).map_ok(drop)
         }
     }
 
-    pub(crate) async fn open_upload(
-        path: &std::path::Path,
-        offset: u64,
-    ) -> io::Result<::tokio::fs::File> {
-        let mut file = ::tokio::fs::File::open(path).await?;
-        let seek = LocalResume { offset }.checked_seek(file.metadata().await?.len())?;
-        file.seek(seek).await?;
-        Ok(file)
+    pub(crate) async fn open_upload(path: PathBuf, offset: u64) -> io::Result<::tokio::fs::File> {
+        let place = Place::new(&path)?;
+        place.gate.pass().await;
+        let file = spawn_blocking(move || open_source(&place.path, offset));
+        Ok(::tokio::fs::File::from_std(file.await.map_err(lost)??))
     }
 
-    pub(crate) async fn open_download(path: PathBuf, offset: u64) -> io::Result<::tokio::fs::File> {
-        let resume = LocalResume { offset };
-        let mut file = ::tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(resume.create_download())
-            .truncate(false)
-            .open(path)
-            .await?;
-        let seek = resume.checked_seek(file.metadata().await?.len())?;
-        file.set_len(resume.offset).await?;
-        file.seek(seek).await?;
-        Ok(file)
+    pub(crate) async fn at_rest(path: &Path) -> io::Result<()> {
+        Place::new(path)?.gate.pass().await;
+        Ok(())
     }
 }
 
 pub(crate) use blocking::{BlockingFile, open_upload as open_blocking_upload};
 #[cfg(feature = "tokio")]
-pub(crate) use tokio::{TokioFile, open_download, open_upload as open_tokio_upload};
+pub(crate) use tokio::{TokioFile, at_rest, open_upload as open_tokio_upload};
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests {
+    use super::*;
+    use crate::transport::Sink;
+    use std::future::poll_fn;
+    use std::io::Write;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    fn runtime() -> ::tokio::runtime::Runtime {
+        ::tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn who_opens_a_file_waits_for_the_step_that_changes_it() {
+        let dir = straumr_test_support::Scratch::new("sftp-local");
+        let path = dir.path().join("file");
+        std::fs::write(&path, "older").unwrap();
+        let gate = Place::new(&path).unwrap().gate;
+
+        for upload in [false, true] {
+            let held = gate.try_hold().unwrap();
+            let known = Arc::strong_count(&gate);
+            let to = path.clone();
+            let other = std::thread::spawn(move || {
+                if upload {
+                    open_blocking_upload(&to, 0).map(drop).unwrap();
+                } else {
+                    let mut file = BlockingFile::new(&to, 0);
+                    file.write_all(b"new").unwrap();
+                }
+            });
+            // It has found the gate.
+            let begun = std::time::Instant::now();
+            while Arc::strong_count(&gate) == known {
+                assert!(begun.elapsed() < Duration::from_secs(20), "no gate");
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!other.is_finished());
+            if !upload {
+                assert_eq!(std::fs::read(&path).unwrap(), b"older");
+            }
+            drop(held);
+            other.join().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        }
+
+        runtime().block_on(async {
+            let held = gate.try_hold().unwrap();
+            let mut sink = TokioFile::new(&path, 0);
+            let mut rest = Box::pin(at_rest(&path));
+            let mut upload = Box::pin(open_tokio_upload(path.clone(), 0));
+            // Whatever one of them had handed to a thread is done the second time.
+            for _ in 0..2 {
+                poll_fn(|cx| {
+                    assert!(sink.poll_write(cx, b"newer").is_pending());
+                    assert!(rest.as_mut().poll(cx).is_pending());
+                    assert!(upload.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                ::tokio::task::spawn_blocking(|| {}).await.unwrap();
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            drop(held);
+            rest.await.unwrap();
+            let wrote = poll_fn(|cx| sink.poll_write(cx, b"newer")).await;
+            assert_eq!(wrote.unwrap(), 5);
+            upload.await.unwrap();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+    }
+
+    #[test]
+    fn a_step_that_finds_the_gate_taken_gives_its_thread_back() {
+        let dir = straumr_test_support::Scratch::new("sftp-local");
+        let path = dir.path().join("file");
+        let gate = Place::new(&path).unwrap().gate;
+        let runtime = runtime();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        drop(runtime.spawn_blocking(move || wait.recv().is_err()));
+        let mut sink = TokioFile::new(&path, 0);
+        runtime.block_on(async {
+            // Past the gate, and behind the other job for the only thread.
+            let polled = poll_fn(|cx| Poll::Ready(sink.poll_write(cx, b"new"))).await;
+            assert!(polled.is_pending());
+            let held = gate.try_hold().unwrap();
+            drop(go);
+            ::tokio::task::spawn_blocking(|| {}).await.unwrap();
+            assert!(!path.exists());
+            let polled = poll_fn(|cx| Poll::Ready(sink.poll_write(cx, b"new"))).await;
+            assert!(polled.is_pending());
+            drop(held);
+            let wrote = poll_fn(|cx| sink.poll_write(cx, b"new")).await;
+            assert_eq!(wrote.unwrap(), 3);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+}

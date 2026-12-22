@@ -140,7 +140,8 @@ pub struct UploadOptions {
 ///
 /// Keep it to resume: give the same value again, with the sink positioned at
 /// `offset`. It is advanced as the sink accepts bytes, so it stays right when
-/// an operation times out or its future is dropped.
+/// an operation times out or its future is dropped. A sink that accepts bytes
+/// before it writes them has to be flushed before that means the file has them.
 ///
 /// Resuming is refused if the remote size or modification time differ. That
 /// catches most changes but proves nothing: modification times count whole

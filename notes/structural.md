@@ -132,20 +132,3 @@ is safe but useless. Move: read the text and run it with
 `CFNetworkExecuteProxyAutoConfigurationScript`. The output of `scutil --proxy` is
 split into lines here, which a script does not survive, so the settings would
 have to come from `CFNetworkCopySystemProxySettings`. From reading, not run.
-
-## SFTP
-
-## STR-590 - A dropped Tokio download can still change its local file
-
-`download_file` of the Tokio driver opens, truncates and writes the local file through
-`tokio::fs`, which runs each step on a blocking thread and lets it finish when the
-future is dropped (`open_download` and `TokioFile` in straumr-sftp's `local.rs`).
-Drop a download, or let its deadline pass, while `set_len(0)` is on its way there.
-Start it again and let it succeed. If the old job runs last it empties the file, and
-the caller has a success and a full checkpoint. A write that was on its way can land
-late too. From reading.
-
-Move: the client keeps what is still going on with a local file, and the next
-operation that uses the file, or any next operation, waits for it first, as it does
-for requests to the server. A sink of the caller's own needs a sentence in the rustdoc
-about what a dropped future may leave going on.
