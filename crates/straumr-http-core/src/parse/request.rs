@@ -450,8 +450,8 @@ impl<'a> RequestHead<'a> {
     /// The options the request's `Connection` field lists, across every
     /// `Connection` line, in order (`close`, `keep-alive`, `upgrade`, and the
     /// names of fields that are hop-by-hop for this message). Compare them
-    /// ASCII case-insensitively. A proxy passes them to
-    /// [`is_hop_by_hop`](crate::is_hop_by_hop).
+    /// ASCII case-insensitively. A proxy asks
+    /// [`hop_by_hop`](Self::hop_by_hop) instead.
     ///
     /// # Examples
     ///

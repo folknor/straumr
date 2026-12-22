@@ -1,0 +1,219 @@
+//! HTTP/1.1 targets: the field grammar and the first request against the
+//! independent reference parser of straumr-http-core's tests, and both
+//! connections against themselves under other splits of the same input.
+
+use common::{
+    Opts, drive_client_opts, drive_server_opts,
+    reference::{chunk_size, crate_first, reference},
+    split,
+};
+use straumr_fuzz_engine::Target;
+use straumr_http_core::{BodyLimit, ChunkStep, ChunkedDecoder, Limits, PeerError, Request};
+
+#[path = "../../../crates/straumr-http-core/tests/common/mod.rs"]
+mod common;
+
+/// What a target reads of its input: less than any default budget, which the
+/// reference does not model. The engine's own inputs are no longer; a file to
+/// replay can be.
+fn capped(data: &[u8]) -> &[u8] {
+    &data[..data.len().min(4096)]
+}
+
+/// One field section, everywhere one can be.
+fn field_section(data: &[u8]) {
+    common::sections::check(capped(data));
+}
+
+/// The first request: accepted or not, its fields, body and trailers.
+fn reference_diff(data: &[u8]) {
+    let data = capped(data);
+    assert_eq!(crate_first(data), reference(data));
+}
+
+/// A chunk-size line, whole and one byte at a time. The size is read back
+/// from the decoder, so every 64-bit size is checked without its data.
+fn chunk_line(data: &[u8]) {
+    let line = capped(data).split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let wire = [line, b"\r\n"].concat();
+    let limits = Limits::new().with_max_body(BodyLimit(u64::MAX));
+    let mut pieces = ChunkedDecoder::new(&limits);
+    for end in 0..wire.len() {
+        assert_eq!(
+            pieces.decode(&wire[..end], false),
+            Ok(ChunkStep::NeedMore { consumed: 0 }),
+            "{end} bytes"
+        );
+    }
+    let mut whole = ChunkedDecoder::new(&limits);
+    let answer = whole.decode(&wire, false);
+    assert_eq!(pieces.decode(&wire, false), answer, "bytewise");
+    for mut decoder in [whole, pieces] {
+        let step = answer;
+        let Some(size) = chunk_size(line) else {
+            assert!(matches!(
+                step,
+                Err(PeerError::InvalidChunkSize | PeerError::InvalidChunkExtension)
+            ));
+            continue;
+        };
+        let consumed = wire.len();
+        assert_eq!(step, Ok(ChunkStep::NeedMore { consumed }));
+        assert_eq!(decoder.remaining_chunk_data(), size);
+        if size == 0 {
+            assert_eq!(
+                decoder.decode(b"\r\n", false),
+                Ok(ChunkStep::Done { consumed: 2 })
+            );
+        }
+    }
+    if line.last() != Some(&b'\r') {
+        let wire = [line, b"\n"].concat();
+        assert_eq!(
+            ChunkedDecoder::new(&limits).decode(&wire, false),
+            Err(PeerError::BareLf)
+        );
+    }
+}
+
+/// How a split target runs its input, from the input's first bytes: small
+/// budgets or the defaults, what is reported, which request, where to cut.
+struct Setup<'a> {
+    limits: Limits,
+    opts: Opts,
+    request: u8,
+    cuts: Vec<usize>,
+    input: &'a [u8],
+}
+
+impl<'a> Setup<'a> {
+    fn new(data: &'a [u8]) -> Option<Self> {
+        let (setup, input) = capped(data).split_first_chunk::<14>()?;
+        let [
+            flags,
+            line,
+            head,
+            count,
+            field,
+            trailer,
+            trailers,
+            body,
+            _,
+            total,
+            cuts @ ..,
+        ] = setup.map(usize::from);
+        let limits = if flags & 1 == 0 {
+            Limits::new()
+        } else {
+            Limits::new()
+                .try_with_max_start_line(16 + line)
+                .and_then(|l| l.try_with_max_header_bytes(2 + head))
+                .and_then(|l| l.try_with_max_headers(count % 8))
+                .and_then(|l| l.try_with_max_field_line(4 + field))
+                .and_then(|l| l.try_with_max_trailer_bytes(2 + trailer))
+                .and_then(|l| l.try_with_max_trailer_fields(trailers % 8))
+                .and_then(|l| l.try_with_max_head_bytes(24 + total))
+                .expect("budgets in range")
+                .with_max_body(BodyLimit(body as u64))
+                .with_max_interim(u16::from(setup[8]) % 8)
+        };
+        Some(Self {
+            limits,
+            opts: Opts {
+                report_trailers: flags & 2 != 0,
+                report_informational: flags & 4 != 0,
+            },
+            request: setup[0] >> 3,
+            cuts: cuts.to_vec(),
+            input,
+        })
+    }
+
+    /// The input whole, cut, and one byte at a time must give one record.
+    fn check<T: PartialEq + std::fmt::Debug>(&self, run: impl Fn(&[&[u8]]) -> T) {
+        let whole = run(&[self.input]);
+        assert_eq!(run(&split(self.input, &self.cuts)), whole, "cut");
+        let bytes: Vec<&[u8]> = self.input.chunks(1).collect();
+        assert_eq!(run(&bytes), whole, "bytewise");
+    }
+}
+
+fn server_split(data: &[u8]) {
+    if let Some(s) = Setup::new(data) {
+        s.check(|pieces| drive_server_opts(pieces, s.limits, s.opts));
+    }
+}
+
+fn client_split(data: &[u8]) {
+    if let Some(s) = Setup::new(data) {
+        let request = match s.request % 4 {
+            0 => Request::get("/"),
+            1 => Request::head("/"),
+            2 => Request::put("/").content_length(4).expect_continue(),
+            _ => Request::new(straumr_http_core::Method::CONNECT, "a:443"),
+        }
+        .header("host", "a");
+        s.check(|pieces| drive_client_opts(&request, pieces, s.limits, s.opts));
+    }
+}
+
+const WORDS: &[&[u8]] = &[
+    b"GET / HTTP/1.1\r\nHost: a\r\n",
+    b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"CONNECT a:443 HTTP/1.1\r\n",
+    b"HTTP/1.1 200 OK\r\n",
+    b"HTTP/1.1 100 Continue\r\n\r\n",
+    b"HTTP/1.1 103 Early Hints\r\n",
+    b"HTTP/1.1 101 S\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n",
+    b"HTTP/1.0",
+    b"Content-Length: 3\r\n",
+    b"Transfer-Encoding: chunked\r\n",
+    b"Connection: close\r\n",
+    b"Connection: upgrade\r\nUpgrade: x\r\n",
+    b"Host: ",
+    b"X-A: b\r\n",
+    b"X:\r\n",
+    b"\r\n\r\n",
+    b"\r\n",
+    b"\r",
+    b"\n",
+    b"\t",
+    b" ",
+    b":",
+    b"\r\n ",
+    b"\xc3\xa9",
+    b"3\r\nabc\r\n",
+    b"0\r\n",
+    b"0\r\n\r\n",
+    b";a=\"b\\\"\"",
+    b"ffffffffffffffff",
+    b"0000000000000000",
+];
+
+pub const TARGETS: &[Target] = &[
+    (
+        "field_section",
+        field_section,
+        WORDS,
+        b"X-A: 1\r\nX-B: \t two words \r\nObs: \xc3\xa9\r\n\r\n",
+    ),
+    (
+        "reference_diff",
+        reference_diff,
+        WORDS,
+        b"POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4;x=\"y\"\r\nWiki\r\n0\r\nT: v\r\n\r\n",
+    ),
+    ("chunk_line", chunk_line, WORDS, b"1aF;name=\"va lue\";x"),
+    (
+        "http1_server",
+        server_split,
+        WORDS,
+        b"\x03\x40\x40\x05\x20\x20\x05\x20\x02\x60\x10\x20\x30\x40POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nT: v\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    ),
+    (
+        "http1_client",
+        client_split,
+        WORDS,
+        b"\x07\x40\x40\x05\x20\x20\x05\x20\x02\x60\x10\x20\x30\x40HTTP/1.1 103 E\r\nX: 1\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nT: v\r\n\r\n",
+    ),
+];

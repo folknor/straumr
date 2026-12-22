@@ -4,7 +4,10 @@
 //! its own package). The list of what to cover follows rama's
 //! `fuzz/fuzz_targets` (MIT OR Apache-2.0), mapped onto straumr's parsers;
 //! DER and X.509 have no rama target and are designed here. Every target must
-//! not panic on any input, and some check a property besides.
+//! not panic on any input, and some check a property besides. The HTTP/1.1
+//! ones are in [`http1`].
+
+mod http1;
 
 use std::time::Instant;
 
@@ -114,7 +117,10 @@ fn keys(data: &[u8]) {
         &straumr_tls::rsa::RsaPolicy::LEGACY,
     ));
     drop(AnyPublicKey::from_spki_der(data));
-    drop(AnyPrivateKey::from_pkcs8_der(data, Pkcs8ReadOptions::default()));
+    drop(AnyPrivateKey::from_pkcs8_der(
+        data,
+        Pkcs8ReadOptions::default(),
+    ));
     drop(SignatureAlgorithmIdentifier::from_der(data));
     drop(CertificationRequest::from_der(data.to_vec()));
 }
@@ -221,7 +227,8 @@ fn h2_server(data: &[u8]) {
         loop {
             match s.poll() {
                 Ok(Some(Event::Request { stream, .. })) => {
-                    let _outcome = s.send_headers(stream, straumr_http_core::status::OK, &[], false);
+                    let _outcome =
+                        s.send_headers(stream, straumr_http_core::status::OK, &[], false);
                     let _outcome = s.send_data(stream, b"hello", true);
                 }
                 Ok(Some(Event::Data { stream, data, .. })) => {
@@ -461,5 +468,6 @@ const TARGETS: &[Target] = &[
 ];
 
 fn main() -> std::io::Result<()> {
-    straumr_fuzz_engine::main_in(TARGETS, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+    let targets = [TARGETS, http1::TARGETS].concat();
+    straumr_fuzz_engine::main_in(&targets, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
 }

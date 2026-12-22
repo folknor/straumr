@@ -44,9 +44,9 @@ impl BodyToken {
     }
 }
 
-/// The most hex digits a chunk size may have before it is certain to
-/// overflow; leading zeros beyond this are refused too, which costs nothing
-/// legitimate and keeps the size check trivially exact.
+/// The most hex digits a chunk size may have, leading zeros included: as many
+/// as a `u64` holds, so no size within it overflows. Refusing longer runs of
+/// zeros costs nothing legitimate.
 const MAX_CHUNK_DIGITS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,9 +246,9 @@ impl Decoder {
                     // The common chunk line, `<hex digits>` CR LF, in one
                     // pass; anything else (an extension, more than 16
                     // digits, a line begun on earlier input) takes the
-                    // general path, which decides exactly as before.
+                    // general path.
                     let fast = if self.scan == 0 {
-                        fast_chunk_size(input).filter(|&(_, len)| len <= limits.max_chunk_line())
+                        bare_chunk_line(input).filter(|&(_, len)| len <= limits.max_chunk_line())
                     } else {
                         None
                     };
@@ -275,7 +275,7 @@ impl Decoder {
                         if self.ext_bytes > limits.max_chunk_extension_bytes() {
                             return Err(PeerError::ChunkExtensionsTooLarge);
                         }
-                        *consume += self.scan;
+                        *consume += end + 2;
                         size
                     };
                     self.scan = 0;
@@ -336,44 +336,42 @@ impl Decoder {
     }
 }
 
+/// Reads the `chunk-size` at the start of `input`: 1 to 16 hex digits,
+/// leading zeros included, so the size cannot overflow. Returns it and the
+/// number of digits. This is the only code that reads a chunk size.
+#[inline(always)]
+fn chunk_size(input: &[u8]) -> Option<(u64, usize)> {
+    let mut size = 0u64;
+    let mut digits = 0;
+    while let Some(d) = input.get(digits).and_then(|&b| hex_value(b)) {
+        if digits == MAX_CHUNK_DIGITS {
+            return None;
+        }
+        size = (size << 4) | u64::from(d);
+        digits += 1;
+    }
+    (digits > 0).then_some((size, digits))
+}
+
+/// A chunk line of a size and CR LF, nothing else: returns the size and the
+/// line's length with its CR LF. `None` for any other line, and for one not
+/// yet complete, so [`parse_chunk_line`] decides it.
+#[inline(always)]
+fn bare_chunk_line(input: &[u8]) -> Option<(u64, usize)> {
+    let (size, digits) = chunk_size(input)?;
+    input[digits..]
+        .starts_with(b"\r\n")
+        .then_some((size, digits + 2))
+}
+
 /// Parses `chunk-size [ chunk-ext ]` (the line without its CRLF), returning
 /// the size and the length of the extension part.
 ///
 /// `chunk-ext = *( BWS ";" BWS ext-name [ BWS "=" BWS ext-val ] )`, where
 /// `ext-val` is a token or a quoted string. Extensions are validated and
 /// discarded: their meaning is defined per extension and none is in use.
-/// A chunk line of hex digits and CR LF, nothing else: returns the size and
-/// the line's length with its CR LF. `None` for any other line, and for one
-/// not yet complete, so the general path decides it. At most 16 digits, so
-/// the size cannot overflow; the general path refuses longer sizes.
-#[inline(always)]
-fn fast_chunk_size(input: &[u8]) -> Option<(u64, usize)> {
-    let mut size = 0u64;
-    for (i, &b) in input.iter().enumerate().take(MAX_CHUNK_DIGITS + 1) {
-        match hex_value(b) {
-            Some(d) => size = (size << 4) | u64::from(d),
-            None if i > 0 && b == b'\r' && input.get(i + 1) == Some(&b'\n') => {
-                return Some((size, i + 2));
-            }
-            None => return None,
-        }
-    }
-    None
-}
-
 pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), PeerError> {
-    let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-    if digits == 0 || digits > MAX_CHUNK_DIGITS {
-        return Err(PeerError::InvalidChunkSize);
-    }
-    let mut size: u64 = 0;
-    for &b in &line[..digits] {
-        let d = hex_value(b).ok_or(PeerError::InvalidChunkSize)?;
-        size = size
-            .checked_mul(16)
-            .and_then(|s| s.checked_add(u64::from(d)))
-            .ok_or(PeerError::InvalidChunkSize)?;
-    }
+    let (size, digits) = chunk_size(line).ok_or(PeerError::InvalidChunkSize)?;
     let mut rest = &line[digits..];
     if rest.first().is_some_and(|&b| b != b';' && !is_ows(b)) {
         return Err(PeerError::InvalidChunkSize);
@@ -506,55 +504,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_fast_chunk_size_agrees_with_the_general_path() {
-        const BYTES: &[u8] = b"0123456789abcdefABCDEFg; =\t\r\n\"x";
-        let mut state = 0x853c_49e6_748f_ea9bu64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut fast = 0;
-        for i in 0..200_000usize {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "remainders of small lengths"
-            )]
-            let mut line: Vec<u8> = (0..(i % 20))
-                .map(|_| {
-                    if next() % 6 == 0 {
-                        BYTES[(next() % BYTES.len() as u64) as usize]
-                    } else {
-                        BYTES[(next() % 22) as usize]
-                    }
-                })
-                .collect();
-            if i % 3 != 0 {
-                line.extend_from_slice(b"\r\n");
-            }
-            let Some((size, len)) = fast_chunk_size(&line) else {
-                continue;
-            };
-            fast += 1;
-            let mut scan = 0;
-            let end = find_line(&line, 0, &mut scan, 8192, PeerError::ChunkLineTooLong)
-                .expect("an accepted line ends")
-                .expect("an accepted line is complete");
-            assert_eq!(scan, len, "{line:?}");
-            assert_eq!(parse_chunk_line(&line[..end]), Ok((size, 0)), "{line:?}");
+    fn test_chunk_size_digits() {
+        for (line, size) in [
+            (&b"0"[..], Some((0, 1))),
+            (b"1aF;x", Some((0x1af, 3))),
+            (b"ffffffffffffffff\r\n", Some((u64::MAX, 16))),
+            (b"0000000000000005", Some((5, 16))),
+            (b"00000000000000005", None),
+            (b"1ffffffffffffffff\r\n", None),
+            (b"", None),
+            (b"\r\n", None),
+            (b" 5", None),
+            (b"x", None),
+        ] {
+            assert_eq!(chunk_size(line), size, "{line:?}");
         }
-        assert!(fast > 10_000, "the fast path accepted only {fast} lines");
-        // Sixteen digits are the most; seventeen go to the general path,
-        // which refuses them.
+        assert_eq!(bare_chunk_line(b"5\r\nhello"), Some((5, 3)));
+        for line in [&b"5;x\r\n"[..], b"5 \r\n", b"5\r", b"5\n", b"5", b"\r\n"] {
+            assert_eq!(bare_chunk_line(line), None, "{line:?}");
+        }
+        assert_eq!(parse_chunk_line(b"5"), Ok((5, 0)));
+        assert_eq!(parse_chunk_line(b"5;x"), Ok((5, 2)));
+        assert_eq!(parse_chunk_line(b"5x"), Err(PeerError::InvalidChunkSize));
         assert_eq!(
-            fast_chunk_size(b"ffffffffffffffff\r\n"),
-            Some((u64::MAX, 18))
+            parse_chunk_line(b"5 "),
+            Err(PeerError::InvalidChunkExtension)
         );
-        assert_eq!(fast_chunk_size(b"1ffffffffffffffff\r\n"), None);
-        assert_eq!(fast_chunk_size(b"\r\n"), None);
-        assert_eq!(fast_chunk_size(b"5;x\r\n"), None);
-        assert_eq!(fast_chunk_size(b"5\r"), None);
     }
 
     fn decode_all(

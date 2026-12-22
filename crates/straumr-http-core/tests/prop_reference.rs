@@ -3,7 +3,7 @@
 //! Differential test against a reference parser.
 //!
 //! The reference (`tests/common/reference.rs`, shared with the fuzz
-//! targets) is written straight from the RFC 9112 / RFC 9110
+//! targets in `devtools/fuzz`) is written straight from the RFC 9112 / RFC 9110
 //! ABNF, independently of the crate's code: it takes a complete message,
 //! splits it into lines, and checks each rule in the most obvious way, with
 //! no incremental state, no buffer management, and its own character
@@ -75,7 +75,7 @@ fn test_seeds_are_valid_for_both() {
     for seed in SEEDS {
         let r = reference(seed);
         assert!(
-            r.is_some(),
+            r.as_ref().is_some_and(|r| r.body.is_some()),
             "reference refuses {:?}",
             String::from_utf8_lossy(seed)
         );
@@ -98,6 +98,53 @@ proptest! {
             "input {:?}",
             String::from_utf8_lossy(&input)
         );
+    }
+
+    /// Every parser of a field section reads one the way the reference does.
+    #[test]
+    fn prop_field_sections_agree_everywhere(
+        lines in proptest::collection::vec(proptest::sample::select(FIELD_LINES), 0..5),
+        end in proptest::sample::select(SECTION_ENDS),
+        ops in proptest::collection::vec(op(), 0..4),
+    ) {
+        common::sections::check(&mutate(&[&lines.concat(), end].concat(), &ops));
+    }
+}
+
+const SECTION_ENDS: &[&[u8]] = &[b"\r\n", b"", b"\r\nX", b"\r\n\r\n"];
+
+const FIELD_LINES: &[&[u8]] = &[
+    b"X-A: 1\r\n",
+    b"X-B: \t two  words \t\r\n",
+    b"Empty:\r\n",
+    b"Blank: \t \r\n",
+    b"Obs: caf\xc3\xa9\tau lait\r\n",
+    b"Content-Length: 3\r\n",
+    b"Transfer-Encoding: chunked\r\n",
+    b"Host: b\r\n",
+    b"Connection: close, x-a\r\n",
+];
+
+/// Lines that break a rule, each in every place a field line can be.
+#[test]
+fn test_refused_field_lines_agree_everywhere() {
+    for line in [
+        &b" X: a"[..],
+        b"X : a",
+        b"X",
+        b": a",
+        b"X@: a\rb",
+        b"X\ry: a",
+        b"X: a\rb",
+        b"X: \x00\ry",
+        b"X: a\r",
+        b"X: a\x7f",
+    ] {
+        for before in [&b""[..], b"A: 1\r\n"] {
+            for after in [&b"\r\n\r\n"[..], b"\n", b"\r", b""] {
+                common::sections::check(&[before, line, after].concat());
+            }
+        }
     }
 }
 
@@ -220,7 +267,7 @@ fn test_every_single_byte_mutation_agrees() {
                     "input {:?}",
                     String::from_utf8_lossy(&input)
                 );
-                if expected.is_some() {
+                if expected.is_some_and(|r| r.body.is_some()) {
                     accepted += 1;
                 } else {
                     refused += 1;
@@ -251,7 +298,9 @@ fn test_huge_chunk_sizes_agree() {
             "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n{size}\r\n\r\n"
         );
         let input = input.as_bytes();
-        assert_eq!(reference(input), None, "{size}");
+        // The head is accepted; the body is not.
+        let request = reference(input).expect("a valid head");
+        assert_eq!(request.body, None, "{size}");
         assert_eq!(reference(input), crate_first(input), "{size}");
     }
 }

@@ -1,22 +1,35 @@
 //! An independent reference parser for one request, written straight from
 //! the RFC 9112 / RFC 9110 ABNF with no incremental state and its own
-//! character classes. The differential property test
-//! (`tests/prop_reference.rs`) and the `reference_diff` and `chunk_line`
-//! fuzz targets all use this one file, so they test one contract; it must
-//! follow the crate when the crate's rules change.
+//! character classes. The differential property tests
+//! (`tests/prop_reference.rs`) and the `field_section`, `reference_diff` and
+//! `chunk_line` fuzz targets (`devtools/fuzz`) all use this one file, so they
+//! test one contract; it must follow the crate when the crate's rules change.
 
-use straumr_http_core::{Limits, Version};
+use std::ops::Range;
 
-use super::{Ev, drive_server};
+use straumr_http_core::{Limits, PeerError, Version};
 
-/// A request as the reference reads it.
+use super::{Ev, Opts, drive_server_opts};
+
+/// A field's name and value.
+pub type NameValue = (Vec<u8>, Vec<u8>);
+
+/// A request as the reference reads it, once its head is accepted.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RefRequest {
     pub method: Vec<u8>,
     pub target: Vec<u8>,
     pub http11: bool,
-    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
-    pub body: Vec<u8>,
+    pub fields: Vec<NameValue>,
+    /// `None` when the body is refused or incomplete.
+    pub body: Option<RefBody>,
+}
+
+/// A complete body, with the trailer fields a recipient may see.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefBody {
+    pub data: Vec<u8>,
+    pub trailers: Vec<NameValue>,
 }
 
 /// The body budget both sides use (the default `Limits::max_body`).
@@ -220,14 +233,98 @@ fn line<'a>(input: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     Some(content)
 }
 
-fn field(l: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let colon = l.iter().position(|&b| b == b':')?;
-    let name = &l[..colon];
-    let value = trim(&l[colon + 1..]);
-    let value_ok = value
+/// Where a field's name and value are in the section.
+pub type FieldRanges = (Range<usize>, Range<usize>);
+
+/// What a field section is: field lines, then an empty line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Section {
+    /// The fields, and the section's length with its empty line.
+    Complete {
+        fields: Vec<FieldRanges>,
+        len: usize,
+    },
+    /// The line at `line` breaks a rule; `error` is the first it breaks.
+    Refused { error: PeerError, line: usize },
+    /// The input ends in the line at `line`.
+    Incomplete { line: usize },
+}
+
+/// Reads the field section at the start of `input` (no budgets).
+pub fn field_section(input: &[u8]) -> Section {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    loop {
+        let Some(lf) = input[start..].iter().position(|&b| b == b'\n') else {
+            return Section::Incomplete { line: start };
+        };
+        let refused = |error| Section::Refused { error, line: start };
+        let Some(l) = input[start..start + lf].strip_suffix(b"\r") else {
+            return refused(PeerError::BareLf);
+        };
+        if l.is_empty() {
+            return Section::Complete {
+                fields,
+                len: start + 2,
+            };
+        }
+        match field(l) {
+            Err(error) => return refused(error),
+            Ok((name, value)) => fields.push((
+                start + name.start..start + name.end,
+                start + value.start..start + value.end,
+            )),
+        }
+        start += lf + 1;
+    }
+}
+
+/// One field line without its CRLF.
+fn field(l: &[u8]) -> Result<FieldRanges, PeerError> {
+    if matches!(l, [b' ' | b'\t', ..]) {
+        return Err(PeerError::ObsFold);
+    }
+    let colon = l.iter().position(|&b| b == b':');
+    let name = &l[..colon.unwrap_or(l.len())];
+    if colon.is_some() && matches!(name, [.., b' ' | b'\t']) {
+        return Err(PeerError::WhitespaceBeforeColon);
+    }
+    let (Some(colon), true) = (colon, is_token(name)) else {
+        return Err(if name.contains(&b'\r') {
+            PeerError::BareCr
+        } else {
+            PeerError::InvalidHeaderName
+        });
+    };
+    let rest = &l[colon + 1..];
+    let value = trim(rest);
+    let bad = value
         .iter()
-        .all(|&b| b == b' ' || b == b'\t' || is_vchar_or_obs(b));
-    (is_token(name) && value_ok).then(|| (name.to_vec(), value.to_vec()))
+        .find(|&&b| !(b == b' ' || b == b'\t' || is_vchar_or_obs(b)));
+    match bad {
+        Some(b'\r') => Err(PeerError::BareCr),
+        Some(_) => Err(PeerError::InvalidHeaderValue),
+        None => {
+            let start = colon + 1 + ws_len(rest);
+            Ok((0..colon, start..start + value.len()))
+        }
+    }
+}
+
+/// The fields of a section, copied out.
+pub fn name_values(input: &[u8], fields: &[FieldRanges]) -> Vec<NameValue> {
+    fields
+        .iter()
+        .map(|(n, v)| (input[n.clone()].to_vec(), input[v.clone()].to_vec()))
+        .collect()
+}
+
+/// Whether a connection hides a trailer with this name (RFC 9110 section
+/// 6.5.1: framing and routing).
+pub fn is_dropped_trailer(name: &[u8]) -> bool {
+    [&b"content-length"[..], b"transfer-encoding", b"host"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
 }
 
 fn ws_len(s: &[u8]) -> usize {
@@ -299,8 +396,49 @@ pub fn chunk_size(l: &[u8]) -> Option<u64> {
     Some(size)
 }
 
-/// The reference reading of the first request in `input`, or `None` if it
-/// is refused or incomplete.
+/// How a request's body is delimited.
+pub enum Framing {
+    Chunked,
+    Length(u64),
+}
+
+/// The framing a request's fields declare, or `None` if they are refused.
+pub fn framing(fields: &[NameValue]) -> Option<Framing> {
+    let named = |n: &[u8]| -> Vec<&[u8]> {
+        fields
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.as_slice())
+            .collect()
+    };
+    let lengths = named(b"content-length");
+    let codings = named(b"transfer-encoding");
+    match (codings.as_slice(), lengths.as_slice()) {
+        ([], []) => Some(Framing::Length(0)),
+        ([], [one]) if !one.is_empty() && one.iter().all(u8::is_ascii_digit) => {
+            let n = std::str::from_utf8(one).ok()?.parse().ok()?;
+            Some(Framing::Length(n))
+        }
+        // Stricter than the RFC's list rule: one field, no empty elements.
+        ([one], []) if one.eq_ignore_ascii_case(b"chunked") => Some(Framing::Chunked),
+        _ => None,
+    }
+}
+
+/// The field section at `*pos`, within the count budget; moves past it.
+fn counted_section(input: &[u8], pos: &mut usize) -> Option<Vec<NameValue>> {
+    match field_section(&input[*pos..]) {
+        Section::Complete { fields, len } if fields.len() <= MAX_FIELDS => {
+            let fields = name_values(&input[*pos..], &fields);
+            *pos += len;
+            Some(fields)
+        }
+        _ => None,
+    }
+}
+
+/// The reference reading of the first request in `input`, or `None` if its
+/// head is refused or incomplete.
 pub fn reference(input: &[u8]) -> Option<RefRequest> {
     let mut pos = 0;
     while input[pos..].starts_with(b"\r\n") {
@@ -319,18 +457,7 @@ pub fn reference(input: &[u8]) -> Option<RefRequest> {
         [b'H', b'T', b'T', b'P', b'/', b'1', b'.', d] if d.is_ascii_digit() => true,
         _ => return None,
     };
-
-    let mut fields = Vec::new();
-    loop {
-        let l = line(input, &mut pos)?;
-        if l.is_empty() {
-            break;
-        }
-        if fields.len() == MAX_FIELDS {
-            return None;
-        }
-        fields.push(field(l)?);
-    }
+    let fields = counted_section(input, &mut pos)?;
 
     let named = |n: &str| -> Vec<&Vec<u8>> {
         fields
@@ -349,59 +476,18 @@ pub fn reference(input: &[u8]) -> Option<RefRequest> {
             return None;
         }
     }
-    let lengths = named("content-length");
-    let codings = named("transfer-encoding");
-    let body = if !codings.is_empty() {
-        // Stricter than the RFC's list rule: one field, no empty elements.
-        let only_chunked = codings.len() == 1 && codings[0].eq_ignore_ascii_case(b"chunked");
-        if !http11 || !lengths.is_empty() || !only_chunked {
-            return None;
-        }
-        let mut body = Vec::new();
-        loop {
-            let size = usize::try_from(chunk_size(line(input, &mut pos)?)?).ok()?;
-            if size == 0 {
-                break;
-            }
-            if size > MAX_BODY - body.len() {
-                return None;
-            }
-            let data = input.get(pos..pos + size)?;
-            body.extend_from_slice(data);
-            pos += size;
-            if input.get(pos..pos + 2)? != b"\r\n" {
-                return None;
-            }
-            pos += 2;
-        }
-        let mut trailers = 0;
-        loop {
-            let l = line(input, &mut pos)?;
-            if l.is_empty() {
-                break;
-            }
-            if trailers == MAX_FIELDS {
-                return None;
-            }
-            field(l)?;
-            trailers += 1;
-        }
-        body
-    } else {
-        match lengths.as_slice() {
-            [] => Vec::new(),
-            [one] => {
-                if one.is_empty() || !one.iter().all(u8::is_ascii_digit) {
-                    return None;
-                }
-                let n: usize = std::str::from_utf8(one).ok()?.parse().ok()?;
-                if n > MAX_BODY {
-                    return None;
-                }
-                input.get(pos..pos + n)?.to_vec()
-            }
-            _ => return None,
-        }
+    let body = match framing(&fields)? {
+        Framing::Chunked if http11 => chunked_body(&input[pos..]),
+        Framing::Chunked => return None,
+        // The head already declares too much.
+        Framing::Length(n) if n > MAX_BODY as u64 => return None,
+        Framing::Length(n) => usize::try_from(n)
+            .ok()
+            .and_then(|n| input.get(pos..pos + n))
+            .map(|data| RefBody {
+                data: data.to_vec(),
+                trailers: Vec::new(),
+            }),
     };
     Some(RefRequest {
         method: method.to_vec(),
@@ -412,39 +498,70 @@ pub fn reference(input: &[u8]) -> Option<RefRequest> {
     })
 }
 
+/// A chunked body with its trailer section, or `None` if it is refused or
+/// incomplete.
+fn chunked_body(input: &[u8]) -> Option<RefBody> {
+    let mut pos = 0;
+    let mut data = Vec::new();
+    loop {
+        let size = usize::try_from(chunk_size(line(input, &mut pos)?)?).ok()?;
+        if size == 0 {
+            break;
+        }
+        if size > MAX_BODY - data.len() {
+            return None;
+        }
+        data.extend_from_slice(input.get(pos..pos + size)?);
+        pos += size;
+        if input.get(pos..pos + 2)? != b"\r\n" {
+            return None;
+        }
+        pos += 2;
+    }
+    let mut trailers = counted_section(input, &mut pos)?;
+    trailers.retain(|(name, _)| !is_dropped_trailer(name));
+    Some(RefBody { data, trailers })
+}
+
+fn bytes_of(headers: Vec<(String, Vec<u8>)>) -> Vec<NameValue> {
+    headers
+        .into_iter()
+        .map(|(n, v)| (n.into_bytes(), v))
+        .collect()
+}
+
 /// The crate's reading of the first request, fed whole with the default
-/// limits: `None` if it was refused or incomplete.
+/// limits: `None` if its head was refused or incomplete.
 pub fn crate_first(input: &[u8]) -> Option<RefRequest> {
-    let events = drive_server(&[input], Limits::new());
-    let mut iter = events.into_iter();
+    let opts = Opts {
+        report_trailers: true,
+        report_informational: false,
+    };
+    let mut events = drive_server_opts(&[input], Limits::new(), opts).into_iter();
     let Some(Ev::Head {
         method,
         target,
         version,
         headers,
         ..
-    }) = iter.next()
+    }) = events.next()
     else {
         return None;
     };
-    let mut body = Vec::new();
-    for e in iter {
-        match e {
-            Ev::Body(b) => body.extend_from_slice(&b),
-            Ev::End => {
-                return Some(RefRequest {
-                    method: method.into_bytes(),
-                    target: target.into_bytes(),
-                    http11: version == Version::Http11,
-                    fields: headers
-                        .into_iter()
-                        .map(|(n, v)| (n.into_bytes(), v))
-                        .collect(),
-                    body,
-                });
-            }
-            _ => return None,
+    let (mut data, mut trailers) = (Vec::new(), Vec::new());
+    let body = loop {
+        match events.next() {
+            Some(Ev::Body(b)) => data.extend_from_slice(&b),
+            Some(Ev::Trailers(t)) => trailers = bytes_of(t),
+            Some(Ev::End) => break Some(RefBody { data, trailers }),
+            _ => break None,
         }
-    }
-    None
+    };
+    Some(RefRequest {
+        method: method.into_bytes(),
+        target: target.into_bytes(),
+        http11: version == Version::Http11,
+        fields: bytes_of(headers),
+        body,
+    })
 }

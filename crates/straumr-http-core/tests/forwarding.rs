@@ -10,7 +10,7 @@ mod common;
 use common::{Ev, drive_server};
 use straumr_http_core::{
     BodyFraming, ClientConn, ClientEvent, ClientLeniency, Limits, PeerError, Request, Response,
-    ServerConn, ServerEvent, UsageError, is_hop_by_hop,
+    ServerConn, ServerEvent, UsageError,
 };
 
 /// A response's head fields, or the error, as a client with `lenient`
@@ -312,18 +312,19 @@ fn test_forward_from_refuses_upgrades_and_reports_builder_errors() {
     );
 }
 
-/// `is_hop_by_hop` reads the options across every `Connection` line.
+/// `hop_by_hop` reads the options across every `Connection` line.
 #[test]
-fn test_is_hop_by_hop_uses_every_connection_line() {
+fn test_hop_by_hop_uses_every_connection_line() {
     let mut conn = ServerConn::new();
     let _feed_result =
         conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: a\r\nconnection: B, \"c\"\r\n\r\n");
     let ServerEvent::Request(head) = conn.poll().unwrap() else {
         panic!()
     };
-    assert!(is_hop_by_hop("A", head.connection_options()));
-    assert!(is_hop_by_hop("b", head.connection_options()));
-    assert!(!is_hop_by_hop("d", head.connection_options()));
+    let hop = head.hop_by_hop();
+    assert!(hop.contains("A"));
+    assert!(hop.contains("b"));
+    assert!(!hop.contains("d"));
     assert_eq!(head.connection_options().count(), 3);
 }
 
@@ -371,22 +372,27 @@ fn test_forward_from_drops_proxy_authorization() {
     );
 }
 
-/// `end_to_end_headers` keeps what `is_hop_by_hop` says is end-to-end, in
-/// order, on requests and responses.
+/// `end_to_end_headers` drops the fixed set and what every `Connection` line
+/// lists, and keeps the rest in order, on requests and responses.
 #[test]
-fn test_end_to_end_headers_agree_with_is_hop_by_hop() {
-    let input = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: X-A, x-b\r\nX-A: 1\r\nTE: trailers\r\nX-B: 2\r\nX-C: 3\r\nConnection: Zed\r\nZed: 4\r\n\r\n";
+fn test_end_to_end_headers_of_requests_and_responses() {
+    let fields = "Connection: X-A, x-b\r\nX-A: 1\r\nTE: trailers\r\nX-B: 2\r\nX-C: 3\r\nConnection: Zed\r\nZed: 4\r\nX-D: 5\r\n\r\n";
     let mut conn = ServerConn::new();
-    let _feed_result = conn.feed(input);
+    let _feed_result = conn.feed(format!("GET / HTTP/1.1\r\nHost: a\r\n{fields}").as_bytes());
     let Ok(ServerEvent::Request(req)) = conn.poll() else {
         panic!("request")
     };
     let kept: Vec<&str> = req.end_to_end_headers().map(|(n, _)| n).collect();
-    let expected: Vec<&str> = req
-        .headers()
-        .filter(|(n, _)| !is_hop_by_hop(n, req.connection_options()))
-        .map(|(n, _)| n)
-        .collect();
-    assert_eq!(kept, expected);
-    assert_eq!(kept, ["Host", "X-C"]);
+    assert_eq!(kept, ["Host", "X-C", "X-D"]);
+
+    let mut conn = ClientConn::new();
+    let request = Request::get("/").header("host", "a");
+    conn.send_request(&request, &mut Vec::new()).unwrap();
+    let _feed_result = conn.feed(format!("HTTP/1.1 204 N\r\n{fields}").as_bytes());
+    let Ok(ClientEvent::Response(response)) = conn.poll() else {
+        panic!("response")
+    };
+    let kept: Vec<&str> = response.end_to_end_headers().map(|(n, _)| n).collect();
+    assert_eq!(kept, ["X-C", "X-D"]);
+    assert!(response.hop_by_hop().contains("zed"));
 }

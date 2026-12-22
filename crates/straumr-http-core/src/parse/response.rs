@@ -6,7 +6,7 @@ use super::{
 use crate::{
     BodyFraming, FieldSpan, HeaderValues, Headers, Limits, ListElements, Method, PeerError,
     Persistence, Span, Version,
-    forward::{ForwardPolicy, end_to_end},
+    forward::{HopByHop, end_to_end},
     headers::{find_header, header_values},
     raw::{Parsed, RawHead, head_len},
 };
@@ -307,10 +307,17 @@ impl<'a> ResponseHead<'a> {
     }
 }
 impl<'a> ResponseHead<'a> {
+    /// The names that are hop-by-hop for this response, those its
+    /// `Connection` fields list included.
+    #[must_use]
+    pub fn hop_by_hop(&self) -> HopByHop<'a> {
+        HopByHop::new(self.header_list("connection"))
+    }
+
     /// The fields a proxy forwards: every field except the hop-by-hop ones
-    /// (as [`crate::RequestHead::end_to_end_headers`]), in order, linear in the
-    /// head. `content-length` is kept; the next hop's framing is the
-    /// proxy's to write.
+    /// (as [`crate::RequestHead::end_to_end_headers`]), in order.
+    /// `content-length` is kept unless `Connection` lists it; the next hop's
+    /// framing is the proxy's to write.
     ///
     /// # Examples
     ///
@@ -326,10 +333,7 @@ impl<'a> ResponseHead<'a> {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
-        end_to_end(
-            self.headers(),
-            ForwardPolicy::new(self.header_list("connection")),
-        )
+        end_to_end(self.headers(), self.hop_by_hop())
     }
 }
 /// A response head from [`parse_response_head`].

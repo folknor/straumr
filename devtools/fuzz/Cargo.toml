@@ -15,7 +15,7 @@ license.workspace = true
 [dependencies]
 straumr-fuzz-engine.workspace = true
 straumr-tls.workspace = true
-straumr-http-core.workspace = true
+straumr-http-core = { workspace = true, features = ["client"] }
 straumr-proxy.workspace = true
 
 [lints]

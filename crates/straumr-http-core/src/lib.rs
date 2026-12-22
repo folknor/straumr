@@ -72,7 +72,7 @@ pub use date::{DateCache, HttpDate, RetryAfter};
 pub use error::{InvalidState, PeerError, UsageError};
 pub use grammar::{Authority, OriginForm};
 mod scheme;
-pub use forward::is_hop_by_hop;
+pub use forward::HopByHop;
 pub use headers::{HeaderValues, Headers, ListElements};
 pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits};
 pub use method::{Method, MethodSet};

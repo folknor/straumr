@@ -114,28 +114,42 @@ pub(crate) fn printable_run(s: &[u8]) -> usize {
         .unwrap_or(rest.len())
 }
 
-/// Validates a field value (already trimmed of OWS), with parse-net's SWAR
-/// check.
-///
-/// A CR is reported as [`PeerError::BareCr`] because that is the smuggling
-/// vector it represents; every other control byte (parse-net's `LineFeed`,
-/// `Nul`, and `Control` kinds) is [`PeerError::InvalidHeaderValue`].
+/// The length of the run of field text (`field-vchar / SP / HTAB /
+/// obs-text`, RFC 9110 section 5.5) at the start of `s`: where the first
+/// byte no field value may hold sits, or `s.len()`. Printable ASCII goes
+/// eight bytes at a time; tabs and obs-text take the byte loop.
+#[inline]
+pub(crate) fn field_text_run(s: &[u8]) -> usize {
+    let printable = printable_run(s);
+    printable
+        + s[printable..]
+            .iter()
+            .take_while(|&&b| class::is_field_text(b))
+            .count()
+}
+
+/// Validates a field value (already trimmed of OWS).
 #[inline]
 pub(crate) fn check_field_value(value: &[u8]) -> Result<(), PeerError> {
-    match value[printable_run(value)..]
-        .iter()
-        .copied()
-        .find(|&b| !class::is_field_text(b))
-    {
+    match value.get(field_text_run(value)) {
         None => Ok(()),
-        Some(13) => {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpHeadRejected);
-            Err(PeerError::BareCr)
-        }
-        Some(_) => {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpHeadRejected);
-            Err(PeerError::InvalidHeaderValue)
-        }
+        Some(&b) => Err(field_value_error(b)),
+    }
+}
+
+/// Why a field value with `first`, its first byte that is not field text,
+/// is refused.
+///
+/// A CR is reported as [`PeerError::BareCr`] because that is the smuggling
+/// vector it represents; every other control byte is
+/// [`PeerError::InvalidHeaderValue`].
+#[cold]
+pub(crate) fn field_value_error(first: u8) -> PeerError {
+    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpHeadRejected);
+    if first == b'\r' {
+        PeerError::BareCr
+    } else {
+        PeerError::InvalidHeaderValue
     }
 }
 

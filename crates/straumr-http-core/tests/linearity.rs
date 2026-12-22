@@ -111,11 +111,12 @@ fn test_byte_at_a_time_parses_what_whole_input_parses() {
 }
 
 /// `forward_from` on a head whose fields and `Connection` options a client
-/// controls is linear: eight times the fields and options cost about eight
-/// times the time. Before 0.10 each field re-read every option and every
+/// controls: eight times the fields and options cost little more than eight
+/// times the time (the options are sorted, and each field is one binary
+/// search among them). Before 0.10 each field re-read every option and every
 /// field, so the same growth cost 64 times.
 #[test]
-fn test_forward_from_is_linear_in_fields_and_connection_options() {
+fn test_forward_from_does_not_multiply_fields_by_connection_options() {
     use straumr_http_core::Request;
 
     let limits = Limits::new()
@@ -162,7 +163,7 @@ fn test_forward_from_is_linear_in_fields_and_connection_options() {
             l = l.min(time(&large));
         }
         eprintln!("forward_from, {what}: {s:?} small, {l:?} 8x");
-        // Linear is 8x, the old cost 64x.
+        // The sort and the searches add a little to 8x; the old cost was 64x.
         assert!(l < s * 32, "{what}: {s:?} small, {l:?} at 8x");
     }
 }

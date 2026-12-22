@@ -12,7 +12,6 @@ use super::{OutBody, body_debug};
 use crate::{
     BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
     fields::{check_request_field, check_upgrade_protocol},
-    forward::ForwardPolicy,
     headers::FieldBlock,
     parse::interpret::check_target,
     redact::Target,
@@ -162,7 +161,7 @@ impl Request {
     /// ones (RFC 9110 section 7.6.1: `connection`, `keep-alive`,
     /// `proxy-connection`, `te`, `transfer-encoding`, `upgrade`, `trailer`,
     /// and any name the head's `Connection` lists; see
-    /// [`is_hop_by_hop`](crate::is_hop_by_hop)) in their original order,
+    /// [`HopByHop`](crate::HopByHop)) in their original order,
     /// except `content-length`, which the connection derives again from
     /// the body mode of the head's framing: a chunked body stays
     /// chunked, a length stays that length (stream it with
@@ -188,10 +187,9 @@ impl Request {
     /// section 7.6.1 requires, including end-to-end names such as
     /// `authorization` or `x-forwarded-for`: a client can strip fields a
     /// proxy relies on this way. Check
-    /// [`connection_options`](crate::RequestHead::connection_options)
-    /// first if the next hop must see one of them. The options are read
-    /// once ([`RequestHead::end_to_end_headers`](crate::RequestHead::end_to_end_headers)),
-    /// so the copy is linear in the head.
+    /// [`hop_by_hop`](crate::RequestHead::hop_by_hop) first if the next hop
+    /// must see one of them. The options are read once, as for
+    /// [`RequestHead::end_to_end_headers`](crate::RequestHead::end_to_end_headers).
     ///
     /// # Errors
     ///
@@ -236,9 +234,9 @@ impl Request {
         if let Some(host) = head.host() {
             request = request.header("host", host);
         }
-        let policy = ForwardPolicy::new(head.connection_options());
+        let hop = head.hop_by_hop();
         for (name, value) in head.headers() {
-            if policy.forward_request_field(name) {
+            if hop.forward_request_field(name) {
                 request = request.header(name, value);
             }
         }

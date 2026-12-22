@@ -2,47 +2,16 @@
 //! section 7.6.1). [`Request::forward_from`](crate::Request::forward_from)
 //! uses the same rule.
 //!
-//! A head's `Connection` options are read once into a sorted list, so
-//! filtering a whole head is linear in its size (plus a sort of the
-//! options): checking each field against a fresh `connection_options()`
-//! would cost fields times options, which a client controls.
+//! A head's `Connection` options are read once into a sorted list, and each
+//! field is then looked up in it. Reading the options again for every field
+//! would cost fields times options, both of which a client controls.
 
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::cmp::Ordering;
 
 use crate::{Headers, ListElements, RequestHead};
 
 use crate::fields::is_standard_hop_by_hop;
-
-/// Whether a field named `name` is hop-by-hop: one of `connection`,
-/// `keep-alive`, `proxy-connection`, `te`, `transfer-encoding`, `upgrade`,
-/// `trailer`, or any name the message's `Connection` field lists (RFC 9110
-/// section 7.6.1). A proxy removes these before forwarding a message.
-/// Names compare ASCII case-insensitively. For a request, pass
-/// [`RequestHead::connection_options`](crate::RequestHead::connection_options)
-/// as `connection_options`.
-///
-/// This answers for one name, reading every option. To filter a whole
-/// head, use [`RequestHead::end_to_end_headers`], which reads the options once.
-/// calling this for every field costs fields times options.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::{ServerConn, ServerEvent, is_hop_by_hop};
-///
-/// let mut conn = ServerConn::new();
-/// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: X-Trace\r\nX-Trace: 1\r\nAccept: */*\r\n\r\n");
-/// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-/// assert!(is_hop_by_hop("Keep-Alive", req.connection_options()));
-/// assert!(is_hop_by_hop("x-trace", req.connection_options()));
-/// assert!(!is_hop_by_hop("accept", req.connection_options()));
-/// ```
-#[must_use]
-pub fn is_hop_by_hop(name: &str, mut connection_options: ListElements<'_, '_>) -> bool {
-    is_standard_hop_by_hop(name)
-        || connection_options.any(|o| o.eq_ignore_ascii_case(name.as_bytes()))
-}
 
 /// ASCII case-insensitive order, for the sorted option list.
 fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
@@ -51,20 +20,61 @@ fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
         .cmp(b.iter().map(u8::to_ascii_lowercase))
 }
 
-/// The hop-by-hop names of one message: the fixed set and every name its
-/// `Connection` fields list, read once, sorted, and deduplicated, so each
-/// lookup is a binary search. A head without `Connection` allocates
-/// nothing.
-pub(crate) struct ForwardPolicy<'a> {
-    listed: Vec<&'a [u8]>,
+/// The hop-by-hop names of one message: `connection`, `keep-alive`,
+/// `proxy-connection`, `te`, `transfer-encoding`, `upgrade`, `trailer`, and
+/// every name the message's `Connection` fields list (RFC 9110 section
+/// 7.6.1). A proxy removes these fields before forwarding a message.
+///
+/// From [`RequestHead::hop_by_hop`](crate::RequestHead::hop_by_hop) and, with
+/// the `client` feature, `ResponseHead::hop_by_hop`. To forward a head, use
+/// its `end_to_end_headers`, which filters by this set. Ask the set itself
+/// about names that are not in the head: a trailer field the sender listed,
+/// or a field the proxy relies on that the client must not strip.
+///
+/// The options are read once, sorted, and deduplicated, so a lookup is a
+/// binary search. A head without `Connection` allocates nothing.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_http_core::{ServerConn, ServerEvent};
+///
+/// let mut conn = ServerConn::new();
+/// conn.set_report_trailers(true);
+/// let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nConnection: X-Trace\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trace: 1\r\nX-Sum: 2\r\n\r\n");
+/// let ServerEvent::Request(req) = conn.poll()? else { panic!() };
+/// // Its own copy: the head's borrow ends at the next poll.
+/// let hop = req.hop_by_hop().into_owned();
+/// assert!(hop.contains("Keep-Alive"));
+/// let ServerEvent::Trailers(trailers) = conn.poll()? else { panic!() };
+/// let kept: Vec<&str> = trailers.map(|(name, _)| name).filter(|name| !hop.contains(name)).collect();
+/// assert_eq!(kept, ["X-Sum"]);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct HopByHop<'a> {
+    listed: Vec<Cow<'a, [u8]>>,
 }
 
-impl<'a> ForwardPolicy<'a> {
+impl<'a> HopByHop<'a> {
     pub(crate) fn new(options: ListElements<'a, '_>) -> Self {
-        let mut listed: Vec<&'a [u8]> = options.collect();
+        let mut listed: Vec<Cow<'a, [u8]>> = options.map(Cow::Borrowed).collect();
         listed.sort_unstable_by(|a, b| cmp_ignore_case(a, b));
         listed.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         Self { listed }
+    }
+
+    /// The same set with its own copy of the listed names, to keep after the
+    /// head is gone.
+    #[must_use]
+    pub fn into_owned(self) -> HopByHop<'static> {
+        HopByHop {
+            listed: self
+                .listed
+                .into_iter()
+                .map(|name| Cow::Owned(name.into_owned()))
+                .collect(),
+        }
     }
 
     /// The proxy regenerates Host from the authority and Content-Length
@@ -82,7 +92,10 @@ impl<'a> ForwardPolicy<'a> {
             )
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
+    /// Whether a field named `name` is hop-by-hop for this message. Names
+    /// compare ASCII case-insensitively.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
         is_standard_hop_by_hop(name)
             || self
                 .listed
@@ -94,20 +107,27 @@ impl<'a> ForwardPolicy<'a> {
 /// The fields of `headers` that `hop` does not name.
 pub(crate) fn end_to_end<'a>(
     headers: Headers<'a>,
-    hop: ForwardPolicy<'a>,
+    hop: HopByHop<'a>,
 ) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
     headers.filter(move |(name, _)| !hop.contains(name))
 }
 
 impl<'a> RequestHead<'a> {
+    /// The names that are hop-by-hop for this request, those its
+    /// `Connection` fields list included.
+    #[must_use]
+    pub fn hop_by_hop(&self) -> HopByHop<'a> {
+        HopByHop::new(self.connection_options())
+    }
+
     /// The fields a proxy forwards: every field except the hop-by-hop ones
-    /// (RFC 9110 section 7.6.1, the rule of [`is_hop_by_hop`]), in order.
-    /// The `Connection` options are read once, so this is linear in the
-    /// head however many options and fields a client sends.
+    /// ([`hop_by_hop`](Self::hop_by_hop)), in order. The `Connection`
+    /// options are read and sorted once, and each field takes at most one
+    /// binary search among them, never a pass over all of them.
     ///
     /// Framing (`content-length`), `host`, and `proxy-authorization` are
-    /// end-to-end by this rule and are kept; a proxy rebuilds or drops
-    /// them, as [`Request::forward_from`](crate::Request::forward_from)
+    /// end-to-end by this rule and are kept unless `Connection` lists them; a
+    /// proxy rebuilds or drops them, as [`Request::forward_from`](crate::Request::forward_from)
     /// does.
     ///
     /// # Examples
@@ -123,10 +143,7 @@ impl<'a> RequestHead<'a> {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
-        end_to_end(
-            self.headers(),
-            ForwardPolicy::new(self.connection_options()),
-        )
+        end_to_end(self.headers(), self.hop_by_hop())
     }
 }
 
@@ -134,35 +151,8 @@ impl<'a> RequestHead<'a> {
 mod tests {
     use crate::{ServerConn, ServerEvent};
 
-    use super::*;
-
     #[test]
-    fn test_is_hop_by_hop_fixed_set_and_connection_options() {
-        let mut conn = ServerConn::new();
-        let _taken = conn.feed(
-            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close, X-A\r\nConnection: x-b\r\n\r\n",
-        );
-        let Ok(ServerEvent::Request(req)) = conn.poll() else {
-            panic!("request");
-        };
-        for name in crate::fields::HOP_BY_HOP {
-            assert!(is_hop_by_hop(name, req.connection_options()), "{name}");
-            let upper = name.to_ascii_uppercase();
-            assert!(is_hop_by_hop(&upper, req.connection_options()), "{upper}");
-        }
-        assert!(is_hop_by_hop("X-A", req.connection_options()));
-        assert!(is_hop_by_hop("x-b", req.connection_options()));
-        // `close` is an option but also names no field anyone sends; it is
-        // still treated as listed.
-        assert!(is_hop_by_hop("close", req.connection_options()));
-        for name in ["host", "accept", "x-c", "content-length", "trailers"] {
-            assert!(!is_hop_by_hop(name, req.connection_options()), "{name}");
-        }
-    }
-
-    /// The sorted set answers exactly as the per-name scan does.
-    #[test]
-    fn test_hop_by_hop_set_agrees_with_is_hop_by_hop() {
+    fn test_hop_by_hop_is_the_fixed_set_and_every_connection_option() {
         let mut conn = ServerConn::new();
         let _taken = conn.feed(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close, X-A, x-a, Zed\r\nConnection: x-b, , \"q\"\r\n\r\n",
@@ -170,30 +160,33 @@ mod tests {
         let Ok(ServerEvent::Request(req)) = conn.poll() else {
             panic!("request");
         };
-        let set = ForwardPolicy::new(req.connection_options());
-        for name in [
-            "connection",
-            "TE",
-            "x-a",
-            "X-A",
-            "zed",
-            "ZED",
-            "x-b",
-            "close",
-            "host",
-            "accept",
-            "x",
-            "x-a2",
-            "",
-            "\"q\"",
-            "trailer",
-            "zee",
-        ] {
-            assert_eq!(
-                set.contains(name),
-                is_hop_by_hop(name, req.connection_options()),
-                "{name}"
-            );
+        let borrowed = req.hop_by_hop();
+        assert_eq!(borrowed.listed.len(), 5);
+        for hop in [borrowed.clone(), borrowed.into_owned()] {
+            for name in crate::fields::HOP_BY_HOP {
+                assert!(hop.contains(name), "{name}");
+                let upper = name.to_ascii_uppercase();
+                assert!(hop.contains(&upper), "{upper}");
+            }
+            // None of the listed names is a field of this head. `close` is an
+            // option that names no field anyone sends; it counts as listed.
+            for name in ["X-A", "x-a", "zed", "ZED", "x-b", "close", "\"q\""] {
+                assert!(hop.contains(name), "{name}");
+            }
+            for name in [
+                "",
+                "accept",
+                "content-length",
+                "host",
+                "q",
+                "trailers",
+                "x",
+                "x-a2",
+                "x-c",
+                "zee",
+            ] {
+                assert!(!hop.contains(name), "{name}");
+            }
         }
     }
 }

@@ -1,9 +1,9 @@
 //! Incremental scanning of message heads.
 //!
 //! The scanner finds one CRLF-terminated line at a time and remembers where
-//! it stopped searching, so input that arrives one byte at a time is still
-//! examined once: head parsing is linear in the head's length no matter how
-//! it is split. Each line is fully validated when it completes; field
+//! it stopped searching, so head parsing is linear in the head's length no
+//! matter how it is split: a byte is searched for the line's end once and read
+//! as part of its line at most twice. Each line is fully validated when it completes; field
 //! positions are stored as offsets from the message start so the head can be
 //! read back without copying.
 
@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use crate::{
     Limits, PeerError,
-    grammar::{check_field_value, is_ows, is_tchar, is_token, printable_run, trim_ows},
+    grammar::{field_text_run, field_value_error, is_ows, is_tchar},
     memchr::find_byte,
 };
 
@@ -222,9 +222,11 @@ pub(crate) enum Scan {
     Done(usize),
 }
 
-/// Finds the next CRLF-terminated line starting at `line_start`, resuming
-/// the search at `*scan`. Returns the end of the line content (the index of
-/// its CR). `budget` bounds the line length including CRLF.
+/// Finds the end of the CRLF-terminated line starting at `line_start`: the
+/// index of its CR. `budget` bounds the line length including CRLF, and
+/// nothing past it is looked at. The search resumes at `*scan`, which moves
+/// only when the line is not complete yet, so a caller that refuses the line
+/// has not stepped over it.
 pub(crate) fn find_line(
     msg: &[u8],
     line_start: usize,
@@ -232,27 +234,21 @@ pub(crate) fn find_line(
     budget: usize,
     too_long: PeerError,
 ) -> Result<Option<usize>, PeerError> {
+    let limit = line_start.saturating_add(budget);
     let from = (*scan).max(line_start);
-    let hay = msg.get(from..).unwrap_or(&[]);
+    let hay = msg.get(from..msg.len().min(limit)).unwrap_or(&[]);
     match find_byte(b'\n', hay) {
         Some(i) => {
             let lf = from + i;
-            if lf + 1 - line_start > budget {
-                return Err(too_long);
-            }
             if lf == line_start || msg.get(lf - 1) != Some(&b'\r') {
                 return Err(PeerError::BareLf);
             }
-            *scan = lf + 1;
             Ok(Some(lf - 1))
         }
+        None if msg.len() >= limit => Err(too_long),
         None => {
             *scan = msg.len();
-            if msg.len().saturating_sub(line_start) >= budget {
-                Err(too_long)
-            } else {
-                Ok(None)
-            }
+            Ok(None)
         }
     }
 }
@@ -337,6 +333,10 @@ impl LineScan {
 
     /// Scans `msg` (the bytes from the message start to the end of input),
     /// handing each validated field to `sink`.
+    ///
+    /// Every field line goes through [`field_line`], the one reader of its
+    /// grammar, and through one set of budget checks, however it arrived. The
+    /// state moves past a line only once the line is accepted.
     pub(crate) fn advance<S: FieldSink>(
         &mut self,
         msg: &[u8],
@@ -344,117 +344,161 @@ impl LineScan {
         kind: HeadKind,
         sink: &mut S,
     ) -> Result<Scan, PeerError> {
+        if kind != HeadKind::Trailer
+            && self.start_line.is_none()
+            && !self.advance_start_line(msg, limits, kind)?
+        {
+            return Ok(Scan::Partial);
+        }
         let (section_bytes, section_fields) = if kind == HeadKind::Trailer {
             (limits.max_trailer_bytes(), limits.max_trailer_fields())
         } else {
             (limits.max_header_bytes(), limits.max_headers())
         };
         loop {
-            let in_start = kind != HeadKind::Trailer && self.start_line.is_none();
-            let (budget, too_long) = if in_start {
-                (
-                    limits.max_start_line().saturating_sub(self.skipped),
-                    PeerError::StartLineTooLong,
-                )
-            } else {
-                // One line may not exceed the field-line budget, nor what is
-                // left of the section; whichever is smaller decides the error.
-                let section = section_bytes.saturating_sub(self.field_bytes);
+            // One line may not exceed the field-line budget, nor what is
+            // left of the section; whichever is smaller decides the error.
+            let section = section_bytes.saturating_sub(self.field_bytes);
+            let (budget, too_long) = self.within_head(
+                limits,
+                kind,
                 if limits.max_field_line() < section {
                     (limits.max_field_line(), PeerError::FieldLineTooLong)
                 } else {
                     (section, PeerError::HeadersTooLarge)
-                }
-            };
-            // Count from the start of this message, including skipped CRLFs.
-            // A separate line limit wins a tie. Never scan into a body or
-            // pipeline beyond the combined budget, even on the fast path.
-            let (budget, too_long, msg) = if matches!(kind, HeadKind::Request | HeadKind::Upgrade) {
-                let cap = limits.max_head_bytes();
-                let left = cap.saturating_sub(self.line_start);
-                let msg = &msg[..msg.len().min(cap)];
-                if left < budget {
-                    (left, PeerError::HeadersTooLarge, msg)
-                } else {
-                    (budget, too_long, msg)
-                }
-            } else {
-                (budget, too_long, msg)
-            };
-            // The common field line in one pass. Anything else, and a line
-            // whose search already began on earlier input, takes the general
-            // path below, which decides exactly as it always has.
-            if !in_start
-                && self.scan <= self.line_start
-                && let Some((field, next)) = fast_field(msg, self.line_start)
-            {
-                let line_len = next - self.line_start;
-                if line_len <= budget {
-                    self.scan = next;
-                    self.line_start = next;
-                    self.field_bytes += line_len;
-                    if self.field_bytes + 2 > section_bytes {
-                        return Err(PeerError::HeadersTooLarge);
-                    }
-                    if self.count >= section_fields {
-                        return Err(PeerError::TooManyHeaders);
-                    }
-                    self.count += 1;
-                    sink.put(field)?;
-                    continue;
-                }
-            }
-            let Some(end) = find_line(msg, self.line_start, &mut self.scan, budget, too_long)?
-            else {
-                return Ok(Scan::Partial);
-            };
+                },
+            );
             let start = self.line_start;
-            let line = msg.get(start..end).unwrap_or(&[]);
-            let line_len = self.scan - start;
-            self.line_start = self.scan;
-
-            if in_start {
-                if line.is_empty() {
-                    if kind == HeadKind::Request {
-                        // RFC 9112 section 2.2: ignore empty lines before the
-                        // request line. They count against its budget.
-                        self.skipped += line_len;
-                        continue;
-                    }
-                    return Err(PeerError::InvalidStartLine);
+            // A line is read at once when its search has not begun, which is
+            // nearly always. Otherwise it is read when its end is found, so
+            // input split into many pieces stays linear, and what was read of
+            // an incomplete line is never kept: the client's fold rewrite may
+            // still change those bytes.
+            let seen = if self.scan <= start {
+                field_line(&msg[..msg.len().min(start.saturating_add(budget))], start)
+            } else {
+                FieldScan::Incomplete
+            };
+            let next = if let FieldScan::Complete(_, next) = seen {
+                next
+            } else {
+                let Some(end) = find_line(msg, start, &mut self.scan, budget, too_long)? else {
+                    return Ok(Scan::Partial);
+                };
+                if end == start {
+                    self.step_over(end + 2);
+                    return Ok(Scan::Done(end + 2));
                 }
-                if find_byte(b'\r', line).is_some() {
-                    return Err(PeerError::BareCr);
-                }
-                self.start_line = Some(Span::new(start, end));
-                continue;
-            }
-            if line.is_empty() {
-                return Ok(Scan::Done(self.scan));
-            }
-            self.field_bytes += line_len;
+                end + 2
+            };
             // Every field line must leave room for the blank line that ends
             // the section, so the section as a whole fits the budget.
-            if self.field_bytes + 2 > section_bytes {
+            let field_bytes = self.field_bytes + (next - start);
+            if field_bytes + 2 > section_bytes {
                 return Err(PeerError::HeadersTooLarge);
             }
             if self.count >= section_fields {
                 return Err(PeerError::TooManyHeaders);
             }
-            let field = parse_field(line, start)?;
-            self.count += 1;
+            let field = if let FieldScan::Complete(field, _) = seen {
+                field
+            } else {
+                complete_field(&msg[..next], start)?
+            };
             sink.put(field)?;
+            self.field_bytes = field_bytes;
+            self.count += 1;
+            self.step_over(next);
         }
+    }
+
+    /// Reads the start line, after the empty lines a request may have before
+    /// it. Returns whether it is complete.
+    fn advance_start_line(
+        &mut self,
+        msg: &[u8],
+        limits: &Limits,
+        kind: HeadKind,
+    ) -> Result<bool, PeerError> {
+        loop {
+            let (budget, too_long) = self.within_head(
+                limits,
+                kind,
+                (
+                    limits.max_start_line().saturating_sub(self.skipped),
+                    PeerError::StartLineTooLong,
+                ),
+            );
+            let start = self.line_start;
+            let Some(end) = find_line(msg, start, &mut self.scan, budget, too_long)? else {
+                return Ok(false);
+            };
+            let line = &msg[start..end];
+            if line.is_empty() {
+                if kind != HeadKind::Request {
+                    return Err(PeerError::InvalidStartLine);
+                }
+                // RFC 9112 section 2.2: ignore empty lines before the
+                // request line. They count against its budget.
+                self.skipped += 2;
+                self.step_over(end + 2);
+                continue;
+            }
+            if find_byte(b'\r', line).is_some() {
+                return Err(PeerError::BareCr);
+            }
+            self.start_line = Some(Span::new(start, end));
+            self.step_over(end + 2);
+            return Ok(true);
+        }
+    }
+
+    /// Moves past an accepted line, to the next one.
+    #[inline]
+    fn step_over(&mut self, next: usize) {
+        self.scan = next;
+        self.line_start = next;
+    }
+
+    /// The line budget `own`, or what is left of the request's combined
+    /// budget when that is smaller. It counts from the start of the message,
+    /// including skipped CRLFs. A separate line limit wins a tie.
+    #[inline]
+    fn within_head(
+        &self,
+        limits: &Limits,
+        kind: HeadKind,
+        own: (usize, PeerError),
+    ) -> (usize, PeerError) {
+        if matches!(kind, HeadKind::Request | HeadKind::Upgrade) {
+            let left = limits.max_head_bytes().saturating_sub(self.line_start);
+            if left < own.0 {
+                return (left, PeerError::HeadersTooLarge);
+            }
+        }
+        own
     }
 }
 
 /// Incremental HTTP/1 head parser for protocol upgrades. The caller
 /// appends to the same buffer until completion and starts a new parser for
 /// the next head. Leading blank lines and obsolete folding are errors.
+///
+/// Scanning ends once. A head refused for its syntax or size stays refused.
+/// A complete head stays complete: calling again reads the same head, as the
+/// message and for the request method that call names, and never what follows
+/// it.
+///
+/// A bare CR is refused as soon as the byte after it arrives, so a line that
+/// breaks more than one rule can be refused as [`PeerError::BareCr`] when it
+/// comes in pieces and by the first rule it broke when it comes whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UpgradeHeadScan {
     lines: LineScan,
     fields: UpgradeFields,
+    /// How the scan ended: the length of the complete head, or why it was
+    /// refused.
+    outcome: Option<Result<usize, PeerError>>,
 }
 
 // Keep a typical browser opening allocation-free. Larger heads still get
@@ -542,6 +586,23 @@ impl UpgradeHeadScan {
         bytes: &[u8],
         max_bytes: usize,
     ) -> Result<Option<(usize, Limits)>, PeerError> {
+        if let Some(Err(e)) = self.outcome {
+            return Err(e);
+        }
+        let result = self.scan_lines(bytes, max_bytes);
+        // A later call with too little input or budget for a complete head
+        // fails without undoing it.
+        if self.outcome.is_none() {
+            self.outcome = result.map(|done| done.map(|(len, _)| len)).transpose();
+        }
+        result
+    }
+
+    fn scan_lines(
+        &mut self,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<(usize, Limits)>, PeerError> {
         if max_bytes == 0 || bytes.len().min(max_bytes) < self.lines.scan {
             return Err(PeerError::HeadersTooLarge);
         }
@@ -558,6 +619,9 @@ impl UpgradeHeadScan {
                 limits.try_with_max_head_bytes(max_bytes.clamp(24, 2 * crate::limits::HARD_CAP))
             })
             .map_err(|_| PeerError::HeadersTooLarge)?;
+        if let Some(Ok(len)) = self.outcome {
+            return Ok(Some((len, limits)));
+        }
         let at_budget = bytes.len() >= max_bytes;
         let bytes = &bytes[..bytes.len().min(max_bytes)];
         let from = self.lines.scan.saturating_sub(1);
@@ -619,79 +683,91 @@ fn test_upgrade_scanner_respects_a_budget_below_the_h2_preface_size() {
     );
 }
 
-/// Validates one field line (`line` starts at offset `base` in the head).
-// Forced inline: the scanner is compiled once per field sink, and without
-// it this per-field call stays out of line (about 8% on the head
-// benchmark, 12% on client response parsing).
-#[inline(always)]
-fn parse_field(line: &[u8], base: usize) -> Result<Field, PeerError> {
-    if line.first().is_some_and(|&b| is_ows(b)) {
-        return Err(PeerError::ObsFold);
-    }
-    let Some(colon) = find_byte(b':', line) else {
-        return Err(if find_byte(b'\r', line).is_some() {
-            PeerError::BareCr
-        } else {
-            PeerError::InvalidHeaderName
-        });
-    };
-    let name = &line[..colon];
-    if name.last().is_some_and(|&b| is_ows(b)) {
-        return Err(PeerError::WhitespaceBeforeColon);
-    }
-    if !is_token(name) {
-        return Err(if find_byte(b'\r', name).is_some() {
-            PeerError::BareCr
-        } else {
-            PeerError::InvalidHeaderName
-        });
-    }
-    let raw = &line[colon + 1..];
-    let lead = raw.iter().take_while(|&&b| is_ows(b)).count();
-    let value = trim_ows(raw);
-    check_field_value(value)?;
-    let value_start = base + colon + 1 + lead;
-    Ok(Field {
-        name: Span::new(base, base + colon),
-        value: Span::new(value_start, value_start + value.len()),
-    })
+/// What [`field_line`] made of a line.
+enum FieldScan {
+    /// A valid field line, and the offset after its LF.
+    Complete(Field, usize),
+    /// Valid so far; the input ends before the line does.
+    Incomplete,
+    /// The line does not start with a token and a colon.
+    BadName,
+    /// The value holds this byte, the first that is not field text, and it is
+    /// not the CR of a CR LF.
+    BadValue(u8),
 }
 
-/// The common field line in one pass, the way it nearly always arrives: a
-/// token name, a colon, spaces, a value of printable ASCII, and CR LF, all
-/// in `msg` from `start`. Returns the field and the offset after its LF.
+/// Reads the field line of `msg` that starts at `start`, in one pass: a
+/// token, a colon, whitespace, field text, CR LF. This is the only code that
+/// accepts a field line.
 ///
-/// `None` for anything else (a tab, obs-text, a control byte, a bare CR or
-/// LF, a fold, a missing colon) and for a line not yet complete: the caller
-/// then takes the general path from the line's start, which accepts and
-/// refuses exactly as before. On every line this accepts, the general path
-/// gives the same field (`tests` below and the fuzz targets check it).
+/// No byte it steps over is a CR or an LF, so a complete line ends at the
+/// first LF after `start`, the one [`find_line`] finds.
+// Forced inline: the scanner is compiled once per field sink, and this is its
+// per-field work.
 #[inline(always)]
-fn fast_field(msg: &[u8], start: usize) -> Option<(Field, usize)> {
-    let line = msg.get(start..)?;
-    let colon = line.iter().position(|&b| !is_tchar(b))?;
+fn field_line(msg: &[u8], start: usize) -> FieldScan {
+    let line = msg.get(start..).unwrap_or(&[]);
+    let Some(colon) = line.iter().position(|&b| !is_tchar(b)) else {
+        return FieldScan::Incomplete;
+    };
     if colon == 0 || line[colon] != b':' {
-        return None;
+        return FieldScan::BadName;
     }
     let mut value = colon + 1;
-    while line.get(value) == Some(&b' ') {
+    while line.get(value).is_some_and(|&b| is_ows(b)) {
         value += 1;
     }
-    let cr = value + printable_run(&line[value..]);
-    if line.get(cr) != Some(&b'\r') || line.get(cr + 1) != Some(&b'\n') {
-        return None;
+    let cr = value + field_text_run(&line[value..]);
+    match line[cr..] {
+        [b'\r', b'\n', ..] => {}
+        [] | [b'\r'] => return FieldScan::Incomplete,
+        [bad, ..] => return FieldScan::BadValue(bad),
     }
     let mut value_end = cr;
-    while value_end > value && line[value_end - 1] == b' ' {
+    while value_end > value && is_ows(line[value_end - 1]) {
         value_end -= 1;
     }
-    Some((
+    FieldScan::Complete(
         Field {
             name: Span::new(start, start + colon),
             value: Span::new(start + value, start + value_end),
         },
         start + cr + 2,
-    ))
+    )
+}
+
+/// Reads a field line whose end is known (`msg` ends with its CR LF), and
+/// names the rule it breaks when it is refused.
+#[inline(never)]
+fn complete_field(msg: &[u8], start: usize) -> Result<Field, PeerError> {
+    match field_line(msg, start) {
+        FieldScan::Complete(field, next) => {
+            debug_assert_eq!(next, msg.len(), "a line ends at its first LF");
+            Ok(field)
+        }
+        FieldScan::BadValue(first) => Err(field_value_error(first)),
+        // A line that ends in CR LF is never incomplete.
+        FieldScan::BadName | FieldScan::Incomplete => {
+            Err(field_name_error(&msg[start..msg.len() - 2]))
+        }
+    }
+}
+
+/// Why a line (without its CR LF) that does not start with a token and a
+/// colon is refused.
+#[cold]
+fn field_name_error(line: &[u8]) -> PeerError {
+    let colon = find_byte(b':', line);
+    let name = &line[..colon.unwrap_or(line.len())];
+    if line.first().is_some_and(|&b| is_ows(b)) {
+        PeerError::ObsFold
+    } else if colon.is_some() && name.last().is_some_and(|&b| is_ows(b)) {
+        PeerError::WhitespaceBeforeColon
+    } else if find_byte(b'\r', name).is_some() {
+        PeerError::BareCr
+    } else {
+        PeerError::InvalidHeaderName
+    }
 }
 
 #[cfg(test)]
@@ -699,6 +775,76 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+
+    /// A field line read the slow way, rule by rule: the line up to its LF,
+    /// then the name, then the value.
+    fn by_the_rules(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
+        let Some(lf) = input.iter().position(|&b| b == b'\n') else {
+            return Ok(None);
+        };
+        let line = input[..lf].strip_suffix(b"\r").ok_or(PeerError::BareLf)?;
+        let ows = |b: &u8| matches!(b, b' ' | b'\t');
+        let name = line.split(|&b| b == b':').next().unwrap();
+        let bad_name = if line.first().is_some_and(ows) {
+            Some(PeerError::ObsFold)
+        } else if name.len() < line.len() && name.last().is_some_and(ows) {
+            Some(PeerError::WhitespaceBeforeColon)
+        } else if name.contains(&b'\r') {
+            Some(PeerError::BareCr)
+        } else if name.is_empty()
+            || name.len() == line.len()
+            || !name
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+        {
+            Some(PeerError::InvalidHeaderName)
+        } else {
+            None
+        };
+        if let Some(error) = bad_name {
+            return Err(error);
+        }
+        let mut value = name.len() + 1..line.len();
+        while line[value.clone()].first().is_some_and(ows) {
+            value.start += 1;
+        }
+        while line[value.clone()].last().is_some_and(ows) {
+            value.end -= 1;
+        }
+        match line[value.clone()]
+            .iter()
+            .find(|&&b| b != b'\t' && (b < 0x20 || b == 0x7f))
+        {
+            Some(b'\r') => Err(PeerError::BareCr),
+            Some(_) => Err(PeerError::InvalidHeaderValue),
+            None => Ok(Some((
+                Field {
+                    name: Span::new(0, name.len()),
+                    value: Span::new(value.start, value.end),
+                },
+                lf + 1,
+            ))),
+        }
+    }
+
+    /// What the scanner's two functions make of the line at the start of
+    /// `input`.
+    fn read_line(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
+        let mut scan = 0;
+        let end = find_line(input, 0, &mut scan, usize::MAX, PeerError::HeadersTooLarge)?;
+        let seen = field_line(input, 0);
+        let Some(end) = end else {
+            assert!(!matches!(seen, FieldScan::Complete(..)), "{input:?}");
+            return Ok(None);
+        };
+        let complete = complete_field(&input[..end + 2], 0);
+        if let FieldScan::Complete(field, next) = seen {
+            assert_eq!((next, complete), (end + 2, Ok(field)), "{input:?}");
+        } else {
+            assert!(complete.is_err(), "{input:?}");
+        }
+        complete.map(|field| Some((field, end + 2)))
+    }
 
     /// Lines built from the bytes that decide field parsing, at random.
     fn random_lines(count: usize) -> Vec<Vec<u8>> {
@@ -711,8 +857,8 @@ mod tests {
             state
         };
         // Mostly the shape a field line has (a name, a colon, a value), with
-        // the deciding bytes mixed in now and then, so lines land on both
-        // sides of what the fast path accepts.
+        // the deciding bytes mixed in now and then, so lines are both
+        // accepted and refused.
         #[expect(
             clippy::cast_possible_truncation,
             reason = "remainders of small lengths"
@@ -743,40 +889,171 @@ mod tests {
     }
 
     #[test]
-    fn test_fast_field_agrees_with_the_general_path() {
-        let mut fast = 0;
-        for line in random_lines(300_000).into_iter().chain([
-            b"Host: a\r\n".to_vec(),
-            b"X:\r\n".to_vec(),
-            b"X:   \r\n".to_vec(),
-            b"X:  a  b  \r\n".to_vec(),
-            b"X: a\tb\r\n".to_vec(),
-            b"X: a\r".to_vec(),
-            b"X: a\n".to_vec(),
-            b" X: a\r\n".to_vec(),
-            b"X : a\r\n".to_vec(),
-            b"X: \x80\r\n".to_vec(),
-            b"X: a\rb\r\n".to_vec(),
-        ]) {
-            let Some((field, next)) = fast_field(&line, 0) else {
-                continue;
-            };
-            fast += 1;
-            // The general path on the same line: the LF it finds, then the
-            // field it parses.
-            let lf = find_byte(b'\n', &line).expect("an accepted line has an LF");
-            assert_eq!(next, lf + 1, "{line:?}");
-            assert_eq!(line[lf - 1], b'\r', "{line:?}");
-            assert_eq!(parse_field(&line[..lf - 1], 0), Ok(field), "{line:?}");
+    fn test_field_line_agrees_with_the_rules() {
+        let (mut accepted, mut refused) = (0, 0);
+        for line in random_lines(300_000) {
+            let expected = by_the_rules(&line);
+            assert_eq!(read_line(&line), expected, "{line:?}");
+            match expected {
+                Ok(Some(_)) => accepted += 1,
+                Ok(None) => {}
+                Err(_) => refused += 1,
+            }
         }
-        assert!(fast > 1_000, "the fast path accepted only {fast} lines");
+        assert!(
+            accepted > 1_000 && refused > 1_000,
+            "accepted {accepted}, refused {refused}"
+        );
     }
 
     #[test]
-    fn test_scan_with_and_without_the_fast_path_agree_at_every_split() {
-        // Whole input takes the fast path; one byte at a time cannot (a
-        // line is never complete when its search starts), so it exercises
-        // the general path. Both must report the same fields and errors.
+    fn test_field_line_spans_and_error_precedence() {
+        // An empty value sits where its whitespace ends, before the CR.
+        for (line, value) in [
+            (&b"X:\r\n"[..], 2..2),
+            (b"X: \t \r\n", 5..5),
+            (b"X:  a  b \t\r\n", 4..8),
+            (b"X: a\tb\r\n", 3..6),
+            (b"X: \x80\xff\t\r\n", 3..5),
+        ] {
+            let field = Field {
+                name: Span::new(0, 1),
+                value: Span::new(value.start, value.end),
+            };
+            assert_eq!(read_line(line), Ok(Some((field, line.len()))), "{line:?}");
+            assert_eq!(
+                by_the_rules(line),
+                Ok(Some((field, line.len()))),
+                "{line:?}"
+            );
+        }
+        for (line, error) in [
+            (&b" X\ry: v\r\n"[..], PeerError::ObsFold),
+            (b"X\ry : v\r\n", PeerError::WhitespaceBeforeColon),
+            (b"X \r\n", PeerError::InvalidHeaderName),
+            (b"X\ry\r\n", PeerError::BareCr),
+            (b"X!\x00\ry: v\r\n", PeerError::BareCr),
+            (b"X!: \x00\ry\r\n", PeerError::InvalidHeaderValue),
+            (b"X!: \r\x00y\r\n", PeerError::BareCr),
+            (b"X@: a\rb\r\n", PeerError::InvalidHeaderName),
+            (b"X: a\r\r\n", PeerError::BareCr),
+            (b"X: a\n", PeerError::BareLf),
+        ] {
+            assert_eq!(read_line(line), Err(error), "{line:?}");
+            assert_eq!(by_the_rules(line), Err(error), "{line:?}");
+        }
+        for line in [&b""[..], b"X", b"X:", b"X: a", b"X: a\r", b"X: a\rb"] {
+            assert_eq!(read_line(line), Ok(None), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn test_line_budget_decides_before_the_line_end_and_grammar() {
+        // The LF is there, one byte past the budget: the budget decides,
+        // before the bare LF does.
+        let limits = Limits::new().try_with_max_field_line(6).unwrap();
+        for (line, error) in [
+            (&b"A: 1\r\n"[..], None),
+            (b"A: 12\r\n", Some(PeerError::FieldLineTooLong)),
+            (b"A: 123\n", Some(PeerError::FieldLineTooLong)),
+            (b"A: 12\r", Some(PeerError::FieldLineTooLong)),
+            (b"A: \x001\r\n", Some(PeerError::FieldLineTooLong)),
+        ] {
+            for first in 0..=line.len() {
+                let mut s = HeadScanner::new();
+                let mut result = Ok(Scan::Partial);
+                for end in [first, line.len()] {
+                    result = s.advance(&line[..end], &limits, HeadKind::Trailer, true);
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                assert_eq!(result.err(), error, "{line:?} at {first}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_upgrade_scanner_keeps_its_answer() {
+        for (wire, max, error) in [
+            (
+                &b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+                99,
+                PeerError::InvalidStartLine,
+            ),
+            (
+                b"GET /\r HTTP/1.1\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+                99,
+                PeerError::BareCr,
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nX : b\r\nY: c\r\n\r\n",
+                99,
+                PeerError::WhitespaceBeforeColon,
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nX: a\rb",
+                99,
+                PeerError::BareCr,
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nX: a",
+                28,
+                PeerError::HeadersTooLarge,
+            ),
+            (
+                b"GET / HTTP/1.1\r\n\r\nHost: a\r\n\r\n",
+                99,
+                PeerError::MissingHost,
+            ),
+        ] {
+            let mut state = UpgradeHeadScan::default();
+            let mut longer = wire.to_vec();
+            for _ in 0..3 {
+                assert_eq!(state.request(&longer, max).unwrap_err(), error, "{wire:?}");
+                longer.extend_from_slice(b"\r\nHost: a\r\n\r\n");
+            }
+        }
+        let wire = b"GET / HTTP/1.1\r\nHost: a\r\n\r\nHost: b\r\n\r\n";
+        let mut state = UpgradeHeadScan::default();
+        for _ in 0..3 {
+            let Ok(crate::Parsed::Complete { head, len }) = state.request(wire, 99) else {
+                panic!("a valid head");
+            };
+            assert_eq!((head.view().host(), len), (Some("a"), 27));
+            // Too small a budget now refuses this call, not the head.
+            assert_eq!(
+                state.request(wire, 26).unwrap_err(),
+                PeerError::HeadersTooLarge
+            );
+        }
+    }
+
+    /// What a response head says depends on the method it answers; a refusal
+    /// for one method says nothing about the scanned head.
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_upgrade_scanner_reads_a_complete_head_for_each_method() {
+        use crate::Method;
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n";
+        let mut state = UpgradeHeadScan::default();
+        for _ in 0..2 {
+            assert_eq!(
+                state.response(wire, 99, Method::GET).unwrap_err(),
+                PeerError::InvalidContentLength
+            );
+            assert!(matches!(
+                state.response(wire, 99, Method::CONNECT),
+                Ok(crate::Parsed::Complete { len, .. }) if len == wire.len()
+            ));
+        }
+    }
+
+    #[test]
+    fn test_scan_whole_and_bytewise_agree() {
+        // Whole input is read as it is found; one byte at a time, a line is
+        // read only once its end is. Both must report the same fields and
+        // errors.
         let heads: [&[u8]; 6] = [
             b"GET / HTTP/1.1\r\nHost: a\r\nX:  b  \r\nY:\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: a\r\nX: a\tb\r\n\r\n",
