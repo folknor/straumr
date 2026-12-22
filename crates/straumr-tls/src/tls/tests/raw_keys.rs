@@ -139,6 +139,51 @@ fn a_client_offering_raw_public_keys_needs_a_pin() {
     }
 }
 
+/// A raw-key pin disables both offering and saving client tickets, even
+/// when the connection uses X.509. Resumption skips the server's credentials.
+#[test]
+fn raw_key_pins_preclude_client_tickets() {
+    use crate::tls::{CertType, CertTypePreference, RootCertStore};
+
+    let (server, pin) = rpk_auto_server_cfg();
+    let server = server.to_builder().ticket_key([0x5a; 32]).build().unwrap();
+    let identity = server.identity.as_ref().unwrap();
+    let chain = identity.cert_chain.as_ref().unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(chain.leaf().to_vec()).unwrap();
+    for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+        let connect = |config: &Config| {
+            let mut client = Connection::client(config).unwrap();
+            drive_pair(&mut client, &mut Connection::server(&server).unwrap());
+            client
+        };
+        let base = Config::builder()
+            .os_rng()
+            .versions(version, version)
+            .server_name("tls.example")
+            .verification_time(Time::utc(2026, 1, 1, 0, 0, 0))
+            .roots(roots.clone())
+            .build()
+            .unwrap();
+        let ticket = connect(&base).take_session().unwrap();
+        let primed = base.to_builder().resumption_session(ticket).build().unwrap();
+        assert!(connect(&primed).resumed());
+
+        for kind in [CertType::X509, CertType::RawPublicKey] {
+            let pinned = primed
+                .to_builder()
+                .add_expected_raw_public_key(pin.clone())
+                .server_cert_type_preference(CertTypePreference::new(&[kind]))
+                .build()
+                .unwrap();
+            let mut client = connect(&pinned);
+            assert!(!client.resumed(), "{version:?} {kind:?}");
+            assert_eq!(client.negotiated_server_cert_type(), kind);
+            assert!(client.take_session().is_none(), "{version:?} {kind:?}");
+        }
+    }
+}
+
 /// The same pinned client, allowed up to TLS 1.3, still negotiates 1.3
 /// with the same server - wiring RFC 7250 into the 1.2 engine changed
 /// nothing about version selection or the 1.3 raw-key path.

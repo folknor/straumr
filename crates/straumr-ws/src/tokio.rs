@@ -371,6 +371,8 @@ impl<S> Core<S> {
         self.clock.now().saturating_duration_since(self.start)
     }
 
+    // A single Cutoff::wait would hide intermediate wakes. At each step
+    // either half can be the one polling and either deadline can be due.
     fn poll_sleep(&mut self, at: Option<Millis>, turn: &mut Turn<'_, '_>) -> Poll<()> {
         let (own, other) = (turn.side.index(), turn.side.other().index());
         // A time past the last instant of the clock never comes, so there is

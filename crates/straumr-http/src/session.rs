@@ -720,6 +720,10 @@ impl<Upload: Copy> Exchange<Upload> {
         cfg: &Config,
         span: WriteSpan,
     ) -> Self {
+        // With no upload the body is already complete, even while the head
+        // waits to be written. Otherwise only the write that reaches the
+        // end of this request can mark it complete alongside Dispatch::Sent.
+        // The shared queue can empty between chunks or after a refusal.
         job.pipe()
             .dispatch
             .upload_complete
@@ -1676,6 +1680,25 @@ mod tests {
         );
     }
 
+    /// Even a 204 can leave the peer's half of the stream open. Releasing
+    /// it on the status alone would let the reader see EOF before END_STREAM.
+    #[test]
+    fn an_h2_head_without_content_can_still_leave_the_stream_open() {
+        let (mut w, first) = wired(h2);
+        let mut call = w.sent(first, Body::empty());
+        // SETTINGS, then HEADERS with END_HEADERS and `:status: 204`.
+        w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        w.received(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x89]).unwrap();
+        let (_, reader) = call.answer().unwrap();
+        assert_eq!(call.place.stage(), Stage::Admitted);
+        assert!(!call.pipe.finished());
+        // Empty DATA with END_STREAM.
+        w.received(&[0, 0, 0, 0, 1, 0, 0, 0, 1]).unwrap();
+        assert_eq!(call.place.stage(), Stage::Read);
+        assert_eq!(read(reader).1.unwrap(), 0);
+        assert!(w.entry.reserve().is_some());
+    }
+
     /// The response can arrive before the pump looks at the upload again.
     #[test]
     fn a_body_of_known_length_ends_with_its_last_byte() {
@@ -2231,6 +2254,10 @@ mod tests {
         for x in pump.active.values_mut() {
             x.written(prefix, Deadline::NEVER);
             assert!(!x.span.started);
+            // Writing even the preface moves every queued upload closer
+            // to the socket, so it resets each one's idle timer.
+            assert_eq!(x.idle_end, Deadline::NEVER);
+            assert!(!x.job.pipe().dispatch.upload_complete.load(SeqCst));
             x.written(1, Deadline::NEVER);
         }
         assert_eq!(pump.active.values().filter(|x| x.span.started).count(), 1);

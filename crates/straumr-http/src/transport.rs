@@ -151,6 +151,11 @@ pub trait Connector: Send + Sync {
     fn connect(&self, target: Target) -> Connect;
 
     /// Enforce the target deadline. Custom connectors own their DNS policy.
+    ///
+    /// A connector that needs to report which step timed out can enforce
+    /// the deadline at each step. The HTTP client leaves that reporting to
+    /// the connector, so an override must end the wait itself. The request's
+    /// total timeout can still cancel the dial before it reports anything.
     fn connect_until<'a>(
         &'a self,
         target: Target,

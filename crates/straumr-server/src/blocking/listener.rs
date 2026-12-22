@@ -57,6 +57,9 @@ impl FailureCause {
             // The application's own error, whatever its kind.
             Self::Internal
         } else if error.kind() == io::ErrorKind::TimedOut {
+            // Diagnostics include socket timeouts. Use exchange::phase_timeout
+            // to decide whether a read error permits a 408, since the socket
+            // itself may be dead.
             Self::Timeout
         } else {
             Self::Transport

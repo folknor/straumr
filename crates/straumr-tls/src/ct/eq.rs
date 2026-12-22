@@ -68,6 +68,9 @@ impl ConstantTimeEq for bool {
 // Make the entire OR of differences observable before testing for zero.
 // Otherwise an optimizer could replace the reduction with a short-circuit
 // equality test. Scalar ct_eq then protects the resulting Choice as usual.
+// Keep slice implementations specific to bytes and limbs. A blanket loop
+// calling each element's ct_eq would pay for a Choice barrier per element
+// instead of two barriers total for any pair of equal-length slices.
 #[inline]
 fn all_equal(diff: u64) -> Choice {
     barrier::opaque(diff).ct_eq(&0)

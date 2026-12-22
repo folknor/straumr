@@ -199,6 +199,10 @@ impl Resolver {
     ///
     /// This can run programs, fetch a script and resolve names. Keep it off
     /// an async executor. `ProxyConnector` does.
+    ///
+    /// This thread shares settings reads and script loads with connectors.
+    /// If a connector has already queued that work on the application's
+    /// blocking pool, this thread waits for it even when every worker is busy.
     pub fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
         block_on(self.lookup_with(target, &Runner::Caller))
     }

@@ -756,6 +756,8 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchF
     }
     let connector =
         crate::ProxyConnector::new(crate::Resolver::direct()).with_timeout(Duration::MAX);
+    // Give send_within the original cutoff and the client the same clock Arc.
+    // Restarting the time left would add any delay before the request starts.
     let client = BlockingClient::new(Config {
         connector: Arc::new(HttpConnector::new(connector)),
         clock: Some(Arc::clone(budget.clock())),
@@ -774,6 +776,9 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchF
     let response = match client.send_within(request, budget) {
         Ok(response) => response,
         Err(error) => {
+            // Classify the HTTP error without checking the time again. A late
+            // wakeup could turn an unreachable server into a timeout and
+            // prevent fallback for everyone who shares the cached result.
             let source = error.source();
             return Err(match error.kind() {
                 ErrorKind::RedirectAfterDispatch => Failed(crate::PacFetchFailure::Redirect),

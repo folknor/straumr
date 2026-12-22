@@ -72,6 +72,10 @@ pub struct Config {
     /// for [`Self::tcp_keepalive`]. Without one it is the driver's own, which
     /// is [`Driver::clock`]. A connector gets it with
     /// [`Target::deadline`](crate::Target::deadline).
+    ///
+    /// A blocking client needs timers that advance while its thread waits.
+    /// Avoid a Tokio runtime's clock here for blocking calls, since the
+    /// waiting thread may be the one that has to drive that runtime.
     pub clock: Option<Arc<dyn Clock>>,
     pub protocol: Protocol,
     /// Not zero: every request needs a connection.

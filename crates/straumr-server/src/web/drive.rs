@@ -787,6 +787,9 @@ pub(crate) async fn drive(
                 Head::Read(d) => {
                     let cap = exchange.capacity(&c);
                     let result = if c.progress() == Progress::Idle {
+                        // We can park even before the first request. Eviction
+                        // and buffer retention both need the end of a prior
+                        // exchange and work without a separate idle timeout.
                         let since = exchange.idle_since(&c);
                         let shrink_at = since.map_or(Deadline::NEVER, |start| {
                             Deadline::after(start, cfg.idle_buffer_timeout)

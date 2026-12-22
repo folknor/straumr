@@ -2098,6 +2098,44 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
     }
 }
 
+/// A zero wait takes effect at the corresponding phase. Only the connect
+/// timeout has to leave time for a connection on every request.
+#[test]
+fn driver_accepts_immediate_request_timeouts() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let client = BlockingClient::try_new(Config {
+        connector: Arc::<Never>::clone(&never),
+        head_timeout: Duration::ZERO,
+        idle_timeout: Duration::ZERO,
+        total_timeout: Duration::ZERO,
+        continue_timeout: Duration::ZERO,
+        ..setup()
+    })
+    .unwrap();
+    let error = client.send(Request::get("http://a/").unwrap()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+    assert_eq!(never.0.load(Ordering::SeqCst), 0);
+}
+
+/// Each setting is usable on its own. Admission counts the default field
+/// against the request's budget before spending a connection on it.
+#[test]
+fn driver_checks_combined_field_limits_before_dialing() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let mut cfg = Config {
+        connector: Arc::<Never>::clone(&never),
+        decode: false,
+        user_agent: Some(http::HeaderValue::from_static("agent")),
+        ..setup()
+    };
+    cfg.limits.request_fields = 0;
+    let client = BlockingClient::try_new(cfg).unwrap();
+    let error = client.send(Request::get("http://a/").unwrap()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Limit);
+    assert_eq!(error.dispatch(), Dispatch::NotSent);
+    assert_eq!(never.0.load(Ordering::SeqCst), 0);
+}
+
 /// The smallest limits on a response head leave room for the smallest head,
 /// and for nothing more.
 #[test]

@@ -297,6 +297,10 @@ impl RequestMarks {
     /// The marks of a received request, which a proxy has to keep: `fields`
     /// is the section [`Event::Request`] lends. A mark on `host` counts for
     /// the authority, since both go on as the one `:authority`.
+    ///
+    /// Check for `:protocol` in that section before forwarding. [`RequestParts`]
+    /// cannot send an extended `CONNECT`, so its `:protocol` mark lives only
+    /// on the received field.
     #[must_use]
     pub fn received(fields: &HeaderList) -> Self {
         let mut marks = Self::default();

@@ -161,7 +161,8 @@ impl Attempt {
             waiting: AtomicU8::new(Self::LOCAL),
         }
     }
-    /// A lookup worker's thread asks too.
+    /// A DNS worker checks the same cutoff when it leaves the queue. The
+    /// worker's current runtime need not be the one that began the attempt.
     fn expired(&self) -> bool {
         self.end.expired()
     }
@@ -400,6 +401,9 @@ impl ProxyConnector {
     }
     /// Called with every error returned from here. Under an HTTP client that
     /// reduces errors to a kind, this is where the reason is.
+    ///
+    /// This includes connect timeouts detected by the connector. The HTTP
+    /// request's total timeout can cancel it before it has an error to report.
     pub fn on_failure(
         mut self,
         observer: impl Fn(&Target, &Error) + Send + Sync + 'static,
@@ -480,6 +484,8 @@ impl ProxyConnector {
         plan: Plan,
     ) -> Result<Opened> {
         let lookup = self.resolver.lookup_async(target);
+        // A late poll of the lookup could start more work. Only Attempt::run
+        // needs a final poll to learn whether a proxy answered.
         let mut routes = plan.end.race(lookup, Error::Timeout).await?;
         self.shared.down.order(&mut routes, self.down_ttl);
         let asked = match address {

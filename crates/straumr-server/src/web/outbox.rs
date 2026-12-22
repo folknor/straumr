@@ -18,6 +18,10 @@
 //! No call to the poller, no job and nothing of the application's runs under
 //! the lock, but for the clock it configured.
 //!
+//! The pump drains on a worker so a large queue cannot hold up the poller.
+//! When a session fills its own queue, its thread helps send. Returning
+//! `WouldBlock` from a write would end a blocking TLS stream.
+//!
 //! A pump that waits does not hold the outbox. The connection does, and once
 //! that is gone neither the socket nor the bytes stay behind for a thread to
 //! come by.

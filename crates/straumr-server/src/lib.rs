@@ -104,6 +104,10 @@ pub struct TransportConfig {
     /// interrupted. It finds out when it next uses the connection. If that is
     /// the connection's own thread, the slot stays taken until it returns.
     pub connection_timeout: Option<Duration>,
+    /// Time between cancellation checks on interruptible blocking reads,
+    /// capped at one day. A TLS read may also have to send a record.
+    /// Cutting that write short at a slice boundary would lose the stream,
+    /// so it keeps the full time left for the operation.
     pub read_slice: NonZeroDuration,
     /// The blocking server and the stub allow this for a whole final
     /// response, an interim one included in the time to collect the body. The

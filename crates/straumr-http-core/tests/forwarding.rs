@@ -271,7 +271,7 @@ fn test_leniency_is_decided_at_the_first_byte_of_a_head() {
         conn
     };
     let feed = |conn: &mut ClientConn, bytes: &[u8]| assert_eq!(conn.feed(bytes), bytes.len());
-    let check = |conn: &mut ClientConn, lenient| match conn.poll() {
+    let check = |conn: &mut ClientConn, lenient: bool| match conn.poll() {
         Ok(ClientEvent::Response(r)) => {
             assert!(lenient);
             assert_eq!(r.header("x"), Some(&b"a   b"[..]));

@@ -178,7 +178,9 @@ impl Poller {
         } else {
             self.sys.add(&socket, key, interest).err()
         };
-        // Running it at once would find nothing to do and park it again.
+        // An immediate retry could just park again. Keep the key so a
+        // notification or stop can still find a refused registration.
+        // Only jobs already claimed and waiting for a thread go in the backlog.
         let look = if later || refused.is_some() {
             Deadline::after((self.clock)(), self.retry).instant()
         } else {

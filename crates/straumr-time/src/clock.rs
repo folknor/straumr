@@ -24,6 +24,9 @@ pub trait Clock: Send + Sync {
 
     /// Ends when [`now`](Self::now) reaches `at`, which is no more than
     /// [`MAX_WAIT`](crate::MAX_WAIT) ahead. It can be dropped early.
+    ///
+    /// For a whole deadline use [`Cutoff::wait`], [`Cutoff::race`] or an
+    /// [`Alarm`]. They split distant waits into steps the timer can handle.
     fn sleep_until(&self, at: Instant) -> Sleep;
 }
 
@@ -104,6 +107,11 @@ impl Cutoff {
     }
 
     /// As [`Deadline::left`]: [`Duration::MAX`] if it never ends.
+    ///
+    /// Pass the cutoff itself to the next operation. Starting this duration
+    /// again gives back any time spent between readings, even on the same
+    /// clock. To divide the remaining time use [`Self::share`], so an
+    /// unlimited wait stays unlimited.
     #[must_use]
     pub fn left(&self) -> Duration {
         if self.end == Deadline::NEVER {
@@ -249,6 +257,8 @@ impl fmt::Debug for Alarm {
 /// Its timers need that runtime: they stand still while nobody runs a
 /// current-thread one, and panic once it is gone. So this is no clock for
 /// what blocks the runtime's thread or outlives it.
+/// In particular, a blocking client, proxy resolver or PAC script needs a
+/// clock that can wake it while the calling thread is blocked.
 #[cfg(feature = "tokio")]
 #[derive(Clone, Debug)]
 pub struct TokioClock(tokio::runtime::Handle);

@@ -244,6 +244,8 @@ fn host() -> Features {
 }
 
 /// Whether every feature of `needed` may be used now.
+/// Keep this private. A dispatcher must obtain a token so the kernel's
+/// entry point can require proof of the very features that were checked.
 #[inline]
 fn available(needed: Features) -> bool {
     #[cfg(not(test))]
@@ -253,6 +255,9 @@ fn available(needed: Features) -> bool {
 }
 
 /// Declares the tokens and, for each, its arm of `entry!` and `isa_ops!`.
+/// Keep the expansion local to these declarative macros. The compiler
+/// checks the few operations each kernel uses against its row, so we need
+/// neither a procedural macro to interpret intrinsics nor a general SIMD API.
 ///
 /// `Strong = "features" => Weak;` also lets a `Strong` stand for a `Weak`
 /// (through `Deref`, so it has the weaker token's operations and `*strong`

@@ -107,8 +107,9 @@ impl Leave {
         self.0.is_some() && self.0 == SCOPE.get()
     }
 }
-/// Run `call` on a thread that belongs to it, and so may block: a connection's
-/// own, a worker, or that of somebody who called a blocking function.
+/// Only `Exec::run`, `SyncNext::run` and `App::call_blocking` lend their
+/// thread to the chain. A waker or runtime handle can follow a task to
+/// another thread and cannot grant permission to block there.
 pub(crate) fn scoped<T>(call: impl FnOnce(Leave) -> T) -> T {
     static IDS: AtomicU64 = AtomicU64::new(1);
     struct Restore(Option<NonZeroU64>, PhantomData<*const ()>);

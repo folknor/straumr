@@ -280,6 +280,9 @@ enum State {
     /// `status_request` in SH may send a `CertificateStatus` (type 22).
     WaitCertificateStatus,
     WaitServerKeyExchange,
+    /// The server has passed the configured checks and proved possession
+    /// of the leaf key by signing the exchange. A CertificateRequest may
+    /// still arrive before ServerHelloDone.
     WaitServerHelloDone,
     /// We've sent our ClientKeyExchange / ChangeCipherSpec / Finished;
     /// expecting the server's [NewSessionTicket] / ChangeCipherSpec then

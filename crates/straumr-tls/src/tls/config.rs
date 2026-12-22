@@ -1026,6 +1026,10 @@ impl Config {
     /// a handshake ever negotiates them. Platform mode is not among them: it
     /// is what the platform conflict check and resumption ask about
     /// separately.
+    ///
+    /// Any new way to trust a raw key needs an explicit configuration
+    /// option and must count here. A resumed handshake presents no raw
+    /// key to check against that policy.
     pub(crate) fn server_trust_has_alternates(&self) -> bool {
         !self.server_cert_type_preference.is_x509_only()
             || !self.expected_raw_public_keys.is_empty()

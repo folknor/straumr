@@ -68,6 +68,12 @@ CPU and wake-ups per phase come from `brokkr sidecar UUID`, window phase.
 `http-idle` and `sftp-idle` are fixed observations, not timings: read their
 record and the sidecar, not the wall.
 
+**CI before a release.** The workflows in `.github/workflows/` cover what the
+local gate cannot: other platforms and the oldest Rust version we promise. None
+of them runs on a push. Before any release, start every one of them by hand on
+the commit to be released (`gh workflow run FILE --ref main`), and release only
+when all have passed. They see only what has been pushed.
+
 ## Document folders
 
 The standing layout, across every project.

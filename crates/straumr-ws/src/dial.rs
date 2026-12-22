@@ -186,6 +186,9 @@ impl Dialer {
 
     /// Idle time before TCP probes the peer. Not the WebSocket
     /// [`Keepalive`](crate::Keepalive), which the handshake carries.
+    /// `None` and [`Duration::MAX`] disable TCP probes. The direct connector
+    /// sets a finite interval before connecting, so a refusal by the system
+    /// is a local failure. It does not retry with a different interval.
     ///
     /// # Examples
     ///
@@ -608,6 +611,9 @@ pub(crate) mod blocking {
             None => future::block_on(work),
             Some(timeout) => {
                 let end = Cutoff::after(Arc::clone(clock), timeout);
+                // Poll I/O first, even at expiry. A ready write has taken
+                // bytes the caller would send twice if Cutoff::race turned
+                // that success into a timeout.
                 future::block_on(future::or(work, async {
                     end.wait().await;
                     Err(io::ErrorKind::TimedOut.into())
@@ -639,6 +645,25 @@ pub(crate) mod blocking {
                 Pin::new(&mut *io).poll_flush(cx)
             })
         }
+    }
+
+    #[test]
+    fn ready_io_wins_even_with_zero_time_left() {
+        use std::io::{Read, Write};
+
+        // budget: fixed: a boxed cursor over one byte, with one byte appended
+        let mut stream = Stream {
+            io: Box::new(futures_lite::io::Cursor::new(vec![42])),
+            clock: Driver::Blocking.clock(),
+            read_timeout: Some(Duration::ZERO),
+            write_timeout: Some(Duration::ZERO),
+        };
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [42]);
+        stream.write_all(&byte).unwrap();
+        stream.flush().unwrap();
+        stream.shutdown().unwrap();
     }
 }
 

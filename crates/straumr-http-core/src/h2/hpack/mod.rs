@@ -294,7 +294,9 @@ impl HeaderList {
         self.oversized
     }
 
-    /// The fields stored, in order.
+    /// The fields stored, in order. Forwarders must keep
+    /// [`HeaderField::sensitive`] per occurrence. Even two fields with the
+    /// same name and value can have different never-indexed marks.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = HeaderField<'_>> + '_ {
         self.fields.iter().map(|s| self.field(s))
     }

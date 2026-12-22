@@ -247,6 +247,9 @@ impl Exchange {
         })
     }
 
+    /// Bound read-ahead while leaving room to recognize the HTTP/2 preface.
+    /// Only the scanner can enforce the head limit because it also counts
+    /// leading empty lines already removed from the input.
     pub fn capacity(&self, conn: &ServerConn) -> usize {
         self.cfg
             .limits
@@ -399,7 +402,9 @@ struct UploadFlow {
     /// The exchange has moved on to its reply, or the application has dropped
     /// the body. In-process bodies stay open.
     closed: bool,
-    /// Woken by that, one for each kind of [`Waiting`].
+    /// One per side to avoid allocating a channel per upload just for
+    /// closure. Clone, drop and wake outside the lock since all three can
+    /// run the executor's code.
     wakers: [Option<Waker>; 2],
 }
 
@@ -503,8 +508,9 @@ impl UploadState {
         let old = self.flow().wakers[who as usize].take();
         drop(old);
     }
-    /// The interim response, unless nobody wants the body it asks for. Once it
-    /// is given out it has to be sent, whatever happens meanwhile.
+    /// Decide under the same lock as close so a cancelled read cannot
+    /// request more input after the upload closes. Once granted, send the
+    /// whole response even if the reader leaves during the write.
     pub fn interim(
         &self,
         pump: &mut UploadPump,

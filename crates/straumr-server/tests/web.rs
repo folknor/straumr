@@ -926,6 +926,15 @@ fn http10_compression_ends_at_close() {
 fn expectation_policy_applies_before_preflight_and_can_route() {
     let mut app = App::default();
     app.permissive_cors();
+    // A refusal skips the route, but logging middleware must still see it.
+    app.layer(|req, next| async move {
+        let reply = next.run(req).await;
+        if reply.response().status() == 417 {
+            reply.header("saw-refusal", "yes")
+        } else {
+            reply
+        }
+    });
     app.route(
         straumr_server::Method::POST,
         "/",
@@ -939,7 +948,9 @@ fn expectation_policy_applies_before_preflight_and_can_route() {
     let post = "POST / HTTP/1.1\r\nHost: a\r\nExpect: custom\r\n\r\n";
     let options = "OPTIONS / HTTP/1.1\r\nHost: a\r\nOrigin: http://a\r\nAccess-Control-Request-Method: POST\r\nExpect: custom\r\n\r\n";
     for input in [post, options] {
-        assert!(wire(&app, input).starts_with("HTTP/1.1 417 "));
+        let response = wire(&app, input);
+        assert!(response.starts_with("HTTP/1.1 417 "));
+        assert!(response.contains("\r\nsaw-refusal: yes\r\n"));
     }
     let mut cfg = Config::default();
     cfg.exchange.route_unknown_expectations = true;

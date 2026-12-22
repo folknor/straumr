@@ -298,7 +298,9 @@ fn stitched_body(
         let Some((first, rest)) = passes.split_first_mut() else {
             return;
         };
-        // Nothing to absorb yet.
+        // Seal the first pass separately with the empty hook. Every later
+        // pass then has ciphertext to absorb, so the inlined round hook
+        // needs no test for a missing predecessor.
         let ks = cipher.keystream16(*isa, nonce, ctr, &mut ());
         xor_pass(*isa, &ks, first);
         let mut previous = &*first;
