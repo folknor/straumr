@@ -9,7 +9,7 @@ use super::config::{CertificateVerification, ChainStatus, NameCheck};
 use super::crypto::sign::LeafRsaForm;
 use super::{
     CertificateVerifier, ClientAuth, Clock, Config, CrlStore, IssuerPolicy, KeyLog,
-    RecordSizeLimit, RootCertStore, SupportedCipherSuite,
+    RecordSizeLimit, RootCertStore,
 };
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::Time;
@@ -27,7 +27,6 @@ pub(crate) struct EngineCommon {
     pub verification_time: Option<Time>,
     pub alpn_protocols: Vec<Vec<u8>>,
     pub record_size_limit: Option<RecordSizeLimit>,
-    pub cipher_suites: Option<Vec<SupportedCipherSuite>>,
     pub key_log: Option<Arc<dyn KeyLog>>,
     pub certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
     pub client_auth: Option<ClientAuth>,
@@ -60,7 +59,6 @@ impl EngineCommon {
             stapled_ocsp_response,
             request_stapled_crl,
             alpn_protocols,
-            cipher_suites,
             prefer_server_cipher_order,
             record_size_limit,
             require_extended_master_secret,
@@ -74,6 +72,7 @@ impl EngineCommon {
             stapled_crl: _,
             #[cfg(test)]
                 chain_ocsp_responses: _,
+            cipher_suites: _,
             key_shares: _,
             key_exchange_groups: _,
             rng: _,
@@ -91,7 +90,6 @@ impl EngineCommon {
             verification_time: verification_time.clone(),
             alpn_protocols: alpn_protocols.clone(),
             record_size_limit: *record_size_limit,
-            cipher_suites: cipher_suites.clone(),
             key_log: key_log.clone(),
             certificate_verifier: certificate_verifier.clone(),
             client_auth: client_auth.clone(),
@@ -145,6 +143,41 @@ pub(crate) struct EngineIdentity {
     /// Signing key paired with the leaf certificate.
     pub(crate) key: SigningKey,
     pub(crate) form: LeafRsaForm,
+    /// See [`chain_is_listed`](Self::chain_is_listed). `None` within if nothing that a
+    /// server lists would do.
+    needed: std::sync::OnceLock<Option<Vec<SignatureScheme>>>,
+}
+
+/// The schemes for the signatures on the certificates of `chain`.
+fn needed_schemes(chain: &[Vec<u8>]) -> Option<Vec<SignatureScheme>> {
+    use crate::rsa::RsaPolicy;
+    use crate::x509::Certificate;
+    let certs = chain
+        .iter()
+        .map(|der| Certificate::from_der(der.clone()).ok());
+    let certs: Vec<Certificate> = certs.collect::<Option<_>>()?;
+    let key = |cert: &Certificate| {
+        cert.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
+            .ok()
+    };
+    let mut needed = Vec::new();
+    for cert in &certs {
+        // The names alone are the same in a certificate for the next key of a CA.
+        if cert.is_self_issued() == Ok(true)
+            && key(cert).is_some_and(|own| cert.verify_signature_with(&own).is_ok())
+        {
+            continue;
+        }
+        let name = cert.issuer_der().ok()?;
+        let mut above = certs.iter().filter(|c| c.subject_der() == Ok(name));
+        let signer = above.find_map(|c| key(c).filter(|k| cert.verify_signature_with(k).is_ok()));
+        let algorithm = cert.signature_algorithm().ok()?;
+        needed.extend(crate::signature_registry::tls12_names(
+            &algorithm,
+            signer.as_ref(),
+        )?);
+    }
+    Some(needed)
 }
 
 impl EngineIdentity {
@@ -153,6 +186,7 @@ impl EngineIdentity {
             form: key.leaf_form(chain.as_slice()),
             chain,
             key,
+            needed: std::sync::OnceLock::new(),
         }
     }
 
@@ -187,6 +221,17 @@ impl EngineIdentity {
     ) -> Option<SignatureScheme> {
         self.key
             .negotiate(ProtocolVersion::TLSv1_3, self.form, offered)
+    }
+
+    /// Whether a TLS 1.2 server listed what every certificate is signed with (RFC 5246
+    /// §7.4.4). One that cannot be read or named is not listed. Those that signed
+    /// themselves are exempt: such a signature vouches for nothing, and servers with a
+    /// pin on one accept it without having listed it.
+    pub(crate) fn chain_is_listed(&self, listed: &[SignatureScheme]) -> bool {
+        let needed = self.needed.get_or_init(|| needed_schemes(self.chain()));
+        needed
+            .as_ref()
+            .is_some_and(|needed| needed.iter().all(|scheme| listed.contains(scheme)))
     }
 
     /// The certificates to send, leaf first.

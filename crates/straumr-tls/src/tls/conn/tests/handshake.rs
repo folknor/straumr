@@ -256,7 +256,7 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
             .configure(|opts| {
                 opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, required));
             })
-            .configure(|opts| opts.signature_policy = sha256_only())
+            .judging(sha256_only())
             .configure(|opts| opts.verification_time = Some(fixture_time()));
         let cc =
             EngineIdentity::with_ecdsa(alloc::vec![client_cert_der.clone()], client_key.clone());

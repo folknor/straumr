@@ -366,7 +366,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
         .permit(crate::signature_registry::AlgorithmId::EcdsaP256Sha256);
     let server_config = server_config
         .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true)))
-        .configure(|opts| opts.signature_policy = no_pss)
+        .judging(no_pss)
         .configure(|opts| opts.verification_time = Some(fixture_time()));
     let cc = EngineIdentity::with_rsa(alloc::vec![client_cert_der], boxed);
     let client_cfg =

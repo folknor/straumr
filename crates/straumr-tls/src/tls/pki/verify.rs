@@ -30,7 +30,7 @@ use super::{
     CrlStore, IssuerPolicy,
     search::{ChainPurpose, CheckTime, Verifier},
 };
-use crate::signature_registry::SignaturePolicy;
+use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::config::NameCheck;
 use crate::tls::conn::peer::{Trust, verify_client};
 use crate::tls::{CertificateError, Error, ReferenceName};
@@ -94,7 +94,7 @@ pub(crate) fn is_self_signed(cert: &Certificate, policy: &SignaturePolicy) -> bo
     cert.is_self_issued() == Ok(true)
         && cert
             .spki_der()
-            .and_then(|spki| policy.key_from_spki(spki))
+            .and_then(|spki| policy.key_from_spki(Use::Chain, spki))
             .is_ok_and(|key| cert.verify_signature_with_policy(&key, policy).is_ok())
 }
 
@@ -873,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn excluded_curves_rejected_even_with_relaxed_policy() {
+    fn excluded_curves_are_no_keys_for_any_use() {
         use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
         use crate::x509::oid;
         for curve in [
@@ -889,9 +889,9 @@ mod tests {
             let alg = encode_sequence(&[oid_tlv(oid::EC_PUBLIC_KEY), oid_tlv(curve)].concat());
             let spki = encode_sequence(&[alg, encode_bit_string(&[4; 65])].concat());
             // Reject the algorithm identifier before attempting point decoding.
-            for p in [policy(), policy().with_min_ec_bits(224)] {
+            for usage in [Use::Handshake, Use::Chain] {
                 assert!(matches!(
-                    p.key_from_spki(&spki),
+                    policy().key_from_spki(usage, &spki),
                     Err(crate::x509::Error::UnsupportedAlgorithm)
                 ));
             }
@@ -1022,11 +1022,10 @@ mod tests {
         );
     }
 
-    /// A chain whose signature algorithm is in the registry but not on the
-    /// whitelist is rejected (with `DisallowedAlgorithm`), even when the signature
-    /// itself would verify.
+    /// A key with which the policy permits no signature is refused, even when the
+    /// signature itself would verify.
     #[test]
-    fn rejects_unpermitted_algorithm() {
+    fn rejects_a_key_without_a_permitted_algorithm() {
         let key = rsa_test_key_a();
         let cert = Certificate::self_signed(
             &key,
@@ -1053,7 +1052,7 @@ mod tests {
                 ChainPurpose::Server
             )
             .verify(&[cert.to_der().to_vec()])),
-            Fault::at(Reason::DisallowedAlgorithm, 0)
+            Fault::at(Reason::DisallowedKey, 0)
         );
         Verifier::new(
             &store,
@@ -2198,8 +2197,9 @@ mod tests {
         .unwrap();
         assert!(matches!(leaf_pub, AnyPublicKey::Ecdsa(_)));
         // The chain's signatures are gated as `rsa-pss-pss-sha256`, which a
-        // policy without it refuses.
+        // policy without it refuses. No other signature is possible with these keys.
         let no_pss = SignaturePolicy::empty()
+            .permit(crate::signature_registry::AlgorithmId::EcdsaP256Sha256)
             .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
             .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256)
             .permit(crate::signature_registry::AlgorithmId::PssRsaeSha256);
@@ -2212,7 +2212,10 @@ mod tests {
                 ChainPurpose::Server
             )
             .verify(&chain)),
-            Fault::at(Reason::DisallowedAlgorithm, 1)
+            Fault::at(
+                Reason::RejectedIssuerCandidate(Reason::DisallowedKey.into()),
+                1
+            )
         );
 
         // PKCS#1 v1.5 under the PSS-restricted CA key: the leaf is signed

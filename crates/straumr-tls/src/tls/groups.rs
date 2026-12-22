@@ -73,6 +73,16 @@ impl NamedGroup {
         }
     }
 
+    /// The curve that a certificate can have if this group is in the list of a
+    /// TLS 1.2 client (RFC 8422 section 5.3).
+    pub(crate) const fn signing_curve(self) -> Option<crate::ec::CurveId> {
+        match self {
+            Self::Secp256r1 => Some(crate::ec::CurveId::P256),
+            Self::Secp384r1 => Some(crate::ec::CurveId::P384),
+            Self::X25519 | Self::X25519MlKem768 => None,
+        }
+    }
+
     /// The IANA group name.
     pub fn name(self) -> &'static str {
         match self {

@@ -179,13 +179,6 @@ impl SupportedCipherSuite {
     }
 }
 
-pub(crate) fn restriction_allows(
-    list: Option<&[SupportedCipherSuite]>,
-    version: ProtocolVersion,
-) -> bool {
-    list.is_none_or(|suites| suites.iter().any(|s| s.version() == version))
-}
-
 pub(crate) fn lookup_tls12(suite: CipherSuite) -> Option<SuiteParams> {
     lookup_any(suite).filter(|params| params.version() == ProtocolVersion::TLSv1_2)
 }

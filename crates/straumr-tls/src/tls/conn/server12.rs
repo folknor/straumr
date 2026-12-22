@@ -61,9 +61,9 @@ use crate::tls::crypto::prf::{
 
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 
-use crate::signature_registry::Use;
 use crate::tls::crypto::verify_signature;
-use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion, Versions};
+use crate::tls::plan::CertificateRequestPlan;
+use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use crate::x509::AnyPublicKey;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -87,6 +87,8 @@ pub(crate) struct ServerConfig12 {
     pub(crate) cipher_suites: Vec<SuiteParams>,
     /// The groups accepted, best first, as `crate::tls::groups` resolved them.
     pub(crate) groups: Vec<NamedGroup>,
+    /// What is asked of a client that has to authenticate.
+    pub(crate) request: CertificateRequestPlan,
 }
 
 impl ServerConfig12 {
@@ -105,6 +107,11 @@ impl ServerConfig12 {
         identity: Arc<crate::tls::opts::EngineIdentity>,
     ) -> Self {
         ServerConfig12 {
+            request: CertificateRequestPlan::new(
+                ProtocolVersion::TLSv1_2,
+                &common.signature_policy,
+                &common.issuer_policy,
+            ),
             common,
             identity,
             supports_tls13: false,
@@ -221,10 +228,6 @@ pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     /// The scheme our `ServerKeyExchange` is signed under, chosen against
     /// the client's `signature_algorithms` on the ClientHello.
     ske_scheme: Option<SignatureScheme>,
-    /// mTLS: the `supported_signature_algorithms` our `CertificateRequest`
-    /// carried, which the client's `CertificateVerify` scheme must be one of
-    /// (RFC 5246 §7.4.8). Empty until the request is sent.
-    cert_request_schemes: Vec<SignatureScheme>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under (its `CertificateVerify`), for the negotiated-parameter
     /// report. `None` until then, and on a connection without client
@@ -281,7 +284,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             client_cert_chain: None,
             client_leaf_key: None,
             ske_scheme: None,
-            cert_request_schemes: Vec::new(),
             peer_signature_scheme: None,
             peer_offered_ocsp_staple: false,
             ems_negotiated: false,
@@ -853,7 +855,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     }
 
     /// RFC 5246 §7.4.4: emit a `CertificateRequest` listing the cert types
-    /// (rsa_sign + ecdsa_sign), the signatures the policy permits, and an empty CA
+    /// and signatures the policy permits, and an empty CA
     /// list (we accept any chain that validates against the configured `roots`).
     ///
     /// The version has one list for the client's own signature and for those on its
@@ -862,13 +864,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     /// RSA PKCS#1 with SHA-512 by default, would invite a signature that is
     /// then refused. The chain is judged by the policy, whatever is listed.
     fn send_certificate_request(&mut self) {
-        let cert_types = alloc::vec![1u8, 64u8]; // rsa_sign, ecdsa_sign
-        let policy = &self.config.common.signature_policy;
-        let sig_schemes = policy.schemes(Versions::Tls12, Use::Handshake);
-        self.cert_request_schemes = sig_schemes.clone();
+        let request = &self.config.request;
         let cr = CertificateRequest12 {
-            cert_types,
-            sig_schemes,
+            cert_types: request.certificate_types(),
+            sig_schemes: request.schemes.clone(),
             cas: Vec::new(),
         };
         let bytes = cr.encode();
@@ -942,7 +941,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         // supported_signature_algorithms field of the CertificateRequest
         // message." That list holds nothing TLS 1.2 does not define, so this
         // is also what refuses an ML-DSA or Brainpool-TLS-1.3 code point.
-        if !self.cert_request_schemes.contains(&scheme) {
+        if !self.config.request.schemes.contains(&scheme) {
             return Err(Error::IllegalParameter);
         }
 

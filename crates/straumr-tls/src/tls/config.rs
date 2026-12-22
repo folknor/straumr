@@ -8,11 +8,12 @@ use alloc::vec::Vec;
 
 use crate::ec::BoxedEcdsaPrivateKey;
 use crate::rsa::BoxedRsaPrivateKey;
-use crate::signature_registry::{SignaturePolicy, Use};
+use crate::signature_registry::SignaturePolicy;
 
 use super::groups::NamedGroup;
 use super::keylog::KeyLog;
 use super::pki::{CrlStore, IssuerPolicy, RootCertStore};
+use super::plan::{ClientPlan, ServerPlan, Wanted};
 use super::version::ProtocolVersion;
 use crate::x509::Time;
 
@@ -461,7 +462,7 @@ pub(crate) struct Engines {
     pub(crate) server12:
         std::sync::OnceLock<Result<Arc<super::conn::ServerConfig12>, super::Error>>,
     pub(crate) client13: std::sync::OnceLock<Result<super::conn::ClientConfig, super::Error>>,
-    pub(crate) client12: std::sync::OnceLock<super::conn::ClientConfig12>,
+    pub(crate) client12: std::sync::OnceLock<Result<super::conn::ClientConfig12, super::Error>>,
 }
 
 /// A caller-supplied peer-certificate check, installed via
@@ -861,29 +862,27 @@ impl Config {
             .clone()
     }
 
-    /// The versions a client offers: those in which the policy permits the server
-    /// some signature. With none for a version its hello could only be
-    /// malformed (RFC 8446 §4.2.3), or lead to a version that has to fail.
-    pub(crate) fn client_versions(&self) -> Result<Versions, ConfigError> {
+    /// What a client with this configuration offers.
+    pub(crate) fn client_plan(&self) -> Result<ClientPlan, ConfigError> {
         let versions = self.versions()?;
-        let signs = |version| {
-            let policy = &self.signature_policy;
-            !policy.schemes(version, Use::Handshake).is_empty()
-        };
-        Versions::from_flags(
-            versions != Versions::Tls13 && signs(Versions::Tls12),
-            versions != Versions::Tls12 && signs(Versions::Tls13),
-        )
-        .ok_or(ConfigError::NoUsableSignatureSchemes)
+        let groups = self.client_groups();
+        ClientPlan::new(&self.wanted(versions, &groups), self.key_shares.as_deref())
     }
 
-    /// The versions a server speaks. The policy is for signatures of clients, so it
-    /// has no say if they are not asked for a certificate.
-    pub(crate) fn server_versions(&self) -> Result<Versions, ConfigError> {
-        if self.client_auth.is_some() {
-            self.client_versions()
-        } else {
-            self.versions()
+    /// What a server with this configuration serves.
+    pub(crate) fn server_plan(&self) -> Result<ServerPlan, ConfigError> {
+        let versions = self.versions()?;
+        let groups = self.server_groups();
+        ServerPlan::new(&self.wanted(versions, &groups), self.client_auth.is_some())
+    }
+
+    fn wanted<'a>(&'a self, versions: Versions, groups: &'a [NamedGroup]) -> Wanted<'a> {
+        Wanted {
+            versions,
+            groups,
+            suites: self.cipher_suites.as_deref(),
+            signatures: &self.signature_policy,
+            issuers: &self.issuer_policy,
         }
     }
 
@@ -910,23 +909,13 @@ impl Config {
         if version_rank(self.min_version) > version_rank(self.max_version) {
             return Err(ConfigError::InvertedVersions);
         }
-        let tls12 = self.min_version == ProtocolVersion::TLSv1_2;
-        let tls13 = self.max_version == ProtocolVersion::TLSv1_3;
-        if self.key_exchange_groups.as_ref().is_some_and(Vec::is_empty) {
-            return Err(ConfigError::NoUsableGroups);
-        }
-        let suites = self.cipher_suites.as_deref();
-        let usable13 = tls13 && super::crypto::restriction_allows(suites, ProtocolVersion::TLSv1_3);
-        let usable12 = tls12 && super::crypto::restriction_allows(suites, ProtocolVersion::TLSv1_2);
-        if !usable12 && !usable13 {
-            return Err(ConfigError::NoUsableCipherSuites);
-        }
+        let range = Versions::from_flags(
+            self.min_version == ProtocolVersion::TLSv1_2,
+            self.max_version == ProtocolVersion::TLSv1_3,
+        )
+        .ok_or(ConfigError::UnsupportedVersion)?;
         // The defaults of both roles have some for TLS 1.2.
-        let groups12 = self
-            .key_exchange_groups
-            .as_deref()
-            .is_none_or(|groups| groups.iter().any(|g| g.in_tls12()));
-        Versions::from_flags(usable12 && groups12, usable13).ok_or(ConfigError::NoUsableGroups)
+        self.wanted(range, &self.client_groups()).negotiable()
     }
 
     /// Checks every rule that holds for this configuration whatever role it
@@ -1008,7 +997,7 @@ impl Versions {
         }
     }
 
-    fn from_flags(tls12: bool, tls13: bool) -> Option<Self> {
+    pub(crate) fn from_flags(tls12: bool, tls13: bool) -> Option<Self> {
         match (tls12, tls13) {
             (true, true) => Some(Versions::Both),
             (true, false) => Some(Versions::Tls12),

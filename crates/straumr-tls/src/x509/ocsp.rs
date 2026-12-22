@@ -2858,9 +2858,8 @@ mod tests {
     // the response even when the signature itself is cryptographically valid -
     // exactly how a SHA-1/MD5-signed staple is refused under
     // `SignaturePolicy::modern()` (which omits rsa-pkcs1-sha1). We can't sign
-    // SHA-1 with the in-tree CertSigner, so we drive the gate with an `empty()`
-    // policy that whitelists nothing: it stands in for "the staple's algorithm
-    // is not on the whitelist".
+    // SHA-1 with the in-tree CertSigner, so we drive the gate with a policy that
+    // has another algorithm for the same key.
     #[test]
     fn check_for_cert_rejects_staple_signature_outside_policy() {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
@@ -2876,8 +2875,9 @@ mod tests {
         .sign(&signer)
         .unwrap();
 
-        // A valid RSA-SHA256 signature, but the policy whitelists nothing.
-        let none = SignaturePolicy::empty();
+        // A valid PKCS#1 signature, but the policy has PSS alone.
+        let none =
+            SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::PssRsaeSha256);
         assert!(matches!(
             resp.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&none, &now)),
             Err(OcspCheckError::SignaturePolicy)

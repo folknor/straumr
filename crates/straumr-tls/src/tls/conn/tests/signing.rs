@@ -1,17 +1,13 @@
 use super::*;
 
-/// One TLS 1.3 handshake per ECDSA curve with an IANA signature scheme:
+/// One TLS 1.3 handshake per ECDSA curve that may sign one:
 /// the chain signature (`ecdsa-with-SHA*`, any-curve entry) and the
 /// `CertificateVerify` (strict curve/hash entry) both go through the
 /// registry, so a completed handshake pins the curve <-> hash <-> scheme
-/// mapping end to end for P-256, P-384 and P-521.
+/// mapping end to end for P-256 and P-384.
 #[test]
-fn ecdsa_server_certificates_all_nist_curves() {
-    for curve in [
-        crate::ec::CurveId::P256,
-        crate::ec::CurveId::P384,
-        crate::ec::CurveId::P521,
-    ] {
+fn ecdsa_server_certificates_of_both_curves() {
+    for curve in [crate::ec::CurveId::P256, crate::ec::CurveId::P384] {
         run_with(
             ecdsa_server(curve),
             &[CipherSuite::AES_128_GCM_SHA256],

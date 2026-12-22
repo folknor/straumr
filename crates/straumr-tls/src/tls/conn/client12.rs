@@ -48,7 +48,9 @@ use crate::tls::codec::{
     with_len_u24,
 };
 use crate::tls::crypto::aead12::RecordCrypter12;
-use crate::tls::crypto::{SigKind, SuiteParams, default_suites, lookup_tls12};
+#[cfg(test)]
+use crate::tls::crypto::default_suites;
+use crate::tls::crypto::{SigKind, SuiteParams, lookup_tls12};
 
 use crate::tls::crypto::prf::{
     extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
@@ -57,13 +59,12 @@ use crate::tls::crypto::prf::{
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
-use crate::signature_registry::Use;
 use crate::tls::ReferenceName;
-#[cfg(test)]
-use crate::tls::RootCertStore;
-use crate::tls::Versions;
 use crate::tls::crypto::{Transcript, verify_signature};
+use crate::tls::plan::ClientPlan;
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
+#[cfg(test)]
+use crate::tls::{RootCertStore, Versions};
 use crate::x509::AnyPublicKey;
 #[cfg(test)]
 use crate::x509::Time;
@@ -77,7 +78,9 @@ use alloc::vec::Vec;
 #[derive(Clone)]
 pub(crate) struct ClientConfig12 {
     pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
-    pub(crate) groups: Vec<NamedGroup>,
+    /// What a hello of its own says. A client that adopts one for both versions
+    /// reads that instead.
+    pub(crate) plan: ClientPlan,
     /// RFC 7507: when `true`, prepend the `TLS_FALLBACK_SCSV` pseudo-suite
     /// (`0x5600`) to the offered cipher-suite list. Set this **only** when the
     /// caller is explicitly downgrading from a higher TLS version after a
@@ -103,16 +106,18 @@ pub(crate) struct ClientConfig12 {
 
 impl ClientConfig12 {
     #[cfg(test)]
-    pub fn new(roots: RootCertStore) -> Self {
-        Self::from_common(Arc::new(crate::tls::opts::EngineCommon {
+    pub fn trusting(roots: RootCertStore) -> Self {
+        let common = crate::tls::opts::EngineCommon {
             roots,
             ..Default::default()
-        }))
+        };
+        let plan = ClientPlan::of_defaults(&common, Versions::Tls12);
+        Self::new(Arc::new(common), plan)
     }
-    pub(crate) fn from_common(common: Arc<crate::tls::opts::EngineCommon>) -> Self {
+    pub(crate) fn new(common: Arc<crate::tls::opts::EngineCommon>, plan: ClientPlan) -> Self {
         ClientConfig12 {
             common,
-            groups: crate::tls::groups::wire12(&crate::tls::NamedGroup::CLIENT),
+            plan,
             send_fallback_scsv: false,
             accept_downgrade_sentinel: true,
 
@@ -128,9 +133,7 @@ impl ClientConfig12 {
         if let Some(list) = &self.test_signature_algorithms {
             return list.clone();
         }
-        self.common
-            .signature_policy
-            .schemes(Versions::Tls12, Use::Handshake)
+        self.plan.schemes.clone()
     }
 
     /// RFC 7507: enable/disable emitting `TLS_FALLBACK_SCSV` (`0x5600`).
@@ -361,13 +364,7 @@ impl ClientConnection12 {
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        let suites: Vec<CipherSuite> = default_suites(crate::tls::ProtocolVersion::TLSv1_2)
-            .iter()
-            .map(|p| p.suite)
-            .collect();
-        // Apply the optional caller cipher-suite restriction (curl --ciphers).
-        let suites = super::select_offered_suites(&config.common.cipher_suites, &suites)?;
-        let groups = config.groups.clone();
+        let ClientPlan { suites, groups, .. } = config.plan.clone();
         Self::try_new_with_offer(config, server_name, rng, &suites, &groups)
     }
 
@@ -578,10 +575,8 @@ impl ClientConnection12 {
             extensions.push(ext::signature_algorithms_list(
                 &self.config.tls12_signature_schemes(),
             ));
-            extensions.push(ext::certificate_schemes(
-                &self.config.common.signature_policy,
-                Versions::Tls12,
-            ));
+            let chain = ext::certificate_schemes(&self.config.plan.certificate_schemes);
+            extensions.extend(chain);
         }
         // RFC 4492 §5.1.2: TLS 1.0+ ECDHE peers REQUIRE ec_point_formats.
         extensions.push(ext::ec_point_formats());
@@ -1391,6 +1386,13 @@ impl ClientConnection12 {
         if !cr.cert_types.contains(&cert_type) {
             return Ok(None);
         }
+        // RFC 5246 §7.4.4: the list is for our certificates as well. To send others
+        // would reveal in the clear who we are, and can end a handshake that goes on
+        // without a certificate. A server that accepts more than it lists loses by
+        // this, but nothing tells it from the other kind.
+        if !cc.chain_is_listed(&cr.sig_schemes) {
+            return Ok(None);
+        }
         Ok(cc
             .key()
             .negotiate(ProtocolVersion::TLSv1_2, cc.form, &cr.sig_schemes))
@@ -1567,7 +1569,7 @@ mod tests {
     #[test]
     fn client12_build_client_hello() {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-ch", b"nonce", &[]);
-        let cfg = ClientConfig12::new(RootCertStore::new());
+        let cfg = ClientConfig12::trusting(RootCertStore::new());
         let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
         assert!(c.is_handshaking());
 
@@ -1634,7 +1636,7 @@ mod tests {
             ("2001:db8::1", false),
         ] {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-sni-ip", b"nonce", &[]);
-            let cfg = ClientConfig12::new(RootCertStore::new());
+            let cfg = ClientConfig12::trusting(RootCertStore::new());
             let mut c = ClientConnection12::new(cfg, host(name), &mut rng).unwrap();
             let out = c.write_tls();
             let rec = read_record(&out).unwrap().unwrap();
@@ -1680,7 +1682,7 @@ mod tests {
         use crate::tls::codec::write_record;
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-reasm", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
+            ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -1733,7 +1735,7 @@ mod tests {
     fn client12_rejects_unknown_suite() {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-bad-suite", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
+            ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -1756,7 +1758,7 @@ mod tests {
     fn client12_rejects_missing_renegotiation_info() {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-no-reneg", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
+            ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -1786,7 +1788,7 @@ mod tests {
     fn client12_rejects_server_omitting_extended_master_secret_by_default() {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-noems", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
+            ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -1813,7 +1815,7 @@ mod tests {
     fn client12_accepts_no_ems_when_requirement_disabled() {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-noems-opt", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new())
+            ClientConfig12::trusting(RootCertStore::new())
                 .configure(|opts| opts.require_extended_master_secret = false),
             host("example.com"),
             &mut rng,
@@ -1843,7 +1845,7 @@ mod tests {
     fn client12_rejects_tls13_supported_versions() {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-1.3-downgrade", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
+            ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -1873,7 +1875,7 @@ mod tests {
         use crate::tls::codec::write_record;
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-empty-hs", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
+            ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -1902,7 +1904,7 @@ mod tests {
         use crate::tls::codec::write_record;
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-compact", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
+            ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -1945,7 +1947,7 @@ mod tests {
         for (level, fatal) in [(1u8, false), (2u8, true)] {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-alert-level", b"nonce", &[]);
             let mut c = ClientConnection12::new(
-                ClientConfig12::new(RootCertStore::new()),
+                ClientConfig12::trusting(RootCertStore::new()),
                 host("example.com"),
                 &mut rng,
             )
@@ -1984,7 +1986,7 @@ mod tests {
         use crate::tls::codec::write_record;
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-finished-no-ccs", b"nonce", &[]);
         let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
+            ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -2024,7 +2026,7 @@ mod tests {
         use crate::tls::codec::write_record;
         let start = || {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-nst", b"nonce", &[]);
-            let cfg = ClientConfig12::new(RootCertStore::new());
+            let cfg = ClientConfig12::trusting(RootCertStore::new());
             let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
             let _ = c.write_tls();
             c
@@ -2096,7 +2098,7 @@ mod tests {
             r
         };
         let verify_with = |time: Option<crate::x509::Time>, clock: bool| {
-            let mut config = ClientConfig12::new(roots());
+            let mut config = ClientConfig12::trusting(roots());
             config.options().verification_time = time;
             if !clock {
                 config.options().clock = alloc::sync::Arc::new(Stopped);
@@ -2154,7 +2156,7 @@ mod tests {
         for refuses in [false, true] {
             let chain = alloc::vec![cert.to_der().to_vec()];
             let server_cfg = ServerConfig12::with_ecdsa(chain, key.clone());
-            let client_cfg = ClientConfig12::new(RootCertStore::new()).configure(|opts| {
+            let client_cfg = ClientConfig12::trusting(RootCertStore::new()).configure(|opts| {
                 opts.chain_status = crate::tls::config::ChainStatus::Unchecked;
                 if refuses {
                     opts.client_verifier = Some(Arc::new(Refuses));

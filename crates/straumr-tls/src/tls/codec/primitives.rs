@@ -98,6 +98,16 @@ u16_id!(
 pub struct SignatureScheme(pub u16);
 
 impl SignatureScheme {
+    /// ECDSA with one of the hashes that this crate has.
+    pub(crate) fn is_ecdsa(self) -> bool {
+        matches!(
+            self,
+            Self::ECDSA_SECP256R1_SHA256
+                | Self::ECDSA_SECP384R1_SHA384
+                | Self::ECDSA_SECP521R1_SHA512
+        )
+    }
+
     /// rsa_pkcs1_sha256 (RFC 8446 §4.4.3 forbids in `CertificateVerify`,
     /// retained for the wire-level rejection check in [`Self::is_rsa_pkcs1`]).
     pub const RSA_PKCS1_SHA256: Self = Self(0x0401);

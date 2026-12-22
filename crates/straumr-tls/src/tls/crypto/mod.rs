@@ -33,5 +33,5 @@ pub use suite::SupportedCipherSuite;
 #[allow(unused_imports)]
 pub(crate) use suite::{
     AeadAlg, SigKind, SuiteParams, default_suites, lookup as lookup_suite,
-    lookup_any as lookup_any_suite, lookup_tls12, restriction_allows,
+    lookup_any as lookup_any_suite, lookup_tls12,
 };

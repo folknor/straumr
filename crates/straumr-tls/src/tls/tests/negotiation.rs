@@ -510,7 +510,7 @@ fn all_four_engines_share_configured_inputs_until_edited() {
     drop(Connection::server(&cfg).unwrap());
     let common = translate::common(&cfg);
     for inputs in [
-        &cfg.engines.client12.get().unwrap().common,
+        &cfg.engines.client12.get().unwrap().as_ref().unwrap().common,
         &cfg.engines.client13.get().unwrap().as_ref().unwrap().common,
         &cfg.engines.server12.get().unwrap().as_ref().unwrap().common,
         &cfg.engines.server13.get().unwrap().as_ref().unwrap().common,

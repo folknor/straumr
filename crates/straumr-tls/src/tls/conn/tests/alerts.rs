@@ -407,7 +407,7 @@ fn tls12_server_closes_on_fatal_alert() {
     // A ClientHello arriving afterwards must not start a handshake.
     let mut crng = HmacDrbg::<Sha256>::new(b"alert12-c2", b"nonce", &[]);
     let mut client = crate::tls::conn::ClientConnection12::new(
-        crate::tls::conn::ClientConfig12::new(RootCertStore::new()),
+        crate::tls::conn::ClientConfig12::trusting(RootCertStore::new()),
         loopback(),
         &mut crng,
     )

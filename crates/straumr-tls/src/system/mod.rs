@@ -67,7 +67,10 @@ pub(crate) use path::judge;
 /// [`PlatformVerifierConflict`](crate::tls::ConfigError::PlatformVerifierConflict).
 /// An [`issuer_policy`](ConfigBuilder::issuer_policy) is applied everywhere. On
 /// Windows and macOS that is after the system has accepted, on the path it chose,
-/// and a refusal is final even if another path would have done.
+/// and a refusal is final even if another path would have done. The keys of that
+/// path and the algorithms of its signatures are held to the default policy in the
+/// same way: one with SHA-1, or with an RSA key below 2048 bits, is refused although
+/// the system takes it.
 #[derive(Clone)]
 pub struct SystemTrust(Backend);
 

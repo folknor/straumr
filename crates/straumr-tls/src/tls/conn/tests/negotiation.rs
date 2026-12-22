@@ -399,10 +399,8 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
     }
 }
 
-/// Issue #23: a `ClientConfig12::cipher_suites` restriction is honoured -
-/// the client offers only the listed suite, so the server negotiates it
-/// instead of its top default. Driven through `new()` (not `new_with_offer`)
-/// so the config-level filter is exercised.
+/// The client offers the suites of its plan and no others, so the server
+/// negotiates the one that is left instead of its top default.
 #[test]
 fn tls12_cipher_suite_restriction_is_honoured() {
     let (server_config, cert_der) = rsa_server12();
@@ -414,9 +412,9 @@ fn tls12_cipher_suite_restriction_is_honoured() {
     // Restrict to AES-256-GCM only; the server's default top pick would be
     // AES-128-GCM, so seeing 0xC030 proves the restriction took effect.
     let mut cfg = client_config12(roots);
-    cfg.options().cipher_suites = Some(alloc::vec![
-        crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384
-    ]);
+    cfg.plan
+        .suites
+        .retain(|suite| *suite == CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384);
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
 

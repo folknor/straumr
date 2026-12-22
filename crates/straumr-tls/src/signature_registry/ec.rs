@@ -14,8 +14,8 @@
 //!    signing key makes of it, and permitting such an entry permits its three
 //!    pairs. The modern default does so for all three hashes, so in chains and
 //!    in TLS 1.2 it accepts every pair, provided the key passes the
-//!    policy's key admission (`SignaturePolicy::admit_key`: a named curve
-//!    whose group order meets `min_ec_bits`).
+//!    policy's key admission (`SignaturePolicy::admit_key`: a curve with
+//!    which some signature is permitted).
 //!
 //! ECDSA signatures are DER-encoded `Ecdsa-Sig-Value` per RFC 5480, in both
 //! X.509 chain signatures and TLS 1.3 `CertificateVerify`.
@@ -209,61 +209,33 @@ mod tests {
         by_oid.verify(&pk, b"hi", &sig).unwrap();
     }
 
-    /// Regression: `SignaturePolicy::modern()` floored RSA at 2048 bits but
-    /// had no EC floor, so a sub-256-bit chain signature would have verified
-    /// through the any-curve `ecdsa-with-sha*` entries. Every supported
-    /// curve is at least 256 bits, so the default `min_ec_bits = 256` keeps
-    /// them all; lowering the floor changes nothing and raising it refuses.
+    /// Curves are permitted by name and by use: P-521 signs certificates and no
+    /// handshakes, and neither do the others with SHA-512.
     #[test]
-    fn modern_policy_floors_ec_curve_size() {
+    fn modern_policy_names_its_curves() {
+        use crate::signature_registry::{AlgorithmId as Id, Use};
         let mut rng = HmacDrbg::<Sha256>::new(b"reg-ec-floor", b"n", &[]);
         let modern = SignaturePolicy::modern();
-        let algo = find_by_id(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve);
         for &curve in CurveId::ALL {
-            let key = AnyPublicKey::Ecdsa(
-                BoxedEcdsaPrivateKey::try_generate(curve, &mut rng)
-                    .unwrap()
-                    .public_key(),
-            );
-            assert!(
-                modern.permits(crate::signature_registry::Use::Handshake, algo, &key),
-                "{curve:?}"
-            );
-            assert!(
-                modern.clone().with_min_ec_bits(160).permits(
-                    crate::signature_registry::Use::Handshake,
-                    algo,
-                    &key
-                ),
-                "{curve:?}"
-            );
-            assert!(
-                !modern.clone().with_min_ec_bits(600).permits(
-                    crate::signature_registry::Use::Handshake,
-                    algo,
-                    &key
-                ),
-                "{curve:?}"
-            );
-            assert!(modern.clone().with_min_ec_bits(curve.order_bits()).permits(
-                crate::signature_registry::Use::Handshake,
-                algo,
-                &key
-            ));
-            assert!(
-                !modern
-                    .clone()
-                    .with_min_ec_bits(curve.order_bits() + 1)
-                    .permits(crate::signature_registry::Use::Handshake, algo, &key)
-            );
+            let key = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+            let key = AnyPublicKey::Ecdsa(key.public_key());
+            let handshakes = curve != CurveId::P521;
+            assert_eq!(modern.admit_key(Use::Handshake, &key).is_ok(), handshakes);
+            assert!(modern.admit_key(Use::Chain, &key).is_ok());
+            for (id, sha512) in [
+                (Id::EcdsaSha256AnyCurve, false),
+                (Id::EcdsaSha384AnyCurve, false),
+                (Id::EcdsaSha512AnyCurve, true),
+            ] {
+                let algo = find_by_id(id);
+                assert!(modern.permits(Use::Chain, algo, &key), "{curve:?} {id}");
+                assert_eq!(
+                    modern.permits(Use::Handshake, algo, &key),
+                    handshakes && !sha512,
+                    "{curve:?} {id}"
+                );
+            }
         }
-        // The EC floor never touches non-EC keys.
-        let rsa = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key());
-        assert!(modern.clone().with_min_ec_bits(4096).permits(
-            crate::signature_registry::Use::Handshake,
-            find_by_id(crate::signature_registry::AlgorithmId::PssRsaeSha256),
-            &rsa
-        ));
     }
 
     /// A strict-pair entry refuses a key on another curve, and every EC

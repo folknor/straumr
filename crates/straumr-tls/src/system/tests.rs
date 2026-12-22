@@ -884,14 +884,17 @@ fn system_judges_the_issuers_of_the_path() {
     let both = IssuerPolicy::only_private_p256([sha(&strong_root), sha(&unsent)]);
     assert_eq!(judge(&two, &both), Ok(()));
 
-    // What cannot be read could be a P-256 key.
+    // What cannot be read could have any key, whatever the rule for P-256 says, also
+    // where it stands alone.
     let junk = vec![0x30, 0];
-    assert_eq!(
-        judge(&[&[&leaf, &junk, &strong_root]], &strict),
-        Err(Reason::DisallowedKey.into())
-    );
     let any = IssuerPolicy::accept_p256();
-    assert_eq!(judge(&[&[&leaf, &junk, &strong_root]], &any), Ok(()));
+    for issuers in [&strict, &any, &private(&strong_root)] {
+        let within: [&[&Vec<u8>]; 1] = [&[&leaf, &junk, &strong_root]];
+        let alone: [&[&Vec<u8>]; 2] = [&[&leaf, &strong_root], &[&junk]];
+        for path in [&within[..], &alone] {
+            assert_eq!(judge(path, issuers), Err(Reason::DisallowedKey.into()));
+        }
+    }
     // No path at all is a fault of the platform, not of the server.
     for path in [&[][..], &[&[][..]], &[&[&leaf][..], &[]]] {
         let said = judge(path, &any);

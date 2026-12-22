@@ -8,8 +8,7 @@ use super::{
     ExtensionType, NamedGroup, RawExtension, ReadCursor, SignatureScheme, put_u8, put_u16,
     with_len_u8, with_len_u16, with_len_u24,
 };
-use crate::signature_registry::Use;
-use crate::tls::{Error, ProtocolVersion, Versions};
+use crate::tls::{Error, ProtocolVersion};
 use alloc::vec::Vec;
 
 /// The TLS 1.3 messages in which a server sends extensions.
@@ -152,24 +151,27 @@ pub(crate) fn parse_supported_groups(body: &[u8]) -> Result<Vec<NamedGroup>, Err
     Ok(out)
 }
 
-/// `signature_algorithms_cert`: what `policy` takes from whoever signed the peer's
-/// certificates, in any of `versions`.
-pub(crate) fn certificate_schemes(
-    policy: &crate::signature_registry::SignaturePolicy,
-    versions: Versions,
-) -> RawExtension {
-    let schemes = policy.schemes(versions, Use::Chain);
-    (
-        ExtensionType::SIGNATURE_ALGORITHMS_CERT,
-        signature_algorithms_list(&schemes).1,
-    )
+/// `signature_algorithms_cert` listing `schemes`, in order. The list may not be empty
+/// (RFC 8446 §4.2.3). If nothing in a chain is permitted, as with a pinned leaf, there
+/// is no extension, and the peer goes by the list for handshakes.
+pub(crate) fn certificate_schemes(schemes: &[SignatureScheme]) -> Option<RawExtension> {
+    (!schemes.is_empty()).then(|| {
+        (
+            ExtensionType::SIGNATURE_ALGORITHMS_CERT,
+            signature_algorithms_list(schemes).1,
+        )
+    })
 }
 
 /// The TLS 1.3 handshake schemes of the default policy.
 #[cfg(test)]
 pub(crate) fn signature_algorithms() -> RawExtension {
-    let policy = crate::signature_registry::SignaturePolicy::modern();
-    signature_algorithms_list(&policy.schemes(Versions::Tls13, Use::Handshake))
+    let request = crate::tls::plan::CertificateRequestPlan::new(
+        crate::tls::ProtocolVersion::TLSv1_3,
+        &crate::signature_registry::SignaturePolicy::modern(),
+        &crate::tls::IssuerPolicy::default(),
+    );
+    signature_algorithms_list(&request.schemes)
 }
 
 /// `signature_algorithms` listing `schemes`, in order.

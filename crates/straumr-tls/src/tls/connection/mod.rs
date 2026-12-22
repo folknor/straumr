@@ -175,7 +175,7 @@ impl Connection {
     /// Build a client connection for the versions with usable groups, suites and
     /// signatures.
     pub fn client(config: &Config) -> Result<Self, Error> {
-        let versions = config.client_versions()?;
+        let versions = config.client_plan()?.versions;
         if config.server_auth.requires_name() && config.server_name.is_none() {
             return Err(Error::MissingServerName);
         }
@@ -225,7 +225,7 @@ impl Connection {
     /// Build a server connection for the versions with usable groups and suites.
     /// Requires `config.identity.is_some()`.
     pub fn server(config: &Config) -> Result<Self, Error> {
-        let versions = config.server_versions()?;
+        let versions = config.server_plan()?.versions;
         if config.identity.is_none() {
             return Err(ConfigError::MissingIdentity.into());
         }

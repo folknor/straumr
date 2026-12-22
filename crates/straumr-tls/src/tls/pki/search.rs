@@ -29,7 +29,7 @@ use super::{
 pub(in crate::tls) use crate::x509::cert::ChainPurpose;
 use crate::x509::cert::{CaConstraints, CertFields, ParsedCert};
 use crate::{
-    signature_registry::{SignaturePolicy, SignatureRefusal},
+    signature_registry::{SignaturePolicy, SignatureRefusal, Use},
     tls::{Error, conn::peer::Trust},
     x509::{
         AnyPublicKey, CaStatus, Certificate, KeyUsageBit, NameConstraints, OcspResponse, Time,
@@ -595,9 +595,15 @@ impl Verifier<'_> {
             return Err(CertificateReason::InvalidSerial);
         }
         let fingerprint = self.rules.roots.check_distrust(cert.der, cert.spki)?;
+        // The leaf signs the handshake, and may do so by other rules.
+        let usage = if index == 0 {
+            Use::Handshake
+        } else {
+            Use::Chain
+        };
         self.rules
             .policy
-            .admit_key(&key)
+            .admit_key(usage, &key)
             .map_err(|_| CertificateReason::DisallowedKey)?;
         let role = if index == 0 {
             CaRole::Leaf
@@ -1215,7 +1221,7 @@ mod tests {
         .unwrap();
         let key = IssuerKey::new(
             SignaturePolicy::modern()
-                .key_from_spki(cert.spki_der().unwrap())
+                .key_from_spki(Use::Chain, cert.spki_der().unwrap())
                 .unwrap(),
         );
         let cert = Certificate::decode_checked(cert.to_der()).unwrap().fields;
@@ -1349,16 +1355,17 @@ mod tests {
 
         // The key of an anchor is held to the policy when it is used, one the
         // peer sent before that.
-        let strict = SignaturePolicy::modern().with_min_ec_bits(384);
+        use crate::signature_registry::AlgorithmId as Id;
+        let strict = SignaturePolicy::empty()
+            .permit(Id::EcdsaP384Sha256)
+            .permit(Id::EcdsaP384Sha384);
         let strong = Party::new("strong", P384, Some(&root), false, None);
         assert_eq!(
             fault(&[&root], &none, &strict, &[&strong]),
             Reason::DisallowedKey.into()
         );
         // The algorithm comes first, and it is the child's.
-        let sha384 = SignaturePolicy::empty()
-            .permit(crate::signature_registry::AlgorithmId::EcdsaSha384AnyCurve)
-            .with_min_ec_bits(384);
+        let sha384 = SignaturePolicy::empty().permit(Id::EcdsaP384Sha384);
         assert_eq!(
             fault(&[&root], &none, &sha384, &[&strong]),
             Fault::at(Reason::DisallowedAlgorithm, 0)

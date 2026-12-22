@@ -100,26 +100,26 @@ pub mod oid {
     pub const ID_X25519: &[u64] = &[1, 3, 101, 110];
 
     // Algorithms this crate does not implement. Tests check that they are
-    // refused, and the path a platform chose may have keys of them.
-    #[cfg(any(test, feature = "system-trust"))]
+    // refused.
+    #[cfg(test)]
     pub(crate) const SECP256K1: &[u64] = &[1, 3, 132, 0, 10];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const SM2_P256V1: &[u64] = &[1, 2, 156, 10197, 1, 301];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const SECP224R1: &[u64] = &[1, 3, 132, 0, 33];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const BRAINPOOL_P224R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 5];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const BRAINPOOL_P256R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 7];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const BRAINPOOL_P320R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 9];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const BRAINPOOL_P384R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 11];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const BRAINPOOL_P512R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 13];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const ID_ED448: &[u64] = &[1, 3, 101, 113];
-    #[cfg(any(test, feature = "system-trust"))]
+    #[cfg(test)]
     pub(crate) const ID_ML_DSA_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
 
     /// `id-at-commonName` (2.5.4.3).

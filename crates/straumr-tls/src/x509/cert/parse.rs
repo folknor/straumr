@@ -3433,10 +3433,14 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         cert.verify_signature_with_policy(&key, &legacy).unwrap();
         // The policy that admits the key also reads it, and the one that
         // refuses it refuses at the read.
-        let read = legacy.key_from_spki(spki).unwrap();
+        let read = legacy
+            .key_from_spki(crate::signature_registry::Use::Chain, spki)
+            .unwrap();
         cert.verify_signature_with_policy(&read, &legacy).unwrap();
         assert_eq!(
-            SignaturePolicy::modern().key_from_spki(spki).err(),
+            SignaturePolicy::modern()
+                .key_from_spki(crate::signature_registry::Use::Chain, spki)
+                .err(),
             Some(Error::UnsupportedAlgorithm)
         );
 

@@ -25,7 +25,6 @@ use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
 use crate::rng::RngCore;
 #[cfg(test)]
 use crate::rsa::BoxedRsaPrivateKey;
-use crate::signature_registry::Use;
 use crate::tls::SupportedCipherSuite;
 #[cfg(test)]
 use crate::tls::codec::CipherSuite;
@@ -38,7 +37,8 @@ use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
     finished_verify_data, kex, tls_exporter,
 };
-use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey, Versions};
+use crate::tls::plan::CertificateRequestPlan;
+use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
 use alloc::vec::Vec;
 
 use std::sync::Arc;
@@ -67,6 +67,8 @@ pub(crate) struct ServerConfig {
     pub(crate) groups: Vec<NamedGroup>,
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<SuiteParams>,
+    /// What is asked of a client that has to authenticate.
+    pub(crate) request: CertificateRequestPlan,
 }
 
 impl ServerConfig {
@@ -91,6 +93,11 @@ impl ServerConfig {
         identity: Arc<crate::tls::opts::EngineIdentity>,
     ) -> Self {
         ServerConfig {
+            request: CertificateRequestPlan::new(
+                ProtocolVersion::TLSv1_3,
+                &common.signature_policy,
+                &common.issuer_policy,
+            ),
             common,
             identity,
             stapled_crl: None,
@@ -1434,13 +1441,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         with_len_u24(&mut msg, |b| {
             b.push(0); // certificate_request_context = empty
             with_len_u16(b, |exts| {
-                let policy = &self.config.common.signature_policy;
-                for (ty, body) in [
-                    ext::signature_algorithms_list(
-                        &policy.schemes(Versions::Tls13, Use::Handshake),
-                    ),
-                    ext::certificate_schemes(policy, Versions::Tls13),
-                ] {
+                let request = &self.config.request;
+                let own = ext::signature_algorithms_list(&request.schemes);
+                let chain = ext::certificate_schemes(&request.certificate_schemes);
+                for (ty, body) in core::iter::once(own).chain(chain) {
                     crate::tls::codec::put_u16(exts, ty.0);
                     crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
                 }
@@ -1523,11 +1527,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // client, the signature algorithm MUST be one offered in the server's
         // CertificateRequest message". A scheme outside that list is a protocol
         // violation even if the signature registry could verify it.
-        let policy = &self.config.common.signature_policy;
-        if !policy
-            .schemes(Versions::Tls13, Use::Handshake)
-            .contains(&scheme)
-        {
+        if !self.config.request.schemes.contains(&scheme) {
             return Err(Error::IllegalParameter);
         }
 

@@ -507,7 +507,9 @@ mod tests {
             ),
         ];
 
-        let policy = SignaturePolicy::modern();
+        // Not part of the default policy.
+        let policy = SignaturePolicy::modern()
+            .permit(crate::signature_registry::AlgorithmId::EcdsaP521Sha512);
         for (key, pk, want_scheme) in &cases {
             let form = match pk {
                 AnyPublicKey::RsaPss(_, restriction) => LeafRsaForm::RsaPss(*restriction),
@@ -521,7 +523,7 @@ mod tests {
                 find_by_tls_scheme(version, Use::Handshake, scheme).expect("scheme in registry");
             assert!(
                 policy.permits(Use::Handshake, algo, pk),
-                "modern() must permit {}",
+                "the policy must permit {}",
                 algo.id()
             );
             verify_signature(TLS13, scheme, pk, &content, &sig, &policy)

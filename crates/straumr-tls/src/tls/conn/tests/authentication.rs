@@ -569,7 +569,7 @@ fn client12_before_the_flight(
     }
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
-    let config = ClientConfig12::new(roots).configure(|opts| {
+    let config = ClientConfig12::trusting(roots).configure(|opts| {
         opts.clock = std::sync::Arc::<ScriptedClock>::clone(clock);
         opts.client_verifier = Some(std::sync::Arc::<SeenTimes>::clone(verifier));
     });

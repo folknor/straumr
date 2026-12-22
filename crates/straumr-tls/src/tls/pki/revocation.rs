@@ -25,7 +25,7 @@ use crate::x509::{
     ocsp::{Embedded, OcspCheckError},
 };
 
-use crate::signature_registry::SignaturePolicy;
+use crate::signature_registry::{SignaturePolicy, Use};
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspSigner, Time};
 use alloc::boxed::Box;
 
@@ -103,7 +103,7 @@ impl OcspResponse {
         // Read and admitted by the same policy that judges the chain, so a
         // lowered RSA floor that verifies the chain also reads its issuer
         // here.
-        let issuer_key = opts.policy.key_from_spki(issuer_spki_der)?;
+        let issuer_key = opts.policy.key_from_spki(Use::Chain, issuer_spki_der)?;
         // The issuer's name as the certificate has it, for the `CertID` and beside
         // the other for the signer. A platform can pair two certificates whose
         // names are equal and encoded differently.

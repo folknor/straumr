@@ -68,6 +68,15 @@ impl IssuerPolicy {
         self.0 != P256::Accepted
     }
 
+    /// Whether no anchor makes a P-256 issuer acceptable.
+    pub(crate) fn refuses_p256_always(&self) -> bool {
+        match &self.0 {
+            P256::Accepted => false,
+            P256::Private(anchors) => anchors.is_empty(),
+            P256::Refused => true,
+        }
+    }
+
     /// Whether issuers of a path that ends at this certificate may have P-256
     /// keys, itself included.
     pub(crate) fn permits_p256_below(&self, anchor_sha256: &[u8; 32]) -> bool {

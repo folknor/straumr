@@ -7,7 +7,8 @@ use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
     AlertDescription, CertificateError, CertificatePolicy, CertificateVerifier, ClientAuth, Config,
-    ConfigBuilder, Connection, Error, PeerCertificates, ProtocolVersion, SigningKey, VerifierError,
+    ConfigBuilder, Connection, Error, NamedGroup, PeerCertificates, ProtocolVersion, SigningKey,
+    VerifierError,
 };
 use crate::x509::{AnyPublicKey, CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::{string::ToString, sync::Arc, vec, vec::Vec};
@@ -86,76 +87,98 @@ fn a_peer_without_the_key_of_its_certificate_is_no_bad_certificate() {
     }
 }
 
-/// The outcomes of `v` with this policy in either role, each time against a peer
-/// with a P-256 key. The leaves are pinned, so no signature in a chain comes first.
-fn under(policy: &SignaturePolicy, v: ProtocolVersion) -> [(Verdict, Verdict); 2] {
-    let ends = Ends::new();
-    let as_client = connect(
-        verifying_client(v, v, roots_of(&ends.server.0)).signature_policy(policy.clone()),
-        ends.server(v),
-    );
-    let as_server = connect(
-        ends.identified(v),
-        ends.server(v)
-            .client_auth(ClientAuth::new(roots_of(&ends.client.0), true))
-            .verification_time(now())
-            .signature_policy(policy.clone()),
-    );
-    [as_client, as_server]
-}
-
 /// TLS 1.2 and TLS 1.3 give one scheme number to two things: ECDSA with SHA-256 and
 /// any curve, and with P-256. Whichever of the two a policy permits, a P-256 key
-/// may sign in both versions, since that is what either says.
+/// may sign in both versions, since that is what either says. The leaves are pinned, so
+/// no signature in a chain comes first.
 #[test]
 fn a_policy_means_the_same_in_both_versions() {
+    let ends = Ends::new();
     for id in [
         AlgorithmId::EcdsaP256Sha256,
         AlgorithmId::EcdsaSha256AnyCurve,
     ] {
         for v in VERSIONS {
             let policy = SignaturePolicy::empty().permit(id);
+            // No P-384 among the groups, or a TLS 1.2 server could have such a key.
+            let client = verifying_client(v, v, roots_of(&ends.server.0))
+                .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
+                .signature_policy(policy.clone());
             let fine = (Ok(()), Ok(()));
-            assert_eq!(under(&policy, v), [fine.clone(), fine], "{id} {v:?}");
+            assert_eq!(connect(client, ends.server(v)), fine, "{id} {v:?}");
+            assert_eq!(asking_under(&ends, policy, v), fine, "{id} {v:?}");
         }
     }
 }
 
-/// The wire has no words in TLS 1.2 for SHA-256 with P-384 alone. A peer that takes
-/// the offer with another curve is refused, and the error names what would have to
-/// be permitted.
-#[test]
-fn a_signature_outside_the_policy_names_the_algorithm() {
-    let refused = || {
-        Err(Error::DisallowedSignature {
-            scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
-            algorithm: AlgorithmId::EcdsaP256Sha256,
-        })
-    };
-    let policy = SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha256);
-    assert_eq!(
-        under(&policy, ProtocolVersion::TLSv1_2),
-        [(refused(), hears(51)), (hears(51), refused())]
-    );
+/// A server that has clients authenticate by `policy`, and a client with a P-256 key.
+fn asking_under(ends: &Ends, policy: SignaturePolicy, v: ProtocolVersion) -> (Verdict, Verdict) {
+    let server = ends
+        .server(v)
+        .client_auth(ClientAuth::new(roots_of(&ends.client.0), true))
+        .verification_time(now())
+        .signature_policy(policy);
+    connect(ends.identified(v), server)
 }
 
-/// One list of schemes serves both versions, so a server of TLS 1.3 can pick one that
-/// was listed for TLS 1.2. It did nothing wrong, and is told what the policy says.
+/// A TLS 1.2 server has no words for the curves of clients. One that takes the offer
+/// with another curve is refused, and the error names what would have to be permitted.
+/// If nothing is with its key, the key is at fault.
 #[test]
-fn a_scheme_offered_for_the_other_version_is_the_policys_to_refuse() {
+fn a_signature_outside_the_policy_names_the_algorithm() {
     let ends = Ends::new();
-    let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
-    let policy = SignaturePolicy::empty()
-        .permit(AlgorithmId::EcdsaP384Sha256)
-        .permit(AlgorithmId::EcdsaP384Sha384);
+    let v = ProtocolVersion::TLSv1_2;
+    let p384 = SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha256);
+    let mixed = p384.clone().permit(AlgorithmId::EcdsaP256Sha384);
     let refused = Error::DisallowedSignature {
         scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
         algorithm: AlgorithmId::EcdsaP256Sha256,
     };
-    let roots = roots_of(&ends.server.0);
-    let client = verifying_client(v12, v13, roots).signature_policy(policy);
-    let outcome = connect(client, ends.server(v13));
-    assert_eq!(outcome, (Err(refused), hears(51)));
+    assert_eq!(asking_under(&ends, mixed, v), (hears(51), Err(refused)));
+    let (told, refused) = asking_under(&ends, p384, v);
+    assert_eq!(refused, Err(Fault::at(Reason::DisallowedKey, 0).into()));
+    told.unwrap_err();
+}
+
+/// The certificates of a TLS 1.2 client are signed as the server asks, or it has none
+/// for it. It keeps to itself who it is, and an optional request ends well. TLS 1.3
+/// encrypts them and leaves it to the server.
+#[test]
+fn a_client_sends_no_chain_that_the_server_cannot_take() {
+    let ends = Ends::new();
+    // The client's leaf is signed with SHA-256.
+    let sha384 = SignaturePolicy::empty()
+        .permit(AlgorithmId::EcdsaP256Sha384)
+        .permit(AlgorithmId::EcdsaP384Sha384);
+    let key = crate::test_util::p384_key(b"unlisted client");
+    let public = AnyPublicKey::Ecdsa(key.public_key());
+    let leaf = ends.ca.certify(&public, "client.example", 9, &validity());
+    let own = self_signed(&CertSigner::Ecdsa(&key), &validity());
+    for (chain, listed) in [(&leaf, false), (&own, true)] {
+        for required in [false, true] {
+            let v = ProtocolVersion::TLSv1_2;
+            let client = unverifying_client(v, v)
+                .identity(vec![chain.clone()], SigningKey::Ecdsa(key.clone()));
+            let server = ends
+                .server(v)
+                .client_auth(ClientAuth::new(roots_of(chain), required))
+                .verification_time(now())
+                .signature_policy(sha384.clone());
+            let mut server = Connection::server(&server.build().unwrap()).unwrap();
+            let out = run(
+                &mut Connection::client(&client.build().unwrap()).unwrap(),
+                &mut server,
+            );
+            let expected = if listed || !required {
+                Ok(())
+            } else {
+                Err(Error::CertificateRequired)
+            };
+            assert_eq!(out.server, expected, "{listed} {required}");
+            let seen = server.peer_certificates().is_some();
+            assert_eq!(seen, listed, "{listed} {required}");
+        }
+    }
 }
 
 /// A list of signature schemes cannot be empty (RFC 8446 section 4.2.3). Where the
@@ -198,10 +221,15 @@ fn a_version_without_permitted_signatures_is_off() {
             policy = policy.permit(id);
         }
         let client = verifying_client(lowest, highest, ends.ca.roots())
+            .key_exchange_groups(&[NamedGroup::Secp384r1])
             .signature_policy(policy.clone())
             .build()
             .unwrap();
-        assert_eq!(client.client_versions(), expected, "{permitted:?}");
+        assert_eq!(
+            client.client_plan().map(|p| p.versions),
+            expected,
+            "{permitted:?}"
+        );
         let made = Connection::client(&client).map(|_| ());
         assert_eq!(made, expected.clone().map(|_| ()).map_err(Error::from));
 
@@ -213,13 +241,21 @@ fn a_version_without_permitted_signatures_is_off() {
         )
         .signature_policy(policy);
         let quiet = server.build().unwrap();
-        assert_eq!(quiet.server_versions(), quiet.versions(), "{permitted:?}");
+        assert_eq!(
+            quiet.server_plan().map(|p| p.versions),
+            quiet.versions(),
+            "{permitted:?}"
+        );
         let asking = quiet
             .to_builder()
             .client_auth(ClientAuth::new(ends.ca.roots(), false))
             .build()
             .unwrap();
-        assert_eq!(asking.server_versions(), expected, "{permitted:?}");
+        assert_eq!(
+            asking.server_plan().map(|p| p.versions),
+            expected,
+            "{permitted:?}"
+        );
     }
 }
 

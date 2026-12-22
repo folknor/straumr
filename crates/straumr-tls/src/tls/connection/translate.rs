@@ -4,7 +4,6 @@
 
 use crate::tls::ReferenceName;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use super::super::config::{
     Config, ConfigError, NameCheck, PlatformVerifier, ServerAuth, Versions,
@@ -109,12 +108,8 @@ pub(super) fn common(cfg: &Config) -> Arc<EngineCommon> {
 }
 
 fn tls13_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig, Error> {
-    let mut cc = super::super::conn::ClientConfig::from_common(common(cfg));
-    let offer = cfg.client_groups();
-    cc.shares = groups::wire(&groups::first_shares(&offer, cfg.key_shares.as_deref())?);
-    cc.groups = groups::wire(&offer);
-    cc.offer_tls12 = cfg.client_versions()? == Versions::Both;
-    Ok(cc)
+    let plan = cfg.client_plan()?;
+    Ok(super::super::conn::ClientConfig::new(common(cfg), plan))
 }
 
 pub(super) fn build_tls13_client(
@@ -131,13 +126,12 @@ pub(super) fn build_tls13_client(
 /// Assembles the per-engine TLS 1.2 client config from the public `Config`.
 /// Shared by [`build_tls12_client`] (fresh handshake) and
 /// [`Downgrade::adopt`] (version-spanning downgrade).
-fn tls12_client_config(cfg: &Config) -> super::super::conn::ClientConfig12 {
-    let mut cc = super::super::conn::ClientConfig12::from_common(common(cfg));
-    cc.groups = groups::wire12(&cfg.client_groups());
-    cc
+fn tls12_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig12, Error> {
+    let plan = cfg.client_plan()?;
+    Ok(super::super::conn::ClientConfig12::new(common(cfg), plan))
 }
 
-fn client12(cfg: &Config) -> super::super::conn::ClientConfig12 {
+fn client12(cfg: &Config) -> Result<super::super::conn::ClientConfig12, Error> {
     cfg.engines
         .client12
         .get_or_init(|| tls12_client_config(cfg))
@@ -158,7 +152,7 @@ impl Downgrade {
     /// cannot have one: that fails only a server that does pick TLS 1.2.
     pub(super) fn new(cfg: &Config) -> Result<Self, Error> {
         Ok(Downgrade {
-            config: client12(cfg),
+            config: client12(cfg)?,
             server_name: cfg.server_name.clone(),
             rng: config_rng(cfg)?,
         })
@@ -189,7 +183,7 @@ impl Downgrade {
 pub(super) fn build_tls12_client(
     cfg: &Config,
 ) -> Result<super::super::conn::ClientConnection12, Error> {
-    let cc = client12(cfg);
+    let cc = client12(cfg)?;
     super::super::conn::ClientConnection12::new(cc, cfg.server_name.clone(), &mut config_rng(cfg)?)
 }
 
@@ -204,22 +198,10 @@ fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig,
     #[cfg(test)]
     sc.chain_ocsp_responses
         .clone_from(&cfg.chain_ocsp_responses);
-    sc.groups = groups::wire(&cfg.server_groups());
-    sc.cipher_suites = server_suites(cfg, ProtocolVersion::TLSv1_3);
+    let plan = cfg.server_plan()?;
+    sc.groups = groups::wire(&plan.groups);
+    sc.cipher_suites = plan.suites(ProtocolVersion::TLSv1_3);
     Ok(sc)
-}
-
-/// Only an absent restriction selects the defaults. A present list may
-/// project to no suites at all for one of the versions.
-fn server_suites(cfg: &Config, version: ProtocolVersion) -> Vec<crate::tls::crypto::SuiteParams> {
-    match &cfg.cipher_suites {
-        None => crate::tls::crypto::default_suites(version),
-        Some(list) => list
-            .iter()
-            .map(|s| s.params())
-            .filter(|s| s.version() == version)
-            .collect(),
-    }
 }
 
 /// The TLS 1.3 server engine configuration, translated once per `Config`
@@ -265,9 +247,10 @@ fn tls12_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig1
         .clone()
         .ok_or(ConfigError::MissingIdentity)?;
     let mut sc = super::super::conn::ServerConfig12::from_common(common, identity);
-    sc.groups = groups::wire12(&cfg.server_groups());
-    sc.cipher_suites = server_suites(cfg, ProtocolVersion::TLSv1_2);
+    let plan = cfg.server_plan()?;
+    sc.groups = groups::wire12(&plan.groups);
+    sc.cipher_suites = plan.suites(ProtocolVersion::TLSv1_2);
     // The sentinel describes the original offer, before projecting onto 1.2.
-    sc.supports_tls13 = cfg.server_versions()? != Versions::Tls12;
+    sc.supports_tls13 = plan.versions != Versions::Tls12;
     Ok(sc)
 }

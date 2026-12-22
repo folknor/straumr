@@ -21,6 +21,7 @@ pub(crate) mod opts;
 pub(crate) mod pair;
 pub(crate) mod peek;
 pub(crate) mod pki;
+pub(crate) mod plan;
 pub(crate) mod refusal;
 mod secret;
 mod signer;

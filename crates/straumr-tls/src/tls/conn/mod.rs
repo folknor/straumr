@@ -1,6 +1,5 @@
 //! Connection state machines over the sans-I/O [`record13::ConnectionCore`].
 
-use crate::tls::SupportedCipherSuite;
 mod client;
 mod client12;
 mod common;
@@ -23,47 +22,6 @@ pub(crate) use server12::ServerConfig12;
 pub(crate) use server12::ServerConnection12;
 
 use crate::tls::codec::CipherSuite;
-use alloc::vec::Vec;
-
-/// Applies an optional client cipher-suite restriction to an engine's
-/// `supported` set (in that engine's preference order).
-///
-/// `None` returns the full `supported` set. `Some(list)` keeps only the suites
-/// present in BOTH `list` and `supported`, ordered by `list` (the caller's
-/// preference) - the curl `--ciphers` semantics.
-///
-/// Fail-closed: if the intersection is empty the restriction excludes
-/// everything this engine could ever offer - `supported` already spans every
-/// protocol version the engine is configured to negotiate, so an empty
-/// intersection means no enabled version has anything left.
-/// That surfaces as [`ConfigError::NoUsableCipherSuites`](crate::tls::ConfigError::NoUsableCipherSuites) instead of silently
-/// widening the offer back to the full set: a typo'd suite ID must not
-/// re-enable suites the caller deliberately disabled. A restriction that
-/// matches only SOME of the engine's versions is fine - the unmatched
-/// versions are simply never negotiated because none of their suites are
-/// offered.
-pub(crate) fn select_offered_suites(
-    restriction: &Option<Vec<SupportedCipherSuite>>,
-    supported: &[CipherSuite],
-) -> Result<Vec<CipherSuite>, crate::tls::Error> {
-    match restriction {
-        None => Ok(supported.to_vec()),
-        Some(list) => {
-            let picked: Vec<CipherSuite> = list
-                .iter()
-                .map(|id| id.params().suite)
-                .filter(|s| supported.contains(s))
-                .collect();
-            if picked.is_empty() {
-                Err(crate::tls::Error::Config(
-                    crate::tls::ConfigError::NoUsableCipherSuites,
-                ))
-            } else {
-                Ok(picked)
-            }
-        }
-    }
-}
 
 /// The cipher suite a server negotiates: `candidates` is everything it
 /// accepts, in its own preference order, and `offered` the ClientHello's

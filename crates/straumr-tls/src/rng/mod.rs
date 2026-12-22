@@ -40,6 +40,7 @@ pub(crate) use hmac_drbg::rfc6979;
 
 /// The requested random output could not be produced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RngError {
     /// A system call or device operation returned an OS error.
     Os(i32),

@@ -233,10 +233,10 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         .unwrap();
         assert_eq!(conn.extended_master_secret(), None);
         let handshake = TlsStream::new(socket, conn);
-        // Modern verification policy excludes PKCS#1 SHA-512. A server
-        // restricted to it must fail to find a shared signature scheme.
+        // No handshake of a public server is signed with PKCS#1 and SHA-512 or with
+        // P-521. A server restricted to that must fail to find a shared scheme.
         // The reverse direction tests signing for a peer requesting it.
-        if !server && scheme == "rsa_pkcs1_sha512" {
+        if !server && (scheme == "rsa_pkcs1_sha512" || kind == "p521") {
             use straumr_tls::tls::{AlertDescription, Error};
             let err = handshake.expect_err("client offered a prohibited scheme");
             assert!(matches!(

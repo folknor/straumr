@@ -54,15 +54,29 @@ Use its `codepoint()` or `name()` for diagnostics. Signers, pending requests
 and `Connection::peer_signature_scheme` use
 `signature_registry::SignatureScheme`.
 
-`ConfigBuilder::signature_policy` decides which signatures of the peer count, and
-the schemes offered follow from it. A scheme can mean different things: in TLS 1.2
-`0x0403` is ECDSA with SHA-256 and any curve, in TLS 1.3 with P-256. A policy knows
-curves and hashes in pairs, and the entries for any curve stand for three pairs
-each. So a policy can permit less than the wire can say in TLS 1.2, and a peer
-that signs with another curve is then refused with `Error::DisallowedSignature`,
-which names the pair. A version for which the policy leaves nothing is off for
-clients and for servers that ask for a certificate. Without any left the
+`ConfigBuilder::signature_policy` decides which signatures of the peer count. A key
+with which it permits none for the use at hand is refused as a key. By default
+handshakes are signed with RSA, P-256 or P-384, and not with ECDSA and SHA-512. P-521
+counts in certificate chains only.
+
+The offer follows from the policy, the groups and the suites together. A scheme can
+mean different things: in TLS 1.2 `0x0403` is ECDSA with SHA-256 and any curve, in
+TLS 1.3 with P-256. In TLS 1.2 the curve of a server's key is one of the client's
+groups. So a client offers the ECDSA suites of TLS 1.2 only if every scheme it lists is
+acceptable with every curve among its groups, and in TLS 1.3 as well if it offers that. It
+keeps its groups and TLS 1.3 before it keeps those suites. A list of groups without
+P-256 and P-384 leaves the RSA suites of TLS 1.2. A version for which nothing is left is
+off for clients and for servers that ask for a certificate. Without any left the
 connection cannot be made: `ConfigError::NoUsableSignatureSchemes`.
+
+Two things cannot be said on the wire and are checked on the key alone: the size of an
+RSA key, and in TLS 1.2 the curve of a client's key. A client that signs with a curve
+the policy does not have for that hash is refused with `Error::DisallowedSignature`, which
+names the pair.
+
+A TLS 1.2 client sends its certificates only if the server listed the algorithms they
+are signed with, as [RFC 5246 section 7.4.4](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4.4)
+has it. Self-signed ones are exempt.
 
 Check `peer_certificates()` for the credentials presented, once the handshake has
 completed.
@@ -170,6 +184,7 @@ examples and the code responsible for each rule.
 | Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
 | [Key updates](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3): who is silent answers once, one request at a time, and the limit of a sender | `conn/record13.rs` | `a_silent_endpoint_answers_once_and_again_before_its_data`, `a_request_waits_for_the_one_before_it`, `there_is_a_last_key_update` |
+| An offer that says only what is accepted, and a request that names the keys that can answer | `plan.rs`, all engines | `every_choice_of_a_server_is_acceptable`, `tls12_offers_ecdsa_only_if_every_answer_is_acceptable`, `what_tls12_cannot_have_is_still_offered_in_tls13`, `a_request_names_the_kinds_of_keys_that_can_answer`, `a_client_sends_no_chain_that_the_server_cannot_take` |
 | What a [signature scheme](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.3) stands for in each version, in offers and checks alike, and no empty lists | `../signature_registry/`, `config.rs`, `crypto/sign.rs`, `codec/handshake12.rs` | `a_tls_scheme_has_one_meaning_for_a_version_and_use`, `a_policy_means_the_same_in_both_versions`, `a_version_without_permitted_signatures_is_off`, `certificate_request_12_has_no_empty_vectors` |
 | [Record size limits](https://www.rfc-editor.org/rfc/rfc8449.html#section-4) as the version has them | `config.rs`, both TLS 1.2 engines | `a_record_size_limit_is_announced_as_its_version_has_it` |
 | TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes` |
@@ -181,6 +196,7 @@ examples and the code responsible for each rule.
 | [OCSP responses on any certificate](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.2.1), judged on the path that is accepted | `pki/search.rs`, `pki/revocation.rs`, `conn/client.rs` | `a_staple_on_an_issuer_is_judged_like_one_on_the_leaf`, `a_refused_staple_leaves_another_path`, `a_response_is_judged_by_whoever_it_names`, `a_client_with_nothing_but_pins_asks_for_no_responses`, `openssl_staples_for_the_whole_chain` |
 | A refusal has the alert its version asks for: [RFC 8446 section 4.4.3](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.3), [RFC 5246 section 7.4.6](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4.6). A verifier that could not check refuses nobody | `error.rs`, `refusal.rs`, `conn/peer.rs`, `crypto/sign.rs` | `a_peer_without_the_key_of_its_certificate_is_no_bad_certificate`, `a_missing_client_certificate_has_the_alert_of_its_version`, `a_verifier_that_cannot_check_is_told_from_one_that_refuses` |
 | The keys of issuers follow the `IssuerPolicy`, on every path and for both roles, and a refused path hides no other | `pki/issuers.rs`, `pki/search.rs`, `conn/peer.rs`, `connection/translate.rs`, `../system/path.rs` | `every_issuer_is_judged_and_the_leaf_is_not`, `a_private_authority_is_exempt_only_as_the_named_anchor`, `refused_issuers_cost_the_others_nothing`, `a_handshake_applies_the_issuer_policy`, `system_judges_the_issuers_of_the_path` |
+| The path that Windows or macOS chose has only permitted keys and signatures | `../system/path.rs` | `the_operation_is_worked_out_from_the_real_key`, `a_key_that_is_not_permitted_by_name_is_none`, `system_judges_the_issuers_of_the_path` |
 | Offered PSKs, early data and session tickets lead to a full handshake or a refusal | `codec/extension.rs`, `codec/handshake.rs`, `conn/server.rs`, `conn/record13.rs`, both client engines | `an_offered_psk_is_checked_and_passed_over`, `openssl_clients_with_a_psk_get_a_full_handshake`, `the_second_hello_ends_the_early_data`, `skip_early_data_budget_is_bounded`, `unasked_session_tickets_are_dropped`, `client12_refuses_a_session_ticket`, `client_hellos_ask_for_no_tickets` |
 | Ed25519 authenticates nobody | `signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |
 
@@ -189,5 +205,6 @@ supports X25519MLKEM768, the EMS switch and `s_server -status_all` (3.6). The lo
 in both directions. The suite tests cross compatible group and signing
 choices, check client certificates per suite, and force a retry on each
 TLS 1.3 suite. The TLS 1.2 PKCS#1 SHA-512 case expects refusal
-by the default client signature policy and successful server signing.
+by the default client signature policy and successful server signing, and a P-521
+identity is refused likewise.
 Run `brokkr test -p straumr-tls tokio_starttls` for the one-byte duplex test.

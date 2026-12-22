@@ -438,11 +438,24 @@ impl CaFixture {
         validity: &Validity,
     ) -> (Vec<u8>, SigningKey) {
         let key = ecdsa_key(seed);
-        let der = Certificate::issue_general(
+        let public = crate::x509::AnyPublicKey::Ecdsa(key.public_key());
+        let der = self.certify(&public, name, serial, validity);
+        (der, SigningKey::Ecdsa(key))
+    }
+
+    /// The same for a key of the caller's.
+    pub(super) fn certify(
+        &self,
+        key: &crate::x509::AnyPublicKey,
+        name: &str,
+        serial: u64,
+        validity: &Validity,
+    ) -> Vec<u8> {
+        Certificate::issue_general(
             &CertSigner::Ecdsa(&self.ca_key),
             &self.ca_name,
             &DistinguishedName::common_name(name),
-            &crate::x509::AnyPublicKey::Ecdsa(key.public_key()),
+            key,
             validity,
             serial,
             false,
@@ -450,8 +463,7 @@ impl CaFixture {
         )
         .unwrap()
         .to_der()
-        .to_vec();
-        (der, SigningKey::Ecdsa(key))
+        .to_vec()
     }
 
     pub(super) fn roots(&self) -> RootCertStore {
@@ -2069,16 +2081,16 @@ fn a_configuration_gives_the_policies_it_uses() {
         .platform_verifier(alloc::sync::Arc::new(Nobody));
     assert!(build(platform).server_policy().is_none());
 
-    // The signature policy goes along: P-256 is below this floor.
+    // The signature policy goes along.
+    let without_p256 = crate::signature_registry::SignaturePolicy::empty()
+        .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384);
     let (leaf, _) = ca.issue(b"policy-mode", HOST, 6, &validity());
     let chain = [leaf];
-    for (bits, ok) in [(256, true), (384, false)] {
+    for (policy, ok) in [(Default::default(), true), (without_p256, false)] {
         let config = build(
             roots()
                 .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
-                .signature_policy(
-                    crate::signature_registry::SignaturePolicy::modern().with_min_ec_bits(bits),
-                ),
+                .signature_policy(policy),
         );
         let server = config.server_policy().unwrap();
         let client = config.client_policy().unwrap();

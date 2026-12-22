@@ -29,9 +29,8 @@
 //! adding an algorithm to `ALGORITHMS` does NOT auto-permit it; the caller
 //! has to add the id explicitly. The shipped default
 //! `SignaturePolicy::modern` permits the modern IANA-blessed set -
-//! RSA-PSS, RSA PKCS#1 and ECDSA, with default floors of
-//! 2048 bits for RSA and 256 bits for the ECDSA group order. X.509 signature
-//! OIDs select the ECDSA hash independently of the curve. TLS 1.3
+//! RSA-PSS, RSA PKCS#1 and ECDSA, with a floor of 2048 bits for RSA. X.509
+//! signature OIDs select the ECDSA hash independently of the curve. TLS 1.3
 //! `CertificateVerify` schemes bind a curve and hash together.
 //!
 //! # Key admission
@@ -40,10 +39,10 @@
 //! [`SignaturePolicy::admit_key`]. A key is parsed under the structural
 //! bounds of [`RsaPolicy::LEGACY`](crate::rsa::RsaPolicy::LEGACY) (sanity
 //! only: 256 to 16384 bits) by [`SignaturePolicy::key_from_spki`], and then
-//! judged by the policy: RSA modulus within `min_rsa_bits` and
-//! [`SignaturePolicy::MAX_RSA_BITS`], ECDSA on a named curve whose group
-//! order meets `min_ec_bits`; nothing else. An Ed25519 key does not even
-//! parse: nothing here authenticates with it.
+//! judged by the policy: some signature that is permitted for the use can be
+//! made with it, and an RSA modulus is within `min_rsa_bits` and
+//! [`SignaturePolicy::MAX_RSA_BITS`]. Curves have no floor: they are permitted
+//! by name. An Ed25519 key does not even parse: nothing here authenticates with it.
 
 mod ec;
 pub(crate) use ec::ecdsa_scheme;
@@ -53,7 +52,8 @@ use crate::ec::CurveId;
 use crate::hash::HashId;
 use crate::tls::ProtocolVersion;
 pub use crate::tls::codec::SignatureScheme;
-use crate::x509::{AnyPublicKey, Error, SignatureParams};
+use crate::x509::{AnyPublicKey, Error, PssRestriction, SignatureParams};
+use alloc::vec::Vec;
 
 pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
 
@@ -190,7 +190,7 @@ pub fn find_by_oid(oid: &[u64]) -> Option<&'static dyn SignatureAlgorithm> {
 }
 
 /// The schemes this crate can verify, in the order they are offered.
-const SCHEMES: [SignatureScheme; 12] = [
+pub(crate) const SCHEMES: [SignatureScheme; 12] = [
     SignatureScheme::ECDSA_SECP256R1_SHA256,
     SignatureScheme::ECDSA_SECP384R1_SHA384,
     SignatureScheme::ECDSA_SECP521R1_SHA512,
@@ -252,9 +252,54 @@ pub fn find_by_tls_scheme(
     id.map(find_by_id)
 }
 
+/// The schemes that a TLS 1.2 `CertificateRequest` has to list for this signature on
+/// a certificate, or `None` if the wire has no name for it. For PSS that depends on
+/// the kind of key that made it, so if `issuer` is not known both have to be there.
+pub(crate) fn tls12_names(
+    algorithm: &crate::x509::SignatureAlgorithmIdentifier,
+    issuer: Option<&AnyPublicKey>,
+) -> Option<Vec<SignatureScheme>> {
+    const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
+    if let Some(params) = algorithm.pss_params() {
+        // The schemes are for one mask and one length of the salt.
+        if *params != crate::x509::PssParams::for_hash(params.hash) {
+            return None;
+        }
+        let (rsae, pss) = match params.hash {
+            HashId::Sha256 => (
+                SignatureScheme::RSA_PSS_RSAE_SHA256,
+                SignatureScheme::RSA_PSS_PSS_SHA256,
+            ),
+            HashId::Sha384 => (
+                SignatureScheme::RSA_PSS_RSAE_SHA384,
+                SignatureScheme::RSA_PSS_PSS_SHA384,
+            ),
+            HashId::Sha512 => (
+                SignatureScheme::RSA_PSS_RSAE_SHA512,
+                SignatureScheme::RSA_PSS_PSS_SHA512,
+            ),
+        };
+        return Some(match issuer {
+            Some(AnyPublicKey::Rsa(_)) => alloc::vec![rsae],
+            Some(AnyPublicKey::RsaPss(..)) => alloc::vec![pss],
+            _ => alloc::vec![rsae, pss],
+        });
+    }
+    let entry = find_by_oid(algorithm.oid())?;
+    if entry.id() == AlgorithmId::Pkcs1Sha1 {
+        return Some(alloc::vec![RSA_PKCS1_SHA1]);
+    }
+    let means = |scheme: &SignatureScheme| {
+        find_by_tls_scheme(ProtocolVersion::TLSv1_2, Use::Chain, *scheme)
+            .is_some_and(|meant| meant.id() == entry.id())
+    };
+    let name = SCHEMES.into_iter().find(means)?;
+    Some(alloc::vec![name])
+}
+
 /// The curve and hash pairs that an ECDSA entry for any curve is made of, or the
 /// entry itself.
-fn operations(id: &AlgorithmId) -> &[AlgorithmId] {
+pub(crate) fn operations(id: &AlgorithmId) -> &[AlgorithmId] {
     use AlgorithmId as Id;
     match id {
         Id::EcdsaSha256AnyCurve => &[
@@ -277,7 +322,7 @@ fn operations(id: &AlgorithmId) -> &[AlgorithmId] {
 }
 
 /// The curve of a pair.
-fn curve(id: AlgorithmId) -> Option<CurveId> {
+pub(crate) fn curve(id: AlgorithmId) -> Option<CurveId> {
     use AlgorithmId as Id;
     match id {
         Id::EcdsaP256Sha256 | Id::EcdsaP256Sha384 | Id::EcdsaP256Sha512 => Some(CurveId::P256),
@@ -290,12 +335,16 @@ fn curve(id: AlgorithmId) -> Option<CurveId> {
 /// What a signature of the entry `id` by `key` is, for a policy to judge: the pair for
 /// an ECDSA one. `None` if such a key makes no such signature. The parameters of a PSS
 /// signature are fixed in a handshake (RFC 8446 §4.2.3), so there a key that
-/// demands others does not fit. A certificate states its own, which
-/// [`SignatureAlgorithm::verify_with_params`] looks at.
+/// demands others does not fit. A certificate states its own mask and salt, which
+/// [`SignatureAlgorithm::verify_with_params`] looks at, but not another hash than the
+/// key's.
 pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Option<AlgorithmId> {
     use AlgorithmId as Id;
     let pss = |hash| match key {
-        AnyPublicKey::RsaPss(_, restriction) => usage == Use::Chain || restriction.permits(hash),
+        AnyPublicKey::RsaPss(_, PssRestriction::Restricted(params)) if usage == Use::Chain => {
+            params.hash == hash
+        }
+        AnyPublicKey::RsaPss(_, restriction) => restriction.permits(hash),
         _ => false,
     };
     let fits = match id {
@@ -310,7 +359,10 @@ pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Opti
         Id::PssPssSha384 => pss(HashId::Sha384),
         Id::PssPssSha512 => pss(HashId::Sha512),
         Id::PssShake128 | Id::PssShake256 => {
-            matches!(key, AnyPublicKey::Rsa(_) | AnyPublicKey::RsaPss(..))
+            matches!(
+                key,
+                AnyPublicKey::Rsa(_) | AnyPublicKey::RsaPss(_, PssRestriction::Unrestricted)
+            )
         }
         _ => {
             let AnyPublicKey::Ecdsa(key) = key else {
@@ -321,6 +373,39 @@ pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Opti
         }
     };
     fits.then_some(id)
+}
+
+/// Whether the modulus of an RSA key has room for a signature of the entry `id`, with
+/// the shortest salt that is possible (RFC 8017 §§9.1.1, 9.2). Always true for others.
+fn has_room(id: AlgorithmId, key: &AnyPublicKey) -> bool {
+    use AlgorithmId as Id;
+    let (bits, salt) = match key {
+        AnyPublicKey::Rsa(k) => (k.modulus().bit_len(), 0),
+        AnyPublicKey::RsaPss(k, restriction) => {
+            let salt = match restriction {
+                PssRestriction::Unrestricted => 0,
+                PssRestriction::Restricted(params) => params.salt_len,
+            };
+            (k.modulus().bit_len(), salt)
+        }
+        _ => return true,
+    };
+    // The prefix of a DigestInfo and 11 bytes of padding. PSS has two bytes, and one
+    // bit less.
+    let (pkcs1, hash) = match id {
+        Id::Pkcs1Sha1 => (Some(15), 20),
+        Id::Pkcs1Sha256 => (Some(19), 32),
+        Id::Pkcs1Sha384 => (Some(19), 48),
+        Id::Pkcs1Sha512 => (Some(19), 64),
+        Id::PssRsaeSha384 | Id::PssPssSha384 => (None, 48),
+        Id::PssRsaeSha512 | Id::PssPssSha512 | Id::PssShake256 => (None, 64),
+        _ => (None, 32),
+    };
+    match pkcs1 {
+        Some(prefix) => bits.div_ceil(8) >= prefix + hash + 11,
+        None => usize::try_from(salt)
+            .is_ok_and(|salt| bits.saturating_sub(1).div_ceil(8) >= salt.saturating_add(hash + 2)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,7 +428,16 @@ impl SignaturePolicy {
             .signature_algorithm(algorithm)
             .ok_or(SignatureRefusal::UnsupportedAlgorithm)?;
         match operation(Use::Chain, algo.id(), key) {
-            Some(operation) => self.check(Use::Chain, operation, key),
+            // Whether the key is at fault, or this signature of a good one.
+            Some(operation) => match self.check(Use::Chain, operation, key) {
+                Err(SignatureRefusal::DisallowedAlgorithm)
+                    if self.permits_some(Use::Chain, algo.id())
+                        && self.admit_key(Use::Chain, key).is_err() =>
+                {
+                    Err(SignatureRefusal::DisallowedKey)
+                }
+                verdict => verdict,
+            },
             // A namesake of the issuer with a key of another kind. That the
             // signature is not by it is for the verification to say, which
             // refuses the pair.
@@ -351,7 +445,7 @@ impl SignaturePolicy {
                 Err(SignatureRefusal::DisallowedAlgorithm)
             }
             None => self
-                .admit_key(key)
+                .admit_key(Use::Chain, key)
                 .map_err(|_| SignatureRefusal::DisallowedKey),
         }
     }
@@ -367,17 +461,17 @@ impl SignaturePolicy {
         if !self.contains(usage, operation) {
             return Err(SignatureRefusal::DisallowedAlgorithm);
         }
-        self.admit_key(key)
-            .map_err(|_| SignatureRefusal::DisallowedKey)
+        if self.admits_size(key) {
+            Ok(())
+        } else {
+            Err(SignatureRefusal::DisallowedKey)
+        }
     }
 }
 
 mod policy {
-    use super::{
-        AlgorithmId, AnyPublicKey, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm, SignatureScheme,
-    };
+    use super::{AlgorithmId, AnyPublicKey, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm};
     use crate::rsa::RsaPolicy;
-    use crate::tls::Versions;
     use alloc::vec::Vec;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -403,19 +497,20 @@ mod policy {
         // ECDSA with any curve is here as its pairs, so that whoever permits
         // the same has the same policy.
         permitted: Vec<(AlgorithmId, Use)>,
-        /// Minimum acceptable RSA modulus length, in bits.
+        /// Minimum acceptable RSA modulus length, in bits. Above
+        /// [`MAX_RSA_BITS`](Self::MAX_RSA_BITS) no RSA key is acceptable.
         pub min_rsa_bits: u32,
-        /// Minimum bit length of the ECDSA curve's group order.
-        pub min_ec_bits: u32,
     }
 
     impl SignaturePolicy {
-        /// Allows RSA PKCS#1 with SHA-256 and SHA-384, and RSA-PSS and ECDSA
-        /// with SHA-256/384/512. X.509 chain signatures can
-        /// also use RSA PKCS#1 with SHA-512. ECDSA can have any of the hashes with
-        /// any curve, where the protocol leaves that open: in chains and in TLS 1.2.
-        /// The default key floors are
-        /// 2048 bits for RSA and 256 bits for the ECDSA group order.
+        /// What a public peer needs. Handshakes: RSA-PSS, RSA PKCS#1 with SHA-256
+        /// and SHA-384, and ECDSA with P-256 or P-384 and either of these hashes.
+        /// Chains besides: RSA PKCS#1 and ECDSA with SHA-512, and P-521, each hash
+        /// with each curve. RSA keys have 2048 bits at least.
+        ///
+        /// ECDSA with SHA-512 is left out of handshakes because one number in a
+        /// ClientHello for both versions would ask for P-521 in TLS 1.3 and for any
+        /// curve in TLS 1.2.
         pub fn modern() -> Self {
             use super::{ec, rsa};
             let permitted: &[&dyn SignatureAlgorithm] = &[
@@ -427,30 +522,35 @@ mod policy {
                 &rsa::PssPssSha256,
                 &rsa::PssPssSha384,
                 &rsa::PssPssSha512,
-                &ec::EcdsaSha256AnyCurve,
-                &ec::EcdsaSha384AnyCurve,
-                &ec::EcdsaSha512AnyCurve,
                 &ec::EcdsaP256Sha256,
+                &ec::EcdsaP256Sha384,
+                &ec::EcdsaP384Sha256,
                 &ec::EcdsaP384Sha384,
-                &ec::EcdsaP521Sha512,
             ];
             let mut policy = Self::empty();
             for algo in permitted {
                 policy.insert(algo.id(), Use::Handshake);
                 policy.insert(algo.id(), Use::Chain);
             }
-            policy.insert(rsa::Pkcs1Sha512.id(), Use::Chain);
+            let chains: &[&dyn SignatureAlgorithm] = &[
+                &rsa::Pkcs1Sha512,
+                &ec::EcdsaSha256AnyCurve,
+                &ec::EcdsaSha384AnyCurve,
+                &ec::EcdsaSha512AnyCurve,
+            ];
+            for algo in chains {
+                policy.insert(algo.id(), Use::Chain);
+            }
             policy
         }
 
         /// An empty policy - accepts nothing. Build it up by chaining
-        /// [`SignaturePolicy::permit`]. The key-size floors are the
-        /// `modern()` ones (RSA ≥ 2048 bits, EC ≥ 256-bit order).
+        /// [`SignaturePolicy::permit`]. The key-size floor is the
+        /// `modern()` one: 2048 bits for RSA.
         pub fn empty() -> Self {
             SignaturePolicy {
                 permitted: Vec::new(),
                 min_rsa_bits: DEFAULT_MIN_RSA_BITS,
-                min_ec_bits: 256,
             }
         }
 
@@ -468,10 +568,22 @@ mod policy {
         }
 
         /// Whether a signature of this entry can be acceptable with some key.
-        pub(super) fn permits_some(&self, usage: Use, id: AlgorithmId) -> bool {
+        pub(crate) fn permits_some(&self, usage: Use, id: AlgorithmId) -> bool {
             super::operations(&id)
                 .iter()
-                .any(|&operation| self.contains(usage, operation))
+                .any(|&operation| self.has(usage, operation))
+        }
+
+        /// Whether this very [`operation`](super::operation) is permitted with
+        /// some key.
+        pub(crate) fn has(&self, usage: Use, operation: AlgorithmId) -> bool {
+            let possible = super::curve(operation).is_some() || !self.rsa_sizes().is_empty();
+            possible && self.contains(usage, operation)
+        }
+
+        fn rsa_sizes(&self) -> core::ops::RangeInclusive<u32> {
+            let floor = u32::try_from(RsaPolicy::LEGACY.min_bits).unwrap_or(u32::MAX);
+            floor.max(self.min_rsa_bits)..=Self::MAX_RSA_BITS
         }
 
         /// Permit this algorithm for both handshake and chain signatures. An
@@ -494,12 +606,6 @@ mod policy {
             self
         }
 
-        /// Overrides the minimum bit length of the ECDSA group order.
-        pub fn with_min_ec_bits(mut self, bits: u32) -> Self {
-            self.min_ec_bits = bits;
-            self
-        }
-
         /// The largest RSA modulus, in bits, any policy admits. Every
         /// Montgomery multiplication is quadratic in the modulus width, so
         /// this bounds what a peer-chosen key costs per verification; the
@@ -519,30 +625,33 @@ mod policy {
                 .is_some_and(|operation| self.check(usage, operation, key).is_ok())
         }
 
-        /// The one answer to "is this key acceptable at all": an RSA key
-        /// (`rsaEncryption` or `id-RSASSA-PSS`) whose modulus is at least
-        /// `min_rsa_bits` (and never below [`RsaPolicy::LEGACY`]'s floor,
+        /// The one answer to "is this key acceptable for this use at all": a
+        /// permitted signature can be made with it, and if it is an RSA key
+        /// (`rsaEncryption` or `id-RSASSA-PSS`), its modulus has at least
+        /// `min_rsa_bits` (and never fewer than [`RsaPolicy::LEGACY`]'s floor,
         /// the smallest key any parser here reads) and at most
-        /// [`MAX_RSA_BITS`](Self::MAX_RSA_BITS); an ECDSA key on a named
-        /// curve whose group order has at least `min_ec_bits` bits.
-        /// Anything else - X25519, explicit curve parameters -
+        /// [`MAX_RSA_BITS`](Self::MAX_RSA_BITS). Anything else
         /// is [`Error::UnsupportedAlgorithm`].
-        pub fn admit_key(&self, key: &AnyPublicKey) -> Result<(), Error> {
-            let floor = u32::try_from(RsaPolicy::LEGACY.min_bits)
-                .unwrap_or(u32::MAX)
-                .max(self.min_rsa_bits);
-            let admitted = match key {
-                AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => {
-                    u32::try_from(k.modulus().bit_len())
-                        .is_ok_and(|bits| (floor..=Self::MAX_RSA_BITS).contains(&bits))
-                }
-                AnyPublicKey::Ecdsa(k) => k.curve().order_bits() >= self.min_ec_bits,
-                _ => false,
-            };
-            if admitted {
+        pub fn admit_key(&self, usage: Use, key: &AnyPublicKey) -> Result<(), Error> {
+            let signs = self.permitted.iter().any(|&(id, permitted)| {
+                permitted == usage
+                    && super::operation(usage, id, key) == Some(id)
+                    && super::has_room(id, key)
+            });
+            if signs && self.admits_size(key) {
                 Ok(())
             } else {
                 Err(Error::UnsupportedAlgorithm)
+            }
+        }
+
+        pub(super) fn admits_size(&self, key: &AnyPublicKey) -> bool {
+            match key {
+                AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => {
+                    u32::try_from(k.modulus().bit_len())
+                        .is_ok_and(|bits| self.rsa_sizes().contains(&bits))
+                }
+                _ => true,
             }
         }
 
@@ -550,28 +659,14 @@ mod policy {
         /// [`RsaPolicy::LEGACY`] and then [`admit_key`](Self::admit_key)s
         /// the result: the one way a key this policy will judge is read,
         /// so the parse never refuses a key the policy would admit.
-        pub fn key_from_spki(&self, spki: &[u8]) -> Result<AnyPublicKey, Error> {
+        pub fn key_from_spki(&self, usage: Use, spki: &[u8]) -> Result<AnyPublicKey, Error> {
             let key = AnyPublicKey::from_spki_der_with_rsa_policy(spki, &RsaPolicy::LEGACY)?;
-            self.admit_key(&key)?;
+            self.admit_key(usage, &key)?;
             Ok(key)
         }
     }
 
     impl SignaturePolicy {
-        /// The schemes to offer a peer for signatures of this use: each that
-        /// stands for something permitted in one of `versions`. The version that
-        /// is negotiated can still make it something that is not, for which the
-        /// wire has no words.
-        pub(crate) fn schemes(&self, versions: Versions, usage: Use) -> Vec<SignatureScheme> {
-            let offered = |scheme: &SignatureScheme| {
-                versions.each().iter().any(|&version| {
-                    super::find_by_tls_scheme(version, usage, *scheme)
-                        .is_some_and(|algo| self.permits_some(usage, algo.id()))
-                })
-            };
-            super::SCHEMES.into_iter().filter(offered).collect()
-        }
-
         pub(crate) fn is_modern(&self) -> bool {
             *self == Self::modern()
         }
@@ -590,7 +685,6 @@ pub use policy::Use;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::Versions;
     use alloc::vec::Vec;
 
     /// The lookups are first-match linear scans over `ALGORITHMS`, so a
@@ -748,6 +842,54 @@ mod tests {
         assert!(!policy.permits(Use::Handshake, algo, &demanding));
     }
 
+    /// A key is admitted only if some permitted signature is possible with it.
+    #[test]
+    fn a_pss_key_is_held_to_its_own_hash() {
+        use crate::x509::PssParams;
+        let sha256 = SignaturePolicy::empty().permit(AlgorithmId::PssPssSha256);
+        let shake = SignaturePolicy::empty().permit(AlgorithmId::PssShake128);
+        let with = |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048), restriction);
+        let mut long_salt = PssParams::for_hash(HashId::Sha256);
+        long_salt.salt_len = 222;
+        let mut too_long = long_salt;
+        too_long.salt_len += 1;
+        for (key, by_sha256, by_shake) in [
+            (with(PssRestriction::Unrestricted), true, true),
+            (with(PssRestriction::for_hash(HashId::Sha256)), true, false),
+            (with(PssRestriction::for_hash(HashId::Sha384)), false, false),
+            (with(PssRestriction::Restricted(long_salt)), true, false),
+            (with(PssRestriction::Restricted(too_long)), false, false),
+        ] {
+            assert_eq!(sha256.admit_key(Use::Chain, &key).is_ok(), by_sha256);
+            assert_eq!(shake.admit_key(Use::Chain, &key).is_ok(), by_shake);
+        }
+    }
+
+    /// What a server has to list for a certificate, for every kind of signature.
+    #[test]
+    fn a_certificate_needs_the_scheme_of_the_key_that_signed_it() {
+        use crate::x509::{PssParams, SignatureAlgorithmIdentifier as Algorithm, oid};
+        let rsa = AnyPublicKey::Rsa(rsa_key_of(2048));
+        let pss = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Unrestricted);
+        let names = |algorithm: &Algorithm, issuer: Option<&AnyPublicKey>| {
+            let names = tls12_names(algorithm, issuer);
+            names.map(|names| names.iter().map(|s| s.0).collect::<Vec<_>>())
+        };
+        let by_oid = |oid: &[u64]| names(&Algorithm::from_oid(oid), None);
+        assert_eq!(by_oid(&[1, 2, 840, 113_549, 1, 1, 5]).unwrap(), [0x0201]);
+        assert_eq!(by_oid(&[1, 2, 840, 113_549, 1, 1, 11]).unwrap(), [0x0401]);
+        assert_eq!(by_oid(oid::ECDSA_WITH_SHA256).unwrap(), [0x0403]);
+        assert_eq!(by_oid(oid::ECDSA_WITH_SHA512).unwrap(), [0x0603]);
+        assert_eq!(by_oid(oid::ID_ED25519), None);
+        let mut params = PssParams::for_hash(HashId::Sha256);
+        let sha256 = Algorithm::rsa_pss(params);
+        assert_eq!(names(&sha256, Some(&rsa)).unwrap(), [0x0804]);
+        assert_eq!(names(&sha256, Some(&pss)).unwrap(), [0x0809]);
+        assert_eq!(names(&sha256, None).unwrap(), [0x0804, 0x0809]);
+        params.salt_len = 20;
+        assert_eq!(names(&Algorithm::rsa_pss(params), Some(&rsa)), None);
+    }
+
     #[test]
     fn modern_policy_permits_default_set() {
         let policy = SignaturePolicy::modern();
@@ -759,7 +901,6 @@ mod tests {
             AlgorithmId::PssRsaeSha512,
             AlgorithmId::EcdsaP256Sha256,
             AlgorithmId::EcdsaP384Sha384,
-            AlgorithmId::EcdsaP521Sha512,
         ] {
             let algo = find_by_id(id);
             assert!(
@@ -787,7 +928,6 @@ mod tests {
                 .is_modern()
         );
         assert!(!modern.clone().permit(AlgorithmId::Pkcs1Sha512).is_modern());
-        assert!(!modern.clone().with_min_ec_bits(384).is_modern());
         assert!(!modern.clone().with_min_rsa_bits(4096).is_modern());
         assert!(!modern.permit(AlgorithmId::Pkcs1Sha1).is_modern());
     }
@@ -801,23 +941,9 @@ mod tests {
             (SignaturePolicy::empty().permit(algo.id()), true),
             (SignaturePolicy::modern().permit(algo.id()), true),
         ] {
-            // Offered where it is accepted, which TLS 1.3 handshakes are not.
-            for (versions, usage, offered) in [
-                (Versions::Tls12, Use::Handshake, handshake),
-                (Versions::Both, Use::Handshake, handshake),
-                (Versions::Tls13, Use::Handshake, false),
-                (Versions::Tls13, Use::Chain, true),
-            ] {
-                let schemes = policy.schemes(versions, usage);
-                assert_eq!(schemes.contains(&SignatureScheme(0x0601)), offered);
-            }
             assert_eq!(policy.permits(Use::Handshake, algo, &key), handshake);
             assert!(policy.permits(Use::Chain, algo, &key));
         }
-        assert_eq!(
-            SignaturePolicy::empty().schemes(Versions::Both, Use::Chain),
-            []
-        );
         assert!(!SignaturePolicy::empty().permits(Use::Chain, algo, &key));
     }
 
@@ -995,7 +1121,9 @@ mod tests {
         for (bits, by_modern, by_lowered) in [
             (100, false, false),
             (255, false, false),
-            (256, false, true),
+            // Nothing that is signed fits into it.
+            (256, false, false),
+            (512, false, true),
             (1024, false, true),
             (2047, false, true),
             (2048, true, true),
@@ -1008,12 +1136,28 @@ mod tests {
                 AnyPublicKey::Rsa(k.clone()),
                 AnyPublicKey::RsaPss(k, PssRestriction::Unrestricted),
             ] {
-                assert_eq!(modern.admit_key(&key).is_ok(), by_modern, "{bits}");
-                assert_eq!(lowered.admit_key(&key).is_ok(), by_lowered, "{bits}");
+                assert_eq!(
+                    modern.admit_key(Use::Chain, &key).is_ok(),
+                    by_modern,
+                    "{bits}"
+                );
+                assert_eq!(
+                    lowered.admit_key(Use::Chain, &key).is_ok(),
+                    by_lowered,
+                    "{bits}"
+                );
                 if (256..=16384).contains(&bits) {
                     let spki = key.to_spki_der();
-                    assert_eq!(modern.key_from_spki(&spki).is_ok(), by_modern, "{bits}");
-                    assert_eq!(lowered.key_from_spki(&spki).is_ok(), by_lowered, "{bits}");
+                    assert_eq!(
+                        modern.key_from_spki(Use::Chain, &spki).is_ok(),
+                        by_modern,
+                        "{bits}"
+                    );
+                    assert_eq!(
+                        lowered.key_from_spki(Use::Chain, &spki).is_ok(),
+                        by_lowered,
+                        "{bits}"
+                    );
                 }
             }
         }
@@ -1037,7 +1181,10 @@ mod tests {
         use crate::x509::PssRestriction;
         let policy = SignaturePolicy::modern();
         let x25519 = AnyPublicKey::X25519(crate::ec::X25519PublicKey::from_bytes([9; 32]));
-        assert_eq!(policy.admit_key(&x25519), Err(Error::UnsupportedAlgorithm));
+        assert_eq!(
+            policy.admit_key(Use::Chain, &x25519),
+            Err(Error::UnsupportedAlgorithm)
+        );
         // An Ed25519 SubjectPublicKeyInfo names no key this crate has.
         let ed25519 = crate::der::encode_sequence(
             &[
@@ -1047,7 +1194,7 @@ mod tests {
             .concat(),
         );
         assert_eq!(
-            policy.key_from_spki(&ed25519).err(),
+            policy.key_from_spki(Use::Chain, &ed25519).err(),
             Some(Error::UnsupportedAlgorithm)
         );
 

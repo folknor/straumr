@@ -6,7 +6,7 @@
 //! [`judge_server`] with the message that proves possession of the leaf key,
 //! so both versions run one sequence of checks.
 
-use crate::signature_registry::SignaturePolicy;
+use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::config::{ChainStatus, NameCheck};
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
 use crate::tls::pki::{
@@ -214,7 +214,7 @@ fn leaf_key(
         .check_well_formed()
         .map_err(|error| at_leaf(CertificateReason::of_fields(error)))?;
     policy
-        .key_from_spki(spki)
+        .key_from_spki(Use::Handshake, spki)
         .map_err(|error| at_leaf(CertificateReason::of_key(error)))
 }
 

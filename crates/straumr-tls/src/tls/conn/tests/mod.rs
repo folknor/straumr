@@ -12,6 +12,7 @@ use crate::tls::codec::{
 use crate::tls::pair::{drive_pair, drive_until_client_error};
 use crate::tls::{ContentType, Error, ProtocolVersion, RootCertStore};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+use alloc::vec::Vec;
 use fixtures::{client_config, client_config12, fixture_time};
 
 /// An RSA self-signed server config plus its certificate DER (for the
@@ -351,5 +352,4 @@ mod options;
 mod records;
 mod retry;
 mod signing;
-mod suites;
 mod versions;

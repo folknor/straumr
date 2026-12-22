@@ -64,7 +64,7 @@ fn retry_repeats_the_default_suite_offer_in_order() {
     }
 
     let mut config = client_config(RootCertStore::new());
-    config.offer_tls12 = true;
+    config = config.spanning();
     let mut crng = HmacDrbg::<Sha256>::new(b"hrr-suite-order", b"nonce", &[]);
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let first = suites(&client.write_tls());
@@ -240,7 +240,7 @@ fn cookie_only_hrr_keeps_ch1_key_shares() {
     ] {
         let mut crng = HmacDrbg::<Sha256>::new(b"cookie-hrr-client", b"nonce", &[]);
         let mut config = client_config(RootCertStore::new());
-        config.shares = shares.to_vec();
+        config.plan.shares = shares.to_vec();
         let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
         let first = client.write_tls();
         let sent = client_hello_shares(&first);
@@ -351,7 +351,7 @@ fn rejects_tls12_server_hello_after_hello_retry_request() {
     roots.add_der(cert_der).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(b"hrr-then-12-client", b"nonce", &[]);
     let mut config = client_config(roots);
-    config.offer_tls12 = true;
+    config = config.spanning();
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let _ch1 = client.write_tls();
 

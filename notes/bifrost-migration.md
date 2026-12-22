@@ -103,6 +103,10 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
 - The rule that refuses P-256 keys of authorities is off by default (straumr#4 has the
   dates). `IssuerPolicy` turns it on, and a private authority with such a key has to be
   named in it by then.
+- A server that has nothing but a P-521 key is refused. Over TLS 1.2 a client certificate is
+  sent only if the server listed the algorithms its chain is signed with.
+- With system trust on Windows and macOS, a path with a key or a signature that the
+  built-in check would refuse, such as SHA-1 or RSA below 2048 bits, is refused as well.
 - A proxy password that was refused is not sent again. Neither is one whose renewed Digest
   nonce was called stale, unless a Digest answer already under way still succeeds. `ProxyConnector` in `wire.rs` is made anew for each dial and so remembers
   nothing: the memory stays with bifrost's own latch.
@@ -145,8 +149,10 @@ still find one that is not here. Variants of a new type are not listed one by on
   `PeerCertificates::stapled_crl`, `ConfigBuilder::request_stapled_crl`, off by default;
   `AlertDescription::BadCertificateStatusResponse`.
 - Signatures: `find_by_tls_scheme(version, usage, scheme)`; `SignaturePolicy::permits` needs a
-  key; `SignatureAlgorithm::tls_schemes` and `HashId::registry_id` are gone; key update
-  counts are `u64`.
+  key; `SignaturePolicy::{admit_key, key_from_spki}` need a `Use`;
+  `SignaturePolicy::{min_ec_bits, with_min_ec_bits}`, `SignatureAlgorithm::tls_schemes` and
+  `HashId::registry_id` are gone; key update counts are `u64`. `RngError` is
+  `#[non_exhaustive]`.
 - `Skipped::reason` is a `SkipReason`. Reading and building a CRL fails with a `CrlError`
   in place of `x509::Error`.
 - `RootCertStore::configured()` is `NotFound` with no root feature on.
