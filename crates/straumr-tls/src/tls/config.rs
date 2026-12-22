@@ -12,7 +12,7 @@ use crate::signature_registry::SignaturePolicy;
 
 use super::groups::NamedGroup;
 use super::keylog::KeyLog;
-use super::pki::{CrlStore, RootCertStore};
+use super::pki::{CrlStore, IssuerPolicy, RootCertStore};
 use super::version::ProtocolVersion;
 use crate::x509::Time;
 
@@ -182,7 +182,41 @@ pub(crate) enum NameCheck {
 pub(crate) enum ServerAuth {
     Builtin(NameCheck),
     Dangerous,
-    Platform(Arc<dyn CertificateVerifier>, NameCheck),
+    Platform(PlatformVerifier, NameCheck),
+}
+
+/// Who decides about a server in place of the built-in path check.
+#[derive(Clone)]
+pub(crate) enum PlatformVerifier {
+    /// A verifier of the caller's, which gives its verdict and no more.
+    Opaque(Arc<dyn CertificateVerifier>),
+    /// The verifier of this machine, which also says what path it chose.
+    #[cfg(feature = "system-trust")]
+    System(Arc<dyn PathVerifier>),
+}
+
+impl PlatformVerifier {
+    /// Whether the rules for the issuers of a path can be applied to its verdict.
+    fn tells_the_path(&self) -> bool {
+        match self {
+            Self::Opaque(_) => false,
+            #[cfg(feature = "system-trust")]
+            Self::System(_) => true,
+        }
+    }
+}
+
+/// A verifier that tells what its acceptance rests on.
+#[cfg(feature = "system-trust")]
+pub(crate) trait PathVerifier: Send + Sync {
+    /// The path of a server that is accepted. It is one chain of certificates from
+    /// the server's up to a trust anchor, each followed by its issuer. More chains
+    /// follow if the anchor is trusted because of another one, see
+    /// `CERT_CHAIN_CONTEXT` of Windows.
+    fn accepted_path(
+        &self,
+        peer: &PeerCertificates<'_>,
+    ) -> Result<Vec<Vec<Vec<u8>>>, super::VerifierError>;
 }
 
 impl Default for ServerAuth {
@@ -277,6 +311,8 @@ pub struct Config {
     /// [`ConfigBuilder::min_rsa_key_bits`] lowers that floor for legacy
     /// peers on this `Config` only. It governs keys that *sign*.
     pub(crate) signature_policy: SignaturePolicy,
+    /// Which keys the issuers of the peer's certificates may have.
+    pub(crate) issuer_policy: IssuerPolicy,
 
     // ---- Client-side ----
     /// The client's reference identity. Only DNS names are sent in SNI.
@@ -717,6 +753,7 @@ impl Default for Config {
             roots: RootCertStore::new(),
             crls: CrlStore::new(),
             signature_policy: SignaturePolicy::modern(),
+            issuer_policy: IssuerPolicy::default(),
             server_name: None,
             server_auth: ServerAuth::default(),
             clock: Arc::new(SystemClock),
@@ -802,6 +839,7 @@ impl Config {
         super::CertificatePolicy::new(roots.clone())
             .with_crls(self.crls.clone())
             .with_signature_policy(self.signature_policy.clone())
+            .with_issuer_policy(self.issuer_policy.clone())
     }
 
     /// The ALPN protocols: a client's offer, or a server's accepted set, in
@@ -923,6 +961,13 @@ impl Config {
         {
             return Err(ConfigError::PlatformVerifierConflict);
         }
+        // Where the path is not known, nobody could tell who issued what.
+        if let ServerAuth::Platform(verifier, _) = &self.server_auth
+            && self.issuer_policy.restricts()
+            && !verifier.tells_the_path()
+        {
+            return Err(ConfigError::PlatformVerifierConflict);
+        }
         // Nor does a platform verifier look at a stapled CRL.
         if self.server_auth.runs_own_verifier()
             && self.request_stapled_crl
@@ -1039,7 +1084,8 @@ pub enum ConfigError {
     /// and something else that decides trust is also configured: roots,
     /// distrust entries, CRLs, a pinned verification time, a non-default
     /// signature policy, a certificate verifier or, where TLS 1.3 is offered, a
-    /// request for a stapled CRL.
+    /// request for a stapled CRL. An [`IssuerPolicy`] that refuses anything is one
+    /// too, except beside `SystemTrust`, which applies it.
     PlatformVerifierConflict,
     /// A server role was asked for without an identity.
     MissingIdentity,
@@ -1407,6 +1453,18 @@ impl ConfigBuilder {
         self.inner.signature_policy = self.inner.signature_policy.with_min_rsa_bits(bits);
         self
     }
+    /// Decide which keys the issuers of the peer's certificates may have, for the
+    /// chain of a server and that of a client alike. See [`IssuerPolicy`].
+    ///
+    /// It stays when the trust is replaced, and `SystemTrust` applies it to the
+    /// path the system chose. Beside a
+    /// [`platform_verifier`](Self::platform_verifier) only
+    /// [`IssuerPolicy::accept_p256`] is possible. With certificate verification
+    /// off it is not applied.
+    pub fn issuer_policy(mut self, policy: IssuerPolicy) -> Self {
+        self.inner.issuer_policy = policy;
+        self
+    }
     /// Install a CRL store consulted during chain validation.
     pub fn crls(mut self, store: CrlStore) -> Self {
         self.inner.crls = store;
@@ -1506,13 +1564,18 @@ impl ConfigBuilder {
     /// Delegate server trust, time and revocation to a platform verifier.
     /// TLS checks leaf syntax, usage, SAN and proof of possession. This mode
     /// requires X.509, the default algorithm policy and no other trust inputs.
-    /// The platform owns revocation checking.
+    /// The platform owns revocation checking. Nobody but the verifier knows the
+    /// path it accepted, so an [`issuer_policy`](Self::issuer_policy) that refuses
+    /// anything cannot be combined with it.
     ///
     /// Replaces an exemption set before. Under a later
     /// [`dangerously_accept_invalid_hostnames`](Self::dangerously_accept_invalid_hostnames)
     /// TLS no longer compares the SAN, and tells the verifier through
     /// [`PeerCertificates::name_exempt()`].
-    pub fn platform_verifier(mut self, verifier: Arc<dyn CertificateVerifier>) -> Self {
+    pub fn platform_verifier(self, verifier: Arc<dyn CertificateVerifier>) -> Self {
+        self.delegate(PlatformVerifier::Opaque(verifier))
+    }
+    pub(crate) fn delegate(mut self, verifier: PlatformVerifier) -> Self {
         self.inner.server_auth = ServerAuth::Platform(verifier, NameCheck::Required);
         self
     }

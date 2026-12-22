@@ -18,7 +18,7 @@ pub(crate) mod limits;
 pub(crate) mod opts;
 #[cfg(test)]
 #[path = "tests/pair.rs"]
-mod pair;
+pub(crate) mod pair;
 pub(crate) mod peek;
 pub(crate) mod pki;
 pub(crate) mod refusal;
@@ -40,8 +40,8 @@ pub use keylog::KeyLog;
 pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
 pub use pki::{
-    CertChain, CertificatePolicy, CertificateReason, CrlStore, NameForm, OcspRefusal, PathLimit,
-    RootCertStore, StoreError, is_public_suffix,
+    CertChain, CertificatePolicy, CertificateReason, CrlStore, IssuerPolicy, NameForm, OcspRefusal,
+    PathLimit, RootCertStore, StoreError, is_public_suffix,
 };
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::LocalSigner;

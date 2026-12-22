@@ -94,6 +94,16 @@ still read, each request that comes with a little data adds another answer, up t
 fails with `PeerFlood`. Seen in a test of `TlsStream`. An answer that is still in the
 engine's queue could cover the later requests.
 
+## STR-670 - Users of straumr-http cannot set the issuer policy without building the configuration
+
+`TlsPolicy` in `straumr-http/src/tls.rs` has overrides for Extended Master Secret, entropy
+and the clock that hold for every constructor. `straumr_tls::tls::IssuerPolicy` can only
+be set with `TlsPolicy::custom`, which gives up `with_roots`, `with_system_trust` and the
+lazily loaded default. Two groups will want it before W4 of the post-quantum plan: whoever
+exercises `refuse_p256()` before the default changes in March 2027, and whoever has a
+private P-256 authority after it. The proxy and WebSocket dialers share the type. Move:
+one more override there, applied like the others in `TlsPolicy::config`.
+
 ## STR-610 - A TLS 1.2 peer can refuse the ECDSA signature it asked for
 
 TLS 1.2 and 1.3 give the same scheme numbers to different algorithms: ECDSA with a hash

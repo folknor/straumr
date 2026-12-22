@@ -3,11 +3,10 @@
 use super::{
     Extra, PlatformError,
     macos_decide::{self, Evaluation},
-    staples,
 };
 use crate::tls::{
-    CertificateError, CertificateReason, CertificateVerifier, Error, PeerCertificates,
-    VerifierError,
+    CertificateError, CertificateReason, Error, PeerCertificates, VerifierError,
+    config::PathVerifier,
 };
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -334,16 +333,6 @@ fn evaluated(trust: &Owned) -> Result<Vec<Vec<u8>>, VerifierError> {
     }
 }
 
-/// The last word on a path macOS accepts, whichever way it did.
-fn unrevoked(
-    trust: &Owned,
-    peer: &PeerCertificates<'_>,
-    time: &crate::x509::Time,
-) -> Result<(), VerifierError> {
-    staples::revocation(peer, &evaluated(trust)?, time)
-        .map_or(Ok(()), |refusal| Err(refusal.into()))
-}
-
 impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: the constructor requires an owned CF reference, never null.
@@ -353,12 +342,11 @@ impl Drop for Owned {
 
 pub(super) struct Verifier(pub(super) Vec<Extra>);
 
-impl CertificateVerifier for Verifier {
-    fn blocks(&self) -> bool {
-        true
-    }
-
-    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+impl PathVerifier for Verifier {
+    fn accepted_path(
+        &self,
+        peer: &PeerCertificates<'_>,
+    ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
         crate::tls::pki::check_chain_size(peer.chain.as_slice()).map_err(CertificateError::from)?;
         if !peer.peer_is_server {
             return Err(Error::InappropriateState.into());
@@ -434,7 +422,7 @@ impl CertificateVerifier for Verifier {
                 || without_the_name(&trust, leaf),
                 || recorded(&trust),
             )?;
-            unrevoked(&trust, peer, time)
+            Ok(alloc::vec![evaluated(&trust)?])
         }
     }
 }

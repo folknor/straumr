@@ -27,7 +27,7 @@
 use super::error::{CertificateReason, Fault, SignatureFault};
 use super::store::RootCertStore;
 use super::{
-    CrlStore,
+    CrlStore, IssuerPolicy,
     search::{ChainPurpose, CheckTime, Verifier},
 };
 use crate::signature_registry::SignaturePolicy;
@@ -167,8 +167,8 @@ pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReaso
     Ok(ParsedCert { key, fields })
 }
 
-/// What makes a certificate chain trusted: roots, CRLs and the signature
-/// algorithms and key sizes allowed.
+/// What makes a certificate chain trusted: roots, CRLs, the signature
+/// algorithms and key sizes allowed, and which keys may issue certificates.
 ///
 /// It holds no clock and no pinned time. Every check says at which moment the
 /// chain is to be valid, and one that is part of a handshake uses the
@@ -198,15 +198,18 @@ pub struct CertificatePolicy {
     roots: RootCertStore,
     crls: CrlStore,
     signature_policy: SignaturePolicy,
+    issuer_policy: IssuerPolicy,
 }
 
 impl CertificatePolicy {
-    /// Trusts `roots`, with no CRLs and [`SignaturePolicy::modern`].
+    /// Trusts `roots`, with no CRLs, [`SignaturePolicy::modern`] and the default
+    /// [`IssuerPolicy`].
     pub fn new(roots: RootCertStore) -> Self {
         Self {
             roots,
             crls: CrlStore::new(),
             signature_policy: SignaturePolicy::modern(),
+            issuer_policy: IssuerPolicy::default(),
         }
     }
 
@@ -222,11 +225,18 @@ impl CertificatePolicy {
         self
     }
 
+    /// Replaces the rule for the keys of issuers.
+    pub fn with_issuer_policy(mut self, policy: IssuerPolicy) -> Self {
+        self.issuer_policy = policy;
+        self
+    }
+
     pub(crate) fn trust(&self) -> Trust<'_> {
         Trust {
             roots: &self.roots,
             crls: &self.crls,
             policy: &self.signature_policy,
+            issuers: &self.issuer_policy,
         }
     }
 
@@ -235,14 +245,7 @@ impl CertificatePolicy {
         chain: &'d [Vec<u8>],
         time: &Time,
     ) -> Result<VerifiedChain<'d>, Error> {
-        Verifier::new(
-            &self.roots,
-            &self.crls,
-            CheckTime::At(time),
-            &self.signature_policy,
-            ChainPurpose::Server,
-        )
-        .verify(chain)
+        Verifier::of(&self.trust(), CheckTime::At(time), ChainPurpose::Server).verify(chain)
     }
 
     /// Checks a leaf-first server chain and that its leaf is for `name`, at

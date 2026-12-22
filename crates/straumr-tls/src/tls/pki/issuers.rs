@@ -1,0 +1,490 @@
+//! Which keys the issuers of a certificate path may have.
+//!
+//! This is about the certificates that vouch for others and never about the
+//! peer's own. Whether a key may issue can depend on the anchor of the path, so
+//! the answer belongs to a whole path. It must not be remembered for a pair of
+//! certificates, as the verdict on a signature is.
+
+use crate::{ec::CurveId, x509::AnyPublicKey};
+use alloc::collections::BTreeSet;
+
+/// Whether certificate authorities may certify a peer with P-256 keys.
+///
+/// Chrome and Firefox stop accepting that in public chains on 2027-03-15. The
+/// default here still accepts it, and will change. Every issuer of the path is
+/// judged, the trust anchor included even if the peer does not send it, whichever
+/// store it came from: a root does not become private by being added by hand. The
+/// peer's own key is not judged here, and neither is a certificate that is trusted
+/// as itself, since nothing it issued counts.
+///
+/// A path that is refused for this gives way to another that holds. Where Windows
+/// or macOS decides, the path it chose is judged after its verdict, and there is
+/// no other.
+///
+/// Part of a [`CertificatePolicy`](super::CertificatePolicy) and of a
+/// [`Config`](crate::tls::Config), where it holds for the certificates of clients
+/// as well. It trusts nobody by itself. With certificate verification off there is
+/// no path, and it is not applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerPolicy(P256);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum P256 {
+    Accepted,
+    /// Only below the anchors with these fingerprints.
+    Private(BTreeSet<[u8; 32]>),
+    Refused,
+}
+
+impl IssuerPolicy {
+    /// Accepts issuers with P-256 keys.
+    pub const fn accept_p256() -> Self {
+        Self(P256::Accepted)
+    }
+
+    /// Refuses them, except below the private authorities named here, each by the
+    /// SHA-256 fingerprint of its certificate.
+    ///
+    /// Naming one is a statement about its whole hierarchy: any issuer below it
+    /// may then have a P-256 key, whatever key the authority has itself. It counts
+    /// where exactly that certificate is the trust anchor of the path, and for no
+    /// other certificate of the same key. It does not make the authority trusted.
+    ///
+    /// Where Windows or macOS decides, the anchor is the last certificate of the
+    /// path the system chose. Windows can trust that one because of a certificate
+    /// trust list, which has a chain of its own with an anchor of its own. Both
+    /// have to be named then.
+    pub fn only_private_p256(anchors: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        Self(P256::Private(anchors.into_iter().collect()))
+    }
+
+    /// Refuses them without exception.
+    pub const fn refuse_p256() -> Self {
+        Self(P256::Refused)
+    }
+
+    /// Whether some path could be refused for its issuers.
+    pub(crate) fn restricts(&self) -> bool {
+        self.0 != P256::Accepted
+    }
+
+    /// Whether issuers of a path that ends at this certificate may have P-256
+    /// keys, itself included.
+    pub(crate) fn permits_p256_below(&self, anchor_sha256: &[u8; 32]) -> bool {
+        match &self.0 {
+            P256::Accepted => true,
+            P256::Private(anchors) => anchors.contains(anchor_sha256),
+            P256::Refused => false,
+        }
+    }
+}
+
+impl Default for IssuerPolicy {
+    fn default() -> Self {
+        Self::accept_p256()
+    }
+}
+
+pub(super) fn is_p256(key: &AnyPublicKey) -> bool {
+    matches!(key, AnyPublicKey::Ecdsa(key) if key.curve() == CurveId::P256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ec::{BoxedEcdsaPrivateKey, CurveId::*},
+        tls::{
+            CertificatePolicy, CrlStore, Error, RootCertStore, pki::test_support::validity,
+            refusal::expect::*,
+        },
+        x509::{
+            CertSigner, Certificate, CrlBuilder, DistinguishedName as Name, Extension,
+            GeneralName as San, Time, extension::*,
+        },
+    };
+    use alloc::{format, vec, vec::Vec};
+
+    /// A name with a key. The name gives the key, unless another is asked for.
+    #[derive(Clone)]
+    struct Party {
+        name: Name,
+        key: BoxedEcdsaPrivateKey,
+    }
+
+    fn party(name: &str, curve: CurveId) -> Party {
+        named(name, name, curve)
+    }
+
+    fn named(name: &str, seed: &str, curve: CurveId) -> Party {
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(seed.as_bytes(), b"n", &[]);
+        Party {
+            name: Name::common_name(name),
+            key: BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap(),
+        }
+    }
+
+    impl Party {
+        fn issue(&self, subject: &Self, serial: u64, extensions: &[Extension]) -> Vec<u8> {
+            Certificate::issue_with_extensions(
+                &CertSigner::Ecdsa(&self.key),
+                &self.name,
+                &subject.name,
+                &AnyPublicKey::Ecdsa(subject.key.public_key()),
+                &validity(),
+                serial,
+                extensions,
+            )
+            .unwrap()
+            .to_der()
+            .to_vec()
+        }
+        fn ca(&self, subject: &Self) -> Vec<u8> {
+            self.issue(subject, 2, &[basic_constraints(true, None)])
+        }
+        fn root(&self) -> Vec<u8> {
+            self.ca(self)
+        }
+        fn leaf(&self, subject: &Self) -> Vec<u8> {
+            self.issue(
+                subject,
+                7,
+                &[
+                    basic_constraints(false, None),
+                    subject_alt_name(&[San::Dns("leaf.example".into())]),
+                ],
+            )
+        }
+        fn crl(&self, revoked: Option<u8>) -> Vec<u8> {
+            let since = Time::utc(2025, 1, 1, 0, 0, 0);
+            let mut list = CrlBuilder::new(&self.name, since.clone(), None);
+            if let Some(serial) = revoked {
+                list.revoke(&[serial], since, None);
+            }
+            let signed = list.sign(&CertSigner::Ecdsa(&self.key)).unwrap();
+            signed.to_der().to_vec()
+        }
+    }
+
+    fn policy(issuers: IssuerPolicy, roots: &[Vec<u8>]) -> CertificatePolicy {
+        let mut store = RootCertStore::new();
+        for root in roots {
+            store.add_der(root.clone()).unwrap();
+        }
+        CertificatePolicy::new(store).with_issuer_policy(issuers)
+    }
+
+    fn judge(policy: &CertificatePolicy, sent: &[Vec<u8>]) -> Result<(), Error> {
+        policy.verify_server_path(sent, &Time::utc(2026, 1, 1, 0, 0, 0))
+    }
+
+    /// Whether they hold with P-256 issuers, and the verdict without.
+    #[track_caller]
+    fn strictly(roots: &[Vec<u8>], sent: &[Vec<u8>]) -> Result<(), Error> {
+        assert_eq!(judge(&policy(IssuerPolicy::default(), roots), sent), Ok(()));
+        let refused = judge(&policy(IssuerPolicy::refuse_p256(), roots), sent);
+        let nobody = IssuerPolicy::only_private_p256([]);
+        assert_eq!(judge(&policy(nobody, roots), sent), refused);
+        refused
+    }
+
+    fn issuer(position: Option<usize>) -> Result<(), Error> {
+        Err(Fault::at(Reason::P256Issuer, position).into())
+    }
+
+    #[test]
+    fn every_issuer_is_judged_and_the_leaf_is_not() {
+        let (weak, strong) = (party("weak root", P256), party("strong root", P384));
+        let (weak_ca, strong_ca) = (party("weak ca", P256), party("strong ca", P384));
+        let leaf = party("leaf", P256);
+
+        // Directly below the anchor, which the peer need not send.
+        assert_eq!(strictly(&[strong.root()], &[strong.leaf(&leaf)]), Ok(()));
+        assert_eq!(strictly(&[weak.root()], &[weak.leaf(&leaf)]), issuer(None));
+        let sent = [weak.leaf(&leaf), weak.root()];
+        assert_eq!(strictly(&[weak.root()], &sent), issuer(None));
+
+        for (root, ca, expected) in [
+            (&strong, &strong_ca, Ok(())),
+            (&strong, &weak_ca, issuer(Some(1))),
+            (&weak, &strong_ca, issuer(None)),
+            // The one nearest to the leaf.
+            (&weak, &weak_ca, issuer(Some(1))),
+        ] {
+            let sent = [ca.leaf(&leaf), root.ca(ca)];
+            assert_eq!(strictly(&[root.root()], &sent), expected);
+        }
+        // An anchor that is itself below a P-256 root ends the path.
+        let sent = [strong_ca.leaf(&leaf), weak.ca(&strong_ca), weak.root()];
+        assert_eq!(strictly(&[weak.ca(&strong_ca)], &sent), Ok(()));
+        // P-521 is no weaker than it was.
+        let large = party("large root", P521);
+        assert_eq!(strictly(&[large.root()], &[large.leaf(&leaf)]), Ok(()));
+        // Clients are judged by the same rule.
+        let clients = policy(IssuerPolicy::refuse_p256(), &[weak.root()]);
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        assert_eq!(
+            clients.verify_client_chain(&[weak.leaf(&leaf)], &now),
+            issuer(None)
+        );
+    }
+
+    /// Naming an anchor is about everything below that one certificate, and
+    /// nothing else.
+    #[test]
+    fn a_private_authority_is_exempt_only_as_the_named_anchor() {
+        let leaf = party("leaf", P256);
+        let below = |anchor: &[u8], roots: &[Vec<u8>], sent: &[Vec<u8>]| {
+            let private = IssuerPolicy::only_private_p256([crate::hash::sha256(anchor)]);
+            judge(&policy(private, roots), sent)
+        };
+        let (weak, strong) = (party("weak root", P256), party("strong root", P384));
+        let ca = party("weak ca", P256);
+        for root in [&weak, &strong] {
+            let sent = [ca.leaf(&leaf), root.ca(&ca)];
+            assert_eq!(below(&root.root(), &[root.root()], &sent), Ok(()));
+            assert!(strictly(&[root.root()], &sent).is_err());
+        }
+        // The same key in another certificate.
+        let reissued = weak.issue(&weak, 3, &[basic_constraints(true, None)]);
+        let sent = [weak.leaf(&leaf)];
+        assert_eq!(below(&reissued, &[weak.root()], &sent), issuer(None));
+        assert_eq!(
+            below(&reissued, &[weak.root(), reissued.clone()], &sent),
+            Ok(())
+        );
+        // Named, and an intermediate of somebody else here.
+        let cross = strong.ca(&weak);
+        let sent = [weak.leaf(&leaf), cross.clone()];
+        assert_eq!(below(&cross, &[strong.root()], &sent), issuer(Some(1)));
+        assert_eq!(below(&cross, core::slice::from_ref(&cross), &sent), Ok(()));
+        // It grants no trust.
+        let unknown = below(&weak.root(), &[strong.root()], &[weak.leaf(&leaf)]);
+        assert_eq!(why(unknown), Fault::at(Reason::UnknownIssuer, 0));
+    }
+
+    /// A certificate trusted as itself has no issuer, whoever signed it.
+    #[test]
+    fn a_pin_is_no_issuer() {
+        let (weak, leaf) = (party("weak root", P256), party("leaf", P256));
+        for pin in [weak.leaf(&leaf), leaf.leaf(&leaf), leaf.root()] {
+            for roots in [vec![pin.clone()], vec![weak.root(), pin.clone()]] {
+                assert_eq!(strictly(&roots, core::slice::from_ref(&pin)), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_path_leaves_another() {
+        let (weak, strong) = (party("weak root", P256), party("strong root", P384));
+        let (ca, leaf) = (party("ca", P384), party("leaf", P256));
+        let twin = named("ca", "twin", P256);
+        let above = [weak.ca(&ca), strong.ca(&ca), strong.ca(&twin)];
+        let roots = [weak.root(), strong.root()];
+        for turn in 0..3 {
+            let mut sent = vec![ca.leaf(&leaf)];
+            sent.extend(above.iter().cycle().skip(turn).take(3).cloned());
+            assert_eq!(strictly(&roots, &sent), Ok(()));
+        }
+    }
+
+    /// What is spent on paths that cannot be permitted must not be missing for one
+    /// that is.
+    #[test]
+    fn refused_issuers_cost_the_others_nothing() {
+        let (ca, leaf) = (party("ca", P384), party("leaf", P256));
+        let strict = |roots: &[Vec<u8>]| policy(IssuerPolicy::refuse_p256(), roots);
+
+        // As many CRLs as there may be signatures, for the refused root.
+        let (weak, strong) = (party("weak root", P256), party("strong root", P384));
+        let mut crls = CrlStore::new();
+        for _ in 0..62 {
+            crls.add_der(weak.crl(None)).unwrap();
+        }
+        let sent = [ca.leaf(&leaf), weak.ca(&ca), strong.ca(&ca)];
+        let both = strict(&[weak.root(), strong.root()]).with_crls(crls);
+        assert_eq!(judge(&both, &sent), Ok(()));
+
+        // Roots of one name, each with a certificate for the same CA.
+        let mut roots: Vec<_> = (0..7)
+            .map(|n| named("root", &format!("root {n}"), P256))
+            .collect();
+        roots.push(named("root", "root 7", P384));
+        let mut sent = vec![ca.leaf(&leaf)];
+        sent.extend(roots.iter().map(|root| root.ca(&ca)));
+        let roots: Vec<_> = roots.iter().map(Party::root).collect();
+        assert_eq!(judge(&strict(&roots), &sent), Ok(()));
+
+        // Reissues of one root, the last of them private.
+        let again: Vec<_> = (1..=257)
+            .map(|serial| weak.issue(&weak, serial, &[basic_constraints(true, None)]))
+            .collect();
+        let private = IssuerPolicy::only_private_p256([crate::hash::sha256(again.last().unwrap())]);
+        assert_eq!(judge(&policy(private, &again), &[weak.leaf(&leaf)]), Ok(()));
+    }
+
+    /// A refused certificate must not decide which anchor comes first. Here it
+    /// would be one with as many paths to it as may be tried, which all fail.
+    #[test]
+    fn refused_issuers_do_not_change_the_order() {
+        let (ca, leaf) = (party("ca", P384), party("leaf", P256));
+        let (narrow, wide) = (party("narrow", P384), party("wide", P384));
+        let elsewhere = [
+            basic_constraints(true, None),
+            name_constraints(&[San::Dns("elsewhere.example".into())], &[]),
+        ];
+        let roots = [narrow.issue(&narrow, 1, &elsewhere), wide.root()];
+        let reissue = |serial| narrow.issue(&ca, serial, &[basic_constraints(true, None)]);
+        let mut sent = vec![
+            ca.leaf(&leaf),
+            narrow.ca(&named("ca", "weak twin", P256)),
+            wide.ca(&ca),
+        ];
+        sent.extend((10..42).map(reissue));
+        for issuers in [
+            IssuerPolicy::refuse_p256(),
+            // Nor if the good one is exempt: the refused certificate leads there
+            // only below the other, which is not.
+            IssuerPolicy::only_private_p256([crate::hash::sha256(&roots[1])]),
+        ] {
+            assert_eq!(judge(&policy(issuers, &roots), &sent), Ok(()));
+        }
+    }
+
+    /// A revocation that one response has shown stays, although no work is left for
+    /// the next.
+    #[test]
+    fn a_revocation_outlives_the_allowance() {
+        use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
+        use crate::x509::OcspResponseBuilder;
+        let (weak, leaf) = (party("weak root", P256), party("leaf", P256));
+        let sent = vec![weak.leaf(&leaf); 2];
+        let of = |der: &[u8]| Certificate::from_der(der.to_vec()).unwrap();
+        let since = Time::utc(2025, 1, 1, 0, 0, 0);
+        let revoked = OcspResponseBuilder::revoked(
+            &of(&sent[0]),
+            &of(&weak.root()),
+            since.clone(),
+            Some(Time::utc(2027, 1, 1, 0, 0, 0)),
+            since,
+            None,
+        )
+        .unwrap()
+        .sign(&CertSigner::Ecdsa(&weak.key))
+        .unwrap();
+        let staples = vec![Some(revoked.to_der().to_vec()); 2];
+        let mut crls = CrlStore::new();
+        for _ in 0..62 {
+            crls.add_der(weak.crl(None)).unwrap();
+        }
+        let strict = policy(IssuerPolicy::refuse_p256(), &[weak.root()]).with_crls(crls);
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let said = Verifier::of(&strict.trust(), CheckTime::At(&now), ChainPurpose::Server)
+            .with_staples(&staples)
+            .verify(&sent)
+            .map(|_| ());
+        assert_eq!(said, Err(stapled(Reason::Revoked, 0, 0)));
+    }
+
+    /// Naming a private authority must not cost what holds without it.
+    #[test]
+    fn an_exemption_does_not_change_the_order() {
+        let (ca, leaf) = (party("ca", P384), party("leaf", P384));
+        let (narrow, wide) = (party("narrow", P384), party("wide", P384));
+        let elsewhere = [
+            basic_constraints(true, None),
+            name_constraints(&[San::Dns("elsewhere.example".into())], &[]),
+        ];
+        let roots = [narrow.issue(&narrow, 1, &elsewhere), wide.root()];
+        let mut sent = vec![ca.leaf(&leaf), wide.ca(&ca)];
+        sent.extend(
+            (10..42).map(|serial| narrow.issue(&ca, serial, &[basic_constraints(true, None)])),
+        );
+        assert_eq!(strictly(&roots, &sent), Ok(()));
+        for root in &roots {
+            let private = IssuerPolicy::only_private_p256([crate::hash::sha256(root)]);
+            assert_eq!(judge(&policy(private, &roots), &sent), Ok(()));
+        }
+    }
+
+    /// The search for the reason leaves out what has nothing to do with it.
+    #[test]
+    fn unrelated_anchors_do_not_hide_the_reason() {
+        let (ca, leaf) = (party("ca", P256), party("leaf", P256));
+        let namesake = named("ca", "namesake", P384);
+        let strong = party("strong root", P384);
+        let mut roots: Vec<_> = (1..=200)
+            .map(|serial| namesake.issue(&namesake, serial, &[basic_constraints(true, None)]))
+            .collect();
+        roots.push(strong.root());
+        let sent = [ca.leaf(&leaf), strong.ca(&ca)];
+        assert_eq!(strictly(&roots, &sent), issuer(Some(1)));
+    }
+
+    /// The refusal over an issuer is for a path that has nothing else wrong with it.
+    #[test]
+    fn the_reason_is_the_issuer_only_if_all_else_holds() {
+        let (weak, strong) = (party("weak root", P256), party("strong root", P384));
+        let (ca, leaf) = (party("ca", P384), party("leaf", P256));
+        let strict = |roots: &[Vec<u8>]| policy(IssuerPolicy::refuse_p256(), roots);
+
+        // Bears the name of the issuer and signed nothing.
+        let namesake = named("weak root", "somebody", P256);
+        assert_eq!(
+            why(judge(&strict(&[namesake.root()]), &[weak.leaf(&leaf)])),
+            Fault::at(Reason::InvalidSignature, 0)
+        );
+        // Revoked as well.
+        let mut crls = CrlStore::new();
+        crls.add_der(weak.crl(Some(7))).unwrap();
+        let revoking = strict(&[weak.root()]).with_crls(crls);
+        assert_eq!(
+            why(judge(&revoking, &[weak.leaf(&leaf)])),
+            Fault::at(Reason::Revoked, 0)
+        );
+        // One of two ways below the same root is revoked, the leaf below any of
+        // more than can be tried.
+        let again = |serial| weak.issue(&ca, serial, &[basic_constraints(true, None)]);
+        let mut crls = CrlStore::new();
+        crls.add_der(weak.crl(Some(10))).unwrap();
+        let sent = [ca.leaf(&leaf), again(10), again(11)];
+        let revoking = strict(&[weak.root()]).with_crls(crls);
+        assert_eq!(why(judge(&revoking, &sent)), Fault::at(Reason::Revoked, 1));
+        let mut crls = CrlStore::new();
+        crls.add_der(ca.crl(Some(7))).unwrap();
+        let mut sent = vec![ca.leaf(&leaf)];
+        sent.extend((10..73).map(again));
+        let revoking = strict(&[weak.root()]).with_crls(crls);
+        assert_eq!(why(judge(&revoking, &sent)), Fault::at(Reason::Revoked, 0));
+
+        // Revoked on the path that is permitted, and fine on the other.
+        let mut crls = CrlStore::new();
+        crls.add_der(strong.crl(Some(2))).unwrap();
+        let sent = [ca.leaf(&leaf), weak.ca(&ca), strong.ca(&ca)];
+        let both = strict(&[weak.root(), strong.root()]).with_crls(crls);
+        assert_eq!(why(judge(&both, &sent)), Fault::at(Reason::Revoked, 2));
+
+        // Paths that were tried are not tried again. The issuer is found if there
+        // is work left to look for it, and otherwise what was found stays.
+        let elsewhere = [
+            basic_constraints(true, None),
+            name_constraints(&[San::Dns("elsewhere.example".into())], &[]),
+        ];
+        let roots = [strong.issue(&strong, 1, &elsewhere), weak.root()];
+        for (tried, expected) in [
+            (31, Fault::at(Reason::P256Issuer, None)),
+            (
+                32,
+                Fault::at(Reason::NameConstraint(crate::tls::pki::NameForm::Dns), 0),
+            ),
+        ] {
+            let mut sent = vec![ca.leaf(&leaf)];
+            sent.extend(
+                (10..10 + tried)
+                    .map(|serial| strong.issue(&ca, serial, &[basic_constraints(true, None)])),
+            );
+            sent.push(weak.ca(&ca));
+            assert_eq!(why(judge(&strict(&roots), &sent)), expected, "{tried}");
+        }
+    }
+}

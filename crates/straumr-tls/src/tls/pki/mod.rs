@@ -34,6 +34,7 @@ impl CertChain {
 mod crls;
 mod error;
 mod identity;
+mod issuers;
 mod name_constraints;
 mod policy;
 mod revocation;
@@ -50,6 +51,7 @@ pub use error::{CertificateReason, NameForm, OcspRefusal, PathLimit, StoreError}
 pub use identity::is_public_suffix;
 #[cfg(test)]
 pub(crate) use identity::verify_hostname;
+pub use issuers::IssuerPolicy;
 #[allow(unused_imports)]
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 #[allow(unused_imports)]

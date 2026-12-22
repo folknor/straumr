@@ -8,8 +8,8 @@ use super::codec::SignatureScheme;
 use super::config::{CertificateVerification, ChainStatus, NameCheck};
 use super::crypto::sign::LeafRsaForm;
 use super::{
-    CertificateVerifier, ClientAuth, Clock, Config, CrlStore, KeyLog, RecordSizeLimit,
-    RootCertStore, SupportedCipherSuite,
+    CertificateVerifier, ClientAuth, Clock, Config, CrlStore, IssuerPolicy, KeyLog,
+    RecordSizeLimit, RootCertStore, SupportedCipherSuite,
 };
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::Time;
@@ -23,6 +23,7 @@ pub(crate) struct EngineCommon {
     pub roots: RootCertStore,
     pub crls: CrlStore,
     pub signature_policy: SignaturePolicy,
+    pub issuer_policy: IssuerPolicy,
     pub verification_time: Option<Time>,
     pub alpn_protocols: Vec<Vec<u8>>,
     pub record_size_limit: Option<RecordSizeLimit>,
@@ -52,6 +53,7 @@ impl EngineCommon {
             roots,
             crls,
             signature_policy,
+            issuer_policy,
             server_auth,
             verification_time,
             client_auth,
@@ -86,6 +88,7 @@ impl EngineCommon {
             roots: roots.clone(),
             crls: crls.clone(),
             signature_policy: signature_policy.clone(),
+            issuer_policy: issuer_policy.clone(),
             verification_time: verification_time.clone(),
             alpn_protocols: alpn_protocols.clone(),
             record_size_limit: *record_size_limit,

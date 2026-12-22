@@ -169,6 +169,42 @@ Done when tests show:
 - An explicitly private authority is accepted, but not in PRIVATE.
 - The refusal has its own error, distinct from a bad signature or unknown issuer.
 
+**State: done.** The rule is `tls::IssuerPolicy`: `accept_p256()`, the default for
+now, `only_private_p256(fingerprints)` and `refuse_p256()`, which PRIVATE and a ban
+on 256-bit authentication will use. It is part of `CertificatePolicy`, `Config`
+and the ureq connector, for servers and for client certificates.
+
+Settled with the sparring partner:
+
+- A private authority is named by the fingerprint of its certificate, in the rule
+  and not in the root store: roots of a system bundle and of the Windows and macOS
+  stores could not be marked otherwise. It exempts the whole hierarchy below it, and
+  only where that certificate is the anchor of the path. `refuse_p256()` cannot hold
+  a name.
+- The search first visits only paths whose issuers are permitted, in an order that
+  the others do not influence. Judging them on the way would have let forbidden
+  ones use up the 64 signatures, 512 expansions or 32 complete paths, and hide a
+  good path that way. Every path is judged again where it leaves the search.
+- `CertificateReason::P256Issuer` means that the path holds in every other respect.
+  A second search over what was left out finds that, and can only give a reason. A
+  revoked leaf stays `Revoked`.
+- Windows and macOS: the verifiers return the path they accepted, and one function
+  for both judges it, revoked staples first. Every simple chain of Windows has its
+  own anchor. All its certificates count as issuers but the server's own. The first
+  one of a later chain does too, since Windows does not document its role.
+- An issuer key in such a path that cannot be told from P-256 by its algorithm
+  identifier is refused with `DisallowedKey`. Ed25519 and other known keys pass:
+  only P-256 is meant here.
+- A caller's own `platform_verifier` does not tell its path, so a rule that refuses
+  anything beside it fails at `build`. When the default flips, such a configuration
+  has to say `accept_p256()`.
+
+Left for W4: the other 256-bit curves in paths the systems choose, delegated OCSP
+responders, and the `signature_algorithms_cert` we send. That still offers
+P-256 signatures under a rule that refuses them, and a server with two chains could
+choose better if it did not. In TLS 1.2 the same value means any curve with
+SHA-256.
+
 ### W3. Delete what nobody uses
 
 Delete from `straumr-tls`:
@@ -345,8 +381,18 @@ flip keeps the old rule until it is rebuilt.
 1. As soon as W2 lands: run the strict setting against the surveyed peers. On
    2026-12-22, 15 of them still had a P-256 intermediate, including GitHub,
    Anthropic and OpenAI. The list is in straumr#4.
+   Done on 2026-12-22, with the 115 public addresses of the survey, one handshake
+   each. The private ones cannot be reached under their made-up names. Refused with
+   `P256Issuer`, always for the intermediate, were exactly the 15 hosts of
+   straumr#4. 94 were accepted. Four Microsoft update and telemetry hosts have a
+   root that Mozilla does not bundle, with or without the rule.
+   `logs-01.loggly.com` and `telemetry.acronis.com` refused the TCP connection.
 2. By early March: repeat, prepare the change, and list every program that must be
-   rebuilt.
+   rebuilt. To repeat, put the addresses into a file, one `host:port` per line with
+   `/smtp` behind it for STARTTLS, and run
+   `SURVEY_HOSTS=/path brokkr test survey_of_p256_issuers -p straumr-tls --sweep all --timeout 280`.
+   `research/survey-hosts.txt` is that file on `bygg`. The change itself is
+   `IssuerPolicy::default`.
 3. On or after March 15: flip the default if the hosts we need have moved. Record
    any that have not.
 

@@ -5,7 +5,10 @@ use super::{
 use crate::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
-    tls::{AlertDescription as Alert, CertificateError, Error, VerifierError, refusal::expect::*},
+    tls::{
+        AlertDescription as Alert, CertificateError, Error, IssuerPolicy, VerifierError,
+        refusal::expect::*,
+    },
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, GeneralName as San, KeyUsageBits as Ku,
         Time, Validity, extension::*, oid,
@@ -44,12 +47,12 @@ fn root(name: &str, key: &BoxedEcdsaPrivateKey, ca: bool, usage: Ku) -> Certific
 #[test]
 fn platform_backend_reports_blocking_without_skipped_files() {
     struct Platform;
-    impl crate::tls::CertificateVerifier for Platform {
-        fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), VerifierError> {
+    impl crate::tls::config::PathVerifier for Platform {
+        fn accepted_path(
+            &self,
+            _: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
             Err(Alert::UnknownCa.into())
-        }
-        fn blocks(&self) -> bool {
-            true
         }
     }
     let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(Platform)));
@@ -344,14 +347,11 @@ fn system_filetime() {
     let epoch = Time::from_unix(0);
     assert_eq!(
         decide::filetime(Some(&epoch)),
-        Ok((&epoch, 0xD53E_8000, 0x019D_B1DE))
+        Ok((0xD53E_8000, 0x019D_B1DE))
     );
     // 2026-01-01T00:00:00Z, 134116992000000000 ticks.
     let now = Time::utc(2026, 1, 1, 0, 0, 0);
-    assert_eq!(
-        decide::filetime(Some(&now)),
-        Ok((&now, 0x9281_0000, 0x01DC_7AB1))
-    );
+    assert_eq!(decide::filetime(Some(&now)), Ok((0x9281_0000, 0x01DC_7AB1)));
     let cause = |time: Option<&Time>| {
         let Err(VerifierError::Unavailable(cause)) = decide::filetime(time) else {
             panic!("no time to check at is no fault of the certificate");
@@ -528,20 +528,20 @@ fn peer<'a>(
 fn platform(
     peer: &crate::tls::PeerCertificates<'_>,
     extras: &[&Certificate],
+    issuers: &IssuerPolicy,
 ) -> Result<(), VerifierError> {
     let extras = extras
         .iter()
         .map(|c| Extra::parse(c.to_der().to_vec()).unwrap())
         .collect::<Vec<_>>();
     #[cfg(windows)]
-    {
-        super::windows::check(peer, &extras)
-    }
+    let path = super::windows::check(peer, &extras)?;
     #[cfg(target_os = "macos")]
-    {
-        use crate::tls::CertificateVerifier;
-        super::macos::Verifier(extras).verify(peer)
-    }
+    let path = {
+        use crate::tls::config::PathVerifier;
+        super::macos::Verifier(extras).accepted_path(peer)?
+    };
+    super::judge(peer, &path, issuers)
 }
 
 /// What the machine says about a chain below a private root, through the same
@@ -550,7 +550,17 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
     ask_exempting(chain, name, false, extras)
 }
 
-/// [`ask`], with or without the hostname exemption.
+fn ask_exempting(
+    chain: &[Vec<u8>],
+    name: &str,
+    exempt: bool,
+    extras: &[&Certificate],
+) -> Result<(), Option<Alert>> {
+    ask_under(chain, name, exempt, extras, &IssuerPolicy::accept_p256())
+        .map_err(|refusal| refusal.map(|refusal| refusal.alert()))
+}
+
+/// [`ask`], with or without the hostname exemption, under a rule for issuers.
 // The Windows and macOS arms unwrap inside a closure, where the lint does not
 // look.
 #[cfg_attr(
@@ -560,19 +570,21 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
         reason = "The fixture anchors must load before the platform verdict is compared"
     )
 )]
-fn ask_exempting(
+fn ask_under(
     chain: &[Vec<u8>],
     name: &str,
     exempt: bool,
     extras: &[&Certificate],
-) -> Result<(), Option<Alert>> {
+    issuers: &IssuerPolicy,
+) -> Result<(), Option<CertificateError>> {
     let name = crate::tls::ReferenceName::parse(name).ok_or(None)?;
     #[cfg(any(windows, target_os = "macos"))]
     {
         let sent = crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?;
         let now = wall();
-        platform(&peer(&sent, &name, exempt, &[], Some(&now)), extras).map_err(|e| match e {
-            VerifierError::Refused(refusal) => Some(refusal.alert()),
+        let peer = peer(&sent, &name, exempt, &[], Some(&now));
+        platform(&peer, extras, issuers).map_err(|e| match e {
+            VerifierError::Refused(refusal) => Some(refusal),
             VerifierError::Unavailable(cause) => panic!("{cause:?}"),
         })
     }
@@ -581,6 +593,7 @@ fn ask_exempting(
         let ders = extras.iter().map(|c| c.to_der().to_vec());
         let trust = SystemTrust::with_extra_roots(ders).unwrap();
         let config = crate::tls::Config::builder()
+            .issuer_policy(issuers.clone())
             .system_trust(&trust)
             .build()
             .unwrap();
@@ -590,7 +603,7 @@ fn ask_exempting(
         } else {
             policy.verify_server_chain(chain, &name, &wall())
         }
-        .map_err(|e| e.certificate().map(CertificateError::alert))
+        .map_err(|e| e.certificate().cloned())
     }
 }
 
@@ -780,6 +793,201 @@ fn system_staples_veto_a_revoked_path() {
     );
 }
 
+/// The issuers of the path a platform chose are judged after its verdict, in each
+/// of its chains below the anchor of that one.
+#[test]
+fn system_judges_the_issuers_of_the_path() {
+    let sha = |cert: &[u8]| crate::hash::sha256(cert);
+    let (weak, strong) = (key(), crate::test_util::p384_key(b"system issuer"));
+    let der = |c: Certificate| c.to_der().to_vec();
+    let usage = Ku::KEY_CERT_SIGN | Ku::CRL_SIGN;
+    let weak_root = der(root("weak", &weak, true, usage));
+    let strong_root = der(root("strong", &strong, true, usage));
+    // Only its key matters here.
+    let leaf = der(root("leaf", &weak, false, Ku::DIGITAL_SIGNATURE));
+    let sent = crate::tls::CertChain::new(vec![leaf.clone(), weak_root.clone()]).unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let now = wall();
+    let judge = |path: &[&[&Vec<u8>]], issuers: &IssuerPolicy| {
+        let path: Vec<Vec<Vec<u8>>> = path
+            .iter()
+            .map(|chain| chain.iter().copied().cloned().collect())
+            .collect();
+        super::judge(&peer(&sent, &name, false, &[], Some(&now)), &path, issuers)
+    };
+    let refused = |position: Option<usize>| {
+        let refusal = CertificateError::new(Reason::P256Issuer);
+        Err(VerifierError::Refused(match position {
+            Some(position) => refusal.at(position),
+            None => refusal,
+        }))
+    };
+    let strict = IssuerPolicy::refuse_p256();
+    let private = |anchor: &[u8]| IssuerPolicy::only_private_p256([sha(anchor)]);
+    let unsent = der(root("unsent", &weak, true, usage));
+
+    // The server's own certificate, trusted as itself or not, is no issuer.
+    assert_eq!(judge(&[&[&leaf]], &strict), Ok(()));
+    assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
+    for path in [
+        &[&leaf, &weak_root][..],
+        &[&leaf, &weak_root, &strong_root],
+        &[&leaf, &strong_root, &weak_root],
+    ] {
+        assert_eq!(judge(&[path], &IssuerPolicy::accept_p256()), Ok(()));
+        assert_eq!(judge(&[path], &strict), refused(Some(1)));
+        assert_eq!(judge(&[path], &private(&unsent)), refused(Some(1)));
+        // The last one is the anchor, and only that can be named.
+        let anchor = path.last().unwrap();
+        assert_eq!(judge(&[path], &private(anchor)), Ok(()));
+        assert_eq!(
+            judge(&[path], &private(path[1])).is_ok(),
+            path[1] == *anchor
+        );
+    }
+    assert_eq!(judge(&[&[&leaf, &unsent]], &strict), refused(None));
+
+    // A chain that vouches for the anchor of the first has no certificate of the
+    // server, and an anchor of its own.
+    let two: [&[&Vec<u8>]; 2] = [&[&leaf, &strong_root], &[&unsent, &strong_root]];
+    assert_eq!(judge(&two, &strict), refused(None));
+    let two: [&[&Vec<u8>]; 2] = [&[&leaf, &weak_root], &[&unsent]];
+    assert_eq!(judge(&two, &private(&weak_root)), refused(None));
+    assert_eq!(judge(&two, &private(&unsent)), refused(Some(1)));
+    let both = IssuerPolicy::only_private_p256([sha(&weak_root), sha(&unsent)]);
+    assert_eq!(judge(&two, &both), Ok(()));
+    // Not even if it goes on with that anchor: the exemption was for the first.
+    let two: [&[&Vec<u8>]; 2] = [&[&leaf, &unsent], &[&unsent, &strong_root]];
+    assert_eq!(judge(&two, &private(&unsent)), refused(None));
+    let both = IssuerPolicy::only_private_p256([sha(&strong_root), sha(&unsent)]);
+    assert_eq!(judge(&two, &both), Ok(()));
+
+    // What cannot be read could be a P-256 key.
+    let junk = vec![0x30, 0];
+    assert_eq!(
+        judge(&[&[&leaf, &junk, &strong_root]], &strict),
+        Err(Reason::DisallowedKey.into())
+    );
+    let any = IssuerPolicy::accept_p256();
+    assert_eq!(judge(&[&[&leaf, &junk, &strong_root]], &any), Ok(()));
+    // No path at all is a fault of the platform, not of the server.
+    for path in [&[][..], &[&[][..]], &[&[&leaf][..], &[]]] {
+        let said = judge(path, &any);
+        assert!(
+            matches!(said, Err(VerifierError::Unavailable(_))),
+            "{said:?}"
+        );
+    }
+}
+
+/// A revocation says more than the key of an issuer, wherever on the path it is.
+#[test]
+fn system_reports_a_revocation_before_an_issuer() {
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let der = |c: &Certificate| c.to_der().to_vec();
+    let now = wall();
+    let sent = crate::tls::CertChain::new(pki.chain(&leaf)).unwrap();
+    let ocsp = [
+        None,
+        Some(response(&now, &pki.middle, &pki.root, &pki.ca, false)),
+    ];
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let path = [
+        vec![der(&leaf), der(&pki.middle)],
+        vec![der(&pki.middle), der(&pki.root)],
+    ];
+    let strict = IssuerPolicy::refuse_p256();
+    let said = super::judge(
+        &peer(&sent, &name, false, &ocsp, Some(&now)),
+        &path,
+        &strict,
+    );
+    let Err(VerifierError::Refused(refusal)) = said else {
+        panic!("{said:?}");
+    };
+    assert_eq!(refusal.reason(), &Reason::Revoked);
+}
+
+/// The rule reaches the verdict of whatever `SystemTrust` is here: the platform's
+/// on Windows and macOS, the built-in one elsewhere.
+#[test]
+fn system_applies_the_issuer_policy() {
+    let pki = Pki::new();
+    let chain = pki.chain(&pki.leaf(&current(), oid::ID_KP_SERVER_AUTH));
+    let ask = |issuers: &IssuerPolicy, extras: &[&Certificate]| {
+        ask_under(&chain, "server.example", false, extras, issuers)
+    };
+    let refusal = ask(&IssuerPolicy::refuse_p256(), &[&pki.root]).unwrap_err();
+    let refusal = refusal.unwrap();
+    assert_eq!(refusal.reason(), &Reason::P256Issuer);
+    assert_eq!(refusal.position(), Some(1));
+    let private = IssuerPolicy::only_private_p256([pki.root.sha256_thumbprint()]);
+    assert_eq!(ask(&private, &[&pki.root]), Ok(()));
+    // Named, and still not trusted.
+    let unknown = ask(&private, &[]).unwrap_err().unwrap();
+    assert_eq!(unknown.alert(), Alert::UnknownCa);
+}
+
+/// `SystemTrust` can be combined with the rule, whose verdict the handshake gets.
+#[test]
+fn system_trust_applies_the_rule_in_a_handshake() {
+    use crate::tls::{Config, Connection, ProtocolVersion::*, SigningKey};
+    /// Accepts the server on the path given.
+    struct Accepts(Vec<Vec<Vec<u8>>>);
+    impl crate::tls::config::PathVerifier for Accepts {
+        fn accepted_path(
+            &self,
+            _: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
+            Ok(self.0.clone())
+        }
+    }
+    let (cert, key) = Certificate::loopback_server(&years(2024, 2044), &["localhost"]).unwrap();
+    let der = cert.to_der().to_vec();
+    let above = root("weak", &self::key(), true, Ku::KEY_CERT_SIGN);
+    let path = vec![vec![der.clone(), above.to_der().to_vec()]];
+    let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(Accepts(
+        path,
+    ))));
+    for version in [TLSv1_2, TLSv1_3] {
+        let server = Config::builder()
+            .os_rng()
+            .versions(version, version)
+            .identity(vec![der.clone()], SigningKey::Ecdsa(key.clone()))
+            .build()
+            .unwrap();
+        for (issuers, expected) in [
+            (IssuerPolicy::accept_p256(), Ok(())),
+            (
+                IssuerPolicy::refuse_p256(),
+                Err(Fault::from(Reason::P256Issuer).into()),
+            ),
+        ] {
+            // In either order: replacing the trust keeps the rule.
+            let first = Config::builder()
+                .issuer_policy(issuers.clone())
+                .system_trust(&trust);
+            let last = Config::builder()
+                .system_trust(&trust)
+                .issuer_policy(issuers);
+            for client in [first, last] {
+                let client = client
+                    .os_rng()
+                    .versions(version, version)
+                    .server_name("localhost")
+                    .build()
+                    .unwrap();
+                let mut client = Connection::client(&client).unwrap();
+                let mut server = Connection::server(&server).unwrap();
+                assert!(client.verifier_blocks());
+                let out = crate::tls::pair::run(&mut client, &mut server);
+                assert_eq!(out.client, expected, "{version:?}");
+            }
+        }
+    }
+}
+
 /// Explicit sources replace the environment's: the named file is read, and
 /// one that is missing is an error rather than a fall back to other paths.
 #[cfg(not(windows))]
@@ -828,7 +1036,11 @@ fn system_stapled_response() {
             Some(response(&now, &leaf, &pki.middle, &pki.issuer, leaf_good)),
             Some(response(&now, &pki.middle, &pki.root, &pki.ca, middle_good)),
         ];
-        let verdict = platform(&peer(&sent, &name, false, &ocsp, Some(&now)), &[&pki.root]);
+        let verdict = platform(
+            &peer(&sent, &name, false, &ocsp, Some(&now)),
+            &[&pki.root],
+            &IssuerPolicy::accept_p256(),
+        );
         // The position is given only where our own check found it: a platform
         // that refuses by itself need not say.
         let refusal = verdict.err().map(|e| match e {
@@ -853,8 +1065,13 @@ mod on_windows {
         let chain = pki.chain(&pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH));
         let chain = crate::tls::CertChain::new(chain).unwrap();
         let name = crate::tls::ReferenceName::parse("server.example").unwrap();
-        let at =
-            |time: Option<&Time>| platform(&peer(&chain, &name, false, &[], time), &[&pki.root]);
+        let at = |time: Option<&Time>| {
+            platform(
+                &peer(&chain, &name, false, &[], time),
+                &[&pki.root],
+                &IssuerPolicy::accept_p256(),
+            )
+        };
         assert_eq!(at(Some(&wall())), Ok(()));
         let later = Time::utc(2050, 1, 1, 0, 0, 0);
         // Windows picks which fault to name, as in `system_private_root`.

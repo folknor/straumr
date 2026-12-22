@@ -6,22 +6,40 @@ use crate::tls::ReferenceName;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::super::config::{Config, ConfigError, NameCheck, ServerAuth};
+use super::super::config::{Config, ConfigError, NameCheck, PlatformVerifier, ServerAuth};
 use super::super::error::{AlertDescription, Error};
 use super::super::opts::EngineCommon;
 use super::super::version::ProtocolVersion;
 use super::super::{CertificateError, CertificateReason, VerifierError};
 use super::{ConfigRng, config_rng};
 
-/// A platform verifier, with the configuration's signature policy for
-/// classifying a refusal.
-struct Platform(
-    Arc<dyn super::super::CertificateVerifier>,
-    crate::signature_registry::SignaturePolicy,
-);
+/// A platform verifier with what the configuration adds to it.
+struct Platform {
+    verifier: PlatformVerifier,
+    /// For classifying a refusal.
+    policy: crate::signature_registry::SignaturePolicy,
+    #[cfg(feature = "system-trust")]
+    issuers: super::super::IssuerPolicy,
+}
+impl Platform {
+    fn ask(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
+        match &self.verifier {
+            PlatformVerifier::Opaque(verifier) => verifier.verify(peer),
+            #[cfg(feature = "system-trust")]
+            PlatformVerifier::System(verifier) => {
+                let path = verifier.accepted_path(peer)?;
+                crate::system::judge(peer, &path, &self.issuers)
+            }
+        }
+    }
+}
 impl super::super::CertificateVerifier for Platform {
     fn blocks(&self) -> bool {
-        self.0.blocks()
+        match &self.verifier {
+            PlatformVerifier::Opaque(verifier) => verifier.blocks(),
+            #[cfg(feature = "system-trust")]
+            PlatformVerifier::System(_) => true,
+        }
     }
     fn verify(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
         let leaf = peer.chain.leaf();
@@ -38,14 +56,14 @@ impl super::super::CertificateVerifier for Platform {
             NameCheck::Required
         };
         super::super::pki::platform_leaf(leaf, name, check)?;
-        self.0.verify(peer).map_err(|answer| match answer {
+        self.ask(peer).map_err(|answer| match answer {
             // The verifier did not say it, so look at the certificate. Only for
             // an answer that is about the chain as a whole or about its leaf,
             // and that says no more than that the issuer is unknown.
             VerifierError::Refused(refusal)
                 if issuer_unknown(&refusal)
                     && crate::x509::Certificate::parse_der(leaf)
-                        .is_ok_and(|c| super::super::pki::is_self_signed(&c, &self.1)) =>
+                        .is_ok_and(|c| super::super::pki::is_self_signed(&c, &self.policy)) =>
             {
                 VerifierError::Refused(refusal.with_reason(CertificateReason::SelfSigned).at(0))
             }
@@ -64,15 +82,17 @@ fn issuer_unknown(refusal: &CertificateError) -> bool {
 }
 
 /// The verifier a client engine runs: a platform verifier wrapped with the
-/// configuration's signature policy, or the configured one.
+/// configuration's policies, or the configured one.
 /// `Config::validate` already refused a platform verifier beside any other
 /// trust input.
 fn client_verifier(cfg: &Config) -> Option<Arc<dyn super::super::CertificateVerifier>> {
     match &cfg.server_auth {
-        ServerAuth::Platform(verifier, _) => Some(Arc::new(Platform(
-            std::sync::Arc::<_>::clone(verifier),
-            cfg.signature_policy.clone(),
-        ))),
+        ServerAuth::Platform(verifier, _) => Some(Arc::new(Platform {
+            verifier: verifier.clone(),
+            policy: cfg.signature_policy.clone(),
+            #[cfg(feature = "system-trust")]
+            issuers: cfg.issuer_policy.clone(),
+        })),
         _ => cfg.certificate_verifier.clone(),
     }
 }

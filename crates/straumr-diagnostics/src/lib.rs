@@ -242,6 +242,9 @@ pub enum ProxySettingsOrigin {
 pub enum ProxyRouteFailure {
     OriginUnreachable(std::io::ErrorKind),
     ProxyUnreachable(std::io::ErrorKind),
+    /// This host can use no address of the proxy, or on a direct route of the
+    /// origin. It says nothing about either.
+    NoRoute(std::io::ErrorKind),
     /// This side could not make, set up or look up for a socket.
     LocalSocket(std::io::ErrorKind),
     Io(std::io::ErrorKind),
@@ -276,6 +279,8 @@ pub enum CertificateRejection {
     Malformed,
     InvalidSerial,
     DisallowedKey,
+    /// An issuer has a P-256 key, and the issuer policy does not accept that.
+    P256Issuer,
     UnsupportedCritical,
     NotCa,
     /// The rejected keyUsage BIT STRING position (RFC 5280 section 4.2.1.3).

@@ -74,7 +74,18 @@ pub enum CertificateReason {
     /// Its public key is of a kind or a size that the signature policy does
     /// not allow, or one that cannot sign at all. From the built-in
     /// verification it is the key of a local trust anchor if it has no position.
+    /// Where Windows or macOS decides it can be an issuer's key that cannot be
+    /// told from a P-256 key, which the
+    /// [issuer policy](crate::tls::IssuerPolicy) does not accept.
     DisallowedKey,
+    /// It issued a certificate of the path and has a P-256 key, which the
+    /// [issuer policy](crate::tls::IssuerPolicy) does not accept. Nothing else is
+    /// wrong with the path. The name of the peer has not been looked at then, nor
+    /// whether a stapled CRL can be read. If several issuers have such a key, this
+    /// is the one nearest to the peer's own certificate. Without a position it is
+    /// a local trust anchor, even if the peer sent that too, or an issuer that
+    /// Windows or macOS had from elsewhere.
+    P256Issuer,
     /// It has a critical extension that this crate does not know.
     UnsupportedCritical(UnsupportedExtension),
     /// The peer sent a certificate with the name of the issuer looked for, and
@@ -193,7 +204,10 @@ impl core::fmt::Display for CertificateReason {
         f.write_str(match self {
             Self::Malformed(_) => "the certificate is malformed",
             Self::InvalidSerial => "the serial number is not positive",
-            Self::DisallowedKey => "the public key is not allowed by the signature policy",
+            Self::DisallowedKey => "the public key is of a kind or size that is not allowed",
+            Self::P256Issuer => {
+                "an issuer has a P-256 key, which the issuer policy does not accept"
+            }
             Self::UnsupportedCritical(_) => "a critical extension is not supported",
             Self::RejectedIssuerCandidate(_) => "an issuer certificate the peer sent is unusable",
             Self::NotCa => "the issuer is not a CA",
@@ -246,9 +260,9 @@ impl core::error::Error for CertificateReason {
 impl CertificateReason {
     /// Failed issuer matches are less informative than a verified self
     /// signature. Neither can displace an actual path constraint failure. A
-    /// staple is judged last, on a path that is complete but for it, so it
-    /// says more than what stopped the other paths, a revocation aside. What
-    /// is nested in a reason never counts.
+    /// staple and the keys of the issuers are judged last, on a path that is
+    /// complete but for them, so they say more than what stopped the other
+    /// paths, a revocation aside. What is nested in a reason never counts.
     fn severity(&self) -> u8 {
         match self {
             Self::UnknownIssuer => 0,
@@ -257,11 +271,23 @@ impl CertificateReason {
             | Self::RejectedIssuerCandidate(_) => 1,
             Self::SelfSigned => 2,
             Self::Expired => 4,
-            Self::OcspResponse(_) => 5,
+            Self::OcspResponse(_) | Self::P256Issuer => 5,
             Self::Revoked => 6,
             Self::Limit(_) => 7,
             _ => 3,
         }
+    }
+
+    /// Whether a certificate or a constraint of a path was at fault, as opposed to
+    /// an issuer that is missing or did not fit.
+    pub(super) fn is_path_fault(&self) -> bool {
+        self.severity() > Self::SelfSigned.severity()
+    }
+
+    /// Whether the search is over, whatever paths are left. A path that lacks
+    /// nothing but permitted issuers comes up only where no permitted one holds.
+    pub(super) fn ends_search(&self) -> bool {
+        matches!(self, Self::Limit(_) | Self::P256Issuer)
     }
 
     /// Whether it can be laid to the certificate at which it came up. A bound
@@ -306,6 +332,7 @@ impl CertificateReason {
             Self::Malformed(_) => Cause::Malformed,
             Self::InvalidSerial => Cause::InvalidSerial,
             Self::DisallowedKey => Cause::DisallowedKey,
+            Self::P256Issuer => Cause::P256Issuer,
             Self::UnsupportedCritical(_) => Cause::UnsupportedCritical,
             Self::RejectedIssuerCandidate(_) => Cause::RejectedIssuer,
             Self::NotCa => Cause::NotCa,

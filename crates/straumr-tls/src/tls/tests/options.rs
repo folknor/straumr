@@ -2085,4 +2085,87 @@ fn a_configuration_gives_the_policies_it_uses() {
         assert_eq!(server.verify_server_path(&chain, &now()).is_ok(), ok);
         assert_eq!(client.verify_client_chain(&chain, &now()).is_ok(), ok);
     }
+    // So does the rule for issuers.
+    let config = build(
+        roots()
+            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
+            .issuer_policy(crate::tls::IssuerPolicy::refuse_p256()),
+    );
+    let refusal = Err(Fault::from(Reason::P256Issuer).into());
+    let server = config.server_policy().unwrap();
+    assert_eq!(server.verify_server_path(&chain, &now()), refusal);
+    let client = config.client_policy().unwrap();
+    assert_eq!(client.verify_client_chain(&chain, &now()), refusal);
+    // And where the path stays unknown, nobody promises to apply it.
+    let opaque = |policy| {
+        Config::builder()
+            .os_rng()
+            .issuer_policy(policy)
+            .platform_verifier(alloc::sync::Arc::new(Nobody))
+            .build()
+            .err()
+    };
+    use crate::tls::{ConfigError, IssuerPolicy};
+    assert_eq!(opaque(IssuerPolicy::accept_p256()), None);
+    for policy in [
+        IssuerPolicy::refuse_p256(),
+        IssuerPolicy::only_private_p256([]),
+    ] {
+        assert_eq!(opaque(policy), Some(ConfigError::PlatformVerifierConflict));
+    }
+}
+
+/// Either role refuses a peer over the key of its issuer, in both versions, and
+/// takes one below an authority that is named private.
+#[test]
+fn a_handshake_applies_the_issuer_policy() {
+    use crate::tls::{ClientAuth, IssuerPolicy};
+    let ca = CaFixture::new(b"issuer-policy-ca");
+    let (leaf, key) = ca.issue(b"issuer-policy", HOST, 5, &validity());
+    let private = IssuerPolicy::only_private_p256([crate::hash::sha256(&ca.ca_der)]);
+    let refusal = Error::from(Fault::from(Reason::P256Issuer));
+    let told = Error::AlertReceived(AlertDescription::BadCertificate);
+    for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let server = || {
+            server_builder(v, v, vec![leaf.clone()], key.clone())
+                .verification_time(now())
+                .client_auth(ClientAuth::new(ca.roots(), true))
+        };
+        let client =
+            || verifying_client(v, v, ca.roots()).identity(vec![leaf.clone()], key.clone());
+        let run = |client: ConfigBuilder, server: ConfigBuilder| {
+            let mut client = Connection::client(&client.build().unwrap()).unwrap();
+            let mut server = Connection::server(&server.build().unwrap()).unwrap();
+            let out = run(&mut client, &mut server);
+            (out.client, out.server)
+        };
+        let accepted = (Ok(()), Ok(()));
+        assert_eq!(run(client(), server()), accepted);
+        let either = run(
+            client().issuer_policy(private.clone()),
+            server().issuer_policy(private.clone()),
+        );
+        assert_eq!(either, accepted);
+        // Somebody else being private helps nobody.
+        for strict in [
+            IssuerPolicy::refuse_p256(),
+            IssuerPolicy::only_private_p256([crate::hash::sha256(&leaf)]),
+        ] {
+            for client in [
+                client(),
+                client().versions(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3),
+            ] {
+                assert_eq!(
+                    run(client.issuer_policy(strict.clone()), server()),
+                    (Err(refusal.clone()), Err(told.clone())),
+                    "{v:?}"
+                );
+            }
+            assert_eq!(
+                run(client(), server().issuer_policy(strict)).1,
+                Err(refusal.clone()),
+                "{v:?}"
+            );
+        }
+    }
 }

@@ -9,17 +9,21 @@
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::config::{ChainStatus, NameCheck};
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
-use crate::tls::pki::{CertificateReason, CrlStore, Fault, RootCertStore, decode_peer};
+use crate::tls::pki::{
+    CertificateReason, CrlStore, Fault, IssuerPolicy, RootCertStore, decode_peer,
+};
 use crate::tls::{Error, VerifierError, VerifierUnavailable};
 use crate::x509::{AnyPublicKey, Time};
 use alloc::vec::Vec;
 
 /// What a chain is checked against.
+#[derive(Clone, Copy)]
 pub(crate) struct Trust<'a> {
     pub(crate) roots: &'a RootCertStore,
     /// The configured CRLs, without any the peer stapled.
     pub(crate) crls: &'a CrlStore,
     pub(crate) policy: &'a SignaturePolicy,
+    pub(crate) issuers: &'a IssuerPolicy,
 }
 
 /// What a server stapled to its certificates, unjudged.
@@ -79,16 +83,13 @@ pub(crate) fn verify_server(
         Some(Ok(staple)) => (Some(trust.crls.merged_with(&staple)), None),
         Some(Err(refusal)) => (None, Some(refusal)),
     };
-    let crls = merged.as_ref().unwrap_or(trust.crls);
-    let path = Verifier::new(
-        trust.roots,
-        crls,
-        CheckTime::At(time),
-        trust.policy,
-        ChainPurpose::Server,
-    )
-    .with_staples(stapled.ocsp)
-    .verify(chain.as_slice())?;
+    let trust = Trust {
+        crls: merged.as_ref().unwrap_or(trust.crls),
+        ..*trust
+    };
+    let path = Verifier::of(&trust, CheckTime::At(time), ChainPurpose::Server)
+        .with_staples(stapled.ocsp)
+        .verify(chain.as_slice())?;
     match check {
         NameCheck::Required => path.verify_hostname(name)?,
         NameCheck::Exempt => {}
@@ -126,6 +127,7 @@ pub(super) fn judge_server(
             roots: &common.roots,
             crls: &common.crls,
             policy,
+            issuers: &common.issuer_policy,
         };
         verify_server(
             &trust,
@@ -169,6 +171,7 @@ pub(super) fn judge_client(
         roots,
         crls: &common.crls,
         policy: &common.signature_policy,
+        issuers: &common.issuer_policy,
     };
     let key = verify_client(&trust, chain.as_slice(), &now)?;
     run_certificate_verifier(
@@ -193,15 +196,9 @@ pub(crate) fn verify_client(
     chain: &[Vec<u8>],
     time: &Time,
 ) -> Result<AnyPublicKey, Error> {
-    Verifier::new(
-        trust.roots,
-        trust.crls,
-        CheckTime::At(time),
-        trust.policy,
-        ChainPurpose::Client,
-    )
-    .verify(chain)
-    .map(|path| path.leaf_key)
+    Verifier::of(trust, CheckTime::At(time), ChainPurpose::Client)
+        .verify(chain)
+        .map(|path| path.leaf_key)
 }
 
 /// The key of the peer's leaf, which is held to the well-formedness every mode

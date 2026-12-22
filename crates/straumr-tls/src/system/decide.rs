@@ -162,12 +162,9 @@ pub(super) fn check_size(chain: &[Vec<u8>]) -> Result<(), CertificateError> {
     Ok(crate::tls::pki::check_chain_size(chain)?)
 }
 
-/// Keep the checked instant beside the Windows FILETIME words (low first,
-/// 100 ns ticks since 1601-01-01 UTC). CryptoAPI and staple verification
-/// must use the same instant from the configured clock.
-pub(super) fn filetime(
-    time: Option<&crate::x509::Time>,
-) -> Result<(&crate::x509::Time, u32, u32), VerifierError> {
+/// The instant of the configured clock as the words of a Windows FILETIME, low
+/// first: 100 ns ticks since 1601-01-01 UTC.
+pub(super) fn filetime(time: Option<&crate::x509::Time>) -> Result<(u32, u32), VerifierError> {
     const FROM_1601: u64 = 11_644_473_600;
     const TICKS: u64 = 10_000_000;
     let failed = || PlatformError::failed("the verification time as a FILETIME", None);
@@ -180,7 +177,7 @@ pub(super) fn filetime(
         .ok_or_else(failed)?;
     let low = u32::try_from(ticks & 0xFFFF_FFFF).map_err(|_| failed())?;
     let high = u32::try_from(ticks >> 32).map_err(|_| failed())?;
-    Ok((time, low, high))
+    Ok((low, high))
 }
 
 /// The name as a NUL-terminated wide string. It arrives normalised, so a

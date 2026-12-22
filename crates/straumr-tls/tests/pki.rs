@@ -474,3 +474,94 @@ fn pki_public_hosts() {
         eprintln!("{host} {:?}", leaf.issuer().unwrap().common_name);
     }
 }
+
+/// How servers fare without P-256 issuers: one handshake with each, one after the
+/// other and a second apart. It prints and judges nothing, but that the list can be
+/// read. A line of it is `host:port`, with `/smtp` behind it for STARTTLS.
+#[cfg(feature = "webpki-roots")]
+#[test]
+#[ignore = "requires public internet and a list of servers in SURVEY_HOSTS"]
+fn survey_of_p256_issuers() {
+    use std::{
+        io::{self, BufRead, BufReader, Write},
+        net::{TcpStream, ToSocketAddrs},
+        time::Duration,
+    };
+    use straumr_tls::{
+        TlsStream,
+        tls::{Connection, Error, IssuerPolicy},
+    };
+
+    /// A line of SMTP after the other, up to the last one of the reply.
+    fn reply(from: &mut impl BufRead, code: &str) -> io::Result<()> {
+        loop {
+            let mut line = String::new();
+            from.read_line(&mut line)?;
+            if !line.starts_with(code) {
+                return Err(io::Error::other("unexpected SMTP reply"));
+            }
+            if line.as_bytes().get(3) == Some(&b' ') {
+                return Ok(());
+            }
+        }
+    }
+    let ask = |entry: &str| -> io::Result<String> {
+        let limit = Duration::from_secs(10);
+        let (address, smtp) = match entry.strip_suffix("/smtp") {
+            Some(address) => (address, true),
+            None => (entry, false),
+        };
+        let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+        let mut tcp = Err(io::ErrorKind::NotFound.into());
+        for address in address.to_socket_addrs()? {
+            tcp = TcpStream::connect_timeout(&address, limit);
+            if tcp.is_ok() {
+                break;
+            }
+        }
+        let mut tcp = tcp?;
+        tcp.set_read_timeout(Some(limit))?;
+        tcp.set_write_timeout(Some(limit))?;
+        if smtp {
+            // Nothing follows the last reply before TLS, so the buffer is empty.
+            let mut lines = BufReader::new(tcp.try_clone()?);
+            reply(&mut lines, "220")?;
+            tcp.write_all(b"EHLO localhost\r\n")?;
+            reply(&mut lines, "250")?;
+            tcp.write_all(b"STARTTLS\r\n")?;
+            reply(&mut lines, "220")?;
+        }
+        let config = Config::builder()
+            .os_rng()
+            .server_name(host)
+            .roots(RootCertStore::mozilla())
+            .issuer_policy(IssuerPolicy::refuse_p256())
+            .build()
+            .map_err(io::Error::other)?;
+        let connection = Connection::client(&config).map_err(io::Error::other)?;
+        let mut tls = TlsStream::new(tcp, connection)?;
+        let said = format!(
+            "{:?} {:?}",
+            tls.connection().negotiated_version(),
+            tls.connection().negotiated_group()
+        );
+        // The answer is known. How the server says goodbye does not matter.
+        drop(tls.close());
+        Ok(said)
+    };
+    let list = fs::read_to_string(std::env::var("SURVEY_HOSTS").unwrap()).unwrap();
+    for entry in list.lines().filter(|line| !line.is_empty()) {
+        match ask(entry) {
+            Ok(said) => eprintln!("accepted  {entry}  {said}"),
+            Err(e) => match Error::of(&e).and_then(Error::certificate) {
+                Some(refusal) => eprintln!(
+                    "refused   {entry}  {:?} at {:?}",
+                    refusal.reason(),
+                    refusal.position()
+                ),
+                None => eprintln!("failed    {entry}  {e} ({e:?})"),
+            },
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}

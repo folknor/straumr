@@ -97,15 +97,15 @@ pub(super) fn drive_until_client_error(
 }
 
 /// The outcome of [`run`]: each side's first error, if any.
-pub(super) struct Outcome {
-    pub(super) client: Result<(), Error>,
-    pub(super) server: Result<(), Error>,
+pub(crate) struct Outcome {
+    pub(crate) client: Result<(), Error>,
+    pub(crate) server: Result<(), Error>,
 }
 
 /// Drives `client` and `server` against each other until both complete or
 /// one fails. Bytes a failing side queued (its fatal alert) are still
 /// delivered to the peer, the way a host that flushes before closing would.
-pub(super) fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
+pub(crate) fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
     let mut out = Outcome {
         client: Ok(()),
         server: Ok(()),

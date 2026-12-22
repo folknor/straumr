@@ -252,7 +252,37 @@ its absence is no error, and an issuer without any CRL stays unchecked. The
 server's `build` refuses a CRL that clients could not read. Many public CAs
 publish only CRLs with an issuing distribution point, which are among those.
 
-`CertificatePolicy` holds roots, CRLs and a signature policy for checks of
+Chrome and Firefox stop accepting certificate authorities with P-256 keys in
+public chains on 2027-03-15. `tls::IssuerPolicy` is that rule. It is off by
+default for now, and the default will change in a release. Set it with
+`issuer_policy` on the core builder or `TlsConnector`, or `with_issuer_policy` on
+a `CertificatePolicy`:
+
+```rust
+use straumr_tls::tls::{Config, IssuerPolicy};
+
+let builder = Config::builder().issuer_policy(IssuerPolicy::refuse_p256());
+```
+
+It is about whoever issued a certificate of the path, the trust anchor included,
+and never about the peer's own key. The peer need not send the root for it to
+count. A path that is refused gives way to another that holds. The reason
+`CertificateReason::P256Issuer` means that a path has nothing else wrong with it.
+A revocation, for one, is reported instead. Servers judge client certificates by
+the rule too.
+
+A root you add is not private for that. Name a private authority with a P-256 key
+by the SHA-256 fingerprint of its certificate, in
+`IssuerPolicy::only_private_p256([fingerprint])`. This exempts everything below that
+one trust anchor, trusts nobody by itself, and has to be done again for a reissued
+certificate. `refuse_p256()` knows no exception.
+
+To reach a server whose authority has not moved, pin its certificate: one that is
+trusted as itself has no issuer. Do that in a store of its own. A pin beside
+ordinary roots adds a path and does not restrict the server to it. `SystemTrust`
+takes no pin of a certificate that a CA issued.
+
+`CertificatePolicy` holds roots, CRLs, a signature policy and an issuer policy for checks of
 your own. It has no clock: every check is told the moment it judges at. A
 `CertificateVerifier` hands it the peer it was shown:
 
@@ -286,8 +316,8 @@ without `client_auth`.
 `ConfigBuilder::platform_verifier` and `TlsConnector::with_platform_verifier`
 delegate server trust, time and revocation to a mandatory X.509 verifier.
 The TLS layer checks leaf syntax, usage, SAN and proof of possession. This
-mode excludes separate roots, CRLs, custom time or signature policy, a request
-for a stapled CRL and a second verifier.
+mode excludes separate roots, CRLs, custom time or signature policy, an issuer
+policy that refuses anything, a request for a stapled CRL and a second verifier.
 
 With the `system-trust` feature, `SystemTrust` asks the machine. One line
 serves every platform:
@@ -308,7 +338,11 @@ blocks the thread that feeds the connection and no timeout interrupts it.
 On macOS Security.framework decides in every handshake, with the current keychain
 trust settings. Both are given every stapled OCSP response. If one verifies along
 the path the system chose and says that a certificate there is revoked, the
-server is refused even if the system did not use it. Elsewhere, and on macOS
+server is refused even if the system did not use it. An issuer policy is applied
+to that path as well, after the system has accepted it. An issuer whose key cannot
+be told from a P-256 key is refused with `DisallowedKey` where a P-256 key would
+be. The refusal is
+final, even if the system could have found another path. Elsewhere, and on macOS
 with explicit sources, `SystemTrust` is the built-in verifier over an installed root bundle, read once.
 
 Extra roots must be self-issued. On Windows they count only if the root being

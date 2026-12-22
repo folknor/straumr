@@ -10,8 +10,8 @@ use super::{
     staples,
 };
 use crate::tls::{
-    CertificateError, CertificateReason, CertificateVerifier, Error, PeerCertificates,
-    VerifierError,
+    CertificateError, CertificateReason, Error, PeerCertificates, VerifierError,
+    config::PathVerifier,
 };
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -74,18 +74,21 @@ impl Verifier {
     }
 }
 
-impl CertificateVerifier for Verifier {
-    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+impl PathVerifier for Verifier {
+    fn accepted_path(
+        &self,
+        peer: &PeerCertificates<'_>,
+    ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
         check(peer, &self.0)
-    }
-    fn blocks(&self) -> bool {
-        true
     }
 }
 
 /// Ask Windows about the chain a server sent, for its name and time. An
 /// exemption drops the comparison with the name, which Windows is still told.
-pub(super) fn check(peer: &PeerCertificates<'_>, extras: &[Extra]) -> Result<(), VerifierError> {
+pub(super) fn check(
+    peer: &PeerCertificates<'_>,
+    extras: &[Extra],
+) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
     if !peer.peer_is_server {
         return Err(Error::InappropriateState.into());
     }
@@ -95,7 +98,7 @@ pub(super) fn check(peer: &PeerCertificates<'_>, extras: &[Extra]) -> Result<(),
     };
     let chain = peer.chain.as_slice();
     decide::check_size(chain)?;
-    let (time, low, high) = decide::filetime(peer.verification_time)?;
+    let (low, high) = decide::filetime(peer.verification_time)?;
     let at = windows_sys::Win32::Foundation::FILETIME {
         dwLowDateTime: low,
         dwHighDateTime: high,
@@ -140,12 +143,7 @@ pub(super) fn check(peer: &PeerCertificates<'_>, extras: &[Extra]) -> Result<(),
         }
         .into());
     }
-    for simple in path.certificates()? {
-        if let Some(refusal) = staples::revocation(peer, &simple, time) {
-            return Err(refusal.into());
-        }
-    }
-    Ok(())
+    path.certificates()
 }
 
 fn size_u32<T>() -> u32 {

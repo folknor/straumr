@@ -1,9 +1,9 @@
 //! ureq 3 transport for use after TCP, a proxy tunnel or a custom transport.
-use crate::tls::config::{NameCheck, ServerAuth};
+use crate::tls::config::{NameCheck, PlatformVerifier, ServerAuth};
 use crate::{
     TlsStream,
     stream::{invalid, transport_error},
-    tls::{CertificateVerifier, Config, Connection, RootCertStore},
+    tls::{CertificateVerifier, Config, Connection, IssuerPolicy, RootCertStore},
 };
 use alloc::{boxed::Box, sync::Arc, vec};
 use std::{
@@ -26,6 +26,7 @@ use ureq::{
 pub struct TlsConnector {
     trust: Trust,
     allow_legacy_ems: bool,
+    issuers: IssuerPolicy,
     /// The configuration every connection starts from, built on first use and
     /// shared by clones. Each connection only adds its server name.
     base: Arc<OnceLock<Config>>,
@@ -71,6 +72,13 @@ impl TlsConnector {
         self.base = Arc::default();
         self
     }
+    /// Decide which keys the issuers of a server's certificate may have, see
+    /// [`ConfigBuilder::issuer_policy`](crate::tls::ConfigBuilder::issuer_policy).
+    pub fn issuer_policy(mut self, policy: IssuerPolicy) -> Self {
+        self.issuers = policy;
+        self.base = Arc::default();
+        self
+    }
     pub fn with_roots(roots: RootCertStore) -> Self {
         Self {
             trust: Trust {
@@ -82,6 +90,9 @@ impl TlsConnector {
     }
     /// Delegate trust to the platform as in ConfigBuilder::platform_verifier.
     pub fn with_platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
+        Self::delegating(PlatformVerifier::Opaque(verifier))
+    }
+    pub(crate) fn delegating(verifier: PlatformVerifier) -> Self {
         Self {
             trust: Trust {
                 auth: ServerAuth::Platform(verifier, NameCheck::Required),
@@ -97,8 +108,8 @@ impl TlsConnector {
                 auth: ServerAuth::Dangerous,
                 roots: None,
             },
-            allow_legacy_ems: self.allow_legacy_ems,
             base: Arc::default(),
+            ..self
         }
     }
     /// Accept certificates issued for another name, from every server this
@@ -120,6 +131,7 @@ impl TlsConnector {
                 roots,
             },
             allow_legacy_ems: self.allow_legacy_ems,
+            issuers: self.issuers,
             base: Arc::default(),
         }
     }
@@ -131,10 +143,11 @@ impl TlsConnector {
         let cfg = Config::builder()
             .os_rng()
             .require_extended_master_secret(!self.allow_legacy_ems)
+            .issuer_policy(self.issuers.clone())
             .alpn(vec![crate::ALPN_HTTP_11.to_vec()]);
         let cfg = match &self.trust.auth {
             ServerAuth::Dangerous => cfg.dangerously_accept_invalid_certificates(),
-            ServerAuth::Platform(v, _) => cfg.platform_verifier(Arc::clone(v)),
+            ServerAuth::Platform(v, _) => cfg.delegate(v.clone()),
             ServerAuth::Builtin(_) => match &self.trust.roots {
                 Some(r) => cfg.roots(r.clone()),
                 #[cfg(feature = "webpki-roots")]
@@ -342,5 +355,28 @@ mod tests {
         let widened = narrowed.dangerously_accept_invalid_certificates();
         let config = widened.base().unwrap();
         assert!(matches!(config.server_auth, ServerAuth::Dangerous));
+    }
+
+    /// What is chosen later about the trust keeps the rule for issuers.
+    #[test]
+    fn the_issuer_policy_stays() {
+        let strict = || {
+            TlsConnector::with_roots(RootCertStore::new())
+                .issuer_policy(IssuerPolicy::refuse_p256())
+        };
+        for connector in [
+            strict(),
+            strict().require_extended_master_secret(false),
+            strict().dangerously_accept_invalid_hostnames(),
+            strict().dangerously_accept_invalid_certificates(),
+        ] {
+            let config = connector.base().unwrap();
+            assert_eq!(config.issuer_policy, IssuerPolicy::refuse_p256());
+            // A changed clone has a configuration of its own.
+            let lax = connector.clone().issuer_policy(IssuerPolicy::accept_p256());
+            let changed = lax.base().unwrap();
+            assert_eq!(changed.issuer_policy, IssuerPolicy::accept_p256());
+            assert_eq!(config.issuer_policy, IssuerPolicy::refuse_p256());
+        }
     }
 }

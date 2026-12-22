@@ -1,5 +1,8 @@
 //! Trust from the platform verifier or an installed root bundle.
-use crate::tls::{CertificateVerifier, ConfigBuilder, RootCertStore};
+use crate::tls::{
+    ConfigBuilder, RootCertStore,
+    config::{PathVerifier, PlatformVerifier},
+};
 use crate::x509::Certificate;
 use alloc::{sync::Arc, vec::Vec};
 use std::io;
@@ -10,10 +13,12 @@ mod decide;
 mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod macos_decide;
-#[cfg(any(windows, target_os = "macos", test))]
+mod path;
 mod staples;
 #[cfg(windows)]
 mod windows;
+
+pub(crate) use path::judge;
 
 /// Server trust as this machine is set up, for one line on every platform:
 ///
@@ -60,6 +65,9 @@ mod windows;
 /// configuration, such as roots, CRLs, a fixed time or a changed
 /// signature policy, make [`ConfigBuilder::build`] fail with
 /// [`PlatformVerifierConflict`](crate::tls::ConfigError::PlatformVerifierConflict).
+/// An [`issuer_policy`](ConfigBuilder::issuer_policy) is applied everywhere. On
+/// Windows and macOS that is after the system has accepted, on the path it chose,
+/// and a refusal is final even if another path would have done.
 #[derive(Clone)]
 pub struct SystemTrust(Backend);
 
@@ -72,7 +80,7 @@ enum Backend {
             reason = "Only native verifier targets construct this backend"
         )
     )]
-    Platform(Arc<dyn CertificateVerifier>),
+    Platform(Arc<dyn PathVerifier>),
     #[cfg_attr(windows, expect(dead_code, reason = "Windows always uses CryptoAPI"))]
     BuiltIn {
         roots: RootCertStore,
@@ -180,7 +188,7 @@ impl ConfigBuilder {
         match &trust.0 {
             Backend::Platform(verifier) => self
                 .roots(RootCertStore::new())
-                .platform_verifier(Arc::clone(verifier)),
+                .delegate(PlatformVerifier::System(Arc::clone(verifier))),
             Backend::BuiltIn { roots, .. } => self.verify_certificates(true).roots(roots.clone()),
         }
     }
@@ -192,7 +200,9 @@ impl crate::TlsConnector {
     /// interrupt a native trust evaluation, see [`SystemTrust`].
     pub fn with_system_trust(trust: &SystemTrust) -> Self {
         match &trust.0 {
-            Backend::Platform(verifier) => Self::with_platform_verifier(Arc::clone(verifier)),
+            Backend::Platform(verifier) => {
+                Self::delegating(PlatformVerifier::System(Arc::clone(verifier)))
+            }
             Backend::BuiltIn { roots, .. } => Self::with_roots(roots.clone()),
         }
     }
@@ -287,7 +297,6 @@ pub struct PlatformError {
 }
 
 impl PlatformError {
-    #[cfg(any(windows, target_os = "macos", test))]
     fn failed(operation: &'static str, code: Option<i64>) -> crate::tls::VerifierError {
         crate::tls::VerifierError::unavailable(Self { operation, code })
     }
