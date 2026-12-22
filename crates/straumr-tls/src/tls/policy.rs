@@ -5,6 +5,10 @@
 //! for [`plan`](super::plan) to say, and is not monotone: with less permitted, more can
 //! sometimes be offered. So a plan that fails says nothing about a policy that is
 //! narrowed further, and is never kept here. A set that is empty stays empty.
+//!
+//! Each role has a type of its own, so that nobody can write a server without an identity
+//! or a first key share for one. The profile is no type parameter: every holder of a
+//! configuration would have to carry it, for checks that `build` makes as well.
 
 use super::codec::SignatureScheme;
 use super::config::{ConfigError, Versions};
@@ -494,8 +498,10 @@ impl ServerPolicy {
         Self::new(Profile::PublicServer)
     }
 
-    /// For clients of our own: TLS 1.3, X25519MLKEM768 and P-384 certificates, its own
-    /// included. See [`ClientPolicy::private`].
+    /// For clients of our own: TLS 1.3, X25519MLKEM768 and P-384 certificates. Its own leaf
+    /// has to have such a key too. Who issued that is not looked at here. A client with
+    /// [`ClientPolicy::private`] wants P-384 of every issuer on the path to an anchor of its
+    /// own, and only a leaf that it trusts as itself has none.
     pub fn private() -> Self {
         Self::new(Profile::Private)
     }

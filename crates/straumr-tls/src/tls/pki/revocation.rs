@@ -1526,6 +1526,84 @@ mod tests {
         );
     }
 
+    /// The issuer of a certificate is refused for its key before its CRLs are looked at,
+    /// so what a list may be signed with is asked of the check alone. The very same lists,
+    /// good in every other respect, count or do not.
+    #[test]
+    fn a_crl_is_signed_with_what_the_policy_permits() {
+        use super::super::search::{IssuerKey, SignatureWork};
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::x509::{CertSigner, CrlBuilder};
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"crl-policy", b"n", &[]);
+        let mut on = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+        let (p256, p384, p521) = (on(CurveId::P256), on(CurveId::P384), on(CurveId::P521));
+        let rsa = rsa_test_key_a();
+        let name = DistinguishedName::common_name("CRL policy CA");
+        let since = Time::utc(2026, 1, 1, 0, 0, 0);
+        let now = Time::utc(2026, 6, 1, 0, 0, 0);
+        let public = SignaturePolicy::modern;
+        let without = || public().without_curve(CurveId::P256);
+        for (signer, by_public, by_the_ban, by_private) in [
+            (CertSigner::Ecdsa(&p256), true, false, false),
+            (CertSigner::Ecdsa(&p384), true, true, true),
+            (CertSigner::Ecdsa(&p521), true, true, false),
+            (CertSigner::Rsa(&rsa), true, true, false),
+        ] {
+            let issuer =
+                Certificate::self_signed_general(&signer, &name, &validity(), 1, true, &[]);
+            let issuer = issuer.unwrap();
+            let issuer = Certificate::decode_checked(issuer.to_der()).unwrap();
+            let leaf = Certificate::issue_general(
+                &signer,
+                &name,
+                &DistinguishedName::common_name("crl.example"),
+                &signer.public_key(),
+                &validity(),
+                7,
+                false,
+                &[],
+            );
+            let leaf = leaf.unwrap();
+            let leaf = Certificate::decode_checked(leaf.to_der()).unwrap().fields;
+            let key = IssuerKey::new(issuer.key);
+            let view = IssuerView {
+                position: None,
+                name: issuer.fields.subject,
+                spki: issuer.fields.spki,
+                key: &key,
+                usage: issuer.fields.usage,
+            };
+            for revoked in [false, true] {
+                let mut list = CrlBuilder::new(&name, since.clone(), None);
+                list.revoke(&[if revoked { 7 } else { 8 }], since.clone(), None);
+                let mut crls = CrlStore::new();
+                crls.add(list.sign(&signer).unwrap()).unwrap();
+                for (policy, counts) in [
+                    (public(), by_public),
+                    (without(), by_the_ban),
+                    (SignaturePolicy::private(), by_private),
+                ] {
+                    let rules = Rules {
+                        roots: &RootCertStore::new(),
+                        crls: &crls,
+                        time: CheckTime::At(&now),
+                        policy: &policy,
+                    };
+                    let mut work = SignatureWork::new();
+                    let said = check_revocation(&leaf, Some(0), &view, &rules, &mut work);
+                    let expected = match (counts, revoked) {
+                        (true, false) => Ok(()),
+                        (true, true) => Err(Fault::at(Reason::Revoked, 0)),
+                        (false, _) => Err(Fault::at(Reason::RevocationUndetermined, 0)),
+                    };
+                    assert_eq!(said, expected);
+                    // Nor is the signature of one that cannot count checked.
+                    assert_eq!(work.spent(), usize::from(counts));
+                }
+            }
+        }
+    }
+
     /// H-4 - RFC 5280 §5.1.1.2: weak CRL signature algorithms must be
     /// gated by the same `SignaturePolicy` that gates the certificate
     /// path. A CRL signed with SHA-1-RSA under `SignaturePolicy::modern()`

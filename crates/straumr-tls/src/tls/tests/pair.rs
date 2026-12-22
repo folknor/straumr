@@ -138,8 +138,8 @@ pub(crate) fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
         let done = client.is_handshake_complete() && server.is_handshake_complete();
         let failed = out.client.is_err() || out.server.is_err();
         if (done || failed) && c.is_empty() && s.is_empty() {
-            break;
+            return out;
         }
     }
-    out
+    panic!("handshake stalled");
 }

@@ -22,6 +22,9 @@ pub(crate) struct Trust<'a> {
     pub(crate) roots: &'a RootCertStore,
     /// The configured CRLs, without any the peer stapled.
     pub(crate) crls: &'a CrlStore,
+    /// The one that whoever judges was given, and never what it has in common with
+    /// another. Fewer signatures are not always stricter: a list that revokes would no
+    /// longer count if its own were left out.
     pub(crate) policy: &'a SignaturePolicy,
     pub(crate) issuers: &'a IssuerPolicy,
 }

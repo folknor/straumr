@@ -182,11 +182,7 @@ impl Work {
         Self {
             limits: &VERIFY_LIMITS,
             edges: Vec::new(),
-            signatures: SignatureWork {
-                remaining: VERIFY_LIMITS.signatures,
-                crls: Vec::new(),
-                staples: Vec::new(),
-            },
+            signatures: SignatureWork::new(),
             refused: Vec::new(),
             expansions: 0,
             closures: 0,
@@ -272,6 +268,20 @@ struct StapleVerdict {
 }
 
 impl SignatureWork {
+    pub fn new() -> Self {
+        Self {
+            remaining: VERIFY_LIMITS.signatures,
+            crls: Vec::new(),
+            staples: Vec::new(),
+        }
+    }
+
+    /// How many signatures were checked.
+    #[cfg(test)]
+    pub fn spent(&self) -> usize {
+        VERIFY_LIMITS.signatures - self.remaining
+    }
+
     fn charge(&mut self) -> Result<(), CertificateReason> {
         self.remaining = self
             .remaining

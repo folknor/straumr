@@ -246,6 +246,7 @@ mod exporters;
 mod key_update;
 mod negotiation;
 mod options;
+mod profiles;
 mod records;
 mod refusals;
 mod retry;

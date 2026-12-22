@@ -80,6 +80,9 @@ pub struct Identity {
     signer: Option<Arc<dyn HandshakeSigner>>,
     /// The key of the leaf, with the restrictions that it has there.
     leaf: AnyPublicKey,
+    /// Signs under this whatever anybody permits or asks for.
+    #[cfg(test)]
+    insists: Option<SignatureScheme>,
 }
 
 /// What a `Certificate` message can hold: a 24-bit length, less some room for what may
@@ -163,6 +166,8 @@ impl Identity {
             key,
             signer,
             leaf,
+            #[cfg(test)]
+            insists: None,
         })
     }
 
@@ -201,6 +206,14 @@ impl Identity {
         version: ProtocolVersion,
         policy: &SignaturePolicy,
     ) -> Vec<SignatureScheme> {
+        #[cfg(test)]
+        if let Some(scheme) = self.insists {
+            return if version == ProtocolVersion::TLSv1_3 {
+                alloc::vec![scheme]
+            } else {
+                Vec::new()
+            };
+        }
         let form = self.key.leaf_form(self.chain.as_slice());
         let mut schemes = self.key.schemes(version, Some(form));
         schemes.retain(|&scheme| {
@@ -219,7 +232,33 @@ impl Identity {
             leaf: key.public_key().unwrap(),
             key,
             signer: None,
+            insists: None,
         }
+    }
+
+    /// One that shows `chain`, whatever that is, and says in TLS 1.3 that it signs under
+    /// `scheme`, whatever the peer offered. The bytes come from `signer`.
+    #[cfg(test)]
+    pub(crate) fn hostile(
+        chain: Vec<Vec<u8>>,
+        scheme: SignatureScheme,
+        signer: Arc<dyn HandshakeSigner>,
+    ) -> Self {
+        let leaf = crate::test_util::p384_key(b"hostile").public_key();
+        Self {
+            chain: CertChain::new(chain).unwrap(),
+            key: SigningKey::External {
+                schemes: alloc::vec![scheme],
+            },
+            signer: Some(signer),
+            leaf: AnyPublicKey::Ecdsa(leaf),
+            insists: Some(scheme),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insists(&self) -> bool {
+        self.insists.is_some()
     }
 }
 

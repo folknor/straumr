@@ -91,6 +91,18 @@ signature at all is refused with `CertificateReason::DisallowedKey`. One that si
 curve the policy does not have for that hash is refused with `Error::DisallowedSignature`,
 which names the pair.
 
+A peer can ignore the offer. To select a group for the key exchange that was not offered, or
+to sign the handshake under a scheme that was not, is `Error::IllegalParameter`, whether or
+not it would be permitted. That is not all that is checked, nor always what fails first. The
+key of the leaf has to be good for a handshake signature, and those of its issuers and of OCSP
+responders for certificates. A CRL with a signature that is not permitted counts as one that
+cannot be used.
+
+`signature_algorithms_cert` is advice: a certificate with a signature that is not in our list
+counts if the policy permits it. In TLS 1.3 the list can name P-384 with SHA-384 alone, and
+a client with the private profile takes certificates with SHA-256 and SHA-512 from such a
+key as well.
+
 A TLS 1.2 client sends its certificates only if the server listed the algorithms they
 are signed with, as [RFC 5246 section 7.4.4](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4.4)
 has it. Self-signed ones are exempt.
@@ -214,6 +226,8 @@ examples and the code responsible for each rule.
 | --- | --- | --- |
 | [TLS 1.3 negotiation](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1), retry, PSK identity order and transcript | `conn/client.rs`, `conn/server.rs`, `codec/extension.rs` | `retry_keeps_unknown_extensions_and_psk_order`, `empty_retry_cookie_is_not_a_valid_change`, `rejects_hrr_nonempty_session_id_echo` |
 | [The group and its key share](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.8): what each role prefers, what a client shares and when a server asks | `groups.rs`, `conn/client.rs`, `conn/server.rs`, `connection/translate.rs` | `default_hellos_have_exactly_these_groups_and_shares`, `the_best_common_group_wins_shared_or_not`, `default_server_refuses_clients_without_a_common_group`, `cookie_only_hrr_keeps_ch1_key_shares`, `a_retry_never_repeats_an_x25519_key`, `rejects_server_hello_key_share_for_a_group_without_a_client_share` |
+| What a profile forbids is refused as a leaf, an issuer, a responder, a signature and a group, for each role and version, from peers that ignore the offer | `policy.rs`, `conn/peer.rs`, `pki/`, `crypto/sign.rs`, all engines | `a_client_takes_only_the_leaves_of_its_profile`, `a_server_takes_only_the_leaves_of_its_profile`, `the_issuers_of_a_server_have_keys_of_the_profile`, `the_issuers_of_a_client_have_keys_of_the_profile`, `an_ocsp_responder_has_a_key_of_the_profile`, `a_crl_is_signed_with_what_the_policy_permits`, `a_handshake_signature_is_one_that_was_offered`, `a_client_that_has_only_rsa_left_is_as_strict_with_it`, `every_engine_holds_the_signature_to_its_own_policy`, `a_client_that_checks_no_chain_still_checks_the_signature`, `a_key_exchange_has_a_group_of_the_profile`, `a_server_cannot_choose_another_group` |
+| The exact offer of a client and the exact terms of a server, by profile | `policy.rs`, `plan.rs` | `the_exact_offer_of_each_profile`, `the_exact_terms_of_each_server_profile`, `a_profile_takes_more_certificates_than_it_can_name`, `an_impossible_narrowing_builds_nothing` |
 | Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
 | [Key updates](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3): who is silent answers once, one request at a time, and the limit of a sender | `conn/record13.rs` | `a_silent_endpoint_answers_once_and_again_before_its_data`, `a_request_waits_for_the_one_before_it`, `there_is_a_last_key_update` |

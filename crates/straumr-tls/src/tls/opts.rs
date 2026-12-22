@@ -131,6 +131,9 @@ pub(crate) struct EngineIdentity {
     /// See [`chain_is_listed`](Self::chain_is_listed). `None` within if nothing that a
     /// server lists would do.
     needed: std::sync::OnceLock<Option<Vec<SignatureScheme>>>,
+    /// Signs with the first scheme it has, whatever the peer offered.
+    #[cfg(test)]
+    insists: bool,
 }
 
 /// The schemes for the signatures on the certificates of `chain`.
@@ -173,6 +176,8 @@ impl EngineIdentity {
             chain: identity.chain().clone(),
             key: identity.key().clone(),
             needed: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            insists: identity.insists(),
         }
     }
 
@@ -186,6 +191,7 @@ impl EngineIdentity {
             chain,
             key,
             needed: std::sync::OnceLock::new(),
+            insists: false,
         }
     }
 
@@ -225,6 +231,10 @@ impl EngineIdentity {
         } else {
             &self.schemes13
         };
+        #[cfg(test)]
+        if self.insists {
+            return own.first().copied();
+        }
         own.iter().copied().find(|s| offered.contains(s))
     }
 

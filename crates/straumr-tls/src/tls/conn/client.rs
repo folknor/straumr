@@ -210,6 +210,9 @@ pub struct ClientConnection {
     /// mTLS: set when the server sent a `CertificateRequest` between EE and
     /// its `Certificate`. Drives client-cert emission after server Finished.
     cert_request_received: bool,
+    /// The body of that request, of which only one list is of use here.
+    #[cfg(test)]
+    pub(crate) certificate_request: Vec<u8>,
     /// The `signature_algorithms` the server's `CertificateRequest` offered
     /// (RFC 8446 §4.3.2). Our `CertificateVerify` MUST use one of them
     /// (§4.4.3); a configured client key that cannot is not presented.
@@ -500,6 +503,8 @@ impl ClientConnection {
             peer_signature_scheme: None,
             alpn_negotiated: None,
             cert_request_received: false,
+            #[cfg(test)]
+            certificate_request: Vec::new(),
             cr_signature_algorithms: Vec::new(),
             offer_tls12,
             downgrade_to_tls12: false,
@@ -1364,6 +1369,8 @@ impl ClientConnection {
             let cr = super::peer::parse_certificate_request_13(body)?;
             self.cr_signature_algorithms = cr.signature_algorithms;
             self.cert_request_received = true;
+            #[cfg(test)]
+            self.certificate_request.extend_from_slice(body);
             self.core.transcript.update(raw);
             // Stay in WaitCertificate - Certificate is the next message.
             return Ok(());

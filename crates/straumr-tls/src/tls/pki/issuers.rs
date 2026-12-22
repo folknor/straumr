@@ -15,7 +15,8 @@ use alloc::collections::BTreeSet;
 /// judged, the trust anchor included even if the peer does not send it, whichever
 /// store it came from: a root does not become private by being added by hand. The
 /// peer's own key is not judged here, and neither is a certificate that is trusted
-/// as itself, since nothing it issued counts.
+/// as itself, since nothing it issued counts. A responder that an issuer authorized to sign
+/// OCSP responses is no issuer either: the permitted signatures decide about its key.
 ///
 /// A path that is refused for this gives way to another that holds. Where Windows
 /// or macOS decides, the path it chose is judged after its verdict, and there is
