@@ -470,7 +470,9 @@ impl SignaturePolicy {
 }
 
 mod policy {
-    use super::{AlgorithmId, AnyPublicKey, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm};
+    use super::{
+        AlgorithmId, AnyPublicKey, CurveId, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm,
+    };
     use crate::rsa::RsaPolicy;
     use alloc::vec::Vec;
 
@@ -542,6 +544,35 @@ mod policy {
                 policy.insert(algo.id(), Use::Chain);
             }
             policy
+        }
+
+        /// What is left where both ends are ours. Handshakes: ECDSA with P-384 and
+        /// SHA-384. Chains: P-384 with SHA-256, SHA-384 or SHA-512. No RSA, no P-521 and
+        /// no curve of 256 bits.
+        pub fn private() -> Self {
+            let mut policy = Self::empty();
+            policy.insert(AlgorithmId::EcdsaP384Sha384, Use::Handshake);
+            for id in [
+                AlgorithmId::EcdsaP384Sha256,
+                AlgorithmId::EcdsaP384Sha384,
+                AlgorithmId::EcdsaP384Sha512,
+            ] {
+                policy.insert(id, Use::Chain);
+            }
+            policy
+        }
+
+        /// The same without any signature by a key on `banned`.
+        pub(crate) fn without_curve(mut self, banned: CurveId) -> Self {
+            self.permitted
+                .retain(|&(id, _)| super::curve(id) != Some(banned));
+            self
+        }
+
+        /// Whether a key on `curve` can make a signature that is permitted here.
+        pub(crate) fn permits_curve(&self, usage: Use, curve: CurveId) -> bool {
+            let mut permitted = self.permitted.iter();
+            permitted.any(|&(id, with)| with == usage && super::curve(id) == Some(curve))
         }
 
         /// An empty policy - accepts nothing. Build it up by chaining
@@ -908,6 +939,52 @@ mod tests {
                 "modern() should permit {id}"
             );
         }
+    }
+
+    /// Everything that is permitted where both ends are ours, and where P-256 is taken
+    /// away from the public set.
+    #[test]
+    fn no_signature_of_a_256_bit_curve_is_left() {
+        let permitted = |policy: &SignaturePolicy, usage| -> Vec<&str> {
+            let ids = ALGORITHMS.iter().map(|algo| algo.id());
+            ids.filter(|&id| operations(&id) == [id] && policy.has(usage, id))
+                .map(AlgorithmId::as_str)
+                .collect()
+        };
+        let private = SignaturePolicy::private();
+        assert_eq!(
+            permitted(&private, Use::Handshake),
+            ["ecdsa-secp384r1-sha384"]
+        );
+        assert_eq!(
+            permitted(&private, Use::Chain),
+            [
+                "ecdsa-secp384r1-sha384",
+                "ecdsa-secp384r1-sha256",
+                "ecdsa-secp384r1-sha512"
+            ]
+        );
+        assert_eq!(private.clone().without_curve(CurveId::P256), private);
+        let modern = SignaturePolicy::modern();
+        let without = modern.clone().without_curve(CurveId::P256);
+        for usage in [Use::Handshake, Use::Chain] {
+            let mut expected = permitted(&modern, usage);
+            expected.retain(|name| !name.contains("secp256r1"));
+            assert_eq!(permitted(&without, usage), expected);
+            assert!(modern.permits_curve(usage, CurveId::P256));
+            assert!(!without.permits_curve(usage, CurveId::P256));
+            assert!(without.permits_curve(usage, CurveId::P384));
+        }
+        // Another curve, and one that is permitted in one use alone.
+        assert_eq!(
+            private.without_curve(CurveId::P384),
+            SignaturePolicy::empty()
+        );
+        assert!(modern.permits_curve(Use::Chain, CurveId::P521));
+        assert!(!modern.permits_curve(Use::Handshake, CurveId::P521));
+        let without = modern.without_curve(CurveId::P521);
+        assert!(!without.permits_curve(Use::Chain, CurveId::P521));
+        assert!(without.permits_curve(Use::Chain, CurveId::P256));
     }
 
     #[test]

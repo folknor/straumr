@@ -364,7 +364,8 @@ impl ClientConnection12 {
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        let ClientPlan { suites, groups, .. } = config.plan.clone();
+        let suites = config.plan.wire_suites();
+        let groups = crate::tls::groups::wire(&config.plan.groups);
         Self::try_new_with_offer(config, server_name, rng, &suites, &groups)
     }
 

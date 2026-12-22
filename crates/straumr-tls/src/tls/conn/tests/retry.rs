@@ -240,7 +240,8 @@ fn cookie_only_hrr_keeps_ch1_key_shares() {
     ] {
         let mut crng = HmacDrbg::<Sha256>::new(b"cookie-hrr-client", b"nonce", &[]);
         let mut config = client_config(RootCertStore::new());
-        config.plan.shares = shares.to_vec();
+        let known = |g: &NamedGroup| crate::tls::NamedGroup::from_wire(*g).unwrap();
+        config.plan.shares = shares.iter().map(known).collect();
         let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
         let first = client.write_tls();
         let sent = client_hello_shares(&first);

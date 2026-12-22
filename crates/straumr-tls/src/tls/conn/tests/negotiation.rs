@@ -411,19 +411,15 @@ fn tls12_cipher_suite_restriction_is_honoured() {
 
     // Restrict to AES-256-GCM only; the server's default top pick would be
     // AES-128-GCM, so seeing 0xC030 proves the restriction took effect.
+    let only = crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384;
     let mut cfg = client_config12(roots);
-    cfg.plan
-        .suites
-        .retain(|suite| *suite == CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384);
+    cfg.plan.suites.retain(|suite| *suite == only);
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking());
-    assert_eq!(
-        client.negotiated_cipher_suite(),
-        Some(crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384),
-    );
+    assert_eq!(client.negotiated_cipher_suite(), Some(only));
 }
 
 /// A client offering only an unknown cipher suite is rejected with

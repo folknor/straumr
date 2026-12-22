@@ -6,7 +6,7 @@
 //! suites beside it. RSA sizes cannot be said in any version, nor the curve of a
 //! client's key in TLS 1.2. Those are checked on the real key and nowhere else.
 
-use super::codec::{CipherSuite, NamedGroup as Wire, SignatureScheme};
+use super::codec::{CipherSuite, SignatureScheme};
 use super::config::{ConfigError, Versions};
 use super::crypto::{SigKind, SuiteParams, default_suites};
 use super::groups::{self, NamedGroup};
@@ -125,16 +125,21 @@ impl Wanted<'_> {
 pub(crate) struct ClientPlan {
     pub versions: Versions,
     /// For TLS 1.2 alone without the groups it does not have.
-    pub groups: Vec<Wire>,
+    pub groups: Vec<NamedGroup>,
     /// Those of `groups` that the first ClientHello of TLS 1.3 has a key for.
-    pub shares: Vec<Wire>,
-    pub suites: Vec<CipherSuite>,
+    pub shares: Vec<NamedGroup>,
+    pub suites: Vec<SupportedCipherSuite>,
     /// `signature_algorithms`. One list for all versions offered.
     pub schemes: Vec<SignatureScheme>,
+    /// `signature_algorithms_cert`. If there are none, there is no such extension.
     pub certificate_schemes: Vec<SignatureScheme>,
 }
 
 impl ClientPlan {
+    pub(crate) fn wire_suites(&self) -> Vec<CipherSuite> {
+        self.suites.iter().map(|s| s.params().suite).collect()
+    }
+
     /// The requested groups stay as they are, then TLS 1.3 has precedence, and then
     /// as much as possible is offered.
     ///
@@ -194,19 +199,19 @@ impl ClientPlan {
         Ok(Self {
             versions,
             groups: if versions == Versions::Tls12 {
-                groups::wire12(wanted.groups)
+                groups::in_tls12(wanted.groups)
             } else {
-                groups::wire(wanted.groups)
+                wanted.groups.to_vec()
             },
             shares: if versions == Versions::Tls12 {
                 Vec::new()
             } else {
-                groups::wire(&shares)
+                shares
             },
             suites: suites
                 .iter()
                 .filter(|s| signs(s.sig_kind))
-                .map(|s| s.suite)
+                .map(|s| s.id)
                 .collect(),
             schemes: SCHEMES.into_iter().filter(listed).collect(),
             certificate_schemes: wanted.certificate_schemes(versions),
@@ -367,9 +372,8 @@ mod tests {
     /// and the schemes.
     fn offer(plan: &ClientPlan) -> (Versions, bool, bool, Vec<u16>) {
         let kind = |kind| {
-            let of = |s: &CipherSuite| super::super::crypto::lookup_tls12(*s);
-            let mut old = plan.suites.iter().filter_map(of);
-            old.any(|s| s.sig_kind == Some(kind))
+            let mut suites = plan.suites.iter();
+            suites.any(|s| s.params().sig_kind == Some(kind))
         };
         let schemes = plan.schemes.iter().map(|s| s.0).collect();
         (
@@ -428,7 +432,7 @@ mod tests {
         let plan = plan(Versions::Both, PUBLIC, None, &policy).unwrap();
         let expected = (Versions::Tls13, false, false, alloc::vec![P384]);
         assert_eq!(offer(&plan), expected);
-        assert_eq!(plan.groups, groups::wire(PUBLIC));
+        assert_eq!(plan.groups, PUBLIC);
         assert_eq!(plan.suites.len(), 3);
         assert_eq!(
             super::tests::plan(Versions::Tls12, PUBLIC, None, &policy),
@@ -535,8 +539,8 @@ mod tests {
             plan(range, &groups, Some(&suites), &policy).map(|plan| {
                 (
                     plan.versions,
-                    plan.groups.iter().map(|g| g.0).collect(),
-                    plan.suites.iter().map(|s| s.0).collect(),
+                    plan.groups.iter().map(|g| g.codepoint()).collect(),
+                    plan.suites.iter().map(|s| s.codepoint()).collect(),
                     plan.schemes.iter().map(|s| s.0).collect(),
                 )
             })

@@ -401,12 +401,9 @@ impl ClientConnection {
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        let ClientPlan {
-            suites,
-            groups,
-            shares,
-            ..
-        } = config.plan.clone();
+        let suites = config.plan.wire_suites();
+        let groups = crate::tls::groups::wire(&config.plan.groups);
+        let shares = crate::tls::groups::wire(&config.plan.shares);
         Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &shares)
     }
 

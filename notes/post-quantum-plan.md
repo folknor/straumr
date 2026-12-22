@@ -380,6 +380,13 @@ Done when:
 - No setting outside the policy can change a cryptographic decision, apart from
   the Extended Master Secret switch.
 
+**State: under way**, a chain with its design in `notes/W4-design.md`. Commit `5c4249e` has the
+plan that all offers come from, behind the old API. `tls::ClientPolicy` has the PUBLIC and
+PRIVATE profiles of a client and can say what it offers. The policy of a server and the
+configurations that take the two are next. It differs from the text above in one thing: what cannot be said on
+the wire is not offered, and it is an error only if nothing is left. So a public client without
+256-bit authentication offers no ECDSA in TLS 1.2 as long as P-256 is among its groups.
+
 ### W5. Use PRIVATE on our own connections
 
 Only where both *TLS endpoints* are ours. Owning the application is not enough:

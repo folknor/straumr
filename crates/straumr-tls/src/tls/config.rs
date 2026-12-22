@@ -989,6 +989,15 @@ pub(crate) enum Versions {
 }
 
 impl Versions {
+    /// Those that are in `only` too.
+    pub(crate) fn intersect(self, only: &[ProtocolVersion]) -> Option<Self> {
+        let left = |v| self.each().contains(&v) && only.contains(&v);
+        Self::from_flags(
+            left(ProtocolVersion::TLSv1_2),
+            left(ProtocolVersion::TLSv1_3),
+        )
+    }
+
     pub(crate) fn each(self) -> &'static [ProtocolVersion] {
         match self {
             Self::Tls12 => &[ProtocolVersion::TLSv1_2],
@@ -1031,7 +1040,9 @@ impl Versions {
 
 /// A [`Config`] that cannot be used, refused by [`ConfigBuilder::build`]
 /// and by the connection constructors (as
-/// [`Error::Config`](super::Error::Config)).
+/// [`Error::Config`](super::Error::Config)), or a
+/// [`ClientPolicy`](super::ClientPolicy) that cannot, refused by its
+/// [`offer`](super::ClientPolicy::offer).
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -1049,9 +1060,13 @@ pub enum ConfigError {
     KeyShareNotOffered,
     /// [`Config::key_exchange_groups`] leaves no usable group for the enabled versions.
     NoUsableGroups,
+    /// The versions that a policy was narrowed to have none in common.
+    NoUsableVersions,
+    /// Something asked of a policy goes beyond its profile, and what.
+    NotInProfile(super::PolicySetting),
     /// The signature policy permits the peer no handshake signature in any version
-    /// that is left. Only a client finds that out, and a server that asks for
-    /// certificates, when a connection is made.
+    /// that is left. For a [`Config`] this is found when a connection is made, by a
+    /// client or by a server that asks for certificates.
     NoUsableSignatureSchemes,
     /// The configured protocol range includes TLS 1.2, which cannot
     /// suspend the handshake for external signing.
@@ -1117,6 +1132,8 @@ impl core::fmt::Display for ConfigError {
             ConfigError::InvertedVersions => "min_version is above max_version",
             ConfigError::KeyShareNotOffered => "a key share is for a group that is not offered",
             ConfigError::NoUsableGroups => "no usable key-exchange group",
+            ConfigError::NoUsableVersions => "no TLS version is left",
+            ConfigError::NotInProfile(setting) => setting.why_not(),
             ConfigError::NoUsableSignatureSchemes => {
                 "the signature policy permits no handshake signature in a usable TLS version"
             }

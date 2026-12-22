@@ -56,6 +56,25 @@ impl NamedGroup {
     /// to the list of the client.
     pub(crate) const SERVER: [Self; 3] = [Self::X25519MlKem768, Self::Secp384r1, Self::X25519];
 
+    /// What both ends use where both are ours.
+    pub(crate) const PRIVATE: [Self; 1] = [Self::X25519MlKem768];
+
+    /// Whether the secret rests on ML-KEM as well as on a curve.
+    pub(crate) const fn is_hybrid(self) -> bool {
+        match self {
+            Self::X25519MlKem768 => true,
+            Self::Secp384r1 | Self::X25519 | Self::Secp256r1 => false,
+        }
+    }
+
+    /// Whether the secret rests on a 256-bit curve and nothing else.
+    pub(crate) const fn is_256_bit_curve(self) -> bool {
+        match self {
+            Self::X25519 | Self::Secp256r1 => true,
+            Self::X25519MlKem768 | Self::Secp384r1 => false,
+        }
+    }
+
     /// Whether a client shares a key for the group in its first hello without
     /// being told to, if it offers it at all.
     const fn shared_by_default(self) -> bool {
@@ -184,9 +203,14 @@ pub(crate) fn wire(groups: &[NamedGroup]) -> Vec<Wire> {
     groups.iter().map(|g| g.to_wire()).collect()
 }
 
-/// As the TLS 1.2 engines take them: those of `groups` that it has.
+/// Those of `groups` that TLS 1.2 has.
+pub(crate) fn in_tls12(groups: &[NamedGroup]) -> Vec<NamedGroup> {
+    filtered(groups, NamedGroup::in_tls12)
+}
+
+/// As the TLS 1.2 engines take them.
 pub(crate) fn wire12(groups: &[NamedGroup]) -> Vec<Wire> {
-    wire(&filtered(groups, NamedGroup::in_tls12))
+    wire(&in_tls12(groups))
 }
 
 #[cfg(test)]

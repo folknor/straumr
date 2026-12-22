@@ -145,6 +145,9 @@ still find one that is not here. Variants of a new type are not listed one by on
   none, and a suite list for one version turns the other off.
 - Issuers: `IssuerPolicy`, `ConfigBuilder::issuer_policy`, `TlsConnector::issuer_policy`,
   `CertificatePolicy::with_issuer_policy`, `CertificateReason::P256Issuer`.
+- Policies: `ClientPolicy` with `offer()`, `Offer`, `PolicySetting`, `SignaturePolicy::private`,
+  `ConfigError::{NotInProfile, NoUsableVersions}`. No configuration takes a
+  `ClientPolicy` yet.
 - Stapling: `peer_ocsp_response(index)`, `PeerCertificates::ocsp_response(index)`,
   `PeerCertificates::stapled_crl`, `ConfigBuilder::request_stapled_crl`, off by default;
   `AlertDescription::BadCertificateStatusResponse`.

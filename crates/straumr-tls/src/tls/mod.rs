@@ -22,6 +22,7 @@ pub(crate) mod pair;
 pub(crate) mod peek;
 pub(crate) mod pki;
 pub(crate) mod plan;
+mod policy;
 pub(crate) mod refusal;
 mod secret;
 mod signer;
@@ -45,6 +46,7 @@ pub use pki::{
     CertChain, CertificatePolicy, CertificateReason, CrlStore, IssuerPolicy, NameForm, OcspRefusal,
     PathLimit, RootCertStore, StoreError, is_public_suffix,
 };
+pub use policy::{ClientPolicy, Offer, PolicySetting};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress};
