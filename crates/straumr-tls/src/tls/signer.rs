@@ -45,7 +45,8 @@ use super::error::Error;
 /// A signer that cannot sign says so with
 /// [`Error::SignerFailed`], made from a [`SignerFailure`] with any cause. Whatever other
 /// error it returns becomes the cause of one, since it is not about this connection. The peer
-/// gets `internal_error`.
+/// gets `internal_error`. A signer at a client can ask its owner and refuse for them: the
+/// server has not been sent the certificate by then, and will not be.
 ///
 /// `&self` (not `&mut self`) so one key can be shared across connections behind
 /// an `Arc`; per-signature state lives in the [`SignOp`] returned by

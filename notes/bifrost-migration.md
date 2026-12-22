@@ -296,8 +296,9 @@ What changed since, by the old name. The entries themselves are below.
   `HandshakeSigner` and `SignOp` have the signatures they had, but what they return as an error is
   wrapped in a `SignerFailure`, unless it is one already, and is no longer the connection's own. A signature from
   outside is checked before it is sent, and so is one by an RSA key of ours. A signer that fails
-  in `drive()`, or a wrong signature, queues `internal_error` for `pop()`; a `TlsStream` sends
-  that at a server, and at a client ends without it. A signer that a `TlsStream` cannot wait for
+  in `drive()`, or a wrong signature, queues `internal_error` for `pop()`, and a `TlsStream`
+  sends that. A client sends its certificate only together with its signature, so a server does
+  not see whose it did not get. A signer that a `TlsStream` cannot wait for
   is a `SignerFailed` as well, no longer a bare `io::Error`.
   `SignerFailure::new(cause)`
   converts into an `Error`, its `source()` is the cause, and two are equal only if they are the

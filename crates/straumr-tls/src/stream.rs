@@ -58,11 +58,10 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 ///
 /// A constructor that fails leaves no stream to go on with. It gives the
 /// transport's own error as it was, a timeout included. If a signer fails, cannot
-/// be waited for, or signs wrongly, that is an error of TLS. A server then tells
-/// the peer `internal_error`. A client only hangs up, since its certificate would
-/// go out in front of that. With a
-/// [`SigningKey::External`](crate::tls::SigningKey::External) nothing is sent
-/// either.
+/// be waited for, or signs wrongly, that is an error of TLS, and the peer is told
+/// `internal_error`. A server has not seen the certificate of its client then. With a
+/// [`SigningKey::External`](crate::tls::SigningKey::External) nobody has failed, and
+/// nothing is sent.
 ///
 /// If the transport panics in an asynchronous call, the panic goes on there and
 /// the stream has failed in both directions. What was decrypted before is still
@@ -297,15 +296,10 @@ impl<S> TlsStream<S> {
         crate::tls::SignerFailure::new(error).into()
     }
     /// Whether what the engine has queued goes to the peer as the handshake ends
-    /// with `error` for want of a signature of ours.
-    ///
-    /// Not without a failure: the caller has not signed, and may not mean to. And
-    /// not at a client, whose certificate is in the queue in front of the alert: a
-    /// device that was asked can have refused just that, on behalf of its owner.
-    /// The peer's own signature tells the two ends apart here. A client has checked
-    /// it before it is asked for one, and a server gets it only after its own.
-    fn tells_unsigned(&self, error: &Error) -> bool {
-        *error != Error::ManualSignatureRequired && self.conn.peer_signature_scheme().is_none()
+    /// with `error` for want of a signature of ours. Not without a failure: the
+    /// caller has not signed, and may not mean to.
+    fn tells_unsigned(error: &Error) -> bool {
+        *error != Error::ManualSignatureRequired
     }
     pub fn connection(&self) -> &Connection {
         &self.conn
@@ -484,7 +478,7 @@ impl<S: Read + Write> TlsStream<S> {
     }
     /// The handshake ends with `error` instead of a signature of ours.
     fn unsigned(&mut self, error: Error) -> io::Error {
-        if self.tells_unsigned(&error) {
+        if Self::tells_unsigned(&error) {
             self.tell_peer();
         }
         invalid(error)

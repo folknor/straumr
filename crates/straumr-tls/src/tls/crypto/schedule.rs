@@ -116,7 +116,17 @@ impl HashAlg {
 
     /// `Transcript-Hash(messages)` for the given bytes.
     pub(crate) fn hash(self, messages: &[u8]) -> Secret {
-        with_suite_hash!(self, |D| Secret::new(D::digest(messages).as_ref()))
+        self.hash_two(messages, &[])
+    }
+
+    /// The hash of `first` and `second` as one string.
+    pub(crate) fn hash_two(self, first: &[u8], second: &[u8]) -> Secret {
+        with_suite_hash!(self, |D| {
+            let mut hash = D::new();
+            hash.update(first);
+            hash.update(second);
+            Secret::new(hash.finalize().as_ref())
+        })
     }
 
     /// Computes a handshake MAC with the negotiated digest.

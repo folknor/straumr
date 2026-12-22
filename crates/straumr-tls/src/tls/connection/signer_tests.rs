@@ -122,11 +122,24 @@ fn manual() -> Identity {
     Identity::new(vec![leaf()], key).unwrap()
 }
 
-/// The peer reads what is queued and hears of a fault that is not its own.
-fn told_internal_error(conn: &mut Connection, peer: &mut Connection) {
+/// What a client may send without a signature: a `change_cipher_spec`, which is not said
+/// twice, and then one protected record that has room for an alert and nothing else.
+fn is_an_alert_alone(output: &[u8]) {
+    let ccs = [20, 3, 3, 0, 1, 1];
+    let record = output.strip_prefix(&ccs).unwrap_or(output);
+    assert_eq!((&record[..5], record.len()), (&[23, 3, 3, 0, 19][..], 24));
+}
+
+/// The peer reads what is queued and hears of a fault that is not its own. A server is
+/// not shown whose signature it did not get.
+fn told_internal_error(conn: &mut Connection, peer: &mut Connection, at_server: bool) {
     assert!(conn.signature_request().is_none());
     assert!(matches!(conn.drive(), Ok(Step::WantWrite)));
-    let error = peer.feed(&conn.pop().unwrap()).unwrap_err();
+    let output = conn.pop().unwrap();
+    if !at_server {
+        is_an_alert_alone(&output);
+    }
+    let error = peer.feed(&output).unwrap_err();
     assert_eq!(error, Error::AlertReceived(AlertDescription::InternalError));
     assert!(!peer.is_handshake_complete() && !conn.is_handshake_complete());
     // Once, and nothing revives it.
@@ -165,7 +178,7 @@ fn a_signer_that_fails_ends_the_handshake_as_itself() {
                 } else {
                     assert_eq!(error.source().unwrap().downcast_ref(), Some(&said));
                 }
-                told_internal_error(&mut conn, &mut peer);
+                told_internal_error(&mut conn, &mut peer, at_server);
             }
         }
     }
@@ -197,6 +210,42 @@ fn a_manual_signature_can_be_given_after_drive_has_asked() {
         conn.send(b"still here").unwrap();
         peer.feed(&conn.pop().unwrap()).unwrap();
         assert_eq!(peer.recv().unwrap(), b"still here");
+    }
+}
+
+/// Who sends what is there before the signature shows no certificate, and none follows if
+/// it ends otherwise than with one.
+#[test]
+fn a_client_shows_its_certificate_only_with_a_signature() {
+    type End = fn(&mut Connection);
+    let ends: [(End, AlertDescription); 3] = [
+        (
+            |conn| drop(conn.provide_signature(vec![0x30, 0])),
+            AlertDescription::InternalError,
+        ),
+        (
+            |conn| {
+                conn.abort_with_alert(AlertDescription::HandshakeFailure)
+                    .unwrap();
+            },
+            AlertDescription::HandshakeFailure,
+        ),
+        (|conn| conn.close().unwrap(), AlertDescription::CloseNotify),
+    ];
+    for (end, alert) in ends {
+        for drained in [true, false] {
+            let (mut conn, mut peer) = suspended(manual(), false);
+            if drained {
+                let early = conn.pop().unwrap();
+                assert_eq!(early, [20, 3, 3, 0, 1, 1]);
+                peer.feed(&early).unwrap();
+            }
+            end(&mut conn);
+            let output = conn.pop().unwrap();
+            is_an_alert_alone(&output);
+            let error = peer.feed(&output).unwrap_err();
+            assert_eq!(error, Error::AlertReceived(alert));
+        }
     }
 }
 
@@ -245,11 +294,11 @@ fn a_wrong_signature_stays_here() {
             let bytes = wrong(&request.message)[at].clone();
             let error = conn.provide_signature(bytes);
             assert_eq!(error, Err(Error::OwnSignatureInvalid));
-            told_internal_error(&mut conn, &mut peer);
+            told_internal_error(&mut conn, &mut peer, at_server);
         }
         let (identity, _) = device(Does::Signs(wrong(b"whatever")[0].clone()));
         let (mut conn, mut peer) = suspended(identity, at_server);
         assert_eq!(conn.drive().err(), Some(Error::OwnSignatureInvalid));
-        told_internal_error(&mut conn, &mut peer);
+        told_internal_error(&mut conn, &mut peer, at_server);
     }
 }

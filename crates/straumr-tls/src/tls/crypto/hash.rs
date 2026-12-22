@@ -86,10 +86,19 @@ impl Transcript {
     /// # Panics
     /// Panics if the hash has not been selected with [`set_alg`].
     pub(crate) fn current_hash(&self) -> Secret {
+        self.hash_with(&[])
+    }
+
+    /// What [`current_hash`](Self::current_hash) would be if `message` came next, for one
+    /// that may never be sent.
+    ///
+    /// # Panics
+    /// Panics if the hash has not been selected with [`set_alg`](Self::set_alg).
+    pub(crate) fn hash_with(&self, message: &[u8]) -> Secret {
         let alg = self
             .alg
             .expect("transcript hash used before suite negotiated");
-        alg.hash(&self.buf)
+        alg.hash_two(&self.buf, message)
     }
 
     /// Rewrites the transcript for HelloRetryRequest: the buffered
@@ -128,6 +137,26 @@ mod tests {
             t.current_hash().as_slice(),
             Sha256::digest(b"hello world").as_ref()
         );
+    }
+
+    /// Looking ahead gives the hash that the message would lead to, and changes nothing.
+    #[test]
+    fn a_message_is_hashed_before_it_is_sent() {
+        for alg in [HashAlg::Sha256, HashAlg::Sha384] {
+            let mut t = Transcript::new();
+            t.set_alg(alg);
+            t.update(&[7; 1000]);
+            let before = t.current_hash();
+            for message in [&[][..], b"world", &[9; 5000]] {
+                let ahead = t.hash_with(message);
+                assert_eq!(t.current_hash().as_slice(), before.as_slice());
+                let mut then = Transcript::new();
+                then.set_alg(alg);
+                then.update(&[7; 1000]);
+                then.update(message);
+                assert_eq!(ahead.as_slice(), then.current_hash().as_slice());
+            }
+        }
     }
 
     /// Sealing the transcript releases the buffer and makes further updates

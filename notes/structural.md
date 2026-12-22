@@ -20,30 +20,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ---
 
-## Release
-
-## STR-845 - One function of straumr-tls has an ancestor under Apache-2.0 alone
-
-For the owner to decide before the first release. `compress512` in `straumr-tls/src/hash/sha_hw.rs`,
-SHA-512 on AArch64, comes through purecrypto (MIT) and RustCrypto's `sha2` (MIT or Apache-2.0) from
-Mbed TLS, whose file was under Apache-2.0 alone at that time. That one credits Simon Tatham, who
-wrote it for PuTTY under the MIT licence. purecrypto names RustCrypto and that names Mbed TLS, but
-neither has the whole chain or says that Mbed TLS had it under Apache-2.0 alone. `NOTICE` and the source
-now do. The manifest says `(MIT OR Apache-2.0) AND MPL-2.0`, which offers MIT for this function
-as well, as RustCrypto does. Ways: leave it so, add `AND Apache-2.0`, or have the function written anew
-from Arm's documentation by somebody who has not read these, and run it on an Arm machine.
-
-## TLS
-
-## STR-820 - A stream that cannot sign hangs up without its alert
-
-If a signer fails, or what it signed is wrong, `Connection::drive` fails and queues
-`internal_error`. `shake_hands` in `straumr-tls/src/stream.rs` and both handshakes in
-`stream/asynchronous.rs` return that error at once, so the peer only sees the connection close.
-The same goes for a `Readiness::wait` that fails. Move: send what is queued as after a failed
-`feed`, keeping the first error. Not for `Error::ManualSignatureRequired`: nothing failed there,
-and what is queued can be the certificate of a client that will not go on. From reading.
-
 ## Channels, locks and wakes
 
 ## STR-795 - Require the event-listener that wakes outside its lock, once there is one
@@ -64,14 +40,6 @@ request 172 that was not merged in December 2026. Once a release has it: check t
 its list before any wake, also where a listener that is dropped passes its notification on, and
 require that version in the manifests of straumr-http, straumr-server and straumr-proxy, for
 `Cargo.lock` binds nobody else. From reading.
-
-## STR-840 - A stale waker that panics takes the wake of the other half with it
-
-`Wakers::fire` in `straumr-ws/src/tokio.rs` and `Both` in `straumr-tls/src/stream/asynchronous.rs`
-turn one wake of the transport into two, one after the other. If the first panics the second never
-comes, and the transport owes no other. The first can be that of a receive that was given up,
-on another executor than the sender that waits. Move: call both whatever the first does, then
-let its panic go on. Only a broken executor has such a waker. From a review, not run.
 
 ## STR-800 - The wake for the async-io reactor on Windows can go one day
 

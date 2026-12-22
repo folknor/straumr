@@ -269,7 +269,9 @@ impl Connection {
     /// as it was. Output can be waiting for [`pop`](Self::pop) at the same time.
     ///
     /// If the signer fails, or what it signed is no signature by the key of the leaf, the
-    /// connection is over. The peer is told `internal_error`, which waits for `pop`.
+    /// connection is over. The peer is told `internal_error`, which waits for `pop`. The
+    /// certificate of a client goes out only with its signature, so a server does not see
+    /// whose it did not get. That of a server goes out before.
     ///
     /// ```no_run
     /// # use straumr_tls::tls::{Connection, Step};
@@ -387,7 +389,8 @@ impl Connection {
     /// check this **before** blocking on a peer read. When it is `Some`, sign
     /// `request.message` under `request.scheme` (on a TPM/HSM, synchronously or
     /// `.await`ed) and call [`provide_signature`](Self::provide_signature); the
-    /// engine then emits the rest of its flight.
+    /// engine then emits the rest of its flight. At a client that is all of it, the
+    /// certificate included.
     pub fn signature_request(&self) -> Option<SignatureRequest> {
         if self.lifecycle != Lifecycle::Open {
             return None;

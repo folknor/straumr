@@ -1285,14 +1285,20 @@ impl ClientConnection12 {
         // RFC 5246 §7.4.7.1 - the CKE goes into the transcript next. We need
         // its hash captured BEFORE we feed any further messages so the EMS
         // `session_hash` exactly matches `Hash(CH..CKE)` (RFC 7627 §4).
-        // mTLS: if the server asked for a client cert, we MUST emit our
-        // Certificate FIRST (RFC 5246 §7.3) - feed it into the transcript
-        // before the CKE so the EMS session_hash includes it.
+        // mTLS: if the server asked for a client cert, our Certificate comes
+        // FIRST (RFC 5246 §7.3) - feed it into the transcript before the CKE
+        // so the EMS session_hash includes it. Neither message is sent before
+        // there is a signature, or a client that cannot sign would show its
+        // certificate, in the clear, ahead of the alert.
         let hello = self.session.negotiated()?;
         let suite = hello.suite;
-        let presented = self.cert_request_received && self.send_client_certificate();
+        let certificate = self
+            .cert_request_received
+            .then(|| self.client_certificate());
+        if let Some(certificate) = &certificate {
+            self.transcript.update(certificate);
+        }
 
-        // Emit ClientKeyExchange.
         let cke = ClientKeyExchange { point: our_point }.encode();
         self.transcript.update(&cke);
         // Snapshot the EMS session_hash AFTER feeding CKE (and any earlier
@@ -1301,7 +1307,6 @@ impl ClientConnection12 {
         let session_hash = self
             .ems_negotiated
             .then(|| self.transcript.current_hash().as_slice().to_vec());
-        self.rec.emit_plain(ContentType::Handshake, &cke);
 
         // Derive master_secret. RFC 7627 §4 vs RFC 5246 §8.1 - the choice
         // depends on whether both peers offered/echoed EMS.
@@ -1326,12 +1331,13 @@ impl ClientConnection12 {
         let (client_crypter, server_crypter) =
             RecordCrypter12::derive_pair(suite.hash, suite.aead, master.bytes(), &sr, &cr);
 
-        // The client Certificate (under mTLS) and ClientKeyExchange were
-        // emitted ABOVE so the EMS session_hash snapshot covers them
-        // exactly. CertificateVerify follows next because it is signed over
-        // the transcript through CKE.
-        if presented {
-            self.send_client_certificate_verify()?;
+        // CertificateVerify is signed over the transcript through CKE.
+        let verify = match (&certificate, self.client_cert_scheme) {
+            (Some(_), Some(scheme)) => Some(self.client_certificate_verify(scheme)?),
+            _ => None,
+        };
+        for message in certificate.iter().chain([&cke]).chain(&verify) {
+            self.rec.emit_plain(ContentType::Handshake, message);
         }
 
         // Emit ChangeCipherSpec (plaintext, outside the transcript) and
@@ -1396,57 +1402,34 @@ impl ClientConnection12 {
         Ok(cc.negotiate(ProtocolVersion::TLSv1_2, &cr.sig_schemes))
     }
 
-    /// mTLS: emit our `Certificate` (TLS 1.2 RFC 5246 §7.4.6). The chain is
-    /// our configured one, or empty when no client cert is configured or
-    /// the server's request does not admit it (the server then decides per
-    /// its `required` flag). Returns whether a key was presented, i.e. whether
-    /// a `CertificateVerify` must follow the `ClientKeyExchange`.
-    fn send_client_certificate(&mut self) -> bool {
-        // Nothing to present unless the request admits our key (see
-        // `suitable_client_cert_scheme`).
-        let client_cert = self
-            .config
-            .common
-            .identity
-            .as_deref()
-            .filter(|_| self.client_cert_scheme.is_some());
-        let presented = client_cert.is_some();
+    /// mTLS: our `Certificate` message (RFC 5246 §7.4.6). The chain is our
+    /// configured one, or empty when no client cert is configured or the server's
+    /// request does not admit it, for which there is no `client_cert_scheme`. The
+    /// server then decides per its `required` flag.
+    fn client_certificate(&self) -> Vec<u8> {
+        let identity = self.config.common.identity.as_deref();
+        let presented = identity.filter(|_| self.client_cert_scheme.is_some());
         let mut msg = alloc::vec![hs_type::CERTIFICATE];
         with_len_u24(&mut msg, |b| {
             with_len_u24(b, |list| {
-                if let Some(cc) = client_cert {
-                    for cert in cc.chain() {
-                        with_len_u24(list, |c| c.extend_from_slice(cert));
-                    }
+                for cert in presented.map_or(&[][..], |cc| cc.chain()) {
+                    with_len_u24(list, |c| c.extend_from_slice(cert));
                 }
             });
         });
-        self.transcript.update(&msg);
-        self.rec.emit_plain(ContentType::Handshake, &msg);
-        presented
+        msg
     }
 
-    /// mTLS: emit `CertificateVerify` (RFC 5246 §7.4.8). The signature is
-    /// over the raw concatenated handshake messages from CH up to and
-    /// including ClientKeyExchange - the signer hashes them internally per
-    /// its scheme.
-    fn send_client_certificate_verify(&mut self) -> Result<(), Error> {
-        let cc = self
-            .config
-            .common
-            .identity
-            .as_deref()
-            .ok_or(Error::InappropriateState)?;
-        // The signer takes the un-hashed transcript bytes; the PSS and ECDSA
-        // impls each apply their own hash internally.
-        let to_sign = self.transcript.buffered_bytes().to_vec();
-        // Settled on the CertificateRequest; a `Certificate` was only
-        // presented (and this called) when it is `Some`.
-        let scheme = self.client_cert_scheme.ok_or(Error::InappropriateState)?;
+    /// mTLS: our `CertificateVerify` message (RFC 5246 §7.4.8), which is put into
+    /// the transcript. The signature is over the raw concatenated handshake
+    /// messages from CH up to and including ClientKeyExchange - the signer hashes
+    /// them internally per its scheme.
+    fn client_certificate_verify(&mut self, scheme: SignatureScheme) -> Result<Vec<u8>, Error> {
+        let identity = self.config.common.identity.as_deref();
         let signature = crate::tls::crypto::sign::sign_client_certificate_verify(
-            cc.key(),
+            identity.ok_or(Error::InappropriateState)?.key(),
             scheme,
-            &to_sign,
+            self.transcript.buffered_bytes(),
             self.signing_seed.take(),
             ProtocolVersion::TLSv1_2,
         )?;
@@ -1456,8 +1439,7 @@ impl ClientConnection12 {
             with_len_u16(b, |s| s.extend_from_slice(&signature));
         });
         self.transcript.update(&msg);
-        self.rec.emit_plain(ContentType::Handshake, &msg);
-        Ok(())
+        Ok(msg)
     }
 
     fn on_server_finished(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {

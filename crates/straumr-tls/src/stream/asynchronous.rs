@@ -214,7 +214,7 @@ impl<S> TlsStream<S> {
         invalid(error)
     }
     fn tell_unsigned<W: Wire<S>>(&mut self, cx: &mut Context<'_>, error: &Error) {
-        if self.tells_unsigned(error) {
+        if Self::tells_unsigned(error) {
             self.send_last_alert::<W>(cx);
         }
     }

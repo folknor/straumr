@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, sync::Arc};
 use core::cell::RefCell;
-use std::{string::ToString, vec};
+use std::{format, string::ToString, vec};
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
 const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
@@ -297,8 +297,11 @@ impl Write for Lent {
 
 type Handshake = fn(Lent, Connection) -> io::Result<TlsStream<Lent>>;
 
-/// The peer of a server hears that it was not its own doing. That of a client is not
-/// shown the certificate that would go out before that.
+/// What a client sends if it cannot sign: a `change_cipher_spec` and one alert. A
+/// certificate does not fit in there.
+const REFUSAL: usize = 6 + 24;
+
+/// The peer hears that it was not its own doing, and a server sees no certificate.
 fn ends_unsigned(handshake: Handshake, blocks: bool) {
     for fault in [Fault::Refuses, Fault::Wrong, Fault::Manual] {
         for at_server in [true, false] {
@@ -315,11 +318,13 @@ fn ends_unsigned(handshake: Handshake, blocks: bool) {
                 (_, other) => panic!("{fault:?}: {other:?}"),
             }
             let pipe = pipe.0.borrow();
-            if at_server && fault != Fault::Manual {
-                assert_eq!(pipe.alert, Some(AlertDescription::InternalError));
-            } else {
-                assert_eq!(pipe.alert, None);
-                assert_eq!(ROOM - pipe.room, hello, "{fault:?} at_server: {at_server}");
+            let what = format!("{fault:?} at_server: {at_server}");
+            let failed = fault != Fault::Manual;
+            let told = failed.then_some(AlertDescription::InternalError);
+            assert_eq!(pipe.alert, told, "{what}");
+            if !at_server || !failed {
+                let last = if failed { REFUSAL } else { 0 };
+                assert_eq!(ROOM - pipe.room, hello + last, "{what}");
             }
         }
     }
@@ -334,10 +339,12 @@ fn a_blocking_handshake_that_is_not_signed_says_so() {
 #[test]
 fn an_alert_that_does_not_arrive_changes_nothing() {
     for full in [ErrorKind::WouldBlock, ErrorKind::BrokenPipe] {
-        let (conn, mut pipe) = unsigned(Fault::Refuses, true, false);
-        (pipe.room, pipe.full) = (10, full);
-        let error = TlsStream::new(pipe, conn).unwrap_err();
-        assert!(matches!(Error::of(&error), Some(Error::SignerFailed(_))));
+        for at_server in [true, false] {
+            let (conn, mut pipe) = unsigned(Fault::Refuses, at_server, false);
+            (pipe.room, pipe.full) = (conn.pending_output() + 10, full);
+            let error = TlsStream::new(pipe, conn).unwrap_err();
+            assert!(matches!(Error::of(&error), Some(Error::SignerFailed(_))));
+        }
     }
 }
 
@@ -364,9 +371,9 @@ fn a_signer_that_nobody_can_wait_for_has_failed() {
         assert!(matches!(error, Error::SignerFailed(_)));
         let cause = error.source().unwrap().downcast_ref::<io::Error>();
         assert_eq!(cause.unwrap().kind(), ErrorKind::WouldBlock);
-        let told = at_server.then_some(AlertDescription::InternalError);
-        assert_eq!(stream.get_ref().alert, told);
-        assert_eq!(stream.get_ref().room == sent, !at_server);
+        let pipe = stream.get_ref();
+        assert_eq!(pipe.alert, Some(AlertDescription::InternalError));
+        assert!(at_server || sent - pipe.room == REFUSAL);
     }
 }
 

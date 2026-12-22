@@ -97,10 +97,9 @@ enum State {
     WaitCertificate,
     WaitCertificateVerify,
     WaitFinished,
-    /// mTLS external-signing pause: our Certificate has been emitted and we are
-    /// waiting for the caller to supply the client `CertificateVerify`
-    /// signature, after which the rest of our flight (CertificateVerify +
-    /// Finished + key install) runs.
+    /// mTLS external-signing pause: we are waiting for the caller to supply the
+    /// client `CertificateVerify` signature. Nothing of our flight has been
+    /// emitted, our Certificate included.
     AwaitingCertVerifySignature,
     Connected,
     Closed(Closed),
@@ -108,12 +107,16 @@ enum State {
 
 /// State stashed while the client mTLS flight is suspended awaiting an external
 /// `CertificateVerify` signature (see [`SigningKey::External`]). Holds the bytes
-/// to sign plus what `finish_client_flight` needs to complete the flight.
+/// to sign plus what is needed to complete the flight.
 struct PendingClientFlight {
     /// Negotiated signature scheme for the client `CertificateVerify`.
     scheme: SignatureScheme,
     /// The signature input the caller signs.
     content: Vec<u8>,
+    /// Our `Certificate` message, which `content` covers. It is neither sent nor in the
+    /// transcript: a device can be asked to sign in order to refuse on its owner's
+    /// behalf, and then the server is not to see who that is.
+    certificate: Vec<u8>,
     /// Negotiated cipher suite.
     suite: SuiteParams,
     /// Client / server 1-RTT application secrets, installed once the flight
@@ -1269,48 +1272,64 @@ impl ClientConnection {
         }
         self.exporter_secret = Some(ems);
 
-        // mTLS: if the server sent CertificateRequest, emit Certificate +
-        // CertificateVerify before our Finished. An empty Certificate is
-        // wire-legal when we have no cert configured; the server may then
-        // close with `certificate_required` if it demanded one.
-        if self.cert_request_received {
-            // RFC 8446 §4.4.3: the scheme MUST be one the CertificateRequest
-            // offered. A configured key that can sign under none of them is
-            // "no appropriate certificate": send an empty Certificate (and
-            // no CertificateVerify) and let the server's policy decide.
-            let scheme = self.client_cert_scheme();
-            self.send_client_certificate(scheme.is_some());
-            if let Some(scheme) = scheme {
-                let external = self
-                    .config
-                    .common
-                    .identity
-                    .as_deref()
-                    .is_some_and(|cc| matches!(cc.key, SigningKey::External { .. }));
-                if external {
-                    // External mTLS key: stash the flight continuation and
-                    // yield; the caller signs and resumes via
-                    // `provide_signature`.
-                    let th = self.core.transcript.current_hash();
-                    let content = certificate_verify_content(false, th.as_slice());
-                    self.pending_flight = Some(PendingClientFlight {
-                        scheme,
-                        content,
-                        suite,
-                        cats,
-                        sats,
-                    });
-                    self.state = State::AwaitingCertVerifySignature;
-                    return Ok(());
-                }
-                self.send_client_certificate_verify(scheme)?;
-            }
+        if !self.cert_request_received {
+            return self.finish_client_flight(suite, cats, sats);
         }
-        self.finish_client_flight(suite, cats, sats)
+        // RFC 8446 §4.4.3: the scheme MUST be one the CertificateRequest
+        // offered. Without a certificate, or with a key that can sign under
+        // none of them, we have "no appropriate certificate": the empty one goes
+        // out, without a CertificateVerify, and the server's policy decides.
+        let Some(scheme) = self.client_cert_scheme() else {
+            self.core.emit_handshake(&certificate_message(&[]));
+            return self.finish_client_flight(suite, cats, sats);
+        };
+        let identity = self.config.common.identity.as_deref();
+        let identity = identity.ok_or(Error::InappropriateState)?;
+        // Built and hashed, but not sent before there is a signature.
+        let certificate = certificate_message(identity.chain());
+        let th = self.core.transcript.hash_with(&certificate);
+        let flight = PendingClientFlight {
+            scheme,
+            content: certificate_verify_content(false, th.as_slice()),
+            certificate,
+            suite,
+            cats,
+            sats,
+        };
+        if matches!(identity.key, SigningKey::External { .. }) {
+            self.pending_flight = Some(flight);
+            self.state = State::AwaitingCertVerifySignature;
+            return Ok(());
+        }
+        // What randomness this takes was reserved with the first hello.
+        let signature = crate::tls::crypto::sign::sign_client_certificate_verify(
+            &identity.key,
+            scheme,
+            &flight.content,
+            self.signing_seed.take(),
+            ProtocolVersion::TLSv1_3,
+        )?;
+        self.finish_signed_flight(flight, &signature)
     }
 
-    /// The client flight tail shared by the inline and external-signing paths:
-    /// emits the client `Finished` and installs the 1-RTT application keys.
+    /// The only place where our certificate is sent: with the signature that goes with it.
+    fn finish_signed_flight(
+        &mut self,
+        flight: PendingClientFlight,
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        self.core.emit_handshake(&flight.certificate);
+        let mut msg = alloc::vec![hs_type::CERTIFICATE_VERIFY];
+        with_len_u24(&mut msg, |b| {
+            b.extend_from_slice(&flight.scheme.0.to_be_bytes());
+            with_len_u16(b, |s| s.extend_from_slice(signature));
+        });
+        self.core.emit_handshake(&msg);
+        self.finish_client_flight(flight.suite, flight.cats, flight.sats)
+    }
+
+    /// The end of every client flight: the client `Finished`, and the 1-RTT
+    /// application keys.
     fn finish_client_flight(
         &mut self,
         suite: SuiteParams,
@@ -1345,8 +1364,8 @@ impl ClientConnection {
         Ok(())
     }
 
-    /// mTLS external signing: emits the client `CertificateVerify` with the
-    /// caller-supplied `signature`, then finishes the flight.
+    /// The signature that the flight waits for. If it is by the key of our leaf, the
+    /// certificate, the signature and the rest of the flight go out.
     ///
     /// Only valid while the flight is actually suspended
     /// ([`State::AwaitingCertVerifySignature`]); in any other state -
@@ -1360,16 +1379,22 @@ impl ClientConnection {
         {
             return Err(Error::InappropriateState);
         }
-        let pf = self
+        let flight = self
             .pending_flight
             .take()
             .ok_or(Error::InappropriateState)?;
         let identity = self.config.common.identity.as_deref();
         identity
             .ok_or(Error::InappropriateState)?
-            .check_own_signature(pf.scheme, &pf.content, signature)?;
-        self.emit_client_certificate_verify(pf.scheme, signature);
-        self.finish_client_flight(pf.suite, pf.cats, pf.sats)
+            .check_own_signature(flight.scheme, &flight.content, signature)?;
+        self.finish_signed_flight(flight, signature)
+    }
+
+    /// Test hook: what a suspended flight begins with, for a server that is to be forged
+    /// the rest.
+    #[cfg(test)]
+    pub(crate) fn unsent_certificate_for_test(&self) -> Option<&[u8]> {
+        self.pending_flight.as_ref().map(|pf| &pf.certificate[..])
     }
 
     /// If the client flight is suspended awaiting an external signature, returns
@@ -1393,63 +1418,6 @@ impl ClientConnection {
             .identity
             .as_deref()?
             .negotiate(ProtocolVersion::TLSv1_3, &self.cr_signature_algorithms)
-    }
-
-    /// mTLS: emit a `Certificate` carrying our configured chain, or an empty
-    /// chain when `present` is false (no client cert configured, or none
-    /// signable under a scheme the server offered).
-    fn send_client_certificate(&mut self, present: bool) {
-        let mut msg = alloc::vec![hs_type::CERTIFICATE];
-        with_len_u24(&mut msg, |b| {
-            b.push(0); // certificate_request_context: empty
-            with_len_u24(b, |list| {
-                if !present {
-                    // Empty CertificateEntry list: "no certificate".
-                } else if let Some(cc) = self.config.common.identity.as_deref() {
-                    for cert in cc.chain() {
-                        with_len_u24(list, |c| c.extend_from_slice(cert));
-                        with_len_u16(list, |_| {});
-                    }
-                }
-            });
-        });
-        self.core.emit_handshake(&msg);
-    }
-
-    /// mTLS: sign the running transcript with the configured client key and
-    /// emit a `CertificateVerify` under `scheme` (already checked against
-    /// the server's CertificateRequest by [`Self::client_cert_scheme`]).
-    fn send_client_certificate_verify(&mut self, scheme: SignatureScheme) -> Result<(), Error> {
-        let cc = self
-            .config
-            .common
-            .identity
-            .as_deref()
-            .ok_or(Error::InappropriateState)?;
-        let th = self.core.transcript.current_hash();
-        let content = certificate_verify_content(false, th.as_slice());
-        // No RNG is threaded through the client state machine: the shared
-        // signer derives the PSS salt deterministically.
-        let signature = crate::tls::crypto::sign::sign_client_certificate_verify(
-            &cc.key,
-            scheme,
-            &content,
-            self.signing_seed.take(),
-            ProtocolVersion::TLSv1_3,
-        )?;
-        self.emit_client_certificate_verify(scheme, &signature);
-        Ok(())
-    }
-
-    /// Builds and emits the client mTLS `CertificateVerify` from a negotiated
-    /// `scheme` and the produced `signature` bytes.
-    fn emit_client_certificate_verify(&mut self, scheme: SignatureScheme, signature: &[u8]) {
-        let mut msg = alloc::vec![hs_type::CERTIFICATE_VERIFY];
-        with_len_u24(&mut msg, |b| {
-            b.extend_from_slice(&scheme.0.to_be_bytes());
-            with_len_u16(b, |s| s.extend_from_slice(signature));
-        });
-        self.core.emit_handshake(&msg);
     }
 }
 
@@ -1480,6 +1448,21 @@ impl Engine13 for ClientConnection {
 
 fn is_hello_retry_request(random: &Random) -> bool {
     random == &crate::tls::codec::HRR_RANDOM
+}
+
+/// Our `Certificate`: `chain`, or the empty one that says there is none.
+fn certificate_message(chain: &[Vec<u8>]) -> Vec<u8> {
+    let mut msg = alloc::vec![hs_type::CERTIFICATE];
+    with_len_u24(&mut msg, |b| {
+        b.push(0); // certificate_request_context: empty
+        with_len_u24(b, |list| {
+            for cert in chain {
+                with_len_u24(list, |c| c.extend_from_slice(cert));
+                with_len_u16(list, |_| {});
+            }
+        });
+    });
+    msg
 }
 
 /// Builds a `Finished` handshake message from its `verify_data`.
@@ -2392,6 +2375,7 @@ mod tests {
             client.pending_flight = Some(PendingClientFlight {
                 scheme: SignatureScheme(0x0403),
                 content: alloc::vec![0x20; 64],
+                certificate: certificate_message(&[]),
                 suite: lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap(),
                 cats: Secret::new(&[0x11; 32]),
                 sats: Secret::new(&[0x22; 32]),

@@ -512,6 +512,75 @@ fn tls12_mtls_required_no_cert_rejected() {
     );
 }
 
+/// A key in this process can fail as well, and then the server gets the alert and no
+/// certificate, which TLS 1.2 would send in the clear.
+#[test]
+fn a_client_whose_own_key_fails_shows_no_certificate() {
+    use crate::bignum::BoxedUint;
+    use crate::tls::opts::EngineIdentity;
+    let good = crate::test_util::rsa_test_key_b();
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    );
+    let name = DistinguishedName::common_name("broken-client");
+    let leaf = Certificate::self_signed(&good, &name, &validity, 1, false).unwrap();
+    let public = BoxedRsaPrivateKey::from_pkcs1_der(&good.to_pkcs1_der())
+        .unwrap()
+        .public_key();
+    let broken = BoxedRsaPrivateKey::from_components(
+        public.modulus().clone(),
+        BoxedUint::from_u64(65537),
+        BoxedUint::from_u64(12345),
+    );
+    let own = alloc::sync::Arc::new(EngineIdentity::with_rsa(
+        alloc::vec![leaf.to_der().to_vec()],
+        broken,
+    ));
+    let mut asked = RootCertStore::new();
+    asked.add_der(leaf.to_der().to_vec()).unwrap();
+    let asked = crate::tls::ClientAuth::new(asked, true);
+    let mut crng = HmacDrbg::<Sha256>::new(b"broken-client", b"nonce", &[]);
+    let srng = || HmacDrbg::<Sha256>::new(b"broken-server", b"nonce", &[]);
+    let trusting = |der| {
+        let mut roots = RootCertStore::new();
+        roots.add_der(der).unwrap();
+        roots
+    };
+    let told = Error::AlertReceived(crate::tls::AlertDescription::InternalError);
+
+    let (config, der) = rsa_server();
+    let config = config.configure(|opts| opts.client_auth = Some(asked.clone()));
+    let ours = client_config(trusting(der))
+        .configure(|opts| opts.identity = Some(alloc::sync::Arc::clone(&own)));
+    let mut client = ClientConnection::new(ours, loopback(), &mut crng).unwrap();
+    let mut server = ServerConnection::new(config, srng());
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    client.read_tls(&server.write_tls());
+    let error = client.process_new_packets().unwrap_err();
+    assert_eq!(error, Error::OwnSignatureInvalid);
+    let output = client.write_tls();
+    assert_eq!(output.len(), 6 + 24, "change_cipher_spec and an alert");
+    server.read_tls(&output);
+    assert_eq!(server.process_new_packets().unwrap_err(), told);
+
+    let (config, der) = rsa_server12();
+    let config = config.configure(|opts| opts.client_auth = Some(asked));
+    let ours = client_config12(trusting(der)).configure(|opts| opts.identity = Some(own));
+    let mut client = ClientConnection12::new(ours, loopback(), &mut crng).unwrap();
+    let mut server = ServerConnection12::new(config, srng());
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    client.read_tls(&server.write_tls());
+    let error = client.process_new_packets().unwrap_err();
+    assert_eq!(error, Error::OwnSignatureInvalid);
+    let output = client.write_tls();
+    assert_eq!(output, [21, 3, 3, 0, 2, 2, 80]);
+    server.read_tls(&output);
+    assert_eq!(server.process_new_packets().unwrap_err(), told);
+}
+
 /// RFC 8446 §4.4.3: a client `CertificateVerify` MUST use a scheme the
 /// server offered in its `CertificateRequest`. The server used to run
 /// straight into signature verification for any scheme, so an unoffered
@@ -535,8 +604,8 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
         .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true)));
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
-    // An external client key: the client emits its Certificate and then
-    // suspends for the signature, leaving the server exactly at
+    // An external client key: the client suspends for the signature. The
+    // server is given its Certificate, which leaves it exactly at
     // `WaitClientCertVerify`.
     let cc = EngineIdentity::with_external(
         alloc::vec![client_cert_der],
@@ -561,9 +630,8 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
         client.pending_signature().is_some(),
         "client must be suspended for its CertificateVerify"
     );
-    let cert_flight = client.write_tls();
-    server.read_tls(&cert_flight);
-    server.process_new_packets().unwrap();
+    let certificate = client.unsent_certificate_for_test().unwrap();
+    server.handle_handshake_for_test(certificate).unwrap();
 
     // A CertificateVerify under an unoffered scheme, with a signature
     // that would never verify: the scheme gate must fire first.
@@ -635,8 +703,8 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         });
         let mut roots = RootCertStore::new();
         roots.add_der(server_cert_der).unwrap();
-        // An external client key: the client emits its Certificate and
-        // suspends for the signature, leaving the server at
+        // An external client key: the client suspends for the signature. The
+        // server is given its Certificate, which leaves it at
         // `WaitClientCertVerify`.
         let cc = EngineIdentity::with_external(alloc::vec![client_cert_der], alloc::vec![honest]);
         let mut crng = HmacDrbg::<Sha256>::new(b"pss-family-c", b"nonce", &[]);
@@ -655,9 +723,8 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         client.read_tls(&server.write_tls());
         client.process_new_packets().unwrap();
         assert!(client.pending_signature().is_some());
-        let cert_flight = client.write_tls();
-        server.read_tls(&cert_flight);
-        server.process_new_packets().unwrap();
+        let certificate = client.unsent_certificate_for_test().unwrap();
+        server.handle_handshake_for_test(certificate).unwrap();
 
         // The wrong family for the leaf: refused as a mismatch, not as a
         // bad signature (the garbage signature is never examined).
