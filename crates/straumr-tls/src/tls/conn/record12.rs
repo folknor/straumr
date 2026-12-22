@@ -456,7 +456,11 @@ pub(super) trait Engine12 {
 
 /// Queues the fatal alert for `error` and closes the engine.
 pub(super) fn fail<E: Engine12>(engine: &mut E, error: &Error) {
-    drop(engine.records().emit_alert(Alert::fatal(error.alert())));
+    drop(
+        engine
+            .records()
+            .emit_alert(Alert::fatal(error.alert_tls12())),
+    );
     engine.close(CloseReason::Failed);
 }
 

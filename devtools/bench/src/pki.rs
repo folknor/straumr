@@ -13,7 +13,7 @@
 //!   --case absent|revoked --count N`. One `CertificatePolicy` holding the CRL,
 //!   reused for N `verify_server_chain` calls of the leaf and its intermediate at
 //!   the manifest's verification instant. `absent` must verify;
-//!   `revoked` must fail with `Error::CertificateRevoked` and nothing else.
+//!   `revoked` must fail with `CertificateReason::Revoked` and nothing else.
 //! * `chain-verify`: `--roots --chain --crls --manifest PATH --count N`.
 //!   N `verify_server_chain` calls of a chain fixture (concatenated DER
 //!   files), each expected to verify.
@@ -30,7 +30,9 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::Path;
 use straumr_tls::rsa::BoxedRsaPrivateKey;
-use straumr_tls::tls::{CertificatePolicy, CrlStore, Error, ReferenceName, RootCertStore};
+use straumr_tls::tls::{
+    CertificatePolicy, CertificateReason, CrlStore, Error, ReferenceName, RootCertStore,
+};
 use straumr_tls::x509::{Certificate, CertificateRevocationList, Time};
 
 /// This family's subcommands.
@@ -89,7 +91,11 @@ impl Case {
     fn accepts(self, result: &Result<(), Error>) -> bool {
         match self {
             Self::Absent => result.is_ok(),
-            Self::Revoked => matches!(result, Err(Error::CertificateRevoked)),
+            Self::Revoked => result
+                .as_ref()
+                .err()
+                .and_then(Error::certificate)
+                .is_some_and(|refusal| *refusal.reason() == CertificateReason::Revoked),
         }
     }
 }

@@ -87,6 +87,11 @@ impl<'a> SubjectAltNames<'a> {
 }
 
 impl<'a> CertFields<'a> {
+    /// The caller applies its active key policy after structural decoding.
+    pub(crate) fn subject_key(&self) -> Result<AnyPublicKey, Error> {
+        AnyPublicKey::from_spki_der_with_rsa_policy(self.spki, &crate::rsa::RsaPolicy::LEGACY)
+    }
+
     pub(crate) fn into_certificate(self) -> Certificate {
         Certificate {
             der: self.der.to_vec(),
@@ -134,6 +139,13 @@ impl Certificate {
     }
 
     pub(crate) fn decode_checked(der: &[u8]) -> Result<ParsedCert<'_>, Error> {
+        let fields = Self::decode_fields(der)?;
+        let key = fields.subject_key()?;
+        Ok(ParsedCert { key, fields })
+    }
+
+    /// Everything but the subject's key, which can fail for other reasons.
+    pub(crate) fn decode_fields(der: &[u8]) -> Result<CertFields<'_>, Error> {
         let Parts {
             tbs,
             sig_algid,
@@ -192,9 +204,6 @@ impl Certificate {
         if subject == [0x30, 0] && !fields.critical.iter().any(|o| o == oid::SUBJECT_ALT_NAME) {
             return Err(Error::Malformed);
         }
-        // The caller applies its active key policy after structural decoding.
-        let key =
-            AnyPublicKey::from_spki_der_with_rsa_policy(spki, &crate::rsa::RsaPolicy::LEGACY)?;
-        Ok(ParsedCert { key, fields })
+        Ok(fields)
     }
 }

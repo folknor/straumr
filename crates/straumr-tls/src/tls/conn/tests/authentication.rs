@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::refusal::expect::*;
 
 /// RFC 8446 §4.2.3: a server whose leaf carries an `id-RSASSA-PSS` SPKI
 /// signs its `CertificateVerify` under `rsa_pss_pss_*` - the digest the
@@ -70,8 +71,8 @@ fn rejects_wrong_hostname() {
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
-        drive_until_client_error(&mut client, &mut server),
-        crate::tls::Error::CertificateNameMismatch
+        why_err(drive_until_client_error(&mut client, &mut server)),
+        Fault::at(Reason::NameMismatch, 0)
     );
 }
 
@@ -92,8 +93,8 @@ fn rejects_expired_certificate() {
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
-        drive_until_client_error(&mut client, &mut server),
-        crate::tls::Error::CertificateExpired
+        why_err(drive_until_client_error(&mut client, &mut server)),
+        Fault::at(Reason::Expired, 0)
     );
 }
 
@@ -131,7 +132,7 @@ fn stapled_crl_no_revocation() {
 }
 
 /// Server staples a CRL that DOES revoke the leaf → client rejects
-/// the handshake with `BadCertificate`.
+/// the handshake.
 #[test]
 fn stapled_crl_revokes_leaf() {
     use crate::x509::{CrlBuilder, DistinguishedName};
@@ -157,8 +158,8 @@ fn stapled_crl_revokes_leaf() {
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
-        drive_until_client_error(&mut client, &mut server),
-        crate::tls::Error::CertificateRevoked
+        why_err(drive_until_client_error(&mut client, &mut server)),
+        Fault::at(Reason::Revoked, 0)
     );
 }
 
@@ -324,13 +325,13 @@ fn stapled_ocsp_revoked() {
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
-        drive_until_client_error(&mut client, &mut server),
-        crate::tls::Error::CertificateRevoked
+        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(stapled(Reason::Revoked, 0, 0))
     );
 }
 
 /// Server staples an OCSP response whose `nextUpdate` is in the past →
-/// client rejects with `OcspResponseInvalid`.
+/// client rejects with `CertificateReason::OcspResponse`.
 #[test]
 fn stapled_ocsp_expired_rejected() {
     use crate::x509::OcspResponseBuilder;
@@ -364,8 +365,12 @@ fn stapled_ocsp_expired_rejected() {
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
-        drive_until_client_error(&mut client, &mut server),
-        crate::tls::Error::OcspResponseInvalid
+        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(stapled(
+            Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::Stale)),
+            0,
+            0
+        ))
     );
 }
 
@@ -480,8 +485,8 @@ fn tls12_stapled_ocsp_revoked() {
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     assert_eq!(
-        drive_until_client_error(&mut client, &mut server),
-        crate::tls::Error::CertificateRevoked
+        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(stapled(Reason::Revoked, 0, 0))
     );
 }
 
@@ -528,7 +533,7 @@ impl crate::tls::CertificateVerifier for SeenTimes {
     fn verify(
         &self,
         peer: &crate::tls::PeerCertificates<'_>,
-    ) -> Result<(), crate::tls::AlertDescription> {
+    ) -> Result<(), crate::tls::VerifierError> {
         self.0.lock().unwrap().push(peer.verification_time.cloned());
         Ok(())
     }
@@ -628,8 +633,8 @@ fn tls12_chain_that_expires_before_the_judgement_is_refused() {
         clock.script(&[Some(Time::utc(2035, 1, 1, 0, 0, 0).to_unix())]);
         client.read_tls(&records[2..].concat());
         assert_eq!(
-            client.process_new_packets(),
-            Err(Error::CertificateExpired),
+            why(client.process_new_packets()),
+            Fault::at(Reason::Expired, 0),
             "{staple:?}"
         );
         assert!(verifier.0.lock().unwrap().is_empty(), "{staple:?}");

@@ -265,12 +265,12 @@ impl From<crate::rsa::Error> for Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::Der(e) => write!(f, "X.509 DER error: {e}"),
-            Error::Entropy(e) => e.fmt(f),
-            Error::Ec(e) => e.fmt(f),
-            Error::Rsa(e) => write!(f, "X.509 RSA error: {e}"),
+            Error::Der(_) => f.write_str("the X.509 structure is not valid DER"),
+            Error::Entropy(_) => f.write_str("no entropy for the X.509 operation"),
+            Error::Ec(_) => f.write_str("an elliptic curve key or signature cannot be used"),
+            Error::Rsa(_) => f.write_str("an RSA key or signature cannot be used"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
-            Error::Malformed => f.write_str("malformed X.509 certificate"),
+            Error::Malformed => f.write_str("malformed X.509 structure"),
             Error::Verification => f.write_str("X.509 signature verification failed"),
             Error::Expired => f.write_str("X.509 certificate outside its validity period"),
             Error::NameMismatch => f.write_str("X.509 certificate host name mismatch"),
@@ -281,7 +281,17 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Der(cause) => Some(cause),
+            Self::Rsa(cause) => Some(cause),
+            Self::Ec(cause) => Some(cause),
+            Self::Entropy(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
 
 /// Reads a `BOOLEAN DEFAULT FALSE` field at the reader's current position
 /// - an `Extension`'s `critical`, `BasicConstraints`' `cA` and the like.

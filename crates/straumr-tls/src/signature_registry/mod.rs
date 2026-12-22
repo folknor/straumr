@@ -206,6 +206,8 @@ pub fn find_by_tls_scheme(scheme: SignatureScheme) -> Option<&'static dyn Signat
 pub(crate) enum SignatureRefusal {
     UnsupportedAlgorithm,
     DisallowedAlgorithm,
+    /// The algorithm would do, and the key that signed is not admitted.
+    DisallowedKey,
 }
 
 impl SignaturePolicy {
@@ -219,6 +221,13 @@ impl SignaturePolicy {
         let algo = key
             .signature_algorithm(algorithm)
             .ok_or(SignatureRefusal::UnsupportedAlgorithm)?;
+        if !self.permits(Use::Chain, algo, None) {
+            return Err(SignatureRefusal::DisallowedAlgorithm);
+        }
+        if self.admit_key(key).is_err() {
+            return Err(SignatureRefusal::DisallowedKey);
+        }
+        // What is left is an algorithm that this kind of key may not use.
         if !self.permits(Use::Chain, algo, Some(key)) {
             return Err(SignatureRefusal::DisallowedAlgorithm);
         }

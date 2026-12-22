@@ -1,7 +1,6 @@
 //! TLS PKI: trust anchors and certificate-chain verification.
 
 use crate::x509::limits::VERIFY_LIMITS;
-use error::{Limit, PathError};
 
 /// A nonempty TLS certificate list in presentation order, leaf first.
 /// Entries are the original DER bytes. With raw public keys the sole entry
@@ -46,7 +45,8 @@ mod verify;
 
 #[allow(unused_imports)]
 pub use crls::CrlStore;
-pub use error::StoreError;
+pub(crate) use error::Fault;
+pub use error::{CertificateReason, NameForm, OcspRefusal, PathLimit, StoreError};
 pub use identity::is_public_suffix;
 #[cfg(test)]
 pub(crate) use identity::verify_hostname;
@@ -56,24 +56,26 @@ pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 pub use store::RootCertStore;
 pub use verify::CertificatePolicy;
 #[allow(unused_imports)]
-pub(crate) use verify::{is_self_signed, platform_leaf, verification_time};
+pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};
 
 /// Bounds on the unordered peer pool, shared by both verifiers.
-pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), PathError> {
+pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
+    let limit = |limit| Err(CertificateReason::Limit(limit).into());
     if chain.is_empty() {
-        return Err(PathError::Malformed);
+        return Err(CertificateReason::Missing.into());
     }
     if chain.len() > MAX_CERTIFICATE_ENTRIES {
-        return Err(PathError::Limit(Limit::CertificateCount));
+        return limit(PathLimit::CertificateCount);
     }
-    if chain
+    if let Some(index) = chain
         .iter()
-        .any(|cert| cert.len() > VERIFY_LIMITS.certificate_bytes)
+        .position(|cert| cert.len() > VERIFY_LIMITS.certificate_bytes)
     {
-        return Err(PathError::Limit(Limit::CertificateBytes));
+        let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
+        return Err(Fault::at(reason, index));
     }
     if chain.iter().map(alloc::vec::Vec::len).sum::<usize>() > VERIFY_LIMITS.chain_bytes {
-        return Err(PathError::Limit(Limit::ChainBytes));
+        return limit(PathLimit::ChainBytes);
     }
     Ok(())
 }
@@ -94,13 +96,16 @@ mod tests {
 
     #[test]
     fn peer_pool_bounds_are_inclusive() {
-        assert_eq!(check_chain_size(&[]), Err(PathError::Malformed));
+        assert_eq!(
+            check_chain_size(&[]),
+            Err(CertificateReason::Missing.into())
+        );
         let mut pool = vec![vec![0]; 64];
         check_chain_size(&pool).unwrap();
         pool.push(vec![0]);
         assert_eq!(
             check_chain_size(&pool),
-            Err(PathError::Limit(Limit::CertificateCount))
+            Err(CertificateReason::Limit(PathLimit::CertificateCount).into())
         );
 
         let mut pool = vec![vec![0; 128 * 1024]; 4];
@@ -108,13 +113,16 @@ mod tests {
         pool[0].push(0);
         assert_eq!(
             check_chain_size(&pool[..1]),
-            Err(PathError::Limit(Limit::CertificateBytes))
+            Err(Fault::at(
+                CertificateReason::Limit(PathLimit::CertificateBytes),
+                0
+            ))
         );
         pool[0].pop();
         pool.push(vec![0]);
         assert_eq!(
             check_chain_size(&pool),
-            Err(PathError::Limit(Limit::ChainBytes))
+            Err(CertificateReason::Limit(PathLimit::ChainBytes).into())
         );
     }
 }

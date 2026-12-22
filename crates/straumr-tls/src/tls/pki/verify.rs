@@ -24,7 +24,7 @@
 //! Hostname verification separately matches the end-entity certificate against
 //! the expected DNS or IP subject alternative name.
 
-use super::error::PathError;
+use super::error::{CertificateReason, Fault, SignatureFault};
 use super::store::RootCertStore;
 use super::{
     CrlStore,
@@ -33,8 +33,8 @@ use super::{
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::config::NameCheck;
 use crate::tls::conn::peer::{Trust, verify_client};
-use crate::tls::{Error, ReferenceName};
-use crate::x509::cert::CertFields;
+use crate::tls::{CertificateError, Error, ReferenceName};
+use crate::x509::cert::{CertFields, ParsedCert};
 use crate::x509::{AnyPublicKey, CaStatus, Certificate, KeyUsageBit, Time, cert::CaRole};
 use alloc::vec::Vec;
 
@@ -50,14 +50,15 @@ pub(crate) struct VerifiedChain<'a> {
 impl VerifiedChain<'_> {
     /// Authenticate the service against the SANs of the selected leaf.
     pub(crate) fn verify_hostname(&self, name: &ReferenceName) -> Result<(), Error> {
-        self.leaf.san.verify_hostname(name)
+        self.leaf.san.verify_hostname(name).map_err(Error::from)
     }
 }
 
 /// The one rule for the time a live verification checks validity at, in
 /// every engine: the pinned `verification_time` if there is one, else the
-/// configured clock. Neither is [`Error::NoVerificationTime`]: checking with no time would skip every
-/// notBefore, notAfter and OCSP freshness check, so it fails closed.
+/// configured clock. Neither is [`Error::NoVerificationTime`]: checking with no
+/// time would skip every notBefore, notAfter and OCSP freshness check, so it
+/// fails closed.
 pub(crate) fn verification_time(
     pinned: Option<&Time>,
     clock: &dyn crate::tls::Clock,
@@ -73,18 +74,19 @@ pub(crate) fn verification_time(
 /// Resolves the certificate's `signatureAlgorithm` OID to the registry entry
 /// the issuer key dispatches to ([`AnyPublicKey::signature_algorithm`] - the
 /// entry a PSS-restricted key routes to depends on its restriction, not the
-/// OID alone). Policy refusal and a failed signature have distinct verdicts.
+/// OID alone). Policy refusal and a failed signature have distinct verdicts,
+/// and so do an algorithm and an issuer key that the policy refuses.
 pub(super) fn verify_cert_against_issuer(
     cert: &CertFields<'_>,
     issuer_key: &AnyPublicKey,
     policy: &SignaturePolicy,
-) -> Result<(), PathError> {
+) -> Result<(), SignatureFault> {
     policy
         .check_chain_signature(issuer_key, &cert.algorithm)
-        .map_err(PathError::Signature)?;
+        .map_err(SignatureFault::Refused)?;
     issuer_key
         .verify(&cert.algorithm, cert.tbs, cert.signature)
-        .map_err(|_| PathError::InvalidSignature)
+        .map_err(|_| SignatureFault::Invalid)
 }
 
 /// Whether `cert` names itself as its issuer and its own key signed it.
@@ -106,24 +108,28 @@ pub(super) enum LeafKind {
 pub(super) fn check_leaf_profile(
     cert: &CertFields<'_>,
     purpose: ChainPurpose,
-) -> Result<LeafKind, PathError> {
+) -> Result<LeafKind, CertificateReason> {
     let ca = cert.constraints.status;
     let usage = cert.usage;
     if cert.constraints.names.is_some()
         || !cert.policies.mappings.is_empty()
         || cert.policies.limits.any.is_some()
     {
-        return Err(PathError::CaExtensionOnLeaf);
+        return Err(CertificateReason::CaExtensionOnLeaf);
     }
     let role = CaRole::Leaf;
     if !ca.permits(usage, role) {
-        return Err(PathError::KeyUsage(KeyUsageBit::KeyCertSign));
+        return Err(CertificateReason::ForbiddenKeyUsage(
+            KeyUsageBit::KeyCertSign,
+        ));
     }
     if !role.permits_usage(usage) {
-        return Err(PathError::KeyUsage(KeyUsageBit::DigitalSignature));
+        return Err(CertificateReason::MissingKeyUsage(
+            KeyUsageBit::DigitalSignature,
+        ));
     }
     if !role.permits_eku(&cert.constraints.eku, &purpose.required_eku()) {
-        return Err(PathError::Purpose);
+        return Err(CertificateReason::Purpose);
     }
     Ok(match ca {
         CaStatus::Ca { .. } => LeafKind::ExactAnchor,
@@ -137,21 +143,28 @@ pub(crate) fn platform_leaf(
     der: &[u8],
     name: &ReferenceName,
     check: NameCheck,
-) -> Result<(), Error> {
-    let cert = Certificate::decode_checked(der)
-        .map_err(|_| Error::BadCertificate)?
-        .fields;
+) -> Result<(), CertificateError> {
+    let at_leaf = |reason| CertificateError::from(Fault::at(reason, 0));
+    let cert = decode_peer(der).map_err(at_leaf)?.fields;
     CaRole::Leaf
         .check_critical_extensions(&cert)
-        .map_err(|_| Error::BadCertificate)?;
+        .map_err(|oid| at_leaf(CertificateReason::UnsupportedCritical(oid)))?;
     // The platform preflight has no proof of an exact local anchor.
-    if check_leaf_profile(&cert, ChainPurpose::Server)? == LeafKind::ExactAnchor {
-        return Err(Error::BadCertificate);
+    if check_leaf_profile(&cert, ChainPurpose::Server).map_err(at_leaf)? == LeafKind::ExactAnchor {
+        return Err(at_leaf(CertificateReason::ExactAnchorRequired));
     }
     match check {
-        NameCheck::Required => cert.san.verify_hostname(name),
+        NameCheck::Required => Ok(cert.san.verify_hostname(name)?),
         NameCheck::Exempt => Ok(()),
     }
+}
+
+/// Decodes a certificate the peer sent, and says whether its fields or its key
+/// are at fault: only the fields have to do with a signature algorithm.
+pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReason> {
+    let fields = Certificate::decode_fields(der).map_err(CertificateReason::of_fields)?;
+    let key = fields.subject_key().map_err(CertificateReason::of_key)?;
+    Ok(ParsedCert { key, fields })
 }
 
 /// What makes a certificate chain trusted: roots, CRLs and the signature
@@ -169,17 +182,14 @@ pub(crate) fn platform_leaf(
 ///
 /// ```
 /// use straumr_tls::tls::{
-///     AlertDescription, CertificatePolicy, CertificateVerifier, PeerCertificates,
+///     CertificatePolicy, CertificateVerifier, PeerCertificates, VerifierError,
 /// };
 ///
 /// struct OwnRoots(CertificatePolicy);
 ///
 /// impl CertificateVerifier for OwnRoots {
-///     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-///         peer.verify_server_with(&self.0).map_err(|e| {
-///             e.certificate_rejection()
-///                 .unwrap_or(AlertDescription::InternalError)
-///         })
+///     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+///         Ok(peer.verify_server_with(&self.0)?)
 ///     }
 /// }
 /// ```
@@ -266,6 +276,7 @@ mod tests {
     use crate::test_util::{from_hex_vec, rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::test_support::*;
     use crate::tls::pki::verify_hostname;
+    use crate::tls::refusal::expect::*;
     use crate::x509::{Certificate, DistinguishedName, Time};
     use crate::x509::{Validity, oid};
     #[test]
@@ -491,30 +502,30 @@ mod tests {
         // Empty store -> no anchor.
         let empty = RootCertStore::new();
         let policy = policy();
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &empty,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &policy,
                 ChainPurpose::Server
             )
-            .verify(&[root.to_der().to_vec()]),
-            Err(Error::SelfSignedCertificate)
-        ));
+            .verify(&[root.to_der().to_vec()])),
+            Fault::at(Reason::SelfSigned, 0)
+        );
 
         // Empty chain.
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &empty,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &policy,
                 ChainPurpose::Server
             )
-            .verify(&[]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[])),
+            Fault::from(Reason::Missing)
+        );
     }
 
     #[test]
@@ -539,17 +550,17 @@ mod tests {
 
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[bogus.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[bogus.to_der().to_vec()])),
+            Fault::at(Reason::InvalidSignature, 0)
+        );
     }
 
     /// An "intermediate" that lacks `basicConstraints.cA = true` cannot sign
@@ -588,17 +599,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let chain = alloc::vec![leaf.to_der().to_vec(), bad_int.to_der().to_vec()];
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::RejectedIssuerCandidate(Reason::NotCa.into()), 1)
+        );
     }
 
     /// A trust anchor reached BELOW the top of the presented chain must
@@ -667,7 +678,7 @@ mod tests {
             cross_root.to_der().to_vec(),
         ];
         // Anchors at `transit` (issued by the trusted root); cross_root is
-        // discarded. Before the fix this returned BadCertificate because only
+        // discarded. Before the fix this was refused because only
         // cross_root's issuer ("AAA Certificate Services") was tried.
         Verifier::new(
             &store,
@@ -742,7 +753,10 @@ mod tests {
         // Without the anchor the unusable copy is what there is to report.
         for (store, expected) in [
             (store, Ok(())),
-            (RootCertStore::new(), Err(Error::BadCertificate)),
+            (
+                RootCertStore::new(),
+                Err(Fault::at(Reason::RejectedIssuerCandidate(Reason::Expired.into()), 2).into()),
+            ),
         ] {
             let verdict = Verifier::new(
                 &store,
@@ -832,17 +846,17 @@ mod tests {
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let policy = policy();
         // Expired at `now`.
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy,
                 ChainPurpose::Server
             )
-            .verify(&[cert.to_der().to_vec()]),
-            Err(Error::CertificateExpired)
-        ));
+            .verify(&[cert.to_der().to_vec()])),
+            Fault::at(Reason::Expired, 0)
+        );
         // Accepted when no clock is supplied (expiry skipped).
         Verifier::new(
             &store,
@@ -925,17 +939,17 @@ mod tests {
         store.add_der(legacy.to_der().to_vec()).unwrap();
 
         // Default policy refuses.
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[legacy.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[legacy.to_der().to_vec()])),
+            Fault::at(Reason::DisallowedAlgorithm, 0)
+        );
         // Opt-in permits.
         let with_sha1 =
             SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
@@ -992,21 +1006,21 @@ mod tests {
 
         let with_sha1 =
             SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &with_sha1,
                 ChainPurpose::Server
             )
-            .verify(&[mismatched.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[mismatched.to_der().to_vec()])),
+            Fault::at(Reason::Malformed(Some(crate::x509::Error::Malformed)), 0)
+        );
     }
 
     /// A chain whose signature algorithm is in the registry but not on the
-    /// whitelist is rejected (with `BadCertificate`), even when the signature
+    /// whitelist is rejected (with `DisallowedAlgorithm`), even when the signature
     /// itself would verify.
     #[test]
     fn rejects_unpermitted_algorithm() {
@@ -1027,17 +1041,17 @@ mod tests {
         // ed25519 must reject it; the default policy must accept it.
         let ed_only =
             SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::Ed25519);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &ed_only,
                 ChainPurpose::Server
             )
-            .verify(&[cert.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[cert.to_der().to_vec()])),
+            Fault::at(Reason::DisallowedAlgorithm, 0)
+        );
         Verifier::new(
             &store,
             &CrlStore::new(),
@@ -1152,11 +1166,11 @@ mod tests {
         // pathlen:0 on the root → no intermediate may sit below it.
         let (root, int, deep, direct) = build(&[basic_constraints(true, Some(0)), ku.clone()]);
         assert_eq!(
-            check(
+            why(check(
                 &root,
                 alloc::vec![deep.to_der().to_vec(), int.to_der().to_vec()]
-            ),
-            Err(Error::BadCertificate)
+            )),
+            Fault::at(Reason::PathLen, 1)
         );
         assert_eq!(check(&root, alloc::vec![direct.to_der().to_vec()]), Ok(()));
 
@@ -1177,11 +1191,11 @@ mod tests {
             extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]),
         ]);
         assert_eq!(
-            check(
+            why(check(
                 &root,
                 alloc::vec![deep.to_der().to_vec(), int.to_der().to_vec()]
-            ),
-            Err(Error::BadCertificate),
+            )),
+            Fault::from(Reason::Purpose),
             "clientAuth-only root must not anchor a serverAuth chain"
         );
         let (root, int, deep, _direct) = build(&[
@@ -1300,34 +1314,34 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            check(&pinned, alloc::vec![renewed.to_der().to_vec()]),
-            Err(Error::BadCertificate)
+            why(check(&pinned, alloc::vec![renewed.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired)
         );
         assert_eq!(
-            check(&pinned, alloc::vec![victim.to_der().to_vec()]),
-            Err(Error::BadCertificate),
+            why(check(&pinned, alloc::vec![victim.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired),
             "a CA:FALSE anchor must not vouch for another name"
         );
         // Supplying the anchor's own certificate below the leaf changes
         // nothing: the path closes at the leaf.
         assert_eq!(
-            check(
+            why(check(
                 &pinned,
                 alloc::vec![victim.to_der().to_vec(), pinned.to_der().to_vec()]
-            ),
-            Err(Error::BadCertificate)
+            )),
+            Fault::at(Reason::RejectedIssuerCandidate(Reason::NotCa.into()), 1)
         );
         assert_eq!(
-            check(&pinned, alloc::vec![rekeyed.to_der().to_vec()]),
-            Err(Error::BadCertificate),
+            why(check(&pinned, alloc::vec![rekeyed.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired),
             "a CA:FALSE anchor must not vouch for another key under its own name"
         );
         assert_eq!(
-            check(
+            why(check(
                 &pinned,
                 alloc::vec![deep.to_der().to_vec(), sub_ca.to_der().to_vec()]
-            ),
-            Err(Error::BadCertificate),
+            )),
+            Fault::from(Reason::ExactAnchorRequired),
             "a CA:FALSE anchor must not issue an intermediate"
         );
         // The pinned key re-minting itself (same subject, same key) with a
@@ -1342,8 +1356,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            check(&pinned, alloc::vec![san_swap.to_der().to_vec()]),
-            Err(Error::BadCertificate),
+            why(check(&pinned, alloc::vec![san_swap.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired),
             "a re-minted pin must not carry a SAN the anchor lacks"
         );
         // Adding a SAN on top of the pinned one is equally refused.
@@ -1364,8 +1378,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            check(&pinned, alloc::vec![san_extra.to_der().to_vec()]),
-            Err(Error::BadCertificate)
+            why(check(&pinned, alloc::vec![san_extra.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired)
         );
         // Widening the EKU beyond the anchor's is refused.
         let eku_wide = Certificate::self_signed_with_extensions(
@@ -1382,8 +1396,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            check(&pinned, alloc::vec![eku_wide.to_der().to_vec()]),
-            Err(Error::BadCertificate),
+            why(check(&pinned, alloc::vec![eku_wide.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired),
             "a re-minted pin must not widen the anchor's EKU"
         );
         // Renewing the same identity still requires installing the new pin.
@@ -1399,8 +1413,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            check(&pinned, alloc::vec![renewed_later.to_der().to_vec()]),
-            Err(Error::BadCertificate)
+            why(check(&pinned, alloc::vec![renewed_later.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired)
         );
         // A SAN-less anchor also rejects re-issues.
         let pinned_nosan = Certificate::self_signed_with_extensions(
@@ -1426,12 +1440,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            check(&pinned_nosan, alloc::vec![renewed_nosan.to_der().to_vec()]),
-            Err(Error::BadCertificate)
+            why(check(
+                &pinned_nosan,
+                alloc::vec![renewed_nosan.to_der().to_vec()]
+            )),
+            Fault::from(Reason::ExactAnchorRequired)
         );
         assert_eq!(
-            check(&pinned_nosan, alloc::vec![renewed.to_der().to_vec()]),
-            Err(Error::BadCertificate),
+            why(check(&pinned_nosan, alloc::vec![renewed.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired),
             "a SAN-less pin must not be re-minted with a SAN"
         );
         // The reverse: a SAN-bearing pin whose commonName is a *different*
@@ -1465,8 +1482,11 @@ mod tests {
         // This is what makes the re-mint dangerous if it were accepted.
         assert!(verify_hostname(&san_dropped, "other.example").is_err());
         assert_eq!(
-            check(&pinned_cn_other, alloc::vec![san_dropped.to_der().to_vec()]),
-            Err(Error::BadCertificate),
+            why(check(
+                &pinned_cn_other,
+                alloc::vec![san_dropped.to_der().to_vec()]
+            )),
+            Fault::from(Reason::ExactAnchorRequired),
             "a SAN-bearing pin must not be re-minted without its SAN"
         );
         // Only the exact pin validates, even for a SAN-preserving renewal.
@@ -1486,11 +1506,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            check(
+            why(check(
                 &pinned_cn_other,
                 alloc::vec![renewed_cn_other.to_der().to_vec()]
-            ),
-            Err(Error::BadCertificate)
+            )),
+            Fault::from(Reason::ExactAnchorRequired)
         );
 
         // Case 2: CA:TRUE but keyUsage without keyCertSign - may not issue.
@@ -1513,8 +1533,11 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            check(&ca_no_certsign, alloc::vec![victim.to_der().to_vec()]),
-            Err(Error::BadCertificate),
+            why(check(
+                &ca_no_certsign,
+                alloc::vec![victim.to_der().to_vec()]
+            )),
+            Fault::from(Reason::ExactAnchorRequired),
             "keyUsage without keyCertSign must not issue"
         );
 
@@ -1531,8 +1554,8 @@ mod tests {
         .unwrap();
         assert_eq!(check(&bare, alloc::vec![bare.to_der().to_vec()]), Ok(()));
         assert_eq!(
-            check(&bare, alloc::vec![victim.to_der().to_vec()]),
-            Err(Error::BadCertificate),
+            why(check(&bare, alloc::vec![victim.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired),
             "a bare v3 anchor must not issue"
         );
         // Strip the `[0] version` field (v3) to get the same body as v1.
@@ -1643,8 +1666,8 @@ mod tests {
         .unwrap();
         assert_eq!(check(&san_only, &san_only), Ok(()));
         assert_eq!(
-            check(&san_only, &victim),
-            Err(Error::BadCertificate),
+            why(check(&san_only, &victim)),
+            Fault::from(Reason::ExactAnchorRequired),
             "a v3 anchor without basicConstraints or keyCertSign must not issue"
         );
 
@@ -1659,7 +1682,10 @@ mod tests {
             )],
         )
         .unwrap();
-        assert_eq!(check(&ku_ca, &victim), Err(Error::BadCertificate));
+        assert_eq!(
+            why(check(&ku_ca, &victim)),
+            Fault::from(Reason::ExactAnchorRequired)
+        );
         let ca = Certificate::self_signed_with_extensions(
             &pinned_signer,
             &pinned_name,
@@ -1792,26 +1818,32 @@ mod tests {
             f(&mut s);
             s
         };
-        for (what, s) in [
+        let candidate = Reason::RejectedIssuerCandidate(Reason::Distrusted.into());
+        for (what, s, expected) in [
             (
                 "intermediate key",
                 with(&|s| s.distrust_spki_sha256(sha256(int.spki_der().unwrap()))),
+                Fault::at(candidate.clone(), 1),
             ),
             (
                 "intermediate cert",
                 with(&|s| s.distrust_cert_sha256(sha256(&chain[1]))),
+                Fault::at(candidate, 1),
             ),
             (
                 "leaf key",
                 with(&|s| s.distrust_spki_sha256(sha256(leaf.spki_der().unwrap()))),
+                Fault::at(Reason::Distrusted, 0),
             ),
             (
                 "root key",
                 with(&|s| s.distrust_spki_sha256(root_spki_hash)),
+                Fault::from(Reason::Distrusted),
             ),
         ] {
-            assert!(
-                matches!(verify_chain_now(&s, &chain), Err(Error::BadCertificate)),
+            assert_eq!(
+                why(verify_chain_now(&s, &chain)),
+                expected,
                 "{what} not refused"
             );
         }
@@ -1911,14 +1943,14 @@ mod tests {
         let mut s = store.clone();
         s.distrust_cert_sha256(sha256(&root_der));
         assert!(s.is_distrusted(&root_der));
-        assert!(matches!(
-            verify_chain_now(&s, &chain),
-            Err(Error::BadCertificate)
-        ));
-        assert!(matches!(
-            verify_chain_now(&s, &with_root),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(verify_chain_now(&s, &chain)),
+            Fault::from(Reason::Distrusted)
+        );
+        assert_eq!(
+            why(verify_chain_now(&s, &with_root)),
+            Fault::from(Reason::Distrusted)
+        );
         // A certificate issued directly by the distrusted root has no
         // issuer to resolve either.
         assert!(verify_chain_now(&s, &chain[1..]).is_err());
@@ -1928,10 +1960,10 @@ mod tests {
         let mut s = RootCertStore::new();
         s.distrust_cert_sha256(sha256(&root_der));
         s.add_der(root_der.clone()).unwrap();
-        assert!(matches!(
-            verify_chain_now(&s, &chain),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(verify_chain_now(&s, &chain)),
+            Fault::from(Reason::Distrusted)
+        );
 
         // A fingerprint names one certificate, not its key: a re-issued
         // root for the same key that is also in the store still anchors
@@ -1973,10 +2005,10 @@ mod tests {
         // serverAuth (here only clientAuth) must NOT be usable to issue a
         // serverAuth leaf - EKU is now chained to intermediates.
         let (store, chain) = build_chain_with_int_eku(&[oid::ID_KP_CLIENT_AUTH]);
-        assert!(matches!(
-            verify_chain_now(&store, &chain),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(verify_chain_now(&store, &chain)),
+            Fault::at(Reason::Purpose, 1)
+        );
     }
 
     /// A CA certified as plain `rsaEncryption` issues an intermediate and a
@@ -2057,17 +2089,17 @@ mod tests {
             .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
             .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256)
             .permit(crate::signature_registry::AlgorithmId::PssPssSha256);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &sha256_only,
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::DisallowedAlgorithm, 1)
+        );
         let with_both = sha256_only
             .permit(crate::signature_registry::AlgorithmId::PssPssSha384)
             .permit(crate::signature_registry::AlgorithmId::PssPssSha512);
@@ -2162,17 +2194,17 @@ mod tests {
             .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
             .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256)
             .permit(crate::signature_registry::AlgorithmId::PssRsaeSha256);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &no_pss,
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::DisallowedAlgorithm, 1)
+        );
 
         // PKCS#1 v1.5 under the PSS-restricted CA key: the leaf is signed
         // with `sha256WithRSAEncryption` by the same private key, and the
@@ -2188,17 +2220,17 @@ mod tests {
             &["pss.example"],
         )
         .unwrap();
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf_v15.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf_v15.to_der().to_vec()])),
+            Fault::at(Reason::UnsupportedAlgorithm, 0)
+        );
         // ... whereas the same certificate under the CA's `rsaEncryption`
         // form would verify - the refusal is the restriction, not the math.
         leaf_v15
@@ -2235,17 +2267,17 @@ mod tests {
         .unwrap();
         let mut store_384 = RootCertStore::new();
         store_384.add_der(root_sha384.to_der().to_vec()).unwrap();
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store_384,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf_direct.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf_direct.to_der().to_vec()])),
+            Fault::at(Reason::UnsupportedAlgorithm, 0)
+        );
         assert!(leaf_direct.verify_signature_with(&ca_sha384).is_err());
         // Sanity: the correctly-restricted anchor accepts the same leaf.
         Verifier::new(

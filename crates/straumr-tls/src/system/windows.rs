@@ -5,11 +5,14 @@
 #![allow(unsafe_code)]
 
 use super::{
-    Extra,
-    decide::{self, Allowed, Report, code, trust},
+    Extra, PlatformError,
+    decide::{self, Allowed, Answer, Report, code, trust},
     staples,
 };
-use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
+use crate::tls::{
+    CertificateError, CertificateReason, CertificateVerifier, Error, PeerCertificates,
+    VerifierError,
+};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::{
@@ -20,8 +23,6 @@ use core::{
 };
 use windows_sys::Win32::{Foundation as error, Security::Cryptography::*};
 
-/// A call that should not fail did. Not a statement about the certificate.
-const FAILED: AlertDescription = AlertDescription::InternalError;
 /// For revocation data, all certificates together.
 const REVOCATION_MILLIS: u32 = 5_000;
 
@@ -53,6 +54,18 @@ const _: () = {
     assert!(trust::REVOCATION_OFFLINE == CERT_TRUST_IS_OFFLINE_REVOCATION);
 };
 
+/// A call that should not fail did. Not a statement about the certificate.
+fn failed(operation: &'static str) -> VerifierError {
+    PlatformError::failed(operation, None)
+}
+
+/// The same, with the reason Windows left behind. Ask before the next call.
+fn last_error(operation: &'static str) -> VerifierError {
+    // SAFETY: reads a thread-local value.
+    let code = unsafe { error::GetLastError() };
+    PlatformError::failed(operation, Some(code.into()))
+}
+
 pub(super) struct Verifier(Vec<Extra>);
 
 impl Verifier {
@@ -62,7 +75,7 @@ impl Verifier {
 }
 
 impl CertificateVerifier for Verifier {
-    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
         check(peer, &self.0)
     }
     fn blocks(&self) -> bool {
@@ -72,10 +85,13 @@ impl CertificateVerifier for Verifier {
 
 /// Ask Windows about the chain a server sent, for its name and time. An
 /// exemption drops the comparison with the name, which Windows is still told.
-pub(super) fn check(peer: &PeerCertificates<'_>, extras: &[Extra]) -> Result<(), AlertDescription> {
-    let Some(name) = peer.server_name.filter(|_| peer.peer_is_server) else {
+pub(super) fn check(peer: &PeerCertificates<'_>, extras: &[Extra]) -> Result<(), VerifierError> {
+    if !peer.peer_is_server {
+        return Err(Error::InappropriateState.into());
+    }
+    let Some(name) = peer.server_name else {
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
-        return Err(FAILED);
+        return Err(Error::MissingServerName.into());
     };
     let chain = peer.chain.as_slice();
     decide::check_size(chain)?;
@@ -88,7 +104,7 @@ pub(super) fn check(peer: &PeerCertificates<'_>, extras: &[Extra]) -> Result<(),
     let store = Store::new()?;
     let leaf = store
         .add(&chain[0])?
-        .ok_or(AlertDescription::BadCertificate)?;
+        .ok_or_else(|| CertificateError::new(CertificateReason::Malformed(None)).at(0))?;
     if let Some(response) = peer.ocsp_response(0) {
         leaf.staple(response)?;
     }
@@ -102,41 +118,51 @@ pub(super) fn check(peer: &PeerCertificates<'_>, extras: &[Extra]) -> Result<(),
     }
     for extra in extras {
         // Lets the path reach this root. It does not make it trusted.
-        store.add(&extra.der)?.ok_or(FAILED)?;
+        store
+            .add(&extra.der)?
+            .ok_or_else(|| failed("CertAddEncodedCertificateToStore for an extra root"))?;
     }
     let path = Path::build(&store, &leaf, &at)?;
     let report = path.report(path.policy(&mut name, Allowed::default())?)?;
     let verdict = decide::verdict(&report, extras, peer.name_exempt, |allowed| {
         path.policy(&mut name, allowed)
-    });
-    if verdict.is_err() {
+    })?;
+    if let Err(answer) = verdict {
+        // The answer that decided, which need not be the first one.
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsWindowsTrustRejected {
-            policy: report.policy,
+            policy: answer.code,
             status: report.status,
         });
-        return verdict;
+        let refusal = decide::refusal(answer.code);
+        return Err(match path.position(answer, chain) {
+            Some(position) => refusal.at(position),
+            None => refusal,
+        }
+        .into());
     }
     for simple in path.certificates()? {
-        if staples::revoked(peer, &simple, time) {
-            return Err(AlertDescription::CertificateRevoked);
+        if let Some(refusal) = staples::revocation(peer, &simple, time) {
+            return Err(refusal.into());
         }
     }
-    verdict
+    Ok(())
 }
 
 fn size_u32<T>() -> u32 {
     u32::try_from(size_of::<T>()).expect("CryptoAPI structure size fits in a DWORD")
 }
 
-fn length(data: &[u8]) -> Result<u32, AlertDescription> {
-    data.len().try_into().map_err(|_| FAILED)
+fn length(data: &[u8]) -> Result<u32, VerifierError> {
+    data.len()
+        .try_into()
+        .map_err(|_| failed("a length as a DWORD"))
 }
 
 /// A certificate store in memory.
 struct Store(NonNull<c_void>);
 
 impl Store {
-    fn new() -> Result<Self, AlertDescription> {
+    fn new() -> Result<Self, VerifierError> {
         // SAFETY: constant arguments that a memory store allows. The flag lets
         // certificates outlive the handle.
         let store = unsafe {
@@ -148,11 +174,14 @@ impl Store {
                 ptr::null(),
             )
         };
-        NonNull::new(store).map(Self).ok_or(FAILED)
+        NonNull::new(store)
+            .map(Self)
+            .ok_or_else(|| last_error("CertOpenStore"))
     }
 
     /// `None` if the encoding is malformed.
-    fn add(&self, der: &[u8]) -> Result<Option<Cert>, AlertDescription> {
+    fn add(&self, der: &[u8]) -> Result<Option<Cert>, VerifierError> {
+        const CALL: &str = "CertAddEncodedCertificateToStore";
         let len = length(der)?;
         let mut cert = ptr::null_mut();
         // SAFETY: the store is open, `der` is valid for `len` bytes and `cert`
@@ -173,10 +202,13 @@ impl Store {
             return if decide::malformed(code) {
                 Ok(None)
             } else {
-                Err(FAILED)
+                Err(PlatformError::failed(CALL, Some(code.into())))
             };
         }
-        NonNull::new(cert).map(Cert).ok_or(FAILED).map(Some)
+        NonNull::new(cert)
+            .map(Cert)
+            .ok_or_else(|| failed(CALL))
+            .map(Some)
     }
 }
 
@@ -192,7 +224,7 @@ struct Cert(NonNull<CERT_CONTEXT>);
 
 impl Cert {
     /// Attach the OCSP response the server sent with this certificate.
-    fn staple(&self, response: &[u8]) -> Result<(), AlertDescription> {
+    fn staple(&self, response: &[u8]) -> Result<(), VerifierError> {
         let blob = CRYPT_INTEGER_BLOB {
             cbData: length(response)?,
             pbData: response.as_ptr().cast_mut(),
@@ -207,7 +239,11 @@ impl Cert {
                 ptr::from_ref(&blob).cast(),
             )
         };
-        if ok == 0 { Err(FAILED) } else { Ok(()) }
+        if ok == 0 {
+            Err(last_error("CertSetCertificateContextProperty"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -226,7 +262,7 @@ impl Path {
         store: &Store,
         leaf: &Cert,
         at: &windows_sys::Win32::Foundation::FILETIME,
-    ) -> Result<Self, AlertDescription> {
+    ) -> Result<Self, VerifierError> {
         let mut usages = [szOID_PKIX_KP_SERVER_AUTH.cast_mut()];
         let para = CERT_CHAIN_PARA {
             cbSize: size_u32::<CERT_CHAIN_PARA>(),
@@ -258,15 +294,17 @@ impl Path {
             )
         };
         if ok == 0 {
-            return Err(FAILED);
+            return Err(last_error("CertGetCertificateChain"));
         }
-        NonNull::new(path).map(Self).ok_or(FAILED)
+        NonNull::new(path)
+            .map(Self)
+            .ok_or_else(|| failed("CertGetCertificateChain"))
     }
 
-    /// `dwError` of the SSL policy for a NUL-terminated name. Zero accepts.
-    fn policy(&self, name: &mut [u16], allowed: Allowed) -> Result<u32, AlertDescription> {
+    /// The SSL policy for a NUL-terminated name.
+    fn policy(&self, name: &mut [u16], allowed: Allowed) -> Result<Answer, VerifierError> {
         if name.last() != Some(&0) {
-            return Err(FAILED);
+            return Err(failed("the server name as a wide string"));
         }
         let mut server = HTTPSPolicyCallbackData {
             Anonymous: HTTPSPolicyCallbackData_0 {
@@ -301,16 +339,21 @@ impl Path {
             )
         };
         if ok == 0 {
-            Err(FAILED)
+            // Whether it leaves an error code behind is not documented.
+            Err(failed("CertVerifyCertificateChainPolicy"))
         } else {
-            Ok(status.dwError)
+            Ok(Answer::new(
+                status.dwError,
+                status.lChainIndex,
+                status.lElementIndex,
+            ))
         }
     }
 
     /// The certificates of each simple chain, from the end entity up. Within
     /// one, each is followed by its issuer. Across two there is no such
     /// relation.
-    fn certificates(&self) -> Result<Vec<Vec<Vec<u8>>>, AlertDescription> {
+    fn certificates(&self) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
         // SAFETY: Windows filled in the context, which lives as long as `self`
         // and is not written to. The counts belong to the arrays beside them.
         unsafe {
@@ -326,7 +369,22 @@ impl Path {
         }
     }
 
-    fn report(&self, policy: u32) -> Result<Report, AlertDescription> {
+    /// Where the server sent the certificate `answer` is about. `None` if that is
+    /// the path as a whole or a certificate Windows had from elsewhere, or if it
+    /// cannot be told: the refusal stands without it.
+    fn position(&self, answer: Answer, sent: &[Vec<u8>]) -> Option<usize> {
+        let (chain, element) = answer.place?;
+        // SAFETY: as in `certificates`. Both indices are checked against the
+        // counts beside the arrays.
+        let cert = unsafe {
+            let context = self.0.as_ref();
+            let simple = nth(context.rgpChain, context.cChain, chain).ok()?;
+            encoded(nth(simple.rgpElement, simple.cElement, element).ok()?).ok()?
+        };
+        staples::position(sent, &cert)
+    }
+
+    fn report(&self, policy: Answer) -> Result<Report, VerifierError> {
         // SAFETY: Windows filled in the context, which lives as long as `self`
         // and is not written to. The counts belong to the arrays beside them.
         // Everything is null-checked, and the certificate is copied out.
@@ -352,17 +410,22 @@ impl Drop for Path {
     }
 }
 
+/// A path Windows gave that is not laid out as documented.
+fn unread() -> VerifierError {
+    failed("reading the CERT_CHAIN_CONTEXT")
+}
+
 /// A copy of the certificate of an element.
 ///
 /// # Safety
 /// The certificate pointer is null or valid, and so is the encoding in it, for
 /// the length beside it.
-unsafe fn encoded(element: &CERT_CHAIN_ELEMENT) -> Result<Vec<u8>, AlertDescription> {
+unsafe fn encoded(element: &CERT_CHAIN_ELEMENT) -> Result<Vec<u8>, VerifierError> {
     // SAFETY: the caller vouches for both pointers, which are null-checked.
     unsafe {
-        let cert = element.pCertContext.as_ref().ok_or(FAILED)?;
+        let cert = element.pCertContext.as_ref().ok_or_else(unread)?;
         if cert.pbCertEncoded.is_null() {
-            return Err(FAILED);
+            return Err(unread());
         }
         Ok(slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize).to_vec())
     }
@@ -372,23 +435,19 @@ unsafe fn encoded(element: &CERT_CHAIN_ELEMENT) -> Result<Vec<u8>, AlertDescript
 ///
 /// # Safety
 /// As for [`nth`].
-unsafe fn last<'a, T>(array: *mut *mut T, count: u32) -> Result<&'a T, AlertDescription> {
+unsafe fn last<'a, T>(array: *mut *mut T, count: u32) -> Result<&'a T, VerifierError> {
     // SAFETY: the caller's promise is the one `nth` asks for.
-    unsafe { nth(array, count, count.checked_sub(1).ok_or(FAILED)?) }
+    unsafe { nth(array, count, count.checked_sub(1).ok_or_else(unread)?) }
 }
 
 /// One of `count` objects an array points to.
 ///
 /// # Safety
 /// `array` is null or valid for `count` pointers, each null or valid for `'a`.
-unsafe fn nth<'a, T>(
-    array: *mut *mut T,
-    count: u32,
-    index: u32,
-) -> Result<&'a T, AlertDescription> {
+unsafe fn nth<'a, T>(array: *mut *mut T, count: u32, index: u32) -> Result<&'a T, VerifierError> {
     if array.is_null() || index >= count {
-        return Err(FAILED);
+        return Err(unread());
     }
     // SAFETY: `index` is below `count`.
-    unsafe { (*array.add(index as usize)).as_ref() }.ok_or(FAILED)
+    unsafe { (*array.add(index as usize)).as_ref() }.ok_or_else(unread)
 }

@@ -6,6 +6,11 @@ use crate::tls::{
 };
 use alloc::vec;
 
+fn why_limit() -> Error {
+    let limit = crate::tls::PathLimit::CertificateCount;
+    Error::Certificate(crate::tls::CertificateReason::Limit(limit).into())
+}
+
 #[test]
 fn chain_limit_matches_path_builder() {
     for count in [17, 64, 65] {
@@ -38,7 +43,7 @@ fn chain_limit_matches_path_builder() {
                 if count <= 64 {
                     Ok(count)
                 } else {
-                    Err(Error::PathLimit)
+                    Err(why_limit())
                 }
             );
         }

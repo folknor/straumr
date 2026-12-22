@@ -111,19 +111,58 @@ fn tls_error(error: &ureq::Error) -> Option<&tls::Error> {
     }
 }
 
+use tls::CertificateReason as Reason;
 match tls_error(&error) {
-    Some(tls::Error::CertificateNameMismatch) => "issued for another name",
-    Some(tls::Error::CertificateExpired) => "expired or not yet valid",
-    Some(tls::Error::SelfSignedCertificate) => "self-signed and not trusted",
-    Some(tls::Error::UnknownIssuer) => "issued by an unknown CA",
-    Some(e) if e.is_certificate_error() => "refused for another reason",
+    Some(tls::Error::Certificate(refusal)) => match refusal.reason() {
+        Reason::NameMismatch => "issued for another name",
+        Reason::Expired => "expired or not yet valid",
+        Reason::SelfSigned => "self-signed and not trusted",
+        Reason::UnknownIssuer => "issued by an unknown CA",
+        _ => "refused for another reason",
+    },
     Some(tls::Error::NotTls) => "the server does not speak TLS",
     _ => "not about the certificate",
 };
 ```
 
-With a platform verifier, `CertificateRejected` carries its alert instead,
-except for a wrong name and a self-signed certificate.
+## What a refusal says
+
+`Error::Certificate` is the refusal of a certificate, or of a pinned raw key, by
+this side. Its `reason()` is what the check found, and `alert()` what the peer is
+told. `position()` counts from the leaf, 0, in the chain as the peer sent it. It is
+evidence from one attempted path and not a verdict: the fault can lie with the
+issuer that was tried, and other certificates may be at fault too. It is `None`
+where no single certificate the peer sent explains the failure, as with a limit
+on the work as a whole or a local trust anchor, or where the system does not say.
+
+The built-in verification and those of Windows and macOS use the same reasons,
+as far as the system says what is wrong. Where it says less, the reason is
+`Verifier`, with the system's code. The alert for one reason can differ between
+them.
+
+`Error::VerifierUnavailable` means that a `CertificateVerifier` could not check,
+because a system call failed for one, and `Error::NoVerificationTime` that there
+was no time to check at. Neither says anything about the certificate, and the
+peer hears `internal_error`. A handshake signature that does not verify, or that
+the signature policy refuses, says nothing about the certificate either:
+`Error::DecryptError` and `Error::DisallowedSignature`.
+
+Each error describes its own layer, and the cause is only in `source()`. This
+prints them all, down to why an intermediate or a stapled response was turned
+down. The errors of this crate quote neither the peer nor a setting. What a
+verifier of yours hands to `VerifierError::unavailable` is printed as it is:
+
+```rust
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        text += &format!(": {cause}");
+        next = cause.source();
+    }
+    text
+}
+```
 
 Some old TLS 1.2 servers lack Extended Master Secret and are refused with
 `Error::ExtendedMasterSecretRequired`. For such a server only, use
@@ -202,8 +241,8 @@ staples one is then refused, unless the store also trusts the CA. A stapled CRL
 must be one `CrlStore::add_der` takes, even when the
 leaf is pinned or another CRL is usable: malformed, or with a critical
 extension the crate does not know, a delta indicator or an issuing distribution
-point, it refuses the server, with `StapledCrlInvalid` if nothing else is
-wrong. A delegated responder certificate is checked for distrust, usage,
+point, it refuses the server, with `CertificateReason::StapledCrl` if nothing else
+is wrong. A delegated responder certificate is checked for distrust, usage,
 issuer and validity, and against the CRLs like the leaf unless it carries
 `id-pkix-ocsp-nocheck`.
 
@@ -219,11 +258,17 @@ your own. It has no clock: every check is told the moment it judges at. A
 `CertificateVerifier` hands it the peer it was shown:
 
 ```rust,ignore
-fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-    peer.verify_server_with(&self.policy)
-        .map_err(|e| e.certificate_rejection().unwrap_or(AlertDescription::InternalError))
+fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+    Ok(peer.verify_server_with(&self.policy)?)
 }
 ```
+
+`?` keeps the reason of a refusal, and turns anything else, such as a missing time,
+into `VerifierError::Unavailable`. For a check of your own, a `CertificateReason` or
+an `AlertDescription` converts into a refusal, and
+`VerifierError::unavailable(cause)` says that it could not be made. A refusal
+that chooses the alert `internal_error` counts as that too. One that chooses a
+closure code (0 or 90) is sent as `internal_error` and stays a refusal.
 
 That judges at the handshake's own verification time and covers the stapled
 OCSP responses and CRL. The service name is compared unless the configuration of
@@ -269,10 +314,9 @@ with explicit sources, `SystemTrust` is the built-in verifier over an installed 
 
 Extra roots must be self-issued. On Windows they count only if the root being
 unknown is the sole thing wrong with the path Windows chose.
-`Error::certificate_rejection` gives the reason for a refusal as an alert.
-Unknown issuer, expired and revoked read the same on every platform.
-`internal_error` from a verifier means it could not check and is not a
-certificate error.
+Unknown issuer, wrong name, expired and revoked are the same reasons on every
+platform. A call to the system that fails is `Error::VerifierUnavailable` with a
+`PlatformError` as its cause, and no refusal.
 
 To reach a server under a name its certificate does not carry, such as a mail
 server behind an alias, keep the trust and drop the name:

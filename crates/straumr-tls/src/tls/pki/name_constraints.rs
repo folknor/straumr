@@ -1,5 +1,5 @@
 //! RFC 5280 name constraint evaluation on the selected path.
-use super::error::{Limit, NameForm, PathError};
+use super::error::{CertificateReason, NameForm, PathLimit};
 use crate::ident::looks_like_ip_literal;
 use crate::ident::{ReferenceName, strip_trailing_dot};
 #[cfg(test)]
@@ -13,7 +13,7 @@ pub(super) fn check_names(
     in_scope: &[&crate::x509::NameConstraints],
     server_leaf: bool,
     work: &mut super::search::Work,
-) -> Result<(), PathError> {
+) -> Result<(), CertificateReason> {
     if in_scope.is_empty() {
         return Ok(());
     }
@@ -30,7 +30,7 @@ pub(super) fn check_names(
                 + set.directory.len();
             work.comparisons = work.comparisons.saturating_add(names.saturating_mul(count));
             if work.comparisons > work.limits.comparisons {
-                return Err(PathError::Limit(Limit::Comparisons));
+                return Err(CertificateReason::Limit(PathLimit::Comparisons));
             }
         }
     }
@@ -84,7 +84,7 @@ fn enforce_constraints_on_cert(
     cert: &CertFields<'_>,
     active: &[&crate::x509::NameConstraints],
     is_leaf: bool,
-) -> Result<(), PathError> {
+) -> Result<(), CertificateReason> {
     let san = &cert.san;
     let has_san = san.count != 0;
     let ips = &san.ips;
@@ -124,7 +124,7 @@ fn enforce_constraints_on_cert(
             .iter()
             .any(|nc| !nc.permitted.dns.is_empty() || !nc.permitted.ip.is_empty());
         if any_permitted_host {
-            return Err(PathError::NameConstraint(NameForm::MissingHost));
+            return Err(CertificateReason::NameConstraint(NameForm::MissingHost));
         }
     }
 
@@ -154,7 +154,7 @@ fn enforce_constraints_on_cert(
         // A subtree form we cannot evaluate, constraining a form the
         // certificate presents: fail closed.
         if nc.unsupported_forms().intersects(forms) {
-            return Err(PathError::NameConstraint(NameForm::Unsupported));
+            return Err(CertificateReason::NameConstraint(NameForm::Unsupported));
         }
 
         if (!nc.permitted.email.is_empty() || !nc.excluded.email.is_empty())
@@ -164,7 +164,7 @@ fn enforce_constraints_on_cert(
                 })
             })
         {
-            return Err(PathError::NameConstraint(NameForm::Email));
+            return Err(CertificateReason::NameConstraint(NameForm::Email));
         }
 
         // Excluded subtrees: any match in any in-scope CA is fatal.
@@ -173,31 +173,31 @@ fn enforce_constraints_on_cert(
             .clone()
             .any(|n| ex.dns.iter().any(|b| excluded_dns_hit(n, b)))
         {
-            return Err(PathError::NameConstraint(NameForm::Dns));
+            return Err(CertificateReason::NameConstraint(NameForm::Dns));
         }
         if ips
             .iter()
             .any(|ip| ex.ip.iter().any(|base| ip_in_subtree(ip, base)))
         {
-            return Err(PathError::NameConstraint(NameForm::Ip));
+            return Err(CertificateReason::NameConstraint(NameForm::Ip));
         }
         if emails
             .clone()
             .any(|n| ex.email.iter().any(|b| email_in_subtree(n, b)))
         {
-            return Err(PathError::NameConstraint(NameForm::Email));
+            return Err(CertificateReason::NameConstraint(NameForm::Email));
         }
         if uris
             .iter()
             .any(|n| ex.uri.iter().any(|b| uri_excluded_hit(n, b)))
         {
-            return Err(PathError::NameConstraint(NameForm::Uri));
+            return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
         if dir_names
             .clone()
             .any(|n| ex.directory.iter().any(|b| dn_in_subtree(n, b, true)))
         {
-            return Err(PathError::NameConstraint(NameForm::Directory));
+            return Err(CertificateReason::NameConstraint(NameForm::Directory));
         }
 
         // Permitted subtrees: for each form this CA constrains, every name
@@ -209,35 +209,35 @@ fn enforce_constraints_on_cert(
                 .clone()
                 .all(|n| pm.dns.iter().any(|b| dns_in_subtree(n, b)))
         {
-            return Err(PathError::NameConstraint(NameForm::Dns));
+            return Err(CertificateReason::NameConstraint(NameForm::Dns));
         }
         if !pm.ip.is_empty()
             && !ips
                 .iter()
                 .all(|ip| pm.ip.iter().any(|base| ip_in_subtree(ip, base)))
         {
-            return Err(PathError::NameConstraint(NameForm::Ip));
+            return Err(CertificateReason::NameConstraint(NameForm::Ip));
         }
         if !pm.email.is_empty()
             && !emails
                 .clone()
                 .all(|n| pm.email.iter().any(|b| email_in_subtree(n, b)))
         {
-            return Err(PathError::NameConstraint(NameForm::Email));
+            return Err(CertificateReason::NameConstraint(NameForm::Email));
         }
         if !pm.uri.is_empty()
             && !uris
                 .iter()
                 .all(|n| pm.uri.iter().any(|b| uri_in_subtree(n, b)))
         {
-            return Err(PathError::NameConstraint(NameForm::Uri));
+            return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
         if !pm.directory.is_empty()
             && !dir_names
                 .clone()
                 .all(|n| pm.directory.iter().any(|b| dn_in_subtree(n, b, false)))
         {
-            return Err(PathError::NameConstraint(NameForm::Directory));
+            return Err(CertificateReason::NameConstraint(NameForm::Directory));
         }
     }
     Ok(())
@@ -553,6 +553,7 @@ mod tests {
         verify_hostname,
     };
     use crate::tls::pki::{identity::dns_name_matches, is_self_signed};
+    use crate::tls::refusal::expect::*;
     use crate::x509::oid;
     use crate::x509::{Certificate, DistinguishedName, Time};
     /// MEDIUM: an excluded dNSName subtree must not be escapable with a
@@ -577,17 +578,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     /// The wildcard normalisation above must not over-reject: a wildcard SAN
@@ -734,7 +735,7 @@ mod tests {
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         assert_eq!(
-            Verifier::new(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
@@ -742,8 +743,8 @@ mod tests {
                 ChainPurpose::Server
             )
             .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])
-            .map(|_| ()),
-            Err(Error::BadCertificate)
+            .map(|_| ())),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
         );
     }
 
@@ -775,8 +776,11 @@ mod tests {
             &[GeneralName::Dns(alloc::string::String::new())],
         );
         assert_eq!(
-            store_and_chain(excluded_all, &[GeneralName::Dns("host.example".into())]),
-            Err(Error::BadCertificate)
+            why(store_and_chain(
+                excluded_all,
+                &[GeneralName::Dns("host.example".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
         );
         // Permitted "" → every DNS name is inside the subtree.
         let permitted_all = crate::x509::extension::name_constraints(
@@ -934,17 +938,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     #[test]
@@ -960,17 +964,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     #[test]
@@ -992,17 +996,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     #[test]
@@ -1024,17 +1028,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     #[test]
@@ -1156,17 +1160,17 @@ mod tests {
         let (root, int, leaf) = build_chain_with_nc(nc, "nc-leaf", &leaf_sans);
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
     }
 
     // ----------------------------------------------------------------------
@@ -1298,17 +1302,17 @@ mod tests {
             sub2.to_der().to_vec(),
             sub1.to_der().to_vec(),
         ];
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 1)
+        );
     }
 
     /// Case b: a fully in-constraint chain (the sub-CA below the constraint
@@ -1350,17 +1354,17 @@ mod tests {
             sub2.to_der().to_vec(),
             sub1.to_der().to_vec(),
         ];
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     // ----------------------------------------------------------------------
@@ -1489,17 +1493,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     /// The anchor's constraints govern the INTERMEDIATE too, not only the
@@ -1517,17 +1521,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 1)
+        );
     }
 
     /// Case c: a leaf inside the anchor's EXCLUDED subtree is rejected.
@@ -1543,17 +1547,17 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()]),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     /// Case d: an unconstrained anchor is unaffected - the same chain shape
@@ -1748,7 +1752,7 @@ mod tests {
         let mut store = RootCertStore::new();
         store
             .add_der(root.to_der().to_vec())
-            .map_err(|_| Error::BadCertificate)?;
+            .map_err(|_| Error::from(Fault::from(Reason::Malformed(None))))?;
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         Verifier::new(
             &store,
@@ -1857,31 +1861,35 @@ mod tests {
         // Domain part is case-insensitive.
         leaf_under(nc(), &cn, &[Email("alice@EXAMPLE.COM".into())]).unwrap();
         // A host-form constraint names one host: no subdomains.
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("alice@sub.example.com".into())]),
-            Err(Error::BadCertificate)
-        ));
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("alice@example.org".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &cn,
+                &[Email("alice@sub.example.com".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[Email("alice@example.org".into())])),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // One mailbox out of range poisons the certificate.
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 nc(),
                 &cn,
                 &[
                     Email("alice@example.com".into()),
                     Email("alice@example.org".into())
                 ]
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // A name without a domain part matches no subtree.
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("alice".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[Email("alice".into())])),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // Other name forms in the same SAN are unaffected by an rfc822Name
         // permitted subtree.
         leaf_under(
@@ -1902,15 +1910,19 @@ mod tests {
         let cn = DistinguishedName::common_name("mail");
         leaf_under(nc(), &cn, &[Email("alice@sub.example.com".into())]).unwrap();
         leaf_under(nc(), &cn, &[Email("alice@a.b.example.com".into())]).unwrap();
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("alice@example.com".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[Email("alice@example.com".into())])),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // Label boundary: "notexample.com" is not in ".example.com".
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("alice@notexample.com".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &cn,
+                &[Email("alice@notexample.com".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
     }
 
     #[test]
@@ -1920,15 +1932,15 @@ mod tests {
         let cn = DistinguishedName::common_name("mail");
         leaf_under(nc(), &cn, &[Email("alice@example.com".into())]).unwrap();
         leaf_under(nc(), &cn, &[Email("alice@Example.COM".into())]).unwrap();
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("bob@example.com".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[Email("bob@example.com".into())])),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // The local part is compared verbatim (RFC 5321 §2.4).
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("Alice@example.com".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[Email("Alice@example.com".into())])),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
     }
 
     #[test]
@@ -1936,10 +1948,14 @@ mod tests {
         use crate::x509::GeneralName::Email;
         let nc = || nc_ext(&[], &[Email(".blocked.example".into())], true);
         let cn = DistinguishedName::common_name("mail");
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("x@mail.blocked.example".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &cn,
+                &[Email("x@mail.blocked.example".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // The apex is outside a leading-dot exclusion...
         leaf_under(nc(), &cn, &[Email("x@blocked.example".into())]).unwrap();
         // ...and so is any other domain.
@@ -1950,10 +1966,14 @@ mod tests {
             &[Email(".blocked.example".into())],
             true,
         );
-        assert!(matches!(
-            leaf_under(both, &cn, &[Email("x@mail.blocked.example".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                both,
+                &cn,
+                &[Email("x@mail.blocked.example".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
     }
 
     /// RFC 5280 §4.2.1.10: with no rfc822Name SAN, the constraint applies to
@@ -1969,19 +1989,23 @@ mod tests {
         outside.email_address = Some("alice@example.org".into());
         let dns_only = [Dns("host.example.org".into())];
         leaf_under(nc(), &inside, &dns_only).unwrap();
-        assert!(matches!(
-            leaf_under(nc(), &outside, &dns_only),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &outside, &dns_only)),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // An rfc822Name SAN takes over: the out-of-range subject attribute
         // is then ignored...
         leaf_under(nc(), &outside, &[Email("bob@example.com".into())]).unwrap();
         // ...and an in-range subject attribute does not rescue an
         // out-of-range SAN.
-        assert!(matches!(
-            leaf_under(nc(), &inside, &[Email("bob@example.org".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &inside,
+                &[Email("bob@example.org".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // A subject without emailAddress presents no rfc822Name-form name:
         // unconstrained.
         leaf_under(
@@ -1992,10 +2016,10 @@ mod tests {
         .unwrap();
         // Excluded direction, via the subject attribute.
         let ex = nc_ext(&[], &[Email("example.org".into())], true);
-        assert!(matches!(
-            leaf_under(ex, &outside, &dns_only),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(ex, &outside, &dns_only)),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
     }
 
     // ---- uniformResourceIdentifier ----------------------------------------
@@ -2014,19 +2038,27 @@ mod tests {
         .unwrap();
         leaf_under(nc(), &cn, &[Uri("HTTPS://EXAMPLE.COM".into())]).unwrap();
         leaf_under(nc(), &cn, &[Uri("ldap://example.com".into())]).unwrap();
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Uri("https://sub.example.com/".into())]),
-            Err(Error::BadCertificate)
-        ));
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Uri("https://example.org/".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &cn,
+                &[Uri("https://sub.example.com/".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        );
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[Uri("https://example.org/".into())])),
+            Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        );
         // Userinfo cannot smuggle the host: the host here is example.org.
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Uri("https://example.com@example.org/".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &cn,
+                &[Uri("https://example.com@example.org/".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        );
     }
 
     #[test]
@@ -2036,14 +2068,18 @@ mod tests {
         let cn = DistinguishedName::common_name("svc");
         leaf_under(nc(), &cn, &[Uri("https://a.example.com/".into())]).unwrap();
         leaf_under(nc(), &cn, &[Uri("https://a.b.example.com/".into())]).unwrap();
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Uri("https://example.com/".into())]),
-            Err(Error::BadCertificate)
-        ));
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Uri("https://notexample.com/".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[Uri("https://example.com/".into())])),
+            Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        );
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &cn,
+                &[Uri("https://notexample.com/".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        );
     }
 
     /// A URI whose host is an IP address, or which has no host at all,
@@ -2062,11 +2098,9 @@ mod tests {
             "//example.com/no-scheme",
         ] {
             let pm = nc_ext(&[Uri("example.com".into())], &[], true);
-            assert!(
-                matches!(
-                    leaf_under(pm, &cn, &[Uri(uri.into())]),
-                    Err(Error::BadCertificate)
-                ),
+            assert_eq!(
+                why(leaf_under(pm, &cn, &[Uri(uri.into())])),
+                Fault::at(Reason::NameConstraint(NameForm::Uri), 0),
                 "permitted: {uri}"
             );
             let ex = nc_ext(&[], &[Uri("example.com".into())], true);
@@ -2080,10 +2114,14 @@ mod tests {
         use crate::x509::GeneralName::Uri;
         let nc = || nc_ext(&[], &[Uri(".blocked.example".into())], true);
         let cn = DistinguishedName::common_name("svc");
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Uri("https://x.blocked.example/".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &cn,
+                &[Uri("https://x.blocked.example/".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        );
         leaf_under(nc(), &cn, &[Uri("https://blocked.example/".into())]).unwrap();
         leaf_under(nc(), &cn, &[Uri("https://ok.example/".into())]).unwrap();
     }
@@ -2110,27 +2148,35 @@ mod tests {
         )
         .unwrap();
         // A differing RDN: outside.
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 nc(),
                 &DistinguishedName::common_name("host.example")
                     .with_country("US")
                     .with_organization("Other"),
                 &san
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
         // A subject shorter than the constraint cannot have it as prefix.
-        assert!(matches!(
-            leaf_under(nc(), &DistinguishedName::new().with_country("US"), &san),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &DistinguishedName::new().with_country("US"),
+                &san
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
         // A subject with only a CN - the shape every other test uses -
         // is outside as well.
-        assert!(matches!(
-            leaf_under(nc(), &DistinguishedName::common_name("host.example"), &san),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &DistinguishedName::common_name("host.example"),
+                &san
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
     }
 
     /// The RDN sequence is ordered: `O=Corp, C=US` is not a prefix of
@@ -2144,10 +2190,14 @@ mod tests {
             (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
         ]);
         let nc = nc_ext_raw(&[encode_tlv(0xA4, &swapped)], &[], true);
-        assert!(matches!(
-            leaf_under(nc, &corp_dn("host.example"), &[Dns("host.example".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc,
+                &corp_dn("host.example"),
+                &[Dns("host.example".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
         // Sanity: the same RDNs in the subject's order do match.
         let ordered = raw_name(&[
             (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
@@ -2175,16 +2225,16 @@ mod tests {
         leaf_under(nc, &corp_dn("host.example"), &san).unwrap();
         // Permitted O=Corp still refuses O=Other.
         let nc = nc_ext_raw(&[encode_tlv(0xA4, &printable)], &[], true);
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 nc,
                 &DistinguishedName::common_name("host.example")
                     .with_country("US")
                     .with_organization("Other"),
                 &san
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
 
         // Excluded C=US, O=Victim in every encoding / case the leaf's
         // UTF8String `O=Victim` used to slip past.
@@ -2203,8 +2253,9 @@ mod tests {
                 (oid::ORGANIZATION, t, org),
             ]);
             let nc = nc_ext_raw(&[], &[encode_tlv(0xA4, &excluded)], true);
-            assert!(
-                matches!(leaf_under(nc, &victim, &san), Err(Error::BadCertificate)),
+            assert_eq!(
+                why(leaf_under(nc, &victim, &san)),
+                Fault::at(Reason::NameConstraint(NameForm::Directory), 0),
                 "excluded O={org:?} (tag {t:#x}) must catch the leaf"
             );
         }
@@ -2230,20 +2281,20 @@ mod tests {
         let san = [Dns("host.example".into())];
         let mut in_blocked = corp_dn("host.example");
         in_blocked.organizational_unit = Some("Blocked".into());
-        assert!(matches!(
-            leaf_under(nc(), &in_blocked, &san),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &in_blocked, &san)),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
         let mut in_eng = corp_dn("host.example");
         in_eng.organizational_unit = Some("Eng".into());
         leaf_under(nc(), &in_eng, &san).unwrap();
         leaf_under(nc(), &corp_dn("host.example"), &san).unwrap();
         // Excluded wins over permitted.
         let both = nc_ext(&[corp_base()], core::slice::from_ref(&blocked), true);
-        assert!(matches!(
-            leaf_under(both, &in_blocked, &san),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(both, &in_blocked, &san)),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
     }
 
     /// directoryName SAN entries are names of the directoryName form too.
@@ -2263,23 +2314,23 @@ mod tests {
             &[Dns("host.example".into()), alias],
         )
         .unwrap();
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 nc(),
                 &corp_dn("host.example"),
                 &[Dns("host.example".into()), other.clone()]
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
         let ex = nc_ext(&[], &[corp_base()], true);
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 ex,
                 &DistinguishedName::common_name("host.example"),
                 &[Dns("host.example".into()), DirectoryName(corp_dn("alias"))]
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
     }
 
     /// An empty `Name` is an RDN-prefix of every name: permitted ⇒ every
@@ -2296,14 +2347,14 @@ mod tests {
             &san,
         )
         .unwrap();
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 nc_ext(&[], &[empty()], true),
                 &corp_dn("host.example"),
                 &san
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
         // Empty subject under a permitted directoryName subtree: nothing to
         // constrain (the leaf still carries a dNSName, so the nameless-leaf
         // rule is not what decides here).
@@ -2330,38 +2381,38 @@ mod tests {
     fn nc_non_critical_constraints_are_enforced() {
         use crate::x509::GeneralName::{Dns, Email, Uri};
         let cn = DistinguishedName::common_name("leaf");
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 nc_ext(&[Dns(".good.example".into())], &[], false),
                 &cn,
                 &[Dns("host.evil.example".into())]
-            ),
-            Err(Error::BadCertificate)
-        ));
-        assert!(matches!(
-            leaf_under(
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
+        assert_eq!(
+            why(leaf_under(
                 nc_ext(&[Email("example.com".into())], &[], false),
                 &cn,
                 &[Email("x@example.org".into())]
-            ),
-            Err(Error::BadCertificate)
-        ));
-        assert!(matches!(
-            leaf_under(
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
+        assert_eq!(
+            why(leaf_under(
                 nc_ext(&[], &[Uri(".blocked.example".into())], false),
                 &cn,
                 &[Uri("https://x.blocked.example/".into())]
-            ),
-            Err(Error::BadCertificate)
-        ));
-        assert!(matches!(
-            leaf_under(
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        );
+        assert_eq!(
+            why(leaf_under(
                 nc_ext(&[corp_base()], &[], false),
                 &cn,
                 &[Dns("host.example".into())]
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
         // And in-range names still pass a non-critical constraint.
         leaf_under(
             nc_ext(&[corp_base(), Dns(".good.example".into())], &[], false),
@@ -2398,34 +2449,34 @@ mod tests {
         )
         .unwrap();
         // DNS name outside the permitted subtree.
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 tcsc(),
                 &corp_dn("www.other.example"),
                 &[Dns("www.other.example".into())]
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
         // Subject outside the permitted directoryName subtree.
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 tcsc(),
                 &DistinguishedName::common_name("www.corp.example")
                     .with_country("US")
                     .with_organization("Other"),
                 &[Dns("www.corp.example".into())]
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        );
         // Any IP address is excluded.
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 tcsc(),
                 &corp_dn("www.corp.example"),
                 &[Dns("www.corp.example".into()), IpV4([10, 1, 2, 3])]
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Ip), 0)
+        );
     }
 
     // ---- per-form independence ----------------------------------------------
@@ -2443,23 +2494,23 @@ mod tests {
         leaf_under(nc(), &cn, &[Uri("https://anywhere.example/".into())]).unwrap();
         // With a dNSName alongside, that dNSName is still held to the
         // subtree.
-        assert!(matches!(
-            leaf_under(
+        assert_eq!(
+            why(leaf_under(
                 nc(),
                 &cn,
                 &[
                     Email("alice@anywhere.example".into()),
                     Dns("host.evil.example".into())
                 ]
-            ),
-            Err(Error::BadCertificate)
-        ));
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
         // Without any SAN, the CN fallback still applies - "nc-leaf" is
         // outside `.good.example`.
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     // ---- unsupported subtree forms -----------------------------------------
@@ -2515,10 +2566,10 @@ mod tests {
                     &[],
                     &[raw_san(&[dns_tlv.clone(), other_name_tlv("user@corp")])],
                 );
-                assert!(matches!(
-                    verify_nc_chain(&root, &int, &leaf),
-                    Err(Error::BadCertificate)
-                ));
+                assert_eq!(
+                    why(verify_nc_chain(&root, &int, &leaf)),
+                    Fault::at(Reason::NameConstraint(NameForm::Unsupported), 0)
+                );
             }
         }
         // A different unsupported form in the SAN (registeredID) is not
@@ -2554,10 +2605,10 @@ mod tests {
         let (root, int, leaf) = build(nc.clone(), &leaf_ok, &[Email("a@corp.example".into())]);
         verify_nc_chain(&root, &int, &leaf).unwrap();
         let (root, int, leaf) = build(nc, &leaf_ok, &[Email("a@other.example".into())]);
-        assert!(matches!(
-            verify_nc_chain(&root, &int, &leaf),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(verify_nc_chain(&root, &int, &leaf)),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         // directoryName on the anchor governs the intermediate as well.
         let nc = nc_ext(&[corp_base()], &[], false);
         let (root, int, leaf) = build(nc.clone(), &leaf_ok, &[Dns("host.corp.example".into())]);
@@ -2571,10 +2622,10 @@ mod tests {
             &[Dns("host.corp.example".into())],
             &[],
         );
-        assert!(matches!(
-            verify_nc_chain(&root, &int, &leaf),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(verify_nc_chain(&root, &int, &leaf)),
+            Fault::at(Reason::NameConstraint(NameForm::Directory), 1)
+        );
         // otherName on the anchor: installed, inert without an otherName
         // SAN, fatal with one.
         let nc = nc_ext_raw(&[other_name_tlv("ca@corp")], &[], true);
@@ -2589,10 +2640,10 @@ mod tests {
             &[],
             &[raw_san(&[other_name_tlv("user@corp")])],
         );
-        assert!(matches!(
-            verify_nc_chain(&root, &int, &leaf),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(verify_nc_chain(&root, &int, &leaf)),
+            Fault::at(Reason::NameConstraint(NameForm::Unsupported), 0)
+        );
     }
 
     // ---- RFC 5280 §6.1.3 per-certificate rules ----------------------------------
@@ -2625,10 +2676,10 @@ mod tests {
             &[Dns("host.corp.example".into())],
             &[],
         );
-        assert!(matches!(
-            verify_nc_chain(&root, &int, &leaf),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(verify_nc_chain(&root, &int, &leaf)),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 1)
+        );
     }
 
     /// RFC 5280 §6.1.3(b): a self-issued certificate that is not the leaf is
@@ -2747,17 +2798,17 @@ mod tests {
             int2.to_der().to_vec(),
             int.to_der().to_vec(),
         ];
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
     }
 
     #[test]
@@ -2832,17 +2883,17 @@ mod tests {
             .to_vec()
         };
         let mut chain = alloc::vec![leaf(&ca), upper.to_der().to_vec(), strict.to_der().to_vec()];
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &roots,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::from(Reason::Policy)
+        );
         // Same subject and key, different policy. Both pathLen constraints
         // are exhausted. Only a self-issued rollover can still succeed.
         chain.push(rollover.to_der().to_vec());
@@ -2862,17 +2913,17 @@ mod tests {
             ordinary.to_der().to_vec(),
             upper.to_der().to_vec(),
         ];
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &roots,
                 &CrlStore::new(),
                 CheckTime::Skip,
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::PathLen, 1)
+        );
     }
 
     // ---- matcher unit tests ---------------------------------------------------------
@@ -2991,16 +3042,20 @@ mod tests {
         use crate::x509::GeneralName::{Email, Uri};
         let cn = DistinguishedName::common_name("mail");
         let nc = || nc_ext(&[], &[Email("victim.example".into())], true);
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Email("a@victim.example.".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(nc(), &cn, &[Email("a@victim.example.".into())])),
+            Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        );
         leaf_under(nc(), &cn, &[Email("a@other.example.".into())]).unwrap();
         let nc = || nc_ext(&[], &[Uri("victim.example".into())], true);
-        assert!(matches!(
-            leaf_under(nc(), &cn, &[Uri("https://victim.example./".into())]),
-            Err(Error::BadCertificate)
-        ));
+        assert_eq!(
+            why(leaf_under(
+                nc(),
+                &cn,
+                &[Uri("https://victim.example./".into())]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        );
         leaf_under(nc(), &cn, &[Uri("https://other.example./".into())]).unwrap();
     }
 
@@ -3061,21 +3116,17 @@ mod tests {
         let ambiguous = || [Uri("https://evil.example\\@victim.example/".into())];
         for excluded in ["evil.example", "victim.example"] {
             let nc = nc_ext(&[], &[Uri(excluded.into())], true);
-            assert!(
-                matches!(
-                    leaf_under(nc, &cn, &ambiguous()),
-                    Err(Error::BadCertificate)
-                ),
+            assert_eq!(
+                why(leaf_under(nc, &cn, &ambiguous())),
+                Fault::at(Reason::NameConstraint(NameForm::Uri), 0),
                 "excluded {excluded}"
             );
         }
         for permitted in ["evil.example", "victim.example"] {
             let nc = nc_ext(&[Uri(permitted.into())], &[], true);
-            assert!(
-                matches!(
-                    leaf_under(nc, &cn, &ambiguous()),
-                    Err(Error::BadCertificate)
-                ),
+            assert_eq!(
+                why(leaf_under(nc, &cn, &ambiguous())),
+                Fault::at(Reason::NameConstraint(NameForm::Uri), 0),
                 "permitted {permitted}"
             );
         }

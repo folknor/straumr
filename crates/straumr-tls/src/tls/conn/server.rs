@@ -2278,7 +2278,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // responsible for trust establishment over the recovered leaf key.
         if self.negotiated_client_cert_type == CertType::RawPublicKey {
             if chain.as_slice().len() != 1 {
-                return Err(Error::BadCertificate);
+                return Err(crate::tls::CertificateError::new(
+                    crate::tls::CertificateReason::Malformed(None),
+                )
+                .into());
             }
             let spki = chain.leaf();
             // RFC 7250 §4.4 leaves trust establishment to the application -
@@ -2988,6 +2991,7 @@ mod tests {
     use crate::test_util::{from_hex_vec, rsa_test_key_a};
     use crate::tls::ContentType;
     use crate::tls::codec::read_record;
+    use crate::tls::refusal::expect::*;
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
 
     /// An RNG that returns a fixed script of bytes, then zeros - to reproduce
@@ -3985,10 +3989,10 @@ mod tests {
         s.state = State::WaitClientCertificate;
 
         let (body, raw) = encode_client_certificate_13(&cert_der);
-        assert!(matches!(
-            s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw),
-            Err(Error::CertificateExpired)
-        ));
+        assert_eq!(
+            why(s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw)),
+            Fault::at(Reason::Expired, 0)
+        );
     }
 
     /// F1 companion (TLS 1.3): an in-window client cert is still accepted under

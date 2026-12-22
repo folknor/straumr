@@ -223,6 +223,9 @@ struct BasicParts<'a> {
 #[non_exhaustive]
 pub enum OcspCheckError {
     X509(Error),
+    /// The responder gave this error in place of a status. Nobody signs such an
+    /// answer.
+    Unsuccessful(OcspResponseStatus),
     SignaturePolicy,
     InvalidSignature,
     ResponderIssuer,
@@ -250,7 +253,10 @@ impl From<Error> for OcspCheckError {
 impl core::fmt::Display for OcspCheckError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::X509(error) => error.fmt(f),
+            Self::X509(_) => f.write_str("a structure of the OCSP response cannot be read"),
+            Self::Unsuccessful(status) => {
+                write!(f, "the OCSP responder gave no status ({status:?})")
+            }
             Self::SignaturePolicy => f.write_str("OCSP signature outside policy"),
             Self::InvalidSignature => f.write_str("invalid OCSP response signature"),
             Self::ResponderIssuer => f.write_str("wrong OCSP responder issuer"),
@@ -994,7 +1000,7 @@ impl OcspResponseBuilder {
         )
     }
 
-    fn with_status(
+    pub(crate) fn with_status(
         leaf: &Certificate,
         issuer: &Certificate,
         this_update: Time,

@@ -115,9 +115,9 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
-            Error::Der(error) => return error.fmt(f),
+            Error::Der(_) => "the encoding of the RSA key is invalid",
             Error::InvalidSaltPolicy => "PSS salt recovery is verification-only",
-            Error::Entropy(error) => return error.fmt(f),
+            Error::Entropy(_) => "no entropy for the RSA signature",
             Error::MessageTooLong => "message too long for RSA modulus",
             Error::InvalidLength => "signature length mismatch",
             Error::Verification => "RSA signature verification failed",
@@ -137,7 +137,15 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Der(cause) => Some(cause),
+            Self::Entropy(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
 
 impl From<crate::der::Error> for Error {
     fn from(value: crate::der::Error) -> Self {

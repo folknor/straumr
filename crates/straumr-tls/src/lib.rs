@@ -44,11 +44,11 @@ mod roots;
 #[cfg(feature = "ureq")]
 pub use connector::TlsConnector;
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub use roots::{NativeRoots, Skipped};
+pub use roots::{NativeRoots, RootSetting, RootsError, SkipReason, Skipped};
 #[cfg(feature = "system-trust")]
 mod system;
 #[cfg(feature = "system-trust")]
-pub use system::SystemTrust;
+pub use system::{ExtraRootError, ExtraRootFault, PlatformError, SystemTrust};
 
 #[cfg(test)]
 pub(crate) mod test_util {

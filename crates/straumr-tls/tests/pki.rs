@@ -355,8 +355,8 @@ fn pki_public_hosts() {
     use straumr_tls::{
         TlsStream,
         tls::{
-            AlertDescription, CertificateVerification, CertificateVerifier, Connection, Error,
-            PeerCertificates,
+            CertificateError, CertificateReason, CertificateVerification, CertificateVerifier,
+            Connection, Error, PeerCertificates, VerifierError,
         },
     };
 
@@ -364,7 +364,7 @@ fn pki_public_hosts() {
     /// judged at.
     struct Again(CertificatePolicy, Mutex<Vec<Option<Time>>>);
     impl CertificateVerifier for Again {
-        fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
             assert_eq!(peer.verification(), CertificateVerification::ChainAndName);
             assert_eq!(peer.verify_server_with(&self.0), Ok(()));
             // A time that is not kept fails the count below.
@@ -376,7 +376,7 @@ fn pki_public_hosts() {
     }
 
     let mozilla = RootCertStore::mozilla;
-    let expired = Some(Error::CertificateExpired);
+    let expired = Some(CertificateReason::Expired);
     for (host, name, roots, expected) in [
         ("example.com", "example.com", mozilla(), None),
         ("www.rust-lang.org", "www.rust-lang.org", mozilla(), None),
@@ -404,13 +404,13 @@ fn pki_public_hosts() {
             "github.com",
             "github.invalid",
             mozilla(),
-            Some(Error::CertificateNameMismatch),
+            Some(CertificateReason::NameMismatch),
         ),
         (
             "github.com",
             "github.com",
             RootCertStore::new(),
-            Some(Error::UnknownIssuer),
+            Some(CertificateReason::UnknownIssuer),
         ),
     ] {
         let tcp = TcpStream::connect((host, 443)).unwrap_or_else(|e| panic!("{host}: {e}"));
@@ -434,7 +434,10 @@ fn pki_public_hosts() {
         if let Some(expected) = expected {
             let e = handshake.expect_err(host);
             let error = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
-            assert_eq!(error, Some(&expected), "{host} as {name}: {e:?}");
+            let reason = error
+                .and_then(Error::certificate)
+                .map(CertificateError::reason);
+            assert_eq!(reason, Some(&expected), "{host} as {name}: {e:?}");
             assert!(times.is_empty(), "{host} as {name}");
             eprintln!("{host} as {name}: {expected:?}");
             continue;
@@ -448,21 +451,24 @@ fn pki_public_hosts() {
         let leaf = Certificate::parse_der(chain.leaf()).unwrap();
         let past = leaf.validity().unwrap().not_after.to_unix() + 1;
         let check = |policy: &CertificatePolicy, name, time: &Time| {
-            policy.verify_server_chain(chain.as_slice(), &ReferenceName::parse(name).unwrap(), time)
+            let name = ReferenceName::parse(name).unwrap();
+            policy
+                .verify_server_chain(chain.as_slice(), &name, time)
+                .map_err(|e| e.certificate().map(|refusal| refusal.reason().clone()))
         };
         assert_eq!(check(&again.0, host, time), Ok(()), "{host}");
         assert_eq!(
             check(&again.0, "github.invalid", time),
-            Err(Error::CertificateNameMismatch),
+            Err(Some(CertificateReason::NameMismatch)),
             "{host}"
         );
         assert_eq!(
             check(&again.0, host, &Time::from_unix(past)),
-            Err(Error::CertificateExpired),
+            Err(Some(CertificateReason::Expired)),
             "{host}"
         );
-        // Which error depends on what else the server sent: an unusable copy
-        // of its root makes it `BadCertificate`.
+        // Which reason depends on what else the server sent, an unusable copy
+        // of its root for one.
         let nobody = CertificatePolicy::new(RootCertStore::new());
         assert!(check(&nobody, host, time).is_err(), "{host}");
         eprintln!("{host} {:?}", leaf.issuer().unwrap().common_name);

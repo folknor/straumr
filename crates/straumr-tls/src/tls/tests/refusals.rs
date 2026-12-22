@@ -1,0 +1,467 @@
+//! What each end reports when a peer is refused, over the wire: the reason and
+//! the certificate it is about at the end that refuses, the alert at the other.
+
+use super::options::*;
+use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
+use crate::tls::pair::run;
+use crate::tls::refusal::expect::*;
+use crate::tls::{
+    AlertDescription, CertificateError, CertificatePolicy, CertificateVerifier, ClientAuth, Config,
+    ConfigBuilder, Connection, Error, PeerCertificates, ProtocolVersion, SigningKey, VerifierError,
+};
+use crate::x509::{AnyPublicKey, CertSigner, Certificate, DistinguishedName, Time, Validity};
+use alloc::{string::ToString, sync::Arc, vec, vec::Vec};
+use core::error::Error as _;
+
+const VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
+
+type Verdict = Result<(), Error>;
+
+/// The verdict of the client and of the server.
+fn connect(client: ConfigBuilder, server: ConfigBuilder) -> (Verdict, Verdict) {
+    let client = client.build().unwrap();
+    let server = server.build().unwrap();
+    let out = run(
+        &mut Connection::client(&client).unwrap(),
+        &mut Connection::server(&server).unwrap(),
+    );
+    (out.client, out.server)
+}
+
+fn hears(code: u8) -> Verdict {
+    Err(Error::AlertReceived(AlertDescription::from_u8(code)))
+}
+
+/// Both ends of one kind of connection, where either can be the one that
+/// refuses.
+struct Ends {
+    ca: CaFixture,
+    server: (Vec<u8>, SigningKey),
+    client: (Vec<u8>, SigningKey),
+}
+
+impl Ends {
+    fn new() -> Self {
+        let ca = CaFixture::new(b"refusal-ca");
+        Self {
+            server: ca.issue(b"refusal-server", HOST, 2, &validity()),
+            client: ca.issue(b"refusal-client", "client.example", 3, &validity()),
+            ca,
+        }
+    }
+
+    /// A server that asks for no certificate.
+    fn server(&self, v: ProtocolVersion) -> ConfigBuilder {
+        server_builder(v, v, vec![self.server.0.clone()], self.server.1.clone())
+    }
+
+    /// A server that insists on one.
+    fn asking(&self, v: ProtocolVersion) -> ConfigBuilder {
+        self.server(v)
+            .client_auth(ClientAuth::new(self.ca.roots(), true))
+            .verification_time(now())
+    }
+
+    /// A client that has one, and takes any server.
+    fn identified(&self, v: ProtocolVersion) -> ConfigBuilder {
+        unverifying_client(v, v).identity(vec![self.client.0.clone()], self.client.1.clone())
+    }
+}
+
+/// A peer without the key its certificate names is told so, and nothing is said
+/// against the certificate (RFC 8446 section 4.4.3, RFC 5246 section 7.4.8).
+#[test]
+fn a_peer_without_the_key_of_its_certificate_is_no_bad_certificate() {
+    let ends = Ends::new();
+    let stolen = SigningKey::Ecdsa(ecdsa_key(b"refusal-other"));
+    for v in VERSIONS {
+        let client = verifying_client(v, v, ends.ca.roots());
+        let server = server_builder(v, v, vec![ends.server.0.clone()], stolen.clone());
+        let expected = (Err(Error::DecryptError), hears(51));
+        assert_eq!(connect(client, server), expected, "{v:?}");
+
+        let client = unverifying_client(v, v).identity(vec![ends.client.0.clone()], stolen.clone());
+        let expected = (hears(51), Err(Error::DecryptError));
+        assert_eq!(connect(client, ends.asking(v)), expected, "{v:?}");
+    }
+}
+
+/// TLS 1.2 and TLS 1.3 give one scheme number to two algorithms: ECDSA with any
+/// curve and with P-256. A policy that permits only the second refuses the
+/// signature in TLS 1.2, and says which one it would have to permit. The leaf is
+/// pinned, so no signature in a chain comes before that.
+#[test]
+fn a_signature_outside_the_policy_names_the_algorithm() {
+    let ends = Ends::new();
+    let policy = || SignaturePolicy::empty().permit(AlgorithmId::EcdsaP256Sha256);
+    let refused = || {
+        Err(Error::DisallowedSignature {
+            scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
+            algorithm: AlgorithmId::EcdsaSha256AnyCurve,
+        })
+    };
+    for v in VERSIONS {
+        let as_client = connect(
+            verifying_client(v, v, roots_of(&ends.server.0)).signature_policy(policy()),
+            ends.server(v),
+        );
+        let as_server = connect(
+            ends.identified(v),
+            ends.server(v)
+                .client_auth(ClientAuth::new(roots_of(&ends.client.0), true))
+                .verification_time(now())
+                .signature_policy(policy()),
+        );
+        if v == ProtocolVersion::TLSv1_3 {
+            assert_eq!(as_client, (Ok(()), Ok(())));
+            assert_eq!(as_server, (Ok(()), Ok(())));
+        } else {
+            assert_eq!(as_client, (refused(), hears(51)));
+            assert_eq!(as_server, (hears(51), refused()));
+        }
+    }
+}
+
+/// `certificate_required` is an alert of TLS 1.3 alone. A TLS 1.2 server that
+/// misses a certificate says `handshake_failure` (RFC 5246 section 7.4.6).
+#[test]
+fn a_missing_client_certificate_has_the_alert_of_its_version() {
+    let ends = Ends::new();
+    for (v, code) in VERSIONS.into_iter().zip([40, 116]) {
+        let expected = (hears(code), Err(Error::CertificateRequired));
+        assert_eq!(connect(unverifying_client(v, v), ends.asking(v)), expected);
+    }
+}
+
+/// Gives the same answer to every question.
+struct Answers(VerifierError);
+impl CertificateVerifier for Answers {
+    fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+        Err(self.0.clone())
+    }
+}
+
+/// `internal_error` means that the verifier could not check, however it is
+/// spelled. A closure code goes out as the same alert, since it could not end a
+/// handshake, and is a refusal all the same. So in either role, and for a
+/// verifier in place of the built-in one as for one beside it.
+#[test]
+fn a_verifier_that_cannot_check_is_told_from_one_that_refuses() {
+    use AlertDescription as A;
+    let ends = Ends::new();
+    let alert = |alert: A| VerifierError::from(alert);
+    let reasoned = CertificateError::new(Reason::Purpose).with_alert(A::InternalError);
+    // What the verifier says, the alert that goes out, and whether it could
+    // check.
+    for (answer, code, checked) in [
+        (alert(A::InternalError), 80, false),
+        (alert(A::Unknown(80)), 80, false),
+        (reasoned.into(), 80, false),
+        (VerifierError::unavailable("broken"), 80, false),
+        (alert(A::CloseNotify), 80, true),
+        (alert(A::Unknown(0)), 80, true),
+        (alert(A::UserCanceled), 80, true),
+        (alert(A::Unknown(90)), 80, true),
+        (alert(A::Unknown(48)), 48, true),
+        (alert(A::AccessDenied), 49, true),
+        // Its own choice, in TLS 1.2 too.
+        (alert(A::CertificateRequired), 116, true),
+    ] {
+        let verifier = || Arc::new(Answers(answer.clone()));
+        let judge = |result: Verdict| {
+            let error = result.unwrap_err();
+            if checked {
+                let VerifierError::Refused(refusal) = &answer else {
+                    unreachable!()
+                };
+                assert_eq!(error, Error::Certificate(refusal.clone()));
+            } else {
+                assert!(matches!(error, Error::VerifierUnavailable(_)), "{error:?}");
+                assert_eq!(error.certificate(), None);
+                let Error::VerifierUnavailable(unavailable) = &error else {
+                    unreachable!()
+                };
+                // What it said stays to be had, but nothing in the chain of
+                // causes claims that the certificate was refused.
+                match &answer {
+                    VerifierError::Refused(refusal) => {
+                        assert_eq!(unavailable.answer(), Some(refusal));
+                        assert!(error.source().is_none());
+                        let said = error.to_string();
+                        assert!(said.ends_with("it answered internal_error"), "{said}");
+                    }
+                    VerifierError::Unavailable(_) => {
+                        assert_eq!(unavailable.answer(), None);
+                        assert_eq!(error.source().unwrap().to_string(), "broken");
+                    }
+                }
+            }
+        };
+        for v in VERSIONS {
+            let platform = Config::builder()
+                .os_rng()
+                .versions(v, v)
+                .server_name(HOST)
+                .platform_verifier(verifier());
+            for client in [
+                verifying_client(v, v, ends.ca.roots()).certificate_verifier(verifier()),
+                unverifying_client(v, v).certificate_verifier(verifier()),
+                platform,
+            ] {
+                let (client, server) = connect(client, ends.server(v));
+                judge(client);
+                assert_eq!(server, hears(code), "{v:?} {answer:?}");
+            }
+            let (client, server) = connect(
+                ends.identified(v),
+                ends.asking(v).certificate_verifier(verifier()),
+            );
+            judge(server);
+            assert_eq!(client, hears(code), "{v:?} {answer:?}");
+        }
+    }
+}
+
+/// A clock that does not know the time.
+struct Stopped;
+impl crate::tls::Clock for Stopped {
+    fn unix_seconds(&self) -> Option<u64> {
+        None
+    }
+    fn monotonic(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
+/// Without a time nothing can be judged, whoever would do it, and nobody's
+/// certificate is to blame.
+#[test]
+fn without_a_clock_no_certificate_is_blamed() {
+    let ends = Ends::new();
+    let borrows = || Delegate::new(CertificatePolicy::new(ends.ca.roots()));
+    for v in VERSIONS {
+        let client = || {
+            Config::builder()
+                .os_rng()
+                .versions(v, v)
+                .server_name(HOST)
+                .clock(Arc::new(Stopped))
+        };
+        let (result, server) = connect(client().roots(ends.ca.roots()), ends.server(v));
+        assert_eq!(
+            (result, server),
+            (Err(Error::NoVerificationTime), hears(80))
+        );
+        // Only the verifier misses it, and `?` in it says what it missed.
+        for client in [
+            client()
+                .verify_certificates(false)
+                .certificate_verifier(borrows()),
+            client().platform_verifier(borrows()),
+        ] {
+            let (result, server) = connect(client, ends.server(v));
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::VerifierUnavailable(_)), "{error:?}");
+            let cause = error.source().unwrap().downcast_ref::<Error>();
+            assert_eq!(cause, Some(&Error::NoVerificationTime));
+            assert_eq!(server, hears(80));
+        }
+
+        let server = ends
+            .server(v)
+            .client_auth(ClientAuth::new(ends.ca.roots(), true))
+            .clock(Arc::new(Stopped));
+        let expected = (hears(80), Err(Error::NoVerificationTime));
+        assert_eq!(connect(ends.identified(v), server), expected);
+    }
+}
+
+/// A platform says that an issuer is unknown, and only a look at the leaf tells
+/// that there is none to know. Any closer answer stands as it is, and so does
+/// one about another certificate.
+#[test]
+fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
+    use AlertDescription as A;
+    let ends = Ends::new();
+    let own_key = ecdsa_key(b"refusal-own");
+    let own = (
+        self_signed(&CertSigner::Ecdsa(&own_key), &validity()),
+        SigningKey::Ecdsa(own_key),
+    );
+    // Its own issuer by name alone, as after a change of keys.
+    let renamed = {
+        let key = ecdsa_key(b"refusal-renamed");
+        let name = DistinguishedName::common_name(HOST);
+        let der = Certificate::issue_general(
+            &CertSigner::Ecdsa(&ends.ca.ca_key),
+            &name,
+            &name,
+            &AnyPublicKey::Ecdsa(key.public_key()),
+            &validity(),
+            6,
+            false,
+            &[HOST],
+        )
+        .unwrap()
+        .to_der()
+        .to_vec();
+        (der, SigningKey::Ecdsa(key))
+    };
+    let with = |reason: Reason| CertificateError::new(reason);
+    let coded = Reason::Verifier { code: Some(7) };
+    for (answer, refined) in [
+        (VerifierError::from(A::UnknownCa), true),
+        (A::Unknown(48).into(), true),
+        (Reason::UnknownIssuer.into(), true),
+        (with(Reason::UnknownIssuer).at(0).into(), true),
+        (with(Reason::UnknownIssuer).at(1).into(), false),
+        (
+            with(Reason::UnknownIssuer)
+                .with_alert(A::AccessDenied)
+                .into(),
+            false,
+        ),
+        (with(coded).with_alert(A::UnknownCa).into(), false),
+        (with(Reason::Expired).with_alert(A::UnknownCa).into(), false),
+        (A::BadCertificate.into(), false),
+    ] {
+        let VerifierError::Refused(said) = &answer else {
+            unreachable!()
+        };
+        for v in VERSIONS {
+            for (identity, self_signed) in [(&own, true), (&renamed, false), (&ends.server, false)]
+            {
+                let client = Config::builder()
+                    .os_rng()
+                    .versions(v, v)
+                    .server_name(HOST)
+                    .platform_verifier(Arc::new(Answers(answer.clone())));
+                let server = server_builder(v, v, vec![identity.0.clone()], identity.1.clone());
+                let expected = if refined && self_signed {
+                    refused(Reason::SelfSigned)
+                } else {
+                    Error::Certificate(said.clone())
+                };
+                let heard = hears(said.alert().as_u8());
+                assert_eq!(connect(client, server), (Err(expected), heard), "{said:?}");
+            }
+        }
+    }
+}
+
+/// A leaf whose key cannot sign, or is of no kind this crate knows, is refused
+/// for its key, and one whose key cannot exist as malformed. The signature on
+/// the leaf is in order, and whether the chain is verified makes no difference.
+#[test]
+fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
+    use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
+    let ends = Ends::new();
+    let agreement = AnyPublicKey::X25519(crate::ec::x25519::X25519PublicKey::from_bytes([9; 32]));
+    let unknown = encode_sequence(
+        &[
+            encode_sequence(&oid_tlv(&[1, 2, 3, 4])),
+            encode_bit_string(&[9; 32]),
+        ]
+        .concat(),
+    );
+    let mut off_curve = vec![4];
+    off_curve.resize(65, 0);
+    let p256 = [
+        oid_tlv(crate::x509::oid::EC_PUBLIC_KEY),
+        oid_tlv(crate::x509::oid::PRIME256V1),
+    ]
+    .concat();
+    let impossible =
+        encode_sequence(&[encode_sequence(&p256), encode_bit_string(&off_curve)].concat());
+    let no_point = crate::x509::Error::Ec(crate::ec::Error::InvalidInput);
+    let signer = CertSigner::Ecdsa(&ends.ca.ca_key);
+    let algorithm = signer.algorithm_identifier();
+    for (spki, reason) in [
+        (agreement.to_spki_der(), Reason::DisallowedKey),
+        (unknown, Reason::DisallowedKey),
+        (impossible, Reason::Malformed(Some(no_point))),
+    ] {
+        let tbs = crate::x509::cert::build_tbs_raw(
+            5,
+            &ends.ca.ca_name,
+            &DistinguishedName::common_name(HOST),
+            &validity(),
+            &spki,
+            &algorithm,
+            &crate::x509::cert::legacy_extensions(false, &[HOST]),
+        )
+        .unwrap();
+        let signature = signer.sign(&tbs).unwrap();
+        let der =
+            encode_sequence(&[tbs, algorithm.clone(), encode_bit_string(&signature)].concat());
+        for v in VERSIONS {
+            for client in [
+                verifying_client(v, v, ends.ca.roots()),
+                unverifying_client(v, v),
+            ] {
+                let server = server_builder(v, v, vec![der.clone()], ends.server.1.clone());
+                let expected = (Err(refused(reason.clone())), hears(42));
+                assert_eq!(connect(client, server), expected, "{v:?}");
+            }
+        }
+    }
+}
+
+/// The refusal names the certificate to look at, and what is wrong with it is
+/// one step down the chain of causes. The leaf is fine.
+#[test]
+fn an_expired_intermediate_is_named() {
+    let root = CaFixture::new(b"refusal-root");
+    let key = ecdsa_key(b"refusal-middle");
+    let name = DistinguishedName::common_name("refusal-middle");
+    let middle = |validity: &Validity| {
+        Certificate::issue_general(
+            &CertSigner::Ecdsa(&root.ca_key),
+            &root.ca_name,
+            &name,
+            &AnyPublicKey::Ecdsa(key.public_key()),
+            validity,
+            2,
+            true,
+            &[],
+        )
+        .unwrap()
+        .to_der()
+        .to_vec()
+    };
+    let old = middle(&Validity::new(
+        Time::utc(2020, 1, 1, 0, 0, 0),
+        Time::utc(2021, 1, 1, 0, 0, 0),
+    ));
+    let leaf_key = ecdsa_key(b"refusal-below");
+    let leaf = Certificate::issue_general(
+        &CertSigner::Ecdsa(&key),
+        &name,
+        &DistinguishedName::common_name(HOST),
+        &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+        &validity(),
+        3,
+        false,
+        &[HOST],
+    )
+    .unwrap()
+    .to_der()
+    .to_vec();
+    for v in VERSIONS {
+        let connect = |middle: &[u8]| {
+            let chain = vec![leaf.clone(), middle.to_vec()];
+            let server = server_builder(v, v, chain, SigningKey::Ecdsa(leaf_key.clone()));
+            connect(verifying_client(v, v, root.roots()), server)
+        };
+        assert_eq!(connect(&middle(&validity())), (Ok(()), Ok(())));
+        let (client, server) = connect(&old);
+        let error = client.unwrap_err();
+        assert_eq!(server, hears(42));
+        assert_eq!(
+            why_err(&error),
+            Fault::at(Reason::RejectedIssuerCandidate(Reason::Expired.into()), 1)
+        );
+        let cause = error.source().unwrap().downcast_ref::<Reason>();
+        assert_eq!(cause, Some(&Reason::Expired));
+    }
+}

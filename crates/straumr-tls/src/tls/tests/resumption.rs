@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::refusal::expect::*;
 
 #[test]
 fn pki_platform_requires_a_name_and_runs_before_resumption() {
@@ -35,9 +36,9 @@ fn pki_platform_requires_a_name_and_runs_before_resumption() {
                 assert!(client.take_session().is_none());
             } else {
                 let expected = if ok {
-                    Error::CertificateNameMismatch
+                    refused(Reason::NameMismatch)
                 } else {
-                    Error::CertificateRejected(AlertDescription::BadCertificate)
+                    by_alert(AlertDescription::BadCertificate)
                 };
                 assert_eq!(try_drive_pair(&mut client, &mut peer).err(), Some(expected));
             }
@@ -75,7 +76,10 @@ fn pki_platform_requires_a_name_and_runs_before_resumption() {
 fn platform_verifier_hostname_exemption() {
     struct Exempt(Result<(), AlertDescription>);
     impl crate::tls::CertificateVerifier for Exempt {
-        fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        fn verify(
+            &self,
+            peer: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<(), crate::tls::VerifierError> {
             assert!(peer.name_exempt && peer.peer_is_server);
             assert_eq!(
                 peer.verification,
@@ -85,7 +89,7 @@ fn platform_verifier_hostname_exemption() {
                 peer.server_name,
                 crate::tls::ReferenceName::parse("alias.example").as_ref()
             );
-            self.0
+            Ok(self.0?)
         }
     }
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
@@ -122,8 +126,12 @@ fn platform_verifier_hostname_exemption() {
             assert!(connect(exempt(Err(alert))).0.is_some());
         }
         assert_eq!(
-            connect(exempt(Ok(())).platform_verifier(Arc::new(Exempt(Ok(()))))).0,
-            Some(Error::CertificateNameMismatch)
+            why_err(
+                connect(exempt(Ok(())).platform_verifier(Arc::new(Exempt(Ok(())))))
+                    .0
+                    .unwrap()
+            ),
+            Fault::at(Reason::NameMismatch, 0)
         );
     }
 }
@@ -163,7 +171,7 @@ fn hostname_exemption_does_not_reach_resumption() {
         let mismatched = session(exempt("alias.example"));
         assert_eq!(
             resume(strict("alias.example"), mismatched.clone()),
-            (Some(Error::CertificateNameMismatch), false)
+            (Some(refused(Reason::NameMismatch)), false)
         );
         assert_eq!(resume(exempt("alias.example"), mismatched), (None, false));
         // Good evidence is good evidence, wherever it was gathered.

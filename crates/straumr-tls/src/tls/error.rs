@@ -175,21 +175,30 @@ pub enum Error {
     HandshakeFailure,
     /// The negotiated/offered version is unsupported.
     UnsupportedVersion,
-    /// The peer's certificate could not be validated (maps to
-    /// `bad_certificate`): it is malformed, a chain signature does not verify
-    /// or uses an algorithm / key size the signature policy refuses, a
-    /// constraint is violated, or the key is distrusted. The more specific
-    /// failures have variants of their own:
-    /// [`CertificateNameMismatch`](Self::CertificateNameMismatch),
-    /// [`UnknownIssuer`](Self::UnknownIssuer),
-    /// [`SelfSignedCertificate`](Self::SelfSignedCertificate),
-    /// [`CertificateExpired`](Self::CertificateExpired),
-    /// [`CertificateRevoked`](Self::CertificateRevoked) and, for a
-    /// [`CertificateVerifier`](crate::tls::CertificateVerifier) rejection,
-    /// [`CertificateRejected`](Self::CertificateRejected).
-    BadCertificate,
-    /// The bounded certificate path search exhausted its work allowance.
-    PathLimit,
+    /// The peer's certificate or raw public key was refused, or a chain that
+    /// does not lead from it to a trust anchor.
+    /// [`CertificateError::reason`](super::CertificateError::reason) says why,
+    /// and [`alert`](super::CertificateError::alert) is sent.
+    Certificate(super::CertificateError),
+    /// The [`CertificateVerifier`](crate::tls::CertificateVerifier) could not
+    /// check the peer's certificate, which says nothing about it. The cause is
+    /// the `source()`. Maps to `internal_error`.
+    VerifierUnavailable(super::VerifierUnavailable),
+    /// The peer signed the handshake under a scheme that is refused by this
+    /// side's [`SignaturePolicy`](crate::signature_registry::SignaturePolicy).
+    /// Nothing is said about its certificate. In TLS 1.2 an ECDSA scheme
+    /// stands for a hash with any curve, a different algorithm to the policy
+    /// than the one with a fixed curve that TLS 1.3 knows by the same number.
+    /// Maps to `decrypt_error`, as a signature that does not verify.
+    DisallowedSignature {
+        /// The scheme on the wire.
+        scheme: crate::signature_registry::SignatureScheme,
+        /// What the policy would have to permit for handshakes.
+        algorithm: crate::signature_registry::AlgorithmId,
+    },
+    /// The two sides have no kind of certificate in common, X.509 or raw
+    /// public key (RFC 7250). Maps to `unsupported_certificate`.
+    NoCommonCertificateType,
     /// The stream received too many bytes without application data.
     QuietLimit,
     /// The transport ended before the peer sent close_notify.
@@ -234,63 +243,19 @@ pub enum Error {
     /// mandatory for it (RFC 8446 §9.2 - e.g. a `CertificateRequest`
     /// without `signature_algorithms`, §4.3.2). Maps to `missing_extension`.
     MissingExtension,
-    /// A PSK binder failed to verify, or another signed handshake-context
-    /// authenticator was invalid. Maps to `decrypt_error` (RFC 8446 §6).
+    /// A PSK binder, a `Finished` or the peer's handshake signature failed to
+    /// verify. Maps to `decrypt_error` (RFC 8446 §6).
     DecryptError,
     /// Server required a client certificate but the client did not present
-    /// one. Maps to `certificate_required`.
+    /// one. Maps to `certificate_required`, which TLS 1.2 does not have:
+    /// there it is `handshake_failure` (RFC 5246 §7.4.6).
     CertificateRequired,
-    /// The peer's chain does not lead to a trust anchor: the issuer of its
-    /// topmost certificate is neither in the trust store nor in the chain.
-    /// Maps to `unknown_ca` (48), as in OpenSSL and rustls. A peer whose own
-    /// certificate is self-signed gives
-    /// [`SelfSignedCertificate`](Self::SelfSignedCertificate) instead.
-    UnknownIssuer,
-    /// The peer's own certificate is signed with its own key and is not
-    /// trusted. Nothing else is said about it: the name has not been checked.
-    /// Maps to `unknown_ca` (48).
-    SelfSignedCertificate,
-    /// The certificate is trusted but was not issued for the name the client
-    /// asked for. Maps to `bad_certificate` (42).
-    CertificateNameMismatch,
-    /// A certificate in the peer's chain is outside its validity period at
-    /// the verification time: expired, or not yet valid. Maps to
-    /// `certificate_expired` (45), as in OpenSSL and rustls.
-    CertificateExpired,
     /// There is no time to check the peer's certificate validity at: no
     /// [`Config::verification_time`](crate::tls::Config::verification_time)
     /// is pinned and the [`Clock`](crate::tls::Clock) has no reading (a
     /// `no_std` build without one). Says nothing about the certificate.
     /// Maps to `internal_error`.
     NoVerificationTime,
-    /// The handshake was refused with this alert: a
-    /// [`CertificateVerifier`](crate::tls::CertificateVerifier) rejected the
-    /// peer's certificate. Closure codes (0 and 90) are invalid here and
-    /// become internal_error on the wire.
-    CertificateRejected(AlertDescription),
-    /// The peer's certificate (or one in its chain) is revoked: a stapled
-    /// OCSP response (RFC 6066 + RFC 6960) reports it `revoked`, or a CRL in
-    /// [`Config::crls`](crate::tls::Config::crls) (or a stapled one) lists
-    /// it. Maps to `certificate_revoked` (44).
-    CertificateRevoked,
-    /// An OCSP response stapled on the leaf or on an intermediate of the path
-    /// is malformed, signed by an unrecognised authority, outside its validity
-    /// window, or does not report its certificate as good, and no path does
-    /// without it. Also given for any response on a CA-issued leaf that is
-    /// trusted only as itself: without the CA there is nobody to judge it by.
-    /// A fault in the TLS framing around it
-    /// is [`Decode`](Self::Decode) or
-    /// [`IllegalParameter`](Self::IllegalParameter). Maps to
-    /// `bad_certificate_status_response` (113).
-    OcspResponseInvalid,
-    /// A CRL the server stapled at this client's
-    /// [request](crate::tls::ConfigBuilder::request_stapled_crl) cannot be
-    /// read: it is malformed, or has an extension this crate would have to
-    /// act on and cannot. A CRL that reads but cannot be used gives
-    /// [`BadCertificate`](Self::BadCertificate) if the path depends on it, and
-    /// any other fault of the certificate is reported instead of this one.
-    /// Maps to `bad_certificate`.
-    StapledCrlInvalid(super::StoreError),
     /// A verifying client was configured without a reference identity.
     /// Neither a missing name nor an empty string identifies a peer.
     MissingServerName,
@@ -302,15 +267,6 @@ pub enum Error {
     Config(super::config::ConfigError),
     /// The configured entropy source could not fulfill a request.
     Entropy(crate::rng::RngError),
-    /// The signing key handed to
-    /// [`ConfigBuilder::try_identity`](crate::tls::ConfigBuilder::try_identity)
-    /// (or the public key a [`HandshakeSigner`](crate::tls::HandshakeSigner)
-    /// declares to
-    /// [`try_private_key`](crate::tls::ConfigBuilder::try_private_key)) is
-    /// not the key the leaf certificate certifies. Without this check the
-    /// mismatch only surfaces as an opaque signature failure on the *peer*
-    /// after the handshake has been running for a round trip.
-    IdentityKeyMismatch,
     /// The signing key cannot produce a handshake signature for this version.
     UnsupportedKeyType,
     /// The local signer cannot sign under the requested IANA scheme.
@@ -342,8 +298,16 @@ impl core::fmt::Display for Error {
             Error::BadRecordMac => f.write_str("TLS record authentication failed"),
             Error::HandshakeFailure => f.write_str("TLS handshake failure"),
             Error::UnsupportedVersion => f.write_str("unsupported TLS version"),
-            Error::PathLimit => f.write_str("certificate path work limit exceeded"),
-            Error::BadCertificate => f.write_str("invalid certificate"),
+            Error::Certificate(refusal) => refusal.fmt(f),
+            Error::VerifierUnavailable(cause) => cause.fmt(f),
+            Error::DisallowedSignature { scheme, algorithm } => write!(
+                f,
+                "the peer signed under scheme {:#06x} ({algorithm}), which the signature policy refuses",
+                scheme.0
+            ),
+            Error::NoCommonCertificateType => {
+                f.write_str("no certificate type in common with the peer")
+            }
             Error::QuietLimit => f.write_str("too much TLS traffic without data"),
             Error::Truncated => f.write_str("TLS EOF without close_notify"),
             Error::OutputQueued => f.write_str("TLS output is still queued"),
@@ -357,36 +321,19 @@ impl core::fmt::Display for Error {
             Error::NoApplicationProtocol => f.write_str("no ALPN overlap with peer"),
             Error::UnsupportedExtension => f.write_str("peer sent an extension we did not offer"),
             Error::MissingExtension => f.write_str("peer omitted a mandatory extension"),
-            Error::DecryptError => f.write_str("TLS handshake decrypt error (binder/MAC)"),
+            Error::DecryptError => f.write_str("TLS handshake signature, binder or MAC is wrong"),
             Error::InappropriateFallback => {
                 f.write_str("TLS_FALLBACK_SCSV offered below our maximum version")
             }
             Error::CertificateRequired => f.write_str("server required a client certificate"),
-            Error::CertificateRevoked => f.write_str("peer certificate revoked"),
-            Error::UnknownIssuer => f.write_str("peer certificate issued by an unknown CA"),
-            Error::SelfSignedCertificate => {
-                f.write_str("peer certificate is self-signed and not trusted")
-            }
-            Error::CertificateNameMismatch => {
-                f.write_str("peer certificate is not valid for the requested name")
-            }
-            Error::CertificateExpired => f.write_str("peer certificate expired or not yet valid"),
             Error::NoVerificationTime => {
                 f.write_str("no clock reading or verification_time to check certificates at")
             }
-            Error::CertificateRejected(a) => {
-                write!(f, "peer certificate rejected by the verifier ({a:?})")
-            }
-            Error::OcspResponseInvalid => f.write_str("stapled OCSP response invalid"),
-            Error::StapledCrlInvalid(refusal) => write!(f, "stapled CRL refused: {refusal}"),
             Error::MissingServerName => {
                 f.write_str("client Config has no server_name (SNI / verify reference)")
             }
-            Error::Config(error) => write!(f, "unusable TLS configuration: {error}"),
-            Error::Entropy(error) => error.fmt(f),
-            Error::IdentityKeyMismatch => {
-                f.write_str("signing key does not match the leaf certificate's public key")
-            }
+            Error::Config(_) => f.write_str("the TLS configuration cannot be used"),
+            Error::Entropy(_) => f.write_str("no entropy for the TLS connection"),
             Error::UnsupportedSignatureScheme(scheme) => {
                 write!(f, "signing key cannot sign under scheme {scheme:#06x}")
             }
@@ -407,7 +354,33 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Certificate(refusal) => refusal.source(),
+            Self::VerifierUnavailable(cause) => cause.source(),
+            Self::Config(cause) => Some(cause),
+            Self::Entropy(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
+
+/// Every fallible call of the engines returns one, so what a refusal carries is
+/// behind a pointer.
+const _: () = assert!(size_of::<Error>() <= size_of::<[usize; 8]>());
+
+impl From<super::CertificateError> for Error {
+    fn from(refusal: super::CertificateError) -> Self {
+        Error::Certificate(refusal)
+    }
+}
+
+impl From<super::pki::Fault> for Error {
+    fn from(fault: super::pki::Fault) -> Self {
+        Error::Certificate(fault.into())
+    }
+}
 
 impl From<super::config::ConfigError> for Error {
     fn from(error: super::config::ConfigError) -> Self {
@@ -427,35 +400,14 @@ impl Error {
         error.get_ref()?.downcast_ref()
     }
 
-    /// `true` for every error that says the peer's certificate was not
-    /// accepted: [`BadCertificate`](Self::BadCertificate),
-    /// [`PathLimit`](Self::PathLimit),
-    /// [`CertificateNameMismatch`](Self::CertificateNameMismatch),
-    /// [`UnknownIssuer`](Self::UnknownIssuer),
-    /// [`SelfSignedCertificate`](Self::SelfSignedCertificate),
-    /// [`CertificateExpired`](Self::CertificateExpired),
-    /// [`CertificateRevoked`](Self::CertificateRevoked),
-    /// [`OcspResponseInvalid`](Self::OcspResponseInvalid),
-    /// [`StapledCrlInvalid`](Self::StapledCrlInvalid) and
-    /// [`CertificateRejected`](Self::CertificateRejected). Handy for code
-    /// that matched `BadCertificate` alone before the specific chain
-    /// failures got variants of their own. A verifier that answered
-    /// `internal_error` could not check, which says nothing about the
-    /// certificate and is not counted.
-    pub fn is_certificate_error(&self) -> bool {
-        matches!(
-            self,
-            Error::BadCertificate
-                | Error::PathLimit
-                | Error::CertificateNameMismatch
-                | Error::UnknownIssuer
-                | Error::SelfSignedCertificate
-                | Error::CertificateExpired
-                | Error::CertificateRevoked
-                | Error::OcspResponseInvalid
-                | Error::StapledCrlInvalid(_)
-                | Error::CertificateRejected(_)
-        ) && *self != Error::CertificateRejected(AlertDescription::InternalError)
+    /// The refusal, if the peer's certificate was refused here. An alert the
+    /// peer sent about our own certificate is none, and neither is a verifier
+    /// that could not check.
+    pub fn certificate(&self) -> Option<&super::CertificateError> {
+        match self {
+            Error::Certificate(refusal) => Some(refusal),
+            _ => None,
+        }
     }
 
     /// The fatal alert for a local failure, shared across roles and versions.
@@ -469,22 +421,15 @@ impl Error {
             Self::BadRecordMac => A::BadRecordMac,
             Self::HandshakeFailure | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
             Self::UnsupportedVersion => A::ProtocolVersion,
-            Self::BadCertificate
-            | Self::PathLimit
-            | Self::CertificateNameMismatch
-            | Self::StapledCrlInvalid(_) => A::BadCertificate,
-            Self::OcspResponseInvalid => A::BadCertificateStatusResponse,
-            Self::UnknownIssuer | Self::SelfSignedCertificate => A::UnknownCa,
-            Self::CertificateExpired => A::CertificateExpired,
-            Self::CertificateRevoked => A::CertificateRevoked,
-            Self::CertificateRejected(alert) => alert.for_abort(),
+            Self::Certificate(refusal) => refusal.alert(),
+            Self::NoCommonCertificateType => A::UnsupportedCertificate,
             Self::PeerFlood | Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
             Self::RecordOverflow => A::RecordOverflow,
             Self::InappropriateFallback => A::InappropriateFallback,
             Self::NoApplicationProtocol => A::NoApplicationProtocol,
             Self::UnsupportedExtension => A::UnsupportedExtension,
             Self::MissingExtension => A::MissingExtension,
-            Self::DecryptError => A::DecryptError,
+            Self::DecryptError | Self::DisallowedSignature { .. } => A::DecryptError,
             Self::CertificateRequired => A::CertificateRequired,
             Self::QuietLimit
             | Self::Truncated
@@ -493,10 +438,10 @@ impl Error {
             | Self::InappropriateState
             | Self::TooManyRecords
             | Self::NoVerificationTime
+            | Self::VerifierUnavailable(_)
             | Self::MissingServerName
             | Self::Config(_)
             | Self::Entropy(_)
-            | Self::IdentityKeyMismatch
             | Self::UnsupportedSignatureScheme(_)
             | Self::UnsupportedKeyType
             | Self::EarlyDataLimit
@@ -506,39 +451,71 @@ impl Error {
         }
     }
 
-    /// The TLS alert for a local refusal of the peer certificate. Built-in
-    /// and platform verifiers use the same mapping. An alert received from
-    /// the peer does not indicate a local certificate refusal.
-    pub fn certificate_rejection(&self) -> Option<AlertDescription> {
-        self.is_certificate_error().then(|| self.alert())
+    /// [`alert`](Self::alert) in TLS 1.2, which has no `certificate_required`.
+    /// By the error and not by its alert: a verifier may choose any code.
+    pub(crate) fn alert_tls12(&self) -> AlertDescription {
+        match self {
+            Self::CertificateRequired => AlertDescription::HandshakeFailure,
+            _ => self.alert(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{AlertDescription as A, Error};
+    use crate::tls::pki::{CertificateReason as Reason, OcspRefusal, PathLimit};
 
     #[test]
     fn shared_failure_alerts() {
         for (error, code) in [
             (Error::NotTls, 10),
             (Error::ExtendedMasterSecretRequired, 40),
-            (Error::PathLimit, 42),
-            (Error::CertificateRevoked, 44),
-            (Error::SelfSignedCertificate, 48),
-            (Error::CertificateRejected(A::AccessDenied), 49),
+            (Error::NoCommonCertificateType, 43),
+            (Error::DecryptError, 51),
             (Error::NoVerificationTime, 80),
             (Error::OutputBufferFull, 80),
             (Error::UnsupportedKeyType, 80),
             (Error::UnsupportedSignatureScheme(0xffff), 80),
-            (Error::IdentityKeyMismatch, 80),
             (Error::InappropriateFallback, 86),
             (Error::MissingExtension, 109),
             (Error::UnsupportedExtension, 110),
-            (Error::OcspResponseInvalid, 113),
         ] {
             assert_eq!(error.alert(), A::from_u8(code));
             assert_eq!(error.alert().as_u8(), code);
+            assert_eq!(error.alert_tls12(), error.alert());
+            assert_eq!(error.certificate(), None);
         }
+        assert_eq!(Error::CertificateRequired.alert(), A::CertificateRequired);
+        assert_eq!(
+            Error::CertificateRequired.alert_tls12(),
+            A::HandshakeFailure
+        );
+    }
+
+    #[test]
+    fn built_in_refusals_have_these_alerts() {
+        for (reason, code) in [
+            (Reason::Limit(PathLimit::Signatures), 42),
+            (Reason::Purpose, 42),
+            (Reason::NameMismatch, 42),
+            (Reason::KeyNotPinned, 42),
+            (Reason::Revoked, 44),
+            (Reason::Expired, 45),
+            (Reason::UnknownIssuer, 48),
+            (Reason::SelfSigned, 48),
+            (Reason::OcspResponse(OcspRefusal::StatusUnknown), 113),
+        ] {
+            let error = Error::Certificate(reason.into());
+            assert_eq!(error.alert().as_u8(), code, "{error:?}");
+            assert_eq!(error.certificate().unwrap().alert(), error.alert());
+        }
+        // A verifier's `certificate_required` is its own choice.
+        let chosen = crate::tls::CertificateError::new(Reason::Verifier { code: None })
+            .with_alert(A::CertificateRequired);
+        assert_eq!(
+            Error::Certificate(chosen).alert_tls12(),
+            A::CertificateRequired
+        );
     }
 }

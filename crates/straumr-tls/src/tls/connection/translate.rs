@@ -11,6 +11,7 @@ use super::super::conn::ResumptionSessionKind;
 use super::super::error::{AlertDescription, Error};
 use super::super::opts::EngineCommon;
 use super::super::version::ProtocolVersion;
+use super::super::{CertificateError, CertificateReason, VerifierError};
 use super::resumption::{PreparedClient, ResumptionSession};
 use super::{ConfigRng, config_rng};
 
@@ -24,37 +25,44 @@ impl super::super::CertificateVerifier for Platform {
     fn blocks(&self) -> bool {
         self.0.blocks()
     }
-    fn verify(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), AlertDescription> {
-        self.check(peer).map_err(|e| e.alert())
-    }
-    fn check(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), Error> {
-        let bad = Error::CertificateRejected(AlertDescription::BadCertificate);
+    fn verify(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
         let leaf = peer.chain.leaf();
+        // Not reached: `Connection::client` refuses a configuration that needs
+        // a name and has none, before there is a server to ask about. It would
+        // be the fault of that configuration and never the certificate's.
         let Some(name) = peer.server_name else {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
-            return Err(bad);
+            return Err(Error::MissingServerName.into());
         };
         let check = if peer.name_exempt {
             NameCheck::Exempt
         } else {
             NameCheck::Required
         };
-        super::super::pki::platform_leaf(leaf, name, check).map_err(|e| match e {
-            Error::CertificateNameMismatch => e,
-            _ => bad,
-        })?;
-        self.0.verify(peer).map_err(|alert| {
-            // The alert cannot say it, so look at the certificate.
-            if alert == AlertDescription::UnknownCa
-                && crate::x509::Certificate::parse_der(leaf)
-                    .is_ok_and(|c| super::super::pki::is_self_signed(&c, &self.1))
+        super::super::pki::platform_leaf(leaf, name, check)?;
+        self.0.verify(peer).map_err(|answer| match answer {
+            // The verifier did not say it, so look at the certificate. Only for
+            // an answer that is about the chain as a whole or about its leaf,
+            // and that says no more than that the issuer is unknown.
+            VerifierError::Refused(refusal)
+                if issuer_unknown(&refusal)
+                    && crate::x509::Certificate::parse_der(leaf)
+                        .is_ok_and(|c| super::super::pki::is_self_signed(&c, &self.1)) =>
             {
-                Error::SelfSignedCertificate
-            } else {
-                Error::CertificateRejected(alert)
+                VerifierError::Refused(refusal.with_reason(CertificateReason::SelfSigned).at(0))
             }
+            answer => answer,
         })
     }
+}
+
+fn issuer_unknown(refusal: &CertificateError) -> bool {
+    refusal.alert() == AlertDescription::UnknownCa
+        && match refusal.reason() {
+            CertificateReason::UnknownIssuer => matches!(refusal.position(), None | Some(0)),
+            CertificateReason::Verifier { code: None } => refusal.position().is_none(),
+            _ => false,
+        }
 }
 
 /// The verifier a client engine runs: a platform verifier wrapped with the

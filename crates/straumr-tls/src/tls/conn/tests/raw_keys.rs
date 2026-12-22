@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::refusal::expect::*;
 
 /// RFC 7250 server-side raw public key: the server advertises an SPKI
 /// directly in its `Certificate` message and the client accepts it via
@@ -230,7 +231,7 @@ fn server_rejects_untrusted_client_raw_public_key() {
 /// RFC 7250 SPKI allowlist mismatch: the client offers RawPublicKey and
 /// the server agrees, but the client's expected SPKI doesn't match
 /// what the server actually sends. The handshake aborts at
-/// `CertificateVerify` time with `BadCertificate`.
+/// `CertificateVerify` time.
 #[test]
 fn server_raw_public_key_allowlist_mismatch() {
     use crate::tls::{CertType, CertTypePreference};
@@ -265,8 +266,8 @@ fn server_raw_public_key_allowlist_mismatch() {
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
-        drive_until_client_error(&mut client, &mut server),
-        crate::tls::Error::BadCertificate
+        why_err(drive_until_client_error(&mut client, &mut server)),
+        Fault::at(Reason::KeyNotPinned, 0)
     );
 }
 
@@ -302,8 +303,8 @@ fn server_raw_public_key_empty_allowlist_rejects() {
         let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection::new(server_config, srng);
         assert_eq!(
-            drive_until_client_error(&mut client, &mut server),
-            crate::tls::Error::BadCertificate,
+            why_err(drive_until_client_error(&mut client, &mut server)),
+            Fault::at(Reason::KeyNotPinned, 0),
             "{status:?}"
         );
     }
@@ -313,7 +314,7 @@ fn server_raw_public_key_empty_allowlist_rejects() {
 /// ignores the client's `server_certificate_type` offer and sends an
 /// EncryptedExtensions without it - which means X.509. A client that
 /// offered *only* RawPublicKey never offered X.509, so it must abort
-/// (`handshake_failure`) instead of assuming X.509 and trying to read
+/// (`unsupported_certificate`) instead of assuming X.509 and trying to read
 /// the server's leaf as a certificate. Loopback against a server that
 /// negotiates RPK but is told to stay silent about it.
 #[test]
@@ -350,8 +351,8 @@ fn client_offering_only_raw_public_key_aborts_when_server_is_silent() {
     client.read_tls(&flight);
     let err = client.process_new_packets().unwrap_err();
     assert!(
-        matches!(err, crate::tls::Error::HandshakeFailure),
-        "silent server + RPK-only offer must be handshake_failure, got {err:?}"
+        matches!(err, crate::tls::Error::NoCommonCertificateType),
+        "silent server + RPK-only offer have no type in common, got {err:?}"
     );
     // The engine is closed by the failure: never `Connected`, so no
     // application data is accepted.
@@ -362,21 +363,21 @@ fn client_offering_only_raw_public_key_aborts_when_server_is_silent() {
         ),
         "the failed client accepts no application data"
     );
-    // The server sees the fatal handshake_failure alert.
+    // The server sees the fatal unsupported_certificate alert.
     let alert = client.write_tls();
     assert!(!alert.is_empty(), "the client tells the server why");
     server.read_tls(&alert);
     assert!(matches!(
         server.process_new_packets(),
         Err(crate::tls::Error::AlertReceived(
-            crate::tls::AlertDescription::HandshakeFailure
+            crate::tls::AlertDescription::UnsupportedCertificate
         ))
     ));
 }
 
 /// If the client only offers RawPublicKey but the server has no SPKI
 /// configured, negotiation cannot pick a usable type and the server
-/// terminates with `handshake_failure`.
+/// terminates with `unsupported_certificate`.
 #[test]
 fn server_raw_public_key_no_overlap_fails() {
     use crate::tls::{CertType, CertTypePreference};
@@ -420,7 +421,7 @@ fn server_raw_public_key_no_overlap_fails() {
             break;
         }
     }
-    assert_eq!(last_err, Some(crate::tls::Error::HandshakeFailure));
+    assert_eq!(last_err, Some(crate::tls::Error::NoCommonCertificateType));
 }
 
 /// RFC 7250 on TLS 1.2: the server's `Certificate` carries its bare SPKI
@@ -502,16 +503,19 @@ fn tls12_wrong_pinned_raw_public_key_is_refused() {
     let mut wrong = spki.clone();
     let last = wrong.len() - 1;
     wrong[last] ^= 0x01;
-    assert!(matches!(
-        attempt(true, Some(wrong.clone())),
-        Err(Error::BadCertificate)
-    ));
-    assert!(matches!(
-        attempt(false, Some(wrong)),
-        Err(Error::BadCertificate)
-    ));
-    assert!(matches!(attempt(true, None), Err(Error::BadCertificate)));
-    assert!(matches!(attempt(false, None), Err(Error::BadCertificate)));
+    assert_eq!(
+        why(attempt(true, Some(wrong.clone()))),
+        Fault::at(Reason::KeyNotPinned, 0)
+    );
+    assert_eq!(
+        why(attempt(false, Some(wrong))),
+        Fault::at(Reason::KeyNotPinned, 0)
+    );
+    assert_eq!(why(attempt(true, None)), Fault::at(Reason::KeyNotPinned, 0));
+    assert_eq!(
+        why(attempt(false, None)),
+        Fault::at(Reason::KeyNotPinned, 0)
+    );
     // The matching pin succeeds in either mode (control).
     attempt(true, Some(spki.clone())).unwrap();
     attempt(false, Some(spki)).unwrap();
@@ -523,7 +527,7 @@ fn tls12_wrong_pinned_raw_public_key_is_refused() {
 /// The raw key is authenticated only against the server's allowlist: a
 /// key not on it is `bad_certificate`, and with no allowlist at all the
 /// server never selects `RawPublicKey` - X.509 is assumed, the client
-/// has no chain to send, and `required` makes that `certificate_required`.
+/// has no chain to send, and `required` refuses that.
 #[test]
 fn tls12_client_raw_public_key_mtls_loopback() {
     use crate::tls::Error;
@@ -600,7 +604,10 @@ fn tls12_client_raw_public_key_mtls_loopback() {
     let client_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut ckeygen).unwrap();
     let client_spki = crate::x509::AnyPublicKey::Ecdsa(client_key.public_key()).to_spki_der();
     assert_eq!(attempt(Allow::Client).unwrap(), alloc::vec![client_spki]);
-    assert!(matches!(attempt(Allow::Other), Err(Error::BadCertificate)));
+    assert_eq!(
+        why(attempt(Allow::Other)),
+        Fault::at(Reason::KeyNotPinned, 0)
+    );
     assert!(matches!(
         attempt(Allow::Nobody),
         Err(Error::CertificateRequired)
@@ -608,7 +615,7 @@ fn tls12_client_raw_public_key_mtls_loopback() {
 }
 
 /// RFC 7250 §4.2 fail-closed on the server: a client that only accepts a
-/// raw public key gets `handshake_failure` from a server that has none
+/// raw public key gets `unsupported_certificate` from a server that has none
 /// to offer - whether X.509-only by configuration or willing but without
 /// an SPKI - instead of an X.509 chain it would not verify. The same
 /// willing-but-keyless server does complete with a client whose offer
@@ -647,11 +654,11 @@ fn tls12_server_without_a_raw_public_key_refuses_a_raw_key_only_client() {
     let rpk_only = CertTypePreference::new(&[CertType::RawPublicKey]);
     assert!(matches!(
         attempt(x509_only.clone(), rpk_only.clone()),
-        Err(Error::HandshakeFailure)
+        Err(Error::NoCommonCertificateType)
     ));
     assert!(matches!(
         attempt(rpk_first.clone(), rpk_only),
-        Err(Error::HandshakeFailure)
+        Err(Error::NoCommonCertificateType)
     ));
     assert_eq!(attempt(rpk_first, rpk_first_client()).unwrap().len(), 1);
     assert_eq!(attempt(x509_only, rpk_first_client()).unwrap().len(), 1);
@@ -731,7 +738,10 @@ fn tls12_resumption_needs_no_certificate_type_in_common() {
     assert!(session.is_some());
     let raw = [CertType::RawPublicKey];
     assert!(connect(session, &raw).unwrap().did_resume());
-    assert!(matches!(connect(None, &raw), Err(Error::HandshakeFailure)));
+    assert!(matches!(
+        connect(None, &raw),
+        Err(Error::NoCommonCertificateType)
+    ));
 }
 
 /// A P-256 server identity for the RFC 7250 tests, accepting `prefs` as

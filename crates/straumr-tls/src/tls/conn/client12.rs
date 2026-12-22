@@ -40,7 +40,7 @@ use super::common::{CloseReason, Closed};
 use super::resume::client::{SessionScope, SessionVersion};
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
-use crate::tls::{CertType, SupportedCipherSuite};
+use crate::tls::{CertType, CertificateError, CertificateReason, SupportedCipherSuite};
 
 use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
 use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
@@ -1189,7 +1189,7 @@ impl ClientConnection12 {
                         .as_slice()
                         .contains(&CertType::X509)
                 {
-                    return Err(Error::HandshakeFailure);
+                    return Err(Error::NoCommonCertificateType);
                 }
                 self.negotiated_server_cert_type = CertType::X509;
             }
@@ -1436,19 +1436,20 @@ impl ClientConnection12 {
         // Kept unjudged. The chain, the staple that may follow and the
         // caller's verifier are judged together at `ServerKeyExchange`, whose
         // signature is the first use of the leaf key.
+        let missing = || CertificateError::new(CertificateReason::Missing);
         let chain = if self.negotiated_server_cert_type == CertType::RawPublicKey {
             // RFC 7250 §3: one bare `SubjectPublicKeyInfo` in place of the
             // chain. A server that negotiated a raw key and then sent none
             // has nothing to authenticate with.
             let spki = decode_raw_public_key_certificate(body)?;
             if spki.is_empty() {
-                return Err(Error::BadCertificate);
+                return Err(missing().into());
             }
             alloc::vec![spki]
         } else {
             CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain()
         };
-        self.cert_chain = Some(crate::tls::CertChain::new(chain).ok_or(Error::BadCertificate)?);
+        self.cert_chain = Some(crate::tls::CertChain::new(chain).ok_or_else(missing)?);
         self.transcript.update(raw);
         // RFC 6066 §8: a server that echoed `status_request` may send a
         // `CertificateStatus` next.
@@ -1529,7 +1530,7 @@ impl ClientConnection12 {
             self.server_name.as_ref(),
             &super::peer::ServerEvidence {
                 cert_type: self.negotiated_server_cert_type,
-                chain: self.cert_chain.as_ref().ok_or(Error::BadCertificate)?,
+                chain: self.cert_chain.as_ref().ok_or(Error::InappropriateState)?,
                 stapled: super::peer::Stapled {
                     ocsp: self.peer_ocsp_responses(),
                     crl: None,
@@ -1946,6 +1947,7 @@ mod tests {
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
     use crate::tls::conn::{host, loopback};
+    use crate::tls::refusal::expect::*;
 
     /// Settles a hello on `c` as its ServerHello would, without one.
     fn test_hello(c: &mut ClientConnection12) -> SuiteParams {
@@ -2346,7 +2348,7 @@ mod tests {
         rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey, X509]), None).unwrap();
         assert!(matches!(
             rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey]), None),
-            Err(Error::HandshakeFailure)
+            Err(Error::NoCommonCertificateType)
         ));
         // A type we did not offer.
         assert!(matches!(
@@ -2914,8 +2916,11 @@ mod tests {
         use crate::x509::{CertSigner, Certificate, DistinguishedName, Validity};
         struct Refuses;
         impl crate::tls::CertificateVerifier for Refuses {
-            fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
-                Err(AlertDescription::AccessDenied)
+            fn verify(
+                &self,
+                _: &crate::tls::PeerCertificates<'_>,
+            ) -> Result<(), crate::tls::VerifierError> {
+                Err(AlertDescription::AccessDenied.into())
             }
         }
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-staple-left-out", b"nonce", &[]);
@@ -2964,10 +2969,7 @@ mod tests {
                 outcome.unwrap();
                 assert_eq!(client.state, State::WaitServerFinished);
             } else {
-                assert_eq!(
-                    outcome,
-                    Err(Error::CertificateRejected(AlertDescription::AccessDenied))
-                );
+                assert_eq!(outcome, Err(by_alert(AlertDescription::AccessDenied)));
             }
         }
     }

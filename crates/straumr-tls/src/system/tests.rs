@@ -1,17 +1,17 @@
 use super::{
     Extra, SystemTrust,
-    decide::{self, Allowed, Report, code, trust, verdict},
+    decide::{self, Allowed, Answer, Report, code, trust, verdict},
 };
 use crate::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
-    tls::{AlertDescription as Alert, Error},
+    tls::{AlertDescription as Alert, CertificateError, Error, VerifierError, refusal::expect::*},
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, GeneralName as San, KeyUsageBits as Ku,
         Time, Validity, extension::*, oid,
     },
 };
-use alloc::{vec, vec::Vec};
+use alloc::{string::ToString, vec, vec::Vec};
 
 fn key() -> BoxedEcdsaPrivateKey {
     BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
@@ -45,8 +45,8 @@ fn root(name: &str, key: &BoxedEcdsaPrivateKey, ca: bool, usage: Ku) -> Certific
 fn platform_backend_reports_blocking_without_skipped_files() {
     struct Platform;
     impl crate::tls::CertificateVerifier for Platform {
-        fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), Alert> {
-            Err(Alert::UnknownCa)
+        fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), VerifierError> {
+            Err(Alert::UnknownCa.into())
         }
         fn blocks(&self) -> bool {
             true
@@ -93,9 +93,17 @@ fn system_extra_roots_are_checked() {
     }
 }
 
+fn says(code: u32) -> Answer {
+    Answer { code, place: None }
+}
+
+fn unavailable() -> VerifierError {
+    VerifierError::unavailable("broken")
+}
+
 fn report(policy: u32, status: u32, length: usize, last: &[u8]) -> Report {
     Report {
-        policy,
+        policy: says(policy),
         status,
         chains: 1,
         length,
@@ -122,12 +130,12 @@ fn system_verdict_forgives_only_a_supplied_root() {
     let verdict = |report: &Report, extras: &[Extra], again: &dyn Fn(Allowed) -> _| {
         verdict(report, extras, false, again)
     };
-    let never = &|_: Allowed| -> Result<u32, Alert> { panic!("asked again") };
+    let never = &|_: Allowed| -> Result<Answer, VerifierError> { panic!("asked again") };
     let unknown = trust::UNTRUSTED_ROOT;
     let ur = code::UNTRUSTED_ROOT;
 
     // Windows is content.
-    assert_eq!(verdict(&report(0, 0, 3, &[9]), &extras, never), Ok(()));
+    assert_eq!(verdict(&report(0, 0, 3, &[9]), &extras, never), Ok(Ok(())));
     // A supplied root, with or without revocation data, and exact pins.
     for (status, length, last) in [
         (unknown, 3, 1),
@@ -144,26 +152,26 @@ fn system_verdict_forgives_only_a_supplied_root() {
         assert_eq!(
             verdict(&r, &extras, &|allowed| {
                 assert!(allowed.root && !allowed.name);
-                Ok(0)
+                Ok(says(0))
             }),
-            Ok(())
+            Ok(Ok(()))
         );
         // The second answer is final, and so is a failure to give one.
+        // It is the one reported, with its place in the path.
+        let second = Answer::new(code::NAME_MISMATCH, 0, 0);
+        assert_eq!(verdict(&r, &extras, &|_| Ok(second)), Ok(Err(second)));
+        let failed = unavailable();
         assert_eq!(
-            verdict(&r, &extras, &|_| Ok(code::NAME_MISMATCH)),
-            Err(Alert::BadCertificate)
+            verdict(&r, &extras, &|_| Err(failed.clone())),
+            Err(failed.clone())
         );
-        assert_eq!(
-            verdict(&r, &extras, &|_| Err(Alert::InternalError)),
-            Err(Alert::InternalError)
-        );
-        assert_eq!(verdict(&r, &[], never), Err(Alert::UnknownCa));
+        assert_eq!(verdict(&r, &[], never), Ok(Err(says(ur))));
     }
     // Another root, or one that may not issue.
     for (length, last) in [(3, 9), (2, 2)] {
         assert_eq!(
             verdict(&report(ur, unknown, length, &[last]), &extras, never),
-            Err(Alert::UnknownCa)
+            Ok(Err(says(ur)))
         );
     }
     // Any other fault of the path, whatever its bit.
@@ -178,18 +186,22 @@ fn system_verdict_forgives_only_a_supplied_root() {
             continue;
         }
         let r = report(ur, unknown | bit, 2, &[1]);
-        assert_eq!(verdict(&r, &extras, never), Err(Alert::UnknownCa));
+        assert_eq!(verdict(&r, &extras, never), Ok(Err(says(ur))));
     }
     // A status that does not match the policy, and a policy error of its own.
-    assert!(verdict(&report(ur, 0, 2, &[1]), &extras, never).is_err());
-    assert!(verdict(&report(ur, 0x40, 2, &[1]), &extras, never).is_err());
+    for status in [0, 0x40] {
+        assert_eq!(
+            verdict(&report(ur, status, 2, &[1]), &extras, never),
+            Ok(Err(says(ur)))
+        );
+    }
     assert_eq!(
         verdict(&report(code::REVOKED, unknown, 2, &[1]), &extras, never),
-        Err(Alert::CertificateRevoked)
+        Ok(Err(says(code::REVOKED)))
     );
     let mut lists = report(ur, unknown, 2, &[1]);
     lists.chains = 2;
-    assert!(verdict(&lists, &extras, never).is_err());
+    assert_eq!(verdict(&lists, &extras, never), Ok(Err(says(ur))));
 }
 
 /// The name is forgiven only when exempt, only by asking again, and only once.
@@ -218,20 +230,20 @@ fn system_verdict_forgives_the_name_only_if_exempt() {
         let first = report(answer(Allowed::default()), status, 2, &[last]);
         let result = verdict(&first, &extras, exempt, |allowed| {
             questions.set(questions.get() + 1);
-            Ok(answer(allowed))
+            Ok(says(answer(allowed)))
         });
-        (result, questions.get())
+        (result.unwrap().map_err(|a| a.code), questions.get())
     };
     let unknown = trust::UNTRUSTED_ROOT;
     assert_eq!(ask(&[], 0, 9, true), (Ok(()), 0));
     assert_eq!(ask(&[name], 0, 9, true), (Ok(()), 1));
-    assert_eq!(ask(&[name], 0, 9, false), (Err(Alert::BadCertificate), 0));
+    assert_eq!(ask(&[name], 0, 9, false), (Err(name), 0));
     for faults in [[name, root], [root, name]] {
         assert_eq!(ask(&faults, unknown, 1, true), (Ok(()), 2));
-        assert_eq!(ask(&faults, unknown, 1, false).0, Err(decide::alert(name)));
+        assert_eq!(ask(&faults, unknown, 1, false).0, Err(name));
         // A root nobody supplied, and a supplied one below another fault.
         for (status, last) in [(unknown, 9), (unknown | 1, 1)] {
-            assert_eq!(ask(&faults, status, last, true).0, Err(Alert::UnknownCa));
+            assert_eq!(ask(&faults, status, last, true).0, Err(root));
         }
     }
     // Everything else counts, whether Windows names it before or after.
@@ -247,44 +259,72 @@ fn system_verdict_forgives_the_name_only_if_exempt() {
         0x8000_4005,
     ] {
         for faults in [[name, other], [other, name]] {
-            assert_eq!(ask(&faults, 0, 9, true).0, Err(decide::alert(other)));
+            assert_eq!(ask(&faults, 0, 9, true).0, Err(other));
         }
     }
     // An answer that ignores what was allowed, and none at all.
     let mismatch = report(name, 0, 2, &[9]);
     assert_eq!(
-        verdict(&mismatch, &extras, true, |_| Ok(name)),
-        Err(Alert::BadCertificate)
+        verdict(&mismatch, &extras, true, |_| Ok(says(name))),
+        Ok(Err(says(name)))
     );
+    let failed = unavailable();
     assert_eq!(
-        verdict(&mismatch, &extras, true, |_| Err(Alert::InternalError)),
-        Err(Alert::InternalError)
+        verdict(&mismatch, &extras, true, |_| Err(failed.clone())),
+        Err(failed.clone())
     );
     assert_eq!(Allowed::default().checks(), 0);
 }
 
 #[test]
 fn system_codes_names_and_sizes() {
-    for (code, alert) in [
-        (code::EXPIRED, Alert::CertificateExpired),
-        (code::REVOKED, Alert::CertificateRevoked),
-        (code::CHAINING, Alert::UnknownCa),
-        (code::WRONG_USAGE, Alert::UnsupportedCertificate),
-        (code::WRONG_PURPOSE, Alert::UnsupportedCertificate),
-        (code::EXPLICIT_DISTRUST, Alert::BadCertificate),
-        (0x8000_4005, Alert::CertificateUnknown),
+    // Where a code leaves open what is wrong, it is itself what there is to say.
+    let other = |code: u32| Reason::Verifier {
+        code: Some(code.into()),
+    };
+    for (code, reason, alert) in [
+        (code::EXPIRED, Reason::Expired, 45),
+        (code::VALIDITY_NESTING, other(code::VALIDITY_NESTING), 45),
+        (code::REVOKED, Reason::Revoked, 44),
+        (code::REVOKED_BY_ISSUER, Reason::Revoked, 44),
+        (code::CHAINING, Reason::UnknownIssuer, 48),
+        (code::UNTRUSTED_ROOT, Reason::UnknownIssuer, 48),
+        (code::WRONG_USAGE, Reason::Purpose, 43),
+        (code::WRONG_PURPOSE, Reason::Purpose, 43),
+        (code::NAME_MISMATCH, Reason::NameMismatch, 42),
+        (code::EXPLICIT_DISTRUST, Reason::Distrusted, 42),
+        (code::BAD_SIGNATURE, Reason::InvalidSignature, 42),
+        (code::INVALID_NAME, other(code::INVALID_NAME), 42),
+        (code::BASIC_CONSTRAINTS, other(code::BASIC_CONSTRAINTS), 42),
+        (0x8000_4005, other(0x8000_4005), 46),
     ] {
-        assert_eq!(decide::alert(code), alert);
+        let refusal = decide::refusal(code);
+        assert_eq!(refusal.reason(), &reason, "{code:#x}");
+        assert_eq!(refusal.alert().as_u8(), alert, "{code:#x}");
+        assert_eq!(refusal.position(), None);
+    }
+    // -1 is the path or the chain as a whole.
+    for (chain, element, place) in [
+        (0, 2, Some((0, 2))),
+        (0, -1, None),
+        (-1, -1, None),
+        (-1, 0, None),
+    ] {
+        assert_eq!(Answer::new(1, chain, element).place, place);
     }
     assert!(decide::malformed(0x8009_310B) && decide::malformed(0x8009_3202));
     // Out of memory, twice, and access denied.
     for code in [0x8009_3106, 14, 5] {
         assert!(!decide::malformed(code));
     }
-    assert_eq!(decide::wide("a.b"), Ok(vec![97, 46, 98, 0]));
+    assert_eq!(decide::wide("a.b").unwrap(), [97, 46, 98, 0]);
     assert_eq!(decide::wide("::1").unwrap().len(), 4);
     for name in ["", "a.b.", "a\0b"] {
-        assert!(decide::wide(name).is_err());
+        // Our own name and our own fault.
+        assert!(matches!(
+            decide::wide(name),
+            Err(VerifierError::Unavailable(_))
+        ));
     }
     assert!(decide::check_size(&vec![vec![0]; 64]).is_ok());
     for chain in [
@@ -312,30 +352,51 @@ fn system_filetime() {
         decide::filetime(Some(&now)),
         Ok((&now, 0x9281_0000, 0x01DC_7AB1))
     );
-    assert_eq!(decide::filetime(None), Err(Alert::InternalError));
-    assert_eq!(
-        decide::filetime(Some(&Time::utc(1969, 1, 1, 0, 0, 0))),
-        Err(Alert::InternalError)
-    );
+    let cause = |time: Option<&Time>| {
+        let Err(VerifierError::Unavailable(cause)) = decide::filetime(time) else {
+            panic!("no time to check at is no fault of the certificate");
+        };
+        std::error::Error::source(&cause).unwrap().to_string()
+    };
+    assert_eq!(cause(None), Error::NoVerificationTime.to_string());
+    assert!(cause(Some(&Time::utc(1969, 1, 1, 0, 0, 0))).contains("FILETIME"));
 }
 
+/// The reason is the same, whoever refuses. The alert can differ, and is each
+/// verifier's own.
 #[test]
 fn system_rejections_read_the_same_everywhere() {
-    for (here, there) in [
-        (Error::UnknownIssuer, Alert::UnknownCa),
-        (Error::CertificateExpired, Alert::CertificateExpired),
-        (Error::CertificateRevoked, Alert::CertificateRevoked),
-        (Error::BadCertificate, Alert::BadCertificate),
+    for (code, built_in) in [
+        (code::CHAINING, Reason::UnknownIssuer),
+        (code::EXPIRED, Reason::Expired),
+        (code::REVOKED, Reason::Revoked),
+        (code::NAME_MISMATCH, Reason::NameMismatch),
     ] {
-        assert_eq!(here.certificate_rejection(), Some(there));
-        let windows = Error::CertificateRejected(there);
-        assert_eq!(windows.certificate_rejection(), Some(there));
+        assert_eq!(decide::refusal(code), CertificateError::new(built_in));
     }
-    let failed = Error::CertificateRejected(Alert::InternalError);
-    assert!(!failed.is_certificate_error());
-    for e in [failed, Error::HandshakeFailure] {
-        assert_eq!(e.certificate_rejection(), None);
-    }
+    let (here, there) = (
+        CertificateError::new(Reason::Purpose),
+        decide::refusal(code::WRONG_USAGE),
+    );
+    assert_eq!(here.reason(), there.reason());
+    assert_ne!(here.alert(), there.alert());
+}
+
+/// A call that failed says which, and is no refusal.
+#[test]
+fn system_failures_name_the_operation() {
+    let error = crate::PlatformError::failed("CertOpenStore", Some(5));
+    let VerifierError::Unavailable(cause) = &error else {
+        panic!("{error:?}");
+    };
+    let cause = std::error::Error::source(cause).unwrap();
+    let cause = cause.downcast_ref::<crate::PlatformError>().unwrap();
+    assert_eq!(
+        (cause.operation(), cause.code()),
+        ("CertOpenStore", Some(5))
+    );
+    // Nothing foreign in it, so `Debug` may show it.
+    assert!(std::format!("{error:?}").contains("CertOpenStore"));
 }
 
 /// Names for a CA and its intermediate. Windows may remember what it has seen,
@@ -464,7 +525,10 @@ fn peer<'a>(
 
 /// Asks the platform below the roots given.
 #[cfg(any(windows, target_os = "macos"))]
-fn platform(peer: &crate::tls::PeerCertificates<'_>, extras: &[&Certificate]) -> Result<(), Alert> {
+fn platform(
+    peer: &crate::tls::PeerCertificates<'_>,
+    extras: &[&Certificate],
+) -> Result<(), VerifierError> {
     let extras = extras
         .iter()
         .map(|c| Extra::parse(c.to_der().to_vec()).unwrap())
@@ -507,7 +571,10 @@ fn ask_exempting(
     {
         let sent = crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?;
         let now = wall();
-        platform(&peer(&sent, &name, exempt, &[], Some(&now)), extras).map_err(Some)
+        platform(&peer(&sent, &name, exempt, &[], Some(&now)), extras).map_err(|e| match e {
+            VerifierError::Refused(refusal) => Some(refusal.alert()),
+            VerifierError::Unavailable(cause) => panic!("{cause:?}"),
+        })
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -523,7 +590,7 @@ fn ask_exempting(
         } else {
             policy.verify_server_chain(chain, &name, &wall())
         }
-        .map_err(|e| e.certificate_rejection())
+        .map_err(|e| e.certificate().map(CertificateError::alert))
     }
 }
 
@@ -652,33 +719,65 @@ fn system_staples_veto_a_revoked_path() {
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let revoked = |sent: &[Vec<u8>], ocsp: &[Option<Vec<u8>>], path: &[Vec<u8>]| {
         let sent = crate::tls::CertChain::new(sent.to_vec()).unwrap();
-        super::staples::revoked(&peer(&sent, &name, false, ocsp, Some(&now)), path, &now)
+        let refusal =
+            super::staples::revocation(&peer(&sent, &name, false, ocsp, Some(&now)), path, &now)?;
+        assert_eq!(refusal.reason(), &Reason::Revoked);
+        Some((
+            refusal.position().unwrap(),
+            refusal.ocsp_position().unwrap(),
+        ))
     };
     let sent = &path[..2];
-    assert!(!revoked(sent, &[], &path));
-    assert!(!revoked(sent, &[of_leaf(true), of_middle(true)], &path));
-    assert!(revoked(sent, &[of_leaf(false), of_middle(true)], &path));
-    assert!(revoked(sent, &[of_leaf(true), of_middle(false)], &path));
+    assert_eq!(revoked(sent, &[], &path), None);
+    assert_eq!(
+        revoked(sent, &[of_leaf(true), of_middle(true)], &path),
+        None
+    );
+    assert_eq!(
+        revoked(sent, &[of_leaf(false), of_middle(true)], &path),
+        Some((0, 0))
+    );
+    assert_eq!(
+        revoked(sent, &[of_leaf(true), of_middle(false)], &path),
+        Some((1, 1))
+    );
+    // Where a certificate of the path was sent first, if it was.
+    let shuffled = [
+        der(&leaf),
+        vec![0x30, 0],
+        der(&pki.middle),
+        der(&pki.middle),
+    ];
+    let sent_at = |cert: &Certificate| super::staples::position(&shuffled, cert.to_der());
+    assert_eq!((sent_at(&pki.middle), sent_at(&pki.root)), (Some(2), None));
     // Sent twice, or behind something else.
     let twice = [der(&leaf), der(&pki.middle), der(&pki.middle)];
-    assert!(revoked(&twice, &[None, None, of_middle(false)], &path));
-    assert!(revoked(
-        &twice,
-        &[None, of_middle(true), of_middle(false)],
-        &path
-    ));
+    assert_eq!(
+        revoked(&twice, &[None, None, of_middle(false)], &path),
+        Some((1, 2))
+    );
+    assert_eq!(
+        revoked(&twice, &[None, of_middle(true), of_middle(false)], &path),
+        Some((1, 2))
+    );
     // On another certificate, off the path or without an issuer on it.
-    assert!(!revoked(sent, &[of_middle(false), None], &path));
-    assert!(!revoked(sent, &[None, of_middle(false)], &path[..2]));
-    assert!(!revoked(
-        sent,
-        &[None, of_middle(false)],
-        &[der(&leaf), der(&pki.root)]
-    ));
+    assert_eq!(revoked(sent, &[of_middle(false), None], &path), None);
+    assert_eq!(revoked(sent, &[None, of_middle(false)], &path[..2]), None);
+    assert_eq!(
+        revoked(
+            sent,
+            &[None, of_middle(false)],
+            &[der(&leaf), der(&pki.root)]
+        ),
+        None
+    );
     // By somebody else, or unreadable.
     let forged = Some(response(&now, &pki.middle, &pki.root, &pki.issuer, false));
-    assert!(!revoked(sent, &[None, forged], &path));
-    assert!(!revoked(sent, &[Some(vec![0x30, 0]), Some(vec![0])], &path));
+    assert_eq!(revoked(sent, &[None, forged], &path), None);
+    assert_eq!(
+        revoked(sent, &[Some(vec![0x30, 0]), Some(vec![0])], &path),
+        None
+    );
 }
 
 /// Explicit sources replace the environment's: the named file is read, and
@@ -730,12 +829,14 @@ fn system_stapled_response() {
             Some(response(&now, &pki.middle, &pki.root, &pki.ca, middle_good)),
         ];
         let verdict = platform(&peer(&sent, &name, false, &ocsp, Some(&now)), &[&pki.root]);
-        let expected = if leaf_good && middle_good {
-            Ok(())
-        } else {
-            Err(Alert::CertificateRevoked)
-        };
-        assert_eq!(verdict, expected, "{leaf_good} {middle_good}");
+        // The position is given only where our own check found it: a platform
+        // that refuses by itself need not say.
+        let refusal = verdict.err().map(|e| match e {
+            VerifierError::Refused(refusal) => refusal.reason().clone(),
+            VerifierError::Unavailable(cause) => panic!("{cause:?}"),
+        });
+        let expected = (!leaf_good || !middle_good).then_some(Reason::Revoked);
+        assert_eq!(refusal, expected, "{leaf_good} {middle_good}");
     }
 }
 
@@ -758,7 +859,7 @@ mod on_windows {
         let later = Time::utc(2050, 1, 1, 0, 0, 0);
         // Windows picks which fault to name, as in `system_private_root`.
         assert!(at(Some(&later)).is_err());
-        assert_eq!(at(None), Err(Alert::InternalError));
+        assert!(matches!(at(None), Err(VerifierError::Unavailable(_))));
     }
 
     /// A handle freed twice or too early tends to show with repetition.

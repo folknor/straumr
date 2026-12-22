@@ -46,7 +46,7 @@ Most counterexamples of the design discussion broke one of these.
 | Evidence that a request was not processed | the HTTP exchange (`Pipe`, `Progress`), set from the core's event for that stream | `Hop::failure` and `Response::failure` overwrite whatever an error brought along. No public constructor can claim it. An error of another request, returned by a body reader or a `ForwardProxy`, brings none |
 | Whose TLS an error is about | whoever runs the TLS, or declares it on the `Transport` | no search through a chain decides it |
 | Whether a wait can be repeated | the stream that waited | expressed by rule 8, never guessed from a system code |
-| A request that changes something over SFTP | one record with its ticket, from admission until the reply | the error, a dropped call and the next operation all read that record |
+| A request that changes something over SFTP | one entry in the client, from admission until the call that asked has returned | the error, a dropped call, the next operation and `close` all read that entry |
 | Reporting a server failure | the driver, which holds the event handle | a context only holds a weak one |
 
 ### 1.3 The decisions
@@ -67,33 +67,47 @@ POST again.
 **ERR-31, certificates: one variant, `tls::Error::Certificate(CertificateError)`**, for
 the ten that `is_certificate_error` lists. It has `reason()`, `position()`, `alert()`.
 
-- The reason is the verifier's `PathError`, made public as a non-exhaustive
-  `CertificateReason` with public parts. The handshake adds: another name, key not
-  pinned, no certificate, OCSP with its cause, an unreadable stapled CRL with its
-  `StoreError`, and `Verifier { alert, code }` for a verifier with nothing closer.
-  `CertificateRejection` in straumr-diagnostics stays its copyable projection.
-- The position counts from the leaf as the peer sent the chain, and is absent where no
-  single certificate explains the failure. It is documented as evidence, since other
-  certificates may be at fault too. `PathError::remember` keeps its precedence, ties
-  included, and moves reason and position together.
+- `CertificateReason`, non-exhaustive, is the search's own reason made public. The
+  handshake adds: another name, key not pinned, no certificate, an unreadable stapled
+  CRL, and `Verifier { code }` for a verifier with nothing closer. What is behind a
+  reason is its `source()`: `RejectedIssuerCandidate` has the reason of the issuer that
+  was turned down, `OcspResponse(OcspRefusal)` its cause, `Malformed` the decoder's
+  error unless only the system knows. `CertificateRejection` in straumr-diagnostics stays its copyable projection.
+- The position counts from the leaf as the peer sent the chain. The check that finds a
+  fault says which certificate it is about (`Fault` in `tls/pki/error.rs`), which need not
+  be the one the search is at: an issuer without `cRLSign`, or with a key the policy
+  refuses, is at fault itself. There is none for limits on the work as a whole, a policy
+  failure and local anchors. In the built-in search `UnknownIssuer` has 0 if no other certificate and no anchor bears the
+  name of the leaf's issuer, else none. It is evidence from one attempted path, and other
+  certificates may be at fault too. `ocsp_position()` names the entry whose response it
+  was. `Fault::remember` keeps the old precedence, ties included, and moves reason and
+  evidence together. Only the outer reason ranks, and a limit is never nested.
 - The alert is stored beside the reason and chosen where the error is made: Windows and
-  the built-in verifier answer the same reason with different alerts today.
+  the built-in verifier answer the same reason with different alerts.
 - The detail sits behind an `Arc`, with an assertion on the size of `tls::Error`.
 - `CertificateVerifier::verify` returns `Refused(CertificateError)` or
   `Unavailable(cause)`: no clock reading, a missing name, a failed system call. The
   second becomes `tls::Error::VerifierUnavailable`, alert `internal_error`, not a
-  certificate error. `From<tls::Error>` lets a verifier use `verify_server_with(..)?`
-  and keep the reason. The hidden, overridable `check` goes; `run_certificate_verifier`
-  is the only place that normalises an answer. Wire value 80 means unavailable there,
-  while a closure alert is a refusal that is sent as `internal_error`.
-- macOS and Windows map their codes to reasons and their own failures to `Unavailable`,
-  operation by operation. What they accept does not change.
-- `BadCertificate` goes. A refused identity of our own is a configuration error, and a
-  handshake signature that does not verify is a signature error, neither one a
-  certificate error.
-- Two alerts are wrong today and are corrected (ERR-62). All others stay, but for the
-  setup failures on macOS: `decode_error` for an empty server certificate and 113 for a
-  bad OCSP staple are right since `c4feaf1`.
+  certificate error, equal only to itself. `From<tls::Error>` lets a verifier use
+  `verify_server_with(..)?` and keep the reason. The hidden, overridable `check` is gone;
+  `run_certificate_verifier` is the only place that tells a refusal from a check that
+  could not be made. The wrapper of a platform verifier before it only makes an unknown
+  issuer out as `SelfSigned`. An alert chosen as 80 means unavailable there, while a closure alert is a refusal that is sent as
+  `internal_error`. What such an answer claimed is in `VerifierUnavailable::answer` and
+  not in the chain of causes, since it is not established.
+- macOS and Windows decide by their raw codes, as before, and translate once at the end.
+  Their own failures are `Unavailable` with a `PlatformError`, operation by operation,
+  and so are the codes with which macOS says that the evaluation itself failed. Its
+  `errSecNotTrusted` stands for several faults, so it is `UnknownIssuer` only if the
+  recorded exceptions say that the anchor is not trusted, and else the bare code. What
+  is trusted does not change, but an intermediate that macOS could not be handed, which
+  was skipped, now ends the check.
+- `BadCertificate` is gone. A refused identity of our own is a configuration error. A
+  handshake signature that does not verify is `DecryptError`, and one the policy refuses
+  `DisallowedSignature`, neither one a certificate error.
+- Alerts that changed: those two are `decrypt_error` in both versions, a missing client
+  certificate is `handshake_failure` in TLS 1.2 (ERR-62), no certificate type in common is
+  `unsupported_certificate`, and the failures on macOS are `internal_error`.
 
 Passed over: an accessor beside the ten variants; a reason on `BadCertificate` alone,
 which leaves the platforms apart.
@@ -160,8 +174,9 @@ tempts to retry whatever the README says. So `Refused` goes as well: what happen
 `Reset` or `GoAway`, and only `unprocessed()` speaks about it. A redirect that is not
 followed returns the response, with new `RedirectRefusal` reasons for the cap, the
 downgrade and the unusable `Location` (ERR-42). A target that `RequestPolicy::admit`
-would refuse, such as one with credentials, is unusable too, and is found before the
-response is given up.
+would refuse, such as one with credentials, has a reason of its own, `Inadmissible`,
+since that is this client's policy and not the server's fault. It is found before the
+response is given up: the redirect is admitted once, there.
 
 A pinned download is the exception and comes first. `Download::expected` accepts a 206
 that matches and nothing else, so neither a redirect nor a proxy's 407 ever reaches a
@@ -187,38 +202,36 @@ flag says that a route's share of it ended the step. `judge`, `fallback` and
 taken, the total first if they are equal. The WebSocket dialler keeps the connector's
 error behind its timeout.
 
-**ERR-37, SFTP: `Error::Unconfirmed { operation, source }`.** The client keeps a record
-of every admitted request that changes something, with its operands: remove, rmdir,
-mkdir, rename, links, attributes, a write with offset, length and confirmed prefix, an
-open that creates or truncates, fsync, and an explicit close.
+**ERR-37, SFTP: `Error::Unconfirmed { change, source }`.** As built in landing 9. The
+client keeps a list of the changes asked for, each a `Mutation` with its operands.
 
-- If the session ends before the reply, the error is made from the record. Replies that
-  were already accepted are applied at the moment the session ends, before `die`
-  freezes its records and before `last_words` is awaited. A confirmed rename on a
-  session that then broke stays confirmed, and the session's failure is still told.
-- A failure of `settle` belongs to the earlier work, not to this call. A request that
-  `Session::request` refuses, as one that is too long, leaves no record.
-- If a call is dropped, the next `settle` resolves the record before it abandons
-  requests. `Client::unconfirmed()` shows it, and `close(self)` returns it. The next call
-  is never blamed.
-- The outcome of an exclusive creation belongs to one admitted open. Its cell, asked,
-  created or refused, is made together with the record as soon as `Session::request` has
-  given a ticket, before the first await, and the checkpoint and the record share it. So
-  a reply that settles later reaches the checkpoint its owner still has, and a resumed
-  upload goes on in the file it made.
-  - The cell is bound to its path for good. Another path is `CheckpointMismatch`, at
-    offset zero too. A reset lets go of the cell, and a new creation makes a new one. A
-    checkpoint that was never used has none, so its clones are independent. Otherwise the
-    confirmed creation of one file could let a clone truncate another that exists.
-  - Whether to resume is decided after `settle`. An open that is still unresolved, as one
-    of another live session, never permits an ordinary open for writing.
-  - A checkpoint rebuilt from saved numbers has lost the link. With a positive offset or
-    a confirmed creation it resumes as now. At offset zero without one, its open is tried
-    exclusively again, and may fail if the file was created.
-- Every ticket has one consumer. The tickets of `atomic.rs` are part of the mechanism.
-- Transfers: data writes stay with the checkpoint. Creating, truncating, setting
-  attributes, fsync and the closing close give `Unconfirmed`. `CommitUnknown` and
-  `interrupted_upload` stay.
+- **An outcome stays in the client until the public call returns.** Not until the reply:
+  a call still cleans up after it, and can be dropped there. Each public method runs
+  between `Client::begin` and `Client::deliver`, and `deliver` removes the call's own
+  entries in the poll that returns. What is left belongs to dropped calls.
+- **One change waits at a time**, since every operation settles what is there before it
+  asks for its own. `apply` is the only one to take its reply. The data of an upload has
+  no entry, its checkpoint is that. An atomic upload keeps its own account, with the
+  number of the call that began it.
+- **What was not handed over in full was not done.** The session counts the bytes it
+  gave the driver, and a request whose last byte never went is `NotSent`: no
+  `Unconfirmed`, and no unknown publication. Passed over: a reading of the clock at
+  admission alone, which races with the one in the step after it. A late operation does
+  not get to admission either.
+- **The end of a session is told once.** What came before it counts: the call has its
+  answer, and the next one is told why there is no session. `Fault` carries whether an
+  error holds the end, so nothing has to recognise it.
+- **Dropped calls**: `take_dropped_changes` gives each with its number and its outcome,
+  where `Unknown` comes again with the answer. `close` fails with `Unsettled` if one
+  that nobody asked about was not made. An explicit close is entered before its future
+  exists, so one that is never polled is made up for and told.
+- **Exclusive creation**: as planned, a cell shared by the entry and the checkpoint. The
+  checkpoint is bound to `exclusive` as well as to its path, and keeps every creation
+  that is still open, since another session can tell of it later. An open creation gives
+  no right to anything, a confirmed one does. The fields are private.
+- `write_at` that fails halfway is `PartialWrite` with the confirmed bytes.
+- The statuses 6 and 7, which only a client may make up, end the session: they do not
+  say what became of the request.
 
 A variant and not an accessor, because only those who know of the problem ask an
 accessor. Nothing is repeated automatically.
@@ -256,35 +269,34 @@ it would reach a panic message of someone who never saw that URL.
 
 ### 1.4 The blocking streams
 
-`TlsStream` keeps what the transport did not take, so `WouldBlock` on a write need not
-end it. Four things are missing for that: it remembers a flush that is still owed; it
-finishes owed output before a read waits for input, while decrypted data is still
-handed out; taking a close or a key update is apart from flushing it, so a second call
-goes on and queues nothing twice; and a read that fails while it writes an owed answer
-follows the rule for writes. The contract is rule 8. straumr-ws applies it to every
-stream. `is_timeout()` then tells the truth about an open connection; after an opening
-that failed there is none left to go on with, and it only says why.
+As built in landing 2. The contract is rule 8, in the rustdoc of `TlsStream`.
 
-Who has to change with it:
-
-- The asynchronous `TlsStream` converts a write's `TimedOut` too, in `drain_wire` and
-  before the latch. Its reads drain owed output first, and the blocking stream of `dial`
-  runs over it, so the error of a dead write would come out of a read as a tick.
-
-- Two streams of ours give `TimedOut` for a write that can be made again, the dialled
-  one in straumr-ws (`wait` in `dial.rs`) and the server's upgraded one. They say
-  `WouldBlock` instead.
-- `Heard` in straumr-proxy marks the errors of the proxy's socket with `Wire`, and
-  `fault` reads that mark from the direct payload. `Heard` therefore converts a write's
-  `TimedOut` itself, with `Wire` still the payload and the original inside it.
-  Otherwise the route after a silent proxy would no longer be tried.
-- The server's TLS transport gives `TimedOut` when it has given up, which is right. Its
-  `accept` tells a late handshake by that kind and has to look at the cause.
-- `Outbox::tell` recognises a failure it has seen by kind, expiry and code. After the
-  conversion to `ConnectionAborted` that no longer matches, so the failure needs an
-  identity that survives it. A session's own earlier failure must still win.
-- The ureq connector flushes under the timeout for sending before it says that a
-  request is sent (ERR-64), and keeps ureq's own timeout reason.
+- **Failures have a direction and a provenance.** `TlsStream` has a latch for input and
+  one for output, set once by type. A failed transport read ends reads only, a failure of
+  TLS both. Decrypted data comes before a failed output. A transport's error is repeated
+  by its code, or else is the source of a private payload, on the first report as on
+  every other; `transport_error` reads it. `tls::Error::of` looks at the direct payload.
+- **A constructor that fails is no stream.** It returns the transport's own error with
+  its own kind. So `Heard` and the server's `accept` did not have to change.
+- **Output that would block is kept.** The unsent rest, the flush for it and a
+  close_notify asked for are owed, and one routine per driver pays them, whoever calls.
+  The goodbye is taken only behind flushed output. A key update is taken like a write.
+- **A blocking read pays before it waits** and says `WouldBlock` if it cannot. For two
+  peers that are both full there are `output_owed` and `read_past_output`. Whoever reads
+  while output is blocked stops at 64 KiB owed.
+- **Both sides of a split asynchronous stream** leave a waker, and each wakes the other
+  when that would get another answer now. An explicit flush of the transport is the
+  writer's alone.
+- `straumr_time::over` makes the error of a stream that a timeout ended, for straumr-ws
+  and the server. The dialled stream and the server's upgraded one say `WouldBlock` for
+  a write whose time is up.
+- `straumr_ws::Error::Io` and `DialError::Io` hold an `Arc<io::Error>`, so a repeated
+  report is the same error.
+- The outbox hands out one failure by identity. What a session returns is traced to it
+  when it returns, not when its stream reports, or the reason a session had before would
+  be lost. An equal `Cancelled` counts as well.
+- The ureq connector flushes while sending. A read timeout of ureq is a tick for TLS,
+  since ureq goes on after waiting for a 100 in vain.
 
 On Windows the system gives `TimedOut` for a socket timeout, and Microsoft calls the
 socket indeterminate afterwards. A write that times out there ends the connection. For
@@ -337,67 +349,42 @@ no longer has the program. In straumr-http a body's failure is decorated once an
 every later read gives, `bytes_stream` ends after it, and `Debug` of a request or a
 response has header names only.
 
-**2. A stream that is over says so, and why.** Urgent. Spar.
-- Closes ERR-6, ERR-24, ERR-56, ERR-64.
-- Changes: section 1.4; replay with the original as source in straumr-tls, straumr-ws
-  and the server's outbox. Cancellation, private expiry and system code survive it, and
-  a replayed TLS error still answers `tls::Error::of`, which lands here with the mark
-  for errors from below.
-- Paths: straumr-tls `stream.rs`, `stream/`, `connector.rs`, `tls/error.rs`; straumr-ws
-  `blocking.rs`, `ending.rs`, `error.rs`, `dial.rs`, `tests/blocking_driver.rs`;
-  straumr-server `time.rs`, `tls/stream.rs`, `web/blocking.rs`, `web/outbox.rs`;
-  straumr-proxy `connector.rs`.
-- `test_blocking_timed_out_send_is_completed_by_flush` pins the old contract with a
-  flush that gives `TimedOut` twice. It gives `WouldBlock` instead, and a `TimedOut`
-  that ends the connection becomes a second case.
-- Tests: a scripted transport with partial writes, `WouldBlock`, a drained queue with a
-  blocked flush, a read straight after it, and a peer that answers only once the flush
-  came; the same for close and key update; a WebSocket over it that flushes to the end;
-  `TimedOut` on a write ends in one `ConnectionAborted` with its code; a TLS cause on
-  the read and on the write side, first report and later ones; a dialled blocking
-  WebSocket over TLS whose owed write fails during a read; ureq with a last record
-  that blocks, and one that fails; a parked TLS session that passes its output timeout
-  on, and one whose own failure came first; a proxy whose socket times out on a write
-  during its TLS handshake is still `ProxyTlsFault::Transport`, with the same next route.
-- Needs nothing. The server is being worked on for STR-330: do that first.
+**2. A stream that is over says so, and why.**
+- Done, with ERR-68; see 1.4. Left to others: `Error::Timeout` of straumr-proxy has no
+  source yet, and `drive` still forgets a flush (ERR-66), both 7. `Error::tls()` is 5.
+- Landing 5 can use `transport_error`: an error of the proxy's TLS under the origin's is
+  in there, and `of` answers for the origin alone.
 
-**3. HTTP claims only what it knows.** Urgent. Spar.
-- Closes ERR-14, ERR-30, ERR-34, ERR-35, ERR-42, ERR-51; of ERR-20 the GOAWAY and the
-  rustdoc of `Rejected`; of ERR-33 the pool kinds and `Reset`; the http-core half of
-  ERR-7.
-- Paths: straumr-http-core `h2/conn/`; straumr-http `error.rs`, `client.rs`,
-  `client/policy.rs`, `client/pool.rs`, `session.rs`, `session/`, `resume.rs`;
-  straumr-proxy `http.rs`, `pac/script.rs`; straumr-ws `dial.rs`.
-- The fact that a response came is recorded before anything of it can fail: the forward
-  hook and the header map run first today. Evidence is published before the failure.
-  `judge` and `fetch` in `pac/script.rs` change together, as the one loses
-  `RedirectAfterDispatch` and the other gets refused redirects as responses.
-- Tests: streams 1, 3, 5, 7 with an interim head on 3 and a final one on 7, then two
-  GOAWAYs, where only 5 is unprocessed and each excluded stream has the second one's
-  code; the same with real resets; a stream limit lowered after the reservation; a
-  refused request as the body reader of another POST, and as the error of a
-  `ForwardProxy`; a 303 followed by a failed lookup is `Sent`; a redirected POST whose
-  second hop is refused is not unprocessed; a pinned download that meets a redirect; a
-  `Location` with credentials; the total timeout against the pump; a waiter behind a
-  redirecting caller's dial.
-- Needs 1. straumr-tls can be worked on meanwhile.
+**3. HTTP claims only what it knows.** Done, with these differences from the plan.
+- `RedirectRefusal` has `InvalidLocation` and `Inadmissible` apart. A target that the
+  URL parser takes and HTTP does not, such as `/%zz`, is refused at admission, before
+  any dial.
+- Evidence is one record per exchange under one lock (`Progress`), written before the
+  forward hook or the header map runs. The calls and responses keep the records of
+  the redirected requests, and a request whose exchange is over is still marked as sent
+  when its last byte goes out.
+- `h2::conn::ResetCause` holds the code, and a reset of ours is `Protocol` with it as the
+  source. A GOAWAY that raises the last stream ends the connection, and our own server no
+  longer sends one after a shutdown.
+- `Rejection` and `Malformed` name their sources too.
+- Beyond the plan: after a failed write the pump goes on reading what lies ready, so an
+  early answer is not lost. A request whose upload that cut short is `Upload` with the
+  failure as its source, which 5 has to keep when it splits the kind. An HTTP/1.1 head
+  no longer goes out when a reader or a proxy's hook held the pump past the total, or
+  when the final answer came before it.
+- Nothing in straumr-ws had to change.
+- Left to 5, as planned: `Limit(kind)`, `Local`, `TlsSetup`, typed `Invalid`, the split of
+  `Upload`. A poisoned pool or pipe is still `Transport`.
 
-**4. A refused certificate says why, and which one.** Spar.
-- Closes ERR-5, ERR-31, ERR-53, ERR-60, ERR-61, ERR-62, ERR-8, and the
-  straumr-tls parts of ERR-7, ERR-40 and ERR-49.
-- Paths: straumr-tls `tls/error.rs`, `tls/pki/`, `tls/config.rs`, `tls/codec/`,
-  `tls/crypto/sign.rs`, `tls/conn/`, `tls/connection/`, `system/`, `roots.rs`, README,
-  tests with limbo; straumr-diagnostics; and the callers in straumr-http, straumr-proxy,
-  straumr-server, straumr-ws. The kinds of straumr-http keep their meaning until 5.
-- `native::add_file` in `roots.rs` puts the label of an unsupported PEM block from the
-  file into `Skipped.reason`. It says "unsupported PEM label" instead, with a marker
-  test through `Skipped` and `into_result`.
-- Tests: reason, role, version and verifier against the alert record that is sent;
-  positions through deduplication and alternate paths; two candidate failures; an
-  unavailable clock in all three verifiers; wire value 80 against a closure alert; a
-  policy refusal against a bad signature; sessions that are still discarded; the size.
-- Needs 2, for the replay. If STR-480 is worked, do it first: it makes the search return
-  its path, which the position uses.
+**4. A refused certificate says why, and which one.** Done, with STR-502, as 1.3 now has
+it. For the landings after it:
+- `straumr_http::tls::certificate_rejection` still gives the alert alone. The reason is in
+  `tls::Error::of(..)`, and 5 hands it on.
+- `RootsError` names the setting whose source cannot be read, and never a path. `NativeRoots` and `Skipped` are
+  a report the caller asked for and have it.
+- The errors of `x509` and `rsa` name their sources too, and say nothing twice.
+- `straumr-server` needed no edit. Its private `IdentityInput` is 8.
+- Left: STR-610.
 
 **5. HTTP keeps the cause and names the limit.** Spar.
 - Closes ERR-15, ERR-16, ERR-32, ERR-33, ERR-43, ERR-47 for HTTP, proxy and WebSocket,
@@ -471,24 +458,19 @@ response has header names only.
   same faults; a context kept after shutdown.
 - Needs 2 and 4, and STR-330, which is in `reply.rs`, `drive.rs` and `app.rs` now.
 
-**9. SFTP says what is known.** Spar.
-- Closes ERR-2, ERR-3, ERR-4, ERR-37, ERR-48, ERR-46, and ERR-40 for it.
-- Changes: section 1.3, ERR-37. `Local` keeps the original error next to the operation,
-  and `Debug` treats it by the rule for foreign sources. A request out of order is
-  `Misuse` and leaves the session usable; a broken invariant is `Internal`; broken
-  protocol has typed reasons. `HostKey` and `Connect` convert to `Other`. A connect
-  timeout has what `ssh` had said by then, without waiting for more. Text from outside
-  is escaped when it is printed, line breaks too.
-- Paths: straumr-sftp, all of it.
-- Tests: every operation cut off before admission, before the reply, and with the reply
-  and a broken packet in one read; every call dropped at the same points; the atomic
-  rename among them; an exclusive upload dropped after its open was admitted, confirmed
-  or refused during the next call, and resumed from the same checkpoint at zero; clones
-  made before and after that open, one of them used for another file that exists; an
-  open that is refused before it is admitted; two dropped closes; a consuming close after a dropped mkdir; a
-  sentinel error from a sink.
-- Needs 1. Do STR-410 first, it changes the deadlines of the same functions. Can run
-  beside 3 to 8.
+**9. SFTP says what is known.** Done, with ERR-37 as 1.3 now has it. Other differences
+from the plan:
+- A request before the version is `NotReady`, a variant of its own, and not `Misuse`.
+- `TimedOut` has the limit and a `Failure` for all three limits, not only connecting.
+- `IoCause` holds an `io::Error` in an `Arc`, so `Error` is `Clone`. Its `Debug` follows
+  the rule for foreign sources. A failed pipe keeps its error too.
+- `ForeignText` holds what a server or `ssh` said and escapes it when printed, characters
+  that turn the direction of text included.
+- Beyond the plan: data that has arrived is delivered, and writes that are answered are
+  counted, though the session ends in the same read. A download that cannot be checked
+  says so and keeps its checkpoint. A session whose writer failed, or whose reader has
+  ended, does not wait for what cannot come.
+- Left: STR-590.
 
 **10. The rest, and the durable text.** Mechanical.
 - Closes ERR-41 for whatever no landing touched, the rest of ERR-20 and of ERR-40.
@@ -500,15 +482,14 @@ response has header names only.
 
 **Independent fixes**, each mechanical, for whoever is in the crate: ERR-26 (ask the
 logger for each level that `emit` uses), ERR-45 (a type for stored heads beside the one
-for calls out of order), `WalkError` in ERR-13, ERR-68 (`Debug` of a `WsUrl` and
-of a `ServerHandshake` without target). ERR-67 is done: `Debug` in straumr-http-core shows
+for calls out of order), `WalkError` in ERR-13. ERR-68 is done with 2. ERR-67 is done: `Debug` in straumr-http-core shows
 names and lengths, and no value, target, reason phrase, payload or buffer.
 
 ## 3. Refused, with the evidence
 
 - **ERR-60 as a fault.** `Connection::client` checks `ServerAuth::requires_name` before
-  any verifier runs, so the branch is not reached. Landing 4 makes it a configuration
-  error and leaves the reason there.
+  any verifier runs, so the branch is not reached. Landing 4 made it a configuration
+  error and left the reason there.
 - **ERR-48 in part.** Paths and the server's words stay in SFTP messages. They are the
   only explanation there is ("Permission denied (publickey)"), and code, operation and
   path can be read one by one by whoever wants a summary.
@@ -528,27 +509,27 @@ names and lengths, and no value, target, reason phrase, payload or buffer.
 | Entry | Landing | Entry | Landing | Entry | Landing |
 |---|---|---|---|---|---|
 | 1 | done | 22 | 7 | 43 | 5 |
-| 2 | 9 | 23 | 6 | 44 | 6 |
-| 3 | 9 | 24 | 2 | 45 | independent |
-| 4 | 9 | 25 | 7 | 46 | 9 |
-| 5 | 4 | 26 | independent | 47 | 5, 8 |
-| 6 | 2 | 30 | 3 | 48 | 9, in part refused |
-| 7 | 3, 4 | 31 | 4 | 49 | 4, 8 |
-| 8 | 4 | 32 | 5 | 50 | 7 |
-| 9 | 8 | 33 | 3, 5 | 51 | 3 |
-| 10 | 8 | 34 | 3 | 52 | 7 |
-| 11 | 8 | 35 | 3 | 53 | 4 |
+| 2 | done | 23 | 6 | 44 | 6 |
+| 3 | done | 24 | done | 45 | independent |
+| 4 | done | 25 | 7 | 46 | done |
+| 5 | done | 26 | independent | 47 | 5, 8 |
+| 6 | done | 30 | done | 48 | done, in part refused |
+| 7 | done | 31 | done | 49 | 8 |
+| 8 | done | 32 | 5 | 50 | 7 |
+| 9 | 8 | 33 | 5 | 51 | done |
+| 10 | 8 | 34 | done | 52 | 7 |
+| 11 | 8 | 35 | done | 53 | done |
 | 12 | 8 | 36 | 6, 7, 8 | 54 | 8 |
-| 13 | 8, independent | 37 | 9 | 55 | 8 |
-| 14 | 3 | 38 | 8 | 56 | 2 |
+| 13 | 8, independent | 37 | done | 55 | 8 |
+| 14 | done | 38 | 8 | 56 | done |
 | 15 | 5 | 39 | 7 | 57 | 7 |
-| 16 | 5 | 40 | 4, 5, 7, 9, 10 | 58 | 5 |
+| 16 | 5 | 40 | 5, 7, 10 | 58 | 5 |
 | 17 | done | 41 | each, 10 | 59 | done |
-| 18 | 6 | 42 | 3 | 60 | refused, 4 |
-| 19 | 6 | 63 | 7 | 61 | 4 |
-| 20 | 3, 5, 6, 10 | 64 | 2 | 62 | 4 |
+| 18 | 6 | 42 | done | 60 | refused, done |
+| 19 | 6 | 63 | 7 | 61 | done |
+| 20 | 5, 6, 10 | 64 | done | 62 | done |
 | 21 | 7 | 65 | 5 | 66 | 7 |
-| 67 | done | 68 | independent | | |
+| 67 | done | 68 | done | | |
 
 By the numbering of the reports. First report: 1 ERR-14; 2 ERR-9, 10; 3 ERR-31; 4
 ERR-7, 32; 5 ERR-25; 6 ERR-6; 7 ERR-16, 33; 8 ERR-33; 9 ERR-11; 10 ERR-34, 42; 11

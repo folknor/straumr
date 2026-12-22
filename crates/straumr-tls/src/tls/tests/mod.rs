@@ -48,7 +48,10 @@ fn tls13_server_cfg(with_tickets: bool) -> Config {
 
 struct TestPlatform(bool);
 impl crate::tls::CertificateVerifier for TestPlatform {
-    fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+    fn verify(
+        &self,
+        peer: &crate::tls::PeerCertificates<'_>,
+    ) -> Result<(), crate::tls::VerifierError> {
         assert!(peer.peer_is_server && !peer.name_exempt);
         assert_eq!(
             peer.verification,
@@ -61,15 +64,18 @@ impl crate::tls::CertificateVerifier for TestPlatform {
         if self.0 {
             Ok(())
         } else {
-            Err(AlertDescription::BadCertificate)
+            Err(AlertDescription::BadCertificate.into())
         }
     }
 }
 
 struct TestReject;
 impl crate::tls::CertificateVerifier for TestReject {
-    fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
-        Err(AlertDescription::BadCertificate)
+    fn verify(
+        &self,
+        _: &crate::tls::PeerCertificates<'_>,
+    ) -> Result<(), crate::tls::VerifierError> {
+        Err(AlertDescription::BadCertificate.into())
     }
 }
 
@@ -342,6 +348,7 @@ mod negotiation;
 mod options;
 mod raw_keys;
 mod records;
+mod refusals;
 mod resumption;
 mod retry;
 mod signing;

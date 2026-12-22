@@ -143,9 +143,9 @@ impl SystemTrust {
             for (index, der) in extras.into_iter().enumerate() {
                 let parsed =
                     parse_extra(&der).map_err(|error| ExtraRootError::input(index, error))?;
-                roots
-                    .add_parsed(parsed)
-                    .map_err(|error| ExtraRootError::input(index, ExtraError::Store(error)))?;
+                roots.add_parsed(parsed).map_err(|error| {
+                    ExtraRootError::input(index, ExtraRootFault::Refused(error))
+                })?;
             }
             let report = match sources {
                 None => roots.add_native_roots_reporting(),
@@ -208,62 +208,114 @@ struct Extra {
     validity: crate::x509::Validity,
 }
 
-#[derive(Debug)]
-struct ExtraRootError {
+/// A root handed to [`SystemTrust`] that it does not take. It is the payload of
+/// the `InvalidInput` that the constructors return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraRootError {
     index: usize,
-    error: ExtraError,
+    fault: ExtraRootFault,
+}
+
+/// What is wrong with an extra root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExtraRootFault {
+    /// It is not a certificate that can be a trust anchor.
+    Refused(crate::tls::StoreError),
+    /// Its subject and issuer differ, so it is not a root.
+    NotSelfIssued,
 }
 
 impl ExtraRootError {
-    fn input(index: usize, error: ExtraError) -> io::Error {
+    fn input(index: usize, fault: ExtraRootFault) -> io::Error {
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsExtraRootRejected { index });
-        io::Error::new(io::ErrorKind::InvalidInput, Self { index, error })
+        io::Error::new(io::ErrorKind::InvalidInput, Self { index, fault })
+    }
+
+    /// Which of the roots it is, counting from 0.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// What is wrong with it.
+    pub fn fault(&self) -> &ExtraRootFault {
+        &self.fault
     }
 }
 
 impl core::fmt::Display for ExtraRootError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "extra root at index {}: {}", self.index, self.error)
+        let index = self.index;
+        match self.fault {
+            ExtraRootFault::Refused(_) => write!(f, "the extra root at index {index} is unusable"),
+            ExtraRootFault::NotSelfIssued => {
+                write!(
+                    f,
+                    "the extra root at index {index} has another issuer than itself"
+                )
+            }
+        }
     }
 }
 
 impl core::error::Error for ExtraRootError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match &self.error {
-            ExtraError::X509(error) => Some(error),
-            #[cfg(not(windows))]
-            ExtraError::Store(error) => Some(error),
-            ExtraError::IssuerMismatch => None,
+        match &self.fault {
+            ExtraRootFault::Refused(cause) => Some(cause),
+            ExtraRootFault::NotSelfIssued => None,
         }
     }
 }
 
-#[derive(Debug)]
-enum ExtraError {
-    X509(crate::x509::Error),
-    #[cfg(not(windows))]
-    Store(crate::tls::StoreError),
-    IssuerMismatch,
-}
-
-impl core::fmt::Display for ExtraError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::X509(error) => error.fmt(f),
-            #[cfg(not(windows))]
-            Self::Store(error) => error.fmt(f),
-            Self::IssuerMismatch => f.write_str("subject and issuer differ"),
-        }
-    }
-}
-
-fn parse_extra(der: &[u8]) -> Result<crate::x509::cert::ParsedCert<'_>, ExtraError> {
-    let parsed = Certificate::decode_checked(der).map_err(ExtraError::X509)?;
+fn parse_extra(der: &[u8]) -> Result<crate::x509::cert::ParsedCert<'_>, ExtraRootFault> {
+    let parsed = Certificate::decode_checked(der)
+        .map_err(|error| ExtraRootFault::Refused(crate::tls::StoreError::Certificate(error)))?;
     if !parsed.fields.self_issued {
-        return Err(ExtraError::IssuerMismatch);
+        return Err(ExtraRootFault::NotSelfIssued);
     }
     Ok(parsed)
 }
+
+/// The machine's own certificate verification could not be asked: a call to
+/// Windows or macOS failed, or could not be made. It is the cause of a
+/// [`VerifierUnavailable`](crate::tls::VerifierUnavailable) and says nothing
+/// about the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformError {
+    operation: &'static str,
+    code: Option<i64>,
+}
+
+impl PlatformError {
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn failed(operation: &'static str, code: Option<i64>) -> crate::tls::VerifierError {
+        crate::tls::VerifierError::unavailable(Self { operation, code })
+    }
+
+    /// The system function that failed, or what could not be handed to it.
+    pub fn operation(&self) -> &'static str {
+        self.operation
+    }
+
+    /// The system's own code: an `OSStatus` of macOS, a `GetLastError` of
+    /// Windows. `None` where it gives none.
+    pub fn code(&self) -> Option<i64> {
+        self.code
+    }
+}
+
+impl core::fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "the system's certificate check failed at {}",
+            self.operation
+        )?;
+        self.code.map_or(Ok(()), |code| write!(f, " (code {code})"))
+    }
+}
+
+impl core::error::Error for PlatformError {}
 
 #[cfg(any(windows, target_os = "macos"))]
 fn platform_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Extra>> {
@@ -276,7 +328,7 @@ fn platform_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<E
 
 #[cfg(any(windows, target_os = "macos", test))]
 impl Extra {
-    fn parse(der: Vec<u8>) -> Result<Self, ExtraError> {
+    fn parse(der: Vec<u8>) -> Result<Self, ExtraRootFault> {
         let cert = parse_extra(&der)?.fields;
         let issues = cert
             .constraints

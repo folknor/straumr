@@ -1,7 +1,7 @@
 //! What to make of an answer from Windows. No system calls, so that all of it
 //! is tested on any host.
-use super::Extra;
-use crate::tls::AlertDescription;
+use super::{Extra, PlatformError};
+use crate::tls::{AlertDescription, CertificateError, CertificateReason, Error, VerifierError};
 use alloc::vec::Vec;
 
 /// Values from winerror.h. `windows.rs` compares them with the real ones.
@@ -34,10 +34,28 @@ pub(super) mod trust {
     pub const REVOCATION_OFFLINE: u32 = 0x0100_0000;
 }
 
+/// What the SSL policy says about a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Answer {
+    /// `dwError`. Zero accepts.
+    pub code: u32,
+    /// The simple chain and the element in it that it is about, if it is about
+    /// a single one. Within the path of Windows, not the chain the server sent.
+    pub place: Option<(u32, u32)>,
+}
+
+impl Answer {
+    /// `lChainIndex` and `lElementIndex`, where -1 stands for no single one.
+    pub(super) fn new(code: u32, chain: i32, element: i32) -> Self {
+        let place = u32::try_from(chain).ok().zip(u32::try_from(element).ok());
+        Self { code, place }
+    }
+}
+
 /// The path Windows chose, and what it thinks of it.
 pub(super) struct Report {
-    /// `dwError` of the SSL policy, asked with nothing allowed.
-    pub policy: u32,
+    /// The SSL policy, asked with nothing allowed.
+    pub policy: Answer,
     /// Everything found wrong with the path.
     pub status: u32,
     /// Simple chains in the context. More than one means a trust list.
@@ -72,13 +90,15 @@ impl Allowed {
 ///
 /// The policy names one fault at a time, so forgiving means asking again
 /// about the same path with that fault allowed, never taking the answer as an
-/// acceptance. Each is allowed at most once and any other answer is final.
+/// acceptance. Each is allowed at most once and any other answer is final. It
+/// is returned as Windows gave it: several codes share one meaning, and only the
+/// code itself decides what may be forgiven.
 pub(super) fn verdict(
     report: &Report,
     extras: &[Extra],
     name_exempt: bool,
-    mut again: impl FnMut(Allowed) -> Result<u32, AlertDescription>,
-) -> Result<(), AlertDescription> {
+    mut again: impl FnMut(Allowed) -> Result<Answer, VerifierError>,
+) -> Result<Result<(), Answer>, VerifierError> {
     let forgivable = trust::UNTRUSTED_ROOT | trust::REVOCATION_UNKNOWN | trust::REVOCATION_OFFLINE;
     // Relax unknown-root policy only for one simple chain. The last
     // certificate cannot authorize a second chain in the same report.
@@ -90,34 +110,43 @@ pub(super) fn verdict(
                 && crate::x509::cert::anchor_allows_path(e.issues, report.length == 1)
         });
     let mut allowed = Allowed::default();
-    let mut code = report.policy;
+    let mut answer = report.policy;
     loop {
-        match code {
-            0 => return Ok(()),
+        match answer.code {
+            0 => return Ok(Ok(())),
             code::UNTRUSTED_ROOT if supplied && !allowed.root => allowed.root = true,
             code::NAME_MISMATCH if name_exempt && !allowed.name => allowed.name = true,
-            code => return Err(alert(code)),
+            _ => return Ok(Err(answer)),
         }
-        code = again(allowed)?;
+        answer = again(allowed)?;
     }
 }
 
-/// The alert for a refusal by the SSL policy.
-pub(super) fn alert(code: u32) -> AlertDescription {
-    match code {
-        code::EXPIRED | code::VALIDITY_NESTING => AlertDescription::CertificateExpired,
-        code::REVOKED | code::REVOKED_BY_ISSUER => AlertDescription::CertificateRevoked,
+/// A refusal by the SSL policy. The reason is what the code says and no more
+/// than that. Where it leaves open what is wrong, the code itself is the reason.
+pub(super) fn refusal(code: u32) -> CertificateError {
+    use AlertDescription as Alert;
+    use CertificateReason as Reason;
+    let other = Reason::Verifier {
+        code: Some(code.into()),
+    };
+    let (reason, alert) = match code {
+        code::EXPIRED => (Reason::Expired, Alert::CertificateExpired),
+        // The periods of the path do not nest, which can be with all of them
+        // current.
+        code::VALIDITY_NESTING => (other, Alert::CertificateExpired),
+        code::REVOKED | code::REVOKED_BY_ISSUER => (Reason::Revoked, Alert::CertificateRevoked),
         code::UNTRUSTED_ROOT | code::UNTRUSTED_TEST_ROOT | code::UNTRUSTED_CA | code::CHAINING => {
-            AlertDescription::UnknownCa
+            (Reason::UnknownIssuer, Alert::UnknownCa)
         }
-        code::WRONG_USAGE | code::WRONG_PURPOSE => AlertDescription::UnsupportedCertificate,
-        code::NAME_MISMATCH
-        | code::INVALID_NAME
-        | code::EXPLICIT_DISTRUST
-        | code::BAD_SIGNATURE
-        | code::BASIC_CONSTRAINTS => AlertDescription::BadCertificate,
-        _ => AlertDescription::CertificateUnknown,
-    }
+        code::WRONG_USAGE | code::WRONG_PURPOSE => (Reason::Purpose, Alert::UnsupportedCertificate),
+        code::NAME_MISMATCH => (Reason::NameMismatch, Alert::BadCertificate),
+        code::EXPLICIT_DISTRUST => (Reason::Distrusted, Alert::BadCertificate),
+        code::BAD_SIGNATURE => (Reason::InvalidSignature, Alert::BadCertificate),
+        code::INVALID_NAME | code::BASIC_CONSTRAINTS => (other, Alert::BadCertificate),
+        _ => (other, Alert::CertificateUnknown),
+    };
+    CertificateError::new(reason).with_alert(alert)
 }
 
 /// Whether a certificate was turned down for its encoding, as opposed to the
@@ -129,8 +158,8 @@ pub(super) fn malformed(code: u32) -> bool {
 }
 
 /// The limits of the built-in verifier, before anything is copied.
-pub(super) fn check_size(chain: &[Vec<u8>]) -> Result<(), AlertDescription> {
-    crate::tls::pki::check_chain_size(chain).map_err(|_| AlertDescription::BadCertificate)
+pub(super) fn check_size(chain: &[Vec<u8>]) -> Result<(), CertificateError> {
+    Ok(crate::tls::pki::check_chain_size(chain)?)
 }
 
 /// Keep the checked instant beside the Windows FILETIME words (low first,
@@ -138,27 +167,30 @@ pub(super) fn check_size(chain: &[Vec<u8>]) -> Result<(), AlertDescription> {
 /// must use the same instant from the configured clock.
 pub(super) fn filetime(
     time: Option<&crate::x509::Time>,
-) -> Result<(&crate::x509::Time, u32, u32), AlertDescription> {
+) -> Result<(&crate::x509::Time, u32, u32), VerifierError> {
     const FROM_1601: u64 = 11_644_473_600;
     const TICKS: u64 = 10_000_000;
-    let failed = AlertDescription::InternalError;
-    let time = time.ok_or(failed)?;
-    let unix = time.to_unix_checked().ok_or(failed)?;
+    let failed = || PlatformError::failed("the verification time as a FILETIME", None);
+    let time = time.ok_or(Error::NoVerificationTime)?;
+    let unix = time.to_unix_checked().ok_or_else(failed)?;
     let ticks = unix
         .checked_add(FROM_1601)
         .and_then(|secs| secs.checked_mul(TICKS))
         .filter(|ticks| i64::try_from(*ticks).is_ok())
-        .ok_or(failed)?;
-    let low = u32::try_from(ticks & 0xFFFF_FFFF).map_err(|_| failed)?;
-    let high = u32::try_from(ticks >> 32).map_err(|_| failed)?;
+        .ok_or_else(failed)?;
+    let low = u32::try_from(ticks & 0xFFFF_FFFF).map_err(|_| failed())?;
+    let high = u32::try_from(ticks >> 32).map_err(|_| failed())?;
     Ok((time, low, high))
 }
 
 /// The name as a NUL-terminated wide string. It arrives normalised, so a
 /// final dot or a NUL in it is a mistake.
-pub(super) fn wide(name: &str) -> Result<Vec<u16>, AlertDescription> {
+pub(super) fn wide(name: &str) -> Result<Vec<u16>, VerifierError> {
     if name.is_empty() || name.ends_with('.') || name.contains('\0') {
-        return Err(AlertDescription::BadCertificate);
+        return Err(PlatformError::failed(
+            "the server name as a wide string",
+            None,
+        ));
     }
     Ok(name.encode_utf16().chain([0]).collect())
 }

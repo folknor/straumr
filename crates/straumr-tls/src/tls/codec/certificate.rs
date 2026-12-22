@@ -1,7 +1,7 @@
 //! Certificate message framing (RFC 5246 §7.4.2 and RFC 8446 §4.4.2).
 
 use super::{Error, RawExtension, ReadCursor, parse_extensions};
-use crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
+use crate::tls::pki::{CertificateReason, MAX_CERTIFICATE_ENTRIES, PathLimit};
 use alloc::vec::Vec;
 
 /// The sender determines which per-entry extensions we requested. TLS 1.2
@@ -35,7 +35,8 @@ impl<'a> CertificateList<'a> {
         while !list.is_empty() {
             // Bound entry work before parsing extensions or copying DER.
             if entries.len() >= MAX_CERTIFICATE_ENTRIES {
-                return Err(Error::PathLimit);
+                let limit = CertificateReason::Limit(PathLimit::CertificateCount);
+                return Err(Error::Certificate(limit.into()));
             }
             let der = list.vec_u24()?;
             // Both versions allow an empty list but require at least one

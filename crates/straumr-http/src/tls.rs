@@ -214,9 +214,9 @@ fn invalid(e: straumr_tls::tls::Error) -> io::Error {
 }
 /// The local certificate refusal reported by a TLS handshake, if any.
 pub fn certificate_rejection(e: &io::Error) -> Option<straumr_tls::tls::AlertDescription> {
-    e.get_ref()
-        .and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())
-        .and_then(straumr_tls::tls::Error::certificate_rejection)
+    straumr_tls::tls::Error::of(e)?
+        .certificate()
+        .map(straumr_tls::tls::CertificateError::alert)
 }
 
 #[cfg(all(test, feature = "blocking"))]
@@ -229,7 +229,10 @@ mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
     use straumr_tls::{
-        tls::{AlertDescription, CertificateVerifier, Error, PeerCertificates, SigningKey},
+        tls::{
+            AlertDescription, CertificateVerifier, Error, PeerCertificates, SigningKey,
+            VerifierError,
+        },
         x509::{Certificate, Time, Validity},
     };
 
@@ -239,15 +242,15 @@ mod tests {
         verdict: Result<(), AlertDescription>,
     }
     impl CertificateVerifier for Slow {
-        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
             let (reply, noticed) = mpsc::channel();
             self.asked
                 .try_send(reply)
-                .map_err(|_| AlertDescription::InternalError)?;
+                .map_err(|_| VerifierError::unavailable("nobody asks"))?;
             noticed
                 .recv_timeout(Duration::from_secs(20))
-                .map_err(|_| AlertDescription::InternalError)?;
-            self.verdict
+                .map_err(VerifierError::unavailable)?;
+            Ok(self.verdict?)
         }
         fn blocks(&self) -> bool {
             true
@@ -388,7 +391,6 @@ mod tests {
         let trust = straumr_tls::SystemTrust::new().unwrap();
         let (client, _) = connect(&TlsPolicy::with_system_trust(trust), &[], async {});
         let e = client.unwrap_err();
-        let e = e.get_ref().unwrap().downcast_ref::<Error>().unwrap();
-        assert_eq!(e.certificate_rejection(), Some(AlertDescription::UnknownCa));
+        assert_eq!(certificate_rejection(&e), Some(AlertDescription::UnknownCa));
     }
 }

@@ -2165,7 +2165,7 @@ impl ClientConnection {
                 .as_slice()
                 .contains(&CertType::X509)
         {
-            return Err(Error::HandshakeFailure);
+            return Err(Error::NoCommonCertificateType);
         }
 
         self.core.transcript.update(raw);
@@ -2260,7 +2260,10 @@ impl ClientConnection {
         // RFC 8446 §4.4.2: a raw public key is the only entry, a bare
         // `SubjectPublicKeyInfo` in place of a certificate.
         if raw_key && entries.len() != 1 {
-            return Err(Error::BadCertificate);
+            return Err(crate::tls::CertificateError::new(
+                crate::tls::CertificateReason::Malformed(None),
+            )
+            .into());
         }
         self.peer_stapled_crl = stapled_crl;
         self.peer_ocsp_responses = stapled_ocsp;
@@ -2299,7 +2302,7 @@ impl ClientConnection {
             return Err(Error::IllegalParameter);
         }
 
-        let chain = self.cert_chain.as_ref().ok_or(Error::BadCertificate)?;
+        let chain = self.cert_chain.as_ref().ok_or(Error::InappropriateState)?;
         let leaf_key = super::peer::judge_server(
             &self.config.common,
             self.server_name.as_ref(),
@@ -2920,7 +2923,7 @@ mod tests {
         let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
         assert!(matches!(
             client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee),
-            Err(Error::HandshakeFailure)
+            Err(Error::NoCommonCertificateType)
         ));
 
         let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
@@ -3117,7 +3120,7 @@ mod tests {
             // CertificateVerify { ecdsa_secp256r1_sha256, 256 zero bytes }:
             // a scheme that cannot match the RSA leaf, so a chain that
             // passes surfaces as `PeerMisbehaved` (a merely wrong RSA
-            // signature would itself be `BadCertificate`).
+            // signature would itself be `DecryptError`).
             let mut body = 0x0403u16.to_be_bytes().to_vec();
             body.extend_from_slice(&256u16.to_be_bytes());
             body.extend_from_slice(&[0u8; 256]);

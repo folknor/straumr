@@ -611,24 +611,24 @@ fn reject_peer(listener: &TcpListener, cfg: &Config) {
 
 #[test]
 fn ureq_projects_errors_and_trust() {
+    use straumr_tls::tls::CertificateReason;
     for wrong_name in [false, true] {
         let (url, roots, _, task) = peer(reject_peer);
         let (url, roots, expected) = if wrong_name {
             (
                 url.replace("localhost", "127.0.0.1"),
                 roots,
-                TlsError::CertificateNameMismatch,
+                CertificateReason::NameMismatch,
             )
         } else {
-            (url, RootCertStore::new(), TlsError::SelfSignedCertificate)
+            (url, RootCertStore::new(), CertificateReason::SelfSigned)
         };
         let error = agent(config().build(), TlsConnector::with_roots(roots))
             .get(url)
             .call()
             .unwrap_err();
         let error = tls_error(&error).expect("TLS error in ureq IO error");
-        assert!(error.is_certificate_error());
-        assert_eq!(*error, expected);
+        assert_eq!(error.certificate().unwrap().reason(), &expected);
         task.join().unwrap();
     }
 
@@ -669,7 +669,11 @@ fn ureq_projects_linux_roots_with_extra() {
         .get(url)
         .call()
         .unwrap_err();
-    assert_eq!(tls_error(&error), Some(&TlsError::SelfSignedCertificate));
+    let refusal = tls_error(&error).unwrap().certificate().unwrap();
+    assert_eq!(
+        refusal.reason(),
+        &straumr_tls::tls::CertificateReason::SelfSigned
+    );
     task.join().unwrap();
 
     let (url, _, der, task) = peer(ok_peer);

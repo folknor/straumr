@@ -1350,15 +1350,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             &message,
             &signature,
             &self.config.common.signature_policy,
-        )
-        .map_err(|e| match e {
-            // RFC 5246 §7.4.8 calls a bad signature `decrypt_error`, which
-            // is what the verifier reports; a key the policy refuses (its
-            // size, say) surfaces as BadCertificate and is folded into the
-            // same alert here.
-            Error::BadCertificate => Error::DecryptError,
-            other => other,
-        })?;
+        )?;
         self.peer_signature_scheme = Some(scheme);
 
         self.transcript.update(raw);
@@ -1854,6 +1846,7 @@ mod tests {
     use crate::rng::HmacDrbg;
     use crate::tls::codec::write_record;
     use crate::tls::codec::{CipherSuite, ClientHello, ServerHello, hs_type, read_record};
+    use crate::tls::refusal::expect::*;
 
     fn test_rsa_server_config() -> ServerConfig12 {
         use crate::test_util::rsa_test_key_a;
@@ -2373,10 +2366,10 @@ mod tests {
 
         let (body, raw) = encode_client_certificate_12(&cert_der);
         // Expired cert must be rejected now that `now` is enforced (F1).
-        assert!(matches!(
-            s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw),
-            Err(Error::CertificateExpired)
-        ));
+        assert_eq!(
+            why(s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw)),
+            Fault::at(Reason::Expired, 0)
+        );
     }
 
     /// F1 companion: an in-window client cert is still accepted under the same

@@ -1,107 +1,320 @@
-//! Keep the reason for a refusal through branch selection and signature
-//! memoization. Only the TLS boundary chooses a wire-facing error.
-use crate::{tls::Error, x509::KeyUsageBit};
-use straumr_diagnostics::{CertificateRejection, CrlRejection};
-
+//! Why a certificate is refused, from the check that found it out to the
+//! public error: through branch selection and signature memoization.
 use crate::signature_registry::SignatureRefusal;
+use crate::x509::{KeyUsageBit, UnsupportedExtension, ocsp::OcspCheckError};
+use alloc::boxed::Box;
+use straumr_diagnostics::{CertificateRejection, CrlRejection};
 
 impl From<SignatureRefusal> for CrlRejection {
     fn from(reason: SignatureRefusal) -> Self {
         match reason {
             SignatureRefusal::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
-            SignatureRefusal::DisallowedAlgorithm => Self::DisallowedAlgorithm,
+            // The key that may not sign a certificate may not sign a CRL.
+            SignatureRefusal::DisallowedAlgorithm | SignatureRefusal::DisallowedKey => {
+                Self::DisallowedAlgorithm
+            }
         }
     }
 }
 
+/// The kind of name that a name constraint refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NameForm {
+#[non_exhaustive]
+pub enum NameForm {
+    /// No host name at all, below a CA that limits which there may be.
     MissingHost,
+    /// A form that is constrained and that this crate cannot compare.
     Unsupported,
+    /// A DNS name.
     Dns,
+    /// An IP address.
     Ip,
+    /// An email address.
     Email,
+    /// A URI.
     Uri,
+    /// A directory name, the subject included.
     Directory,
 }
 
-/// Exhaustion of verification-wide work stops *all* branches. A policy
-/// tree hitting its own node cap, by contrast, only rules out that path.
+/// A bound on the work one verification may take. Reaching it ends the
+/// verification, whatever paths are left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Limit {
+#[non_exhaustive]
+pub enum PathLimit {
+    /// The number of certificates sent.
     CertificateCount,
+    /// The size of one certificate.
     CertificateBytes,
+    /// The size of all certificates together.
     ChainBytes,
+    /// Attempts to extend a path.
     Expansions,
+    /// Signature checks, those of CRLs and OCSP responses included.
     Signatures,
+    /// Complete paths tried.
     Closures,
+    /// Name constraint comparisons.
     Comparisons,
 }
 
+/// Why the peer's certificate, or its raw public key, was refused.
+///
+/// One verification can try several paths and find a fault in each. The reason
+/// is the gravest of them, not a complete list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PathError {
-    Malformed,
+#[non_exhaustive]
+pub enum CertificateReason {
+    /// It is not a certificate this crate can read, or its public key is
+    /// mathematically impossible. The cause is what was wrong with it, unless
+    /// only the system knows.
+    Malformed(Option<crate::x509::Error>),
+    /// Its serial number is zero or negative.
     InvalidSerial,
+    /// Its public key is of a kind or a size that the signature policy does
+    /// not allow, or one that cannot sign at all. From the built-in
+    /// verification it is the key of a local trust anchor if it has no position.
     DisallowedKey,
-    UnsupportedCritical(crate::x509::UnsupportedExtension),
-    RejectedIssuer,
+    /// It has a critical extension that this crate does not know.
+    UnsupportedCritical(UnsupportedExtension),
+    /// The peer sent a certificate with the name of the issuer looked for, and
+    /// that one cannot be used, for the reason given. The position is its own.
+    /// It has the right name and no more: it may not be the real issuer.
+    RejectedIssuerCandidate(Box<CertificateReason>),
+    /// It is used as an issuer and is not a CA.
     NotCa,
-    KeyUsage(KeyUsageBit),
+    /// Its key usage lacks this bit, which its place in the path needs.
+    MissingKeyUsage(KeyUsageBit),
+    /// Its key usage has this bit, which its place in the path rules out.
+    ForbiddenKeyUsage(KeyUsageBit),
+    /// It is not meant for what it is used for. The built-in verification goes by
+    /// the extended key usage, and a system need not say what it went by.
     Purpose,
+    /// It is the peer's own certificate and has an extension for CAs only.
     CaExtensionOnLeaf,
+    /// It leads to a trust anchor that only vouches for itself, or it is a CA
+    /// and may stand for a peer only if it is itself a trust anchor.
     ExactAnchorRequired,
+    /// The path is longer than an issuer in it allows. The position is that
+    /// of the certificate that was one too many.
     PathLen,
+    /// It has a name that an issuer above it may not certify.
     NameConstraint(NameForm),
+    /// The path is not valid for any certificate policy, and must be.
     Policy,
+    /// The policies of the path are too many to work out.
     PolicyNodes,
+    /// The path is longer than this crate follows.
     PathDepth,
+    /// Its key or the certificate itself is on the store's distrust list.
+    /// From the built-in verification that is a local trust anchor if it has no
+    /// position.
     Distrusted,
+    /// CRLs name its issuer, and none of them can be used.
     RevocationUndetermined,
-    Signature(SignatureRefusal),
+    /// Its signature algorithm is unknown, or cannot be used with the key of
+    /// the issuer that was tried.
+    UnsupportedAlgorithm,
+    /// Its signature algorithm is not one the signature policy allows.
+    DisallowedAlgorithm,
+    /// Its signature does not verify with the key of the issuer that was tried.
     InvalidSignature,
+    /// It is outside its validity period: expired, or not valid yet.
     Expired,
-    /// A response stapled on a certificate of the path does not vouch for it.
-    OcspResponse,
+    /// An OCSP response stapled on it does not vouch for it.
+    OcspResponse(OcspRefusal),
+    /// It is revoked, says a CRL or a stapled OCSP response.
     Revoked,
+    /// The path leads to no trust anchor.
     UnknownIssuer,
+    /// It is signed with its own key and is no trust anchor. The built-in
+    /// verification has not looked at its name then.
     SelfSigned,
-    Limit(Limit),
+    /// The verification took more work than it may.
+    Limit(PathLimit),
+    /// It is issued for another name than the one asked for. The built-in
+    /// verification says so only of a certificate it trusts. With a platform
+    /// verifier the name comes first, and nothing is said about trust.
+    NameMismatch,
+    /// The peer's raw public key is not one of those expected.
+    KeyNotPinned,
+    /// The peer sent no certificate where it has to have one.
+    Missing,
+    /// The CRL the server stapled cannot be read: it is malformed, or has an
+    /// extension that this crate would have to act on and cannot. Any other
+    /// fault is reported instead of this one.
+    StapledCrl(StoreError),
+    /// A [`CertificateVerifier`](crate::tls::CertificateVerifier) refused it
+    /// and gave no closer reason than its
+    /// [alert](crate::tls::CertificateError::alert) and, if it is the one of
+    /// Windows or macOS, the code of the system.
+    Verifier {
+        /// The system's own code, as in its headers.
+        code: Option<i64>,
+    },
 }
 
-impl PathError {
+/// Why a stapled OCSP response does not vouch for its certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OcspRefusal {
+    /// It is unreadable, not authentic, out of date or about something else.
+    Check(OcspCheckError),
+    /// The certificate of the responder that signed it is itself refused.
+    Responder(Box<CertificateReason>),
+    /// It is authentic, and the responder does not know the certificate.
+    StatusUnknown,
+    /// Nobody is there to judge it by: this path trusts the certificate as
+    /// itself and has no issuer above it. Another path may have had one.
+    NoIssuer,
+}
+
+impl core::fmt::Display for OcspRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Check(_) => "the stapled OCSP response cannot be relied on",
+            Self::Responder(_) => "the certificate of the OCSP responder is refused",
+            Self::StatusUnknown => "the OCSP responder does not know the certificate",
+            Self::NoIssuer => "the certificate is trusted as itself, without an issuer to judge the OCSP response by",
+        })
+    }
+}
+
+impl core::error::Error for OcspRefusal {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Check(cause) => Some(cause),
+            Self::Responder(reason) => Some(&**reason),
+            Self::StatusUnknown | Self::NoIssuer => None,
+        }
+    }
+}
+
+impl core::fmt::Display for CertificateReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Malformed(_) => "the certificate is malformed",
+            Self::InvalidSerial => "the serial number is not positive",
+            Self::DisallowedKey => "the public key is not allowed by the signature policy",
+            Self::UnsupportedCritical(_) => "a critical extension is not supported",
+            Self::RejectedIssuerCandidate(_) => "an issuer certificate the peer sent is unusable",
+            Self::NotCa => "the issuer is not a CA",
+            Self::MissingKeyUsage(_) => "the key usage does not allow what the key is used for",
+            Self::ForbiddenKeyUsage(_) => "the key usage is one for CAs",
+            Self::Purpose => "the certificate is not meant for this use",
+            Self::CaExtensionOnLeaf => "the peer's own certificate has an extension for CAs",
+            Self::ExactAnchorRequired => "the certificate would have to be trusted as itself",
+            Self::PathLen => "the path is longer than an issuer allows",
+            Self::NameConstraint(_) => "a name is outside what the issuer may certify",
+            Self::Policy => "the path is valid for no certificate policy",
+            Self::PolicyNodes => "the certificate policies are too many to work out",
+            Self::PathDepth => "the path has too many certificates",
+            Self::Distrusted => "the certificate or its key is distrusted",
+            Self::RevocationUndetermined => "no CRL of the issuer can be used",
+            Self::UnsupportedAlgorithm => "the signature algorithm is not supported",
+            Self::DisallowedAlgorithm => {
+                "the signature algorithm is not allowed by the signature policy"
+            }
+            Self::InvalidSignature => "the signature does not verify",
+            Self::Expired => "the certificate has expired or is not yet valid",
+            Self::OcspResponse(_) => "a stapled OCSP response does not vouch for the certificate",
+            Self::Revoked => "the certificate is revoked",
+            Self::UnknownIssuer => "the issuer is unknown",
+            Self::SelfSigned => "the certificate is self-signed and not trusted",
+            Self::Limit(_) => "the verification took too much work",
+            Self::NameMismatch => "the certificate is not valid for the requested name",
+            Self::KeyNotPinned => "the raw public key is not one of those expected",
+            Self::Missing => "the peer sent no certificate",
+            Self::StapledCrl(_) => "the stapled CRL cannot be read",
+            Self::Verifier { code: None } => "the certificate verifier refused it",
+            Self::Verifier { code: Some(code) } => {
+                return write!(f, "the certificate verifier refused it (code {code})");
+            }
+        })
+    }
+}
+
+impl core::error::Error for CertificateReason {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Malformed(Some(cause)) => Some(cause),
+            Self::RejectedIssuerCandidate(reason) => Some(&**reason),
+            Self::OcspResponse(refusal) => Some(refusal),
+            Self::StapledCrl(refusal) => Some(refusal),
+            _ => None,
+        }
+    }
+}
+
+impl CertificateReason {
     /// Failed issuer matches are less informative than a verified self
     /// signature. Neither can displace an actual path constraint failure. A
     /// staple is judged last, on a path that is complete but for it, so it
-    /// says more than what stopped the other paths, a revocation aside.
+    /// says more than what stopped the other paths, a revocation aside. What
+    /// is nested in a reason never counts.
     fn severity(&self) -> u8 {
         match self {
             Self::UnknownIssuer => 0,
-            Self::InvalidSignature | Self::ExactAnchorRequired | Self::RejectedIssuer => 1,
+            Self::InvalidSignature
+            | Self::ExactAnchorRequired
+            | Self::RejectedIssuerCandidate(_) => 1,
             Self::SelfSigned => 2,
             Self::Expired => 4,
-            Self::OcspResponse => 5,
+            Self::OcspResponse(_) => 5,
             Self::Revoked => 6,
             Self::Limit(_) => 7,
             _ => 3,
         }
     }
 
-    pub(super) fn remember(&mut self, other: Self) {
-        if other.severity() > self.severity() {
-            *self = other;
+    /// Whether it can be laid to the certificate at which it came up. A bound
+    /// on the work is about the whole search, but for the size of a single
+    /// certificate. An empty policy tree can be past repair long before the
+    /// certificate that needed a policy.
+    fn concerns_one_certificate(&self) -> bool {
+        match self {
+            Self::Limit(limit) => *limit == PathLimit::CertificateBytes,
+            Self::PolicyNodes | Self::PathDepth | Self::Policy => false,
+            _ => true,
         }
     }
 
-    pub(super) fn diagnostic(&self) -> CertificateRejection {
+    /// For a subject key that could not be read or is not admitted. The
+    /// signature algorithm of the certificate has nothing to do with it. A key
+    /// of a kind or a size that is refused is one thing, and a key that no policy
+    /// could make work another, such as a point that is not on its curve.
+    pub(crate) fn of_key(error: crate::x509::Error) -> Self {
+        use crate::{rsa, x509::Error};
+        match error {
+            Error::Rsa(rsa::Error::ModulusBits { .. }) | Error::UnsupportedAlgorithm => {
+                Self::DisallowedKey
+            }
+            error => Self::Malformed(Some(error)),
+        }
+    }
+
+    /// For an error in decoding the certificate's fields. Not a `From`: an
+    /// `x509::Error` from elsewhere can be about anything, and no fault of the
+    /// certificate.
+    pub(crate) fn of_fields(error: crate::x509::Error) -> Self {
+        match error {
+            crate::x509::Error::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
+            error => Self::Malformed(Some(error)),
+        }
+    }
+
+    pub(crate) fn diagnostic(&self) -> CertificateRejection {
         use CertificateRejection as Cause;
         match self {
-            Self::Malformed => Cause::Malformed,
+            Self::Malformed(_) => Cause::Malformed,
             Self::InvalidSerial => Cause::InvalidSerial,
             Self::DisallowedKey => Cause::DisallowedKey,
             Self::UnsupportedCritical(_) => Cause::UnsupportedCritical,
-            Self::RejectedIssuer => Cause::RejectedIssuer,
+            Self::RejectedIssuerCandidate(_) => Cause::RejectedIssuer,
             Self::NotCa => Cause::NotCa,
-            Self::KeyUsage(bit) => Cause::KeyUsage(*bit as u8),
+            Self::MissingKeyUsage(bit) | Self::ForbiddenKeyUsage(bit) => {
+                Cause::KeyUsage(*bit as u8)
+            }
             Self::Purpose => Cause::Purpose,
             Self::CaExtensionOnLeaf => Cause::CaExtensionOnLeaf,
             Self::ExactAnchorRequired => Cause::ExactAnchorRequired,
@@ -120,60 +333,94 @@ impl PathError {
             Self::PathDepth => Cause::PathDepthLimit,
             Self::Distrusted => Cause::Distrusted,
             Self::RevocationUndetermined => Cause::RevocationUndetermined,
-            Self::Signature(SignatureRefusal::UnsupportedAlgorithm) => Cause::UnsupportedAlgorithm,
-            Self::Signature(SignatureRefusal::DisallowedAlgorithm) => Cause::DisallowedAlgorithm,
+            Self::UnsupportedAlgorithm => Cause::UnsupportedAlgorithm,
+            Self::DisallowedAlgorithm => Cause::DisallowedAlgorithm,
             Self::InvalidSignature => Cause::InvalidSignature,
             Self::Expired => Cause::Expired,
-            Self::OcspResponse => Cause::OcspResponse,
+            Self::OcspResponse(_) => Cause::OcspResponse,
             Self::Revoked => Cause::Revoked,
             Self::UnknownIssuer => Cause::UnknownIssuer,
             Self::SelfSigned => Cause::SelfSigned,
             Self::Limit(limit) => match limit {
-                Limit::CertificateCount => Cause::CertificateCountLimit,
-                Limit::CertificateBytes => Cause::CertificateSizeLimit,
-                Limit::ChainBytes => Cause::ChainSizeLimit,
-                Limit::Expansions => Cause::ExpansionLimit,
-                Limit::Signatures => Cause::SignatureLimit,
-                Limit::Closures => Cause::ClosureLimit,
-                Limit::Comparisons => Cause::ComparisonLimit,
+                PathLimit::CertificateCount => Cause::CertificateCountLimit,
+                PathLimit::CertificateBytes => Cause::CertificateSizeLimit,
+                PathLimit::ChainBytes => Cause::ChainSizeLimit,
+                PathLimit::Expansions => Cause::ExpansionLimit,
+                PathLimit::Signatures => Cause::SignatureLimit,
+                PathLimit::Closures => Cause::ClosureLimit,
+                PathLimit::Comparisons => Cause::ComparisonLimit,
             },
+            Self::NameMismatch => Cause::NameMismatch,
+            Self::KeyNotPinned => Cause::KeyNotPinned,
+            Self::Missing => Cause::Missing,
+            Self::StapledCrl(_) => Cause::StapledCrl,
+            Self::Verifier { .. } => Cause::Verifier,
         }
     }
 }
 
-impl From<crate::x509::Error> for PathError {
-    fn from(error: crate::x509::Error) -> Self {
-        match error {
-            crate::x509::Error::Rsa(
-                crate::rsa::Error::ModulusBits { .. }
-                | crate::rsa::Error::Exponent
-                | crate::rsa::Error::EvenModulus,
-            )
-            | crate::x509::Error::Ec(crate::ec::Error::InvalidInput) => Self::DisallowedKey,
-            crate::x509::Error::UnsupportedAlgorithm => {
-                Self::Signature(SignatureRefusal::UnsupportedAlgorithm)
-            }
-            _ => Self::Malformed,
+impl From<OcspCheckError> for CertificateReason {
+    fn from(cause: OcspCheckError) -> Self {
+        Self::OcspResponse(OcspRefusal::Check(cause))
+    }
+}
+
+/// What a check of one certificate's signature under one key found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SignatureFault {
+    Refused(SignatureRefusal),
+    Invalid,
+}
+
+/// A reason with the evidence for it. Whatever check finds the fault says which
+/// certificate it is about: that need not be the one the search is at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fault {
+    pub(crate) reason: CertificateReason,
+    /// In the chain as the peer sent it, where a certificate sent twice counts
+    /// where it came first.
+    pub(crate) position: Option<usize>,
+    /// The entry of that chain whose OCSP response it is.
+    pub(crate) ocsp_position: Option<usize>,
+}
+
+/// A fault that is laid to no certificate the peer sent.
+impl From<CertificateReason> for Fault {
+    fn from(reason: CertificateReason) -> Self {
+        Self {
+            reason,
+            position: None,
+            ocsp_position: None,
         }
     }
 }
 
-impl From<crate::x509::ocsp::OcspCheckError> for PathError {
-    fn from(_: crate::x509::ocsp::OcspCheckError) -> Self {
-        Self::OcspResponse
+impl Fault {
+    /// A fault of the certificate at `position`, `None` for a local anchor.
+    pub(crate) fn at(reason: CertificateReason, position: impl Into<Option<usize>>) -> Self {
+        let position = position
+            .into()
+            .filter(|_| reason.concerns_one_certificate());
+        Self {
+            position,
+            ..Self::from(reason)
+        }
     }
-}
 
-impl From<PathError> for Error {
-    fn from(error: PathError) -> Self {
-        match error {
-            PathError::UnknownIssuer => Self::UnknownIssuer,
-            PathError::SelfSigned => Self::SelfSignedCertificate,
-            PathError::Expired => Self::CertificateExpired,
-            PathError::OcspResponse => Self::OcspResponseInvalid,
-            PathError::Revoked => Self::CertificateRevoked,
-            PathError::Limit(_) | PathError::PathDepth => Self::PathLimit,
-            _ => Self::BadCertificate,
+    /// The fault that the response sent with `entry` shows in the certificate
+    /// at `position`.
+    pub(super) fn stapled(reason: CertificateReason, position: usize, entry: usize) -> Self {
+        Self {
+            ocsp_position: Some(entry),
+            ..Self::at(reason, position)
+        }
+    }
+
+    /// Reason and evidence move together, and the first of two equally grave
+    /// faults stays.
+    pub(super) fn remember(&mut self, other: Self) {
+        if other.reason.severity() > self.reason.severity() {
+            *self = other;
         }
     }
 }
@@ -182,24 +429,29 @@ impl From<PathError> for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoreError {
+    /// The trust anchor is no certificate this crate can read.
     Certificate(crate::x509::Error),
-    UnsupportedCritical(crate::x509::UnsupportedExtension),
+    /// The trust anchor has a critical extension that this crate does not know.
+    UnsupportedCritical(UnsupportedExtension),
+    /// The CRL cannot be read or used.
     Crl(crate::x509::CrlError),
+    /// The CRL's signature algorithm is unreadable or stated in two ways.
     CrlAlgorithm(crate::x509::Error),
+    /// The CRL's issuer is unreadable.
     CrlIssuer(crate::x509::Error),
 }
 
 impl core::fmt::Display for StoreError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Certificate(e) => write!(f, "invalid trust anchor ({e})"),
+        f.write_str(match self {
+            Self::Certificate(_) => "the trust anchor is not a usable certificate",
             Self::UnsupportedCritical(_) => {
-                f.write_str("unsupported critical trust anchor extension")
+                "the trust anchor has an unsupported critical extension"
             }
-            Self::Crl(e) => write!(f, "invalid CRL ({e})"),
-            Self::CrlAlgorithm(e) => write!(f, "invalid CRL signature algorithm ({e})"),
-            Self::CrlIssuer(e) => write!(f, "invalid CRL issuer ({e})"),
-        }
+            Self::Crl(_) => "the CRL cannot be used",
+            Self::CrlAlgorithm(_) => "the signature algorithm of the CRL is invalid",
+            Self::CrlIssuer(_) => "the issuer of the CRL is invalid",
+        })
     }
 }
 
@@ -219,25 +471,56 @@ mod tests {
 
     #[test]
     fn failure_priority_is_independent_of_branch_order() {
-        use PathError::*;
+        use CertificateReason::*;
         for pair in [
             UnknownIssuer,
             InvalidSignature,
             SelfSigned,
             Distrusted,
             Expired,
-            OcspResponse,
+            OcspResponse(OcspRefusal::StatusUnknown),
             Revoked,
-            Limit(super::Limit::Signatures),
+            Limit(PathLimit::Signatures),
         ]
         .windows(2)
         {
-            let mut forward = pair[0].clone();
-            forward.remember(pair[1].clone());
-            let mut reverse = pair[1].clone();
-            reverse.remember(pair[0].clone());
-            assert_eq!(forward, pair[1]);
-            assert_eq!(reverse, pair[1]);
+            let [low, high] = [0, 1].map(|i| Fault::at(pair[i].clone(), i));
+            let mut forward = low.clone();
+            forward.remember(high.clone());
+            let mut reverse = high.clone();
+            reverse.remember(low);
+            assert_eq!(forward, high);
+            assert_eq!(reverse, high);
+        }
+    }
+
+    /// Of two faults of one rank the first stays, with its own evidence. What
+    /// is nested in a reason gives it no other rank.
+    #[test]
+    fn a_tie_keeps_the_first_fault_and_its_evidence() {
+        use CertificateReason::*;
+        let first = Fault::stapled(Revoked, 1, 2);
+        let mut kept = first.clone();
+        kept.remember(Fault::at(Revoked, 0));
+        assert_eq!(kept, first);
+
+        let expired = || Box::new(Expired);
+        let candidate = Fault::at(RejectedIssuerCandidate(expired()), 1);
+        let mut kept = candidate.clone();
+        kept.remember(Fault::at(InvalidSignature, 0));
+        assert_eq!(kept, candidate);
+        kept.remember(Fault::at(Purpose, 0));
+        assert_eq!(kept.reason, Purpose);
+    }
+
+    #[test]
+    fn what_no_certificate_explains_has_no_position() {
+        use CertificateReason::*;
+        for reason in [Limit(PathLimit::Signatures), PolicyNodes, PathDepth, Policy] {
+            assert_eq!(Fault::at(reason.clone(), 1), Fault::from(reason));
+        }
+        for reason in [Expired, Limit(PathLimit::CertificateBytes)] {
+            assert_eq!(Fault::at(reason, 1).position, Some(1));
         }
     }
 }

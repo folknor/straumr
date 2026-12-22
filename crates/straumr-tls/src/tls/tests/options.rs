@@ -5,6 +5,7 @@
 //! The harness draws entropy from `rng::OsRng`, so the module needs `std`.
 
 use crate::tls::SupportedCipherSuite;
+use crate::tls::refusal::expect::*;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -46,7 +47,7 @@ fn rsa_key(seed: &[u8], bits: usize) -> BoxedRsaPrivateKey {
 }
 
 /// Self-signed leaf for [`HOST`] over `signer`, as DER.
-fn self_signed(signer: &CertSigner, validity: &Validity) -> Vec<u8> {
+pub(super) fn self_signed(signer: &CertSigner, validity: &Validity) -> Vec<u8> {
     Certificate::self_signed_general(
         signer,
         &DistinguishedName::common_name(HOST),
@@ -123,8 +124,9 @@ fn min_rsa_key_bits_admits_small_rsa_keys_per_config() {
         let mut client = Connection::client(&strict).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         let out = run(&mut client, &mut server);
-        assert!(
-            matches!(out.client, Err(Error::BadCertificate)),
+        assert_eq!(
+            why(out.client.clone()),
+            Fault::at(Reason::DisallowedKey, 0),
             "{v:?}: {:?}",
             out.client
         );
@@ -398,14 +400,14 @@ fn version_spanning_server_follows_its_suite_list() {
 
 /// A CA (P-256, self-signed) and a leaf for [`HOST`] it issued with
 /// `serial` and `validity`, plus the leaf's key.
-struct CaFixture {
-    ca_key: BoxedEcdsaPrivateKey,
-    ca_name: DistinguishedName,
+pub(super) struct CaFixture {
+    pub(super) ca_key: BoxedEcdsaPrivateKey,
+    pub(super) ca_name: DistinguishedName,
     ca_der: Vec<u8>,
 }
 
 impl CaFixture {
-    fn new(seed: &[u8]) -> Self {
+    pub(super) fn new(seed: &[u8]) -> Self {
         let ca_key = ecdsa_key(seed);
         // Named after the seed: two fixtures are two distinct CAs.
         let ca_name = DistinguishedName::common_name(core::str::from_utf8(seed).unwrap());
@@ -428,7 +430,7 @@ impl CaFixture {
     }
 
     /// A leaf for `name` under this CA.
-    fn issue(
+    pub(super) fn issue(
         &self,
         seed: &[u8],
         name: &str,
@@ -452,7 +454,7 @@ impl CaFixture {
         (der, SigningKey::Ecdsa(key))
     }
 
-    fn roots(&self) -> RootCertStore {
+    pub(super) fn roots(&self) -> RootCertStore {
         roots_of(&self.ca_der)
     }
 
@@ -530,7 +532,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: good_key.clone(),
             roots: other_ca.roots(),
             crls: None,
-            local: Error::UnknownIssuer,
+            local: refused(Reason::UnknownIssuer),
             alert: AlertDescription::UnknownCa,
         },
         Case {
@@ -539,7 +541,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: SigningKey::Ecdsa(ecdsa_key(b"alert-ss")),
             roots: ca.roots(),
             crls: None,
-            local: Error::SelfSignedCertificate,
+            local: refused(Reason::SelfSigned),
             alert: AlertDescription::UnknownCa,
         },
         Case {
@@ -548,7 +550,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: old_key,
             roots: ca.roots(),
             crls: None,
-            local: Error::CertificateExpired,
+            local: refused(Reason::Expired),
             alert: AlertDescription::CertificateExpired,
         },
         Case {
@@ -557,7 +559,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: young_key,
             roots: ca.roots(),
             crls: None,
-            local: Error::CertificateExpired,
+            local: refused(Reason::Expired),
             alert: AlertDescription::CertificateExpired,
         },
         Case {
@@ -566,7 +568,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: good_key.clone(),
             roots: ca.roots(),
             crls: Some(ca.crl_revoking(77)),
-            local: Error::CertificateRevoked,
+            local: refused(Reason::Revoked),
             alert: AlertDescription::CertificateRevoked,
         },
         Case {
@@ -575,7 +577,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: wrong_key,
             roots: ca.roots(),
             crls: None,
-            local: Error::CertificateNameMismatch,
+            local: refused(Reason::NameMismatch),
             alert: AlertDescription::BadCertificate,
         },
     ];
@@ -593,7 +595,7 @@ fn client_verification_failures_send_matching_alerts() {
             let mut server = Connection::server(&server_cfg).unwrap();
             let out = run(&mut client, &mut server);
             assert_eq!(out.client, Err(case.local.clone()), "{v:?} {}", case.what);
-            assert!(case.local.is_certificate_error());
+            assert_eq!(case.local.certificate().unwrap().alert(), case.alert);
             assert_eq!(
                 out.server,
                 Err(Error::AlertReceived(case.alert)),
@@ -654,8 +656,8 @@ fn hostname_exemption_forgives_the_name_alone() {
 
         for good in [None, Some(staple(false))] {
             assert_eq!(
-                connect(strict(ca.roots()), &leaf, &key, good.clone()).0,
-                Err(Error::CertificateNameMismatch)
+                why(connect(strict(ca.roots()), &leaf, &key, good.clone()).0),
+                Fault::at(Reason::NameMismatch, 0)
             );
             let (result, sni) = connect(exempt(ca.roots()), &leaf, &key, good);
             assert_eq!(result, Ok(()));
@@ -667,28 +669,28 @@ fn hostname_exemption_forgives_the_name_alone() {
                 &leaf,
                 &key,
                 None,
-                Error::UnknownIssuer,
+                refused(Reason::UnknownIssuer),
             ),
             (
                 exempt(ca.roots()),
                 &old,
                 &old_key,
                 None,
-                Error::CertificateExpired,
+                refused(Reason::Expired),
             ),
             (
                 exempt(ca.roots()).crls(ca.crl_revoking(90)),
                 &leaf,
                 &key,
                 None,
-                Error::CertificateRevoked,
+                refused(Reason::Revoked),
             ),
             (
                 exempt(ca.roots()),
                 &leaf,
                 &key,
                 Some(staple(true)),
-                Error::CertificateRevoked,
+                stapled(Reason::Revoked, 0, 0),
             ),
         ] {
             assert_eq!(connect(client, chain, key, staple).0, Err(fault));
@@ -700,36 +702,36 @@ fn hostname_exemption_forgives_the_name_alone() {
             fn verify(
                 &self,
                 peer: &crate::tls::PeerCertificates<'_>,
-            ) -> Result<(), AlertDescription> {
+            ) -> Result<(), crate::tls::VerifierError> {
                 assert_eq!(peer.verification, CertificateVerification::Chain);
                 assert_eq!(
                     peer.server_name,
                     crate::tls::ReferenceName::parse(HOST).as_ref()
                 );
                 assert!(peer.name_exempt);
-                Err(AlertDescription::AccessDenied)
+                Err(AlertDescription::AccessDenied.into())
             }
         }
         let told = exempt(ca.roots()).certificate_verifier(alloc::sync::Arc::new(Told));
         assert_eq!(
             connect(told, &leaf, &key, None).0,
-            Err(Error::CertificateRejected(AlertDescription::AccessDenied))
+            Err(by_alert(AlertDescription::AccessDenied))
         );
 
         // The later choice wins. Undoing `invalid_certificates` leaves the
         // roots, here none.
         let narrowed = unverifying_client(min, max).dangerously_accept_invalid_hostnames();
         assert_eq!(
-            connect(narrowed, &leaf, &key, None).0,
-            Err(Error::UnknownIssuer)
+            why(connect(narrowed, &leaf, &key, None).0),
+            Fault::at(Reason::UnknownIssuer, 0)
         );
         // A copy of a strict configuration does not turn lax with its source.
         let base = strict(ca.roots()).build().unwrap();
         let lax = base.to_builder().dangerously_accept_invalid_hostnames();
         assert_eq!(connect(lax, &leaf, &key, None).0, Ok(()));
         assert_eq!(
-            connect(base.to_builder(), &leaf, &key, None).0,
-            Err(Error::CertificateNameMismatch)
+            why(connect(base.to_builder(), &leaf, &key, None).0),
+            Fault::at(Reason::NameMismatch, 0)
         );
     }
     assert!(matches!(
@@ -766,7 +768,7 @@ fn server_client_auth_failures_send_matching_alerts() {
                 other_ca.roots(),
                 client_leaf.clone(),
                 client_key.clone(),
-                Error::UnknownIssuer,
+                refused(Reason::UnknownIssuer),
                 AlertDescription::UnknownCa,
             ),
             (
@@ -774,7 +776,7 @@ fn server_client_auth_failures_send_matching_alerts() {
                 ca.roots(),
                 old_leaf.clone(),
                 old_key.clone(),
-                Error::CertificateExpired,
+                refused(Reason::Expired),
                 AlertDescription::CertificateExpired,
             ),
         ] {
@@ -829,14 +831,17 @@ impl crate::tls::CertificateVerifier for Recorder {
         clippy::unwrap_in_result,
         reason = "A poisoned fixture lock must fail the test independently of certificate verification"
     )]
-    fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+    fn verify(
+        &self,
+        peer: &crate::tls::PeerCertificates<'_>,
+    ) -> Result<(), crate::tls::VerifierError> {
         self.seen.lock().unwrap().push((
             peer.chain.as_slice().to_vec(),
             peer.server_name.cloned(),
             peer.verification,
             peer.peer_is_server,
         ));
-        self.verdict
+        Ok(self.verdict?)
     }
 }
 
@@ -908,7 +913,7 @@ fn client_certificate_verifier_chooses_the_alert() {
         let out = run(&mut client, &mut server);
         assert_eq!(
             out.client,
-            Err(Error::CertificateRejected(AlertDescription::UnknownCa)),
+            Err(by_alert(AlertDescription::UnknownCa)),
             "{v:?}"
         );
         assert_eq!(
@@ -957,7 +962,7 @@ fn client_certificate_verifier_chooses_the_alert() {
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         let out = run(&mut client, &mut server);
-        assert_eq!(out.client, Err(Error::UnknownIssuer));
+        assert_eq!(why(out.client.clone()), Fault::at(Reason::UnknownIssuer, 0));
         assert_eq!(bystander.calls(), 0);
     }
 }
@@ -987,7 +992,7 @@ fn server_certificate_verifier_chooses_the_alert() {
         let out = run(&mut client, &mut server);
         assert_eq!(
             out.server,
-            Err(Error::CertificateRejected(AlertDescription::AccessDenied)),
+            Err(by_alert(AlertDescription::AccessDenied)),
             "{v:?}"
         );
         assert_eq!(
@@ -1034,7 +1039,7 @@ fn closure_codes_cannot_turn_an_abort_into_eof_or_continuation() {
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         let out = run(&mut client, &mut server);
-        assert_eq!(out.client, Err(Error::CertificateRejected(code)));
+        assert_eq!(out.client, Err(by_alert(code)));
         assert_eq!(out.server, Err(Error::AlertReceived(InternalError)));
     }
 }
@@ -1094,7 +1099,7 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
 /// After a refusal it never is, whoever refused and however late.
 #[test]
 fn what_a_peer_presented_is_reported_only_after_completion() {
-    const DENIED: Error = Error::CertificateRejected(AlertDescription::AccessDenied);
+    let denied = || by_alert(AlertDescription::AccessDenied);
     let ca = CaFixture::new(b"report-ca");
     let (server_leaf, server_key) = ca.issue(b"report-server", HOST, 2, &validity());
     let (client_leaf, client_key) = ca.issue(b"report-client", "client.example", 3, &validity());
@@ -1114,9 +1119,9 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
         // The end that refuses first, if any: 0 is the client.
         for (case, refused) in [
             ("accepted", None),
-            ("unknown issuer", Some((0, Error::UnknownIssuer))),
-            ("client verifier", Some((0, DENIED))),
-            ("server verifier", Some((1, DENIED))),
+            ("unknown issuer", Some((0, refused(Reason::UnknownIssuer)))),
+            ("client verifier", Some((0, denied()))),
+            ("server verifier", Some((1, denied()))),
             ("client's last record", Some((1, Error::BadRecordMac))),
         ] {
             let mut server_cfg =
@@ -1299,7 +1304,6 @@ fn certificate_alert_codes() {
     ] {
         assert_eq!(AlertDescription::from_u8(a.as_u8()), a);
     }
-    assert!(!Error::HandshakeFailure.is_certificate_error());
 }
 
 /// OpenSSL-generated 512-bit RSA self-signed certificate for [`HOST`]
@@ -1353,8 +1357,9 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
                 assert!(client.is_handshake_complete() && server.is_handshake_complete());
                 assert_eq!(client.negotiated_version(), Some(v));
             } else {
-                assert!(
-                    matches!(out.client, Err(Error::BadCertificate)),
+                assert_eq!(
+                    why(out.client.clone()),
+                    Fault::at(Reason::DisallowedKey, 0),
                     "floor {floor:?} verify={verify}: {:?}",
                     out.client
                 );
@@ -1483,7 +1488,10 @@ impl crate::tls::CertificateVerifier for Delegate {
         clippy::unwrap_in_result,
         reason = "A poisoned fixture lock must fail the test"
     )]
-    fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+    fn verify(
+        &self,
+        peer: &crate::tls::PeerCertificates<'_>,
+    ) -> Result<(), crate::tls::VerifierError> {
         let (verdict, wrong_role) = if peer.peer_is_server() {
             (
                 peer.verify_server_with(&self.policy),
@@ -1497,10 +1505,7 @@ impl crate::tls::CertificateVerifier for Delegate {
         };
         assert_eq!(wrong_role, Err(Error::InappropriateState));
         self.verdicts.lock().unwrap().push(verdict.clone());
-        verdict.map_err(|e| {
-            e.certificate_rejection()
-                .unwrap_or(AlertDescription::InternalError)
-        })
+        Ok(verdict?)
     }
 }
 
@@ -1522,7 +1527,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
     let ocsp = |revoked| Some(ca.ocsp(&good.0, revoked));
     let crl = |serial| Some(ca.crl_der_revoking(serial));
     let none = crate::tls::CrlStore::new;
-    let revoked = Err(Error::CertificateRevoked);
+    let revoked = Err(refused(Reason::Revoked));
     for v in [TLSv1_2, TLSv1_3] {
         // TLS 1.2 has no place for a stapled CRL.
         let stapled_crl = if v == TLSv1_3 {
@@ -1548,7 +1553,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 none(),
                 None,
                 None,
-                Err(Error::UnknownIssuer),
+                Err(refused(Reason::UnknownIssuer)),
             ),
             (
                 "expired",
@@ -1557,7 +1562,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 none(),
                 None,
                 None,
-                Err(Error::CertificateExpired),
+                Err(refused(Reason::Expired)),
             ),
             (
                 "name",
@@ -1566,7 +1571,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 none(),
                 None,
                 None,
-                Err(Error::CertificateNameMismatch),
+                Err(refused(Reason::NameMismatch)),
             ),
             (
                 "configured CRL",
@@ -1584,7 +1589,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 none(),
                 ocsp(true),
                 None,
-                revoked.clone(),
+                Err(stapled(Reason::Revoked, 0, 0)),
             ),
             (
                 "stapled CRL",
@@ -1654,7 +1659,8 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                     .certificate_verifier(std::sync::Arc::<Delegate>::clone(&delegate)),
             );
             assert_eq!(delegate.verdict(), Some(expected.clone()), "{v:?} {what}");
-            assert_eq!(result.is_ok(), expected.is_ok(), "{v:?} {what}");
+            // `?` in the verifier loses nothing of it.
+            assert_eq!(result, expected, "{v:?} {what}");
         }
 
         // Only the handshake's own exemption leaves out the name. Turning
@@ -1671,7 +1677,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
             (base.to_builder(), Ok(())),
             (
                 unverifying_client(v, v).verification_time(now()),
-                Err(Error::CertificateNameMismatch),
+                Err(refused(Reason::NameMismatch)),
             ),
         ] {
             let delegate = Delegate::new(policy.clone());
@@ -1682,7 +1688,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
             let mut client = Connection::client(&client).unwrap();
             let out = run(&mut client, &mut Connection::server(&server).unwrap());
             assert_eq!(delegate.verdict(), Some(expected.clone()), "{v:?}");
-            assert_eq!(out.client.is_ok(), expected.is_ok(), "{v:?}");
+            assert_eq!(out.client, expected, "{v:?}");
         }
     }
 }
@@ -1694,7 +1700,7 @@ fn a_verifier_with_a_policy_gets_the_staples_after_the_built_in_check() {
     let v = ProtocolVersion::TLSv1_3;
     let ca = CaFixture::new(b"policy-both-ca");
     let (leaf, key) = ca.issue(b"policy-both", HOST, 70, &validity());
-    for (serial, expected) in [(9, Ok(())), (70, Err(Error::CertificateRevoked))] {
+    for (serial, expected) in [(9, Ok(())), (70, Err(refused(Reason::Revoked)))] {
         let server = server_builder(v, v, vec![leaf.clone()], key.clone())
             .stapled_crl(ca.crl_der_revoking(serial))
             .build()
@@ -1705,9 +1711,7 @@ fn a_verifier_with_a_policy_gets_the_staples_after_the_built_in_check() {
             (
                 Some(std::sync::Arc::<Delegate>::clone(&delegate)),
                 if serial == 70 {
-                    Err(Error::CertificateRejected(
-                        AlertDescription::CertificateRevoked,
-                    ))
+                    Err(refused(Reason::Revoked))
                 } else {
                     Ok(())
                 },
@@ -1817,7 +1821,7 @@ fn a_stapled_crl_is_judged_again_before_a_session_is_offered() {
         assert_eq!((result, client.resumed()), (Ok(()), false), "{ask}");
     }
     let (result, _) = connect(s.client().resumption_session(ticket), &revoking);
-    assert_eq!(result, Err(Error::CertificateRevoked));
+    assert_eq!(why(result), Fault::at(Reason::Revoked, 0));
 
     // Past its nextUpdate the CRL decides nothing any more, as in a full
     // handshake. The session after a renewal still carries it.
@@ -1849,7 +1853,10 @@ fn a_stapled_crl_is_judged_again_before_a_session_is_offered() {
     // The staple can be what makes the path acceptable, then and now.
     let stale = store_of(s.crl(9, Some(Time::utc(2030, 2, 1, 0, 0, 0))));
     let client = || s.client().crls(stale.clone());
-    assert_eq!(connect(client(), &silent).0, Err(Error::BadCertificate));
+    assert_eq!(
+        why(connect(client(), &silent).0),
+        Fault::at(Reason::RevocationUndetermined, 0)
+    );
     let (result, client) = connect(client().resumption_session(renewed), &silent);
     assert_eq!((result, client.resumed()), (Ok(()), true));
 
@@ -1905,11 +1912,8 @@ fn an_unreadable_stapled_crl_is_refused() {
     {
         let refusal = crate::tls::CrlStore::from_staple(&crl).err().unwrap();
         assert!(reason(&refusal), "{refusal:?}");
-        let expected = Error::StapledCrlInvalid(refusal.clone());
-        assert_eq!(
-            expected.certificate_rejection(),
-            Some(AlertDescription::BadCertificate)
-        );
+        let expected = Error::from(Fault::from(Reason::StapledCrl(refusal.clone())));
+        assert_eq!(expected.alert(), AlertDescription::BadCertificate);
         let server = s.server(Some(crl.clone()));
         let usable = store_of(s.crl(9, None));
         for client in [s.client(), s.pinned(), s.client().crls(usable)] {
@@ -1929,10 +1933,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         let delegate = Delegate::new(crate::tls::CertificatePolicy::new(s.ca.roots()));
         let verifier = std::sync::Arc::<Delegate>::clone(&delegate);
         let (result, _) = connect(unchecked().certificate_verifier(verifier), &server);
-        assert_eq!(
-            result,
-            Err(Error::CertificateRejected(AlertDescription::BadCertificate))
-        );
+        assert_eq!(result, Err(expected.clone()));
         assert_eq!(delegate.verdict(), Some(Err(expected)));
 
         // A server cannot be built with it.
@@ -1949,15 +1950,15 @@ fn an_unreadable_stapled_crl_is_refused() {
     for (client, expected) in [
         (
             verifying_client(V13, V13, CaFixture::new(b"stranger-ca").roots()),
-            Error::UnknownIssuer,
+            refused(Reason::UnknownIssuer),
         ),
         (
             s.client().server_name("other.example"),
-            Error::CertificateNameMismatch,
+            refused(Reason::NameMismatch),
         ),
         (
             s.client().crls(s.ca.crl_revoking(70)),
-            Error::CertificateRevoked,
+            refused(Reason::Revoked),
         ),
     ] {
         let (result, _) = connect(client.request_stapled_crl(true), &server);
@@ -1966,8 +1967,8 @@ fn an_unreadable_stapled_crl_is_refused() {
     let mut server = s.server(Some(garbage));
     server.stapled_ocsp_response = Some(s.ca.ocsp(&s.leaf, true));
     assert_eq!(
-        connect(s.client(), &server).0,
-        Err(Error::CertificateRevoked)
+        why(connect(s.client(), &server).0),
+        why_err(stapled(Reason::Revoked, 0, 0))
     );
 }
 
@@ -1984,7 +1985,10 @@ fn a_crl_is_stapled_on_request_only() {
             clippy::unwrap_in_result,
             reason = "A poisoned fixture lock must fail the test"
         )]
-        fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        fn verify(
+            &self,
+            peer: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<(), crate::tls::VerifierError> {
             *self.0.lock().unwrap() = Some(peer.stapled_crl().map(<[u8]>::to_vec));
             Ok(())
         }
@@ -2033,7 +2037,10 @@ fn stapled_crl_configuration_is_checked_at_build() {
     use crate::tls::codec::extension::staples_fit;
     struct Platform;
     impl crate::tls::CertificateVerifier for Platform {
-        fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        fn verify(
+            &self,
+            _: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<(), crate::tls::VerifierError> {
             Ok(())
         }
     }
@@ -2105,12 +2112,12 @@ fn a_verifier_with_a_policy_judges_clients_too() {
             .unwrap();
         for (policy, expected) in [
             (config.client_policy(), Ok(())),
-            (config.server_policy(), Err(Error::UnknownIssuer)),
+            (config.server_policy(), Err(refused(Reason::UnknownIssuer))),
             (
                 config
                     .client_policy()
                     .map(|policy| policy.with_crls(ca.crl_revoking(3))),
-                Err(Error::CertificateRevoked),
+                Err(refused(Reason::Revoked)),
             ),
         ] {
             let delegate = Delegate::new(policy.unwrap());
@@ -2129,7 +2136,7 @@ fn a_verifier_with_a_policy_judges_clients_too() {
             clock.wind();
             let out = run(&mut Connection::client(&client).unwrap(), &mut server);
             assert_eq!(delegate.verdict(), Some(expected.clone()), "{v:?}");
-            assert_eq!(out.server.is_ok(), expected.is_ok(), "{v:?}");
+            assert_eq!(out.server, expected, "{v:?}");
         }
     }
 }
@@ -2180,8 +2187,11 @@ fn a_policy_does_not_supply_a_missing_time_or_name() {
 fn a_configuration_gives_the_policies_it_uses() {
     struct Nobody;
     impl crate::tls::CertificateVerifier for Nobody {
-        fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
-            Err(AlertDescription::UnknownCa)
+        fn verify(
+            &self,
+            _: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<(), crate::tls::VerifierError> {
+            Err(AlertDescription::UnknownCa.into())
         }
     }
     let ca = CaFixture::new(b"policy-mode-ca");

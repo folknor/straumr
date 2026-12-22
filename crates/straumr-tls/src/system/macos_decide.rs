@@ -1,6 +1,6 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
-use super::Extra;
-use crate::tls::AlertDescription;
+use super::{Extra, PlatformError};
+use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
 use alloc::vec::Vec;
 
@@ -21,9 +21,9 @@ pub(super) fn anchors<T>(
     extras: &[Extra],
     leaf: &[u8],
     time: &Time,
-    mut certificate: impl FnMut(&[u8]) -> Result<T, AlertDescription>,
+    mut certificate: impl FnMut(&[u8]) -> Result<T, VerifierError>,
     mut settings: impl FnMut(&T, u32) -> i32,
-) -> Result<Vec<T>, AlertDescription> {
+) -> Result<Vec<T>, VerifierError> {
     let mut anchors = Vec::new();
     for extra in extras {
         let exact = extra.der == leaf;
@@ -35,7 +35,9 @@ pub(super) fn anchors<T>(
             continue;
         }
         if exact && !extra.validity.accepts(time) {
-            return Err(AlertDescription::CertificateExpired);
+            return Err(CertificateError::new(CertificateReason::Expired)
+                .at(0)
+                .into());
         }
         anchors.push(anchor);
     }
@@ -70,6 +72,9 @@ pub(super) struct Faults {
     /// It has a numeric `ExceptionResetCount`, which macOS adds once the
     /// user has ever reset the exceptions.
     pub reset_count: bool,
+    /// Some certificate of the path has `AnchorTrusted` as `false`: the path ends
+    /// at none that macOS trusts.
+    pub anchor_untrusted: bool,
 }
 
 /// The name comparison is the one thing wrong with the path. The layout is
@@ -81,16 +86,94 @@ pub(super) fn only_the_name(faults: &Faults, leaf: &[u8]) -> bool {
         && faults.entries == 2 + usize::from(faults.reset_count)
 }
 
-/// Called only after SecTrustEvaluateWithError has refused the path.
-pub(super) fn alert(code: Option<isize>) -> AlertDescription {
-    match code {
-        Some(CERTIFICATE_EXPIRED | CERTIFICATE_NOT_VALID_YET) => {
-            AlertDescription::CertificateExpired
-        }
-        Some(CERTIFICATE_REVOKED) => AlertDescription::CertificateRevoked,
-        Some(NOT_TRUSTED | CREATE_CHAIN_FAILED) => AlertDescription::UnknownCa,
-        _ => AlertDescription::BadCertificate,
+/// Codes with which the evaluation itself failed. None is a finding on a
+/// certificate: they stand for a call macOS does not take or has no memory for,
+/// a disk it cannot read, or a service that does not answer. For the last,
+/// Security.framework gives a result without details and then errSecInternal.
+/// Not here is errSecInternalError (-67671), with which it starts to look for the
+/// fault of a path it has judged, and which can be left over.
+const OPERATIONAL: &[isize] = &[
+    -4,      // errSecUnimplemented
+    -34,     // errSecDiskFull
+    -36,     // errSecIO
+    -50,     // errSecParam
+    -108,    // errSecAllocate
+    -2_070,  // errSecInternalComponent
+    -4_960,  // errSecCoreFoundationUnknown
+    -25_291, // errSecNotAvailable
+    -25_308, // errSecInteractionNotAllowed
+    -26_276, // errSecInternal
+    -34_018, // errSecMissingEntitlement
+];
+
+/// What `SecTrustEvaluateWithError` said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Evaluation {
+    Trusted,
+    /// Not, with the code of the error if it gave one.
+    Not(Option<isize>),
+}
+
+/// The verdict on a server whose path macOS evaluated as `first`.
+///
+/// `without_the_name` evaluates the path again with the comparison of the name
+/// excepted, or gives `None` if that is not the one thing wrong with it. Its
+/// answer is then the one that counts. `recorded` is what macOS noted about the
+/// path of `first`. It is not asked for after a second evaluation: reading the
+/// record then makes macOS evaluate a third time without the exception, and that
+/// one may be about another path.
+pub(super) fn verdict(
+    first: Evaluation,
+    name_exempt: bool,
+    without_the_name: impl FnOnce() -> Result<Option<Evaluation>, VerifierError>,
+    recorded: impl FnOnce() -> Option<Faults>,
+) -> Result<(), VerifierError> {
+    let mut last = first;
+    if let Evaluation::Not(code) = first
+        && name_exempt
+        && names_another_host(code)
+        && let Some(second) = without_the_name()?
+    {
+        last = second;
     }
+    let Evaluation::Not(code) = last else {
+        return Ok(());
+    };
+    if let Some(code) = code.filter(|code| OPERATIONAL.contains(code)) {
+        return Err(PlatformError::failed(
+            "SecTrustEvaluateWithError",
+            i64::try_from(code).ok(),
+        ));
+    }
+    let refusal = refusal(code);
+    // Several faults share this code, a denylisted key among them. Only one of
+    // them is that the path ends nowhere.
+    if last == first
+        && code == Some(NOT_TRUSTED)
+        && recorded().is_some_and(|faults| faults.anchor_untrusted)
+    {
+        return Err(refusal.with_reason(CertificateReason::UnknownIssuer).into());
+    }
+    Err(refusal.into())
+}
+
+fn refusal(code: Option<isize>) -> CertificateError {
+    use CertificateReason as Reason;
+    let raw = Reason::Verifier {
+        code: code.and_then(|code| i64::try_from(code).ok()),
+    };
+    let (reason, alert) = match code {
+        Some(CERTIFICATE_EXPIRED | CERTIFICATE_NOT_VALID_YET) => {
+            (Reason::Expired, AlertDescription::CertificateExpired)
+        }
+        Some(CERTIFICATE_REVOKED) => (Reason::Revoked, AlertDescription::CertificateRevoked),
+        Some(NOT_TRUSTED) => (raw, AlertDescription::UnknownCa),
+        Some(CREATE_CHAIN_FAILED) => (Reason::UnknownIssuer, AlertDescription::UnknownCa),
+        // The name is compared with the leaf.
+        Some(HOST_NAME_MISMATCH) => return CertificateError::new(Reason::NameMismatch).at(0),
+        _ => (raw, AlertDescription::BadCertificate),
+    };
+    CertificateError::new(reason).with_alert(alert)
 }
 
 #[cfg(test)]
@@ -135,10 +218,8 @@ mod tests {
         }
         for now in [9, 21] {
             for leaf in [0, 1] {
-                assert_eq!(
-                    select(leaf, now, ITEM_NOT_FOUND),
-                    Err(AlertDescription::CertificateExpired)
-                );
+                let expired = CertificateError::new(CertificateReason::Expired).at(0);
+                assert_eq!(select(leaf, now, ITEM_NOT_FOUND), Err(expired.into()));
                 assert!(select(leaf, now, 0).unwrap().is_empty());
             }
         }
@@ -153,6 +234,7 @@ mod tests {
             digest: Some(crate::hash::sha1(leaf).to_vec()),
             hostname: Some(false),
             reset_count: false,
+            anchor_untrusted: false,
         };
         assert!(only_the_name(&good(), leaf));
         let counted = Faults {
@@ -238,17 +320,98 @@ mod tests {
 
     #[test]
     fn primary_failure_and_missing_error() {
-        for (code, expected) in [
-            (-67818, AlertDescription::CertificateExpired),
-            (-67819, AlertDescription::CertificateExpired),
-            (-67820, AlertDescription::CertificateRevoked),
-            (-67843, AlertDescription::UnknownCa),
-            (-25318, AlertDescription::UnknownCa),
-            (0, AlertDescription::BadCertificate),
-            (-67821, AlertDescription::BadCertificate),
+        use CertificateReason as Reason;
+        let other = |code| Reason::Verifier { code };
+        for (code, reason, alert) in [
+            (Some(-67818), Reason::Expired, 45),
+            (Some(-67819), Reason::Expired, 45),
+            (Some(-67820), Reason::Revoked, 44),
+            (Some(-67843), other(Some(-67843)), 48),
+            (Some(-25318), Reason::UnknownIssuer, 48),
+            (Some(-67602), Reason::NameMismatch, 42),
+            (Some(0), other(Some(0)), 42),
+            (Some(-67821), other(Some(-67821)), 42),
+            (None, other(None), 42),
         ] {
-            assert_eq!(alert(Some(code)), expected);
+            let refusal = refusal(code);
+            assert_eq!(refusal.reason(), &reason);
+            assert_eq!(refusal.alert().as_u8(), alert, "{code:?}");
+            assert_eq!(last_word(Evaluation::Not(code), false), Err(refusal.into()));
         }
-        assert_eq!(alert(None), AlertDescription::BadCertificate);
+        // Not taken from the list above, which could lack one.
+        for code in [
+            -4, -34, -36, -50, -108, -2070, -4960, -25291, -25308, -26276, -34018,
+        ] {
+            let said = last_word(Evaluation::Not(Some(code)), true);
+            assert!(matches!(said, Err(VerifierError::Unavailable(_))), "{code}");
+        }
+        // This one can stand for any fault of a path.
+        let said = last_word(Evaluation::Not(Some(-67671)), true);
+        assert!(matches!(said, Err(VerifierError::Refused(_))));
+    }
+
+    fn last_word(said: Evaluation, anchor_untrusted: bool) -> Result<(), VerifierError> {
+        let recorded = Faults {
+            certificates: 1,
+            entries: 2,
+            digest: None,
+            hostname: None,
+            reset_count: false,
+            anchor_untrusted,
+        };
+        verdict(said, false, || panic!("not exempt"), || Some(recorded))
+    }
+
+    /// That the issuer is unknown takes more than the code that says "not
+    /// trusted", and the evidence counts for no other code.
+    #[test]
+    fn an_unknown_issuer_needs_evidence() {
+        let reason = |code| match last_word(Evaluation::Not(Some(code)), true) {
+            Err(VerifierError::Refused(refusal)) => {
+                (refusal.reason().clone(), refusal.alert().as_u8())
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reason(-67843), (CertificateReason::UnknownIssuer, 48));
+        assert_eq!(reason(-67820), (CertificateReason::Revoked, 44));
+        assert_eq!(last_word(Evaluation::Trusted, true), Ok(()));
+    }
+
+    /// With the name exempt, the second evaluation has the last word, whatever it
+    /// is. It is asked for only over a name.
+    #[test]
+    fn the_second_evaluation_decides() {
+        use Evaluation::{Not, Trusted};
+        let name = Not(Some(-67602));
+        let ask = |first, exempt, second: Result<Option<Evaluation>, VerifierError>| {
+            verdict(first, exempt, || second, || None)
+        };
+        let refused = |code| Err(VerifierError::Refused(refusal(Some(code))));
+        assert_eq!(ask(name, true, Ok(Some(Trusted))), Ok(()));
+        assert_eq!(ask(name, false, Ok(Some(Trusted))), refused(-67602));
+        assert_eq!(ask(name, true, Ok(None)), refused(-67602));
+        assert_eq!(
+            ask(name, true, Ok(Some(Not(Some(-67820))))),
+            refused(-67820)
+        );
+        assert!(matches!(
+            ask(name, true, Ok(Some(Not(Some(-108))))),
+            Err(VerifierError::Unavailable(_))
+        ));
+        let untrusted = Not(Some(-67843));
+        let said = verdict(
+            name,
+            true,
+            || Ok(Some(untrusted)),
+            || panic!("third evaluation"),
+        );
+        assert_eq!(said, refused(-67843));
+        let failed = PlatformError::failed("CFStringCreateWithBytes", None);
+        assert_eq!(ask(name, true, Err(failed.clone())), Err(failed));
+        for code in [None, Some(-67818), Some(-67843)] {
+            let first = Not(code);
+            let said = verdict(first, true, || panic!("asked again"), || None);
+            assert_eq!(said, Err(refusal(code).into()));
+        }
     }
 }

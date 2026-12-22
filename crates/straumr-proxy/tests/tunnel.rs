@@ -262,11 +262,11 @@ fn a_socket_option_that_fails_never_falls_through() {
 #[test]
 fn a_deadline_is_judged_by_what_it_interrupted() {
     use straumr_proxy::straumr_tls::tls::{
-        AlertDescription, CertificateVerifier, Config, PeerCertificates,
+        CertificateVerifier, Config, PeerCertificates, VerifierError,
     };
     struct Slow;
     impl CertificateVerifier for Slow {
-        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
             thread::sleep(Duration::from_secs(3));
             Ok(())
         }
@@ -539,11 +539,11 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
 #[test]
 fn a_proxy_reached_too_late_is_not_blamed() {
     use straumr_proxy::straumr_tls::tls::{
-        AlertDescription, CertificateVerifier, Config, PeerCertificates,
+        CertificateVerifier, Config, PeerCertificates, VerifierError,
     };
     struct Any;
     impl CertificateVerifier for Any {
-        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
             Ok(())
         }
     }

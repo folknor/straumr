@@ -134,7 +134,7 @@ fn origin_certificates_and_address_overrides() {
         let certificate = io
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<straumr_tls::tls::Error>())
-            .is_some_and(straumr_tls::tls::Error::is_certificate_error);
+            .is_some_and(|cause| cause.certificate().is_some());
         (io.kind(), certificate)
     };
     let (_, other) = identity(&[]);

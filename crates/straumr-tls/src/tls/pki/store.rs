@@ -1,6 +1,6 @@
 //! A store of trusted root certificates (trust anchors).
 
-use super::error::{PathError, StoreError};
+use super::error::{CertificateReason, StoreError};
 use super::search::IssuerKey;
 use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
 use crate::x509::{Certificate, KeyUsage, cert::CaRole};
@@ -236,17 +236,21 @@ impl RootCertStore {
 
     /// Refuses `cert` when its fingerprint or its public key is distrusted.
     /// Return the checked fingerprint for exact-anchor matching.
-    pub(super) fn check_distrust(&self, der: &[u8], spki: &[u8]) -> Result<[u8; 32], PathError> {
+    pub(super) fn check_distrust(
+        &self,
+        der: &[u8],
+        spki: &[u8],
+    ) -> Result<[u8; 32], CertificateReason> {
         self.check_distrust_spki(spki)?;
         let fp = crate::hash::sha256(der);
         if self.distrusted.cert_sha256.contains(&fp) {
-            return Err(PathError::Distrusted);
+            return Err(CertificateReason::Distrusted);
         }
         Ok(fp)
     }
 
     /// Refuses a public key (`SubjectPublicKeyInfo` DER) that is distrusted.
-    pub(super) fn check_distrust_spki(&self, spki_der: &[u8]) -> Result<(), PathError> {
+    pub(super) fn check_distrust_spki(&self, spki_der: &[u8]) -> Result<(), CertificateReason> {
         if self.distrusted.spki_sha256.is_empty() {
             return Ok(());
         }
@@ -255,7 +259,7 @@ impl RootCertStore {
             .spki_sha256
             .contains(&crate::hash::sha256(spki_der))
         {
-            return Err(PathError::Distrusted);
+            return Err(CertificateReason::Distrusted);
         }
         Ok(())
     }

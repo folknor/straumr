@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::refusal::expect::*;
 
 /// RFC 7250 through the public `Config`: a client that pins the server's
 /// raw public key with `verify_certificates(false)` and is capped at
@@ -35,19 +36,22 @@ fn pinned_raw_public_key_authenticates_over_tls12() {
     let mut client =
         Connection::client(&pinned_client_cfg(ProtocolVersion::TLSv1_2, wrong)).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();
-    assert!(matches!(
-        try_drive_pair(&mut client, &mut server),
-        Err(Error::BadCertificate)
-    ));
+    assert_eq!(
+        why(try_drive_pair(&mut client, &mut server)),
+        Fault::at(Reason::KeyNotPinned, 0)
+    );
     assert!(!client.is_handshake_complete());
 }
 
 /// Refuses everything, and counts how often it was asked.
 struct Refuses(core::sync::atomic::AtomicUsize);
 impl crate::tls::CertificateVerifier for Refuses {
-    fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+    fn verify(
+        &self,
+        _: &crate::tls::PeerCertificates<'_>,
+    ) -> Result<(), crate::tls::VerifierError> {
         self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        Err(AlertDescription::AccessDenied)
+        Err(AlertDescription::AccessDenied.into())
     }
 }
 
@@ -87,7 +91,7 @@ fn the_certificate_verifier_judges_certificates_and_never_raw_keys() {
                 if raw {
                     assert_eq!((outcome, calls), (Ok(()), 0), "{case:?}");
                 } else {
-                    let refused = Error::CertificateRejected(AlertDescription::AccessDenied);
+                    let refused = by_alert(AlertDescription::AccessDenied);
                     assert_eq!((outcome, calls), (Err(refused), 1), "{case:?}");
                 }
                 assert_eq!(client.is_handshake_complete(), raw, "{case:?}");
@@ -251,7 +255,7 @@ fn a_certificate_type_matters_only_for_a_certificate_that_is_sent() {
             false,
             &x509,
             &raw,
-            Err(Error::HandshakeFailure),
+            Err(Error::NoCommonCertificateType),
         ),
         (
             TLSv1_3,
@@ -259,7 +263,7 @@ fn a_certificate_type_matters_only_for_a_certificate_that_is_sent() {
             false,
             &x509,
             &raw,
-            Err(Error::HandshakeFailure),
+            Err(Error::NoCommonCertificateType),
         ),
     ] {
         let case = (version, asks, with_psk, takes, offer);

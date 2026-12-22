@@ -74,14 +74,6 @@ response out would do as well for that server, so this matters only once a clien
 can insist on one. Move: a limit for TLS. To settle: how long, and whether a
 revocation should age too. From reading, not run.
 
-## STR-502 - Having no certificate type in common gives the wrong alert
-
-RFC 7250 section 4.2 has the server answer with `unsupported_certificate`.
-`select_cert_type` in `straumr-tls/src/tls/codec/extension.rs` gives
-`Error::HandshakeFailure`, whose alert is `handshake_failure`, and so does a client
-whose server is silent about its raw key. rustls does the same. Move: a kind of
-its own, with the design of the error types. From reading, not run.
-
 ## STR-503 - A client offers a raw public key that it does not have
 
 RFC 7250 section 4.1 has a client leave out types it cannot provide. Both client
@@ -113,6 +105,24 @@ still read, each request that comes with a little data adds another answer, up t
 `MAX_CONSECUTIVE_KEY_UPDATES` of them arrive in a row, and a peer that is this crate
 fails with `PeerFlood`. Seen in a test of `TlsStream`. An answer that is still in the
 engine's queue could cover the later requests.
+
+## STR-610 - A TLS 1.2 peer can refuse the ECDSA signature it asked for
+
+TLS 1.2 and 1.3 give the same scheme numbers to different algorithms: ECDSA with a hash
+and any curve, and with the curve fixed too. `SignaturePolicy::advertises` in
+`straumr-tls/src/signature_registry/mod.rs` looks up the TLS 1.3 one for either version,
+while `verify_signature_tls12` in `tls/crypto/sign.rs` asks the policy for the any-curve
+one. A policy that permits `EcdsaP256Sha256` alone therefore offers 0x0403 over TLS 1.2
+and then refuses it with `DisallowedSignature`. One that permits the any-curve entry
+alone offers nothing, so a peer that signs with it is refused before the policy is asked.
+Nothing wrong is accepted. The `CertificateRequest` of a TLS 1.2 server has the same fault
+by another way: `tls/crypto/sign.rs` lists the `tls_schemes` of the permitted algorithms,
+and the any-curve ones have none. Move: one mapping from scheme to algorithm for each
+version, for every offer and every check. A hello for both versions has to consider both,
+and the policy of the negotiated one still decides. `certificate_schemes` calls
+`advertises` too, for chain signatures, and needs its own answer.
+`a_signature_outside_the_policy_names_the_algorithm` shows the first half in both roles.
+The rest is from reading.
 
 ## Proxy
 

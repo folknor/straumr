@@ -145,7 +145,10 @@ fn a_tls_failure_is_repeated_with_its_cause() {
     for (kind, cause) in [
         (ErrorKind::UnexpectedEof, Error::Truncated),
         (ErrorKind::InvalidData, Error::QuietLimit),
-        (ErrorKind::InvalidData, Error::BadCertificate),
+        (
+            ErrorKind::InvalidData,
+            Error::Certificate(crate::tls::CertificateReason::Purpose.into()),
+        ),
     ] {
         let mut stream = open(TLS13);
         let first = match cause {

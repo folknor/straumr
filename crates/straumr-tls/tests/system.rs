@@ -8,7 +8,10 @@ use std::{
 };
 use straumr_tls::{
     SystemTrust, TlsStream,
-    tls::{AlertDescription, Config, Connection, Error, ProtocolVersion::*, SigningKey},
+    tls::{
+        AlertDescription, CertificateReason, Config, Connection, Error, ProtocolVersion::*,
+        SigningKey,
+    },
     x509::{Certificate, Time, Validity},
 };
 
@@ -110,8 +113,15 @@ fn system_handshakes() {
                     assert!(reply.ends_with("hello"));
                 }
                 Err(e) => {
-                    assert_eq!(reason(&e).certificate_rejection(), refusal, "{e:?}");
-                    assert!(refusal.is_some());
+                    let refused = reason(&e).certificate().unwrap_or_else(|| panic!("{e:?}"));
+                    assert_eq!(Some(refused.alert()), refusal, "{e:?}");
+                    let expected = if known {
+                        CertificateReason::NameMismatch
+                    } else {
+                        CertificateReason::SelfSigned
+                    };
+                    assert_eq!(refused.reason(), &expected);
+                    assert_eq!(refused.position(), Some(0));
                 }
             }
             peer.join().unwrap();
@@ -125,7 +135,7 @@ mod http {
     use std::sync::Arc;
     use straumr_tls::{
         TlsConnector,
-        tls::{CertificateVerifier, PeerCertificates},
+        tls::{CertificateVerifier, PeerCertificates, VerifierError},
     };
     use ureq::{
         Agent,
@@ -168,7 +178,9 @@ mod http {
         let url = format!("https://localhost:{port}/");
         let error = refusal(get(TlsConnector::with_system_trust(&trust), &url));
         assert_eq!(
-            error.certificate_rejection(),
+            error
+                .certificate()
+                .map(straumr_tls::tls::CertificateError::alert),
             Some(AlertDescription::UnknownCa)
         );
         peer.join().unwrap();
@@ -199,7 +211,10 @@ mod http {
                 (ask(&lax, port), refused)
             };
             assert_eq!(accepted.unwrap(), "hello");
-            assert_eq!(refusal(refused), Error::CertificateNameMismatch);
+            assert_eq!(
+                refusal(refused).certificate().unwrap().reason(),
+                &CertificateReason::NameMismatch
+            );
             peer.join().unwrap();
             peer2.join().unwrap();
         }
@@ -210,19 +225,16 @@ mod http {
     fn system_failure_is_not_a_rejection() {
         struct Broken;
         impl CertificateVerifier for Broken {
-            fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-                Err(AlertDescription::InternalError)
+            fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+                Err(AlertDescription::InternalError.into())
             }
         }
         let (port, _, peer) = serve();
         let url = format!("https://localhost:{port}/");
         let connector = TlsConnector::with_platform_verifier(Arc::new(Broken));
         let error = refusal(get(connector, &url));
-        assert_eq!(
-            error,
-            Error::CertificateRejected(AlertDescription::InternalError)
-        );
-        assert!(!error.is_certificate_error());
+        assert!(matches!(error, Error::VerifierUnavailable(_)), "{error:?}");
+        assert_eq!(error.certificate(), None);
         peer.join().unwrap();
     }
 

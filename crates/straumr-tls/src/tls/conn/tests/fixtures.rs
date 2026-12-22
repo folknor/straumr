@@ -33,7 +33,7 @@ impl crate::tls::CertificateVerifier for SeenStaple {
     fn verify(
         &self,
         peer: &crate::tls::PeerCertificates<'_>,
-    ) -> Result<(), crate::tls::AlertDescription> {
+    ) -> Result<(), crate::tls::VerifierError> {
         *self.0.lock().unwrap() = Some(peer.ocsp_response(0).map(<[u8]>::to_vec));
         Ok(())
     }

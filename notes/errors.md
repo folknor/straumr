@@ -21,24 +21,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 Behaviour, or a promise in the documentation, that is wrong whatever shape the
 error types get.
 
-### straumr-tls
-
-**ERR-5 - On macOS a verifier that could not run blames the certificate.** With no
-time from the configured clock, `system/macos.rs::Verifier::verify` returns
-`BadCertificate`, which counts as a certificate error all the way up. The built-in
-path says `NoVerificationTime` and Windows `InternalError`. The same constant covers
-failing to create the policy or set its date. All of them refuse the connection.
-Also: a custom verifier that returns `Unknown(80)` passes the test that excludes
-`InternalError`, though it is the same alert.
-
-**ERR-7 - Errors that hold an error do not name it as their source.**
-`tls::Error::{Config, Entropy, StapledCrlInvalid}`, `ConfigError::StapledCrl`,
-`x509::Error` and `rsa::Error`. Both.
-
-**ERR-8 - Loading roots hides what went wrong.** `NativeRoots::into_result` turns
-every error of an explicit source into `NotFound`, a permission failure included.
-`native::add_file` can put a label from the file in `Skipped.reason`.
-
 ### straumr-server
 
 **ERR-9 - A client's malformed JSON, form or multipart is answered with a 500.**
@@ -138,9 +120,8 @@ straumr-proxy and straumr-ws and the server's `ListenerEvent` derive `Debug`, so
 error of a custom TLS factory, resolver or connector is printed with whatever it
 quotes. straumr-proxy says so in its rustdoc, the others do not.
 
-**ERR-49 - Errors about imported certificates are private types.** `ExtraRootError` in
-straumr-tls's `system/mod.rs` and `IdentityInput` in straumr-server's `tls.rs` know the
-index or the field, and nobody outside can read them.
+**ERR-49 - An error about an imported identity is a private type.** `IdentityInput` in
+straumr-server's `tls.rs` knows the field, and nobody outside can read it.
 
 **ERR-50 - A remembered login refusal looks like a new one.** straumr-proxy returns
 `AuthenticationRejected` both when the proxy has just refused and when
@@ -150,11 +131,6 @@ lockout cannot count.
 **ERR-52 - The head of a forward proxy's 407 cannot be had.** straumr-proxy turns it
 into an error. bifrost needs the response for its ledger and wraps `ForwardProxy` to
 swallow the verdict.
-
-**ERR-53 - A bad stapled OCSP response and a wrong raw key say no more than that.**
-`check_stapled_ocsp_for_issuer` in straumr-tls folds stale, unreadable, unauthorised and
-unknown into `OcspResponseInvalid`. `check_raw_key` gives `BadCertificate` for a key
-that is not pinned.
 
 **ERR-54 - Middleware sees a 500 where the client gets a 413.** The status of a failed
 upload replaces the handler's only in `App::serve`, after every layer has run.
@@ -168,24 +144,6 @@ One that was answered goes to the process-wide diagnostics as an `io::ErrorKind`
 
 **ERR-58 - A ranged response that is too short and one that is too long are both
 `Resume`.** `Reading::poll` in straumr-http's `client.rs`.
-
-**ERR-60 - A branch that cannot be reached would blame the certificate.** Not a fault
-that can be seen. `Platform::check` in straumr-tls's `tls/connection/translate.rs`
-answers `CertificateRejected(BadCertificate)` for a missing server name, but
-`Connection::client` has refused such a configuration before. What is left: make the
-branch a configuration error, and say there why it is not reached.
-
-**ERR-61 - A leaf of our own that is refused reads as the peer's.** The checks of a key
-against its leaf in `tls/config.rs` give `BadCertificate` for an empty chain and an
-unreadable leaf handed to `try_identity`, and `is_certificate_error` says that the
-peer's was not accepted.
-
-**ERR-62 - Two alerts of straumr-tls are not the ones the specifications ask for.** A
-`CertificateVerify` whose signature is wrong gives `bad_certificate` in TLS 1.3
-(`verify_signature` in `tls/crypto/sign.rs`) and has to give `decrypt_error` (RFC 8446
-section 4.4.3). A TLS 1.2 server that misses a client certificate sends the alert
-`certificate_required`, which only TLS 1.3 has, in place of `handshake_failure` (RFC
-5246 section 7.4.6; `tls/conn/server12.rs`). The connection is refused in both.
 
 **ERR-63 - A Windows login that fails here counts as refused by the proxy.**
 `Client::step` in straumr-proxy's `auth/sspi.rs` turns every unexpected status of the
@@ -204,6 +162,12 @@ answer is still arriving.
 caller calls again, it goes straight to reading, and the proxy may still wait for the
 request.
 
+**ERR-110 - An entropy error can carry somebody else's text.** `RngError::HostUnwritten`
+in straumr-tls's `rng/mod.rs` holds a `&'static str` and is public, so an `EntropySource`
+of the application can put anything in it, a setting it keeps in a static for one. Both
+formatters print it, and `tls::Error::Entropy` and `VerifierUnavailable` pass it on. The
+crate's own three texts, in `rng/host_fill.rs`, are harmless. Move: an enum of the three.
+
 ---
 
 ## Decisions
@@ -211,13 +175,6 @@ request.
 Changes to the model itself. They break public types, which is free only before the
 first release. Each carries the readers' proposal. **Not to be worked before the
 user has ruled on them.**
-
-**ERR-31 - A refused certificate says why, and which one.** 18 of the 24 reasons the
-verifier knows become `BadCertificate`, and HTTP keeps only the alert. Proposal: one
-variant with a public, non-exhaustive reason and an optional position in the chain,
-used by the built-in and the platform verifiers. The alert stays available. Both. One
-reader warns that a chain can have several faults, so the position is evidence and
-not a verdict.
 
 **ERR-32 - One way to the TLS cause.** An `io::Error` hides its payload from
 `source()`, so bifrost wrote the same workaround twice. Proposal: a typed accessor on

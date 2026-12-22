@@ -396,7 +396,7 @@ mod tests {
         let raw_only = CertTypePreference::new(&[RawPublicKey]);
         assert_eq!(
             super::super::extension::select_cert_type(None, &raw_only, true, true),
-            Err(crate::tls::Error::HandshakeFailure)
+            Err(crate::tls::Error::NoCommonCertificateType)
         );
         // Without a certificate to send no type has to fit, but the offer has
         // to be one.
@@ -417,7 +417,7 @@ mod tests {
         );
         assert_eq!(
             client_type(Some(&[1, 0]), &raw_only, true, true),
-            Err(crate::tls::Error::HandshakeFailure)
+            Err(crate::tls::Error::NoCommonCertificateType)
         );
         assert_eq!(
             parse_cert_type_selection(&[0], &raw_only),

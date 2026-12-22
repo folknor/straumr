@@ -378,15 +378,15 @@ pub(crate) fn sign_client_certificate_verify(
 /// through [`crate::signature_registry`] on `scheme`.
 ///
 /// `policy` gates the scheme: a scheme not on its whitelist (even one in the
-/// registry) is rejected with [`Error::BadCertificate`].
+/// registry) is rejected with [`Error::DisallowedSignature`].
 ///
 /// Returns [`Error::PeerMisbehaved`] if the scheme is unsupported by the
 /// registry or does not match the key type - including the RFC 8446 §4.2.3
 /// SPKI-form rule: `rsa_pss_rsae_*` only under a key certified as
 /// `rsaEncryption`, `rsa_pss_pss_*` only under one certified as
 /// `id-RSASSA-PSS` - [`Error::Decode`] if the signature wire format is
-/// malformed, and [`Error::BadCertificate`] if the signature is otherwise
-/// invalid (or policy-rejected).
+/// malformed, and [`Error::DecryptError`] if the signature is otherwise
+/// invalid (§4.4.3).
 pub(crate) fn verify_signature(
     scheme: SignatureScheme,
     key: &AnyPublicKey,
@@ -395,15 +395,7 @@ pub(crate) fn verify_signature(
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
     let algo = find_by_tls_scheme(scheme).ok_or(Error::PeerMisbehaved)?;
-    verify_with(
-        algo,
-        scheme,
-        key,
-        message,
-        signature,
-        policy,
-        Error::BadCertificate,
-    )
+    verify_with(algo, scheme, key, message, signature, policy)
 }
 
 /// Whether `scheme` is defined as a TLS 1.2 handshake signature, i.e. may
@@ -484,7 +476,7 @@ fn tls12_registry_entry(scheme: SignatureScheme) -> Option<&'static dyn Signatur
 /// verify is [`Error::DecryptError`] (RFC 5246 §7.2.2 `decrypt_error`:
 /// "unable to correctly verify a signature"); a malformed one (wrong length
 /// for EdDSA, bad DER for ECDSA) is [`Error::Decode`]; a scheme or key the
-/// policy refuses is [`Error::BadCertificate`].
+/// policy refuses is [`Error::DisallowedSignature`].
 pub(crate) fn verify_signature_tls12(
     scheme: SignatureScheme,
     key: &AnyPublicKey,
@@ -493,15 +485,7 @@ pub(crate) fn verify_signature_tls12(
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
     let algo = tls12_registry_entry(scheme).ok_or(Error::PeerMisbehaved)?;
-    verify_with(
-        algo,
-        scheme,
-        key,
-        message,
-        signature,
-        policy,
-        Error::DecryptError,
-    )
+    verify_with(algo, scheme, key, message, signature, policy)
 }
 
 /// Whether a leaf key of this type can authenticate a TLS 1.2
@@ -518,9 +502,6 @@ fn verify_with(
     message: &[u8],
     signature: &[u8],
     policy: &SignaturePolicy,
-    // What a signature that fails to verify is reported as: the versions
-    // differ (see the callers).
-    bad_signature: Error,
 ) -> Result<(), Error> {
     // The `rsa-pss-pss-*` registry entries accept both RSA SPKI forms (the
     // X.509 path needs the `rsaEncryption` one), so the TLS rule is applied
@@ -536,7 +517,10 @@ fn verify_with(
         return Err(Error::PeerMisbehaved);
     }
     if !policy.permits(crate::signature_registry::Use::Handshake, algo, Some(key)) {
-        return Err(Error::BadCertificate);
+        return Err(Error::DisallowedSignature {
+            scheme,
+            algorithm: algo.id(),
+        });
     }
     match algo.verify(key, message, signature) {
         Ok(()) => Ok(()),
@@ -546,7 +530,7 @@ fn verify_with(
         Err(X509Error::Malformed | X509Error::Ec(crate::ec::Error::Malformed)) => {
             Err(Error::Decode)
         }
-        Err(_) => Err(bad_signature),
+        Err(_) => Err(Error::DecryptError),
     }
 }
 
@@ -697,7 +681,7 @@ mod tests {
             let other = certificate_verify_content(false, &[0x5a; 32]);
             assert!(matches!(
                 verify_signature(scheme, pk, &other, &sig, &policy),
-                Err(Error::BadCertificate)
+                Err(Error::DecryptError)
             ));
             // Every other case's key must be rejected as a key/scheme
             // mismatch, not verified. The one legitimate cross-match: the
@@ -1100,7 +1084,7 @@ mod tests {
         *bad.last_mut().unwrap() ^= 0x01;
         assert!(matches!(
             verify_signature(scheme, &key, &bad, sig, &policy),
-            Err(Error::BadCertificate)
+            Err(Error::DecryptError)
         ));
 
         // Wrong scheme for an RSA key (ECDSA) is a misbehavior, not a bad sig.
@@ -1301,7 +1285,10 @@ mod tests {
         let sig = sign_rsa_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA512, msg, &mut rng).unwrap();
         assert!(matches!(
             verify_signature_tls12(SignatureScheme::RSA_PKCS1_SHA512, &key, msg, &sig, &policy),
-            Err(Error::BadCertificate)
+            Err(Error::DisallowedSignature {
+                algorithm: crate::signature_registry::AlgorithmId::Pkcs1Sha512,
+                ..
+            })
         ));
         let with512 =
             SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha512);
@@ -1328,7 +1315,7 @@ mod tests {
     /// ECDSA", and the reverse) or that TLS 1.2 does not define (ML-DSA)
     /// is `PeerMisbehaved` (`illegal_parameter`); a signature of the wrong
     /// length is `Decode`; one that does not verify is `DecryptError` (RFC
-    /// 5246 §7.2.2), where TLS 1.3 reports `BadCertificate`.
+    /// 5246 §7.2.2), in TLS 1.3 too (RFC 8446 §4.4.3).
     #[test]
     fn tls12_verifier_dispatches_eddsa_and_refuses_the_rest() {
         use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
@@ -1395,8 +1382,7 @@ mod tests {
             ),
             Err(Error::Decode)
         ));
-        // A signature that does not verify: `decrypt_error` on 1.2,
-        // `bad_certificate` on 1.3.
+        // A signature that does not verify: `decrypt_error` on both.
         let mut bad = s25519.clone();
         bad[40] ^= 1;
         assert!(matches!(
@@ -1405,7 +1391,7 @@ mod tests {
         ));
         assert!(matches!(
             verify_signature(SignatureScheme::ED25519, &k25519, msg, &bad, &policy),
-            Err(Error::BadCertificate)
+            Err(Error::DecryptError)
         ));
         assert!(matches!(
             verify_signature_tls12(
@@ -1418,11 +1404,14 @@ mod tests {
             Err(Error::DecryptError)
         ));
         // The policy still gates EdDSA: with `ed25519` struck off, the
-        // scheme is refused as `BadCertificate` (the registry never runs).
+        // scheme is refused as such (the registry never runs).
         let no_ed = SignaturePolicy::empty();
         assert!(matches!(
             verify_signature_tls12(SignatureScheme::ED25519, &k25519, msg, &s25519, &no_ed),
-            Err(Error::BadCertificate)
+            Err(Error::DisallowedSignature {
+                scheme: SignatureScheme::ED25519,
+                ..
+            })
         ));
         // RFC 8422 §2.2: EdDSA keys authenticate the `ECDHE_ECDSA` suites,
         // as ECDSA ones do; RSA keys do not.

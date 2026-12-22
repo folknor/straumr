@@ -572,10 +572,14 @@ fn openssl_staples_for_the_whole_chain() {
         if leaf_revoked || middle_revoked {
             let error = handshake.expect_err("a revoked certificate");
             let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
-            assert!(
-                matches!(cause, Some(Error::CertificateRevoked)),
-                "{error:?}"
+            let refusal = cause.and_then(Error::certificate);
+            let refusal = refusal.unwrap_or_else(|| panic!("{error:?}"));
+            assert_eq!(
+                refusal.reason(),
+                &straumr_tls::tls::CertificateReason::Revoked
             );
+            let at = Some(usize::from(middle_revoked));
+            assert_eq!((refusal.position(), refusal.ocsp_position()), (at, at));
         } else {
             let tls = handshake.unwrap();
             for (index, staple) in staples.iter().enumerate() {

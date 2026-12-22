@@ -21,7 +21,7 @@
 //! The checks run at chain-validation time, where the issuer key is known
 //! (`tls::pki::revocation::check_revocation`).
 
-use super::error::{PathError, StoreError};
+use super::error::{CertificateReason, StoreError};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -134,12 +134,12 @@ impl CrlStore {
         &self,
         name_der: &[u8],
         usage: KeyUsage,
-    ) -> Result<Coverage<impl Iterator<Item = IndexedCrl<'_>>>, PathError> {
+    ) -> Result<Coverage<impl Iterator<Item = IndexedCrl<'_>>>, CertificateReason> {
         let Some(indices) = self.by_issuer.get(name_der) else {
             return Ok(Coverage::NotRequested);
         };
         if !usage.permits(KeyUsageBit::CrlSign) {
-            return Err(PathError::KeyUsage(KeyUsageBit::CrlSign));
+            return Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign));
         }
         Ok(Coverage::Lists(
             indices
@@ -219,7 +219,7 @@ mod tests {
         let forbidden = KeyUsage::Present(crate::x509::KeyUsageBits::KEY_CERT_SIGN);
         assert!(matches!(
             store.coverage(&dn_der, forbidden),
-            Err(PathError::KeyUsage(KeyUsageBit::CrlSign))
+            Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign))
         ));
         // A usage restriction is irrelevant without a matching list.
         let other = DistinguishedName::common_name("nope").to_der();

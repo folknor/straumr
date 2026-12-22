@@ -120,21 +120,21 @@ impl Identity {
     /// so encoding differences such as `id-RSASSA-PSS` vs `rsaEncryption`
     /// do not matter. Errors:
     ///
-    /// * [`Error::IdentityKeyMismatch`](super::Error::IdentityKeyMismatch) -
-    ///   the key does not belong to the leaf;
-    /// * [`Error::BadCertificate`](super::Error::BadCertificate) - the chain
-    ///   is empty or the leaf (or its SPKI) does not parse.
+    /// * [`ConfigError::IdentityKeyMismatch`] - the key does not belong to the
+    ///   leaf;
+    /// * [`ConfigError::IdentityChainEmpty`] - there is no leaf;
+    /// * [`ConfigError::IdentityLeaf`] - the leaf (or its SPKI) does not parse.
     ///
     /// A [`SigningKey::External`] carries no key material and passes
     /// unconditionally - the [`HandshakeSigner`](super::HandshakeSigner) path
     /// checks the signer's declared public key instead (see
     /// [`ConfigBuilder::try_private_key`]).
-    pub fn check_key_matches_leaf(&self) -> Result<(), super::Error> {
+    pub fn check_key_matches_leaf(&self) -> Result<(), ConfigError> {
         match self.key.public_key() {
             Some(pk) => leaf_certifies(
                 self.cert_chain
                     .as_ref()
-                    .ok_or(super::Error::BadCertificate)?
+                    .ok_or(ConfigError::IdentityChainEmpty)?
                     .leaf(),
                 &pk,
             ),
@@ -145,13 +145,15 @@ impl Identity {
 
 /// Shared body of [`Identity::check_key_matches_leaf`] and
 /// [`ConfigBuilder::try_private_key`]: does `chain[0]` certify `key`?
-fn leaf_certifies(leaf_der: &[u8], key: &crate::x509::AnyPublicKey) -> Result<(), super::Error> {
-    let leaf =
-        crate::x509::Certificate::parse_der(leaf_der).map_err(|_| super::Error::BadCertificate)?;
-    match leaf.subject_public_key_matches(key) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(super::Error::IdentityKeyMismatch),
-        Err(_) => Err(super::Error::BadCertificate),
+fn leaf_certifies(leaf_der: &[u8], key: &crate::x509::AnyPublicKey) -> Result<(), ConfigError> {
+    let leaf = crate::x509::Certificate::parse_der(leaf_der).map_err(ConfigError::IdentityLeaf)?;
+    if leaf
+        .subject_public_key_matches(key)
+        .map_err(ConfigError::IdentityLeaf)?
+    {
+        Ok(())
+    } else {
+        Err(ConfigError::IdentityKeyMismatch)
     }
 }
 
@@ -603,19 +605,27 @@ pub(crate) struct Engines {
 /// [`ConfigBuilder::certificate_verifier`] (see
 /// [`Config::certificate_verifier`] for when it runs).
 ///
-/// Returning `Err(alert)` aborts the handshake with
-/// [`Error::CertificateRejected(alert)`](super::Error::CertificateRejected).
-/// The peer receives that fatal alert once the caller flushes the output.
-/// Closure descriptions (wire codes 0 and 90, including `Unknown` aliases)
-/// cannot signal rejection. They produce `internal_error` on the wire while
-/// the local error retains the verifier's choice.
+/// Either answer but `Ok` ends the handshake, and the peer receives a fatal
+/// alert once the caller flushes the output. [`VerifierError::Refused`] becomes
+/// [`Error::Certificate`](super::Error::Certificate) with the reason and the
+/// alert the verifier gave. [`VerifierError::Unavailable`] becomes
+/// [`Error::VerifierUnavailable`](super::Error::VerifierUnavailable) and
+/// `internal_error`, and so does a refusal that chose `internal_error` itself.
+/// A closure code (0 or 90) cannot signal a refusal, and is sent as
+/// `internal_error` too, but it stays a refusal.
 ///
 /// The verifier can only reject: a chain the built-in verification refused
 /// fails before it is called (with that failure's own alert), so it cannot
 /// override a rejection. Use [`ConfigBuilder::platform_verifier`] to delegate server trust.
+///
+/// [`VerifierError::Refused`]: super::VerifierError::Refused
+/// [`VerifierError::Unavailable`]: super::VerifierError::Unavailable
 pub trait CertificateVerifier: Send + Sync {
-    /// Checks `peer`. Return an error alert to refuse the certificate.
-    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), super::AlertDescription>;
+    /// Checks `peer`. An [`AlertDescription`](super::AlertDescription) or a
+    /// [`CertificateReason`](super::CertificateReason) converts into a refusal,
+    /// and `?` passes on what
+    /// [`verify_server_with`](PeerCertificates::verify_server_with) found.
+    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), super::VerifierError>;
 
     /// Whether `verify` can wait on disk or network. A connection using such
     /// a verifier reports it through
@@ -624,12 +634,6 @@ pub trait CertificateVerifier: Send + Sync {
     /// thread. The default is `false`.
     fn blocks(&self) -> bool {
         false
-    }
-
-    /// `verify` with the error the connection reports.
-    #[doc(hidden)]
-    fn check(&self, peer: &PeerCertificates<'_>) -> Result<(), super::Error> {
-        self.verify(peer).map_err(super::Error::CertificateRejected)
     }
 }
 
@@ -754,7 +758,7 @@ impl<'a> PeerCertificates<'a> {
     ///
     /// A stapled CRL counts beside those of `policy`. One that cannot be read
     /// fails a check that nothing else fails, with
-    /// [`Error::StapledCrlInvalid`](super::Error::StapledCrlInvalid). Nothing
+    /// [`CertificateReason::StapledCrl`](super::CertificateReason::StapledCrl). Nothing
     /// here requires the server to staple one: an issuer that neither it nor
     /// `policy` has a CRL of is not checked for revocation.
     ///
@@ -769,9 +773,10 @@ impl<'a> PeerCertificates<'a> {
     /// a time and with
     /// [`Error::MissingServerName`](super::Error::MissingServerName) without a
     /// name, exempt or not.
-    /// [`Error::certificate_rejection`](super::Error::certificate_rejection)
-    /// gives the alert for a verifier to return; where it gives none, the
-    /// fault is not the certificate's and `internal_error` is right.
+    ///
+    /// A verifier returns the error with `?`: a refused certificate stays
+    /// refused, for the same reason, and anything else becomes
+    /// [`VerifierError::Unavailable`](super::VerifierError::Unavailable).
     pub fn verify_server_with(
         &self,
         policy: &super::CertificatePolicy,
@@ -1235,13 +1240,30 @@ pub enum ConfigError {
     /// in a TLS 1.3 `Certificate` message: 65535 bytes, with 4 bytes of
     /// framing for the CRL and 8 for the response.
     StaplesTooLarge,
+    /// The [`Identity`] whose key was to be checked has no certificate.
+    IdentityChainEmpty,
+    /// The leaf certificate of the [`Identity`] cannot be read.
+    IdentityLeaf(crate::x509::Error),
+    /// The public key that a [`HandshakeSigner`](super::HandshakeSigner)
+    /// declares cannot be read.
+    SignerKey(crate::x509::Error),
+    /// The signing key handed to [`ConfigBuilder::try_identity`], or the one a
+    /// [`HandshakeSigner`](super::HandshakeSigner) declares to
+    /// [`ConfigBuilder::try_private_key`], is not the key the leaf certificate
+    /// certifies. Unchecked, only the *peer* would find out, as a signature
+    /// that does not verify.
+    IdentityKeyMismatch,
 }
 
 impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let text = match self {
-            ConfigError::StapledCrl(refusal) => {
-                return write!(f, "stapled_crl cannot be used: {refusal}");
+            ConfigError::StapledCrl(_) => "stapled_crl cannot be used",
+            ConfigError::IdentityChainEmpty => "the identity has no certificate",
+            ConfigError::IdentityLeaf(_) => "the leaf certificate of the identity cannot be read",
+            ConfigError::SignerKey(_) => "the public key of the handshake signer cannot be read",
+            ConfigError::IdentityKeyMismatch => {
+                "the signing key does not match the public key of the leaf certificate"
             }
             ConfigError::StaplesTooLarge => "the stapled CRL and OCSP response are too large",
             ConfigError::InvalidServerName => "invalid TLS server name",
@@ -1280,7 +1302,15 @@ impl core::fmt::Display for ConfigError {
     }
 }
 
-impl core::error::Error for ConfigError {}
+impl core::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::StapledCrl(cause) => Some(cause),
+            Self::IdentityLeaf(cause) | Self::SignerKey(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
 
 /// Rank of a [`ProtocolVersion`] for the min/max ordering. Higher is more
 /// recent.
@@ -1405,15 +1435,15 @@ impl ConfigBuilder {
     /// Install a cert chain + signing key, first verifying that `key` is the
     /// key `chain[0]` certifies.
     ///
-    /// Fails with [`Error::IdentityKeyMismatch`](super::Error::IdentityKeyMismatch)
+    /// Fails with [`ConfigError::IdentityKeyMismatch`]
     /// when the key's public half differs from the leaf's
     /// `SubjectPublicKeyInfo` (compared as canonical SPKI, so `id-RSASSA-PSS`
     /// vs `rsaEncryption` and other encoding differences are immaterial), or
-    /// with [`Error::BadCertificate`](super::Error::BadCertificate) when the
-    /// chain is empty or the leaf does not parse. A [`SigningKey::External`]
+    /// with [`ConfigError::IdentityChainEmpty`] or [`ConfigError::IdentityLeaf`]
+    /// when there is no leaf or it does not parse. A [`SigningKey::External`]
     /// holds no key material and is installed unchecked. See
     /// [`Identity::check_key_matches_leaf`].
-    pub fn try_identity(self, chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, super::Error> {
+    pub fn try_identity(self, chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, ConfigError> {
         let identity = Identity::new(chain, key);
         identity.check_key_matches_leaf()?;
         Ok(self.install_identity(identity, None))
@@ -1450,9 +1480,9 @@ impl ConfigBuilder {
     /// The signer declares its public half through
     /// [`HandshakeSigner::public_key_spki`](super::HandshakeSigner::public_key_spki);
     /// when it does, the SPKI must parse (else
-    /// [`Error::Decode`](super::Error::Decode)) and match the leaf's
-    /// (else [`Error::IdentityKeyMismatch`](super::Error::IdentityKeyMismatch);
-    /// an unparseable leaf is [`Error::BadCertificate`](super::Error::BadCertificate)).
+    /// [`ConfigError::SignerKey`]) and match the leaf's (else
+    /// [`ConfigError::IdentityKeyMismatch`]; a missing or unparseable leaf is
+    /// [`ConfigError::IdentityChainEmpty`] or [`ConfigError::IdentityLeaf`]).
     /// A signer that returns `None` (the trait default - a device that cannot
     /// read its public key back) is installed unchecked, exactly as
     /// `private_key` would; the mismatch then surfaces on the peer.
@@ -1460,7 +1490,7 @@ impl ConfigBuilder {
         self,
         chain: Vec<Vec<u8>>,
         key: Arc<dyn super::signer::HandshakeSigner>,
-    ) -> Result<Self, super::Error> {
+    ) -> Result<Self, ConfigError> {
         if let Some(spki) = key.public_key_spki() {
             // The endpoint's own key: parsed without the small-RSA floor
             // (it is never verified against, only compared with the leaf).
@@ -1468,9 +1498,9 @@ impl ConfigBuilder {
                 &spki,
                 &crate::rsa::RsaPolicy::LEGACY,
             )
-            .map_err(|_| super::Error::Decode)?;
+            .map_err(ConfigError::SignerKey)?;
             leaf_certifies(
-                chain.first().ok_or(super::Error::BadCertificate)?,
+                chain.first().ok_or(ConfigError::IdentityChainEmpty)?,
                 &declared,
             )?;
         }
@@ -1594,7 +1624,7 @@ impl ConfigBuilder {
     /// built-in verification counts one that is sent beside
     /// [`crls`](Self::crls), and refuses a server that passes every other check
     /// but sends one that cannot be read, with
-    /// [`Error::StapledCrlInvalid`](super::Error::StapledCrlInvalid).
+    /// [`CertificateReason::StapledCrl`](super::CertificateReason::StapledCrl).
     ///
     /// A resumed handshake brings no new CRL, though the request goes out with
     /// an offered session too. The CRL the session came with, if any, is
@@ -1868,10 +1898,7 @@ mod tests {
             .try_identity(chain.clone(), SigningKey::Ed25519(wrong.clone()))
             .err()
             .expect("mismatched key must be rejected");
-        assert!(
-            matches!(err, super::super::Error::IdentityKeyMismatch),
-            "{err:?}"
-        );
+        assert!(matches!(err, ConfigError::IdentityKeyMismatch), "{err:?}");
 
         // Same for the `Identity`-level check and for an empty / garbage chain.
         assert!(
@@ -1881,16 +1908,16 @@ mod tests {
         );
         assert!(matches!(
             Identity::new(chain, SigningKey::Ed25519(wrong.clone())).check_key_matches_leaf(),
-            Err(super::super::Error::IdentityKeyMismatch)
+            Err(ConfigError::IdentityKeyMismatch)
         ));
         assert!(matches!(
             Identity::new(Vec::new(), SigningKey::Ed25519(wrong.clone())).check_key_matches_leaf(),
-            Err(super::super::Error::BadCertificate)
+            Err(ConfigError::IdentityChainEmpty)
         ));
         assert!(matches!(
             Identity::new(vec![vec![0x30, 0x00]], SigningKey::Ed25519(wrong))
                 .check_key_matches_leaf(),
-            Err(super::super::Error::BadCertificate)
+            Err(ConfigError::IdentityLeaf(_))
         ));
         // An external key has nothing to compare and passes.
         assert!(
@@ -2001,11 +2028,8 @@ mod tests {
 
         struct Refuse;
         impl CertificateVerifier for Refuse {
-            fn verify(
-                &self,
-                _: &PeerCertificates<'_>,
-            ) -> Result<(), super::super::AlertDescription> {
-                Err(super::super::AlertDescription::BadCertificate)
+            fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), super::super::VerifierError> {
+                Err(super::super::AlertDescription::BadCertificate.into())
             }
         }
     }
@@ -2080,7 +2104,7 @@ mod tests {
         let bad: Arc<dyn HandshakeSigner> = Arc::new(LocalSigner::new(SigningKey::Ed25519(wrong)));
         assert!(matches!(
             Config::builder().try_private_key(chain.clone(), bad).err(),
-            Some(super::super::Error::IdentityKeyMismatch)
+            Some(ConfigError::IdentityKeyMismatch)
         ));
 
         /// A device-style signer that cannot read its public key back.

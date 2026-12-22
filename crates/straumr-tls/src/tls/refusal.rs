@@ -1,0 +1,494 @@
+//! A refused certificate, and what a verifier can answer besides accepting.
+use super::error::{AlertDescription, Error};
+use super::pki::{CertificateReason, Fault};
+use alloc::{boxed::Box, sync::Arc};
+
+/// The peer's certificate, or its raw public key, was refused.
+///
+/// `Display` says why, and `source()` gives what is behind that reason, if
+/// there is more to it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CertificateError(Arc<Detail>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct Detail {
+    reason: CertificateReason,
+    position: Option<usize>,
+    ocsp_position: Option<usize>,
+    /// As chosen. What goes out is [`CertificateError::alert`].
+    alert: AlertDescription,
+}
+
+impl CertificateError {
+    /// A refusal for `reason`, with the alert the built-in verification sends
+    /// for it and without a position.
+    pub fn new(reason: CertificateReason) -> Self {
+        Fault::from(reason).into()
+    }
+
+    /// The same refusal with another alert. The closure codes 0 and 90 cannot
+    /// signal a failure, and `internal_error` is sent in their place. A verifier
+    /// that chooses `internal_error` itself says that it could not check, see
+    /// [`VerifierError`].
+    pub fn with_alert(mut self, alert: AlertDescription) -> Self {
+        // One spelling for each code, or `Unknown(48)` would not be the
+        // `UnknownCa` that it is.
+        Arc::make_mut(&mut self.0).alert = AlertDescription::from_u8(alert.as_u8());
+        self
+    }
+
+    /// The same refusal about the certificate at `position`.
+    pub fn at(mut self, position: usize) -> Self {
+        Arc::make_mut(&mut self.0).position = Some(position);
+        self
+    }
+
+    /// The same refusal, alert and evidence, for another reason.
+    pub fn with_reason(mut self, reason: CertificateReason) -> Self {
+        Arc::make_mut(&mut self.0).reason = reason;
+        self
+    }
+
+    /// The same refusal over the OCSP response that came with `entry` of the
+    /// chain.
+    pub fn with_ocsp_position(mut self, entry: usize) -> Self {
+        Arc::make_mut(&mut self.0).ocsp_position = Some(entry);
+        self
+    }
+
+    /// Why.
+    pub fn reason(&self) -> &CertificateReason {
+        &self.0.reason
+    }
+
+    /// Which certificate the failed check was about, counting from the leaf, 0,
+    /// in the chain as the peer sent it. One that was sent twice counts where
+    /// it came first.
+    ///
+    /// This is evidence from one attempted path, and does not say which
+    /// certificate to replace. A signature or a constraint can fail because of
+    /// the issuer that was tried, of another certificate above it, or of a local
+    /// trust anchor, and other certificates may be at fault too. `None` if the
+    /// failure cannot be laid to a single certificate that the peer sent.
+    pub fn position(&self) -> Option<usize> {
+        self.0.position
+    }
+
+    /// The entry of the chain whose stapled OCSP response led to this, for
+    /// [`PeerCertificates::ocsp_response`](super::PeerCertificates::ocsp_response).
+    /// It differs from [`position`](Self::position) if a certificate was sent
+    /// twice and the response came with the second one.
+    pub fn ocsp_position(&self) -> Option<usize> {
+        self.0.ocsp_position
+    }
+
+    /// The alert that tells the peer. Verifiers can choose different ones for
+    /// the same reason: Windows calls a wrong usage `unsupported_certificate`,
+    /// the built-in verification `bad_certificate`.
+    pub fn alert(&self) -> AlertDescription {
+        self.0.alert.for_abort()
+    }
+
+    /// The refusal said `internal_error` itself. A closure code, which is only
+    /// sent as one, does not.
+    pub(crate) fn chose_internal_error(&self) -> bool {
+        self.0.alert == AlertDescription::InternalError
+    }
+}
+
+impl From<CertificateReason> for CertificateError {
+    fn from(reason: CertificateReason) -> Self {
+        Self::new(reason)
+    }
+}
+
+impl From<Fault> for CertificateError {
+    fn from(fault: Fault) -> Self {
+        use AlertDescription as A;
+        let alert = match &fault.reason {
+            CertificateReason::UnknownIssuer | CertificateReason::SelfSigned => A::UnknownCa,
+            CertificateReason::Expired => A::CertificateExpired,
+            CertificateReason::Revoked => A::CertificateRevoked,
+            CertificateReason::OcspResponse(_) => A::BadCertificateStatusResponse,
+            _ => A::BadCertificate,
+        };
+        Self(Arc::new(Detail {
+            reason: fault.reason,
+            position: fault.position,
+            ocsp_position: fault.ocsp_position,
+            alert,
+        }))
+    }
+}
+
+impl core::fmt::Debug for CertificateError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CertificateError")
+            .field("reason", &self.0.reason)
+            .field("position", &self.0.position)
+            .field("ocsp_position", &self.0.ocsp_position)
+            .field("alert", &self.0.alert)
+            .finish()
+    }
+}
+
+impl core::fmt::Display for CertificateError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the peer was not authenticated: {}", self.0.reason)
+    }
+}
+
+impl core::error::Error for CertificateError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        self.0.reason.source()
+    }
+}
+
+/// What a [`CertificateVerifier`](super::CertificateVerifier) answers if it
+/// does not accept. Either ends the handshake.
+///
+/// `?` turns the error of
+/// [`verify_server_with`](super::PeerCertificates::verify_server_with) into the
+/// right one of the two, with its reason. An [`AlertDescription`] converts into
+/// a refusal that says no more than that alert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifierError {
+    /// The peer's certificate is not acceptable. A refusal whose alert is
+    /// `internal_error` is taken for [`Unavailable`](Self::Unavailable).
+    Refused(CertificateError),
+    /// The verifier could not find out, which says nothing about the
+    /// certificate.
+    Unavailable(VerifierUnavailable),
+}
+
+impl VerifierError {
+    /// The verifier could not check the certificate, because of `cause`.
+    pub fn unavailable(
+        cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>,
+    ) -> Self {
+        Self::Unavailable(VerifierUnavailable::new(cause))
+    }
+}
+
+impl From<CertificateError> for VerifierError {
+    fn from(refusal: CertificateError) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<CertificateReason> for VerifierError {
+    fn from(reason: CertificateReason) -> Self {
+        Self::Refused(reason.into())
+    }
+}
+
+impl From<AlertDescription> for VerifierError {
+    fn from(alert: AlertDescription) -> Self {
+        let refusal = CertificateError::new(CertificateReason::Verifier { code: None });
+        Self::Refused(refusal.with_alert(alert))
+    }
+}
+
+/// A refused certificate stays refused. Anything else kept the check from being
+/// made.
+impl From<Error> for VerifierError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Certificate(refusal) => Self::Refused(refusal),
+            Error::VerifierUnavailable(cause) => Self::Unavailable(cause),
+            other => Self::unavailable(other),
+        }
+    }
+}
+
+impl core::fmt::Display for VerifierError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::Unavailable(cause) => cause.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for VerifierError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Refused(refusal) => refusal.source(),
+            Self::Unavailable(cause) => cause.source(),
+        }
+    }
+}
+
+/// A certificate verifier that could not check, and why.
+///
+/// Two of them are equal if they are the same failure, reported twice. Two
+/// failures are different ones, whatever their causes say.
+///
+/// `Debug` shows the cause only if it is known to quote nothing. `source()`
+/// gives it in any case.
+#[derive(Clone)]
+pub struct VerifierUnavailable(Why);
+
+#[derive(Clone)]
+enum Why {
+    Failed(Arc<dyn core::error::Error + Send + Sync>),
+    /// A refusal that chose `internal_error`.
+    Answered(CertificateError),
+}
+
+impl VerifierUnavailable {
+    /// The verifier could not check because of `cause`.
+    pub fn new(cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>) -> Self {
+        Self(Why::Failed(Arc::from(cause.into())))
+    }
+
+    pub(crate) fn answered(refusal: CertificateError) -> Self {
+        Self(Why::Answered(refusal))
+    }
+
+    /// What the verifier said, if it did not name a cause but refused with the
+    /// alert `internal_error`. That refusal does not count as one, so it is no
+    /// `source()` either: whatever fault it names is not established.
+    pub fn answer(&self) -> Option<&CertificateError> {
+        match &self.0 {
+            Why::Failed(_) => None,
+            Why::Answered(refusal) => Some(refusal),
+        }
+    }
+}
+
+impl PartialEq for VerifierUnavailable {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Why::Failed(one), Why::Failed(other)) => Arc::ptr_eq(one, other),
+            (Why::Answered(one), Why::Answered(other)) => Arc::ptr_eq(&one.0, &other.0),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for VerifierUnavailable {}
+
+impl core::fmt::Debug for VerifierUnavailable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut out = f.debug_struct("VerifierUnavailable");
+        let cause = match &self.0 {
+            Why::Failed(cause) => cause,
+            Why::Answered(refusal) => return out.field("answer", refusal).finish(),
+        };
+        if let Some(cause) = cause.downcast_ref::<Error>() {
+            out.field("cause", cause);
+        } else if let Some(cause) = cause.downcast_ref::<CertificateError>() {
+            out.field("cause", cause);
+        } else if let Some(cause) = cause.downcast_ref::<std::io::Error>() {
+            // The system's own text, or the kind of somebody else's error.
+            match cause.get_ref() {
+                None => out.field("cause", cause),
+                Some(_) => out.field("kind", &cause.kind()),
+            };
+        } else {
+            #[cfg(feature = "system-trust")]
+            if let Some(cause) = cause.downcast_ref::<crate::PlatformError>() {
+                return out.field("cause", cause).finish();
+            }
+            return out.finish_non_exhaustive();
+        }
+        out.finish()
+    }
+}
+
+impl core::fmt::Display for VerifierUnavailable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self.0 {
+            Why::Failed(_) => "the certificate verifier could not check the peer",
+            Why::Answered(_) => {
+                "the certificate verifier could not check the peer: it answered internal_error"
+            }
+        })
+    }
+}
+
+impl core::error::Error for VerifierUnavailable {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match &self.0 {
+            Why::Failed(cause) => Some(&**cause),
+            Why::Answered(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::pki::{OcspRefusal, StoreError};
+    use crate::x509::{CrlError, ocsp::OcspCheckError};
+    use alloc::{format, vec::Vec};
+    use core::error::Error as _;
+
+    const MARKER: &str = "hunter2";
+
+    #[test]
+    fn the_alert_sent_is_never_a_closure_and_has_one_spelling() {
+        use AlertDescription as A;
+        for (chosen, sent, unavailable) in [
+            (A::InternalError, A::InternalError, true),
+            (A::Unknown(80), A::InternalError, true),
+            (A::CloseNotify, A::InternalError, false),
+            (A::Unknown(0), A::InternalError, false),
+            (A::UserCanceled, A::InternalError, false),
+            (A::Unknown(90), A::InternalError, false),
+            (A::Unknown(48), A::UnknownCa, false),
+            (A::AccessDenied, A::AccessDenied, false),
+        ] {
+            let VerifierError::Refused(refusal) = VerifierError::from(chosen) else {
+                panic!("an alert is a refusal until the handshake looks at it");
+            };
+            assert_eq!(refusal.alert(), sent, "{chosen:?}");
+            assert_eq!(refusal.chose_internal_error(), unavailable, "{chosen:?}");
+        }
+        assert_eq!(
+            VerifierError::from(A::Unknown(48)),
+            VerifierError::from(A::UnknownCa)
+        );
+    }
+
+    /// `?` keeps a refusal whole and makes no refusal of anything else.
+    #[test]
+    fn only_a_refusal_converts_into_one() {
+        let refusal = CertificateError::new(CertificateReason::Purpose)
+            .at(1)
+            .with_alert(AlertDescription::UnsupportedCertificate);
+        assert_eq!(
+            VerifierError::from(Error::Certificate(refusal.clone())),
+            VerifierError::Refused(refusal)
+        );
+        let VerifierError::Unavailable(cause) = Error::NoVerificationTime.into() else {
+            panic!("no time to check at is no fault of the certificate");
+        };
+        let named = cause.source().unwrap().downcast_ref::<Error>();
+        assert_eq!(named, Some(&Error::NoVerificationTime));
+        // Already one: not wrapped again.
+        let again = VerifierError::from(Error::VerifierUnavailable(cause.clone()));
+        assert_eq!(again, VerifierError::Unavailable(cause));
+    }
+
+    #[test]
+    fn unavailable_verifiers_are_equal_only_to_themselves() {
+        let fail = || VerifierUnavailable::new(std::io::Error::from_raw_os_error(5));
+        let one = fail();
+        assert_eq!(one, one.clone());
+        assert_ne!(one, fail());
+        let answer = || VerifierUnavailable::answered(CertificateReason::Purpose.into());
+        let one = answer();
+        assert_eq!(one, one.clone());
+        assert_ne!(one, answer());
+    }
+
+    /// A cause of somebody else is there for whoever asks, and in no `Debug`.
+    #[test]
+    fn a_foreign_cause_is_not_printed() {
+        let foreign: [Box<dyn core::error::Error + Send + Sync>; 2] = [
+            MARKER.into(),
+            std::io::Error::new(std::io::ErrorKind::TimedOut, MARKER).into(),
+        ];
+        for cause in foreign {
+            let error = Error::VerifierUnavailable(VerifierUnavailable::new(cause));
+            let said = format!("{error:?} {error}");
+            assert!(!said.contains(MARKER), "{said}");
+            assert!(format!("{}", error.source().unwrap()).contains(MARKER));
+        }
+        let known = VerifierUnavailable::new(Error::NoVerificationTime);
+        assert!(format!("{known:?}").contains("NoVerificationTime"));
+    }
+
+    /// Each step of the chain says one thing, once.
+    #[test]
+    fn a_chain_of_causes_repeats_nothing() {
+        let chain = |error: &Error| {
+            let mut said = Vec::new();
+            let mut next: Option<&dyn core::error::Error> = Some(error);
+            while let Some(error) = next {
+                said.push(format!("{error}"));
+                next = error.source();
+            }
+            said
+        };
+        let malformed = || crate::x509::Error::Der(crate::der::Error::Truncated);
+        let stale = CertificateReason::OcspResponse(OcspRefusal::Check(OcspCheckError::Stale));
+        for (reason, length) in [
+            (CertificateReason::Expired, 1),
+            (CertificateReason::Malformed(None), 1),
+            (CertificateReason::Malformed(Some(malformed())), 3),
+            (
+                CertificateReason::RejectedIssuerCandidate(CertificateReason::Expired.into()),
+                2,
+            ),
+            (stale, 3),
+            (
+                CertificateReason::OcspResponse(OcspRefusal::Responder(
+                    CertificateReason::Revoked.into(),
+                )),
+                3,
+            ),
+            (
+                CertificateReason::StapledCrl(StoreError::Crl(CrlError::Invalid(malformed()))),
+                5,
+            ),
+        ] {
+            let said = chain(&Error::Certificate(reason.into()));
+            assert_eq!(said.len(), length, "{said:?}");
+            for (i, line) in said.iter().enumerate() {
+                assert!(!said[..i].iter().any(|s| s.contains(line)), "{said:?}");
+            }
+        }
+    }
+}
+
+/// What tests compare refusals with.
+#[cfg(test)]
+pub(crate) mod expect {
+    use super::*;
+    pub(crate) use crate::tls::pki::CertificateReason as Reason;
+    pub(crate) use crate::tls::pki::{Fault, OcspRefusal, PathLimit};
+    pub(crate) use crate::x509::ocsp::OcspCheckError;
+
+    /// The refusal of the peer's own certificate.
+    pub(crate) fn refused(reason: CertificateReason) -> Error {
+        Fault::at(reason, 0).into()
+    }
+
+    /// The refusal over the response that came with `entry`.
+    pub(crate) fn stapled(reason: CertificateReason, position: usize, entry: usize) -> Error {
+        Fault {
+            ocsp_position: Some(entry),
+            ..Fault::at(reason, position)
+        }
+        .into()
+    }
+
+    /// The refusal by a verifier that gave its alert and no more.
+    pub(crate) fn by_alert(alert: AlertDescription) -> Error {
+        let VerifierError::Refused(refusal) = alert.into() else {
+            unreachable!()
+        };
+        refusal.into()
+    }
+
+    /// The reason and the evidence, without the alert.
+    #[track_caller]
+    pub(crate) fn why<T>(result: Result<T, Error>) -> Fault {
+        why_err(result.err().expect("the certificate was accepted"))
+    }
+
+    #[track_caller]
+    pub(crate) fn why_err(error: impl core::borrow::Borrow<Error>) -> Fault {
+        let error = error.borrow();
+        let refusal = error.certificate();
+        let refusal = refusal.unwrap_or_else(|| panic!("no refusal: {error:?}"));
+        Fault {
+            reason: refusal.reason().clone(),
+            position: refusal.position(),
+            ocsp_position: refusal.ocsp_position(),
+        }
+    }
+}

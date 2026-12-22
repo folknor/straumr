@@ -17,9 +17,7 @@
 //!     therefore not modeled, but the structural `anyPolicy` handling
 //!     (inhibit-any-policy, expansion against the parent's expected set) is.
 
-use super::error::PathError;
-#[cfg(test)]
-use crate::tls::Error;
+use super::error::CertificateReason;
 use crate::x509::{
     PolicyOid,
     cert::{Policies, PolicyLimits},
@@ -175,9 +173,9 @@ impl<'a> PolicyState<'a> {
         #[cfg(test)] opts: &'a PolicyOptions,
         anchor: PolicyLimits,
         max_nodes: usize,
-    ) -> Result<Self, PathError> {
+    ) -> Result<Self, CertificateReason> {
         if max_nodes == 0 {
-            return Err(PathError::PolicyNodes);
+            return Err(CertificateReason::PolicyNodes);
         }
         // RFC 5937 §2 converts field presence at the anchor to a boolean
         // input, even for a positive SkipCerts value. An unrestricted
@@ -209,7 +207,7 @@ impl<'a> PolicyState<'a> {
     }
 
     // RFC 5280 §6.1.3(d)-(f). An empty tree can never grow again.
-    fn process(&mut self, policies: &'a Policies, rollover: bool) -> Result<(), PathError> {
+    fn process(&mut self, policies: &'a Policies, rollover: bool) -> Result<(), CertificateReason> {
         if policies.oids.is_empty() {
             self.tree.nodes.clear();
         } else if !self.tree.nodes.is_empty() {
@@ -224,9 +222,9 @@ impl<'a> PolicyState<'a> {
         self.check_explicit()
     }
 
-    fn check_explicit(&self) -> Result<(), PathError> {
+    fn check_explicit(&self) -> Result<(), CertificateReason> {
         if self.explicit == 0 && self.tree.nodes.is_empty() {
-            return Err(PathError::Policy);
+            return Err(CertificateReason::Policy);
         }
         Ok(())
     }
@@ -235,7 +233,7 @@ impl<'a> PolicyState<'a> {
         &mut self,
         policies: &'a Policies,
         self_issued: bool,
-    ) -> Result<(), PathError> {
+    ) -> Result<(), CertificateReason> {
         self.process(policies, self_issued)?;
         if !policies.mappings.is_empty() {
             process_mappings(
@@ -258,14 +256,14 @@ impl<'a> PolicyState<'a> {
         self.check_explicit()
     }
 
-    pub fn finish(&mut self, policies: &'a Policies) -> Result<(), PathError> {
+    pub fn finish(&mut self, policies: &'a Policies) -> Result<(), CertificateReason> {
         // The self-issued exceptions never apply to the target. §6.1.5
         // decrements explicit_policy once even for a self-issued leaf.
         self.process(policies, false)?;
         if (self.explicit <= 1 || policies.limits.explicit == Some(0))
             && !has_acceptable_policy(&self.tree, self.user_set)
         {
-            return Err(PathError::Policy);
+            return Err(CertificateReason::Policy);
         }
         Ok(())
     }
@@ -277,7 +275,7 @@ fn process_certificate_policies<'a>(
     policy_oids: &'a [PolicyOid],
     allow_any: bool,
     max_nodes: usize,
-) -> Result<(), PathError> {
+) -> Result<(), CertificateReason> {
     let parent_leaves = tree.leaf_indices();
     let parent_depth = tree.depth;
     let new_depth = parent_depth + 1;
@@ -365,9 +363,9 @@ fn push_node<'a>(
     remaining: usize,
     new_nodes: &mut Vec<Node<'a>>,
     node: Node<'a>,
-) -> Result<(), PathError> {
+) -> Result<(), CertificateReason> {
     if new_nodes.len() >= remaining {
-        return Err(PathError::PolicyNodes);
+        return Err(CertificateReason::PolicyNodes);
     }
     new_nodes.push(node);
     Ok(())
@@ -379,7 +377,7 @@ fn process_mappings<'a>(
     mappings: &'a [(PolicyOid, PolicyOid)],
     allowed: bool,
     max_nodes: usize,
-) -> Result<(), PathError> {
+) -> Result<(), CertificateReason> {
     if allowed {
         apply_policy_mappings(tree, mappings, max_nodes)?;
     } else {
@@ -429,7 +427,7 @@ fn apply_policy_mappings<'a>(
     tree: &mut PolicyTree<'a>,
     mappings: &'a [(PolicyOid, PolicyOid)],
     max_nodes: usize,
-) -> Result<(), PathError> {
+) -> Result<(), CertificateReason> {
     use alloc::collections::{BTreeMap, BTreeSet};
     let mut by_issuer = BTreeMap::<&PolicyOid, BTreeSet<&PolicyOid>>::new();
     for (issuer, subject) in mappings {
@@ -499,6 +497,7 @@ mod tests {
     use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
     use crate::tls::pki::store::RootCertStore;
     use crate::tls::pki::test_support::validity;
+    use crate::tls::refusal::expect::*;
     use crate::x509::extension;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, Time};
     use alloc::vec;
@@ -642,7 +641,10 @@ mod tests {
                 roots
                     .add_der(anchor_with(core::slice::from_ref(&field)))
                     .unwrap();
-                assert_eq!(verify(&roots, chain, opts), Err(Error::BadCertificate));
+                assert_eq!(
+                    why(verify(&roots, chain, opts)),
+                    Fault::from(Reason::Policy)
+                );
                 verify(&roots, &valid, opts).unwrap();
                 // Same subject and key, different local constraints.
                 roots.add_der(anchor_with(&[])).unwrap();
@@ -702,7 +704,7 @@ mod tests {
             (ordinary.explicit, ordinary.mapping, ordinary.any),
             (1, 0, 0)
         );
-        assert_eq!(ordinary.finish(&absent), Err(PathError::Policy));
+        assert_eq!(ordinary.finish(&absent), Err(CertificateReason::Policy));
 
         rekey.limits = PolicyLimits {
             explicit: Some(0),
@@ -713,7 +715,7 @@ mod tests {
         assert_eq!((prefix.explicit, prefix.mapping, prefix.any), (0, 0, 0));
         // Even inhibited anyPolicy expands on a self-issued CA, never on the target.
         prefix.intermediate(&rekey, true).unwrap();
-        assert_eq!(prefix.finish(&rekey), Err(PathError::Policy));
+        assert_eq!(prefix.finish(&rekey), Err(CertificateReason::Policy));
     }
 
     #[test]
@@ -887,11 +889,14 @@ mod tests {
             verify(&store, &chain, &opts).unwrap();
             // The concrete match takes precedence over anyPolicy fallback.
             assert_eq!(
-                verify(&store, &chain, &PolicyOptions::require(&[subject])),
-                Err(Error::BadCertificate)
+                why(verify(&store, &chain, &PolicyOptions::require(&[subject]))),
+                Fault::from(Reason::Policy)
             );
             opts.inhibit_policy_mapping = true;
-            assert_eq!(verify(&store, &chain, &opts), Err(Error::BadCertificate));
+            assert_eq!(
+                why(verify(&store, &chain, &opts)),
+                Fault::from(Reason::Policy)
+            );
             opts.initial_policies = Some(vec![subject.clone()]);
             verify(&store, &chain, &opts).unwrap();
         }
@@ -913,7 +918,7 @@ mod tests {
         // Root, anyPolicy and B fill three slots. Only A needs a new node.
         assert_eq!(
             state(3).intermediate(&policies, false),
-            Err(PathError::PolicyNodes)
+            Err(CertificateReason::PolicyNodes)
         );
         let mut allowed = state(4);
         allowed.intermediate(&policies, false).unwrap();
@@ -1133,8 +1138,8 @@ mod tests {
         let depth = crate::x509::limits::VERIFY_LIMITS.depth;
         let (mut roots, chain) = build_deep_chain(depth, &[], &[]);
         assert_eq!(
-            verify(&roots, &chain, &PolicyOptions::none()),
-            Err(Error::PathLimit)
+            why(verify(&roots, &chain, &PolicyOptions::none())),
+            Fault::from(Reason::PathDepth)
         );
         // Trust the topmost intermediate directly, so the remaining
         // path now has exactly the permitted number of certificates.
@@ -1174,8 +1179,8 @@ mod tests {
         let (store, chain) = build_deep_chain(3, &int_exts, &leaf_exts);
         assert_eq!(chain.len(), 4);
         assert_eq!(
-            verify(&store, &chain, &PolicyOptions::require(&[refs[0]])),
-            Err(crate::tls::Error::BadCertificate)
+            why(verify(&store, &chain, &PolicyOptions::require(&[refs[0]]))),
+            Fault::from(Reason::PolicyNodes)
         );
 
         // 2-cert path (111 nodes): the same policies validate.
@@ -1192,7 +1197,7 @@ mod tests {
             state.intermediate(&path[1], false)?;
             state.finish(&path[0])
         };
-        assert_eq!(check(110), Err(PathError::PolicyNodes));
+        assert_eq!(check(110), Err(CertificateReason::PolicyNodes));
         check(111).unwrap();
     }
 
@@ -1216,8 +1221,13 @@ mod tests {
         let leaf_exts = [extension::certificate_policies(&refs)];
         let (store, chain) = build_deep_chain(3, &int_exts, &leaf_exts);
         assert_eq!(
-            verify(&store, &chain, &PolicyOptions::require(&[refs[0]])),
-            Err(crate::tls::Error::BadCertificate)
+            why(verify(&store, &chain, &PolicyOptions::require(&[refs[0]]))),
+            Fault::at(
+                Reason::RejectedIssuerCandidate(
+                    Reason::Malformed(Some(crate::x509::Error::Malformed)).into()
+                ),
+                1
+            )
         );
 
         // Boundary of the parse caps, on a self-signed cert.

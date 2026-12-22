@@ -543,13 +543,13 @@ pub(crate) fn select_cert_type(
     match body {
         Some(body) => match prefs.select(parse_cert_type_list(body)?, raw_available) {
             Some(ty) => Ok((ty, true)),
-            None if is_sent => Err(Error::HandshakeFailure),
+            None if is_sent => Err(Error::NoCommonCertificateType),
             None => Ok((super::CertType::X509, false)),
         },
         None if !is_sent || prefs.as_slice().contains(&super::CertType::X509) => {
             Ok((super::CertType::X509, false))
         }
-        None => Err(Error::HandshakeFailure),
+        None => Err(Error::NoCommonCertificateType),
     }
 }
 

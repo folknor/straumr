@@ -3,7 +3,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use straumr_tls::{
     der::pem_decode,
-    tls::{CertificatePolicy, CrlStore, Error, ReferenceName, RootCertStore, StoreError},
+    tls::{
+        CertificatePolicy, CertificateReason, CrlStore, Error, ReferenceName, RootCertStore,
+        StoreError,
+    },
     x509::{Certificate, CrlError, Time},
 };
 
@@ -139,6 +142,11 @@ fn refusal(error: &StoreError) -> String {
     }
 }
 
+/// What fails before, or besides, the verification of the chain.
+fn bad() -> Error {
+    Error::Certificate(CertificateReason::Malformed(None).into())
+}
+
 fn validate(t: &Value, refused: &mut Vec<(String, String, String)>) -> Result<(), Error> {
     let mut refuse = |input: String, error: &StoreError| {
         refused.push((t["id"].as_str().unwrap().into(), input, refusal(error)));
@@ -161,11 +169,9 @@ fn validate(t: &Value, refused: &mut Vec<(String, String, String)>) -> Result<()
         }
     }
     if !complete {
-        return Err(Error::BadCertificate);
+        return Err(bad());
     }
-    let der = |c: &Value| {
-        pem_decode(c.as_str().unwrap(), "CERTIFICATE").map_err(|_| Error::BadCertificate)
-    };
+    let der = |c: &Value| pem_decode(c.as_str().unwrap(), "CERTIFICATE").map_err(|_| bad());
     let mut chain = vec![der(&t["peer_certificate"])?];
     for c in t["untrusted_intermediates"].as_array().unwrap() {
         chain.push(der(c)?);
@@ -187,13 +193,13 @@ fn validate(t: &Value, refused: &mut Vec<(String, String, String)>) -> Result<()
     if let Some(name) = name
         && (t["expected_peer_name"]["kind"] == "IP") != name.parse::<core::net::IpAddr>().is_ok()
     {
-        return Err(Error::BadCertificate);
+        return Err(bad());
     }
     if server {
         if let Some(name) = name {
             policy.verify_server_chain(
                 &chain,
-                &ReferenceName::parse(name).ok_or(Error::BadCertificate)?,
+                &ReferenceName::parse(name).ok_or_else(bad)?,
                 &time,
             )?;
         } else {
@@ -202,14 +208,12 @@ fn validate(t: &Value, refused: &mut Vec<(String, String, String)>) -> Result<()
     } else {
         policy.verify_client_chain(&chain, &time)?;
     }
-    let leaf = Certificate::parse_der(&chain[0]).map_err(|_| Error::BadCertificate)?;
+    let leaf = Certificate::parse_der(&chain[0]).map_err(|_| bad())?;
     if !server {
-        let emails = leaf
-            .subject_alt_emails()
-            .map_err(|_| Error::BadCertificate)?;
+        let emails = leaf.subject_alt_emails().map_err(|_| bad())?;
         for n in t["expected_peer_names"].as_array().unwrap() {
             if n["kind"] != "RFC822" || !emails.iter().any(|e| n["value"] == *e) {
-                return Err(Error::BadCertificate);
+                return Err(bad());
             }
         }
     }

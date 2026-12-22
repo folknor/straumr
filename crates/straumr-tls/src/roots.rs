@@ -92,8 +92,10 @@ impl RootCertStore {
     }
     /// Load the installed roots, see [`add_native_roots_reporting`]
     /// (Self::add_native_roots_reporting), and return how many were added.
-    /// `NotFound` if an explicitly configured source cannot be read or no
-    /// source exists, and `InvalidData` if the sources held no usable root.
+    /// The error holds a [`RootsError`]: its kind is that of the failure to read
+    /// a source that was named, `NotFound` if there is no source, and otherwise,
+    /// if none gave a usable root, that of the first failure to read one or
+    /// `InvalidData`.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn add_native_roots(&mut self) -> std::io::Result<usize> {
         self.add_native_roots_reporting().into_result()
@@ -153,8 +155,9 @@ pub struct NativeRoots {
     pub sources: alloc::vec::Vec<std::path::PathBuf>,
     /// What was left out, and why.
     pub skipped: alloc::vec::Vec<Skipped>,
-    /// An unreadable explicitly configured source, with its variable and path.
-    pub source_error: Option<alloc::string::String>,
+    /// A source that was named explicitly and cannot be read. Nothing was added
+    /// then.
+    pub source_error: Option<RootsError>,
 }
 
 /// A file or a certificate in it that [`NativeRoots`] left out.
@@ -166,9 +169,147 @@ pub struct Skipped {
     /// The position of the certificate in the file, counting from 0, or
     /// `None` when the whole file was left out.
     pub index: Option<usize>,
-    pub reason: alloc::string::String,
+    pub reason: SkipReason,
 }
 
+/// Why something was left out of [`NativeRoots`]. Quotes nothing from the file.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// It cannot be read.
+    Io(alloc::sync::Arc<std::io::Error>),
+    /// It is no regular file, in a directory of certificates.
+    NotAFile,
+    /// It is too large for a single certificate, in a directory of them.
+    TooLarge,
+    /// It is neither PEM nor DER.
+    UnknownFormat,
+    /// It holds no certificate.
+    NoCertificate,
+    /// A PEM block does not end.
+    UnterminatedPem,
+    /// A PEM block of another kind of certificate, such as OpenSSL's `TRUSTED
+    /// CERTIFICATE`, whose trust settings this crate cannot honour.
+    UnsupportedLabel,
+    /// The contents of a PEM block are malformed.
+    MalformedPem(crate::der::Error),
+    /// The certificate cannot be a trust anchor.
+    Refused(crate::tls::StoreError),
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Io(_) => "it cannot be read",
+            Self::NotAFile => "expected a regular root file",
+            Self::TooLarge => "hashed root file is too large",
+            Self::UnknownFormat => "neither PEM nor DER",
+            Self::NoCertificate => "no certificate in file",
+            Self::UnterminatedPem => "unterminated PEM block",
+            Self::UnsupportedLabel => "unsupported PEM label",
+            Self::MalformedPem(_) => "malformed PEM",
+            Self::Refused(_) => "it cannot be a trust anchor",
+        })
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::error::Error for SkipReason {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(cause) => Some(&**cause),
+            Self::MalformedPem(cause) => Some(cause),
+            Self::Refused(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
+
+/// Which setting named a source of roots.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RootSetting {
+    /// The environment variable `SSL_CERT_FILE`.
+    EnvFile,
+    /// The environment variable `SSL_CERT_DIR`.
+    EnvDirs,
+    /// The file handed to
+    /// [`add_native_roots_from`](RootCertStore::add_native_roots_from).
+    File,
+    /// The directories handed to it.
+    Dirs,
+}
+
+/// Why no roots were loaded. The payload of the `io::Error` that
+/// [`RootCertStore::add_native_roots`] and `SystemTrust` return.
+///
+/// For a source that was named and cannot be read it says which setting named it,
+/// and in no case what a setting is or where anything lies.
+/// [`RootCertStore::add_native_roots_reporting`] gives the paths too.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum RootsError {
+    /// A source that was named explicitly cannot be read.
+    Unreadable {
+        /// What named it.
+        setting: RootSetting,
+        /// The system's error.
+        source: alloc::sync::Arc<std::io::Error>,
+    },
+    /// There is neither a bundle nor a directory of roots.
+    NotInstalled,
+    /// What there is gives no usable root. This is what was wrong with the first
+    /// thing left out, if anything was: a source that cannot be read among them.
+    Unusable(Option<SkipReason>),
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl RootsError {
+    fn kind(&self) -> std::io::ErrorKind {
+        match self {
+            Self::Unreadable { source, .. } => source.kind(),
+            Self::NotInstalled => std::io::ErrorKind::NotFound,
+            Self::Unusable(Some(SkipReason::Io(cause))) => cause.kind(),
+            Self::Unusable(_) => std::io::ErrorKind::InvalidData,
+        }
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::fmt::Display for RootsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Unreadable { setting, .. } => match setting {
+                RootSetting::EnvFile => "the root certificates SSL_CERT_FILE names cannot be read",
+                RootSetting::EnvDirs => "a directory SSL_CERT_DIR names cannot be read",
+                RootSetting::File => "the given file of root certificates cannot be read",
+                RootSetting::Dirs => "a given directory of root certificates cannot be read",
+            },
+            Self::NotInstalled if cfg!(windows) => {
+                "Windows has no root certificate bundle (SystemTrust uses its own trust)"
+            }
+            Self::NotInstalled => "no root certificate bundle or directory installed",
+            Self::Unusable(_) => "no usable root certificate",
+        })
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::error::Error for RootsError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Unreadable { source, .. } => Some(&**source),
+            Self::Unusable(Some(reason)) => Some(reason),
+            Self::NotInstalled | Self::Unusable(None) => None,
+        }
+    }
+}
+
+/// With the path: this is the report the caller asked for, not an error.
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl core::fmt::Display for Skipped {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -182,36 +323,23 @@ impl core::fmt::Display for Skipped {
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl NativeRoots {
     pub(crate) fn into_result(self) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        if let Some(reason) = self.source_error {
-            return Err(Error::new(ErrorKind::NotFound, reason));
-        }
-        if self.loaded > 0 {
+        let error = if let Some(error) = self.source_error {
+            error
+        } else if self.loaded > 0 {
             return Ok(self.loaded);
-        }
-        if self.sources.is_empty() {
-            return Err(Error::new(
-                ErrorKind::NotFound,
-                if cfg!(windows) {
-                    "Windows has no root certificate bundle (SystemTrust uses its own trust)"
-                } else {
-                    "no root certificate bundle or directory installed"
-                },
-            ));
-        }
-        let mut why = alloc::string::String::from("no usable root certificate");
-        for s in self.skipped.iter().take(3) {
-            why.push_str("; ");
-            why.push_str(&alloc::string::ToString::to_string(s));
-        }
-        Err(Error::new(ErrorKind::InvalidData, why))
+        } else if self.sources.is_empty() && self.skipped.is_empty() {
+            RootsError::NotInstalled
+        } else {
+            RootsError::Unusable(self.skipped.into_iter().next().map(|s| s.reason))
+        };
+        Err(std::io::Error::new(error.kind(), error))
     }
 }
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 mod native {
-    use super::{NativeRoots, RootCertStore, Skipped};
-    use alloc::{string::ToString, vec::Vec};
+    use super::{NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
+    use alloc::{sync::Arc, vec::Vec};
     use std::{
         collections::HashSet,
         ffi::OsString,
@@ -264,6 +392,8 @@ mod native {
         pub first_file_only: bool,
         pub dirs: Vec<PathBuf>,
         pub explicit_dirs: bool,
+        /// Named by the environment and not by the caller.
+        pub env: bool,
     }
 
     impl Sources {
@@ -272,7 +402,10 @@ mod native {
             let file = var("SSL_CERT_FILE").map(PathBuf::from);
             let dirs =
                 var("SSL_CERT_DIR").map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>());
-            Self::with_overrides(file.as_deref(), dirs.as_deref())
+            Self {
+                env: true,
+                ..Self::with_overrides(file.as_deref(), dirs.as_deref())
+            }
         }
 
         pub(super) fn with_overrides(file: Option<&Path>, dirs: Option<&[PathBuf]>) -> Self {
@@ -284,6 +417,7 @@ mod native {
                 first_file_only: file.is_none(),
                 dirs: dirs.map_or_else(|| DIRS.iter().map(PathBuf::from).collect(), <[_]>::to_vec),
                 explicit_dirs: dirs.is_some(),
+                env: false,
             }
         }
     }
@@ -306,18 +440,24 @@ mod native {
         let mut out = NativeRoots::default();
         let mut staged = store.clone();
         let mut seen = HashSet::new();
-        let skip = |out: &mut NativeRoots, path: &Path, e: std::io::Error| {
+        let skip = |out: &mut NativeRoots, path: &Path, reason: SkipReason| {
             out.skipped.push(Skipped {
                 path: path.to_path_buf(),
                 index: None,
-                reason: e.to_string(),
+                reason,
             });
         };
-        let fail = |mut out: NativeRoots, var, path: &Path, e: std::io::Error| {
-            out.source_error = Some(alloc::format!("{var} {}: {e}", path.display()));
-            skip(&mut out, path, e);
+        let fail = |mut out: NativeRoots, setting, path: &Path, e: std::io::Error| {
+            let source = Arc::new(e);
+            skip(&mut out, path, SkipReason::Io(Arc::clone(&source)));
+            out.source_error = Some(RootsError::Unreadable { setting, source });
             out.loaded = 0;
             out
+        };
+        let (file_setting, dirs_setting) = if sources.env {
+            (RootSetting::EnvFile, RootSetting::EnvDirs)
+        } else {
+            (RootSetting::File, RootSetting::Dirs)
         };
         for path in &sources.files {
             match std::fs::read(path) {
@@ -328,9 +468,9 @@ mod native {
                         break;
                     }
                 }
-                Err(e) if !sources.first_file_only => return fail(out, "SSL_CERT_FILE", path, e),
+                Err(e) if !sources.first_file_only => return fail(out, file_setting, path, e),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => skip(&mut out, path, e),
+                Err(e) => skip(&mut out, path, SkipReason::Io(Arc::new(e))),
             }
         }
         for dir in &sources.dirs {
@@ -339,10 +479,10 @@ mod native {
                 .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect());
             let mut names = match listed {
                 Ok(names) => names,
-                Err(e) if sources.explicit_dirs => return fail(out, "SSL_CERT_DIR", dir, e),
+                Err(e) if sources.explicit_dirs => return fail(out, dirs_setting, dir, e),
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => {
-                    skip(&mut out, dir, e);
+                    skip(&mut out, dir, SkipReason::Io(Arc::new(e)));
                     continue;
                 }
             };
@@ -353,8 +493,8 @@ mod native {
                 match read_hashed_file(&path) {
                     Ok(bytes) => add_file(&mut staged, &mut seen, &mut out, &path, &bytes),
                     // A dangling link left behind by a removed certificate.
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => skip(&mut out, &path, e),
+                    Err(SkipReason::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+                    Err(reason) => skip(&mut out, &path, reason),
                 }
             }
         }
@@ -363,24 +503,21 @@ mod native {
     }
 
     /// Bound reads even if a file grows after the metadata check.
-    fn read_hashed_file(path: &Path) -> std::io::Result<Vec<u8>> {
-        use std::io::{Error, Read};
+    fn read_hashed_file(path: &Path) -> Result<Vec<u8>, SkipReason> {
+        use std::io::Read;
         const MAX_HASHED_FILE_BYTES: u64 = 1024 * 1024;
-        if !std::fs::metadata(path)?.is_file() {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "expected a regular root file",
-            ));
+        let io = |e| SkipReason::Io(Arc::new(e));
+        if !std::fs::metadata(path).map_err(io)?.is_file() {
+            return Err(SkipReason::NotAFile);
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?
+        std::fs::File::open(path)
+            .map_err(io)?
             .take(MAX_HASHED_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
+            .read_to_end(&mut bytes)
+            .map_err(io)?;
         if bytes.len() as u64 > MAX_HASHED_FILE_BYTES {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "hashed root file is too large",
-            ));
+            return Err(SkipReason::TooLarge);
         }
         Ok(bytes)
     }
@@ -408,11 +545,11 @@ mod native {
         path: &Path,
         bytes: &[u8],
     ) {
-        let mut skip = |index, reason: &str| {
+        let mut skip = |index, reason| {
             out.skipped.push(Skipped {
                 path: path.to_path_buf(),
                 index,
-                reason: reason.to_string(),
+                reason,
             });
         };
         let mut loaded = 0;
@@ -426,13 +563,13 @@ mod native {
         // OpenSSL takes a DER file in a hashed directory too.
         if bytes.first() == Some(&0x30) {
             if let Err(e) = add(bytes.to_vec()) {
-                skip(None, &e.to_string());
+                skip(None, SkipReason::Refused(e));
             }
             out.loaded += loaded;
             return;
         }
         let Ok(text) = core::str::from_utf8(bytes) else {
-            skip(None, "neither PEM nor DER");
+            skip(None, SkipReason::UnknownFormat);
             return;
         };
         let mut rest = text;
@@ -441,7 +578,7 @@ mod native {
         while let Some(start) = rest.find(BEGIN) {
             let block = &rest[start..];
             let Some(end) = block.find(END) else {
-                skip(Some(index), "unterminated PEM block");
+                skip(Some(index), SkipReason::UnterminatedPem);
                 break;
             };
             let close = block[end..].find('\n').map_or(block.len(), |i| end + i);
@@ -455,23 +592,24 @@ mod native {
                 // OpenSSL's TRUSTED CERTIFICATE carries trust settings this
                 // store cannot honour, so it is left out rather than trusted
                 // for everything.
-                l => {
-                    skip(Some(index), &alloc::format!("{l} is not supported"));
+                // What label it is stays out: the file may hold anything.
+                _ => {
+                    skip(Some(index), SkipReason::UnsupportedLabel);
                     index += 1;
                     continue;
                 }
             }
             found = true;
             let result = crate::der::pem_decode(pem, "CERTIFICATE")
-                .map_err(|_| "malformed PEM".to_string())
-                .and_then(|der| add(der).map_err(|e| e.to_string()));
+                .map_err(SkipReason::MalformedPem)
+                .and_then(|der| add(der).map_err(SkipReason::Refused));
             if let Err(reason) = result {
-                skip(Some(index), &reason);
+                skip(Some(index), reason);
             }
             index += 1;
         }
         if !found && index == 0 {
-            skip(None, "no certificate in file");
+            skip(None, SkipReason::NoCertificate);
         }
         out.loaded += loaded;
     }
@@ -479,6 +617,7 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use alloc::string::ToString;
 
         /// A fresh self-signed certificate, a new key every call.
         fn pem() -> alloc::string::String {
@@ -527,6 +666,7 @@ mod native {
                 files: alloc::vec![dir.join("missing.pem"), bundle.clone()],
                 first_file_only: true,
                 explicit_dirs: false,
+                env: false,
                 dirs: alloc::vec![hashed_dir.clone(), dir.join("nowhere")],
             };
             let mut store = RootCertStore::new();
@@ -557,13 +697,16 @@ mod native {
                 first_file_only: true,
                 dirs: alloc::vec![missing.clone()],
                 explicit_dirs: true,
+                env: false,
             };
             let mut store = RootCertStore::new();
             let error = load(&mut store, &sources).into_result().unwrap_err();
             assert_eq!(store.len(), 0);
             assert_eq!(error.kind(), ErrorKind::NotFound);
-            assert!(error.to_string().contains("SSL_CERT_DIR"));
-            assert!(error.to_string().contains(&missing.display().to_string()));
+            // The path is the setting's value, which the caller has.
+            let said = alloc::format!("{error} {error:?}");
+            assert!(said.contains("a given directory"), "{said}");
+            assert!(!said.contains(&missing.display().to_string()), "{said}");
         }
 
         /// Only where there is no place to look may the native roots be left
@@ -582,6 +725,7 @@ mod native {
                 first_file_only: !named,
                 dirs: dirs.iter().copied().cloned().collect(),
                 explicit_dirs: named,
+                env: false,
             };
             let nowhere = sources(&[], &[], false);
             for (sources, expected) in [
@@ -639,6 +783,7 @@ mod native {
                 first_file_only: false,
                 dirs: alloc::vec![dir.path().to_path_buf()],
                 explicit_dirs: false,
+                env: false,
             };
             std::fs::write(dir.path().join("00000000.0"), pem()).unwrap();
             let mut store = RootCertStore::new();
@@ -647,7 +792,98 @@ mod native {
             assert_eq!(report.skipped.len(), 1);
             let e = report.into_result().unwrap_err();
             assert_eq!(e.kind(), ErrorKind::NotFound);
-            assert!(e.to_string().contains("SSL_CERT_FILE"));
+            assert!(e.to_string().contains("given file"), "{e}");
+        }
+
+        fn cause(error: &std::io::Error) -> &RootsError {
+            error.get_ref().unwrap().downcast_ref().unwrap()
+        }
+
+        /// A failure keeps its kind and the system's code, and names the variable
+        /// only if that is where the source comes from.
+        #[test]
+        fn an_unreadable_source_says_what_the_system_said() {
+            let dir = straumr_test_support::Scratch::new("unreadable");
+            // A directory cannot be read as a file. Unlike a file without
+            // permission it also fails for root.
+            for (env, expected) in [(true, RootSetting::EnvFile), (false, RootSetting::File)] {
+                let sources = Sources {
+                    env,
+                    ..Sources::with_overrides(Some(dir.path()), Some(&[]))
+                };
+                let system = std::fs::read(dir.path()).unwrap_err();
+                assert_ne!(system.kind(), ErrorKind::NotFound);
+                let report = load(&mut RootCertStore::new(), &sources);
+                assert!(matches!(report.skipped[0].reason, SkipReason::Io(_)));
+                let error = report.into_result().unwrap_err();
+                assert_eq!(error.kind(), system.kind());
+                let RootsError::Unreadable { setting, source } = cause(&error) else {
+                    panic!("{error:?}");
+                };
+                assert_eq!(*setting, expected);
+                assert_eq!(source.raw_os_error(), system.raw_os_error());
+                assert_eq!(error.to_string().contains("SSL_CERT_FILE"), env);
+            }
+        }
+
+        /// A usual place that is there and cannot be read is not a missing one.
+        #[test]
+        fn an_unreadable_usual_place_is_not_called_missing() {
+            let dir = straumr_test_support::Scratch::new("unreadable-usual");
+            let sources = Sources {
+                files: alloc::vec![dir.path().join("missing"), dir.path().to_path_buf()],
+                ..Sources::with_overrides(None, Some(&[]))
+            };
+            let system = std::fs::read(dir.path()).unwrap_err();
+            let error = load(&mut RootCertStore::new(), &sources)
+                .into_result()
+                .unwrap_err();
+            assert_eq!(error.kind(), system.kind());
+            let RootsError::Unusable(Some(SkipReason::Io(source))) = cause(&error) else {
+                panic!("{error:?}");
+            };
+            assert_eq!(source.raw_os_error(), system.raw_os_error());
+        }
+
+        /// A label comes from the file, which may be something else entirely.
+        #[test]
+        fn nothing_from_a_file_is_quoted() {
+            const MARKER: &str = "hunter2";
+            let dir = straumr_test_support::Scratch::new("marker");
+            let file = dir.path().join("roots.pem");
+            let label = alloc::format!("{MARKER} CERTIFICATE");
+            let body = alloc::format!("-----BEGIN {label}-----\nAA==\n-----END {label}-----\n");
+            std::fs::write(&file, body).unwrap();
+            let sources = Sources::with_overrides(Some(&file), Some(&[]));
+            let report = load(&mut RootCertStore::new(), &sources);
+            let skipped = &report.skipped[0];
+            assert!(matches!(skipped.reason, SkipReason::UnsupportedLabel));
+            assert_eq!(skipped.index, Some(0));
+            let mut said = alloc::format!("{skipped} {skipped:?}");
+            assert!(said.contains("unsupported PEM label"), "{said}");
+            let error = report.into_result().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            said += &alloc::format!("{error} {error:?}");
+            let mut next = std::error::Error::source(&error);
+            while let Some(cause) = next {
+                said += &alloc::format!("{cause}");
+                next = cause.source();
+            }
+            assert!(!said.contains(MARKER), "{said}");
+        }
+
+        /// A directory that is there and empty gives no reason but itself.
+        #[test]
+        fn an_empty_directory_holds_no_usable_root() {
+            let dir = straumr_test_support::Scratch::new("empty-directory");
+            let sources = Sources {
+                files: Vec::new(),
+                ..Sources::with_overrides(None, Some(&[dir.path().to_path_buf()]))
+            };
+            let error = load(&mut RootCertStore::new(), &sources)
+                .into_result()
+                .unwrap_err();
+            assert!(matches!(cause(&error), RootsError::Unusable(None)));
         }
     }
 }

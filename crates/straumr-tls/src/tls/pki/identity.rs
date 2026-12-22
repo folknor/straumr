@@ -2,11 +2,14 @@
 
 use crate::ident::looks_like_ip_literal;
 use crate::ident::{ReferenceName, strip_trailing_dot};
+#[cfg(test)]
 use crate::tls::Error;
 #[cfg(test)]
 use crate::x509::Certificate;
 use crate::x509::cert::SubjectAltNames;
 use core::net::IpAddr;
+
+use super::error::{CertificateReason, Fault};
 
 #[path = "public_suffix.rs"]
 mod public_suffix;
@@ -15,13 +18,16 @@ pub use public_suffix::is_public_suffix;
 /// RFC 9525 uses only SAN identities. A CN cannot substitute for a SAN.
 #[cfg(test)]
 pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
+    let malformed = || Error::from(Fault::from(CertificateReason::Malformed(None)));
     cert.sans()
-        .map_err(|_| Error::BadCertificate)?
-        .verify_hostname(&ReferenceName::parse(host).ok_or(Error::BadCertificate)?)
+        .map_err(|_| malformed())?
+        .verify_hostname(&ReferenceName::parse(host).ok_or_else(malformed)?)
+        .map_err(Error::from)
 }
 
 impl SubjectAltNames<'_> {
-    pub(crate) fn verify_hostname(&self, host: &ReferenceName) -> Result<(), Error> {
+    /// These are the names of the peer's own certificate.
+    pub(crate) fn verify_hostname(&self, host: &ReferenceName) -> Result<(), Fault> {
         let matched = match host {
             ReferenceName::Ip(ip) => self.ips.iter().any(|san| match (san, ip) {
                 (crate::x509::SanIp::V4(a), IpAddr::V4(b)) => *a == b.octets(),
@@ -36,7 +42,7 @@ impl SubjectAltNames<'_> {
         if matched {
             Ok(())
         } else {
-            Err(Error::CertificateNameMismatch)
+            Err(Fault::at(CertificateReason::NameMismatch, 0))
         }
     }
 }

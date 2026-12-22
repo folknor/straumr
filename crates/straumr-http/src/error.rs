@@ -366,7 +366,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_tls::tls::{AlertDescription as Alert, Error as TlsError};
+    use straumr_tls::tls::{
+        AlertDescription as Alert, CertificateError, CertificateReason as Reason,
+        Error as TlsError, VerifierUnavailable,
+    };
 
     #[test]
     fn a_foreign_error_says_nothing_about_a_request() {
@@ -394,11 +397,14 @@ mod tests {
     fn only_local_certificate_refusals_classify_as_origin_certificates() {
         for (cause, expected) in [
             (
-                TlsError::CertificateExpired,
+                TlsError::Certificate(Reason::Expired.into()),
                 ErrorKind::OriginCertificate(Alert::CertificateExpired),
             ),
             (
-                TlsError::CertificateRejected(Alert::AccessDenied),
+                TlsError::Certificate(
+                    CertificateError::new(Reason::Verifier { code: None })
+                        .with_alert(Alert::AccessDenied),
+                ),
                 ErrorKind::OriginCertificate(Alert::AccessDenied),
             ),
             (
@@ -406,7 +412,7 @@ mod tests {
                 ErrorKind::OriginTls,
             ),
             (
-                TlsError::CertificateRejected(Alert::InternalError),
+                TlsError::VerifierUnavailable(VerifierUnavailable::new("no clock")),
                 ErrorKind::OriginTls,
             ),
             (TlsError::HandshakeFailure, ErrorKind::OriginTls),

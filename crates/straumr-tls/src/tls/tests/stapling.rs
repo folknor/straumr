@@ -3,6 +3,7 @@
 
 use super::options::*;
 use crate::ec::BoxedEcdsaPrivateKey;
+use crate::tls::refusal::expect::*;
 use crate::tls::{
     CertificatePolicy, Config, ConfigBuilder, Error, ProtocolVersion, RootCertStore, SigningKey,
 };
@@ -95,6 +96,10 @@ impl Ca {
             Says::Revoked => {
                 OcspResponseBuilder::revoked(cert, &self.cert, from.clone(), until, from, None)
             }
+            Says::Unknown => {
+                let unknown = crate::x509::OcspCertStatus::Unknown;
+                OcspResponseBuilder::with_status(cert, &self.cert, from, until, unknown)
+            }
         };
         let signed = builder.unwrap().sign(&CertSigner::Ecdsa(&self.key));
         Some(signed.unwrap().to_der().to_vec())
@@ -106,6 +111,7 @@ enum Says {
     Good,
     Stale,
     Revoked,
+    Unknown,
 }
 
 /// A server that sends `chain`, with a response on each entry that has one.
@@ -122,6 +128,15 @@ fn client(roots: &RootCertStore) -> ConfigBuilder {
     verifying_client(V13, V13, roots.clone())
 }
 
+/// The refusal over the response sent with `entry`.
+fn unreliable(check: OcspCheckError, position: usize, entry: usize) -> Error {
+    stapled(
+        Reason::OcspResponse(OcspRefusal::Check(check)),
+        position,
+        entry,
+    )
+}
+
 /// The verdict on a server of the built-in verification, which has to be that
 /// of a verifier with a policy of its own too.
 fn verdict(roots: &RootCertStore, server: &Config) -> Result<(), Error> {
@@ -131,7 +146,7 @@ fn verdict(roots: &RootCertStore, server: &Config) -> Result<(), Error> {
         .verification_time(now())
         .certificate_verifier(Arc::<Delegate>::clone(&delegate));
     let (result, _) = connect(unchecked, server);
-    assert_eq!(result.is_ok(), built_in.is_ok());
+    assert_eq!(result, built_in);
     assert_eq!(delegate.verdict(), Some(built_in.clone()));
     built_in
 }
@@ -146,24 +161,57 @@ fn a_staple_on_an_issuer_is_judged_like_one_on_the_leaf() {
     let roots = roots_of(&root.der());
     let chain = vec![leaf.to_der().to_vec(), middle.der()];
     let good = middle.says(&leaf, Says::Good);
-    let invalid = Err(Error::OcspResponseInvalid);
+    let invalid = |check| Err(unreliable(check, 1, 1));
+    let unreadable = |error: crate::der::Error| invalid(OcspCheckError::X509(error.into()));
     for (what, staple, expected) in [
         ("none", None, Ok(())),
         ("good", root.says(&middle.cert, Says::Good), Ok(())),
         (
             "revoked",
             root.says(&middle.cert, Says::Revoked),
-            Err(Error::CertificateRevoked),
+            Err(stapled(Reason::Revoked, 1, 1)),
         ),
         (
             "stale",
             root.says(&middle.cert, Says::Stale),
-            invalid.clone(),
+            invalid(OcspCheckError::Stale),
         ),
-        ("garbage", Some(vec![0x30, 0]), invalid.clone()),
-        ("no DER at all", Some(vec![0]), invalid.clone()),
-        ("of the leaf", good.clone(), invalid.clone()),
-        ("by itself", middle.says(&middle.cert, Says::Good), invalid),
+        (
+            "garbage",
+            Some(vec![0x30, 0]),
+            unreadable(crate::der::Error::Truncated),
+        ),
+        (
+            "no DER at all",
+            Some(vec![0]),
+            unreadable(crate::der::Error::Malformed),
+        ),
+        (
+            "no status",
+            Some(vec![0x30, 3, 0x0a, 1, 3]),
+            invalid(OcspCheckError::Unsuccessful(
+                crate::x509::OcspResponseStatus::TryLater,
+            )),
+        ),
+        (
+            "unknown",
+            root.says(&middle.cert, Says::Unknown),
+            Err(stapled(
+                Reason::OcspResponse(OcspRefusal::StatusUnknown),
+                1,
+                1,
+            )),
+        ),
+        (
+            "of the leaf",
+            good.clone(),
+            invalid(OcspCheckError::InvalidSignature),
+        ),
+        (
+            "by itself",
+            middle.says(&middle.cert, Says::Good),
+            invalid(OcspCheckError::InvalidSignature),
+        ),
     ] {
         let server = server(chain.clone(), &key, vec![good.clone(), staple]);
         assert_eq!(verdict(&roots, &server), expected, "{what}");
@@ -179,28 +227,43 @@ fn a_refused_staple_leaves_another_path() {
     let (leaf, key) = first.leaf(4);
     let mut roots = roots_of(&one.der());
     roots.add_der(two.der()).unwrap();
-    let revoked = Err(Error::CertificateRevoked);
-    let invalid = Err(Error::OcspResponseInvalid);
+    // Under both roots the reason, and which of the two it is about if that does
+    // not depend on their order. Under the first root alone it is the first.
+    let stale = Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::Stale));
+    let revoked = Reason::Revoked;
     for (of_first, of_second, both, only_one) in [
-        (Says::Revoked, Says::Good, Ok(()), revoked.clone()),
-        (Says::Stale, Says::Good, Ok(()), invalid),
-        (Says::Good, Says::Revoked, Ok(()), Ok(())),
+        (Says::Revoked, Says::Good, None, Some(&revoked)),
+        (Says::Stale, Says::Good, None, Some(&stale)),
+        (Says::Good, Says::Revoked, None, None),
         (
             Says::Stale,
             Says::Revoked,
-            revoked.clone(),
-            Err(Error::OcspResponseInvalid),
+            Some((&revoked, Some(1))),
+            Some(&stale),
         ),
-        (Says::Revoked, Says::Revoked, revoked.clone(), revoked),
+        (
+            Says::Revoked,
+            Says::Revoked,
+            Some((&revoked, None)),
+            Some(&revoked),
+        ),
     ] {
         let a = (first.der(), one.says(&first.cert, of_first));
         let b = (second.der(), two.says(&second.cert, of_second));
-        for [x, y] in [[&a, &b], [&b, &a]] {
+        for (order, [x, y]) in [[&a, &b], [&b, &a]].into_iter().enumerate() {
             let chain = vec![leaf.to_der().to_vec(), x.0.clone(), y.0.clone()];
             let server = server(chain, &key, vec![None, x.1.clone(), y.1.clone()]);
-            assert_eq!(verdict(&roots, &server), both);
+            let sent_as = |which: usize| 1 + (order + which) % 2;
+            let expect = |refusal: Option<(&Reason, usize)>| match refusal {
+                None => Ok(()),
+                Some((reason, at)) => Err(stapled(reason.clone(), at, at)),
+            };
+            // The search takes them as they came, so of two equals the first.
+            let both = both.map(|(reason, which)| (reason, which.map_or(1, sent_as)));
+            assert_eq!(verdict(&roots, &server), expect(both));
             // Whoever trusts one CA has one path.
-            assert_eq!(verdict(&roots_of(&one.der()), &server), only_one);
+            let only_one = only_one.map(|reason| (reason, sent_as(0)));
+            assert_eq!(verdict(&roots_of(&one.der()), &server), expect(only_one));
         }
     }
 
@@ -210,10 +273,13 @@ fn a_refused_staple_leaves_another_path() {
     let barred = two.ca_with("staple cross", 5, &[elsewhere]);
     let a = (first.der(), one.says(&first.cert, Says::Stale));
     let b = (barred.der(), None);
-    for [x, y] in [[&a, &b], [&b, &a]] {
+    for (at, [x, y]) in [(1, [&a, &b]), (2, [&b, &a])] {
         let chain = vec![leaf.to_der().to_vec(), x.0.clone(), y.0.clone()];
         let server = server(chain, &key, vec![None, x.1.clone(), y.1.clone()]);
-        assert_eq!(verdict(&roots, &server), Err(Error::OcspResponseInvalid));
+        assert_eq!(
+            verdict(&roots, &server),
+            Err(unreliable(OcspCheckError::Stale, at, at))
+        );
     }
 }
 
@@ -236,7 +302,8 @@ fn a_refusal_high_up_costs_only_what_is_below_it() {
         chain.extend(lower.iter().map(Ca::der));
         let roots = roots_of(&root.der());
         let alone = server(chain.clone(), &key, staples.clone());
-        assert_eq!(verdict(&roots, &alone), Err(Error::CertificateRevoked));
+        // Found out above the last CA, and known again at every later one.
+        assert_eq!(verdict(&roots, &alone), Err(stapled(Reason::Revoked, 1, 1)));
         staples.resize(chain.len(), None);
         chain.push(fine.der());
         staples.push(root.says(&fine.cert, Says::Good));
@@ -275,17 +342,24 @@ fn staples_belong_to_certificates_of_the_path() {
         let response = OcspResponseBuilder::good(&middle.cert, &root.cert, now(), None).unwrap();
         Some(response.sign(&signer).unwrap().to_der().to_vec())
     };
+    let invalid = |check| Reason::OcspResponse(OcspRefusal::Check(check));
     for (one, other, expected) in [
         (&good, &good, Ok(())),
         (&None, &good, Ok(())),
-        (&None, &revoked, Err(Error::CertificateRevoked)),
-        (&good, &revoked, Err(Error::CertificateRevoked)),
-        (&stale, &revoked, Err(Error::CertificateRevoked)),
-        (&good, &stale, Err(Error::OcspResponseInvalid)),
-        (&good, &forged, Err(Error::OcspResponseInvalid)),
+        (&None, &revoked, Err(Reason::Revoked)),
+        (&good, &revoked, Err(Reason::Revoked)),
+        (&stale, &revoked, Err(Reason::Revoked)),
+        (&good, &stale, Err(invalid(OcspCheckError::Stale))),
+        (
+            &good,
+            &forged,
+            Err(invalid(OcspCheckError::InvalidSignature)),
+        ),
     ] {
-        for [x, y] in [[one, other], [other, one]] {
+        for (entry, [x, y]) in [(2, [one, other]), (1, [other, one])] {
             let server = server(chain.clone(), &key, vec![None, x.clone(), y.clone()]);
+            // One certificate, where it came first, and the response at fault.
+            let expected = expected.clone().map_err(|reason| stapled(reason, 1, entry));
             assert_eq!(verdict(&roots, &server), expected);
         }
     }
@@ -311,16 +385,24 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
         .unwrap()
         .to_der()
         .to_vec();
-    let invalid = Err(Error::OcspResponseInvalid);
+    let nobody = || {
+        let reason = Reason::OcspResponse(OcspRefusal::NoIssuer);
+        Err(stapled(reason, 0, 0))
+    };
     for (staple, pinned, through_ca) in [
         (None, Ok(()), Ok(())),
-        (ca.says(&leaf, Says::Good), invalid.clone(), Ok(())),
+        (ca.says(&leaf, Says::Good), nobody(), Ok(())),
         (
             ca.says(&leaf, Says::Revoked),
-            invalid.clone(),
-            Err(Error::CertificateRevoked),
+            nobody(),
+            Err(stapled(Reason::Revoked, 0, 0)),
         ),
-        (Some(by_itself), invalid.clone(), invalid),
+        // Both paths fail over it. The one through the CA is tried first.
+        (
+            Some(by_itself),
+            nobody(),
+            Err(unreliable(OcspCheckError::InvalidSignature, 0, 0)),
+        ),
     ] {
         let server = server(vec![der.clone()], &key, vec![staple]);
         assert_eq!(verdict(&pin, &server), pinned);
@@ -338,11 +420,13 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
     both.add_der(root.der()).unwrap();
     for (says, through_ca) in [
         (Says::Good, Ok(())),
-        (Says::Revoked, Err(Error::CertificateRevoked)),
+        (Says::Revoked, Err(stapled(Reason::Revoked, 0, 0))),
+        // Two faults of one rank, of which the first stays.
+        (Says::Stale, nobody()),
     ] {
         let staples = vec![middle.says(&leaf, says)];
         let server = server(vec![der.clone(), middle.der()], &key, staples);
-        assert_eq!(verdict(&pin, &server), Err(Error::OcspResponseInvalid));
+        assert_eq!(verdict(&pin, &server), nobody());
         assert_eq!(verdict(&both, &server), through_ca);
     }
 }
@@ -424,7 +508,10 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
         let staple = by.says(&leaf, Says::Good);
         for (issuers, expected) in [
             (vec![by], Ok(())),
-            (vec![other], Err(Error::OcspResponseInvalid)),
+            (
+                vec![other],
+                Err(unreliable(OcspCheckError::NoMatchingResponse, 0, 0)),
+            ),
             (vec![by, other], Ok(())),
             (vec![other, by], Ok(())),
         ] {
@@ -444,7 +531,10 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
     let allowance = crate::x509::limits::VERIFY_LIMITS.signatures;
     for (lists, expected) in [
         (allowance - 4, Ok(())),
-        (allowance - 3, Err(Error::PathLimit)),
+        (
+            allowance - 3,
+            Err(refused(Reason::Limit(PathLimit::Signatures))),
+        ),
     ] {
         let mut crls = crate::tls::CrlStore::new();
         for _ in 0..lists {

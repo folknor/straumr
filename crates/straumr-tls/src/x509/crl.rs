@@ -168,9 +168,7 @@ impl core::fmt::Display for CrlError {
     /// The identifier is the CRL's own choice, so it is left out here.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            // `Error` speaks of certificates.
-            Self::Invalid(Error::Malformed) => f.write_str("malformed CRL"),
-            Self::Invalid(e) => e.fmt(f),
+            Self::Invalid(_) => f.write_str("the CRL is invalid"),
             Self::UnsupportedExtension(_) => f.write_str("unsupported CRL extension"),
             Self::UnsupportedEntryExtension(_) => f.write_str("unsupported CRL entry extension"),
         }

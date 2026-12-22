@@ -9,9 +9,9 @@
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::config::{ChainStatus, NameCheck};
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
-use crate::tls::pki::{CrlStore, RootCertStore};
-use crate::tls::{CertType, Error};
-use crate::x509::{AnyPublicKey, Certificate, Time};
+use crate::tls::pki::{CertificateReason, CrlStore, Fault, RootCertStore, decode_peer};
+use crate::tls::{CertType, Error, VerifierError, VerifierUnavailable};
+use crate::x509::{AnyPublicKey, Time};
 use alloc::vec::Vec;
 
 /// What a chain is checked against.
@@ -94,7 +94,7 @@ pub(crate) fn verify_server(
         NameCheck::Exempt => {}
     }
     if let Some(refusal) = unreadable {
-        return Err(Error::StapledCrlInvalid(refusal));
+        return Err(Fault::from(CertificateReason::StapledCrl(refusal)).into());
     }
     Ok(path.leaf_key)
 }
@@ -147,8 +147,7 @@ pub(super) fn judge_server(
             now.as_ref().map_err(Clone::clone)?,
         )?
     } else {
-        let leaf = parse_leaf(chain)?;
-        peer_key(leaf.spki_der().map_err(|_| Error::BadCertificate)?, policy)?
+        leaf_key(chain, policy)?
     };
     admit(&key)?;
     run_certificate_verifier(
@@ -216,13 +215,19 @@ pub(crate) fn verify_client(
     .map(|path| path.leaf_key)
 }
 
-/// The peer's leaf, parsed and held to the well-formedness every mode
+/// The key of the peer's leaf, which is held to the well-formedness every mode
 /// requires, verified or not.
-fn parse_leaf(chain: &crate::tls::CertChain) -> Result<Certificate, Error> {
-    let leaf = Certificate::parse_der(chain.leaf()).map_err(|_| Error::BadCertificate)?;
-    leaf.check_well_formed()
-        .map_err(|_| Error::BadCertificate)?;
-    Ok(leaf)
+fn leaf_key(
+    chain: &crate::tls::CertChain,
+    policy: &SignaturePolicy,
+) -> Result<AnyPublicKey, Error> {
+    let at_leaf = |reason| Error::from(Fault::at(reason, 0));
+    let leaf = decode_peer(chain.leaf()).map_err(at_leaf)?.fields;
+    let spki = leaf.spki;
+    leaf.into_certificate()
+        .check_well_formed()
+        .map_err(|error| at_leaf(CertificateReason::of_fields(error)))?;
+    peer_key(spki, policy)
 }
 
 /// The subject key of a bare `SubjectPublicKeyInfo` (an X.509 leaf's, or an
@@ -230,7 +235,7 @@ fn parse_leaf(chain: &crate::tls::CertChain) -> Result<Certificate, Error> {
 pub(crate) fn peer_key(spki: &[u8], policy: &SignaturePolicy) -> Result<AnyPublicKey, Error> {
     policy
         .key_from_spki(spki)
-        .map_err(|_| Error::BadCertificate)
+        .map_err(|error| Fault::at(CertificateReason::of_key(error), 0).into())
 }
 
 /// What a (D)TLS 1.3 client takes from a `CertificateRequest` (RFC 8446
@@ -285,7 +290,7 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
 /// key.
 ///
 /// Every pin is compared, in constant time (lengths are public), so the
-/// position of a match does not leak. Errors with [`Error::BadCertificate`].
+/// position of a match does not leak.
 pub(super) fn check_raw_key(pins: &[Vec<u8>], spki: &[u8]) -> Result<(), Error> {
     use crate::ct::ConstantTimeEq;
     let mut matched = crate::ct::Choice::from(0u8);
@@ -297,19 +302,27 @@ pub(super) fn check_raw_key(pins: &[Vec<u8>], spki: &[u8]) -> Result<(), Error> 
     if matched.declassify() {
         Ok(())
     } else {
-        Err(Error::BadCertificate)
+        Err(Fault::at(CertificateReason::KeyNotPinned, 0).into())
     }
 }
 
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)
-/// (when one is installed) on the peer's X.509 chain; a rejection becomes
-/// [`Error::CertificateRejected`], which the engines answer with the alert
-/// the verifier chose unless it is a closure code (see `Error::alert`).
+/// (when one is installed) on the peer's X.509 chain, and is the one place that
+/// interprets its answer. One that chose `internal_error` could not check,
+/// whichever way it put that. A closure code, which goes out as the same alert,
+/// was meant as a refusal.
 pub(crate) fn run_certificate_verifier(
     verifier: &Option<alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
     peer: &crate::tls::PeerCertificates<'_>,
 ) -> Result<(), Error> {
-    verifier
-        .as_ref()
-        .map_or(Ok(()), |verifier| verifier.check(peer))
+    let Some(verifier) = verifier else {
+        return Ok(());
+    };
+    verifier.verify(peer).map_err(|answer| match answer {
+        VerifierError::Refused(refusal) if refusal.chose_internal_error() => {
+            Error::VerifierUnavailable(VerifierUnavailable::answered(refusal))
+        }
+        VerifierError::Refused(refusal) => Error::Certificate(refusal),
+        VerifierError::Unavailable(cause) => Error::VerifierUnavailable(cause),
+    })
 }

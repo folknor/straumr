@@ -6,20 +6,34 @@
 //! here. It can only turn an accept into a refusal. Whatever cannot be verified
 //! is left to the platform.
 use crate::signature_registry::SignaturePolicy;
-use crate::tls::PeerCertificates;
+use crate::tls::{CertificateError, CertificateReason, PeerCertificates, pki::Fault};
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, Time};
 use alloc::vec::Vec;
 
-/// Whether a response `peer` stapled says that a certificate of `path` is
-/// revoked. `path` is what the platform evaluated, each certificate followed by
-/// its issuer.
-pub(super) fn revoked(peer: &PeerCertificates<'_>, path: &[Vec<u8>], time: &Time) -> bool {
-    path.windows(2).any(|pair| {
-        let sent = peer.chain().as_slice().iter().enumerate();
-        sent.filter(|(_, cert)| **cert == pair[0])
-            .filter_map(|(index, _)| peer.ocsp_response(index))
-            .any(|response| says_revoked(&pair[0], &pair[1], response, time))
+/// The refusal, if a response `peer` stapled says that a certificate of `path`
+/// is revoked. `path` is what the platform evaluated, each certificate followed
+/// by its issuer.
+pub(super) fn revocation(
+    peer: &PeerCertificates<'_>,
+    path: &[Vec<u8>],
+    time: &Time,
+) -> Option<CertificateError> {
+    let sent = peer.chain().as_slice();
+    path.windows(2).find_map(|pair| {
+        let entry = (0..sent.len()).filter(|&i| sent[i] == pair[0]).find(|&i| {
+            peer.ocsp_response(i)
+                .is_some_and(|response| says_revoked(&pair[0], &pair[1], response, time))
+        })?;
+        Some(CertificateError::from(Fault {
+            ocsp_position: Some(entry),
+            ..Fault::at(CertificateReason::Revoked, position(sent, &pair[0]))
+        }))
     })
+}
+
+/// Where the peer sent `cert` first.
+pub(super) fn position(sent: &[Vec<u8>], cert: &[u8]) -> Option<usize> {
+    sent.iter().position(|der| der == cert)
 }
 
 fn says_revoked(cert: &[u8], issuer: &[u8], response: &[u8], time: &Time) -> bool {

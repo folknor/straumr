@@ -15,7 +15,7 @@
 //! trust anchor or the CA one step up the path it completed.
 
 use super::crls::{Coverage, CrlStore};
-use super::error::PathError;
+use super::error::{CertificateReason, Fault, OcspRefusal, SignatureFault};
 use super::search::CheckTime;
 use super::store::RootCertStore;
 use crate::x509::{
@@ -25,7 +25,11 @@ use crate::x509::{
 };
 
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspSigner, Time};
+use crate::x509::{
+    Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspResponseStatus, OcspSigner,
+    Time,
+};
+use alloc::boxed::Box;
 
 impl OcspResponse {
     /// Checks the response using [`SignaturePolicy::modern()`] for every signature.
@@ -137,6 +141,10 @@ impl OcspResponse {
     ) -> Result<Option<CertFields<'_>>, E> {
         let policy = opts.policy;
         charge()?;
+        match self.response_status().map_err(OcspCheckError::from)? {
+            OcspResponseStatus::Successful => {}
+            status => return Err(OcspCheckError::Unsuccessful(status).into()),
+        }
         let Err(direct) = self.verify_signature_with_policy(issuer_key, policy) else {
             return Ok(None);
         };
@@ -156,8 +164,8 @@ impl OcspResponse {
         charge()?;
         super::verify::verify_cert_against_issuer(&responder, issuer_key, policy).map_err(
             |err| match err {
-                PathError::Signature(_) => OcspCheckError::SignaturePolicy,
-                _ => OcspCheckError::ResponderSignature,
+                SignatureFault::Refused(_) => OcspCheckError::SignaturePolicy,
+                SignatureFault::Invalid => OcspCheckError::ResponderSignature,
             },
         )?;
         charge()?;
@@ -237,14 +245,16 @@ pub(super) struct Staple {
     /// Position in the peer's chain of the entry that carried it. It names the
     /// response, since one certificate can be sent twice.
     pub(super) entry: usize,
-    /// `None` if it is no DER sequence.
-    pub(super) response: Option<OcspResponse>,
+    /// Why it cannot be read is kept until a path has to do with it.
+    pub(super) response: Result<OcspResponse, crate::x509::Error>,
 }
 
 /// What a certificate of a path is checked against: the certificate or anchor
 /// one step up.
 #[derive(Clone, Copy)]
 pub(super) struct IssuerView<'a> {
+    /// Where the peer sent it, `None` for a local anchor.
+    pub(super) position: Option<usize>,
     pub(super) name: &'a [u8],
     /// The `SubjectPublicKeyInfo` as encoded: a `CertID` hashes these bytes,
     /// not `key` encoded again.
@@ -287,10 +297,19 @@ pub(super) fn check_staple(
     issuer: &IssuerView<'_>,
     rules: &Rules<'_>,
     work: &mut super::search::SignatureWork,
-) -> Result<(), PathError> {
-    let response = staple.response.as_ref().ok_or(PathError::OcspResponse)?;
+) -> Result<(), CertificateReason> {
+    use CertificateReason::OcspResponse as Refused;
+    let check = |error: OcspCheckError| Refused(OcspRefusal::Check(error));
+    let unreadable = |error: crate::x509::Error| check(error.into());
+    let response = staple
+        .response
+        .as_ref()
+        .map_err(|error| unreadable(*error))?;
     // No time, no freshness: only isolated tests search without one.
-    let now = rules.time.instant().ok_or(PathError::OcspResponse)?;
+    let now = rules
+        .time
+        .instant()
+        .ok_or_else(|| check(OcspCheckError::InvalidTime))?;
     let opts = OcspCheckOptions::new(rules.policy, now);
     let delegated = work.authenticate_staple(staple.entry, issuer.key.digest(), |charge| {
         response
@@ -298,28 +317,31 @@ pub(super) fn check_staple(
             .map(|responder| responder.is_some())
     })?;
     if delegated {
+        let refused = |reason| Refused(OcspRefusal::Responder(Box::new(reason)));
         // The bytes just authenticated, whether now or on an earlier path.
-        let unusable = |_| PathError::OcspResponse;
         let der = response
             .responder_der()
-            .map_err(unusable)?
-            .ok_or(PathError::OcspResponse)?;
-        let responder = Certificate::decode_checked(der).map_err(unusable)?.fields;
+            .map_err(unreadable)?
+            .ok_or_else(|| unreadable(crate::x509::Error::Malformed))?;
+        let responder = Certificate::decode_checked(der).map_err(unreadable)?.fields;
         rules
             .roots
             .check_distrust(responder.der, responder.spki)
-            .map_err(|_| PathError::OcspResponse)?;
+            .map_err(refused)?;
         if !responder.ocsp_nocheck {
-            check_revocation(&responder, issuer, rules, work).map_err(|e| match e {
-                PathError::Limit(_) => e,
-                _ => PathError::OcspResponse,
+            check_revocation(&responder, None, issuer, rules, work).map_err(|fault| {
+                match fault.reason {
+                    // Of the whole search, and no word about the responder.
+                    limit @ CertificateReason::Limit(_) => limit,
+                    reason => refused(reason),
+                }
             })?;
         }
     }
     match response.checked_status(&cert.serial, cert.issuer, issuer.spki, &opts)? {
         OcspCertStatus::Good => Ok(()),
-        OcspCertStatus::Revoked { .. } => Err(PathError::Revoked),
-        OcspCertStatus::Unknown => Err(PathError::OcspResponse),
+        OcspCertStatus::Revoked { .. } => Err(CertificateReason::Revoked),
+        OcspCertStatus::Unknown => Err(Refused(OcspRefusal::StatusUnknown)),
     }
 }
 
@@ -329,17 +351,26 @@ pub(super) fn check_staple(
 /// The store decides whether coverage applies. Once requested, at
 /// least one list must be current, numbered and signed under the issuer
 /// key and policy. Any usable list can establish revocation.
+///
+/// `position` is where the peer sent `cert`. An issuer that may not sign CRLs is
+/// at fault itself, and `cert` for the rest.
 pub(super) fn check_revocation(
     cert: &CertFields<'_>,
+    position: Option<usize>,
     issuer: &IssuerView<'_>,
     rules: &Rules<'_>,
     work: &mut super::search::SignatureWork,
-) -> Result<(), PathError> {
-    let Coverage::Lists(candidates) = rules.crls.coverage(cert.issuer, issuer.usage)? else {
+) -> Result<(), Fault> {
+    let Coverage::Lists(candidates) = rules
+        .crls
+        .coverage(cert.issuer, issuer.usage)
+        .map_err(|reason| Fault::at(reason, issuer.position))?
+    else {
         return Ok(());
     };
     let policy = rules.policy;
     let (issuer_key, issuer_digest) = (issuer.key.key(), issuer.key.digest());
+    let undetermined = || Fault::at(CertificateReason::RevocationUndetermined, position);
     let mut usable = false;
     use straumr_diagnostics::{CrlRejection, Event, report};
     for (id, crl) in candidates {
@@ -359,12 +390,8 @@ pub(super) fn check_revocation(
             continue;
         }
         if let Some(n) = rules.time.instant() {
-            let this_update = crl
-                .this_update()
-                .map_err(|_| PathError::RevocationUndetermined)?;
-            let next_update = crl
-                .next_update()
-                .map_err(|_| PathError::RevocationUndetermined)?;
+            let this_update = crl.this_update().map_err(|_| undetermined())?;
+            let next_update = crl.next_update().map_err(|_| undetermined())?;
             if !this_update.current_through(next_update.as_ref(), n) {
                 report!(Event::TlsCrlSkipped(CrlRejection::OutsideValidity));
                 continue;
@@ -378,14 +405,10 @@ pub(super) fn check_revocation(
         // A list whose entries cannot be read is never constructed, so the
         // lookup has no failure to fold into RevocationUndetermined.
         if crl.contains_serial(&cert.serial) {
-            return Err(PathError::Revoked);
+            return Err(Fault::at(CertificateReason::Revoked, position));
         }
     }
-    if usable {
-        Ok(())
-    } else {
-        Err(PathError::RevocationUndetermined)
-    }
+    if usable { Ok(()) } else { Err(undetermined()) }
 }
 
 #[cfg(test)]
@@ -398,6 +421,7 @@ mod ocsp_tests {
         search::{ChainPurpose, Verifier},
         test_support::validity,
     };
+    use crate::tls::refusal::expect::*;
     use crate::x509::{
         AnyPublicKey, CertSigner, DistinguishedName, OcspResponseBuilder, extension,
     };
@@ -554,14 +578,21 @@ mod ocsp_tests {
 
         let staple = good_staple(&p.leaf, &p.bogus, &CertSigner::Rsa(&p.bogus_key));
         let r = check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now());
-        assert_eq!(r, Err(Error::OcspResponseInvalid));
+        assert_eq!(
+            why(r),
+            why_err(stapled(
+                Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::InvalidSignature)),
+                0,
+                0
+            ))
+        );
 
         // Same forged issuer, but a `revoked` row from the real CA is what
         // the attacker is hiding: the genuine staple is still honoured when
         // presented.
         let staple = revoked_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
         let r = check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now());
-        assert_eq!(r, Err(Error::CertificateRevoked));
+        assert_eq!(why(r), why_err(stapled(Reason::Revoked, 0, 0)));
     }
 
     /// `[leaf, root]` with a root-signed staple → `Good`; and `[leaf]` alone
@@ -580,7 +611,7 @@ mod ocsp_tests {
         // single-cert chain too.
         let staple = revoked_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
         let r = check_stapled_ocsp(&p.store, &[der(&p.leaf)], &staple, &policy, &now());
-        assert_eq!(r, Err(Error::CertificateRevoked));
+        assert_eq!(why(r), why_err(stapled(Reason::Revoked, 0, 0)));
     }
 
     /// `[leaf, intermediate, ...]`: the in-chain intermediate is the issuer
@@ -624,7 +655,14 @@ mod ocsp_tests {
 
         let staple = good_staple(&leaf, &p.root, &CertSigner::Rsa(&p.root_key));
         let r = check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now());
-        assert_eq!(r, Err(Error::OcspResponseInvalid));
+        assert_eq!(
+            why(r),
+            why_err(stapled(
+                Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::InvalidSignature)),
+                0,
+                0
+            ))
+        );
     }
 
     /// Regression: a delegated OCSP responder certificate never went through
@@ -678,12 +716,26 @@ mod ocsp_tests {
 
         let mut by_cert = p.store.clone();
         by_cert.distrust_cert_sha256(crate::hash::sha256(responder.to_der()));
-        assert_eq!(run(&by_cert, &delegated), Err(Error::OcspResponseInvalid));
+        assert_eq!(
+            why(run(&by_cert, &delegated)),
+            why_err(stapled(
+                Reason::OcspResponse(OcspRefusal::Responder(Reason::Distrusted.into())),
+                0,
+                0
+            ))
+        );
         run(&by_cert, &direct).unwrap();
 
         let mut by_key = p.store.clone();
         by_key.distrust_spki_sha256(crate::hash::sha256(responder.spki_der().unwrap()));
-        assert_eq!(run(&by_key, &delegated), Err(Error::OcspResponseInvalid));
+        assert_eq!(
+            why(run(&by_key, &delegated)),
+            why_err(stapled(
+                Reason::OcspResponse(OcspRefusal::Responder(Reason::Distrusted.into())),
+                0,
+                0
+            ))
+        );
         run(&by_key, &direct).unwrap();
     }
 
@@ -721,14 +773,15 @@ mod ocsp_tests {
             .sign(&root)
             .unwrap();
         let clean = CrlBuilder::new(&name, now(), None).sign(&root).unwrap();
+        let limit = Err(refused(Reason::Limit(PathLimit::Signatures)));
         for (staple, cost) in [(&direct, 1), (&delegated, 3)] {
             let fits = VERIFY_LIMITS.signatures - 1 - cost;
             for (count, expected) in [
                 (fits, Ok(())),
-                (fits + 1, Err(Error::PathLimit)),
-                (fits + cost.min(2), Err(Error::PathLimit)),
+                (fits + 1, limit.clone()),
+                (fits + cost.min(2), limit.clone()),
                 // Nothing left for any of it.
-                (fits + cost, Err(Error::PathLimit)),
+                (fits + cost, limit.clone()),
             ] {
                 let mut crls = CrlStore::new();
                 for _ in 0..count {
@@ -739,6 +792,39 @@ mod ocsp_tests {
                     check_with_crls(&p.store, &crls, &chain, staple.to_der(), &policy, &now());
                 assert_eq!(verdict, expected, "{cost} {count}");
             }
+        }
+    }
+
+    /// A response without a status takes one check from the allowance, as it is
+    /// judged where one with a signature is. Without that check left it is the
+    /// allowance that ends the search.
+    #[test]
+    fn a_response_without_a_status_is_charged_too() {
+        let p = pki();
+        let clean = crate::x509::CrlBuilder::new(
+            &DistinguishedName::common_name("Stapling Root"),
+            now(),
+            None,
+        )
+        .sign(&CertSigner::Rsa(&p.root_key))
+        .unwrap();
+        let try_later = [0x30, 3, 0x0a, 1, 3];
+        let unsuccessful = OcspCheckError::Unsuccessful(crate::x509::OcspResponseStatus::TryLater);
+        let refusal = stapled(Reason::OcspResponse(OcspRefusal::Check(unsuccessful)), 0, 0);
+        // One more is for the leaf.
+        let fits = crate::x509::limits::VERIFY_LIMITS.signatures - 2;
+        for (count, expected) in [
+            (fits, refusal),
+            (fits + 1, refused(Reason::Limit(PathLimit::Signatures))),
+        ] {
+            let mut crls = CrlStore::new();
+            for _ in 0..count {
+                crls.add_der(clean.to_der().to_vec()).unwrap();
+            }
+            let policy = SignaturePolicy::modern();
+            let chain = [der(&p.leaf)];
+            let said = check_with_crls(&p.store, &crls, &chain, &try_later, &policy, &now());
+            assert_eq!(said, Err(expected), "{count}");
         }
     }
 
@@ -827,10 +913,20 @@ mod ocsp_tests {
             run(&CrlStore::new(), ocsp).unwrap();
             run(&clean, ocsp).unwrap();
             for crls in [&stale, &forged] {
-                assert_eq!(run(crls, ocsp), Err(Error::BadCertificate));
+                assert_eq!(
+                    why(run(crls, ocsp)),
+                    Fault::at(Reason::RevocationUndetermined, 0)
+                );
             }
         }
-        assert_eq!(run(&revokes_21, &checked), Err(Error::OcspResponseInvalid));
+        assert_eq!(
+            why(run(&revokes_21, &checked)),
+            why_err(stapled(
+                Reason::OcspResponse(OcspRefusal::Responder(Reason::Revoked.into())),
+                0,
+                0
+            ))
+        );
         run(&revokes_21, &exempt).unwrap();
         run(&revokes_21, &direct).unwrap();
     }
@@ -840,9 +936,9 @@ mod ocsp_tests {
 mod tests {
     use super::*;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
-    use crate::tls::Error;
     use crate::tls::pki::search::{ChainPurpose, Verifier};
     use crate::tls::pki::test_support::*;
+    use crate::tls::refusal::expect::*;
     use crate::x509::oid;
     use crate::x509::{Certificate, DistinguishedName, Time};
     /// A CRL signed by the CA that revokes the leaf serial → chain
@@ -904,17 +1000,17 @@ mod tests {
         .verify(&[leaf_ok.to_der().to_vec()])
         .unwrap();
         // The revoked leaf is rejected.
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &crls,
                 CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&[leaf_revoked.to_der().to_vec()]),
-            Err(Error::CertificateRevoked)
-        ));
+            .verify(&[leaf_revoked.to_der().to_vec()])),
+            Fault::at(Reason::Revoked, 0)
+        );
         // With an empty CRL store the revoked leaf would have passed (sanity
         // check that we're testing the CRL path, not a different bug).
         Verifier::new(
@@ -974,29 +1070,35 @@ mod tests {
 
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         assert_eq!(
-            Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&now),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&[leaf.to_der().to_vec()])
-            .err(),
-            Some(Error::BadCertificate)
+            why_err(
+                Verifier::new(
+                    &store,
+                    &crls,
+                    CheckTime::At(&now),
+                    &policy(),
+                    ChainPurpose::Server
+                )
+                .verify(&[leaf.to_der().to_vec()])
+                .err()
+                .unwrap()
+            ),
+            Fault::at(Reason::RevocationUndetermined, 0)
         );
         // Inside its window the same CRL revokes.
         assert_eq!(
-            Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&Time::utc(2024, 7, 1, 0, 0, 0)),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&[leaf.to_der().to_vec()])
-            .err(),
-            Some(Error::CertificateRevoked)
+            why_err(
+                Verifier::new(
+                    &store,
+                    &crls,
+                    CheckTime::At(&Time::utc(2024, 7, 1, 0, 0, 0)),
+                    &policy(),
+                    ChainPurpose::Server
+                )
+                .verify(&[leaf.to_der().to_vec()])
+                .err()
+                .unwrap()
+            ),
+            Fault::at(Reason::Revoked, 0)
         );
     }
 
@@ -1041,16 +1143,19 @@ mod tests {
         crls.add_der(crl.to_der().to_vec()).unwrap();
 
         assert_eq!(
-            Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&[leaf.to_der().to_vec()])
-            .err(),
-            Some(Error::BadCertificate)
+            why_err(
+                Verifier::new(
+                    &store,
+                    &crls,
+                    CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                    &policy(),
+                    ChainPurpose::Server
+                )
+                .verify(&[leaf.to_der().to_vec()])
+                .err()
+                .unwrap()
+            ),
+            Fault::at(Reason::RevocationUndetermined, 0)
         );
     }
 
@@ -1141,16 +1246,22 @@ mod tests {
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
         assert_eq!(
-            Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&now),
-                &policy(),
-                ChainPurpose::Server
+            why_err(
+                Verifier::new(
+                    &store,
+                    &crls,
+                    CheckTime::At(&now),
+                    &policy(),
+                    ChainPurpose::Server
+                )
+                .verify(&chain)
+                .err()
+                .unwrap()
+            ),
+            Fault::at(
+                Reason::MissingKeyUsage(crate::x509::KeyUsageBit::CrlSign),
+                1
             )
-            .verify(&chain)
-            .err(),
-            Some(Error::BadCertificate)
         );
         // Without the CRL nothing asked for revocation checking.
         Verifier::new(
@@ -1242,17 +1353,17 @@ mod tests {
 
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &crls,
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::CertificateRevoked)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::Revoked, 0)
+        );
     }
 
     /// A revoking CRL after several bad signatures must still be checked.
@@ -1325,32 +1436,32 @@ mod tests {
             crls.add_der(junk(u8::try_from(i).unwrap())).unwrap();
         }
         crls.add_der(real.clone()).unwrap();
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &crls,
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::CertificateRevoked)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::Revoked, 0)
+        );
 
         // Sanity: the genuine CRL alone revokes (the filler above is inert).
         let mut only_real = CrlStore::new();
         only_real.add_der(real).unwrap();
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &only_real,
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::CertificateRevoked)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::Revoked, 0)
+        );
 
         // A pure flood holds no authentic CRL for the issuer, so the status
         // is undetermined; past the budget the work bound decides first.
@@ -1358,31 +1469,31 @@ mod tests {
         for i in 0..32 {
             flood.add_der(junk(u8::try_from(i).unwrap())).unwrap();
         }
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &flood,
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::BadCertificate)
-        ));
+            .verify(&chain)),
+            Fault::at(Reason::RevocationUndetermined, 0)
+        );
         for i in 32..64 {
             flood.add_der(junk(i)).unwrap();
         }
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &flood,
                 CheckTime::At(&now),
                 &policy(),
                 ChainPurpose::Server
             )
-            .verify(&chain),
-            Err(Error::PathLimit)
-        ));
+            .verify(&chain)),
+            Fault::from(Reason::Limit(PathLimit::Signatures))
+        );
     }
 
     /// H-4 - RFC 5280 §5.1.1.2: weak CRL signature algorithms must be
@@ -1453,31 +1564,34 @@ mod tests {
         // Under modern policy the CRL cannot be used, and it is the only one
         // for the issuer: the status is undetermined and the chain refused.
         assert_eq!(
-            Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&[leaf.to_der().to_vec()])
-            .err(),
-            Some(Error::BadCertificate)
+            why_err(
+                Verifier::new(
+                    &store,
+                    &crls,
+                    CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                    &policy(),
+                    ChainPurpose::Server
+                )
+                .verify(&[leaf.to_der().to_vec()])
+                .err()
+                .unwrap()
+            ),
+            Fault::at(Reason::RevocationUndetermined, 0)
         );
 
         // Sanity: under an explicit SHA-1 opt-in, the same CRL revokes the leaf.
         let with_sha1 =
             SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
-        assert!(matches!(
-            Verifier::new(
+        assert_eq!(
+            why(Verifier::new(
                 &store,
                 &crls,
                 CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
                 &with_sha1,
                 ChainPurpose::Server
             )
-            .verify(&[leaf.to_der().to_vec()]),
-            Err(Error::CertificateRevoked)
-        ));
+            .verify(&[leaf.to_der().to_vec()])),
+            Fault::at(Reason::Revoked, 0)
+        );
     }
 }

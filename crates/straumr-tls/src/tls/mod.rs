@@ -23,6 +23,7 @@ mod pair;
 pub(crate) mod peek;
 pub(crate) mod pki;
 pub(crate) mod psk;
+pub(crate) mod refusal;
 mod secret;
 mod signer;
 mod version;
@@ -46,9 +47,11 @@ pub use keylog::KeyLog;
 pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
 pub use pki::{
-    CertChain, CertificatePolicy, CrlStore, RootCertStore, StoreError, is_public_suffix,
+    CertChain, CertificatePolicy, CertificateReason, CrlStore, NameForm, OcspRefusal, PathLimit,
+    RootCertStore, StoreError, is_public_suffix,
 };
 pub use psk::{ExternalPsk, PskKeyExchangeMode};
+pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use secret::Secret32;
 pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress};

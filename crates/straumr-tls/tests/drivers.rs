@@ -137,7 +137,7 @@ fn drivers_reject_bad_name_and_dates() {
         .unwrap();
         server.feed(&client.pop().unwrap()).unwrap();
         let e = client.feed(&server.pop().unwrap()).unwrap_err();
-        assert!(e.is_certificate_error(), "{e:?}");
+        assert!(e.certificate().is_some(), "{e:?}");
     }
 }
 #[test]
@@ -170,21 +170,24 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
         assert!(
             err.get_ref()
                 .and_then(|e| e.downcast_ref::<Error>())
-                .is_some_and(Error::is_certificate_error),
+                .is_some_and(|e| e.certificate().is_some()),
             "{err:?}"
         );
         peer.join().unwrap();
     }
 }
 
-/// Each reason for a refusal has its own error, and the alert RFC 8446 section
-/// 6.2 names for it.
+/// Each reason for a refusal has its own name, and the alert RFC 8446 section
+/// 6.2 has for it.
 #[test]
 fn drivers_tell_certificate_failures_apart() {
     use straumr_tls::{
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::OsRng,
-        tls::{AlertDescription, CertificatePolicy, Error, ReferenceName, SigningKey},
+        tls::{
+            AlertDescription, CertificatePolicy, CertificateReason, Error, ReferenceName,
+            SigningKey,
+        },
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };
     let validity = Validity::new(
@@ -220,13 +223,13 @@ fn drivers_tell_certificate_failures_apart() {
     let empty = RootCertStore::new;
     let unknown = AlertDescription::UnknownCa;
     for version in [TLSv1_2, TLSv1_3] {
-        for (cert, roots, name, year, error, alert) in [
+        for (cert, roots, name, year, reason, alert) in [
             (
                 &issued,
                 ca_roots.clone(),
                 "other.example",
                 2030,
-                Error::CertificateNameMismatch,
+                CertificateReason::NameMismatch,
                 AlertDescription::BadCertificate,
             ),
             (
@@ -234,7 +237,7 @@ fn drivers_tell_certificate_failures_apart() {
                 ca_roots.clone(),
                 "localhost",
                 2046,
-                Error::CertificateExpired,
+                CertificateReason::Expired,
                 AlertDescription::CertificateExpired,
             ),
             (
@@ -242,7 +245,7 @@ fn drivers_tell_certificate_failures_apart() {
                 empty(),
                 "localhost",
                 2030,
-                Error::UnknownIssuer,
+                CertificateReason::UnknownIssuer,
                 unknown,
             ),
             (
@@ -250,7 +253,7 @@ fn drivers_tell_certificate_failures_apart() {
                 empty(),
                 "localhost",
                 2030,
-                Error::SelfSignedCertificate,
+                CertificateReason::SelfSigned,
                 unknown,
             ),
             (
@@ -258,7 +261,7 @@ fn drivers_tell_certificate_failures_apart() {
                 namesake.clone(),
                 "localhost",
                 2030,
-                Error::SelfSignedCertificate,
+                CertificateReason::SelfSigned,
                 unknown,
             ),
         ] {
@@ -268,14 +271,13 @@ fn drivers_tell_certificate_failures_apart() {
                 .build()
                 .unwrap();
             let time = Time::utc(year, 1, 1, 0, 0, 0);
-            assert_eq!(
-                CertificatePolicy::new(roots.clone()).verify_server_chain(
+            let alone = CertificatePolicy::new(roots.clone())
+                .verify_server_chain(
                     &[cert.to_der().to_vec()],
                     &ReferenceName::parse(name).unwrap(),
                     &time,
-                ),
-                Err(error.clone())
-            );
+                )
+                .unwrap_err();
             let client = Config::builder()
                 .os_rng()
                 .versions(version, version)
@@ -288,33 +290,38 @@ fn drivers_tell_certificate_failures_apart() {
             let mut client = Connection::client(&client).unwrap();
             server.feed(&client.pop().unwrap()).unwrap();
             let got = client.feed(&server.pop().unwrap()).unwrap_err();
-            assert_eq!(got, error);
-            assert!(got.is_certificate_error());
+            assert_eq!(got, alone);
+            let refusal = got.certificate().unwrap();
+            assert_eq!(refusal.reason(), &reason);
+            assert_eq!(refusal.position(), Some(0));
+            assert_eq!(refusal.alert(), alert);
             assert_eq!(
                 server.feed(&client.pop().unwrap()).unwrap_err(),
                 Error::AlertReceived(alert),
-                "{error:?}"
+                "{reason:?}"
             );
         }
     }
 }
 
-/// A platform verifier answers with an alert only. The wrong name and the
+/// A platform verifier may answer with an alert only. The wrong name and the
 /// self-signed certificate are still told apart.
 #[test]
 fn drivers_tell_platform_failures_apart() {
     use std::sync::Arc;
-    use straumr_tls::tls::{AlertDescription, CertificateVerifier, Error, PeerCertificates};
+    use straumr_tls::tls::{
+        AlertDescription, CertificateReason, CertificateVerifier, PeerCertificates, VerifierError,
+    };
     struct Unknown;
     impl CertificateVerifier for Unknown {
-        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-            Err(AlertDescription::UnknownCa)
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+            Err(AlertDescription::UnknownCa.into())
         }
     }
     for version in [TLSv1_2, TLSv1_3] {
-        for (name, error) in [
-            ("other.example", Error::CertificateNameMismatch),
-            ("localhost", Error::SelfSignedCertificate),
+        for (name, reason) in [
+            ("other.example", CertificateReason::NameMismatch),
+            ("localhost", CertificateReason::SelfSigned),
         ] {
             let (_, cfg, _) = local();
             let client = Config::builder()
@@ -327,7 +334,9 @@ fn drivers_tell_platform_failures_apart() {
             let mut server = Connection::server(&cfg).unwrap();
             let mut client = Connection::client(&client).unwrap();
             server.feed(&client.pop().unwrap()).unwrap();
-            assert_eq!(client.feed(&server.pop().unwrap()).unwrap_err(), error);
+            let error = client.feed(&server.pop().unwrap()).unwrap_err();
+            let refusal = error.certificate().unwrap();
+            assert_eq!((refusal.reason(), refusal.position()), (&reason, Some(0)));
         }
     }
 }
@@ -359,7 +368,7 @@ fn drivers_refuse_plain_text() {
             ] {
                 conn.pop().unwrap();
                 assert_eq!(conn.feed(text.as_bytes()), Err(Error::NotTls));
-                assert!(!Error::NotTls.is_certificate_error());
+                assert_eq!(Error::NotTls.certificate(), None);
                 let alert = [2, AlertDescription::UnexpectedMessage.as_u8()];
                 assert!(conn.pop().unwrap().ends_with(&alert));
                 assert_eq!(conn.feed(b"more"), Err(Error::InappropriateState));
@@ -740,14 +749,17 @@ fn tokio_starttls_and_truncation() {
 #[test]
 fn tokio_blocking_verifier_leaves_the_executor_alone() {
     use std::sync::{Arc, Mutex, mpsc};
-    use straumr_tls::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
+    use straumr_tls::tls::{CertificateVerifier, PeerCertificates, VerifierError};
     use tokio::io::duplex;
     struct Waits(Mutex<mpsc::Receiver<()>>);
     impl CertificateVerifier for Waits {
-        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-            let rx = self.0.lock().map_err(|_| AlertDescription::InternalError)?;
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+            let rx = self
+                .0
+                .lock()
+                .map_err(|_| VerifierError::unavailable("poisoned"))?;
             rx.recv_timeout(Duration::from_secs(10))
-                .map_err(|_| AlertDescription::InternalError)
+                .map_err(VerifierError::unavailable)
         }
         fn blocks(&self) -> bool {
             true

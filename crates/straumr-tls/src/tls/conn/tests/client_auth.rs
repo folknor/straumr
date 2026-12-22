@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::refusal::expect::*;
 
 /// mTLS with RSA client certificates: the client signs its
 /// `CertificateVerify` with `rsa_pss_rsae_sha256` when its leaf carries
@@ -137,7 +138,7 @@ fn mtls_required_round_trip() {
 
 /// mTLS rejection: server requires a client cert from a SPECIFIC root,
 /// client presents a self-signed one → server rejects with
-/// `SelfSignedCertificate`.
+/// `CertificateReason::SelfSigned`.
 #[test]
 fn mtls_rejects_untrusted_client() {
     use crate::tls::RootCertStore;
@@ -218,9 +219,9 @@ fn mtls_rejects_untrusted_client() {
             break;
         }
     }
-    assert!(
-        matches!(server_err, Some(crate::tls::Error::SelfSignedCertificate)),
-        "expected SelfSignedCertificate from server, got {server_err:?}"
+    assert_eq!(
+        why_err(server_err.unwrap()),
+        Fault::at(Reason::SelfSigned, 0)
     );
 }
 

@@ -317,6 +317,16 @@ pub enum CertificateRejection {
     SignatureLimit,
     ClosureLimit,
     ComparisonLimit,
+    /// Issued for another name than the one asked for.
+    NameMismatch,
+    /// A raw public key that is not one of those expected.
+    KeyNotPinned,
+    /// No certificate was sent.
+    Missing,
+    /// A stapled CRL that cannot be read.
+    StapledCrl,
+    /// A verifier outside the built-in one refused, and gave no closer reason.
+    Verifier,
 }
 
 /// Why a candidate revocation list was skipped.

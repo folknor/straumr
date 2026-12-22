@@ -530,8 +530,10 @@ mod tests {
             .downcast_ref::<io::Error>()
             .unwrap();
         assert_eq!(
-            source.get_ref().unwrap().downcast_ref::<TlsError>(),
-            Some(&TlsError::CertificateNameMismatch)
+            TlsError::of(source)
+                .and_then(TlsError::certificate)
+                .map(straumr_tls::tls::CertificateError::reason),
+            Some(&straumr_tls::tls::CertificateReason::NameMismatch)
         );
         peer.join().unwrap();
     }
