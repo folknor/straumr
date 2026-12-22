@@ -56,4 +56,4 @@ sandybridge = ["--cfg", "straumr_bench", "-Ctarget-cpu=sandybridge"]
 x86-64 = ["--cfg", "straumr_bench", "-Ctarget-cpu=x86-64"]
 
 [bench_params.build]
-build = { from = "data.build", default = "native", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
+build = { from = "data.build", default = "native", help = "compile for this CPU (native), Sandy Bridge (sandybridge) or the generic x86-64 baseline (x86-64)" }

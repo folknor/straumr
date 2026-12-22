@@ -1,41 +1,36 @@
--- chain-verify: a fixed count of CertificatePolicy::verify_server_chain calls over one
--- committed chain fixture (straumr-bench chain-verify), at the instant its
--- manifest pins. Every call must verify; anything else fails the run.
+-- chain-verify runs CertificatePolicy::verify_server_chain on a committed
+-- chain at the hostname and time in its manifest. Setup loads the roots and
+-- CRLs into one policy. Every call must verify, including the setup check.
 --
--- --fixture picks the chain, --kind its key type where there is a choice:
---   linear-4, linear-8   a root, 4 or 8 intermediates in a line, a leaf;
+-- --fixture picks the chain and --kind the key type where there is a choice.
+--   linear-4, linear-8   a root, 4 or 8 intermediates in a line and a leaf,
 --                        ecdsa (P-256) or rsa (2048-bit)
---   alternate            two trusted roots and two cross-signed
---                        intermediates sharing one subject and one key.
---                        The search tries root A first, checks the leaf
---                        under the shared key, fails on A's name
---                        constraints, backtracks to root B and meets the
---                        same leaf edge again: one signature memo hit per
---                        call. ecdsa only
+--   alternate            two trusted roots and two intermediates with the
+--                        same subject and key. The first intermediate's
+--                        name constraints rule out the leaf. The second
+--                        path reuses the leaf signature verdict. ecdsa only
 --   crl-covered          a root and two intermediates, each with a CRL
---                        covering what it issued: every edge runs the
---                        revocation check and its issuer key digest.
---                        ecdsa only
--- Each call re-encodes the issuer key's SPKI at every memo lookup and CRL
--- check, which is what the wall pays for.
+--                        covering what it issued. Every edge requires a
+--                        CRL signature check and serial lookup. ecdsa only
 --
--- --count overrides the calls, which otherwise come from DEFAULT_COUNT,
--- sized for about a minute on a modern x86 host. The rank is the child's
--- wall; record.child.window_ms is the window alone. Pair runs of one
--- fixture and kind only.
+-- Each call parses the peer chain and starts fresh signature caches.
+-- Certificate and CRL signature lookups reuse the canonical SPKI digest
+-- computed for each anchor at load time and each candidate during the call.
 --
--- record.child carries count, fixture, outcome, roots, chain_certs, crls
--- and the manifest's expected_cert_signatures_per_verify,
+-- --count overrides DEFAULT_COUNT for the fixture and kind. Compare runs
+-- with the same fixture, kind and count. The child's wall time determines
+-- the rank. record.child.window_ms covers the loop alone.
+--
+-- record.child carries count, fixture, outcome, roots, chain_certs and crls.
+-- The manifest supplies expected_cert_signatures_per_verify,
 -- expected_crl_signatures_per_verify and expected_memo_hits_per_verify.
+-- The instrument reports these expectations without counting events.
 --
 --   brokkr bench chain-verify --fixture alternate
 --   brokkr bench chain-verify --fixture linear-8 --kind ecdsa,rsa
 
 local result = require("result")
 
--- About a minute each at the calibration runs' per-call costs: linear-4
--- 216 us ecdsa and 79 us rsa, linear-8 390 us and 143 us, alternate 130 us,
--- crl-covered 258 us.
 local DEFAULT_COUNT = {
     ["linear-4"] = { ecdsa = 280000, rsa = 760000 },
     ["linear-8"] = { ecdsa = 155000, rsa = 420000 },

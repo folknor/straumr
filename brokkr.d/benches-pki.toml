@@ -4,19 +4,15 @@
 # The alternate chain revisits a signature check with a cached issuer key
 # digest. Public key extraction copies the RSA modulus context.
 #
-# The straumr-bench pki instruments (devtools/bench/src/pki.rs). The inputs
-# are the committed fixtures `straumr-bench fixtures` wrote into
-# devtools/bench/fixtures (its doc comment lists every file and how the
-# RSA keys beyond 2048 bits were made). Each file is its own file entry,
-# bound by a default_only param under the fixture the run picks, so every
-# file a run reads is reserved, digested and paired. The PKI fixtures pin
-# their verification instant in manifest.json, which the instruments read;
-# the clock never decides an outcome.
+# The instruments in devtools/bench/src/pki.rs use committed inputs from
+# devtools/bench/fixtures. See devtools/bench/src/fixtures.rs for the
+# generator and the separately supplied RSA keys. Each input is a file
+# parameter so brokkr can digest it and pair runs on identical inputs.
+# Both verification benches take the hostname and time from manifest.json.
 #
-# Every instrument checks its outcome before the window and on every call
-# inside it, so a wrong verdict fails the run instead of timing as a fast
-# one. Each script holds a per-fixture default count, sized for a window of
-# about a minute on a modern x86 host; --count overrides it.
+# The CRL loads and chain verifications must give the expected result in
+# setup and on every iteration. RSA checks the modulus size in setup.
+# --count overrides the script's fixed default for the chosen inputs.
 
 # CRL fixtures, by entry count: the root, the intermediate that issues the
 # CRL, the CRL, the manifest, and the two leaves the case picks from.
@@ -142,7 +138,7 @@ file = "devtools/bench/fixtures/rsa/rsa4096.pem"
 
 [bench.crl-ingest]
 script_file = "../benches/pki/crl-ingest.lua"
-description = "A fixed count of fresh CrlStore::add_der loads of a committed 1k, 10k or 100k-entry CRL"
+description = "Copy the CRL, build its serial index with CrlStore::add_der and drop the fresh store on each load"
 version = 1
 date = 2026-12-21
 changelog = [
@@ -154,11 +150,11 @@ uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.size = { from = "data.fixtures.pki.crl", default = "10k", help = "the CRL fixture, by entry count" }
 params.crl = { from = "data.fixtures.pki.crl.{size}.crl", default_only = true, help = "the CRL (bound from size)" }
-params.count = { integer = "u64", min = 1, help = "loads in the window; unset, the script's per-size default" }
+params.count = { integer = "u64", min = 1, help = "loads in the window (defaults by CRL size)" }
 
 [bench.crl-verify]
 script_file = "../benches/pki/crl-verify.lua"
-description = "A fixed count of verify_server_chain calls against a store holding a 1k, 10k or 100k-entry CRL, leaf absent or revoked"
+description = "Run verify_server_chain with a preloaded CRL, including signature checks and a binary search for the leaf serial"
 version = 1
 date = 2026-12-21
 changelog = [
@@ -169,16 +165,16 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.size = { from = "data.fixtures.pki.crl", default = "10k", help = "the CRL fixture, by entry count" }
-params.case = { from = "data.fixtures.pki.crl.{size}.leaf", default = "absent", help = "absent: a leaf the CRL does not list, must verify; revoked: the CRL's last entry, must fail CertificateRevoked" }
+params.case = { from = "data.fixtures.pki.crl.{size}.leaf", default = "absent", help = "absent must verify an unlisted leaf. revoked must return CertificateRevoked for a listed leaf" }
 params.root = { from = "data.fixtures.pki.crl.{size}.root", default_only = true, help = "the trust anchor (bound from size)" }
 params.intermediate = { from = "data.fixtures.pki.crl.{size}.intermediate", default_only = true, help = "the CRL issuer, sent after the leaf (bound from size)" }
 params.crl = { from = "data.fixtures.pki.crl.{size}.crl", default_only = true, help = "the CRL (bound from size)" }
 params.manifest = { from = "data.fixtures.pki.crl.{size}.manifest", default_only = true, help = "the fixture manifest with the verification instant (bound from size)" }
-params.count = { integer = "u64", min = 1, help = "verifications in the window; unset, the script's per-size default" }
+params.count = { integer = "u64", min = 1, help = "verifications in the window (defaults by CRL size)" }
 
 [bench.chain-verify]
 script_file = "../benches/pki/chain-verify.lua"
-description = "A fixed count of verify_server_chain calls over a committed linear, alternate-path or CRL-covered chain"
+description = "Run verify_server_chain on a linear, alternate-path or CRL-covered chain with a fresh signature cache per call"
 version = 1
 date = 2026-12-21
 changelog = [
@@ -188,17 +184,17 @@ target = "straumr-bench"
 profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
-params.fixture = { from = "data.fixtures.pki.chain", default = "linear-4", help = "linear-4, linear-8: a straight chain; alternate: cross-signed intermediates that revisit an edge; crl-covered: a CRL on every edge" }
-params.kind = { from = "data.fixtures.pki.chain.{fixture}", default = "ecdsa", help = "the key type: ecdsa (P-256) or rsa (2048-bit); alternate and crl-covered have ecdsa only" }
+params.fixture = { from = "data.fixtures.pki.chain", default = "linear-4", help = "straight path (linear-4 or linear-8), reuse of the leaf signature verdict (alternate) or a CRL on every edge (crl-covered)" }
+params.kind = { from = "data.fixtures.pki.chain.{fixture}", default = "ecdsa", help = "ecdsa (P-256) for all fixtures or rsa (2048-bit) for linear chains only" }
 params.roots = { from = "data.fixtures.pki.chain.{fixture}.{kind}.roots", default_only = true, help = "the trust anchors (bound from fixture and kind)" }
 params.chain = { from = "data.fixtures.pki.chain.{fixture}.{kind}.chain", default_only = true, help = "the peer chain, leaf first (bound from fixture and kind)" }
 params.crls = { from = "data.fixtures.pki.chain.{fixture}.{kind}.crls", default_only = true, help = "the CRLs, possibly none (bound from fixture and kind)" }
 params.manifest = { from = "data.fixtures.pki.chain.{fixture}.{kind}.manifest", default_only = true, help = "the fixture manifest with the verification instant (bound from fixture and kind)" }
-params.count = { integer = "u64", min = 1, help = "verifications in the window; unset, the script's per-fixture default" }
+params.count = { integer = "u64", min = 1, help = "verifications in the window (defaults by fixture and key type)" }
 
 [bench.rsa-public-key]
 script_file = "../benches/pki/rsa-public-key.lua"
-description = "A fixed count of BoxedRsaPrivateKey::public_key calls on a committed 2048, 3072 or 4096-bit key"
+description = "Clone the stored public key and Montgomery context with BoxedRsaPrivateKey::public_key and drop each clone"
 version = 1
 date = 2026-12-21
 changelog = [
@@ -210,4 +206,4 @@ uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.bits = { from = "data.fixtures.rsa", default = "2048", help = "the key's modulus bits" }
 params.key = { from = "data.fixtures.rsa.{bits}", default_only = true, help = "the PKCS#1 PEM key (bound from bits)" }
-params.count = { integer = "u64", min = 1, help = "public_key calls in the window; unset, the script's per-size default" }
+params.count = { integer = "u64", min = 1, help = "public_key calls in the window (defaults by modulus size)" }

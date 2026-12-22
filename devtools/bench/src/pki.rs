@@ -21,9 +21,9 @@
 //!   `BoxedRsaPrivateKey::public_key` on a key loaded before the window,
 //!   each result passed through `black_box` and dropped inside the loop.
 //!
-//! Every outcome is checked once before the window and on every call
-//! inside it, so a wrong verdict fails the run rather than timing as a fast
-//! one.
+//! CRL loads and chain verifications must give the expected result once
+//! before the window and on every call inside it. The RSA instrument
+//! checks the private key's modulus size before opening the window.
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::collections::BTreeMap;

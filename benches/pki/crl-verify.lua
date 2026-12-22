@@ -1,21 +1,17 @@
--- crl-verify: a fixed count of CertificatePolicy::verify_server_chain calls against one
--- store holding a committed CRL (straumr-bench crl-verify). The chain is
--- the fixture's leaf and its intermediate, the root is the one trust
--- anchor, and the CRL, issued by the intermediate, covers the leaf edge.
--- The verification instant is the fixture manifest's, never the clock.
+-- crl-verify runs CertificatePolicy::verify_server_chain on a leaf and
+-- its intermediate at the hostname and time in the fixture manifest.
+-- Setup loads the root and the intermediate's CRL into one policy. Each
+-- call checks the chain and the CRL signature and uses binary search
+-- to look up the leaf serial in the index built during setup.
 --
--- --case absent verifies a leaf the CRL does not list: every lookup scans
--- every entry. --case revoked verifies a leaf whose serial is the CRL's
--- last entry and must fail with Error::CertificateRevoked; any other
--- outcome, in either case, fails the run, so a broken lookup never times
--- as a fast one. The two cases are separate arms, never pooled.
+-- With --case absent the CRL omits the leaf and verification must succeed.
+-- With --case revoked the CRL lists the leaf and verification must return
+-- Error::CertificateRevoked. Setup checks membership and tries one
+-- verification. Any unexpected verdict fails the run.
 --
--- --size picks 1k, 10k or 100k entries; --count overrides the calls,
--- which otherwise come from DEFAULT_COUNT, sized for about a minute on a
--- modern x86 host while each lookup re-decodes the entries. The rank is
--- the child's wall; record.child.window_ms is the window alone. A store
--- that indexes the serials at load shrinks the window by about the entry
--- decoding, leaving the signature checks.
+-- --size picks the CRL by entry count. --count overrides DEFAULT_COUNT
+-- for that size. Compare runs with the same size, case and count. The child's
+-- wall time determines the rank. record.child.window_ms covers the loop alone.
 --
 -- record.child carries count, case, outcome, crl_entries, crl_bytes,
 -- leaf_listed and verification_time.
@@ -24,7 +20,6 @@
 
 local result = require("result")
 
--- About a minute each at the calibration runs' 0.26, 0.85 and 7.8 ms a call.
 local DEFAULT_COUNT = { ["1k"] = 230000, ["10k"] = 70000, ["100k"] = 7700 }
 local OUTCOME = { absent = "verified", revoked = "certificate_revoked" }
 
