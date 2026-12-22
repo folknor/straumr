@@ -6,6 +6,12 @@
 //! and the session knows every request. The next operation starts with
 //! [`Client::settle`], which closes, removes and waits until the server has
 //! answered everything, so no old request can overlap a new one.
+//!
+//! The same goes for what is known. What became of a change stays in `changes`
+//! until the call that asked for it returns, and what ended the session stays
+//! in `end` until some call has told it. The drivers wrap every public call in
+//! [`Client::begin`] and [`Client::deliver`], which is where a call hands over
+//! what it knows. One that is dropped never gets there.
 
 use crate::types::DEFAULT_CHUNK;
 
@@ -21,16 +27,21 @@ use std::time::{Duration, Instant};
 
 use straumr_time::Deadline;
 
-use crate::error::{Capability, Change, Error, Failure, Limit, Op, Result, Timeout, sanitize_line};
+use crate::change::{
+    Changes, CreationCell, DroppedChanges, Fate, Mutation, State, Step as AtomicStep,
+};
+use crate::error::{
+    Capability, Change, Error, Failure, Fault, Limit, LocalOp, Op, Res, Result, Timeout, Violation,
+};
 use crate::model::{Attrs, Handle, Limits, Mode, OpenOptions, StatVfs};
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
-use crate::session::{CLOSE_RESERVE, Call, MAX_OUTSTANDING, Session, Ticket, calls};
+use crate::session::{Answer, CLOSE_RESERVE, Call, MAX_OUTSTANDING, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, SessionOptions, UploadCheckpoint, UploadOptions,
 };
-use crate::{PathPair, RemoteName, RemotePath, SymlinkTarget};
+use crate::{ForeignText, PathPair, RemoteName, RemotePath, SymlinkTarget};
 
 /// Room for everything in a write request besides its data.
 const OVERHEAD: u64 = 1024;
@@ -49,10 +60,17 @@ pub(crate) struct Client<T> {
     dropped_files: Arc<Mutex<Vec<Handle>>>,
     /// Handles opened by an operation for its own use.
     transient: Vec<Handle>,
-    /// The handle of a file being closed, until the close is queued.
-    closing: Option<Handle>,
+    /// The changes asked for, those of dropped calls included.
+    changes: Changes,
     atomic: Option<Atomic>,
     interrupted: Option<InterruptedUpload>,
+    /// What ended the session. The first failure stays, whatever comes after.
+    end: Option<Error>,
+    /// Whether a call has returned `end` to the caller.
+    told: bool,
+    /// The session has ended, and until then the process may say why. Nothing
+    /// waits elsewhere meanwhile without asking for this too.
+    words_until: Option<Deadline>,
     /// On the driver's clock, as every time here.
     deadline: Deadline,
     /// What is left of the idle timeout since the last progress. Only
@@ -64,9 +82,14 @@ pub(crate) struct Client<T> {
 
 /// A wait of the driver. However it ends, dropped futures included, no timer
 /// outlives it, and with `since` the time spent counts as idle.
+///
+/// If the session has ended and its process is still being waited for, dropping
+/// the future ends that: what is known by then is kept, and the process stopped.
 struct Wait<'a, T: Transport> {
     client: &'a mut Client<T>,
     since: Option<Instant>,
+    /// Whether the wait came to its own end.
+    over: bool,
 }
 
 impl<T: Transport> Drop for Wait<'_, T> {
@@ -75,6 +98,9 @@ impl<T: Transport> Drop for Wait<'_, T> {
         if let Some(since) = self.since {
             let spent = self.client.transport.now().saturating_duration_since(since);
             self.client.account(spent);
+        }
+        if !self.over {
+            self.client.cut_words_short();
         }
     }
 }
@@ -101,23 +127,37 @@ impl<T: Transport> Client<T> {
             limits: Limits::default(),
             dropped_files: Arc::default(),
             transient: Vec::new(),
-            closing: None,
+            changes: Changes::default(),
             atomic: None,
             interrupted: None,
+            end: None,
+            told: false,
+            words_until: None,
             deadline,
             idle_left: options.connect_timeout.get(),
             counted: (0, 0),
             options,
         };
-        let result = client.handshake().await;
+        let mut result = client.handshake().await;
+        client.notice_end();
+        // The last answer can have come together with the end.
+        if !client.is_usable() && result.is_ok() {
+            result = Err(client.ended().await);
+        }
         let log = startup.and_then(crate::ssh::Startup::finish);
-        match result {
+        match result.map_err(|fault| fault.error) {
             Ok(()) => {
                 client.deadline = Deadline::NEVER;
                 client.idle_left = client.options.idle_timeout.get();
                 Ok(client)
             }
-            Err(Error::TimedOut(_)) => Err(Error::TimedOut(Timeout::Connect)),
+            Err(Error::TimedOut { mut failure, .. }) => {
+                crate::ssh::Startup::join(&mut failure, log);
+                Err(Error::TimedOut {
+                    limit: Timeout::Connect,
+                    failure,
+                })
+            }
             // After the server has spoken SFTP, its messages can no longer be
             // those of ssh about the login.
             Err(Error::Closed(failure)) if client.session.is_ready() => {
@@ -132,7 +172,7 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    async fn handshake(&mut self) -> Result<()> {
+    async fn handshake(&mut self) -> Res<()> {
         while !self.session.is_ready() {
             self.step().await?;
         }
@@ -157,7 +197,7 @@ impl<T: Transport> Client<T> {
         self.deadline = Deadline::after(self.transport.now(), timeout);
     }
 
-    pub(crate) fn is_usable(&self) -> bool {
+    fn is_usable(&self) -> bool {
         self.session.is_usable()
     }
 
@@ -166,6 +206,41 @@ impl<T: Transport> Client<T> {
             Some(atomic) => Some(atomic.record()),
             None => self.interrupted.clone(),
         }
+    }
+
+    // The edge to the caller.
+
+    /// A public call begins.
+    pub(crate) fn begin(&mut self) {
+        self.changes.begin();
+        // It can have ended since the last call.
+        self.notice_end();
+    }
+
+    /// Whether another call can be of use, asked between two.
+    pub(crate) fn looks_usable(&self) -> bool {
+        self.is_usable() && !self.transport.is_broken()
+    }
+
+    /// A public call returns, in this very poll. The caller has its result, so
+    /// nothing more has to be kept for it.
+    pub(crate) fn deliver<R>(&mut self, result: Res<R>) -> Result<R> {
+        self.notice_end();
+        self.changes.delivered();
+        self.cut_words_short();
+        result.map_err(|fault| {
+            self.told |= fault.ended;
+            fault.error
+        })
+    }
+
+    pub(crate) fn take_dropped_changes(&mut self) -> DroppedChanges {
+        self.apply();
+        let mut dropped = self.changes.take();
+        if let Some(atomic) = &self.atomic {
+            dropped.uploads.push(atomic.record());
+        }
+        dropped
     }
 
     // Moving bytes.
@@ -193,183 +268,435 @@ impl<T: Transport> Client<T> {
     }
 
     /// One round of I/O. Any failure ends the session.
-    async fn step(&mut self) -> Result<()> {
+    async fn step(&mut self) -> Res<()> {
+        self.step_watched(|_| {}).await
+    }
+
+    /// As [`Client::step`]. `watch` sees the session in the poll that moved the
+    /// bytes, failed or not: after that this future may never be polled again.
+    async fn step_watched(&mut self, mut watch: impl FnMut(&mut Session)) -> Res<()> {
         if !self.is_usable() {
-            return Err(Error::Disconnected);
+            return Err(self.ended().await);
         }
         // What arrived while a local reader or writer was waited for.
         self.account(Duration::ZERO);
         let started = self.transport.now();
         let (deadline, hard_expires_first) = self.bounded_deadline(started, self.idle_left);
         let result = {
-            let wait = Wait {
+            let mut wait = Wait {
                 client: self,
                 since: Some(started),
+                over: false,
             };
-            poll_fn(|cx| {
+            let result = poll_fn(|cx| {
                 let client = &mut *wait.client;
                 client
                     .transport
                     .poll_step(cx, &mut client.session, deadline)
             })
-            .await
+            .await;
+            wait.over = true;
+            result
         };
+        watch(&mut self.session);
         let error = match result {
             Ok(()) => return Ok(()),
-            Err(StepError::Deadline) if hard_expires_first => Error::TimedOut(Timeout::Deadline),
-            Err(StepError::Deadline) => Error::TimedOut(Timeout::Idle),
+            Err(StepError::Deadline) if hard_expires_first => timed_out(Timeout::Deadline),
+            Err(StepError::Deadline) => timed_out(Timeout::Idle),
             Err(StepError::Transport(error)) => error,
         };
         Err(self.fail(error).await)
     }
 
-    /// End the session over an error of the transport, and find out more about
-    /// it if the process has ended.
-    async fn fail(&mut self, error: Error) -> Error {
-        self.die();
-        if let Error::Closed(_) = error {
-            return Error::Closed(self.last_words().await);
+    /// End the session if its connection is known to be over. The call that finds
+    /// this has its answer, and the next one is told.
+    fn notice_end(&mut self) {
+        if self.is_usable() && self.transport.is_over(&mut self.session) {
+            self.end_with(Error::Closed(Failure::default()));
         }
-        self.transport.abort();
-        error
     }
 
-    /// Collect what the process says as it ends, then make sure it is gone,
-    /// even if this future is dropped.
-    async fn last_words(&mut self) -> Failure {
-        struct Abort<'a, T: Transport>(&'a mut T);
-        impl<T: Transport> Drop for Abort<'_, T> {
-            fn drop(&mut self) {
-                self.0.abort();
+    /// End the session over `error`, and find out more if the process can tell.
+    async fn fail(&mut self, error: Error) -> Fault {
+        self.end_with(error);
+        self.ended().await
+    }
+
+    /// End the session over `error`. All that must not be lost is kept in here,
+    /// before anybody waits for more.
+    fn end_with(&mut self, error: Error) {
+        self.die();
+        if self.end.is_some() {
+            return;
+        }
+        match error {
+            // The process has something to say, and time to do it.
+            Error::Closed(_) => {
+                let patience = self.options.last_words_timeout.get();
+                let (until, _) = self.bounded_deadline(self.transport.now(), patience);
+                self.words_until = Some(until);
+                self.end = Some(error);
+            }
+            // The time is up. What it has said already counts.
+            Error::TimedOut { limit, .. } => {
+                let failure = self.transport.known_failure();
+                self.end = Some(Error::TimedOut { limit, failure });
+            }
+            error => {
+                self.transport.abort();
+                self.end = Some(error);
             }
         }
-        let (until, _) =
-            self.bounded_deadline(self.transport.now(), self.options.last_words_timeout.get());
-        let transport = Abort(&mut self.transport);
-        poll_fn(|cx| transport.0.poll_failure(cx, until)).await
     }
 
-    fn die(&mut self) {
-        self.session.end();
-        if let Some(atomic) = self.atomic.take() {
-            let record = atomic.record();
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpUploadTemporaryRetained {
-                confirmed: record.leftover == Leftover::Present
-            });
-            self.interrupted = Some(record);
+    fn poll_words(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(until) = self.words_until else {
+            return Poll::Ready(());
+        };
+        let Poll::Ready(failure) = self.transport.poll_failure(cx, until) else {
+            return Poll::Pending;
+        };
+        self.words_until = None;
+        self.end = Some(Error::Closed(failure));
+        Poll::Ready(())
+    }
+
+    /// Nobody waits any longer for the process to end.
+    fn cut_words_short(&mut self) {
+        if self.words_until.take().is_some() {
+            self.end = Some(Error::Closed(self.transport.known_failure()));
         }
     }
 
-    /// End the session over something that cannot be undone.
-    fn give_up(&mut self, error: Error) -> Error {
-        self.die();
-        self.transport.abort();
-        error
+    /// Why there is no session any more, with what the process says as it ends.
+    async fn ended(&mut self) -> Fault {
+        if self.words_until.is_some() {
+            let mut wait = Wait {
+                client: self,
+                since: None,
+                over: false,
+            };
+            poll_fn(|cx| wait.client.poll_words(cx)).await;
+            wait.over = true;
+        }
+        match &self.end {
+            Some(error) if !self.told => Fault {
+                error: error.clone(),
+                ended: true,
+            },
+            _ => Error::Disconnected.into(),
+        }
     }
 
-    async fn wait<R>(&mut self, id: Ticket<R>) -> Result<(Op, std::result::Result<R, Status>)> {
+    /// Nothing more is sent or received. Replies that are here count. What was
+    /// not handed over in full cannot have been acted on, and of the rest nobody
+    /// will know.
+    fn die(&mut self) {
+        self.apply();
+        // It is asked for what it says to the session.
+        let _mute = self.transport.is_mute(&mut self.session);
+        self.session.end();
+        if let Some((ticket, _)) = self.changes.waiting() {
+            let sent = self.session.was_sent(ticket);
+            self.conclude(if sent { Fate::Unknown } else { Fate::NotSent });
+        }
+        self.changes.end_queued();
+        self.leave_temporary();
+    }
+
+    async fn wait<R>(&mut self, id: Ticket<R>) -> Res<(Op, std::result::Result<R, Status>)> {
         loop {
             if let Some(reply) = self.session.take_reply(id) {
                 return Ok((id.operation, reply));
             }
-            self.step().await?;
+            if let Err(fault) = self.step().await {
+                // What came before the end counts, and the end is kept.
+                return match self.session.take_reply(id) {
+                    Some(reply) => Ok((id.operation, reply)),
+                    None => Err(fault),
+                };
+            }
         }
     }
 
-    async fn call<R>(
-        &mut self,
-        request: Call<'_, R>,
-    ) -> Result<(Op, std::result::Result<R, Status>)> {
-        let id = self.session.request(request)?;
+    /// Queue a request. Everything but the closes of cleaning up goes through
+    /// here. Without a failure this does not wait.
+    async fn admit<R>(&mut self, request: Call<'_, R>) -> Res<Ticket<R>> {
+        if !self.is_usable() {
+            return Err(self.ended().await);
+        }
+        Ok(self.session.request(request)?)
+    }
+
+    async fn call<R>(&mut self, request: Call<'_, R>) -> Res<(Op, std::result::Result<R, Status>)> {
+        let id = self.admit(request).await?;
         self.wait(id).await
     }
 
+    // Changes.
+
+    /// Take in the reply to the change that waits, if it is here. Nothing else
+    /// takes that reply.
+    fn apply(&mut self) {
+        let Some((ticket, _)) = self.changes.waiting() else {
+            return;
+        };
+        let Some(reply) = self.session.take_reply(ticket) else {
+            return;
+        };
+        let fate = match reply {
+            Ok(answer) => {
+                if let Answer::Handle(handle) = answer {
+                    // Whoever wants it takes it from there. Without anybody it
+                    // is closed.
+                    self.transient.push(handle);
+                }
+                Fate::Done
+            }
+            Err(status) => status.into(),
+        };
+        self.conclude(fate);
+    }
+
+    /// The change that waits has ended.
+    fn conclude(&mut self, fate: Fate) {
+        let step = self.changes.waiting().and_then(|(_, entry)| entry.step);
+        if let Some(step) = step {
+            self.move_on(step, &fate);
+        }
+        if let Some((_, entry)) = self.changes.waiting() {
+            entry.conclude(fate);
+        }
+    }
+
+    /// Ask for a change. Its entry is there once the request is queued, with
+    /// nothing in between that waits.
+    async fn ask<R>(
+        &mut self,
+        change: Mutation,
+        cell: Option<CreationCell>,
+        request: Call<'_, R>,
+    ) -> Res<u64> {
+        let ticket = self.admit(request.erase()).await?;
+        // An atomic upload accounts for all it does by itself.
+        let listed = self.atomic.is_none();
+        let state = State::Waiting(ticket);
+        Ok(self.changes.push(change, listed, None, cell, state))
+    }
+
+    /// Wait for the answer to a change of this call.
+    async fn answer(&mut self, id: u64) -> Res<std::result::Result<(), Fate>> {
+        let mut fault = None;
+        loop {
+            self.apply();
+            let Some(entry) = self.changes.get(id) else {
+                return Err(Error::Internal("a change has no entry").into());
+            };
+            match &entry.state {
+                State::Final(Fate::Done) => return Ok(Ok(())),
+                State::Final(fate @ Fate::Refused(..)) => return Ok(Err(fate.clone())),
+                State::Final(Fate::Unknown) if entry.listed => {
+                    let change = entry.change.clone();
+                    let fault = match fault {
+                        Some(fault) => fault,
+                        None => self.ended().await,
+                    };
+                    return Err(fault.within(|source| Error::Unconfirmed { change, source }));
+                }
+                State::Final(_) => {
+                    return Err(match fault {
+                        Some(fault) => fault,
+                        None => self.ended().await,
+                    });
+                }
+                State::Queued(_) | State::Waiting(_) => {}
+            }
+            fault = self.step().await.err();
+        }
+    }
+
+    /// Ask for a change and wait for the answer.
+    async fn change<R>(&mut self, change: Mutation, request: Call<'_, R>) -> Res<()> {
+        let id = self.ask(change, None, request).await?;
+        self.accepted(id).await
+    }
+
+    async fn accepted(&mut self, id: u64) -> Res<()> {
+        match self.answer(id).await? {
+            Ok(()) => Ok(()),
+            Err(fate) => Err(self.refusal(id, fate)),
+        }
+    }
+
+    fn refusal(&self, id: u64, fate: Fate) -> Fault {
+        match (self.changes.get(id), fate) {
+            (Some(entry), Fate::Refused(code, message)) => Error::Status {
+                code,
+                message,
+                operation: entry.change.operation(),
+                path: entry.change.path().clone(),
+            }
+            .into(),
+            _ => Error::Internal("a refusal without its request").into(),
+        }
+    }
+
+    // Waiting for something local.
+
     /// Wait for a local reader or writer, and keep the connection moving
     /// meanwhile: the other end of it may be waiting for what was sent to
-    /// arrive, and the server for its replies to be read.
+    /// arrive, and the server for its replies to be read. `watch` sees the
+    /// session after that, in the same poll, and ends the wait by `true`, which
+    /// gives `None`.
     async fn local<R>(
         &mut self,
-        operation: &'static str,
+        operation: LocalOp,
+        watch: impl FnMut(&mut Session) -> bool,
         poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
-    ) -> Result<R> {
-        self.guarded(true, poll).await?.map_err(|error| {
-            Error::Local(std::io::Error::new(
-                error.kind(),
-                format!("{operation}: {error}"),
-            ))
+    ) -> Res<Option<R>> {
+        let result = self.guarded(Some(operation), watch, poll).await?;
+        result.transpose().map_err(|source| {
+            Error::Local {
+                operation,
+                source: source.into(),
+            }
+            .into()
         })
     }
 
     /// Wait for something local that comes before [`Client::settle`]. Nothing
     /// is sent or received meanwhile: what a dropped operation left behind is
     /// for `settle` to judge.
-    pub(crate) async fn before_settling<R>(
+    async fn before_settling<R>(
         &mut self,
         poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
-    ) -> Result<std::io::Result<R>> {
+    ) -> Res<R> {
         if !self.is_usable() {
-            return Err(Error::Disconnected);
+            return Err(self.ended().await);
         }
-        self.guarded(false, poll).await
+        let operation = LocalOp::OpenSource;
+        match self.guarded(None, |_| false, poll).await? {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(source)) => Err(Error::Local {
+                operation,
+                source: source.into(),
+            }
+            .into()),
+            None => Err(Error::Internal("a wait nobody could stop was stopped").into()),
+        }
     }
 
     /// Poll something local until it is ready or the hard deadline has passed.
     /// As with a reply, what is ready counts even if the time ran out while it
     /// was asked.
+    ///
+    /// Data that has arrived is delivered even if the session has ended or ends
+    /// meanwhile. Nothing more is read for a session that has.
     async fn guarded<R>(
         &mut self,
-        pump: bool,
+        pumped: Option<LocalOp>,
+        mut watch: impl FnMut(&mut Session) -> bool,
         mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
-    ) -> Result<std::io::Result<R>> {
+    ) -> Res<Option<std::io::Result<R>>> {
+        enum Over {
+            Late,
+            Ended,
+            /// More data could not be sent.
+            Mute,
+        }
         let hard = self.deadline;
         let limited = hard != Deadline::NEVER;
         let result = {
-            let wait = Wait {
+            let mut wait = Wait {
                 client: self,
                 since: None,
+                over: false,
             };
-            poll_fn(|cx| {
+            let result = poll_fn(|cx| {
                 let client = &mut *wait.client;
                 if limited && hard.passed(client.transport.now()) {
-                    return Poll::Ready(Err(Error::TimedOut(Timeout::Deadline)));
+                    return Poll::Ready(Err(Over::Late));
                 }
-                if pump && let Err(error) = client.transport.pump(cx, &mut client.session) {
-                    return Poll::Ready(Err(error));
+                if pumped.is_some() && client.is_usable() {
+                    let result = client.transport.pump(cx, &mut client.session);
+                    let stop = watch(&mut client.session);
+                    if let Err(error) = result {
+                        client.end_with(error);
+                        if pumped == Some(LocalOp::ReadSource) {
+                            return Poll::Ready(Err(Over::Ended));
+                        }
+                    }
+                    if stop {
+                        return Poll::Ready(Ok(None));
+                    }
+                    if pumped == Some(LocalOp::ReadSource) && client.transport.is_broken() {
+                        return Poll::Ready(Err(Over::Mute));
+                    }
                 }
                 if let Poll::Ready(local) = poll(cx) {
-                    return Poll::Ready(Ok(local));
+                    return Poll::Ready(Ok(Some(local)));
                 }
-                // Last, so that what is ready at once needs no timer.
-                if limited && client.transport.poll_deadline(cx, hard).is_ready() {
-                    return Poll::Ready(Err(Error::TimedOut(Timeout::Deadline)));
+                // Last, so that what is ready at once needs no timer. The process
+                // of a session that has ended is not left to itself, however long
+                // this takes. The wait for it ends no later.
+                if client.poll_words(cx).is_ready()
+                    && limited
+                    && client.transport.poll_deadline(cx, hard).is_ready()
+                {
+                    return Poll::Ready(Err(Over::Late));
                 }
                 Poll::Pending
             })
-            .await
+            .await;
+            wait.over = true;
+            result
         };
         match result {
             Ok(local) => Ok(local),
-            Err(error) => Err(self.fail(error).await),
+            Err(Over::Late) if self.is_usable() => {
+                Err(self.fail(timed_out(Timeout::Deadline)).await)
+            }
+            // The session ended over something else, which is still to be told.
+            Err(Over::Late) => Err(timed_out(Timeout::Deadline).into()),
+            Err(Over::Ended) => Err(self.ended().await),
+            // Take the replies that still come. The end follows them, or the
+            // idle timeout.
+            Err(Over::Mute) => loop {
+                self.step_watched(|session| {
+                    watch(session);
+                })
+                .await?;
+            },
         }
     }
 
-    /// Finish with whatever the last operation left behind.
-    async fn settle(&mut self) -> Result<()> {
-        self.transient.extend(self.closing.take());
-        self.settle_requests().await
+    /// Finish with whatever dropped operations left behind, before a new one
+    /// begins or is found to be a mistake. A failure here is no fault of the new one, which has asked for
+    /// nothing yet.
+    async fn settle(&mut self) -> Res<()> {
+        self.settle_before(u64::MAX).await?;
+        self.check_deadline().await
     }
 
-    /// As [`Client::settle`], except for the file in `closing`.
+    /// An operation that begins too late leaves no trace.
+    async fn check_deadline(&mut self) -> Res<()> {
+        if self.deadline != Deadline::NEVER && self.deadline.passed(self.transport.now()) {
+            return Err(self.fail(timed_out(Timeout::Deadline)).await);
+        }
+        Ok(())
+    }
+
+    /// As [`Client::settle`], without the explicit closes from `end` on.
     ///
     /// This can itself be dropped and started again: the state is updated in
     /// the same poll that takes a reply.
-    async fn settle_requests(&mut self) -> Result<()> {
+    async fn settle_before(&mut self, end: u64) -> Res<()> {
         if !self.is_usable() {
-            return Err(Error::Disconnected);
+            return Err(self.ended().await);
         }
-        self.settle_atomic().await?;
+        self.settle_change().await?;
         if let Err(error) = self.release() {
-            return Err(self.give_up(error));
+            return Err(self.fail(error).await);
         }
         self.remove_temporary().await?;
         loop {
@@ -387,9 +714,39 @@ impl<T: Transport> Client<T> {
                 }
             }
             if self.session.outstanding() == 0 {
-                return Ok(());
+                break;
             }
         }
+        while let Some((id, handle)) = self.changes.queued(end) {
+            self.admit_close(id, &handle).await?;
+            self.settle_change().await?;
+        }
+        // All is answered, but nothing can be asked any more.
+        self.notice_end();
+        if !self.is_usable() {
+            return Err(self.ended().await);
+        }
+        Ok(())
+    }
+
+    /// Wait until the change that a dropped call asked for has its answer.
+    async fn settle_change(&mut self) -> Res<()> {
+        loop {
+            self.apply();
+            if self.changes.waiting().is_none() {
+                return Ok(());
+            }
+            self.step().await?;
+        }
+    }
+
+    /// Queue an explicit close whose turn has come.
+    async fn admit_close(&mut self, id: u64, handle: &Handle) -> Res<()> {
+        let ticket = self.admit(calls::close(handle).erase()).await?;
+        if let Some(entry) = self.changes.get_mut(id) {
+            entry.state = State::Waiting(ticket);
+        }
+        Ok(())
     }
 
     /// Abandon all requests and close all transient handles.
@@ -405,26 +762,27 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    /// Learn how the open request of an atomic upload ended. Afterwards either
-    /// there is none, or it is in [`Phase::Owned`].
-    /// Clean up after an operation that opened something.
-    async fn finish<R>(&mut self, result: Result<R>) -> Result<R> {
-        if !self.is_usable() {
-            return result;
+    /// Clean up after an operation that opened something. How that goes does
+    /// not change how the operation went: if it ends the session, the next call
+    /// is told.
+    async fn finish<R>(&mut self, result: Res<R>) -> Res<R> {
+        if self.is_usable() {
+            drop(self.settle_before(u64::MAX).await);
+        } else {
+            // Collects the last words, if nobody has yet.
+            drop(self.ended().await);
         }
-        let settled = self.settle().await;
-        let value = result?;
-        settled.map(|()| value)
+        result
     }
 
     // Requests on paths.
 
-    async fn simple(&mut self, path: &RemotePath, request: Call<'_, ()>) -> Result<()> {
+    async fn simple(&mut self, change: Mutation, request: Call<'_, ()>) -> Res<()> {
         self.settle().await?;
-        ok(self.call(request).await?, path)
+        self.change(change, request).await
     }
 
-    async fn attrs(&mut self, path: &RemotePath, request: Call<'_, Attrs>) -> Result<Attrs> {
+    async fn attrs(&mut self, path: &RemotePath, request: Call<'_, Attrs>) -> Res<Attrs> {
         self.settle().await?;
         match self.call(request).await? {
             (_, Ok(attrs)) => Ok(attrs),
@@ -432,60 +790,70 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    async fn name(&mut self, path: &RemotePath, request: Call<'_, Vec<u8>>) -> Result<RemotePath> {
+    async fn name(&mut self, path: &RemotePath, request: Call<'_, Vec<u8>>) -> Res<RemotePath> {
         self.settle().await?;
         match self.call(request).await? {
-            (_, Ok(name)) => RemotePath::new(name)
-                .map_err(|_| Error::Protocol("invalid path in server reply".into())),
+            (op, Ok(name)) => {
+                RemotePath::new(name).map_err(|_| Error::Protocol(Violation::BadPath(op)).into())
+            }
             (op, Err(status)) => Err(refused(op, &status, path)),
         }
     }
 
-    pub(crate) async fn stat(&mut self, path: &RemotePath) -> Result<Attrs> {
+    pub(crate) async fn stat(&mut self, path: &RemotePath) -> Res<Attrs> {
         self.attrs(path, calls::stat(path)).await
     }
 
-    pub(crate) async fn lstat(&mut self, path: &RemotePath) -> Result<Attrs> {
+    pub(crate) async fn lstat(&mut self, path: &RemotePath) -> Res<Attrs> {
         self.attrs(path, calls::lstat(path)).await
     }
 
-    pub(crate) async fn exists(&mut self, path: &RemotePath) -> Result<bool> {
+    pub(crate) async fn exists(&mut self, path: &RemotePath) -> Res<bool> {
         match self.stat(path).await {
             Ok(_) => Ok(true),
-            Err(error) if error.is_not_found() => Ok(false),
-            Err(error) => Err(error),
+            Err(fault) if fault.error.is_not_found() => Ok(false),
+            Err(fault) => Err(fault),
         }
     }
 
-    pub(crate) async fn real_path(&mut self, path: &RemotePath) -> Result<RemotePath> {
+    pub(crate) async fn real_path(&mut self, path: &RemotePath) -> Res<RemotePath> {
         self.name(path, calls::real_path(path)).await
     }
 
-    pub(crate) async fn read_link(&mut self, path: &RemotePath) -> Result<SymlinkTarget> {
+    pub(crate) async fn read_link(&mut self, path: &RemotePath) -> Res<SymlinkTarget> {
         self.name(path, calls::read_link(path))
             .await
             .map(SymlinkTarget::from_path)
     }
 
-    pub(crate) async fn set_attrs(&mut self, path: &RemotePath, attrs: &Attrs) -> Result<()> {
-        self.simple(path, calls::set_stat(path, attrs)).await
+    pub(crate) async fn set_attrs(&mut self, path: &RemotePath, attrs: &Attrs) -> Res<()> {
+        let change = Mutation::SetAttrs {
+            path: path.clone(),
+            attrs: Box::new(attrs.clone()),
+        };
+        self.simple(change, calls::set_stat(path, attrs)).await
     }
 
-    pub(crate) async fn remove_file(&mut self, path: &RemotePath) -> Result<()> {
-        self.simple(path, calls::remove(path)).await
+    pub(crate) async fn remove_file(&mut self, path: &RemotePath) -> Res<()> {
+        let change = Mutation::RemoveFile { path: path.clone() };
+        self.simple(change, calls::remove(path)).await
     }
 
-    pub(crate) async fn remove_dir(&mut self, path: &RemotePath) -> Result<()> {
-        self.simple(path, calls::rmdir(path)).await
+    pub(crate) async fn remove_dir(&mut self, path: &RemotePath) -> Res<()> {
+        let change = Mutation::RemoveDir { path: path.clone() };
+        self.simple(change, calls::rmdir(path)).await
     }
 
-    pub(crate) async fn create_dir(&mut self, path: &RemotePath, mode: Option<Mode>) -> Result<()> {
+    pub(crate) async fn create_dir(&mut self, path: &RemotePath, mode: Option<Mode>) -> Res<()> {
         let attrs = mode.map(Attrs::with_permissions).unwrap_or_default();
-        let request = calls::mkdir(path, &attrs);
-        self.simple(path, request).await
+        let change = Mutation::CreateDir {
+            path: path.clone(),
+            mode,
+        };
+        self.simple(change, calls::mkdir(path, &attrs)).await
     }
 
-    pub(crate) async fn create_dir_all(&mut self, path: &RemotePath) -> Result<()> {
+    pub(crate) async fn create_dir_all(&mut self, path: &RemotePath) -> Res<()> {
         // Look for the deepest directory that exists before making any: a
         // server may hide the upper levels or refuse to make them.
         let mut missing = Vec::new();
@@ -498,44 +866,56 @@ impl<T: Transport> Client<T> {
                 Some(true) => break,
                 None => missing.push(dir),
                 Some(false) => {
-                    return Err(Error::NotADirectory { path: dir });
+                    return Err(Error::NotADirectory { path: dir }.into());
                 }
             }
         }
         for dir in missing.into_iter().rev() {
-            if let Err(error) = self.create_dir(&dir, None).await {
+            if let Err(fault) = self.create_dir(&dir, None).await {
                 // Somebody else may have made it in the meantime.
-                let made = error.status().is_some()
+                let made = fault.error.status().is_some()
                     && matches!(self.is_directory(&dir).await, Ok(Some(true)));
                 if !made {
-                    return Err(error);
+                    return Err(fault);
                 }
             }
         }
         Ok(())
     }
 
-    pub(crate) async fn rename(&mut self, paths: PathPair<'_>) -> Result<()> {
-        self.simple(paths.from, calls::rename(paths)).await
+    pub(crate) async fn rename(&mut self, paths: PathPair<'_>) -> Res<()> {
+        let change = Mutation::Rename {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+        };
+        self.simple(change, calls::rename(paths)).await
     }
 
-    pub(crate) async fn posix_rename(&mut self, paths: PathPair<'_>) -> Result<()> {
-        self.simple(paths.from, calls::posix_rename(paths)).await
+    pub(crate) async fn posix_rename(&mut self, paths: PathPair<'_>) -> Res<()> {
+        let change = Mutation::PosixRename {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+        };
+        self.simple(change, calls::posix_rename(paths)).await
     }
 
-    pub(crate) async fn hard_link(&mut self, paths: PathPair<'_>) -> Result<()> {
-        self.simple(paths.from, calls::hard_link(paths)).await
+    pub(crate) async fn hard_link(&mut self, paths: PathPair<'_>) -> Res<()> {
+        let change = Mutation::HardLink {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+        };
+        self.simple(change, calls::hard_link(paths)).await
     }
 
-    pub(crate) async fn symlink(
-        &mut self,
-        target: &SymlinkTarget,
-        link: &RemotePath,
-    ) -> Result<()> {
-        self.simple(link, calls::symlink(target, link)).await
+    pub(crate) async fn symlink(&mut self, target: &SymlinkTarget, link: &RemotePath) -> Res<()> {
+        let change = Mutation::Symlink {
+            target: target.clone(),
+            link: link.clone(),
+        };
+        self.simple(change, calls::symlink(target, link)).await
     }
 
-    pub(crate) async fn stat_vfs(&mut self, path: &RemotePath) -> Result<StatVfs> {
+    pub(crate) async fn stat_vfs(&mut self, path: &RemotePath) -> Res<StatVfs> {
         self.settle().await?;
         match self.call(calls::stat_vfs(path)).await? {
             (_, Ok(stats)) => Ok(stats),
@@ -545,32 +925,32 @@ impl<T: Transport> Client<T> {
 
     // Directories.
 
-    pub(crate) async fn read_dir(&mut self, path: &RemotePath) -> Result<Vec<DirEntry>> {
+    pub(crate) async fn read_dir(&mut self, path: &RemotePath) -> Res<Vec<DirEntry>> {
         self.settle().await?;
         let result = self.read_dir_inner(path).await;
         self.finish(result).await
     }
 
-    async fn is_directory(&mut self, path: &RemotePath) -> Result<Option<bool>> {
+    async fn is_directory(&mut self, path: &RemotePath) -> Res<Option<bool>> {
         let result = match self.stat(path).await {
             Ok(attrs) if attrs.file_type.is_some() => return Ok(Some(attrs.is_dir())),
             Ok(_) => self.probe_directory(path).await,
-            Err(error) => Err(error),
+            Err(fault) => Err(fault),
         };
         match result {
             Ok(()) => Ok(Some(true)),
-            Err(error) if error.is_not_found() => Ok(None),
-            Err(error) => Err(error),
+            Err(fault) if fault.error.is_not_found() => Ok(None),
+            Err(fault) => Err(fault),
         }
     }
 
-    async fn probe_directory(&mut self, path: &RemotePath) -> Result<()> {
+    async fn probe_directory(&mut self, path: &RemotePath) -> Res<()> {
         self.settle().await?;
         self.open_directory(path).await?;
         self.finish(Ok(())).await
     }
 
-    async fn open_directory(&mut self, path: &RemotePath) -> Result<Handle> {
+    async fn open_directory(&mut self, path: &RemotePath) -> Res<Handle> {
         let handle = match self.call(calls::open_dir(path)).await? {
             (_, Ok(handle)) => handle,
             (op, Err(status)) => return Err(refused(op, &status, path)),
@@ -579,7 +959,7 @@ impl<T: Transport> Client<T> {
         Ok(handle)
     }
 
-    async fn read_dir_inner(&mut self, path: &RemotePath) -> Result<Vec<DirEntry>> {
+    async fn read_dir_inner(&mut self, path: &RemotePath) -> Res<Vec<DirEntry>> {
         let handle = self.open_directory(path).await?;
         let mut entries = Vec::new();
         // Counted with `.` and `..`, or a server could send those for ever.
@@ -595,9 +975,7 @@ impl<T: Transport> Client<T> {
             };
             seen = seen.saturating_add(names.len());
             if seen > self.options.max_entries.saturating_add(2) {
-                return Err(Error::LimitExceeded(Limit::MaxEntries {
-                    limit: self.options.max_entries,
-                }));
+                return Err(self.too_many_entries());
             }
             for name in names {
                 if name.filename == b"." || name.filename == b".." {
@@ -608,12 +986,10 @@ impl<T: Transport> Client<T> {
                     bytes += size_of_val(record) + record.name.len() + record.data.len();
                 }
                 if bytes > MAX_LISTING {
-                    return Err(Error::LimitExceeded(Limit::ListingBytes));
+                    return Err(Error::LimitExceeded(Limit::ListingBytes).into());
                 }
                 if entries.len() >= self.options.max_entries {
-                    return Err(Error::LimitExceeded(Limit::MaxEntries {
-                        limit: self.options.max_entries,
-                    }));
+                    return Err(self.too_many_entries());
                 }
                 entries.push(DirEntry {
                     name: RemoteName::new(name.filename)?,
@@ -623,6 +999,11 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    fn too_many_entries(&self) -> Fault {
+        let limit = self.options.max_entries;
+        Error::LimitExceeded(Limit::MaxEntries { limit }).into()
+    }
+
     // Open files.
 
     pub(crate) async fn open(
@@ -630,16 +1011,49 @@ impl<T: Transport> Client<T> {
         path: &RemotePath,
         options: OpenOptions,
         attrs: &Attrs,
-    ) -> Result<RemoteFile> {
+    ) -> Res<RemoteFile> {
         self.settle().await?;
-        match self.call(calls::open(path, options, attrs)).await? {
-            (_, Ok(handle)) => Ok(RemoteFile {
-                handle,
-                dropped_files: Some(Arc::downgrade(&self.dropped_files)),
-                path: path.clone(),
-            }),
-            (op, Err(status)) => Err(refused(op, &status, path)),
+        let request = calls::open(path, options, attrs);
+        let handle = if options.changes() {
+            self.open_changing(path, options, attrs, None).await?;
+            // From here on it is the caller's, in the poll that returns it.
+            self.transient.pop().ok_or(NO_HANDLE)?
+        } else {
+            match self.call(request).await? {
+                (_, Ok(handle)) => handle,
+                (op, Err(status)) => return Err(refused(op, &status, path)),
+            }
+        };
+        Ok(RemoteFile {
+            handle,
+            dropped_files: Some(Arc::downgrade(&self.dropped_files)),
+            path: path.clone(),
+            options,
+        })
+    }
+
+    /// Open a file and create or empty it. The handle is then the last in
+    /// `transient`. An upload that wants a new file shares the outcome with its
+    /// checkpoint from the moment the request is queued.
+    async fn open_changing(
+        &mut self,
+        path: &RemotePath,
+        options: OpenOptions,
+        attrs: &Attrs,
+        creates_for: Option<&mut UploadCheckpoint>,
+    ) -> Res<()> {
+        let change = Mutation::Open {
+            path: path.clone(),
+            options,
+            attrs: Box::new(attrs.clone()),
+        };
+        let cell = creates_for.is_some().then(CreationCell::default);
+        let request = calls::open(path, options, attrs);
+        let id = self.ask(change, cell.clone(), request).await?;
+        if let (Some(checkpoint), Some(cell)) = (creates_for, cell) {
+            checkpoint.asked(cell);
         }
+        self.accepted(id).await
     }
 
     fn check_file(&self, file: &RemoteFile) -> Result<()> {
@@ -654,9 +1068,9 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    pub(crate) async fn file_attrs(&mut self, file: &RemoteFile) -> Result<Attrs> {
-        self.check_file(file)?;
+    pub(crate) async fn file_attrs(&mut self, file: &RemoteFile) -> Res<Attrs> {
         self.settle().await?;
+        self.check_file(file)?;
         let handle = &file.handle;
         match self.call(calls::fstat(handle)).await? {
             (_, Ok(attrs)) => Ok(attrs),
@@ -664,38 +1078,64 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    async fn simple_file(&mut self, file: &RemoteFile, request: Call<'_, ()>) -> Result<()> {
-        self.check_file(file)?;
+    async fn simple_file(
+        &mut self,
+        file: &RemoteFile,
+        change: Mutation,
+        request: Call<'_, ()>,
+    ) -> Res<()> {
         self.settle().await?;
-        let reply = self.call(request).await?;
-        ok(reply, &file.path)
+        self.check_file(file)?;
+        self.change(change, request).await
     }
 
-    pub(crate) async fn set_file_attrs(&mut self, file: &RemoteFile, attrs: &Attrs) -> Result<()> {
-        let handle = &file.handle;
-        self.simple_file(file, calls::fset_stat(handle, attrs))
+    pub(crate) async fn set_file_attrs(&mut self, file: &RemoteFile, attrs: &Attrs) -> Res<()> {
+        let change = Mutation::SetFileAttrs {
+            path: file.path.clone(),
+            attrs: Box::new(attrs.clone()),
+        };
+        let request = calls::fset_stat(&file.handle, attrs);
+        self.simple_file(file, change, request).await
+    }
+
+    pub(crate) async fn sync_file(&mut self, file: &RemoteFile) -> Res<()> {
+        let change = Mutation::SyncFile {
+            path: file.path.clone(),
+        };
+        self.simple_file(file, change, calls::fsync(&file.handle))
             .await
     }
 
-    pub(crate) async fn sync_file(&mut self, file: &RemoteFile) -> Result<()> {
-        let handle = &file.handle;
-        self.simple_file(file, calls::fsync(handle)).await
+    /// Take over the close of a file, before there is a future that could be
+    /// dropped. The next operation makes up for one that is. This begins the
+    /// public call.
+    pub(crate) fn begin_close(&mut self, mut file: RemoteFile) -> Result<u64> {
+        self.begin();
+        self.check_file(&file)?;
+        file.dropped_files = None;
+        let change = Mutation::CloseFile {
+            path: file.path.clone(),
+        };
+        // Nothing depends on the close of a file that was only read.
+        let listed = file.options.writes();
+        let state = if self.is_usable() {
+            State::Queued(file.handle.clone())
+        } else {
+            State::Final(Fate::NotSent)
+        };
+        Ok(self.changes.push(change, listed, None, None, state))
     }
 
-    pub(crate) async fn close_file(&mut self, mut file: RemoteFile) -> Result<()> {
-        self.check_file(&file)?;
-        // Let go of a file whose own close was dropped, then keep this one
-        // where the next operation finds it.
-        self.transient
-            .extend(self.closing.replace(file.handle.clone()));
-        file.dropped_files = None;
-        self.settle_requests().await?;
-        self.closing = None;
-        let handle = &file.handle;
-        // If this future is dropped from here on, the handle is closed all the
-        // same.
-        let reply = self.call(calls::close(handle)).await?;
-        ok(reply, &file.path)
+    pub(crate) async fn finish_close(&mut self, id: Result<u64>) -> Res<()> {
+        self.settle_before(id.as_ref().copied().unwrap_or(u64::MAX))
+            .await?;
+        self.check_deadline().await?;
+        let id = id?;
+        // It is the only one left, since all before it are settled.
+        if let Some((id, handle)) = self.changes.queued(u64::MAX) {
+            self.admit_close(id, &handle).await?;
+        }
+        self.accepted(id).await
     }
 
     pub(crate) async fn read_at(
@@ -703,9 +1143,9 @@ impl<T: Transport> Client<T> {
         file: &RemoteFile,
         offset: u64,
         buf: &mut [u8],
-    ) -> Result<usize> {
-        self.check_file(file)?;
+    ) -> Res<usize> {
         self.settle().await?;
+        self.check_file(file)?;
         let mut filled = 0;
         while filled < buf.len() {
             let request = calls::read(
@@ -733,18 +1173,62 @@ impl<T: Transport> Client<T> {
         file: &RemoteFile,
         offset: u64,
         data: &[u8],
-    ) -> Result<()> {
+    ) -> Res<()> {
+        self.settle().await?;
         self.check_file(file)?;
         advance(offset, data.len() as u64)?;
-        self.settle().await?;
-        let mut offset = offset;
-        for data in data.chunks(self.write_chunk()) {
-            let request = calls::write(&file.handle, offset, data);
-            let reply = self.call(request).await?;
-            ok(reply, &file.path)?;
-            offset += data.len() as u64;
+        // One entry for the whole call. Between the answer to one chunk and the
+        // request for the next nothing waits.
+        let mut entry = None;
+        let mut confirmed = 0;
+        for chunk in data.chunks(self.write_chunk()) {
+            let result = self
+                .write_part(file, offset, data.len(), confirmed, chunk, &mut entry)
+                .await;
+            match result {
+                Ok(()) => confirmed += chunk.len() as u64,
+                Err(fault)
+                    if confirmed == 0 || matches!(fault.error, Error::Unconfirmed { .. }) =>
+                {
+                    return Err(fault);
+                }
+                Err(fault) => {
+                    return Err(fault.within(|source| Error::PartialWrite { confirmed, source }));
+                }
+            }
         }
         Ok(())
+    }
+
+    async fn write_part(
+        &mut self,
+        file: &RemoteFile,
+        offset: u64,
+        length: usize,
+        confirmed: u64,
+        chunk: &[u8],
+        entry: &mut Option<u64>,
+    ) -> Res<()> {
+        let request = calls::write(&file.handle, offset + confirmed, chunk);
+        let submitted = confirmed + chunk.len() as u64;
+        let id = if let Some(id) = *entry {
+            let ticket = self.admit(request.erase()).await?;
+            if let Some(entry) = self.changes.get_mut(id) {
+                entry.write_on(submitted, ticket);
+            }
+            id
+        } else {
+            let change = Mutation::Write {
+                path: file.path.clone(),
+                append: file.options.appends(),
+                offset,
+                length: length as u64,
+                submitted,
+                confirmed: 0,
+            };
+            *entry.insert(self.ask(change, None, request).await?)
+        };
+        self.accepted(id).await
     }
 
     // Transfers.
@@ -777,7 +1261,7 @@ impl<T: Transport> Client<T> {
     }
 
     /// Attributes of an open file, or none if the server cannot tell.
-    async fn fstat_if_possible(&mut self, handle: &Handle, path: &RemotePath) -> Result<Attrs> {
+    async fn fstat_if_possible(&mut self, handle: &Handle, path: &RemotePath) -> Res<Attrs> {
         match self.call(calls::fstat(handle)).await? {
             (_, Ok(attrs)) => Ok(attrs),
             // Servers without this request answer with either code.
@@ -788,42 +1272,26 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Read until `buf` is full or the source ends.
-    async fn fill<S: Source>(&mut self, source: &mut S, buf: &mut [u8]) -> Result<usize> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            let rest = &mut buf[filled..];
-            let room = rest.len();
-            let count = self
-                .local("reading the upload source", |cx| source.poll_read(cx, rest))
-                .await?;
-            if count > room {
-                return Err(Error::Local(std::io::Error::other(
-                    "the source claims to have read more than it was asked for",
-                )));
-            }
-            if count == 0 {
-                break;
-            }
-            filled += count;
-        }
-        Ok(filled)
-    }
-
     /// Write `data`, moving `offset` along in the same poll as the sink
     /// accepts.
-    async fn deliver<S: Sink>(
+    async fn deliver_to<S: Sink>(
         &mut self,
         sink: &mut S,
         mut data: &[u8],
         offset: &mut u64,
-    ) -> Result<()> {
+    ) -> Res<()> {
+        let operation = LocalOp::WriteSink;
         while !data.is_empty() {
             let count = self
-                .local("writing the download sink", |cx| sink.poll_write(cx, data))
-                .await?;
+                .local(operation, |_| false, |cx| sink.poll_write(cx, data))
+                .await?
+                .unwrap_or(0);
             if count == 0 || count > data.len() {
-                return Err(Error::Local(std::io::ErrorKind::WriteZero.into()));
+                return Err(Error::Local {
+                    operation,
+                    source: std::io::ErrorKind::WriteZero.into(),
+                }
+                .into());
             }
             *offset += count as u64;
             data = &data[count..];
@@ -837,11 +1305,11 @@ impl<T: Transport> Client<T> {
         sink: &mut S,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
-    ) -> Result<u64> {
-        bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
+    ) -> Res<u64> {
         self.settle().await?;
+        bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
         let result = self.download_inner(path, sink, options, checkpoint).await;
-        if result.as_ref().is_err_and(Error::invalidates_checkpoint) {
+        if invalidates(&result) {
             *checkpoint = DownloadCheckpoint::default();
         }
         self.finish(result).await
@@ -853,39 +1321,81 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Result<u64> {
-        bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
+    ) -> Res<u64> {
+        self.settle().await?;
+        checkpoint.bind(path, options.exclusive)?;
         if options.fsync {
             self.session.require_extension(Extension::FSYNC)?;
         }
-        self.settle().await?;
         let result = self.upload_inner(path, source, options, checkpoint).await;
-        if result.as_ref().is_err_and(Error::invalidates_checkpoint) {
+        if invalidates(&result) {
             *checkpoint = UploadCheckpoint::default();
         }
         self.finish(result).await
     }
 
+    /// Open a local file and upload it.
+    pub(crate) async fn upload_file<F, S: Source>(
+        &mut self,
+        open: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<F>>,
+        source: impl FnOnce(F) -> S,
+        path: &RemotePath,
+        options: &UploadOptions,
+        checkpoint: &mut UploadCheckpoint,
+    ) -> Res<u64> {
+        let file = self.before_settling(open).await?;
+        self.upload(path, &mut source(file), options, checkpoint)
+            .await
+    }
+
     // Ending.
 
-    pub(crate) async fn close(&mut self) -> Result<()> {
-        let result = self.settle().await;
-        if !self.is_usable() {
+    /// Nobody can ask after this, so what nobody has asked about is told here.
+    pub(crate) async fn close(&mut self) -> Res<()> {
+        let mut result = self.settle_before(u64::MAX).await;
+        if self.is_usable() {
+            let (until, _) =
+                self.bounded_deadline(self.transport.now(), self.options.shutdown_timeout.get());
+            let (transport, session) = (&mut self.transport, &mut self.session);
+            let closed = poll_fn(|cx| transport.poll_close(cx, session, until)).await;
+            if let Err(error) = closed {
+                result = Err(self.fail(error).await);
+            }
+            self.die();
+            self.transport.abort();
+        }
+        let dropped = self.take_dropped_changes();
+        if !dropped.matters() {
             return result;
         }
-        let (until, _) =
-            self.bounded_deadline(self.transport.now(), self.options.shutdown_timeout.get());
-        let (transport, session) = (&mut self.transport, &mut self.session);
-        poll_fn(|cx| transport.poll_close(cx, session, until)).await;
-        self.die();
-        self.transport.abort();
-        result
+        let (source, ended) = match result {
+            Ok(()) => (None, false),
+            Err(fault) => (Some(Box::new(fault.error)), fault.ended),
+        };
+        Err(Fault {
+            error: Error::Unsettled { dropped, source },
+            ended,
+        })
     }
 
     pub(crate) fn abort(&mut self) {
         self.die();
         self.transport.abort();
     }
+}
+
+/// The handle of a file that the server says it has opened is always there.
+const NO_HANDLE: Error = Error::Internal("an opened file has no handle");
+
+fn timed_out(limit: Timeout) -> Error {
+    Error::TimedOut {
+        limit,
+        failure: Failure::default(),
+    }
+}
+
+fn invalidates<R>(result: &Res<R>) -> bool {
+    matches!(result, Err(fault) if fault.error.invalidates_checkpoint())
 }
 
 fn advance(offset: u64, by: u64) -> Result<u64> {
@@ -903,15 +1413,12 @@ fn bind_checkpoint(bound: &mut Option<RemotePath>, offset: u64, path: &RemotePat
     Ok(())
 }
 
-fn ok(answer: (Op, std::result::Result<(), Status>), path: &RemotePath) -> Result<()> {
-    answer.1.map_err(|status| refused(answer.0, &status, path))
-}
-
-fn refused(operation: Op, status: &Status, path: &RemotePath) -> Error {
+fn refused(operation: Op, status: &Status, path: &RemotePath) -> Fault {
     Error::Status {
         code: status.code,
-        message: sanitize_line(&status.message),
+        message: ForeignText::new(status.message.clone()),
         operation,
         path: path.clone(),
     }
+    .into()
 }

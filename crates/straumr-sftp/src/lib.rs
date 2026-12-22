@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 mod api;
+mod change;
 mod client;
 mod driver;
 mod error;
@@ -12,6 +13,7 @@ pub mod model;
 mod process;
 pub mod session;
 mod ssh;
+mod text;
 #[cfg(feature = "tokio")]
 pub use driver::tokio;
 pub mod proto;
@@ -20,10 +22,11 @@ mod types;
 #[cfg(windows)]
 mod windows_pipe;
 
+pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome};
 pub use driver::blocking::Sftp;
 pub use error::{
-    Change, Error, Failure, InvalidConfig, Limit, Op, PipeFailure, PipeOp, RequiredBy, Result,
-    Setting, SettingFault, Timeout,
+    Capability, Change, Error, Failure, InvalidConfig, IoCause, Limit, LocalOp, Op, PipeFailure,
+    PipeOp, RequiredBy, Result, Setting, SettingFault, Timeout, Violation,
 };
 pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
@@ -32,6 +35,7 @@ pub use ssh::{
     Auth, HostKeyPolicy, Secret, SshCommand, SshConfig, SshConfigFile, ValidatedSshConfig,
 };
 pub use straumr_time::{Clock, Sleep};
+pub use text::ForeignText;
 pub use types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, SessionOptions, SessionTimeout, UploadCheckpoint, UploadOptions,

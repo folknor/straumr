@@ -19,33 +19,12 @@ struct Reads {
 }
 
 impl Reads {
-    fn fill(&mut self, session: &mut Session, handle: &Handle) -> Result<()> {
-        while self.slots.len() < self.window && self.next < self.last {
-            let offset = self.next;
-            let len = self
-                .chunk
-                .min(u32::try_from(self.last - offset).unwrap_or(u32::MAX));
-            let id = session.request(calls::read(handle, offset, len))?;
-            self.slots.push_back(Slot { offset, len, id });
-            self.next += u64::from(len);
-        }
-        Ok(())
-    }
-
-    fn retry_short(
-        &mut self,
-        session: &mut Session,
-        handle: &Handle,
-        slot: &Slot,
-        received: u32,
-    ) -> Result<()> {
-        if received < slot.len {
-            let offset = slot.offset + u64::from(received);
-            let len = slot.len - received;
-            let id = session.request(calls::read(handle, offset, len))?;
-            self.slots.push_front(Slot { offset, len, id });
-        }
-        Ok(())
+    /// The next part of the file to ask for, while there is room for it.
+    fn next_part(&self) -> Option<(u64, u32)> {
+        (self.slots.len() < self.window && self.next < self.last).then(|| {
+            let left = u32::try_from(self.last - self.next).unwrap_or(u32::MAX);
+            (self.next, self.chunk.min(left))
+        })
     }
 }
 
@@ -56,7 +35,7 @@ impl<T: Transport> Client<T> {
         sink: &mut S,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
-    ) -> Result<u64> {
+    ) -> Res<u64> {
         let attrs = Attrs::default();
         let request = calls::open(path, OpenOptions::read(), &attrs);
         let handle = match self.call(request).await? {
@@ -65,14 +44,19 @@ impl<T: Transport> Client<T> {
         };
         self.transient.push(handle.clone());
 
-        let attrs = self.fstat_if_possible(&handle, path).await?;
-        let now = (attrs.size, attrs.mtime());
-        if checkpoint.offset > 0 {
-            if (checkpoint.size, checkpoint.mtime) != now && !options.allow_changes {
-                return Err(Error::Changed(Change::CheckpointMismatch));
-            }
+        let resumed = checkpoint.offset > 0 && !options.allow_changes;
+        let known = (checkpoint.size, checkpoint.mtime);
+        let attrs = if resumed && known != (None, None) {
+            self.compare(path, &handle, known, checkpoint, Change::CheckpointMismatch)
+                .await?
         } else {
+            self.fstat_if_possible(&handle, path).await?
+        };
+        let now = (attrs.size, attrs.mtime());
+        if checkpoint.offset == 0 {
             (checkpoint.size, checkpoint.mtime) = now;
+        } else {
+            learn(checkpoint, &attrs);
         }
         let end = match options.length {
             Length::Stat => attrs.size,
@@ -80,10 +64,10 @@ impl<T: Transport> Client<T> {
         };
         let limit = options.max_size.unwrap_or(u64::MAX);
         if end.unwrap_or(checkpoint.offset) > limit {
-            return Err(Error::LimitExceeded(Limit::MaxSize { limit }));
+            return Err(Error::LimitExceeded(Limit::MaxSize { limit }).into());
         }
         if end.is_some_and(|end| checkpoint.offset > end) {
-            return Err(Error::Changed(Change::ShorterThanCheckpoint));
+            return Err(Error::Changed(Change::ShorterThanCheckpoint).into());
         }
 
         let mut reads = Reads {
@@ -95,45 +79,99 @@ impl<T: Transport> Client<T> {
             chunk: self.read_chunk(),
         };
         loop {
-            reads.fill(&mut self.session, &handle)?;
+            // What was asked for and has arrived is delivered even if the
+            // session has ended.
+            while self.is_usable()
+                && let Some((offset, len)) = reads.next_part()
+            {
+                let id = self.admit(calls::read(&handle, offset, len)).await?;
+                reads.slots.push_back(Slot { offset, len, id });
+                reads.next += u64::from(len);
+            }
             let Some(slot) = reads.slots.pop_front() else {
+                if reads.next < reads.last {
+                    return Err(self.ended().await);
+                }
                 break;
             };
             let data = match self.wait(slot.id).await? {
                 (_, Ok(data)) => data,
                 (_, Err(s)) if s.code == StatusCode::Eof => {
                     if end.is_some() && !options.allow_changes {
-                        return Err(Error::Changed(Change::EarlyEof));
+                        return Err(Error::Changed(Change::EarlyEof).into());
                     }
                     break;
                 }
                 (op, Err(status)) => return Err(refused(op, &status, path)),
             };
-            reads.retry_short(
-                &mut self.session,
-                &handle,
-                &slot,
-                u32::try_from(data.len()).unwrap_or(u32::MAX),
-            )?;
+            // Ask for what is missing now, but deliver what there is before
+            // telling that it cannot be had.
+            let received = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            let short = received < slot.len;
+            let gap = short && !self.is_usable();
+            if short && !gap {
+                let (offset, len) = (slot.offset + u64::from(received), slot.len - received);
+                let id = self.admit(calls::read(&handle, offset, len)).await?;
+                reads.slots.push_front(Slot { offset, len, id });
+            }
             let room = limit.saturating_sub(slot.offset);
             let deliver = data.len().min(usize::try_from(room).unwrap_or(usize::MAX));
-            self.deliver(sink, &data[..deliver], &mut checkpoint.offset)
+            self.deliver_to(sink, &data[..deliver], &mut checkpoint.offset)
                 .await?;
             if deliver < data.len() {
-                return Err(Error::LimitExceeded(Limit::MaxSize { limit }));
+                return Err(Error::LimitExceeded(Limit::MaxSize { limit }).into());
+            }
+            if gap {
+                return Err(self.ended().await);
             }
             self.session.recycle(data);
             reads.window = (reads.window * 2).min(reads.maximum_window);
         }
         if end.is_some() && !options.allow_changes {
-            let after = self.fstat_if_possible(&handle, path).await?;
-            if (after.size, after.mtime()) != now {
-                return Err(Error::Changed(Change::DuringTransfer));
-            }
+            self.compare(path, &handle, now, checkpoint, Change::DuringTransfer)
+                .await?;
         }
         // Last, because for an empty file this is what creates the local one.
-        self.local("flushing the download sink", |cx| sink.poll_flush(cx))
+        self.local(LocalOp::FlushSink, |_| false, |cx| sink.poll_flush(cx))
             .await?;
         Ok(checkpoint.offset)
     }
+
+    /// Look whether the file still has this size and modification time, as far
+    /// as they are known. A server that does not say has not shown that it
+    /// changed.
+    async fn compare(
+        &mut self,
+        path: &RemotePath,
+        handle: &Handle,
+        known: (Option<u64>, Option<u32>),
+        checkpoint: &mut DownloadCheckpoint,
+        change: Change,
+    ) -> Res<Attrs> {
+        let attrs = match self.call(calls::fstat(handle)).await? {
+            (_, Ok(attrs)) => attrs,
+            (op, Err(status)) => return Err(refused(op, &status, path)),
+        };
+        let differs = |a: Option<u64>, b: Option<u64>| a.zip(b).is_some_and(|(a, b)| a != b);
+        let (size, mtime) = (known.0, known.1.map(u64::from));
+        let now = attrs.mtime().map(u64::from);
+        if differs(size, attrs.size) || differs(mtime, now) {
+            return Err(Error::Changed(change).into());
+        }
+        // It can say one thing for the first time and leave out another.
+        learn(checkpoint, &attrs);
+        if size.is_some() && attrs.size.is_none() {
+            return Err(Error::Unsupported(Capability::OpenFileSize).into());
+        }
+        if mtime.is_some() && now.is_none() {
+            return Err(Error::Unsupported(Capability::OpenFileTimes).into());
+        }
+        Ok(attrs)
+    }
+}
+
+/// What the server says only now is compared from the next time on.
+fn learn(checkpoint: &mut DownloadCheckpoint, attrs: &Attrs) {
+    checkpoint.size = checkpoint.size.or(attrs.size);
+    checkpoint.mtime = checkpoint.mtime.or(attrs.mtime());
 }

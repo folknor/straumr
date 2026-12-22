@@ -75,7 +75,7 @@ fn a_silent_process_is_given_up_on_time() {
         ..patient()
     };
     for error in refusals("silent", &options) {
-        assert!(matches!(error, Error::TimedOut(_)), "{error}");
+        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
     }
     assert!(started.elapsed() < Duration::from_secs(10));
 }
@@ -135,7 +135,7 @@ fn stderr_is_let_go_while_a_descendant_holds_it() {
     let orphan = Orphan::new();
     let mut sftp = Sftp::from_command(orphan.command(), Orphan::options()).unwrap();
     let error = sftp.stat(RemotePath::new("/").unwrap()).unwrap_err();
-    assert!(matches!(error, Error::TimedOut(_)), "{error}");
+    assert!(matches!(error, Error::TimedOut { .. }), "{error}");
     orphan.release();
     while !orphan.judged() {
         std::thread::sleep(PAUSE);
@@ -154,7 +154,7 @@ fn stderr_is_let_go_while_a_descendant_holds_it_on_tokio() {
             .await
             .unwrap();
         let error = sftp.stat(RemotePath::new("/").unwrap()).await.unwrap_err();
-        assert!(matches!(error, Error::TimedOut(_)), "{error}");
+        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
         orphan.release();
         while !orphan.judged() {
             tokio::time::sleep(PAUSE).await;

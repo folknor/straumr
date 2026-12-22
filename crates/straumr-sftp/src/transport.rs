@@ -37,7 +37,9 @@ pub(crate) trait Transport {
     fn disarm(&mut self);
 
     /// Move some bytes between the session and the server, waiting until that
-    /// is possible. `deadline` is checked before anything else.
+    /// is possible. `deadline` is checked before anything else. If nothing can be
+    /// sent any more and no reply is left to come, that is the end of the
+    /// connection too.
     fn poll_step(
         &mut self,
         cx: &mut Context<'_>,
@@ -46,28 +48,46 @@ pub(crate) trait Transport {
     ) -> Poll<std::result::Result<(), StepError>>;
 
     /// Send and receive what is possible without waiting, and have `cx` woken
-    /// when more is. The end of the connection is an error, after everything
-    /// received before it has been processed.
+    /// when more is. The end of the connection, as in [`Transport::poll_step`], is
+    /// an error, after everything received before it has been processed.
     fn pump(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Result<()>;
 
     /// Ready once `deadline` has passed. Otherwise `cx` is woken then, if the
     /// driver can.
     fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()>;
 
+    /// Whether nothing can be sent any more. Replies may still come. The session
+    /// is then told what was sent before that, if it was handed more.
+    fn is_mute(&self, session: &mut Session) -> bool;
+
+    /// Whether one of the two ways is known to have ended, so that no new request
+    /// can be answered.
+    fn is_broken(&self) -> bool;
+
+    /// Whether nothing more can come, as far as is known: the server has ended, or
+    /// nothing can be sent and nothing sent before is unanswered.
+    fn is_over(&self, session: &mut Session) -> bool;
+
     /// Bytes the server's side has accepted. Any change is progress.
     fn bytes_written(&self) -> u64;
 
-    /// Collect what the process said before it ended, until `deadline`.
+    /// What is known about the end so far. The process is stopped, and nothing
+    /// is waited for.
+    fn known_failure(&mut self) -> Failure;
+
+    /// Wait for what the process says before it ends, until `deadline`. The
+    /// rest is as [`Transport::known_failure`].
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure>;
 
     /// Send the rest of the output, close it, and let the other side finish.
-    /// Returns once that is done or `deadline` passes.
+    /// Returns once that is done or `deadline` passes, or with an error if some
+    /// of the output could not be sent.
     fn poll_close(
         &mut self,
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<()>;
+    ) -> Poll<Result<()>>;
 
     /// End the connection at once, without waiting.
     fn abort(&mut self);

@@ -34,7 +34,7 @@ fn pipe_read_error_keeps_its_subject() {
     };
     let error = failure.io.expect("pipe error");
     assert_eq!(error.operation, PipeOp::ReadOutput);
-    assert_eq!(error.kind, io::ErrorKind::PermissionDenied);
+    assert_eq!(error.source.kind(), io::ErrorKind::PermissionDenied);
 }
 
 const POSIX_RENAME: &[(&str, &str)] = &[("posix-rename@openssh.com", "1")];
@@ -82,7 +82,7 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
     ] {
         let error = scripted(quick(), move |_, write| write.write_all(&reply)).unwrap_err();
         assert!(
-            matches!(&error, Error::Protocol(m) if m.contains(text)),
+            matches!(&error, Error::Protocol(m) if m.to_string().contains(text)),
             "{error}"
         );
     }
@@ -100,7 +100,13 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
     })
     .unwrap_err();
     assert!(
-        matches!(error, Error::TimedOut(Timeout::Connect)),
+        matches!(
+            error,
+            Error::TimedOut {
+                limit: Timeout::Connect,
+                ..
+            }
+        ),
         "{error}"
     );
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -137,7 +143,10 @@ fn a_trickle_of_bytes_is_not_progress() {
     let started = Instant::now();
     assert!(matches!(
         sftp.stat(common::remote("/a")),
-        Err(Error::TimedOut(Timeout::Idle))
+        Err(Error::TimedOut {
+            limit: Timeout::Idle,
+            ..
+        })
     ));
     assert!(started.elapsed() < Duration::from_secs(1));
 }
@@ -159,7 +168,13 @@ fn the_deadline_holds_against_a_busy_server() {
         .download(common::remote("/endless"), io::sink())
         .unwrap_err();
     assert!(
-        matches!(error, Error::TimedOut(Timeout::Deadline)),
+        matches!(
+            error,
+            Error::TimedOut {
+                limit: Timeout::Deadline,
+                ..
+            }
+        ),
         "{error}"
     );
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -179,7 +194,7 @@ fn a_server_that_stops_reading_cannot_hold_an_upload() {
     let error = sftp
         .upload(common::remote("/a"), io::repeat(7))
         .unwrap_err();
-    assert!(matches!(error, Error::TimedOut(_)), "{error}");
+    assert!(matches!(error, Error::TimedOut { .. }), "{error}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
@@ -553,7 +568,7 @@ fn a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session() {
     let error = sftp
         .download_with(common::remote("/a"), &mut sink, &options, &mut checkpoint)
         .unwrap_err();
-    assert!(matches!(error, Error::Local(_)), "{error}");
+    assert!(matches!(error, Error::Local { .. }), "{error}");
     assert_eq!(checkpoint.offset, 123_456);
     assert!(matches!(
         sftp.download_with(common::remote("/b"), &mut sink, &options, &mut checkpoint),
@@ -597,7 +612,7 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
         )
         .unwrap_err();
     assert_eq!(error.status(), Some(StatusCode::Failure));
-    assert_eq!(checkpoint.offset, 3 * 32 * 1024);
+    assert_eq!(checkpoint.offset(), 3 * 32 * 1024);
     assert_eq!(handles.recv().unwrap(), b"h", "the file was closed");
     assert!(sftp.is_usable());
 }
@@ -612,11 +627,7 @@ fn an_upload_resumes_only_onto_a_long_enough_file() {
             kind => panic!("request {kind}"),
         })
     });
-    let mut checkpoint = UploadCheckpoint {
-        path: Some(remote("/a")),
-        offset: 11,
-        created: true,
-    };
+    let mut checkpoint = UploadCheckpoint::resume(remote("/a"), 11, true);
     let options = UploadOptions::default();
     let error = sftp
         .upload_with(common::remote("/a"), io::empty(), &options, &mut checkpoint)
@@ -803,11 +814,7 @@ fn upload_does_not_queue_an_overflowing_chunk_for_cleanup_to_send() {
             kind => panic!("request {kind}"),
         })
     });
-    let mut checkpoint = UploadCheckpoint {
-        path: Some(remote("/a")),
-        offset: u64::MAX,
-        created: true,
-    };
+    let mut checkpoint = UploadCheckpoint::resume(remote("/a"), u64::MAX, true);
     assert!(matches!(
         sftp.upload_with(
             remote("/a"),
@@ -878,7 +885,7 @@ fn the_interrupt_is_called_when_the_session_ends() {
     };
     let interrupt = Box::new(move || sender.send(()).unwrap());
     let result = straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);
-    assert!(matches!(result, Err(Error::TimedOut(_))));
+    assert!(matches!(result, Err(Error::TimedOut { .. })));
     called.recv_timeout(Duration::from_secs(5)).unwrap();
     drop(server_read);
 }
@@ -930,7 +937,7 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
     let data = &b"x"[..];
     sftp.upload_with(common::remote("/a"), data, &options, &mut checkpoint)
         .unwrap_err();
-    assert_eq!((checkpoint.offset, checkpoint.created), (0, true));
+    assert_eq!((checkpoint.offset(), checkpoint.created()), (0, true));
     // The second attempt gets past the open. This server then states a size
     // of zero, so the upload as a whole still fails.
     let error = sftp
@@ -943,7 +950,7 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
         .upload_with(common::remote("/a"), data, &options, &mut fresh)
         .unwrap_err();
     assert_eq!(error.status(), Some(StatusCode::Failure));
-    assert!(!fresh.created);
+    assert!(!fresh.created());
 }
 
 #[test]
@@ -976,7 +983,7 @@ fn nothing_is_sent_once_the_deadline_has_passed() {
     sftp.set_deadline(Duration::ZERO);
     assert!(matches!(
         sftp.upload(common::remote("/a"), &b"x"[..]),
-        Err(Error::TimedOut(_))
+        Err(Error::TimedOut { .. })
     ));
 }
 

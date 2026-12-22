@@ -1,12 +1,16 @@
-//! Errors, and the sanitizing of text that came from the other side.
+//! Errors. A message is about this layer: what caused it is only in `source()`.
 
+use std::sync::Arc;
 use std::{fmt, io};
 
 use crate::RemotePath;
+use crate::change::{DroppedChanges, Mutation};
 use crate::proto::{Extension, StatusCode};
+use crate::text::{ForeignText, Line};
 
-/// The SFTP request that the server refused.
+/// A request to the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Op {
     /// Open a file.
     Open,
@@ -88,6 +92,7 @@ impl fmt::Display for Op {
 
 /// An operation on the local transport or subprocess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PipeOp {
     /// Reading SFTP output.
     ReadOutput,
@@ -124,6 +129,7 @@ impl fmt::Display for PipeOp {
 
 /// The deadline that expired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Timeout {
     /// Connecting to the server.
     Connect,
@@ -143,8 +149,138 @@ impl fmt::Display for Timeout {
     }
 }
 
+/// An operation on the local source or sink of a transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LocalOp {
+    /// Opening the file to upload.
+    OpenSource,
+    /// Reading the source of an upload.
+    ReadSource,
+    /// Writing to the sink of a download. A local file is opened by the first
+    /// write or flush.
+    WriteSink,
+    /// Flushing the sink of a download.
+    FlushSink,
+}
+
+impl fmt::Display for LocalOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::OpenSource => "opening the upload source",
+            Self::ReadSource => "reading the upload source",
+            Self::WriteSink => "writing the download sink",
+            Self::FlushSink => "flushing the download sink",
+        })
+    }
+}
+
+/// An I/O error that is the cause of another. It is the original one, and can be
+/// shared.
+///
+/// `Debug` shows only the kind of one that was made around some other error,
+/// since what that quotes is not known here. The payload is there for who asks
+/// with `get_ref()`.
+#[derive(Clone)]
+pub struct IoCause(Arc<io::Error>);
+
+impl From<io::Error> for IoCause {
+    fn from(error: io::Error) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
+impl From<io::ErrorKind> for IoCause {
+    fn from(kind: io::ErrorKind) -> Self {
+        io::Error::from(kind).into()
+    }
+}
+
+impl std::ops::Deref for IoCause {
+    type Target = io::Error;
+
+    fn deref(&self) -> &io::Error {
+        &self.0
+    }
+}
+
+impl fmt::Debug for IoCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.get_ref().is_none() {
+            return self.0.fmt(f);
+        }
+        f.debug_struct("Custom")
+            .field("kind", &self.0.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+/// How the server broke the protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Violation {
+    /// It sent text where a message has to begin, as a login script that prints
+    /// something does. This is the beginning of it.
+    NotSftp(ForeignText),
+    /// A message of no bytes, or of more than are accepted.
+    MessageLength(u32),
+    /// A message with a type that no reply has.
+    MessageType(u8),
+    /// A message ends before its fields do.
+    Truncated,
+    /// A message goes on after its last field.
+    TrailingBytes,
+    /// Attributes with flags that version 3 does not have.
+    AttributeFlags(u32),
+    /// A handle longer than the protocol allows.
+    HandleTooLong,
+    /// Another protocol version than 3.
+    Version(u32),
+    /// A second version message.
+    SecondVersion,
+    /// A reply with the number of no open request.
+    UnknownReply(u32),
+    /// A reply to a request that has not been sent.
+    EarlyReply(Op),
+    /// A reply of the wrong kind, or with contents that do not fit the request.
+    UnfitReply(Op),
+    /// A status that only a client may make up for itself, such as a lost
+    /// connection. It does not say what became of the request.
+    ClientStatus(Op, StatusCode),
+    /// A path that is empty or holds a NUL byte, in the reply to this request.
+    BadPath(Op),
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSftp(text) => write!(f, "the server sent text instead of SFTP: {text}"),
+            Self::MessageLength(length) => write!(f, "bad message length {length}"),
+            Self::MessageType(kind) => write!(f, "unexpected message type {kind}"),
+            Self::Truncated => f.write_str("a message ends early"),
+            Self::TrailingBytes => f.write_str("a message has bytes left over"),
+            Self::AttributeFlags(flags) => write!(f, "unknown attribute flags {flags:#x}"),
+            Self::HandleTooLong => f.write_str("a handle is too long"),
+            Self::Version(version) => write!(f, "the server speaks SFTP version {version}, not 3"),
+            Self::SecondVersion => f.write_str("a second version message"),
+            Self::UnknownReply(id) => write!(f, "a reply to unknown request {id}"),
+            Self::EarlyReply(op) => {
+                write!(f, "a reply to a request for {op} that was not yet sent")
+            }
+            Self::UnfitReply(op) => write!(f, "a reply that does not fit the request for {op}"),
+            Self::ClientStatus(op, code) => write!(
+                f,
+                "status {} in reply to {op}, which a server must not send",
+                code.as_raw()
+            ),
+            Self::BadPath(op) => write!(f, "an invalid path in reply to {op}"),
+        }
+    }
+}
+
 /// Why the transfer no longer matches its checkpoint or opening metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Change {
     /// Its size or time differs from the checkpoint.
     CheckpointMismatch,
@@ -169,6 +305,7 @@ impl fmt::Display for Change {
 
 /// A transfer, session or encoding bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Limit {
     /// File size allowed by the caller.
     MaxSize {
@@ -210,11 +347,14 @@ impl fmt::Display for Limit {
 
 /// A server capability required by an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Capability {
     /// Support for the required extension version.
     Extension(Extension),
     /// Reporting the size of an open file.
     OpenFileSize,
+    /// Reporting the times of an open file.
+    OpenFileTimes,
 }
 
 /// The setting that an [`InvalidConfig`] is about.
@@ -380,10 +520,11 @@ impl fmt::Display for RequiredBy {
 ///
 /// It never holds the value, a path included: a password or a whole URL can
 /// end up in any setting by mistake.
+#[derive(Clone)]
 pub struct InvalidConfig {
     setting: Setting,
     fault: SettingFault,
-    source: Option<io::Error>,
+    source: Option<IoCause>,
 }
 
 impl InvalidConfig {
@@ -405,7 +546,7 @@ impl fmt::Debug for InvalidConfig {
         f.debug_struct("InvalidConfig")
             .field("setting", &self.setting)
             .field("fault", &self.fault)
-            .field("source", &self.source.as_ref().map(io::Error::kind))
+            .field("source", &self.source.as_ref().map(|source| source.kind()))
             .finish()
     }
 }
@@ -418,7 +559,7 @@ impl fmt::Display for InvalidConfig {
 
 impl std::error::Error for InvalidConfig {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_ref().map(|source| source as _)
+        self.source.as_ref().map(|source| &**source as _)
     }
 }
 
@@ -426,54 +567,66 @@ impl std::error::Error for InvalidConfig {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// What is known about a connection that failed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Failure {
     /// Process exit code, if observed.
     pub exit_code: Option<i32>,
     /// Terminating Unix signal, if observed.
     pub signal: Option<i32>,
-    /// The end of what the process wrote to standard error, with control
-    /// characters escaped. Part of it can be text chosen by the server.
-    pub message: String,
+    /// The end of what the process wrote to standard error, from the first whole
+    /// line of it on, with plain line breaks and no blanks around it. Part of it
+    /// can be text chosen by the server.
+    pub message: ForeignText,
     /// The first transport I/O failure, when one was observed.
     pub io: Option<PipeFailure>,
     /// The first error stopping or reaping the process, if observed.
     pub cleanup: Option<PipeFailure>,
 }
 
-/// The local operation and OS status of an SFTP pipe failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An operation on a pipe or the process that failed.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PipeFailure {
-    /// The local pipe operation that failed.
+    /// The operation.
     pub operation: PipeOp,
-    /// The standard I/O error category.
-    pub kind: io::ErrorKind,
-    /// The platform error number, when the OS supplied one.
-    pub os_code: Option<i32>,
+    /// What the system, or a caller's own reader or writer, said.
+    pub source: IoCause,
 }
 
 impl PipeFailure {
-    pub(crate) fn new(operation: PipeOp, error: &io::Error) -> Self {
+    pub(crate) fn new(operation: PipeOp, error: io::Error) -> Self {
         Self {
             operation,
-            kind: error.kind(),
-            os_code: error.raw_os_error(),
+            source: error.into(),
         }
+    }
+}
+
+impl Failure {
+    fn is_silent(&self) -> bool {
+        self.exit_code.is_none()
+            && self.signal.is_none()
+            && self.message.is_empty()
+            && self.io.is_none()
+            && self.cleanup.is_none()
+    }
+
+    /// The first I/O error, as the cause of the error that holds this.
+    fn cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let failure = self.io.as_ref().or(self.cleanup.as_ref())?;
+        Some(&*failure.source)
     }
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut detail = false;
-        for error in [self.io, self.cleanup].into_iter().flatten() {
+        for error in [&self.io, &self.cleanup].into_iter().flatten() {
             if detail {
                 f.write_str(", ")?;
             }
-            write!(f, "{} failed ({:?}", error.operation, error.kind)?;
-            if let Some(code) = error.os_code {
-                write!(f, ", OS error {code}")?;
-            }
-            f.write_str(")")?;
+            write!(f, "{} failed", error.operation)?;
             detail = true;
         }
         if detail {
@@ -490,7 +643,7 @@ impl fmt::Display for Failure {
             (Some((kind, value)), true) => write!(f, "{kind}: {value}, with no message"),
             (Some((kind, value)), false) => write!(f, "{} ({kind}: {value})", self.message),
             (None, true) => f.write_str("no further detail"),
-            (None, false) => f.write_str(&self.message),
+            (None, false) => write!(f, "{}", self.message),
         }
     }
 }
@@ -499,7 +652,15 @@ impl fmt::Display for Failure {
 ///
 /// Query the client's `is_usable()` after an operation to determine whether
 /// the connection can still be used.
-#[derive(Debug)]
+///
+/// If the session ends before the server has answered a request that changes
+/// something, the error is [`Error::Unconfirmed`], or for the rename of an atomic
+/// upload [`Error::CommitUnknown`]. With any other error the server has answered
+/// every such request of the call, or cannot have acted on it. There are two
+/// exceptions. Of the data of an upload the checkpoint says how much is known to be
+/// written, and more can be. And what an atomic upload does to its temporary file
+/// is in `Sftp::interrupted_upload`.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
     /// The connection settings cannot be used. Nothing was started.
@@ -508,22 +669,28 @@ pub enum Error {
     InvalidPath(&'static str),
     /// The handle belongs to another session.
     ForeignHandle,
-    /// The checkpoint belongs to another remote path.
+    /// The checkpoint was begun for another remote path, or with another
+    /// [`UploadOptions::exclusive`](crate::UploadOptions::exclusive).
     CheckpointMismatch,
+    /// A [`Session`](crate::session::Session) was given a request before the
+    /// server's version arrived. It can still be used.
+    NotReady,
+    /// A mistake of this crate.
+    Internal(&'static str),
     /// Could not generate a temporary upload name.
     RandomUnavailable,
     /// Starting the configured process or setting up its pipes failed. Which
     /// program that was is left out, as is every value in [`InvalidConfig`].
     Spawn {
         /// What the system said.
-        source: io::Error,
+        source: IoCause,
     },
     /// A named SFTP driver thread could not be started.
     WorkerSpawn {
         /// Name of the driver thread.
         name: &'static str,
         /// The thread creation error.
-        source: io::Error,
+        source: IoCause,
     },
     /// No SFTP session could be set up.
     Connect(Failure),
@@ -532,25 +699,57 @@ pub enum Error {
     /// The server refused the credentials.
     Authentication(Failure),
     /// A time limit expired.
-    TimedOut(Timeout),
+    TimedOut {
+        /// Which one.
+        limit: Timeout,
+        /// What was known by then. Nothing more was waited for.
+        failure: Failure,
+    },
     /// The connection ended while the session was in use.
     Closed(Failure),
     /// An earlier failure ended this session. Connect again.
     Disconnected,
     /// The server broke the protocol.
-    Protocol(String),
-    /// A directory listing contained an unsafe name. The text is escaped.
-    UnsafeName(String),
+    Protocol(Violation),
+    /// A directory listing contained an unsafe name.
+    UnsafeName(ForeignText),
     /// The server refused a request.
     Status {
         /// The server's outcome code.
         code: StatusCode,
-        /// The server's text, with control characters escaped.
-        message: String,
+        /// The server's text.
+        message: ForeignText,
         /// The request that was refused.
         operation: Op,
         /// The remote path involved.
         path: RemotePath,
+    },
+    /// The session ended after the server was sent this and before it answered.
+    /// The change may have been made or not.
+    Unconfirmed {
+        /// What the server was asked for.
+        change: Mutation,
+        /// What ended the session.
+        source: Box<Error>,
+    },
+    /// `write_at` failed after part of the data was written.
+    PartialWrite {
+        /// How many bytes, from the first on, the server says it has written. Of
+        /// a part that it refused it can have written the beginning: with
+        /// [`Error::Status`] as the source that is the one after these. No other
+        /// was sent.
+        confirmed: u64,
+        /// What the rest failed on.
+        source: Box<Error>,
+    },
+    /// The session was closed, and calls had been dropped before whose changes
+    /// nobody has asked about, not all of them known to be made. See
+    /// `Sftp::take_dropped_changes`.
+    Unsettled {
+        /// All that nobody has asked about.
+        dropped: DroppedChanges,
+        /// What else went wrong while closing.
+        source: Option<Box<Error>>,
     },
     /// A path exists but is not a directory.
     NotADirectory {
@@ -572,14 +771,21 @@ pub enum Error {
         /// Size the server reports.
         actual: u64,
     },
-    /// Reading the local source or writing the local sink failed.
-    Local(io::Error),
+    /// The local source or sink failed.
+    Local {
+        /// What was done with it.
+        operation: LocalOp,
+        /// Its own error.
+        source: IoCause,
+    },
     /// I/O on a named local file failed.
     LocalFile {
         /// The local file involved in the operation.
         path: std::path::PathBuf,
+        /// What was done with it.
+        operation: LocalOp,
         /// The underlying I/O error.
-        source: io::Error,
+        source: IoCause,
     },
     /// The connection was lost while an atomic upload was being published.
     /// Either the target was replaced or the temporary file is still there.
@@ -604,7 +810,7 @@ impl Error {
         Self::InvalidConfig(InvalidConfig {
             setting,
             fault: SettingFault::Unresolved,
-            source: Some(source),
+            source: Some(source.into()),
         })
     }
 
@@ -612,7 +818,7 @@ impl Error {
         Self::InvalidConfig(InvalidConfig {
             setting,
             fault: SettingFault::Unreadable,
-            source: Some(source),
+            source: Some(source.into()),
         })
     }
 
@@ -623,8 +829,9 @@ impl Error {
 
     pub(crate) fn with_local_path(self, path: &std::path::Path) -> Self {
         match self {
-            Self::Local(source) => Self::LocalFile {
+            Self::Local { operation, source } => Self::LocalFile {
                 path: path.to_owned(),
+                operation,
                 source,
             },
             error => error,
@@ -645,6 +852,7 @@ impl Error {
     pub fn status(&self) -> Option<StatusCode> {
         match self {
             Error::Status { code, .. } => Some(*code),
+            Error::PartialWrite { source, .. } => source.status(),
             _ => None,
         }
     }
@@ -656,20 +864,28 @@ impl fmt::Display for Error {
             Error::InvalidConfig(invalid) => write!(f, "invalid SFTP settings: {invalid}"),
             Error::RandomUnavailable => f.write_str("temporary upload name entropy unavailable"),
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
-            Error::WorkerSpawn { name, source } => write!(f, "cannot start {name}: {source}"),
+            Error::WorkerSpawn { name, .. } => write!(f, "cannot start the thread {name}"),
             Error::ForeignHandle => f.write_str("the file belongs to another session"),
-            Error::CheckpointMismatch => f.write_str("the checkpoint is for another file"),
-            Error::Spawn { source } => write!(f, "cannot start the SFTP process: {source}"),
+            Error::CheckpointMismatch => f.write_str("the checkpoint is for another transfer"),
+            Error::NotReady => f.write_str("the SFTP session has not begun yet"),
+            Error::Internal(text) => write!(f, "internal SFTP error: {text}"),
+            Error::Spawn { .. } => f.write_str("cannot start the SFTP process"),
             Error::Connect(failure) => write!(f, "cannot open an SFTP session: {failure}"),
             Error::HostKey(failure) => write!(f, "host key verification failed: {failure}"),
             Error::Authentication(failure) => write!(f, "authentication failed: {failure}"),
-            Error::TimedOut(what) => write!(f, "timed out: {what}"),
+            Error::TimedOut { limit, failure } => {
+                write!(f, "timed out: {limit}")?;
+                if failure.is_silent() {
+                    return Ok(());
+                }
+                write!(f, ": {failure}")
+            }
             Error::Closed(failure) => write!(f, "the SFTP connection closed: {failure}"),
             Error::Disconnected => f.write_str("the SFTP session has already ended"),
             Error::UnsafeName(name) => {
-                write!(f, "a directory listing holds the unsafe name {name:?}")
+                write!(f, "a directory listing holds the unsafe name \"{name}\"")
             }
-            Error::Protocol(text) => write!(f, "SFTP protocol error: {text}"),
+            Error::Protocol(violation) => write!(f, "SFTP protocol error: {violation}"),
             Error::Status {
                 code,
                 message,
@@ -684,6 +900,29 @@ impl fmt::Display for Error {
                     write!(f, "{message} (SFTP status {code})")
                 }
             }
+            Error::Unconfirmed { change, .. } => write!(
+                f,
+                "the SFTP session ended before the server confirmed: {change}"
+            ),
+            Error::PartialWrite { confirmed, .. } => {
+                write!(f, "writing failed after {confirmed} bytes")
+            }
+            Error::Unsettled { dropped, .. } => {
+                f.write_str("changes of dropped calls were refused, cut off or not confirmed:")?;
+                let mut separator = " ";
+                for change in dropped.changes.iter().filter(|change| !change.is_done()) {
+                    write!(f, "{separator}{}", change.change)?;
+                    separator = ", ";
+                }
+                for upload in dropped.uploads.iter().filter(|upload| !upload.is_done()) {
+                    write!(f, "{separator}atomic upload of {}", upload.path)?;
+                    separator = ", ";
+                }
+                if dropped.forgotten != 0 {
+                    write!(f, "{separator}{} forgotten", dropped.forgotten)?;
+                }
+                Ok(())
+            }
             Error::NotADirectory { path } => {
                 write!(f, "mkdir {path}: exists and is not a directory")
             }
@@ -691,6 +930,7 @@ impl fmt::Display for Error {
                 let what = match capability {
                     Capability::Extension(extension) => extension.name,
                     Capability::OpenFileSize => "stating the size of an open file",
+                    Capability::OpenFileTimes => "stating the times of an open file",
                 };
                 write!(f, "the server does not support {what}")
             }
@@ -699,13 +939,16 @@ impl fmt::Display for Error {
             Error::SizeMismatch { expected, actual } => {
                 write!(f, "sent {expected} bytes but the remote file has {actual}")
             }
-            Error::LocalFile { path, source } => {
-                write!(f, "local I/O on {} failed: {source}", path.display())
+            Error::Local { operation, .. } => write!(f, "{operation} failed"),
+            Error::LocalFile {
+                path, operation, ..
+            } => {
+                let path = Line(path.as_os_str().as_encoded_bytes());
+                write!(f, "{operation} {path} failed")
             }
-            Error::Local(error) => write!(f, "local I/O failed: {error}"),
-            Error::CommitUnknown { temporary, source } => write!(
+            Error::CommitUnknown { temporary, .. } => write!(
                 f,
-                "lost the connection while publishing {temporary}; the outcome is unknown: {source}"
+                "lost the connection while publishing {temporary}; the outcome is unknown"
             ),
         }
     }
@@ -717,29 +960,39 @@ impl std::error::Error for Error {
             Error::InvalidConfig(invalid) => invalid.source(),
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source }
-            | Error::Local(source)
-            | Error::LocalFile { source, .. } => Some(source),
-            Error::CommitUnknown { source, .. } => Some(source.as_ref()),
+            | Error::Local { source, .. }
+            | Error::LocalFile { source, .. } => Some(&**source),
+            Error::Connect(failure)
+            | Error::HostKey(failure)
+            | Error::Authentication(failure)
+            | Error::TimedOut { failure, .. }
+            | Error::Closed(failure) => failure.cause(),
+            Error::CommitUnknown { source, .. }
+            | Error::Unconfirmed { source, .. }
+            | Error::PartialWrite { source, .. } => Some(source.as_ref()),
+            Error::Unsettled { source, .. } => source.as_deref().map(|source| source as _),
             _ => None,
         }
     }
 }
 
+/// No kind here invites a retry that could do something twice or go on for ever:
+/// what is not known, and why `ssh` got no session, are `Other`.
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         let kind = match &error {
             Error::InvalidConfig(_)
             | Error::InvalidPath(_)
             | Error::ForeignHandle
-            | Error::CheckpointMismatch => io::ErrorKind::InvalidInput,
+            | Error::CheckpointMismatch
+            | Error::NotReady => io::ErrorKind::InvalidInput,
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source }
-            | Error::Local(source)
+            | Error::Local { source, .. }
             | Error::LocalFile { source, .. } => source.kind(),
-            Error::Connect(_) | Error::HostKey(_) => io::ErrorKind::ConnectionRefused,
             Error::Authentication(_) => io::ErrorKind::PermissionDenied,
-            Error::TimedOut(_) => io::ErrorKind::TimedOut,
-            Error::Closed(_) | Error::CommitUnknown { .. } => io::ErrorKind::ConnectionAborted,
+            Error::TimedOut { .. } => io::ErrorKind::TimedOut,
+            Error::Closed(_) => io::ErrorKind::ConnectionAborted,
             Error::Disconnected => io::ErrorKind::NotConnected,
             Error::Protocol(_)
             | Error::UnsafeName(_)
@@ -753,30 +1006,140 @@ impl From<Error> for io::Error {
             },
             Error::NotADirectory { .. } => io::ErrorKind::NotADirectory,
             Error::Unsupported(_) => io::ErrorKind::Unsupported,
-            Error::LimitExceeded(_) | Error::RandomUnavailable => io::ErrorKind::Other,
+            Error::Connect(_)
+            | Error::HostKey(_)
+            | Error::Unconfirmed { .. }
+            | Error::PartialWrite { .. }
+            | Error::Unsettled { .. }
+            | Error::CommitUnknown { .. }
+            | Error::Internal(_)
+            | Error::LimitExceeded(_)
+            | Error::RandomUnavailable => io::ErrorKind::Other,
         };
         io::Error::new(kind, error)
     }
 }
 
-/// Text for a log or a terminal: no control characters besides newline.
-pub(crate) fn sanitize(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for c in String::from_utf8_lossy(bytes).chars() {
-        if c.is_control() && c != '\n' {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
+pub(crate) fn protocol(violation: Violation) -> Error {
+    Error::Protocol(violation)
+}
+
+/// An error on its way to the caller, and whether it holds what ended the
+/// session. The caller of the client is told of that once, whichever call it is
+/// that tells: see `Client::deliver`.
+#[derive(Debug)]
+pub(crate) struct Fault {
+    pub(crate) error: Error,
+    pub(crate) ended: bool,
+}
+
+impl From<Error> for Fault {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            ended: false,
         }
     }
-    out
 }
 
-/// As [`sanitize`], on one line.
-pub(crate) fn sanitize_line(bytes: &[u8]) -> String {
-    sanitize(bytes).replace('\n', "\\n")
+impl Fault {
+    /// Put the error into another.
+    pub(crate) fn within(self, wrap: impl FnOnce(Box<Error>) -> Error) -> Self {
+        Self {
+            error: wrap(Box::new(self.error)),
+            ended: self.ended,
+        }
+    }
 }
 
-pub(crate) fn protocol(text: impl Into<String>) -> Error {
-    Error::Protocol(text.into())
+/// What the client's own functions give.
+pub(crate) type Res<T> = std::result::Result<T, Fault>;
+
+const _: () = {
+    const fn check<T: Send + Sync + 'static>() {}
+    check::<Error>();
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    fn failure(message: &str) -> Failure {
+        Failure {
+            message: ForeignText::new(message),
+            ..Failure::default()
+        }
+    }
+
+    #[test]
+    fn a_message_is_one_line_and_does_not_repeat_its_source() {
+        let cause = || IoCause::from(io::Error::other("sent1nel\nsecond line"));
+        let path = RemotePath::new("/a\nb").unwrap();
+        let closed = || Box::new(Error::Closed(failure("ssh said\nthis")));
+        let errors = [
+            Error::Spawn { source: cause() },
+            Error::WorkerSpawn {
+                name: "x",
+                source: cause(),
+            },
+            Error::Local {
+                operation: LocalOp::ReadSource,
+                source: cause(),
+            },
+            Error::LocalFile {
+                path: "/local\nfile".into(),
+                operation: LocalOp::OpenSource,
+                source: cause(),
+            },
+            Error::Closed(Failure {
+                io: Some(PipeFailure {
+                    operation: PipeOp::ReadOutput,
+                    source: cause(),
+                }),
+                ..failure("one\r\ntwo\u{2028}three")
+            }),
+            Error::Unconfirmed {
+                change: Mutation::RemoveFile { path: path.clone() },
+                source: closed(),
+            },
+            Error::PartialWrite {
+                confirmed: 3,
+                source: closed(),
+            },
+            Error::CommitUnknown {
+                temporary: path,
+                source: closed(),
+            },
+        ];
+        for error in errors {
+            let shown = error.to_string();
+            assert!(!shown.contains(char::is_control), "{shown}");
+            assert!(!shown.contains('\u{2028}'), "{shown}");
+            let source = error.source().expect("a cause").to_string();
+            assert!(!shown.contains(&source), "{shown}");
+            // The cause of a caller's own error is only there for who asks.
+            assert!(!format!("{error:?} {error:#?}").contains("sent1nel"));
+        }
+    }
+
+    #[test]
+    fn no_kind_asks_for_a_retry_of_what_cannot_work_or_may_have_happened() {
+        let closed = || Box::new(Error::Closed(Failure::default()));
+        let path = RemotePath::new("/a").unwrap();
+        for error in [
+            Error::Connect(Failure::default()),
+            Error::HostKey(Failure::default()),
+            Error::Unconfirmed {
+                change: Mutation::RemoveFile { path: path.clone() },
+                source: closed(),
+            },
+            Error::CommitUnknown {
+                temporary: path,
+                source: closed(),
+            },
+        ] {
+            assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Other);
+        }
+    }
 }

@@ -11,7 +11,7 @@ use crate::model::{Attrs, Handle, Limits, StatVfs};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::{Capability, Error, Limit, Op, Result};
+use crate::error::{Capability, Error, Limit, Op, Result, Violation};
 use crate::proto::{
     self, Decoder, Extension, Extensions, Message, Name, Reply, Request, Status, StatusCode,
 };
@@ -282,7 +282,7 @@ enum Expect {
 struct Pending {
     expect: Expect,
     abandoned: bool,
-    close: bool,
+    operation: Op,
     /// Where the request ends in all the bytes ever queued.
     end: u64,
 }
@@ -302,6 +302,8 @@ pub struct Session {
     extensions: Option<Extensions>,
     completed: u64,
     ended: bool,
+    /// The bytes of the opening message.
+    opening: u64,
 }
 
 impl Default for Session {
@@ -314,10 +316,12 @@ impl Session {
     /// A session whose opening message waits in [`Session::output`].
     pub fn new() -> Self {
         static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(0);
+        let output = proto::init();
         Self {
+            opening: output.len() as u64,
             identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed),
             decoder: Decoder::default(),
-            output: proto::init(),
+            output,
             written: 0,
             sent: 0,
             next_id: 0,
@@ -397,7 +401,7 @@ impl Session {
             return Err(Error::Disconnected);
         }
         if !self.is_ready() {
-            return Err(protocol("a request before the server's version"));
+            return Err(Error::NotReady);
         }
         if let Some(extension) = call.extension() {
             self.require_extension(extension)?;
@@ -419,6 +423,9 @@ impl Session {
     pub fn close_abandoned(&mut self, handle: &Handle) -> Result<()> {
         if self.ended {
             return Err(Error::Disconnected);
+        }
+        if !self.is_ready() {
+            return Err(Error::NotReady);
         }
         if self.pending.len() >= MAX_OUTSTANDING + CLOSE_RESERVE {
             return Err(Error::LimitExceeded(Limit::Cleanup));
@@ -444,7 +451,7 @@ impl Session {
         let pending = Pending {
             expect,
             abandoned,
-            close: matches!(request, Request::Close { .. }),
+            operation: request.operation(),
             end,
         };
         self.pending.insert(id, pending);
@@ -484,12 +491,10 @@ impl Session {
                     extensions,
                 } => {
                     if self.is_ready() {
-                        return Err(protocol("a second version message"));
+                        return Err(protocol(Violation::SecondVersion));
                     }
                     if version != proto::kinds::PROTOCOL_VERSION {
-                        return Err(protocol(format!(
-                            "the server speaks SFTP version {version}, not 3"
-                        )));
+                        return Err(protocol(Violation::Version(version)));
                     }
                     self.extensions = Some(extensions);
                 }
@@ -501,15 +506,26 @@ impl Session {
 
     fn accept(&mut self, id: u32, reply: Reply) -> Result<()> {
         let Some(pending) = self.pending.get(&id) else {
-            return Err(protocol(format!("a reply to unknown request {id}")));
+            return Err(protocol(Violation::UnknownReply(id)));
         };
+        let operation = pending.operation;
         // What was handed over may still be on its way out, so this does not
         // prove that the server has the request. It keeps a server that answers
         // ahead from making the output grow without end.
         if pending.end > self.sent {
-            return Err(protocol(format!("a reply to request {id}, not yet sent")));
+            return Err(protocol(Violation::EarlyReply(operation)));
         }
-        let mismatch = || protocol(format!("a reply that does not fit request {id}"));
+        // The draft forbids servers to send these two. One that lost what is
+        // behind it has not said what became of the request.
+        if let Reply::Status(status) = &reply
+            && matches!(
+                status.code,
+                StatusCode::NoConnection | StatusCode::ConnectionLost
+            )
+        {
+            return Err(protocol(Violation::ClientStatus(operation, status.code)));
+        }
+        let mismatch = || protocol(Violation::UnfitReply(operation));
         let answer = match (reply, pending.expect) {
             (Reply::Status(status), expect)
                 if expect == Expect::Status || status.code != StatusCode::Ok =>
@@ -537,7 +553,7 @@ impl Session {
         };
         let abandoned = pending.abandoned;
         let end = pending.end;
-        if pending.close
+        if operation == Op::Close
             && let Answer::Status(status) = &answer
             && status.code != StatusCode::Ok
         {
@@ -574,6 +590,36 @@ impl Session {
         self.replies
             .remove(&id.number)
             .map(|(_, answer)| (id.extract)(answer))
+    }
+
+    /// Say that no more than the first `count` bytes of all output can have
+    /// reached the server, whatever was handed over.
+    pub(crate) fn retract_sent(&mut self, count: u64) {
+        self.sent = self.sent.min(count);
+    }
+
+    /// Whether the driver was handed the last byte of a request. Without that
+    /// byte no server can have acted on it.
+    pub(crate) fn was_sent<R>(&self, id: Ticket<R>) -> bool {
+        id.end <= self.sent
+    }
+
+    /// Whether the server has been asked for something, in full, that it has not
+    /// answered.
+    pub(crate) fn awaits_reply(&self) -> bool {
+        !self.is_ready() && self.opening <= self.sent
+            || self
+                .pending
+                .values()
+                .any(|pending| pending.end <= self.sent)
+    }
+
+    /// Whether the reply to `id` is here and is a refusal.
+    pub(crate) fn was_refused<R>(&self, id: Ticket<R>) -> bool {
+        matches!(
+            self.replies.get(&id.number),
+            Some((end, Answer::Status(status))) if *end == id.end && status.code != StatusCode::Ok
+        )
     }
 
     /// Give up on every request made so far.

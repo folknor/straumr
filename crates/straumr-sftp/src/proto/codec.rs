@@ -10,9 +10,9 @@ use super::{Extension, ExtensionRecord, Extensions, Status, StatusCode};
 use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 
 pub use crate::error::Capability;
-use crate::error::{Error, Result, protocol, sanitize_line};
+use crate::error::{Error, Result, Violation, protocol};
 
-use crate::{Limit, Op, PathPair, RemotePath, SymlinkTarget};
+use crate::{ForeignText, Limit, Op, PathPair, RemotePath, SymlinkTarget};
 
 /// The largest message accepted, excluding its four-byte length prefix.
 pub const MAX_PACKET: usize = 256 * 1024;
@@ -71,7 +71,7 @@ impl Attrs {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let flags = r.u32()?;
         if flags & !ATTR_KNOWN != 0 {
-            return Err(protocol(format!("unknown attribute flags {flags:#x}")));
+            return Err(protocol(Violation::AttributeFlags(flags)));
         }
         let mut attrs = Self::default();
         if flags & ATTR_SIZE != 0 {
@@ -451,7 +451,7 @@ impl Message {
             });
         }
         if !(kind::STATUS..=kind::ATTRS).contains(&kind) && kind != kind::EXTENDED_REPLY {
-            return Err(protocol(format!("unexpected message type {kind}")));
+            return Err(protocol(Violation::MessageType(kind)));
         }
         let id = r.u32()?;
         let reply = match kind {
@@ -470,7 +470,7 @@ impl Message {
             kind::HANDLE => {
                 let handle = r.bytes()?;
                 if handle.len() > MAX_HANDLE {
-                    return Err(protocol("a handle is too long"));
+                    return Err(protocol(Violation::HandleTooLong));
                 }
                 Reply::Handle(Handle(handle.to_vec()))
             }
@@ -588,12 +588,11 @@ fn message_length(prefix: [u8; PREFIX], rest: &[u8]) -> Result<usize> {
         .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
     {
         let text = [&prefix, &rest[..rest.len().min(QUOTED_TEXT - PREFIX)]].concat();
-        return Err(protocol(format!(
-            "the server sent text instead of SFTP: {}",
-            sanitize_line(&text)
-        )));
+        return Err(protocol(Violation::NotSftp(ForeignText::new(text))));
     }
-    Err(protocol(format!("bad message length {length}")))
+    Err(protocol(Violation::MessageLength(u32::from_be_bytes(
+        prefix,
+    ))))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -603,7 +602,7 @@ impl<'a> Reader<'a> {
         let (head, tail) = self
             .0
             .split_first_chunk::<N>()
-            .ok_or_else(|| protocol("a message ends early"))?;
+            .ok_or_else(|| protocol(Violation::Truncated))?;
         self.0 = tail;
         Ok(*head)
     }
@@ -625,7 +624,7 @@ impl<'a> Reader<'a> {
         let (head, tail) = self
             .0
             .split_at_checked(length)
-            .ok_or_else(|| protocol("a message ends early"))?;
+            .ok_or_else(|| protocol(Violation::Truncated))?;
         self.0 = tail;
         Ok(head)
     }
@@ -634,7 +633,7 @@ impl<'a> Reader<'a> {
         if self.0.is_empty() {
             Ok(())
         } else {
-            Err(protocol("a message has bytes left over"))
+            Err(protocol(Violation::TrailingBytes))
         }
     }
 }

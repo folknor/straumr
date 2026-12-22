@@ -15,8 +15,8 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use common::{
-    HandClock, Scratch, Seen, attrs, handle, on, pattern, quick, read_request, sftp_server, status,
-    version,
+    HandClock, Scratch, attrs, handle, on, pattern, quick, scripted_async as scripted,
+    scripted_async_with as scripted_with, sftp_server, status, version,
 };
 use straumr_sftp::Attrs;
 use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
@@ -138,7 +138,7 @@ fn a_dropped_upload_resumes_exactly() {
             let mut checkpoint = UploadCheckpoint::default();
             let upload = sftp.upload_with(&path, &content[..], &options, &mut checkpoint);
             if drop_after(times, upload).await.is_none() {
-                let rest = &content[usize::try_from(checkpoint.offset)
+                let rest = &content[usize::try_from(checkpoint.offset())
                     .expect("the offset is within the content")..];
                 sftp.upload_with(&path, rest, &options, &mut checkpoint)
                     .await
@@ -208,7 +208,7 @@ fn time_limits_hold() {
         let mut command = straumr_test_support::require_peer("sleep");
         command.arg("30");
         let error = Sftp::from_command(command, options).await.unwrap_err();
-        assert!(matches!(error, Error::TimedOut(_)), "{error}");
+        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
 
         let mut sftp = connect().await;
         sftp.set_deadline(Duration::from_millis(200));
@@ -224,7 +224,7 @@ fn time_limits_hold() {
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::TimedOut(_)), "{error}");
+        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
         assert!(matches!(
             sftp.stat(common::remote("/")).await,
             Err(Error::Disconnected)
@@ -273,46 +273,6 @@ fn any_stream_will_do() {
         // child's input only when it is dropped.
         child.kill().await.unwrap();
     });
-}
-
-/// A server on the other end of a small in-memory pipe. `answer` gets each
-/// request, and returns the reply, or `None` to hang up.
-async fn scripted<F: Future<Output = Option<Vec<u8>>> + Send>(
-    extensions: &'static [(&'static str, &'static str)],
-    answer: impl FnMut(Seen) -> F + Send + 'static,
-) -> Sftp {
-    scripted_with(quick(), extensions, answer).await
-}
-
-async fn scripted_with<F: Future<Output = Option<Vec<u8>>> + Send>(
-    options: SessionOptions,
-    extensions: &'static [(&'static str, &'static str)],
-    mut answer: impl FnMut(Seen) -> F + Send + 'static,
-) -> Sftp {
-    let (client, mut server) = tokio::io::duplex(100);
-    let (read, write) = tokio::io::split(client);
-    tokio::spawn(async move {
-        let mut init = [0; 9];
-        server.read_exact(&mut init).await.unwrap();
-        server.write_all(&version(extensions)).await.unwrap();
-        loop {
-            let mut length = [0; 4];
-            if server.read_exact(&mut length).await.is_err() {
-                return;
-            }
-            let mut packet = length.to_vec();
-            packet.resize(4 + u32::from_be_bytes(length) as usize, 0);
-            server.read_exact(&mut packet[4..]).await.unwrap();
-            let request = read_request(&mut packet.as_slice()).unwrap();
-            let Some(reply) = answer(request).await else {
-                return;
-            };
-            if server.write_all(&reply).await.is_err() {
-                return;
-            }
-        }
-    });
-    Sftp::from_io(read, write, options).await.unwrap()
 }
 
 #[test]
@@ -489,6 +449,11 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
             }
         }
         assert!(!alive(), "neither killed nor reaped");
+        // Nobody has been told yet that the session has ended.
+        assert!(matches!(
+            sftp.stat(common::remote("/")).await,
+            Err(Error::Closed(_))
+        ));
         assert!(matches!(
             sftp.stat(common::remote("/")).await,
             Err(Error::Disconnected)
@@ -540,7 +505,7 @@ fn the_deadline_wakes_an_upload_that_waits_for_its_source() {
             (sftp, result)
         })
         .await;
-        assert!(matches!(result, Err(Error::TimedOut(_))));
+        assert!(matches!(result, Err(Error::TimedOut { .. })));
         assert!(!sftp.is_usable());
     });
 }
@@ -626,7 +591,13 @@ fn a_deadline_days_away_is_met_when_it_comes() {
             .expect("woken for the deadline")
             .unwrap_err();
         assert!(
-            matches!(error, Error::TimedOut(straumr_sftp::Timeout::Deadline)),
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: straumr_sftp::Timeout::Deadline,
+                    ..
+                }
+            ),
             "{error}"
         );
         let slack = Duration::from_millis(5);
@@ -667,11 +638,7 @@ fn local_files_resume_and_preserve_unopened_destination() {
         let target = scratch.path("target");
         fs::write(&source, b"abcdef").unwrap();
         sftp.upload(&remote, &b"abc"[..]).await.unwrap();
-        let mut upload = UploadCheckpoint {
-            path: Some(remote.clone()),
-            offset: 3,
-            ..UploadCheckpoint::default()
-        };
+        let mut upload = UploadCheckpoint::resume(remote.clone(), 3, false);
         assert_eq!(
             sftp.upload_file(&source, &remote, &UploadOptions::default(), &mut upload)
                 .await
@@ -781,7 +748,13 @@ fn a_moved_clock_wakes_an_upload_that_waits_for_its_source() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, Error::TimedOut(Timeout::Deadline)),
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Deadline,
+                    ..
+                }
+            ),
             "{error}"
         );
         assert_eq!(clock.sleeps(), 0);
@@ -801,7 +774,13 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, Error::TimedOut(Timeout::Connect)),
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Connect,
+                    ..
+                }
+            ),
             "{error}"
         );
 
@@ -811,7 +790,16 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         let error = in_a_task(async move { sftp.stat(common::remote("/a")).await })
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::TimedOut(Timeout::Idle)), "{error}");
+        assert!(
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Idle,
+                    ..
+                }
+            ),
+            "{error}"
+        );
 
         let dir = Scratch::new();
         let marker = dir.path("marker");
@@ -871,7 +859,10 @@ fn time_that_runs_out_while_the_source_is_asked_is_noticed_at_once() {
         });
         assert!(matches!(
             result.await,
-            Err(Error::TimedOut(Timeout::Deadline))
+            Err(Error::TimedOut {
+                limit: Timeout::Deadline,
+                ..
+            })
         ));
     });
 }
@@ -896,7 +887,16 @@ fn without_a_clock_a_session_runs_on_the_time_of_its_runtime() {
         sftp.set_deadline(Duration::from_secs(5));
         let begun = tokio::time::Instant::now();
         let error = sftp.stat(common::remote("/a")).await.unwrap_err();
-        assert!(matches!(error, Error::TimedOut(Timeout::Idle)), "{error}");
+        assert!(
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Idle,
+                    ..
+                }
+            ),
+            "{error}"
+        );
         let took = begun.elapsed();
         let idle = Duration::from_secs(5);
         assert!(took >= idle && took < idle + Duration::from_millis(5));
@@ -914,7 +914,16 @@ fn dropped_operations_add_up_to_the_idle_timeout() {
         tokio::time::sleep(3600 * second).await;
         let begun = tokio::time::Instant::now();
         let error = sftp.stat(common::remote("/a")).await.unwrap_err();
-        assert!(matches!(error, Error::TimedOut(Timeout::Idle)), "{error}");
+        assert!(
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Idle,
+                    ..
+                }
+            ),
+            "{error}"
+        );
         let took = begun.elapsed();
         assert!(took > second / 2 && took < second * 3 / 2, "{took:?}");
     });
@@ -938,7 +947,16 @@ fn dropped_operations_add_up_to_the_idle_timeout() {
         let stat = sftp.stat(common::remote("/a"));
         tokio::time::timeout(3 * second, stat).await.unwrap_err();
         let error = sftp.stat(common::remote("/a")).await.unwrap_err();
-        assert!(matches!(error, Error::TimedOut(Timeout::Idle)), "{error}");
+        assert!(
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Idle,
+                    ..
+                }
+            ),
+            "{error}"
+        );
         let took = begun.elapsed();
         assert!(took >= 5 * second && took < second * 11 / 2, "{took:?}");
     });
@@ -1000,7 +1018,10 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
         let polled = std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await;
         assert!(matches!(
             polled,
-            Poll::Ready(Err(Error::TimedOut(Timeout::Idle)))
+            Poll::Ready(Err(Error::TimedOut {
+                limit: Timeout::Idle,
+                ..
+            }))
         ));
     });
 }
@@ -1045,7 +1066,13 @@ fn the_deadline_ends_the_wait_for_a_local_file_to_open() {
         })
         .await;
         assert!(
-            matches!(error, Error::TimedOut(Timeout::Deadline)),
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Deadline,
+                    ..
+                }
+            ),
             "{error}"
         );
         // The remote file was not touched, and nothing more can be.
@@ -1137,7 +1164,7 @@ async fn last_words_inline() {
     match result.expect("woken by the end of stderr").unwrap() {
         Err(Error::Closed(failure)) => {
             assert_eq!(
-                (failure.message.as_str(), failure.exit_code),
+                (&*failure.message.to_string_lossy(), failure.exit_code),
                 ("bye", Some(7))
             );
         }

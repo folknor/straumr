@@ -9,8 +9,9 @@
 //! ending already. The next one that has something to ask of the server first
 //! waits for what the dropped one had sent, closes its files and removes its
 //! temporary file. A request that changes something may have been carried out
-//! all the same.
+//! all the same. [`Sftp::take_dropped_changes`] says whether it was.
 
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
@@ -53,7 +54,8 @@ impl Drop for Process {
 
 struct Pipes {
     timer: Timer,
-    /// Both are dropped when the session ends, which closes them.
+    /// Both are dropped when the session ends, which closes them, and the writer
+    /// as soon as it fails.
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
     write: Option<Pin<Box<dyn AsyncWrite + Send>>>,
     process: Option<Process>,
@@ -62,7 +64,8 @@ struct Pipes {
     /// What `written` was when `poll_step` last returned.
     reported: u64,
     unflushed: bool,
-    write_failed: bool,
+    /// All output is flushed, and the rest is closing.
+    finished: bool,
     failure: Option<PipeFailure>,
 }
 
@@ -70,10 +73,9 @@ impl Pipes {
     /// Write until there is nothing left or the pipe is full. Ready when all
     /// is written and flushed, or cannot be.
     fn poll_output(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Poll<()> {
-        let Some(write) = &mut self.write else {
-            return Poll::Ready(());
-        };
-        while !self.write_failed && !session.output().is_empty() {
+        while let Some(write) = &mut self.write
+            && !session.output().is_empty()
+        {
             let output = session.output();
             let chunk = &output[..output.len().min(crate::limits::IO_BUFFER)];
             match ready!(write.as_mut().poll_write(cx, chunk)) {
@@ -83,20 +85,22 @@ impl Pipes {
                     self.unflushed = true;
                 }
                 // Replies to earlier requests may still come, and then the end
-                // of the other pipe.
+                // of the other pipe. Closing this one lets the server get there.
                 Err(error) => {
                     self.failure
-                        .get_or_insert(PipeFailure::new(PipeOp::WriteInput, &error));
-                    self.write_failed = true;
+                        .get_or_insert(PipeFailure::new(PipeOp::WriteInput, error));
+                    self.write = None;
                 }
-                Ok(_) => self.write_failed = true,
+                Ok(_) => self.write = None,
             }
         }
-        if self.unflushed && !self.write_failed {
+        if let Some(write) = &mut self.write
+            && self.unflushed
+        {
             if let Err(error) = ready!(write.as_mut().poll_flush(cx)) {
                 self.failure
-                    .get_or_insert(PipeFailure::new(PipeOp::FlushInput, &error));
-                self.write_failed = true;
+                    .get_or_insert(PipeFailure::new(PipeOp::FlushInput, error));
+                self.write = None;
             }
             self.unflushed = false;
         }
@@ -138,13 +142,16 @@ impl Transport for Pipes {
             }
             Poll::Ready(Err(error)) => {
                 self.failure
-                    .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, &error));
+                    .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, error));
                 return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
             }
             Poll::Ready(Ok(())) => {
                 return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
             }
             Poll::Pending => {}
+        }
+        if self.is_over(session) {
+            return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
         }
         if wrote {
             return Poll::Ready(Ok(()));
@@ -167,20 +174,23 @@ impl Transport for Pipes {
                 Poll::Ready(Ok(())) if !buf.filled().is_empty() => session.receive(buf.filled())?,
                 Poll::Ready(Err(error)) => {
                     self.failure
-                        .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, &error));
+                        .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, error));
                     return Err(Error::Closed(Failure {
-                        io: self.failure,
+                        io: self.failure.clone(),
                         ..Failure::default()
                     }));
                 }
                 Poll::Ready(Ok(())) => {
                     return Err(Error::Closed(Failure {
-                        io: self.failure,
+                        io: self.failure.clone(),
                         ..Failure::default()
                     }));
                 }
                 Poll::Pending => break,
             }
+        }
+        if self.is_over(session) {
+            return Err(Error::Closed(Failure::default()));
         }
         Ok(())
     }
@@ -189,40 +199,62 @@ impl Transport for Pipes {
         self.timer.poll(cx, deadline)
     }
 
+    fn is_mute(&self, _: &mut Session) -> bool {
+        self.write.is_none()
+    }
+
+    fn is_broken(&self) -> bool {
+        self.write.is_none()
+    }
+
+    fn is_over(&self, session: &mut Session) -> bool {
+        self.is_mute(session) && !session.awaits_reply()
+    }
+
     fn bytes_written(&self) -> u64 {
         self.written
     }
 
+    fn known_failure(&mut self) -> Failure {
+        let mut failure = Failure::default();
+        if let Some(process) = &mut self.process {
+            let exit = process.child.try_wait();
+            let mut state = process
+                .stderr
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.observe_wait(exit);
+            failure = state.failure();
+        }
+        failure.io = self.failure.clone().or(failure.io);
+        failure.cleanup = self.stop();
+        failure
+    }
+
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
         let late = self.poll_deadline(cx, deadline).is_ready();
-        let Some(process) = &mut self.process else {
-            return Poll::Ready(Failure {
-                io: self.failure,
-                ..Failure::default()
-            });
-        };
-        let exit = std::pin::pin!(process.child.wait()).poll(cx);
-        // A waker is somebody else's code. It is cloned and dropped outside
-        // the lock.
-        let waker = cx.waker().clone();
-        let mut state = process
-            .stderr
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Poll::Ready(result) = exit {
-            state.observe_wait(result.map(Some));
+        if let Some(process) = &mut self.process
+            && !late
+        {
+            let exit = std::pin::pin!(process.child.wait()).poll(cx);
+            // A waker is somebody else's code. It is cloned and dropped outside
+            // the lock.
+            let waker = cx.waker().clone();
+            let mut state = process
+                .stderr
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Poll::Ready(result) = exit {
+                state.observe_wait(result.map(Some));
+            }
+            if !state.is_complete() {
+                let old = state.waker.replace(waker);
+                drop(state);
+                drop(old);
+                return Poll::Pending;
+            }
         }
-        if state.is_complete() || late {
-            let mut failure = state.failure();
-            drop(state);
-            failure.io = self.failure.or(failure.io);
-            failure.cleanup = self.stop();
-            return Poll::Ready(failure);
-        }
-        let old = state.waker.replace(waker);
-        drop(state);
-        drop(old);
-        Poll::Pending
+        Poll::Ready(self.known_failure())
     }
 
     fn poll_close(
@@ -230,11 +262,15 @@ impl Transport for Pipes {
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<()> {
+    ) -> Poll<Result<()>> {
         if self.poll_deadline(cx, deadline).is_ready() {
-            return Poll::Ready(());
+            return Poll::Ready(Ok(()));
         }
         ready!(self.poll_output(cx, session));
+        if self.write.is_none() && !self.finished {
+            return Poll::Ready(Err(Error::Closed(Failure::default())));
+        }
+        self.finished = true;
         if let Some(write) = &mut self.write {
             drop(ready!(write.as_mut().poll_shutdown(cx)));
             self.write = None;
@@ -242,7 +278,7 @@ impl Transport for Pipes {
         if let Some(process) = &mut self.process {
             drop(ready!(std::pin::pin!(process.child.wait()).poll(cx)));
         }
-        Poll::Ready(())
+        Poll::Ready(Ok(()))
     }
 
     fn abort(&mut self) {
@@ -310,12 +346,11 @@ impl<T: AsyncWrite + Unpin> Sink for Async<T> {
 }
 
 macro_rules! wait {
-    (method $operation:expr) => {
-        $operation.await
-    };
-    ($operation:expr) => {
-        $operation.await
-    };
+    ($client:expr, $method:ident($($argument:expr),*)) => {{
+        $client.begin();
+        let result = $client.$method($($argument),*).await;
+        $client.deliver(result)
+    }};
 }
 
 /// An SFTP session on a Tokio runtime.
@@ -485,11 +520,27 @@ impl Sftp {
             written: 0,
             reported: 0,
             unflushed: false,
-            write_failed: false,
+            finished: false,
             failure: None,
         };
         let client = Client::start(pipes, options, deadline, startup).await?;
         Ok(Self { client })
+    }
+
+    /// Close an open file. For a file that was written, an error here can
+    /// be the only sign that the data was not stored.
+    ///
+    /// The file is closed even if the future is never polled. If it was opened
+    /// for writing, [`Sftp::take_dropped_changes`] says how that went.
+    pub fn close_file(
+        &mut self,
+        file: crate::RemoteFile,
+    ) -> impl Future<Output = Result<()>> + Send + use<'_> {
+        let id = self.client.begin_close(file);
+        async move {
+            let result = self.client.finish_close(id).await;
+            self.client.deliver(result)
+        }
     }
 
     /// Download into a local file, from the start or from `checkpoint`.
@@ -509,10 +560,11 @@ impl Sftp {
             file: None,
             pending_write: None,
         };
-        self.client
-            .download(path.borrow(), &mut sink, options, checkpoint)
-            .await
-            .map_err(|error| error.with_local_path(local))
+        wait!(
+            self.client,
+            download(path.borrow(), &mut sink, options, checkpoint)
+        )
+        .map_err(|error| error.with_local_path(local))
     }
 
     /// Upload a local file, from the start or from `checkpoint`.
@@ -524,17 +576,13 @@ impl Sftp {
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<u64> {
         let local = local.as_ref();
-        let result = async {
-            let mut opening = std::pin::pin!(open_tokio_upload(local, checkpoint.offset));
-            let file = self
-                .client
-                .before_settling(|cx| opening.as_mut().poll(cx))
-                .await?
-                .map_err(Error::Local)?;
-            self.upload_with(path, file, options, checkpoint).await
-        }
-        .await;
-        result.map_err(|error| error.with_local_path(local))
+        let mut opening = std::pin::pin!(open_tokio_upload(local, checkpoint.offset()));
+        let open = |cx: &mut Context<'_>| opening.as_mut().poll(cx);
+        wait!(
+            self.client,
+            upload_file(open, Async, path.borrow(), options, checkpoint)
+        )
+        .map_err(|error| error.with_local_path(local))
     }
 
     shared_methods!(

@@ -1,0 +1,629 @@
+//! What was asked of the server that changes something, and what became of it.
+//!
+//! Every such request has one entry in [`Changes`] from the moment it is queued.
+//! The entry stays until the call that asked has returned, so a call that is
+//! dropped at any await leaves it behind. Two kinds of change have no entry of
+//! interest here: the data of an upload, whose checkpoint is the account of it,
+//! and the steps of an atomic upload, which keeps its own.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use crate::error::Op;
+use crate::model::{Attrs, Handle, Mode, OpenOptions};
+use crate::proto::{Status, StatusCode};
+use crate::session::{Answer, Ticket};
+use crate::text::ForeignText;
+use crate::types::InterruptedUpload;
+use crate::{RemotePath, SymlinkTarget};
+
+/// A change that the server was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mutation {
+    /// Open a file and create or empty it.
+    Open {
+        /// The file.
+        path: RemotePath,
+        /// Among others, whether it had to be new.
+        options: OpenOptions,
+        /// The attributes for a file this creates.
+        attrs: Box<Attrs>,
+    },
+    /// Write to an open file with `write_at`.
+    Write {
+        /// The path the file was opened by.
+        path: RemotePath,
+        /// Whether the file was opened to append, which leaves the place to the
+        /// server and `offset` without a meaning.
+        append: bool,
+        /// Where the data was to begin.
+        offset: u64,
+        /// The bytes to write in all.
+        length: u64,
+        /// How many of them, from the first on, may have reached the server.
+        submitted: u64,
+        /// How many of them, from the first on, the server says it has written.
+        confirmed: u64,
+    },
+    /// Set attributes by path.
+    SetAttrs {
+        /// The file.
+        path: RemotePath,
+        /// The attributes to set.
+        attrs: Box<Attrs>,
+    },
+    /// Set attributes of an open file.
+    SetFileAttrs {
+        /// The path the file was opened by.
+        path: RemotePath,
+        /// The attributes to set.
+        attrs: Box<Attrs>,
+    },
+    /// Flush an open file to storage.
+    SyncFile {
+        /// The path the file was opened by.
+        path: RemotePath,
+    },
+    /// Close a file that was opened for writing. Some servers store the last
+    /// of the data only then.
+    CloseFile {
+        /// The path the file was opened by.
+        path: RemotePath,
+    },
+    /// Remove a file.
+    RemoveFile {
+        /// The file.
+        path: RemotePath,
+    },
+    /// Remove an empty directory.
+    RemoveDir {
+        /// The directory.
+        path: RemotePath,
+    },
+    /// Create a directory.
+    CreateDir {
+        /// The directory.
+        path: RemotePath,
+        /// The permission bits asked for.
+        mode: Option<Mode>,
+    },
+    /// The protocol's ordinary rename.
+    Rename {
+        /// The old name.
+        from: RemotePath,
+        /// The new name.
+        to: RemotePath,
+    },
+    /// Rename with replacement.
+    PosixRename {
+        /// The old name.
+        from: RemotePath,
+        /// The new name.
+        to: RemotePath,
+    },
+    /// Create a hard link.
+    HardLink {
+        /// The name there is.
+        from: RemotePath,
+        /// The name to make.
+        to: RemotePath,
+    },
+    /// Create a symbolic link.
+    Symlink {
+        /// What it holds.
+        target: SymlinkTarget,
+        /// The link to make.
+        link: RemotePath,
+    },
+}
+
+impl Mutation {
+    /// The request it was made with.
+    pub fn operation(&self) -> Op {
+        match self {
+            Self::Open { .. } => Op::Open,
+            Self::Write { .. } => Op::Write,
+            Self::SetAttrs { .. } => Op::SetStat,
+            Self::SetFileAttrs { .. } => Op::FsetStat,
+            Self::SyncFile { .. } => Op::Fsync,
+            Self::CloseFile { .. } => Op::Close,
+            Self::RemoveFile { .. } => Op::Remove,
+            Self::RemoveDir { .. } => Op::Rmdir,
+            Self::CreateDir { .. } => Op::Mkdir,
+            Self::Rename { .. } => Op::Rename,
+            Self::PosixRename { .. } => Op::PosixRename,
+            Self::HardLink { .. } => Op::HardLink,
+            Self::Symlink { .. } => Op::Symlink,
+        }
+    }
+
+    /// The path that a refusal names: of two it is the old one, and of a
+    /// symbolic link the link.
+    pub fn path(&self) -> &RemotePath {
+        match self {
+            Self::Open { path, .. }
+            | Self::Write { path, .. }
+            | Self::SetAttrs { path, .. }
+            | Self::SetFileAttrs { path, .. }
+            | Self::SyncFile { path }
+            | Self::CloseFile { path }
+            | Self::RemoveFile { path }
+            | Self::RemoveDir { path }
+            | Self::CreateDir { path, .. }
+            | Self::Rename { from: path, .. }
+            | Self::PosixRename { from: path, .. }
+            | Self::HardLink { from: path, .. }
+            | Self::Symlink { link: path, .. } => path,
+        }
+    }
+}
+
+impl fmt::Display for Mutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.operation(), self.path())?;
+        match self {
+            Self::Rename { to, .. } | Self::PosixRename { to, .. } | Self::HardLink { to, .. } => {
+                write!(f, " to {to}")
+            }
+            Self::Write {
+                length, confirmed, ..
+            } => write!(f, " ({confirmed} of {length} bytes confirmed)"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What became of a change whose call was dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// The server says that it made the change.
+    Done,
+    /// The call was dropped in the middle of a write. What
+    /// [`Mutation::Write`] calls confirmed is written. The rest was never sent
+    /// in full.
+    Stopped,
+    /// The server refused. Of a write, what was confirmed before is written, and
+    /// part of what was submitted after it can be.
+    Refused {
+        /// The server's outcome code.
+        code: StatusCode,
+        /// The server's text.
+        message: ForeignText,
+    },
+    /// The session ended before the request was sent in full, so the server
+    /// cannot have acted on it.
+    NotSent,
+    /// The server has not answered. If the session has ended it never will, and
+    /// nobody here can tell whether the change was made.
+    Unknown,
+}
+
+/// A change whose call was dropped after the server was asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DroppedChange {
+    /// Tells apart changes of one session that look the same. A later one has a
+    /// higher number.
+    pub id: u64,
+    /// What was asked for.
+    pub change: Mutation,
+    /// What became of it.
+    pub outcome: Outcome,
+}
+
+impl DroppedChange {
+    pub(crate) fn is_done(&self) -> bool {
+        self.outcome == Outcome::Done
+    }
+}
+
+/// What dropped calls have left behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DroppedChanges {
+    /// Single changes, the oldest first.
+    pub changes: Vec<DroppedChange>,
+    /// Atomic uploads, the oldest first. Their temporary names tell them apart.
+    pub uploads: Vec<InterruptedUpload>,
+    /// How many more there were. The session keeps about a thousand of each, and
+    /// first lets go of changes that were made, and of uploads that were
+    /// published or cleaned up without a trace.
+    pub forgotten: u64,
+}
+
+impl DroppedChanges {
+    /// Whether somebody has to know. An upload that was dropped and cleaned up
+    /// has left everything as it was.
+    pub(crate) fn matters(&self) -> bool {
+        self.forgotten != 0
+            || self.changes.iter().any(|change| !change.is_done())
+            || self
+                .uploads
+                .iter()
+                .any(|upload| !upload.is_done() && !upload.is_undone())
+    }
+}
+
+/// What a request of ours came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fate {
+    Done,
+    Refused(StatusCode, ForeignText),
+    NotSent,
+    Unknown,
+}
+
+impl From<Status> for Fate {
+    fn from(status: Status) -> Self {
+        Self::Refused(status.code, ForeignText::new(status.message))
+    }
+}
+
+/// How the exclusive creation of a file ended. A checkpoint shares it with the
+/// entry of the request that asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Creation {
+    Created,
+    /// Refused, or not sent.
+    NotCreated,
+    /// Nobody will ever know from here.
+    Lost,
+}
+
+pub(crate) type CreationCell = Arc<OnceLock<Creation>>;
+
+/// The steps of an atomic upload that move it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Open,
+    Commit,
+    Remove,
+}
+
+#[derive(Debug)]
+pub(crate) enum State {
+    /// An explicit close that waits for its turn.
+    Queued(Handle),
+    Waiting(Ticket<Answer>),
+    Final(Fate),
+}
+
+#[derive(Debug)]
+pub(crate) struct Entry {
+    id: u64,
+    pub(crate) change: Mutation,
+    /// Whether anybody is told if the call is dropped.
+    pub(crate) listed: bool,
+    pub(crate) step: Option<Step>,
+    pub(crate) cell: Option<CreationCell>,
+    pub(crate) state: State,
+}
+
+impl Entry {
+    /// Record the end of the request, and hand it on to the checkpoint. A
+    /// write counts its bytes.
+    pub(crate) fn conclude(&mut self, fate: Fate) {
+        if let Mutation::Write {
+            submitted,
+            confirmed,
+            ..
+        } = &mut self.change
+        {
+            match fate {
+                Fate::Done => *confirmed = *submitted,
+                Fate::NotSent => *submitted = *confirmed,
+                // A server can refuse a write after making part of it.
+                Fate::Refused(..) | Fate::Unknown => {}
+            }
+        }
+        if let Some(cell) = &self.cell {
+            let creation = match fate {
+                Fate::Done => Creation::Created,
+                Fate::Refused(..) | Fate::NotSent => Creation::NotCreated,
+                Fate::Unknown => Creation::Lost,
+            };
+            // Nobody else sets it, and an entry ends once.
+            let _first = cell.set(creation);
+        }
+        self.state = State::Final(fate);
+    }
+
+    /// The next part of a write is asked for.
+    pub(crate) fn write_on(&mut self, upto: u64, ticket: Ticket<Answer>) {
+        if let Mutation::Write { submitted, .. } = &mut self.change {
+            *submitted = upto;
+        }
+        self.state = State::Waiting(ticket);
+    }
+
+    /// What the caller of a dropped call is told.
+    fn outcome(&self) -> Outcome {
+        let State::Final(fate) = &self.state else {
+            return Outcome::Unknown;
+        };
+        let partial = match self.change {
+            Mutation::Write {
+                confirmed, length, ..
+            } => confirmed != 0 && confirmed != length,
+            _ => false,
+        };
+        match fate {
+            Fate::Done | Fate::NotSent if partial => Outcome::Stopped,
+            Fate::Done => Outcome::Done,
+            Fate::NotSent => Outcome::NotSent,
+            Fate::Refused(code, message) => Outcome::Refused {
+                code: *code,
+                message: message.clone(),
+            },
+            Fate::Unknown => Outcome::Unknown,
+        }
+    }
+
+    pub(crate) fn operation(&self) -> Op {
+        self.change.operation()
+    }
+
+    fn is_final(&self) -> bool {
+        matches!(self.state, State::Final(_))
+    }
+
+    fn told(&self) -> DroppedChange {
+        DroppedChange {
+            id: self.id,
+            change: self.change.clone(),
+            outcome: self.outcome(),
+        }
+    }
+}
+
+/// How many ended changes, and how many atomic uploads, are kept for a caller
+/// that does not ask.
+const MOST_KEPT: usize = 1024;
+
+/// The changes of the running call and of dropped ones.
+#[derive(Debug, Default)]
+pub(crate) struct Changes {
+    next: u64,
+    /// Entries from here on belong to the running call.
+    mark: u64,
+    entries: VecDeque<Entry>,
+    uploads: VecDeque<(u64, InterruptedUpload)>,
+    forgotten: u64,
+}
+
+impl Changes {
+    /// A call begins, so all there is belongs to dropped ones.
+    pub(crate) fn begin(&mut self) {
+        self.mark = self.next;
+        self.sweep();
+    }
+
+    /// The running call returns, and its caller learns the rest from that.
+    pub(crate) fn delivered(&mut self) {
+        let mark = self.mark;
+        self.entries.retain(|entry| entry.id < mark);
+        self.uploads.retain(|(id, _)| *id < mark);
+    }
+
+    /// Bound what dropped calls have left. Not to be called while one runs,
+    /// which still reads its own entries.
+    fn sweep(&mut self) {
+        self.entries
+            .retain(|entry| entry.listed || !entry.is_final());
+        let ended = self.entries.iter().filter(|entry| entry.is_final()).count();
+        for _ in MOST_KEPT..ended {
+            let done = |entry: &Entry| entry.is_final() && entry.outcome() == Outcome::Done;
+            let at = self
+                .entries
+                .iter()
+                .position(done)
+                .or_else(|| self.entries.iter().position(Entry::is_final));
+            if let Some(at) = at {
+                self.entries.remove(at);
+                self.forgotten += 1;
+            }
+        }
+        while self.uploads.len() > MOST_KEPT {
+            let harmless =
+                |(_, upload): &(u64, InterruptedUpload)| upload.is_done() || upload.is_undone();
+            let at = self.uploads.iter().position(harmless);
+            self.uploads.remove(at.unwrap_or(0));
+            self.forgotten += 1;
+        }
+    }
+
+    /// Take what is known. An entry without an answer stays as well.
+    pub(crate) fn take(&mut self) -> DroppedChanges {
+        self.sweep();
+        let changes = self
+            .entries
+            .iter()
+            .filter(|entry| entry.listed)
+            .map(Entry::told)
+            .collect();
+        self.entries.retain(|entry| !entry.is_final());
+        DroppedChanges {
+            changes,
+            uploads: self.uploads.drain(..).map(|(_, upload)| upload).collect(),
+            forgotten: std::mem::take(&mut self.forgotten),
+        }
+    }
+
+    pub(crate) fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next - 1
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        change: Mutation,
+        listed: bool,
+        step: Option<Step>,
+        cell: Option<CreationCell>,
+        state: State,
+    ) -> u64 {
+        let id = self.number();
+        self.entries.push_back(Entry {
+            id,
+            change,
+            listed,
+            step,
+            cell,
+            state,
+        });
+        id
+    }
+
+    pub(crate) fn upload_ended(&mut self, id: u64, upload: InterruptedUpload) {
+        self.uploads.push_back((id, upload));
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Entry> {
+        self.entries.iter_mut().find(|entry| entry.id == id)
+    }
+
+    /// The one that waits for the server. Every call settles it before it asks
+    /// for a change of its own, so there is never another.
+    pub(crate) fn waiting(&mut self) -> Option<(Ticket<Answer>, &mut Entry)> {
+        self.entries
+            .iter_mut()
+            .rev()
+            .find_map(|entry| match entry.state {
+                State::Waiting(ticket) => Some((ticket, entry)),
+                _ => None,
+            })
+    }
+
+    /// The oldest close that waits for its turn, among those before `end`.
+    pub(crate) fn queued(&self, end: u64) -> Option<(u64, Handle)> {
+        self.entries.iter().find_map(|entry| match &entry.state {
+            State::Queued(handle) if entry.id < end => Some((entry.id, handle.clone())),
+            _ => None,
+        })
+    }
+
+    /// Nothing more will be sent.
+    pub(crate) fn end_queued(&mut self) {
+        for entry in &mut self.entries {
+            if matches!(entry.state, State::Queued(_)) {
+                entry.conclude(Fate::NotSent);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Leftover, Publication};
+
+    fn path(name: &str) -> RemotePath {
+        RemotePath::new(name).unwrap()
+    }
+
+    fn drop_one(changes: &mut Changes, name: &str, fate: Fate) {
+        changes.begin();
+        let change = Mutation::RemoveFile { path: path(name) };
+        changes.push(change, true, None, None, State::Final(fate));
+    }
+
+    #[test]
+    fn what_was_made_is_forgotten_first_and_counted() {
+        let mut changes = Changes::default();
+        let refused = || Fate::Refused(StatusCode::Failure, ForeignText::default());
+        drop_one(&mut changes, "/first", refused());
+        for _ in 0..MOST_KEPT {
+            drop_one(&mut changes, "/x", Fate::Done);
+        }
+        let dropped = changes.take();
+        assert_eq!((dropped.changes.len(), dropped.forgotten), (MOST_KEPT, 1));
+        assert_eq!(*dropped.changes[0].change.path(), path("/first"));
+        assert_eq!(changes.take(), DroppedChanges::default());
+
+        for _ in 0..MOST_KEPT + 2 {
+            changes.begin();
+            let id = changes.number();
+            changes.upload_ended(
+                id,
+                InterruptedUpload {
+                    path: path("/a"),
+                    temporary: path("/b"),
+                    publication: Publication::Unknown,
+                    leftover: Leftover::Unknown,
+                },
+            );
+        }
+        let dropped = changes.take();
+        assert_eq!((dropped.uploads.len(), dropped.forgotten), (MOST_KEPT, 2));
+    }
+
+    #[test]
+    fn a_running_call_keeps_all_of_its_own() {
+        let mut changes = Changes::default();
+        changes.begin();
+        let push = |changes: &mut Changes| {
+            let change = Mutation::RemoveDir { path: path("/d") };
+            changes.push(change, true, None, None, State::Final(Fate::Done))
+        };
+        let first = push(&mut changes);
+        for _ in 0..MOST_KEPT * 2 {
+            push(&mut changes);
+        }
+        assert!(changes.get(first).is_some());
+        changes.delivered();
+        assert!(changes.get(first).is_none());
+        assert_eq!(changes.take(), DroppedChanges::default());
+    }
+
+    #[test]
+    fn a_write_is_told_as_far_as_it_came() {
+        let refused = || Fate::Refused(StatusCode::Failure, ForeignText::default());
+        for (before, fate, expected, bytes) in [
+            (0, Fate::NotSent, Outcome::NotSent, (0, 0)),
+            (3, Fate::NotSent, Outcome::Stopped, (3, 3)),
+            (0, Fate::Unknown, Outcome::Unknown, (3, 0)),
+            (3, Fate::Unknown, Outcome::Unknown, (6, 3)),
+            (3, Fate::Done, Outcome::Stopped, (6, 6)),
+            (6, Fate::Done, Outcome::Done, (9, 9)),
+            (
+                3,
+                refused(),
+                Outcome::Refused {
+                    code: StatusCode::Failure,
+                    message: ForeignText::default(),
+                },
+                (6, 3),
+            ),
+        ] {
+            let change = Mutation::Write {
+                path: path("/a"),
+                append: false,
+                offset: 0,
+                length: 9,
+                submitted: before + 3,
+                confirmed: before,
+            };
+            let mut entry = Entry {
+                id: 0,
+                change,
+                listed: true,
+                step: None,
+                cell: None,
+                state: State::Final(Fate::Unknown),
+            };
+            entry.conclude(fate);
+            assert_eq!(entry.outcome(), expected);
+            assert!(
+                matches!(entry.change, Mutation::Write { submitted, confirmed, .. }
+                if (submitted, confirmed) == bytes)
+            );
+        }
+    }
+}

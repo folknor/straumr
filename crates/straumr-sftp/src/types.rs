@@ -7,8 +7,9 @@ use std::time::Duration;
 use straumr_time::Clock;
 
 use crate::RemotePath;
+use crate::change::{Creation, CreationCell};
 use crate::error::{Error, Result, Setting, SettingFault};
-use crate::model::{Attrs, Handle, Mode, RemoteName};
+use crate::model::{Attrs, Handle, Mode, OpenOptions, RemoteName};
 
 /// A session timeout, positive and at most one day. One that ends past what the
 /// clock can represent ends at its last instant.
@@ -117,8 +118,8 @@ pub struct DownloadOptions {
     /// Fail if the file is larger than this, counted from its first byte.
     pub max_size: Option<u64>,
     /// Accept a file whose size or modification time changes during the
-    /// transfer. Otherwise that is [`Error::Changed`]. Files read with
-    /// [`Length::UntilEof`] are never checked.
+    /// transfer or since the checkpoint. Otherwise that is [`Error::Changed`].
+    /// Files read with [`Length::UntilEof`] are checked only when resuming.
     pub allow_changes: bool,
 }
 
@@ -151,33 +152,111 @@ pub struct DownloadCheckpoint {
     pub path: Option<RemotePath>,
     /// Bytes delivered to the sink.
     pub offset: u64,
-    /// The size of the remote file when it was opened.
+    /// The size of the remote file, as the server first stated it.
     pub size: Option<u64>,
-    /// The modification time when the file was opened, in Unix epoch seconds.
+    /// The modification time as the server first stated it, in Unix epoch
+    /// seconds.
     pub mtime: Option<u32>,
 }
 
 /// How far an upload has come.
 ///
-/// `offset` covers only an unbroken run of writes that the server has
-/// acknowledged. Acknowledged does not mean stored durably.
+/// [`offset`](Self::offset) covers only an unbroken run of writes that the
+/// server has acknowledged. Acknowledged does not mean stored durably.
 ///
 /// Keep it to resume: give the same value again, with the source positioned
-/// at `offset`. The remote file is first cut back to `offset`. The caller must
-/// know that the source is unchanged, that nobody else writes the remote file,
-/// and, after a lost connection, that the server is done with the old one.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// at the offset. The remote file is first cut back to it. The caller must
+/// know that the source is unchanged, that nobody else writes the remote file
+/// or puts another in its place, and, after a lost connection, that the server
+/// is done with the old one.
+///
+/// It is bound to one path and one [`UploadOptions::exclusive`] by its first
+/// use. Anything else is [`Error::CheckpointMismatch`] from then on.
+///
+/// An exclusive upload knows the file it made, even if the server's answer came
+/// after the call was dropped: the session tells every clone of the checkpoint
+/// when it reads the answer, which its next operation does. As long as nobody
+/// has said that the file was made, each attempt asks for a new one, and fails
+/// if there is one.
+#[derive(Debug, Clone, Default)]
 pub struct UploadCheckpoint {
-    /// The remote path. Unset until the first attempt.
-    pub path: Option<RemotePath>,
-    /// Bytes the server has acknowledged.
-    pub offset: u64,
-    /// Whether the server has opened the file for this upload. An exclusive
-    /// upload that was cut short then continues in the file it made. If it was
-    /// cut short before the server's answer to the open, this stays false and
-    /// the file may exist; another attempt then fails.
-    pub created: bool,
+    path: Option<RemotePath>,
+    exclusive: Option<bool>,
+    offset: u64,
+    /// The caller says that the file is the one this upload made.
+    created: bool,
+    /// The creations that were asked for and may still have an answer.
+    creations: Vec<CreationCell>,
 }
+
+impl UploadCheckpoint {
+    /// A checkpoint from numbers that were kept elsewhere. That `offset` bytes
+    /// are in the file at `path`, and with `created` that an exclusive upload
+    /// made it, is then the caller's word.
+    pub fn resume(path: RemotePath, offset: u64, created: bool) -> Self {
+        Self {
+            path: Some(path),
+            offset,
+            created,
+            ..Self::default()
+        }
+    }
+
+    /// The remote path. Unset until the first attempt.
+    pub fn path(&self) -> Option<&RemotePath> {
+        self.path.as_ref()
+    }
+
+    /// Bytes the server has acknowledged.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Whether the server has said that an exclusive upload made the file. That
+    /// upload then continues in it. This can become true without another
+    /// attempt, when a session reads the answer to an earlier one.
+    pub fn created(&self) -> bool {
+        let made = |cell: &CreationCell| cell.get() == Some(&Creation::Created);
+        self.created || self.creations.iter().any(made)
+    }
+
+    pub(crate) fn offset_mut(&mut self) -> &mut u64 {
+        &mut self.offset
+    }
+
+    pub(crate) fn bind(&mut self, path: &RemotePath, exclusive: bool) -> Result<()> {
+        if self.path.as_ref().is_some_and(|bound| bound != path)
+            || self.exclusive.is_some_and(|bound| bound != exclusive)
+        {
+            return Err(Error::CheckpointMismatch);
+        }
+        self.path = Some(path.clone());
+        self.exclusive = Some(exclusive);
+        Ok(())
+    }
+
+    /// Remember a creation that was asked for. One that is still open stays: a
+    /// session that lives can tell yet that it was made.
+    pub(crate) fn asked(&mut self, cell: CreationCell) {
+        let open = |cell: &CreationCell| matches!(cell.get(), None | Some(Creation::Created));
+        self.creations.retain(open);
+        self.creations.push(cell);
+    }
+}
+
+/// Whether they are at the same point of the same upload. What a session has yet
+/// to say of the file does not matter, since it says it to both.
+impl PartialEq for UploadCheckpoint {
+    fn eq(&self, other: &Self) -> bool {
+        let same = |(a, b): (&CreationCell, &CreationCell)| Arc::ptr_eq(a, b);
+        (&self.path, self.exclusive, self.offset, self.created)
+            == (&other.path, other.exclusive, other.offset, other.created)
+            && self.creations.len() == other.creations.len()
+            && self.creations.iter().zip(&other.creations).all(same)
+    }
+}
+
+impl Eq for UploadCheckpoint {}
 
 /// What is known about the target of an atomic upload that did not finish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +282,7 @@ pub enum Leftover {
 
 /// The record of an atomic upload that failed or whose future was dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InterruptedUpload {
     /// The path that was to be replaced.
     pub path: RemotePath,
@@ -212,6 +292,17 @@ pub struct InterruptedUpload {
     pub publication: Publication,
     /// The state of `temporary`.
     pub leftover: Leftover,
+}
+
+impl InterruptedUpload {
+    pub(crate) fn is_done(&self) -> bool {
+        self.publication == Publication::Published && self.leftover == Leftover::None
+    }
+
+    /// Whether everything is as it was before.
+    pub(crate) fn is_undone(&self) -> bool {
+        self.publication == Publication::NotPublished && self.leftover == Leftover::None
+    }
 }
 
 /// One entry of a directory.
@@ -226,13 +317,15 @@ pub struct DirEntry {
 /// An open remote file. It belongs to the session that opened it.
 ///
 /// Use `close_file` to receive the server's close status. Dropping the file
-/// schedules a best-effort close on the owning session's next operation.
+/// schedules a best-effort close on the owning session's next operation, and
+/// nobody learns how that ends.
 #[derive(Debug)]
 #[must_use = "dropping this file schedules it for cleanup"]
 pub struct RemoteFile {
     pub(crate) handle: Handle,
     pub(crate) dropped_files: Option<std::sync::Weak<std::sync::Mutex<Vec<Handle>>>>,
     pub(crate) path: RemotePath,
+    pub(crate) options: OpenOptions,
 }
 
 impl Drop for RemoteFile {

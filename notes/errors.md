@@ -21,22 +21,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 Behaviour, or a promise in the documentation, that is wrong whatever shape the
 error types get.
 
-### straumr-sftp
-
-**ERR-2 - Misleading `io` kinds, and a lost explanation.** As an `io::Error`,
-`HostKey` and every `Connect` failure become `ConnectionRefused`, the kind that
-invites a retry. A connect timeout drops what `ssh` had said, since `Client::fail`
-collects it for `Closed` only.
-
-**ERR-3 - A local mistake is called the server's.** `Session::request` uses
-`Protocol`, documented as a violation by the server, for a request made before the
-server's version arrived. `driver/blocking.rs::run` uses it for an internal
-invariant.
-
-**ERR-4 - A failed sink or source loses its own error.** `Client::local` builds a
-new `io::Error` from the kind and text of the old one, so the system's code or a
-typed cause is gone.
-
 ### straumr-tls
 
 **ERR-5 - On macOS a verifier that could not run blames the certificate.** With no
@@ -149,17 +133,10 @@ in straumr-http's `tls.rs` puts "unexpected ALPN" in an `io::Error`. The session
 given then offered more than the caller says, through a factory or a session built
 apart, so it is a wrong setting and not the origin's fault.
 
-**ERR-46 - `Protocol` of straumr-sftp holds only text.** A caller cannot tell which
-rule the server broke.
-
 **ERR-47 - Foreign sources appear in `Debug`.** The error types of straumr-http,
 straumr-proxy and straumr-ws and the server's `ListenerEvent` derive `Debug`, so the
 error of a custom TLS factory, resolver or connector is printed with whatever it
 quotes. straumr-proxy says so in its rustdoc, the others do not.
-
-**ERR-48 - SFTP messages hold paths and text from the other side.** The end of what
-`ssh` wrote, status texts and remote and local paths are in `Display`. `Failure.message`
-keeps its line breaks, so a server can write lines of its own into a log.
 
 **ERR-49 - Errors about imported certificates are private types.** `ExtraRootError` in
 straumr-tls's `system/mod.rs` and `IdentityInput` in straumr-server's `tls.rs` know the
@@ -255,10 +232,6 @@ Proposal: name the limit, and split the others. Both.
 lookup, dial, login, CONNECT and TLS; the server's body timeout covers the total and
 the progress window; the pool wait has no stage. Both.
 
-**ERR-37 - SFTP says when the outcome is unknown.** A connection that ends after a
-`remove`, `rename` or `mkdir` was sent gives the same error as a harmless read. Only
-the atomic upload has `CommitUnknown`.
-
 **ERR-38 - The Tokio server gets the event channel of the threaded ones.** It reports
 failures only to the process-wide diagnostics, with an `io::ErrorKind`. Both.
 
@@ -271,6 +244,6 @@ about this layer, the cause only in `source()`, as straumr-proxy does.
 
 **ERR-41 - `#[non_exhaustive]` where a set will grow.** Among them `ErrorKind`,
 `ConnectStage`, `SocksReply`, `RedirectRefusal`, `FailureCause`, `BodyError`,
-`RequestFailure`, `ListenerEvent`, and several in straumr-sftp and straumr-ws.
+`RequestFailure`, `ListenerEvent`, and several in straumr-ws.
 `Dispatch` can stay closed. Both. A compile-time check that every public error is
 `Send` and `Sync` belongs to the same change.

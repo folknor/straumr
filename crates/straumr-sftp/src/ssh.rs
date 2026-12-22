@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::ForeignText;
 use crate::SessionTimeout;
 use crate::error::{Error, Failure, RequiredBy, Result, Setting, SettingFault};
 use crate::process::HostKeyLog;
@@ -259,11 +260,25 @@ pub(crate) struct Startup {
 }
 
 impl Startup {
-    pub(crate) fn finish(&self) -> Option<String> {
+    pub(crate) fn finish(&self) -> Option<ForeignText> {
         self.log.as_deref().map(HostKeyLog::finish)
     }
 
-    pub(crate) fn classify(mut failure: Failure, log: Option<String>) -> Error {
+    /// Both what `ssh` has said of itself and what came through it, where the
+    /// two are apart.
+    pub(crate) fn join(failure: &mut Failure, log: Option<ForeignText>) {
+        let Some(log) = log.filter(|text| !text.is_empty()) else {
+            return;
+        };
+        let mut both = log.as_bytes().to_vec();
+        if !failure.message.is_empty() {
+            both.push(b'\n');
+            both.extend_from_slice(failure.message.as_bytes());
+        }
+        failure.message = ForeignText::new(both);
+    }
+
+    pub(crate) fn classify(mut failure: Failure, log: Option<ForeignText>) -> Error {
         if let Some(message) = log.filter(|text| !text.is_empty()) {
             let stderr = std::mem::replace(&mut failure.message, message);
             return match classify(failure) {
@@ -810,11 +825,13 @@ fn quote(path: &Path, setting: Setting) -> Result<String> {
 }
 
 fn classify(failure: Failure) -> Error {
-    let mut lines = failure.message.lines().map(str::trim_end);
+    let text = failure.message.to_string_lossy();
+    let mut lines = text.lines().map(|line| line.trim_end_matches(' '));
     if lines
         .clone()
         .any(|line| line == "Host key verification failed.")
     {
+        drop(text);
         return Error::HostKey(failure);
     }
     let denied = |line: &str| {
@@ -822,7 +839,9 @@ fn classify(failure: Failure) -> Error {
             .is_some_and(|(peer, methods)| !peer.contains(' ') && methods.ends_with(")."))
             || line.ends_with(": Too many authentication failures")
     };
-    if lines.any(denied) {
+    let denied = lines.any(denied);
+    drop(text);
+    if denied {
         return Error::Authentication(failure);
     }
     Error::Connect(failure)
@@ -1120,15 +1139,15 @@ mod tests {
     #[test]
     fn startup_uses_the_local_log_and_preserves_stderr_for_other_failures() {
         let stderr = Failure {
-            message: "remote subsystem failed".to_owned(),
+            message: ForeignText::new("remote subsystem failed"),
             ..Failure::default()
         };
         assert!(matches!(
-            Startup::classify(stderr.clone(), Some("Host key verification failed.".to_owned())),
+            Startup::classify(stderr.clone(), Some(ForeignText::new("Host key verification failed."))),
             Error::HostKey(failure) if failure.message == "Host key verification failed."
         ));
         assert!(matches!(
-            Startup::classify(stderr, Some("local process ended".to_owned())),
+            Startup::classify(stderr, Some(ForeignText::new("local process ended"))),
             Error::Connect(failure) if failure.message == "remote subsystem failed"
         ));
     }
@@ -1138,7 +1157,7 @@ mod tests {
         let mut tail = ProcessFailure::default();
         tail.push(&vec![b'x'; crate::process::STDERR_TAIL]);
         tail.push(b"\nlast\x1b[2J\n");
-        assert_eq!(tail.failure().message, "last\\u{1b}[2J");
+        assert_eq!(tail.failure().message.to_string(), "last\\u{1b}[2J");
     }
 
     #[test]

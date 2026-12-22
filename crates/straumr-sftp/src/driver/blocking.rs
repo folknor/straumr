@@ -23,7 +23,7 @@ use straumr_time::Deadline;
 use super::Timer;
 use crate::api::shared_methods;
 use crate::client::Client;
-use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
+use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::process::ProcessFailure;
 use crate::session::Session;
@@ -115,10 +115,35 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    /// Whether the writer has failed. It has counted what it got rid of, and the
+    /// rest of what it was handed went nowhere.
+    fn is_mute(&self, session: &mut Session) -> bool {
+        let state = self.lock();
+        if state.write_failed {
+            session.retract_sent(state.written);
+        }
+        state.write_failed
+    }
+
+    /// Keep the first failure. An error of the caller's own reader or writer can
+    /// do anything when it is dropped, so that happens without the lock.
+    ///
+    /// All that a failure means is said at once, so nobody sees half of it.
+    fn fail(&self, mut failure: Option<PipeFailure>, end: impl FnOnce(&mut State)) {
+        self.tell(|state| {
+            if state.failure.is_none() {
+                state.failure = failure.take();
+            }
+            end(state);
+        });
+        drop(failure);
+    }
+
     fn hand_over(&self, state: &mut State, session: &mut Session) {
         let room = SEND_BUFFER.saturating_sub(state.outgoing.len());
         let count = room.min(session.output().len());
-        if count != 0 && !state.write_failed {
+        // Nor is anything sent that a server which has ended cannot answer.
+        if count != 0 && !state.write_failed && !state.read_ended {
             // Copied, so the session's output keeps its allocation.
             state.outgoing.extend_from_slice(&session.output()[..count]);
             session.consume_output(count);
@@ -132,11 +157,11 @@ impl Shared {
             let mut failure = None;
             let count = retry(|| from.read(&mut buf))
                 .unwrap_or_else(|error| {
-                    failure = Some(PipeFailure::new(PipeOp::ReadOutput, &error));
                     straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
                         stderr: false,
                         kind: error.kind(),
                     });
+                    failure = Some(PipeFailure::new(PipeOp::ReadOutput, error));
                     0
                 })
                 .min(buf.len());
@@ -147,10 +172,9 @@ impl Shared {
             let end = count == 0 || state.stop;
             drop(state);
             // Nobody else adds to it, so there is still room.
-            self.tell(|state| {
+            self.fail(failure, |state| {
                 state.received.extend_from_slice(&buf[..count]);
                 state.read_ended = end;
-                state.failure = state.failure.or(failure);
             });
             if end {
                 return;
@@ -184,6 +208,7 @@ impl Shared {
                 break;
             }
             let mut rest = buffer.as_slice();
+            let mut failure = None;
             let mut failed = false;
             while !rest.is_empty() && !failed {
                 let part = &rest[..rest.len().min(crate::limits::IO_BUFFER)];
@@ -193,22 +218,19 @@ impl Shared {
                         self.tell(|state| state.written += count as u64);
                     }
                     Err(error) => {
-                        self.lock()
-                            .failure
-                            .get_or_insert(PipeFailure::new(PipeOp::WriteInput, &error));
+                        failure = Some(PipeFailure::new(PipeOp::WriteInput, error));
                         failed = true;
                     }
                     Ok(_) => failed = true,
                 }
             }
             if !failed && let Err(error) = retry(|| to.flush()) {
-                self.lock()
-                    .failure
-                    .get_or_insert(PipeFailure::new(PipeOp::FlushInput, &error));
+                failure = Some(PipeFailure::new(PipeOp::FlushInput, error));
                 failed = true;
             }
             if failed {
-                self.lock().write_failed = true;
+                // Before the writer is dropped, which can take a while.
+                self.fail(failure, |state| state.write_failed = true);
                 break;
             }
         }
@@ -333,10 +355,10 @@ impl Pipes {
             }
             // With a failed write, replies to earlier requests may still come,
             // and the end of the other pipe follows.
-            if state.read_ended {
+            drop(state);
+            if self.is_over(session) {
                 return Err(Error::Closed(Failure::default()).into());
             }
-            drop(state);
             if wrote {
                 return Ok(());
             }
@@ -344,13 +366,17 @@ impl Pipes {
         }
     }
 
-    fn close(&mut self, session: &mut Session, deadline: Deadline) {
+    fn close(&mut self, session: &mut Session, deadline: Deadline) -> Result<()> {
         loop {
-            if deadline.passed(self.now()) {
-                return;
-            }
+            let late = deadline.passed(self.now());
             let mut state = self.shared.lock();
             state.news = false;
+            if state.write_failed {
+                return Err(Error::Closed(Failure::default()));
+            }
+            if late {
+                return Ok(());
+            }
             self.shared.hand_over(&mut state, session);
             state.finish |= session.output().is_empty();
             let gone = state.writer_gone;
@@ -364,6 +390,7 @@ impl Pipes {
         self.wait_for_process(deadline, |process| {
             !matches!(process.child.try_wait(), Ok(None))
         });
+        Ok(())
     }
 
     /// Ask until `done` or `deadline`, once at least. The standard library
@@ -398,15 +425,17 @@ impl Pipes {
                 crate::process::stop(&mut process.child, Child::try_wait, Child::kill);
             failure = error;
             if reap
-                && let Err(Error::WorkerSpawn { source: error, .. }) =
-                    spawn("sftp-reap", move || {
-                        if let Err(error) = process.child.wait() {
-                            crate::process::report_stop_failure(&error);
-                        }
-                        drop(process.host_key_log.take());
-                    })
+                && let Err(Error::WorkerSpawn { source, .. }) = spawn("sftp-reap", move || {
+                    if let Err(error) = process.child.wait() {
+                        crate::process::report_stop_failure(&error);
+                    }
+                    drop(process.host_key_log.take());
+                })
             {
-                failure.get_or_insert(PipeFailure::new(PipeOp::StartReaper, &error));
+                failure.get_or_insert(PipeFailure {
+                    operation: PipeOp::StartReaper,
+                    source,
+                });
             }
         }
         failure
@@ -445,11 +474,11 @@ impl Transport for Pipes {
         let mut state = self.shared.lock();
         self.shared.hand_over(&mut state, session);
         let bytes = std::mem::take(&mut state.received);
-        let ended = state.read_ended;
+
         drop(state);
         self.shared.changed.notify_all();
         session.receive(&bytes)?;
-        if ended {
+        if self.is_over(session) {
             return Err(Error::Closed(Failure::default()));
         }
         Ok(())
@@ -463,20 +492,43 @@ impl Transport for Pipes {
         }
     }
 
+    fn is_mute(&self, session: &mut Session) -> bool {
+        self.shared.is_mute(session)
+    }
+
+    fn is_broken(&self) -> bool {
+        let state = self.shared.lock();
+        state.write_failed || state.read_ended
+    }
+
+    fn is_over(&self, session: &mut Session) -> bool {
+        let state = self.shared.lock();
+        let ended = state.read_ended && state.received.is_empty();
+        drop(state);
+        ended || self.is_mute(session) && !session.awaits_reply()
+    }
+
     fn bytes_written(&self) -> u64 {
         self.shared.lock().written
     }
 
+    fn known_failure(&mut self) -> Failure {
+        let mut failure = match &mut self.process {
+            Some(process) => process.failure().0,
+            None => Failure::default(),
+        };
+        // Before stopping, which can make the threads fail as well.
+        let own = self.shared.lock().failure.clone();
+        if own.is_some() {
+            failure.io = own;
+        }
+        failure.cleanup = self.stop();
+        failure
+    }
+
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
-        let mut last = Failure::default();
-        self.wait_for_process(deadline, |process| {
-            let (failure, complete) = process.failure();
-            last = failure;
-            complete
-        });
-        last.cleanup = self.stop();
-        last.io = self.shared.lock().failure.or(last.io);
-        Poll::Ready(last)
+        self.wait_for_process(deadline, |process| process.failure().1);
+        Poll::Ready(self.known_failure())
     }
 
     fn poll_close(
@@ -484,9 +536,8 @@ impl Transport for Pipes {
         _: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<()> {
-        self.close(session, deadline);
-        Poll::Ready(())
+    ) -> Poll<Result<()>> {
+        Poll::Ready(self.close(session, deadline))
     }
 
     fn abort(&mut self) {
@@ -583,7 +634,7 @@ fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()>
             });
             Error::WorkerSpawn {
                 name,
-                source: error,
+                source: error.into(),
             }
         })
 }
@@ -592,22 +643,21 @@ fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()>
 // Only the shared client futures may reach this dispatcher. Every blocking
 // transport and local adapter poll completes synchronously, so no wakeup or
 // executor is required to run one operation.
-fn run<R>(operation: impl Future<Output = Result<R>>) -> Result<R> {
+fn run<F: Future>(operation: F) -> std::result::Result<F::Output, Error> {
     match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(result) => result,
-        Poll::Pending => Err(Error::Protocol(
-            "internal error: a blocking operation did not finish".to_owned(),
-        )),
+        Poll::Ready(result) => Ok(result),
+        Poll::Pending => Err(Error::Internal("a blocking operation did not finish")),
     }
 }
 
 macro_rules! block {
-    (method $operation:expr) => {
-        $operation
-    };
-    ($operation:expr) => {
-        run($operation)
-    };
+    ($client:expr, $method:ident($($argument:expr),*)) => {{
+        $client.begin();
+        let result: Res<_> = run($client.$method($($argument),*))
+            .map_err(Into::into)
+            .and_then(|result| result);
+        $client.deliver(result)
+    }};
 }
 
 /// A blocking SFTP session.
@@ -771,10 +821,20 @@ impl Sftp {
         deadline: Deadline,
         startup: Option<&Startup>,
     ) -> Result<Self> {
-        run(Client::start(pipes, options, deadline, startup)).map(|client| Self { client })
+        run(Client::start(pipes, options, deadline, startup))?.map(|client| Self { client })
     }
 
     shared_methods!(block, Blocking, [Read], [Write]);
+
+    /// Close an open file. For a file that was written, an error here can
+    /// be the only sign that the data was not stored.
+    pub fn close_file(&mut self, file: crate::RemoteFile) -> Result<()> {
+        let id = self.client.begin_close(file);
+        let result: Res<()> = run(self.client.finish_close(id))
+            .map_err(Into::into)
+            .and_then(|result| result);
+        self.client.deliver(result)
+    }
 
     /// Download into a local file, from the start or from `checkpoint`.
     ///
@@ -789,13 +849,14 @@ impl Sftp {
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
+        let local = local.as_ref();
         let sink = BlockingFile {
-            path: local.as_ref(),
+            path: local,
             offset: checkpoint.offset,
             file: None,
         };
         self.download_with(path, sink, options, checkpoint)
-            .map_err(|error| error.with_local_path(local.as_ref()))
+            .map_err(|error| error.with_local_path(local))
     }
 
     /// Upload a local file, from the start or from `checkpoint`.
@@ -807,15 +868,13 @@ impl Sftp {
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<u64> {
         let local = local.as_ref();
-        let result = (|| {
-            let offset = checkpoint.offset;
-            let opening = self
-                .client
-                .before_settling(|_| Poll::Ready(open_blocking_upload(local, offset)));
-            let file = run(opening)?.map_err(Error::Local)?;
-            self.upload_with(path, file, options, checkpoint)
-        })();
-        result.map_err(|error: Error| error.with_local_path(local))
+        let offset = checkpoint.offset();
+        let open = |_: &mut Context<'_>| Poll::Ready(open_blocking_upload(local, offset));
+        block!(
+            self.client,
+            upload_file(open, Blocking, path.borrow(), options, checkpoint)
+        )
+        .map_err(|error| error.with_local_path(local))
     }
 }
 

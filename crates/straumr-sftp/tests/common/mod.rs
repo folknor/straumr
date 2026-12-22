@@ -193,6 +193,51 @@ pub fn answering(
     .unwrap()
 }
 
+/// A server on the other end of a small in-memory pipe. `answer` gets each
+/// request, and returns the reply, or `None` to hang up.
+#[cfg(feature = "tokio")]
+pub async fn scripted_async<F: Future<Output = Option<Vec<u8>>> + Send>(
+    extensions: &'static [(&'static str, &'static str)],
+    answer: impl FnMut(Seen) -> F + Send + 'static,
+) -> straumr_sftp::tokio::Sftp {
+    scripted_async_with(quick(), extensions, answer).await
+}
+
+#[cfg(feature = "tokio")]
+pub async fn scripted_async_with<F: Future<Output = Option<Vec<u8>>> + Send>(
+    options: SessionOptions,
+    extensions: &'static [(&'static str, &'static str)],
+    mut answer: impl FnMut(Seen) -> F + Send + 'static,
+) -> straumr_sftp::tokio::Sftp {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client, mut server) = tokio::io::duplex(100);
+    let (read, write) = tokio::io::split(client);
+    tokio::spawn(async move {
+        let mut init = [0; 9];
+        server.read_exact(&mut init).await.unwrap();
+        server.write_all(&version(extensions)).await.unwrap();
+        loop {
+            let mut length = [0; 4];
+            if server.read_exact(&mut length).await.is_err() {
+                return;
+            }
+            let mut packet = length.to_vec();
+            packet.resize(4 + u32::from_be_bytes(length) as usize, 0);
+            server.read_exact(&mut packet[4..]).await.unwrap();
+            let request = read_request(&mut packet.as_slice()).unwrap();
+            let Some(reply) = answer(request).await else {
+                return;
+            };
+            if server.write_all(&reply).await.is_err() {
+                return;
+            }
+        }
+    });
+    straumr_sftp::tokio::Sftp::from_io(read, write, options)
+        .await
+        .unwrap()
+}
+
 /// A temporary directory that goes away with this value.
 pub struct Scratch(straumr_test_support::Scratch);
 

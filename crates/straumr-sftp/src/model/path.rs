@@ -2,7 +2,8 @@
 
 use std::{fmt, sync::Arc};
 
-use crate::{Error, Result, error::sanitize_line};
+use crate::text::Line;
+use crate::{Error, ForeignText, Result};
 
 /// A nonempty remote path without NULs. No text conversion or normalization
 /// takes place. Display escapes controls and replaces invalid UTF-8.
@@ -95,6 +96,11 @@ impl RemotePath {
         let mut random = [0; 16];
         entropy(&mut random)?;
         let tag = format!(".straumr-{:032x}.part", u128::from_be_bytes(random));
+        // Entropy that a caller supplies can hit the name itself, and that file
+        // is not to be touched before it is replaced.
+        if tag.as_bytes() == file {
+            return Err(Error::InvalidPath("it is its own temporary name"));
+        }
         let mut bytes = self.as_bytes()[..self.end - file.len()].to_vec();
         bytes.extend_from_slice(tag.as_bytes());
         Ok(Self::from_valid(bytes.into()))
@@ -103,7 +109,7 @@ impl RemotePath {
 
 impl fmt::Display for RemotePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&sanitize_line(self.as_bytes()))
+        Line(self.as_bytes()).fmt(f)
     }
 }
 
@@ -159,7 +165,7 @@ impl RemoteName {
             || name.contains(&b'/')
             || name.contains(&0)
         {
-            return Err(Error::UnsafeName(sanitize_line(&name)));
+            return Err(Error::UnsafeName(ForeignText::new(name)));
         }
         Ok(Self(name))
     }
@@ -221,7 +227,7 @@ impl AsRef<[u8]> for RemoteName {
 
 impl fmt::Display for RemoteName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&sanitize_line(&self.0))
+        Line(&self.0).fmt(f)
     }
 }
 

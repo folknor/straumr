@@ -13,6 +13,19 @@ impl OpenOptions {
     const TRUNCATE: u32 = 0x10;
     const EXCLUSIVE: u32 = 0x20;
 
+    pub(crate) const fn writes(self) -> bool {
+        self.0 & Self::write().0 != 0
+    }
+
+    pub(crate) const fn appends(self) -> bool {
+        self.0 & 0x04 != 0
+    }
+
+    /// Whether opening the file can itself change something.
+    pub(crate) const fn changes(self) -> bool {
+        self.0 & (0x08 | Self::TRUNCATE) != 0
+    }
+
     /// Read an existing file.
     pub const fn read() -> Self {
         Self(0x01)

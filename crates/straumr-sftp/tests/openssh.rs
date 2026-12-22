@@ -328,7 +328,10 @@ fn unknown_and_changed_host_keys_are_refused() {
                 .host_key_policy(policy);
             match connect(&config).unwrap_err() {
                 Error::HostKey(failure) => {
-                    assert!(failure.message.contains(text), "{failure}");
+                    assert!(
+                        failure.message.to_string_lossy().contains(text),
+                        "{failure}"
+                    );
                     assert!(failure.exit_code == Some(255));
                 }
                 error => panic!("{known}: {error}"),
@@ -444,7 +447,7 @@ fn a_hanging_connection_is_given_up_on_time() {
         };
         let started = Instant::now();
         let error = Sftp::connect_with(&config, options).unwrap_err();
-        assert!(matches!(error, Error::TimedOut(_)), "{error}");
+        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 }
@@ -589,7 +592,7 @@ fn text_after_the_server_has_spoken_is_not_about_the_login() {
         .config(Auth::Default)
         .program(world.script("pose", &body));
     match connect(&config).unwrap_err() {
-        Error::Connect(failure) => assert!(failure.message.contains("Host key")),
+        Error::Connect(failure) => assert!(failure.message.to_string_lossy().contains("Host key")),
         error => panic!("{error}"),
     }
 }

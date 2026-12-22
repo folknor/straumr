@@ -2,25 +2,61 @@
 use super::super::*;
 use std::collections::VecDeque;
 
-struct Writes {
+/// The writes on their way. Their replies are taken in the poll that brought
+/// them, so that a dropped upload has them in its checkpoint too.
+struct Writes<'a> {
     window: usize,
     pending: VecDeque<(Ticket<()>, u64)>,
     next: u64,
+    /// The source has no more.
     ended: bool,
+    acknowledged: &'a mut u64,
+    /// The first refusal, once all in front of it are acknowledged.
+    refused: Option<Status>,
+    /// Whether any is refused. Then nothing more is worth sending.
+    stopped: bool,
+    /// Replies the session had completed at the last look.
+    seen: u64,
 }
 
-impl Writes {
+impl Writes<'_> {
     fn can_queue(&self) -> bool {
-        !self.ended && self.pending.len() < self.window
+        !self.ended && !self.stopped && self.pending.len() < self.window
     }
 
-    fn queue(&mut self, session: &mut Session, handle: &Handle, data: &[u8]) -> Result<()> {
-        let len = data.len() as u64;
-        let end = advance(self.next, len)?;
-        let id = session.request(calls::write(handle, self.next, data))?;
-        self.pending.push_back((id, len));
-        self.next = end;
-        Ok(())
+    /// Take in what has arrived, in order. Returns whether a write was refused.
+    fn absorb(&mut self, session: &mut Session) -> bool {
+        let completed = session.completed();
+        if self.stopped && self.refused.is_some() || self.seen == completed {
+            return self.stopped;
+        }
+        self.seen = completed;
+        while let Some(&(id, len)) = self.pending.front()
+            && let Some(reply) = session.take_reply(id)
+        {
+            self.pending.pop_front();
+            match reply {
+                Ok(()) => *self.acknowledged += len,
+                Err(status) => {
+                    self.refused = Some(status);
+                    break;
+                }
+            }
+        }
+        self.stopped =
+            self.refused.is_some() || self.pending.iter().any(|&(id, _)| session.was_refused(id));
+        self.stopped
+    }
+
+    /// The first refusal there is, even with writes in front of it that will
+    /// never be answered.
+    fn refusal(&mut self, session: &mut Session) -> Option<Status> {
+        self.absorb(session);
+        let mut pending = self.pending.iter();
+        self.refused.take().or_else(|| {
+            let &(id, _) = pending.find(|&&(id, _)| session.was_refused(id))?;
+            session.take_reply(id)?.err()
+        })
     }
 }
 
@@ -31,47 +67,65 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Result<u64> {
+    ) -> Res<u64> {
         // Nothing may be acknowledged yet, but an exclusive open cannot be
-        // repeated.
-        let resumed = checkpoint.offset > 0 || (options.exclusive && checkpoint.created);
-        let access = OpenOptions::write();
-        let open = if resumed {
-            access
-        } else if options.exclusive {
-            access.create_new()
-        } else {
-            access.truncate()
-        };
+        // repeated. This is asked after settling, which can bring the answer to
+        // an open whose call was dropped. One without an answer counts for
+        // nothing: the file may be somebody else's.
+        let resumed = checkpoint.offset() > 0 || (options.exclusive && checkpoint.created());
         let attrs = options
             .mode
             .map(Attrs::with_permissions)
             .unwrap_or_default();
-        let request = calls::open(path, open, &attrs);
-        let handle = match self.call(request).await? {
-            (_, Ok(handle)) => handle,
+        let access = OpenOptions::write();
+        if resumed {
+            match self.call(calls::open(path, access, &attrs)).await? {
+                (_, Ok(handle)) => self.transient.push(handle),
+                (op, Err(status)) => return Err(refused(op, &status, path)),
+            }
+        } else if options.exclusive {
+            self.open_changing(path, access.create_new(), &attrs, Some(checkpoint))
+                .await?;
+        } else {
+            self.open_changing(path, access.truncate(), &attrs, None)
+                .await?;
+        }
+        let handle = self.transient.last().cloned().ok_or(NO_HANDLE)?;
+        if resumed {
+            self.cut_back(path, &handle, checkpoint.offset()).await?;
+        }
+        self.send_file(path, &handle, source, options, checkpoint.offset_mut())
+            .await?;
+        Ok(checkpoint.offset())
+    }
+
+    /// Writes past the checkpoint may have left gaps. Drop them.
+    async fn cut_back(&mut self, path: &RemotePath, handle: &Handle, offset: u64) -> Res<()> {
+        let unsupported = Error::Unsupported(Capability::OpenFileSize);
+        let size = match self.call(calls::fstat(handle)).await? {
+            (_, Ok(attrs)) => attrs.size.ok_or(unsupported)?,
+            (_, Err(status)) if status.code.means_unsupported() => return Err(unsupported.into()),
             (op, Err(status)) => return Err(refused(op, &status, path)),
         };
-        self.transient.push(handle.clone());
-        checkpoint.created = true;
-        if resumed {
-            let size = self
-                .fstat_if_possible(&handle, path)
-                .await?
-                .size
-                .ok_or(Error::Unsupported(Capability::OpenFileSize))?;
-            if size < checkpoint.offset {
-                return Err(Error::Changed(Change::ShorterThanCheckpoint));
-            }
-            // Writes past the checkpoint may have left gaps. Drop them.
-            let attrs = Attrs::with_size(checkpoint.offset);
-            let request = calls::fset_stat(&handle, &attrs);
-            let reply = self.call(request).await?;
-            ok(reply, path)?;
+        if size < offset {
+            return Err(Error::Changed(Change::ShorterThanCheckpoint).into());
         }
-        self.send_file(path, &handle, source, options, &mut checkpoint.offset)
-            .await?;
-        Ok(checkpoint.offset)
+        self.set_handle_attrs(path, handle, Attrs::with_size(offset))
+            .await
+    }
+
+    async fn set_handle_attrs(
+        &mut self,
+        path: &RemotePath,
+        handle: &Handle,
+        attrs: Attrs,
+    ) -> Res<()> {
+        let request = calls::fset_stat(handle, &attrs);
+        let change = Mutation::SetFileAttrs {
+            path: path.clone(),
+            attrs: Box::new(attrs.clone()),
+        };
+        self.change(change, request).await
     }
 
     /// Write the source to an open file and close it.
@@ -82,41 +136,36 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         acknowledged: &mut u64,
-    ) -> Result<()> {
+    ) -> Res<()> {
         let mut writes = Writes {
             window: self.window(),
             pending: VecDeque::new(),
             next: *acknowledged,
             ended: false,
+            acknowledged,
+            refused: None,
+            stopped: false,
+            seen: self.session.completed(),
         };
-        let mut buf = vec![0; self.write_chunk()];
-        loop {
-            while writes.can_queue() {
-                let filled = self.fill(source, &mut buf).await?;
-                writes.ended = filled < buf.len();
-                if filled != 0 {
-                    writes.queue(&mut self.session, handle, &buf[..filled])?;
-                }
+        let result = self.send_data(handle, source, &mut writes).await;
+        match writes.refusal(&mut self.session) {
+            // What ended the session is told by the next call.
+            Some(status) if result.is_ok() || ended(&result) => {
+                return Err(refused(Op::Write, &status, path));
             }
-            let Some((id, len)) = writes.pending.pop_front() else {
-                break;
-            };
-            ok(self.wait(id).await?, path)?;
-            *acknowledged += len;
+            _ => result?,
         }
         let next = writes.next;
 
         if let Some(mode) = options.mode {
             // The mode given with the open is subject to the server's umask,
             // and ignored for a file that existed.
-            let attrs = Attrs::with_permissions(mode);
-            let request = calls::fset_stat(handle, &attrs);
-            let reply = self.call(request).await?;
-            ok(reply, path)?;
+            self.set_handle_attrs(path, handle, Attrs::with_permissions(mode))
+                .await?;
         }
         if options.fsync {
-            let reply = self.call(calls::fsync(handle)).await?;
-            ok(reply, path)?;
+            let change = Mutation::SyncFile { path: path.clone() };
+            self.change(change, calls::fsync(handle)).await?;
         }
         let after = self.fstat_if_possible(handle, path).await?;
         if let Some(actual) = after.size
@@ -125,12 +174,91 @@ impl<T: Transport> Client<T> {
             return Err(Error::SizeMismatch {
                 expected: next,
                 actual,
-            });
+            }
+            .into());
         }
         // Some servers report a full disk or quota only here.
-        let close = self.session.request(calls::close(handle))?;
+        let change = Mutation::CloseFile { path: path.clone() };
+        let id = self.ask(change, None, calls::close(handle)).await?;
         self.transient.retain(|other| other != handle);
-        let reply = self.wait(close).await?;
-        ok(reply, path)
+        self.accepted(id).await
     }
+
+    /// Send all of the source and wait for the answers, or up to a refusal and
+    /// the answers to what was sent before it.
+    async fn send_data<S: Source>(
+        &mut self,
+        handle: &Handle,
+        source: &mut S,
+        writes: &mut Writes<'_>,
+    ) -> Res<()> {
+        let mut buf = vec![0; self.write_chunk()];
+        loop {
+            writes.absorb(&mut self.session);
+            if writes.can_queue() {
+                let Some(filled) = self.fill(source, &mut buf, writes).await? else {
+                    continue;
+                };
+                writes.ended = filled < buf.len();
+                if filled != 0 {
+                    let end = advance(writes.next, filled as u64)?;
+                    let request = calls::write(handle, writes.next, &buf[..filled]);
+                    let id = self.admit(request).await?;
+                    writes.pending.push_back((id, filled as u64));
+                    writes.next = end;
+                }
+            } else if writes.refused.is_some() || writes.pending.is_empty() {
+                return Ok(());
+            } else {
+                self.step_watched(|session| {
+                    writes.absorb(session);
+                })
+                .await?;
+            }
+        }
+    }
+
+    /// Read until `buf` is full or the source ends. `None` if a write was
+    /// refused meanwhile.
+    async fn fill<S: Source>(
+        &mut self,
+        source: &mut S,
+        buf: &mut [u8],
+        writes: &mut Writes<'_>,
+    ) -> Res<Option<usize>> {
+        let operation = LocalOp::ReadSource;
+        let mut filled = 0;
+        while filled < buf.len() {
+            if !self.is_usable() {
+                return Err(self.ended().await);
+            }
+            let rest = &mut buf[filled..];
+            let room = rest.len();
+            let read = self.local(
+                operation,
+                |session| writes.absorb(session),
+                |cx| source.poll_read(cx, rest),
+            );
+            let Some(count) = read.await? else {
+                return Ok(None);
+            };
+            if count > room {
+                let text = "the source claims to have read more than it was asked for";
+                return Err(Error::Local {
+                    operation,
+                    source: std::io::Error::other(text).into(),
+                }
+                .into());
+            }
+            if count == 0 {
+                break;
+            }
+            filled += count;
+        }
+        Ok(Some(filled))
+    }
+}
+
+fn ended(result: &Res<()>) -> bool {
+    matches!(result, Err(fault) if fault.ended)
 }

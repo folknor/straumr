@@ -4,7 +4,8 @@ use std::io::{self, Read};
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use crate::error::{Failure, PipeFailure, PipeOp, sanitize};
+use crate::ForeignText;
+use crate::error::{Failure, PipeFailure, PipeOp};
 
 /// Process outcome and bounded stderr collected independently by the driver.
 #[derive(Debug, Default)]
@@ -12,6 +13,7 @@ pub(crate) struct ProcessFailure {
     exit: Option<ExitStatus>,
     wait_error: Option<PipeFailure>,
     bytes: Vec<u8>,
+    /// Whether `bytes` begins inside a line.
     cut: bool,
     read_error: Option<PipeFailure>,
     /// Whether the stream has ended.
@@ -30,7 +32,7 @@ impl ProcessFailure {
                 stderr: true,
                 kind: error.kind(),
             });
-            self.read_error = Some(PipeFailure::new(PipeOp::ReadStderr, &error));
+            self.read_error = Some(PipeFailure::new(PipeOp::ReadStderr, error));
             0
         });
         self.push(&buf[..count]);
@@ -41,8 +43,9 @@ impl ProcessFailure {
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
         if self.bytes.len() > STDERR_TAIL {
-            self.bytes.drain(..self.bytes.len() - STDERR_TAIL);
-            self.cut = true;
+            let surplus = self.bytes.len() - STDERR_TAIL;
+            self.cut = self.bytes[surplus - 1] != b'\n';
+            self.bytes.drain(..surplus);
         }
     }
 
@@ -51,7 +54,7 @@ impl ProcessFailure {
             Ok(Some(exit)) => self.exit = Some(exit),
             Ok(None) => {}
             Err(error) => {
-                self.wait_error = Some(PipeFailure::new(PipeOp::Wait, &error));
+                self.wait_error = Some(PipeFailure::new(PipeOp::Wait, error));
             }
         }
     }
@@ -61,14 +64,20 @@ impl ProcessFailure {
     }
 
     pub(crate) fn failure(&self) -> Failure {
-        let text = sanitize(self.bytes.strip_suffix(b"\r\n").unwrap_or(&self.bytes));
-        // sanitize has turned the CR of every CRLF into visible text.
-        let text = text.replace("\\r\n", "\n");
-        let mut text = text.trim();
+        // The CR of every CRLF goes, and no other.
+        let mut text = Vec::with_capacity(self.bytes.len());
+        for (at, &byte) in self.bytes.iter().enumerate() {
+            if byte != b'\r' || self.bytes.get(at + 1) != Some(&b'\n') {
+                text.push(byte);
+            }
+        }
+        let mut text = text.as_slice();
         if self.cut {
             // The first line has lost its start and could now read as another.
-            text = text.split_once('\n').map_or("", |(_, rest)| rest);
+            let end = text.iter().position(|&b| b == b'\n');
+            text = end.map_or(&[], |end| &text[end + 1..]);
         }
+        let text = text.trim_ascii();
         Failure {
             exit_code: self.exit.and_then(|exit| exit.code()),
             #[cfg(unix)]
@@ -77,8 +86,12 @@ impl ProcessFailure {
                 .and_then(|exit| std::os::unix::process::ExitStatusExt::signal(&exit)),
             #[cfg(not(unix))]
             signal: None,
-            message: text.to_owned(),
-            io: self.read_error.or(self.wait_error),
+            message: ForeignText::new(text),
+            io: self
+                .read_error
+                .as_ref()
+                .or(self.wait_error.as_ref())
+                .cloned(),
             cleanup: None,
         }
     }
@@ -109,18 +122,18 @@ pub(crate) fn stop<C>(
     let mut failure = match try_wait(child) {
         Ok(Some(_)) => return (false, None),
         Ok(None) => None,
-        Err(error) => Some(PipeFailure::new(PipeOp::Reap, &error)),
+        Err(error) => Some(PipeFailure::new(PipeOp::Reap, error)),
     };
     straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
     if let Err(error) = kill(child) {
-        failure.get_or_insert(PipeFailure::new(PipeOp::Kill, &error));
         report_stop_failure(&error);
+        failure.get_or_insert(PipeFailure::new(PipeOp::Kill, error));
     }
     match try_wait(child) {
         Ok(Some(_)) => (false, failure),
         Ok(None) => (true, failure),
         Err(error) => {
-            failure.get_or_insert(PipeFailure::new(PipeOp::Reap, &error));
+            failure.get_or_insert(PipeFailure::new(PipeOp::Reap, error));
             (true, failure)
         }
     }
@@ -147,7 +160,9 @@ pub(crate) fn prepare_process(
     command: &mut std::process::Command,
 ) -> impl Fn(std::io::Error) -> crate::Error + use<> {
     pipe_stdio(command);
-    |source| crate::Error::Spawn { source }
+    |source| crate::Error::Spawn {
+        source: source.into(),
+    }
 }
 
 pub(crate) struct HostKeyLog(std::path::PathBuf);
@@ -186,7 +201,7 @@ impl HostKeyLog {
         Some(log)
     }
 
-    pub(crate) fn finish(&self) -> String {
+    pub(crate) fn finish(&self) -> ForeignText {
         let mut bytes = Vec::new();
         if let Ok(file) = std::fs::File::open(self.0.join("ssh.log")) {
             drop(file.take(STDERR_TAIL as u64).read_to_end(&mut bytes));
@@ -239,7 +254,21 @@ mod tests {
         assert!(state.is_complete());
         let failure = state.failure();
         assert_eq!(failure.message, "detail");
-        assert_eq!(failure.io.unwrap().kind, io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            failure.io.unwrap().source.kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn a_whole_line_behind_a_cut_one_is_kept() {
+        for end in ["", "\n"] {
+            let mut state = ProcessFailure::default();
+            state.push(b"cut\n");
+            state.push(&vec![b'x'; STDERR_TAIL - 1]);
+            state.push(end.as_bytes());
+            assert_eq!(state.failure().message.as_bytes().len(), STDERR_TAIL - 1);
+        }
     }
 
     #[test]

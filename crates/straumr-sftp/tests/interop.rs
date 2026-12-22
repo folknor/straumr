@@ -326,7 +326,7 @@ fn an_atomic_upload_leaves_the_target_or_the_new_file() {
     }
     let source = io::repeat(1).take(200_000).chain(Broken);
     let error = sftp.upload_atomic(&target, source, &options).unwrap_err();
-    assert!(matches!(error, Error::Local(_)), "{error}");
+    assert!(matches!(error, Error::Local { .. }), "{error}");
     assert!(fs::read(dir.path("target")).unwrap() == pattern(100_000));
     assert_eq!(
         sftp.read_dir(dir.remote("")).unwrap().len(),
@@ -425,7 +425,7 @@ fn transfers_resume_after_the_server_is_killed() {
         )
         .unwrap_err();
     assert!(matches!(error, Error::Closed(_)), "{error}");
-    assert!(up.offset < 5_100_000);
+    assert!(up.offset() < 5_100_000);
 
     let (mut sftp, _) = start();
     let size = sftp
@@ -441,11 +441,7 @@ fn a_resume_drops_what_lies_beyond_the_checkpoint() {
     let content = pattern(50_000);
     // The end is wrong and too long, as after writes that overtook a lost one.
     fs::write(dir.path("up"), [&content[..30_000], &[0; 90_000]].concat()).unwrap();
-    let mut checkpoint = UploadCheckpoint {
-        path: Some(dir.remote("up")),
-        offset: 30_000,
-        created: true,
-    };
+    let mut checkpoint = UploadCheckpoint::resume(dir.remote("up"), 30_000, true);
     let mut sftp = connect();
     fs::write(dir.path("short"), b"short").unwrap();
     let before = checkpoint.clone();
@@ -541,9 +537,15 @@ fn processes_that_hang_fail_or_talk_are_handled() {
         assert!(started.elapsed() < Duration::from_secs(3), "{script}");
         error
     };
-    assert!(matches!(start("exec sleep 30", 200), Error::TimedOut(_)));
+    assert!(matches!(
+        start("exec sleep 30", 200),
+        Error::TimedOut { .. }
+    ));
     // A child that outlives the killed process and holds its pipes.
-    assert!(matches!(start("sleep 4 & wait", 200), Error::TimedOut(_)));
+    assert!(matches!(
+        start("sleep 4 & wait", 200),
+        Error::TimedOut { .. }
+    ));
     match start("echo went wrong >&2; exit 7", 5000) {
         Error::Connect(failure) => {
             assert_eq!(failure.message, "went wrong");

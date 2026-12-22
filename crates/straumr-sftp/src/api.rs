@@ -1,7 +1,8 @@
 //! The methods both drivers have, written down once.
 
-/// `$run` waits for an operation in the way of the driver; `$async` is the
-/// `async` keyword, or nothing.
+/// `$run` waits for an operation in the way of the driver, between
+/// `Client::begin` and `Client::deliver`; `$async` is the `async` keyword, or
+/// nothing. A public method runs exactly one.
 // Both drivers expose the same operations. The supplied dispatch macro is
 // the boundary between awaiting in Tokio and polling once in the blocking API.
 macro_rules! shared_methods {
@@ -30,7 +31,7 @@ macro_rules! shared_methods {
 
         /// Whether the session can still be used, as far as is known.
         pub fn is_usable(&self) -> bool {
-            self.client.is_usable()
+            self.client.looks_usable()
         }
 
         /// What became of the last atomic upload, if it did not succeed. The
@@ -40,29 +41,49 @@ macro_rules! shared_methods {
             self.client.interrupted_upload()
         }
 
+        /// What became of the changes whose calls were dropped after the
+        /// server was asked for them. A change that is not here was never asked
+        /// for, or the caller has been told before, or it is one of those counted
+        /// as [`forgotten`](crate::DroppedChanges::forgotten).
+        ///
+        /// One that the server has not answered yet is [`Outcome::Unknown`]. It
+        /// comes again, under the same number and with its answer, after the next
+        /// operation on the server: each first waits for what dropped ones have
+        /// asked for, and never fails because of what they are told. All others
+        /// are handed out once.
+        ///
+        /// The data of a dropped `upload_with` is not here, but in its
+        /// checkpoint. An exclusive file that a dropped upload made is known to
+        /// the checkpoint as well.
+        ///
+        /// [`Outcome::Unknown`]: $crate::Outcome::Unknown
+        pub fn take_dropped_changes(&mut self) -> $crate::DroppedChanges {
+            self.client.take_dropped_changes()
+        }
+
         /// Attributes of a file, following symbolic links.
         pub $($async)? fn stat(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::Attrs> {
-            $run!(self.client.stat(path.borrow()))
+            $run!(self.client, stat(path.borrow()))
         }
 
         /// Attributes of a file, or of the symbolic link itself.
         pub $($async)? fn lstat(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::Attrs> {
-            $run!(self.client.lstat(path.borrow()))
+            $run!(self.client, lstat(path.borrow()))
         }
 
         /// Whether a file exists. A link that leads nowhere does not.
         pub $($async)? fn exists(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<bool> {
-            $run!(self.client.exists(path.borrow()))
+            $run!(self.client, exists(path.borrow()))
         }
 
         /// The absolute form of a path. `.` gives the starting directory.
         pub $($async)? fn real_path(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::RemotePath> {
-            $run!(self.client.real_path(path.borrow()))
+            $run!(self.client, real_path(path.borrow()))
         }
 
         /// Where a symbolic link points. The server chooses the answer.
         pub $($async)? fn read_link(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::SymlinkTarget> {
-            $run!(self.client.read_link(path.borrow()))
+            $run!(self.client, read_link(path.borrow()))
         }
 
         /// Set the attributes that `attrs` holds: size, owner, permissions or
@@ -72,7 +93,7 @@ macro_rules! shared_methods {
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             attrs: &$crate::Attrs,
         ) -> $crate::Result<()> {
-            $run!(self.client.set_attrs(path.borrow(), attrs))
+            $run!(self.client, set_attrs(path.borrow(), attrs))
         }
 
         /// Set the permission bits.
@@ -82,17 +103,17 @@ macro_rules! shared_methods {
             mode: $crate::Mode,
         ) -> $crate::Result<()> {
             let attrs = $crate::Attrs::with_permissions(mode);
-            $run!(self.client.set_attrs(path.borrow(), &attrs))
+            $run!(self.client, set_attrs(path.borrow(), &attrs))
         }
 
         /// Remove a file.
         pub $($async)? fn remove_file(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<()> {
-            $run!(self.client.remove_file(path.borrow()))
+            $run!(self.client, remove_file(path.borrow()))
         }
 
         /// Remove an empty directory.
         pub $($async)? fn remove_dir(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<()> {
-            $run!(self.client.remove_dir(path.borrow()))
+            $run!(self.client, remove_dir(path.borrow()))
         }
 
         /// Make a directory. The server's umask applies to `mode`.
@@ -101,12 +122,13 @@ macro_rules! shared_methods {
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             mode: Option<$crate::Mode>,
         ) -> $crate::Result<()> {
-            $run!(self.client.create_dir(path.borrow(), mode))
+            $run!(self.client, create_dir(path.borrow(), mode))
         }
 
-        /// Make a directory and those above it, as far as they are missing.
+        /// Make a directory and those above it, as far as they are missing. If it
+        /// fails, some of them may have been made.
         pub $($async)? fn create_dir_all(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<()> {
-            $run!(self.client.create_dir_all(path.borrow()))
+            $run!(self.client, create_dir_all(path.borrow()))
         }
 
         /// Rename a file. The protocol says this fails if `to` exists, and
@@ -115,7 +137,7 @@ macro_rules! shared_methods {
             &mut self,
             paths: $crate::PathPair<'_>,
         ) -> $crate::Result<()> {
-            $run!(self.client.rename(paths))
+            $run!(self.client, rename(paths))
         }
 
         /// Rename a file and replace `to` in one step, as rename(2) does.
@@ -123,7 +145,7 @@ macro_rules! shared_methods {
             &mut self,
             paths: $crate::PathPair<'_>,
         ) -> $crate::Result<()> {
-            $run!(self.client.posix_rename(paths))
+            $run!(self.client, posix_rename(paths))
         }
 
         /// Make `to` a second name of the file `from`.
@@ -131,7 +153,7 @@ macro_rules! shared_methods {
             &mut self,
             paths: $crate::PathPair<'_>,
         ) -> $crate::Result<()> {
-            $run!(self.client.hard_link(paths))
+            $run!(self.client, hard_link(paths))
         }
 
         /// Make a symbolic link at `link` that points to `target`. The order
@@ -142,12 +164,12 @@ macro_rules! shared_methods {
             target: &$crate::SymlinkTarget,
             link: &$crate::RemotePath,
         ) -> $crate::Result<()> {
-            $run!(self.client.symlink(target, link))
+            $run!(self.client, symlink(target, link))
         }
 
         /// The state of the file system that holds `path`.
         pub $($async)? fn stat_vfs(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::StatVfs> {
-            $run!(self.client.stat_vfs(path.borrow()))
+            $run!(self.client, stat_vfs(path.borrow()))
         }
 
         /// List a directory, in the server's order and without `.` and `..`.
@@ -155,7 +177,7 @@ macro_rules! shared_methods {
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
         ) -> $crate::Result<Vec<$crate::DirEntry>> {
-            $run!(self.client.read_dir(path.borrow()))
+            $run!(self.client, read_dir(path.borrow()))
         }
 
         /// Open a file with the requested access and creation policy.
@@ -166,12 +188,12 @@ macro_rules! shared_methods {
             options: $crate::OpenOptions,
             attrs: &$crate::Attrs,
         ) -> $crate::Result<$crate::RemoteFile> {
-            $run!(self.client.open(path.borrow(), options, attrs))
+            $run!(self.client, open(path.borrow(), options, attrs))
         }
 
         /// Attributes of an open file.
         pub $($async)? fn file_attrs(&mut self, file: &$crate::RemoteFile) -> $crate::Result<$crate::Attrs> {
-            $run!(self.client.file_attrs(file))
+            $run!(self.client, file_attrs(file))
         }
 
         /// Set attributes of an open file.
@@ -180,7 +202,7 @@ macro_rules! shared_methods {
             file: &$crate::RemoteFile,
             attrs: &$crate::Attrs,
         ) -> $crate::Result<()> {
-            $run!(self.client.set_file_attrs(file, attrs))
+            $run!(self.client, set_file_attrs(file, attrs))
         }
 
         /// Read from an open file until `buf` is full or the file ends.
@@ -191,28 +213,27 @@ macro_rules! shared_methods {
             offset: u64,
             buf: &mut [u8],
         ) -> $crate::Result<usize> {
-            $run!(self.client.read_at(file, offset, buf))
+            $run!(self.client, read_at(file, offset, buf))
         }
 
         /// Write all of `data` to an open file.
+        ///
+        /// It is sent in chunks, one after the other. If a later one fails the
+        /// error is [`Error::PartialWrite`] with the number of bytes confirmed, or
+        /// [`Error::Unconfirmed`], which has it too. A server can refuse a chunk
+        /// after writing the beginning of it.
         pub $($async)? fn write_at(
             &mut self,
             file: &$crate::RemoteFile,
             offset: u64,
             data: &[u8],
         ) -> $crate::Result<()> {
-            $run!(self.client.write_at(file, offset, data))
+            $run!(self.client, write_at(file, offset, data))
         }
 
         /// Have the server flush an open file to storage.
         pub $($async)? fn sync_file(&mut self, file: &$crate::RemoteFile) -> $crate::Result<()> {
-            $run!(self.client.sync_file(file))
-        }
-
-        /// Close an open file. For a file that was written, an error here can
-        /// be the only sign that the data was not stored.
-        pub $($async)? fn close_file(&mut self, file: $crate::RemoteFile) -> $crate::Result<()> {
-            $run!(self.client.close_file(file))
+            $run!(self.client, sync_file(file))
         }
 
         /// Copy a remote file to `sink` and return its size. The sink is flushed.
@@ -223,8 +244,10 @@ macro_rules! shared_methods {
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             sink: impl $($write)+,
         ) -> Result<u64> {
+            let mut sink = $adapter(sink);
+            let options = DownloadOptions::default();
             let mut checkpoint = DownloadCheckpoint::default();
-            $run!(method self.download_with(path, sink, &DownloadOptions::default(), &mut checkpoint))
+            $run!(self.client, download(path.borrow(), &mut sink, &options, &mut checkpoint))
         }
 
         /// As [`Sftp::download`], with options, starting at `checkpoint` and
@@ -239,8 +262,7 @@ macro_rules! shared_methods {
             checkpoint: &mut DownloadCheckpoint,
         ) -> Result<u64> {
             let mut sink = $adapter(sink);
-            $run!(self.client
-                .download(path.borrow(), &mut sink, options, checkpoint))
+            $run!(self.client, download(path.borrow(), &mut sink, options, checkpoint))
         }
 
         /// Read a whole remote file of at most `max_size` bytes.
@@ -251,7 +273,8 @@ macro_rules! shared_methods {
                 ..DownloadOptions::default()
             };
             let mut checkpoint = DownloadCheckpoint::default();
-            $run!(method self.download_with(path, &mut data, &options, &mut checkpoint))?;
+            let mut sink = $adapter(&mut data);
+            $run!(self.client, download(path.borrow(), &mut sink, &options, &mut checkpoint))?;
             Ok(data)
         }
 
@@ -263,8 +286,10 @@ macro_rules! shared_methods {
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
         ) -> Result<u64> {
+            let mut source = $adapter(source);
+            let options = UploadOptions::default();
             let mut checkpoint = UploadCheckpoint::default();
-            $run!(method self.upload_with(path, source, &UploadOptions::default(), &mut checkpoint))
+            $run!(self.client, upload(path.borrow(), &mut source, &options, &mut checkpoint))
         }
 
         /// As [`Sftp::upload`], with options, starting at `checkpoint` and keeping
@@ -280,8 +305,7 @@ macro_rules! shared_methods {
             checkpoint: &mut UploadCheckpoint,
         ) -> Result<u64> {
             let mut source = $adapter(source);
-            $run!(self.client
-                .upload(path.borrow(), &mut source, options, checkpoint))
+            $run!(self.client, upload(path.borrow(), &mut source, options, checkpoint))
         }
 
         /// Upload to a temporary name in the same directory and then rename it to
@@ -291,13 +315,18 @@ macro_rules! shared_methods {
         /// exists. The latter uses the protocol's plain rename. OpenSSH checks and
         /// renames in one step; another server may let two uploads race.
         ///
+        /// Nobody else may rename or replace the temporary file, whose name begins
+        /// with `.straumr-` and ends in `.part`. The protocol renames and removes
+        /// by name, so it cannot notice.
+        ///
         /// With [`UploadOptions::mode`] the file is private until it is complete.
         /// Without it the server's default permissions hold from the start.
         /// On failure the temporary file is removed if possible. In the Tokio
         /// driver, the next operation cleans up after a dropped future.
         /// [`Sftp::interrupted_upload`]
         /// tells what is left. If the connection is lost during the rename the
-        /// error is [`Error::CommitUnknown`].
+        /// error is [`Error::CommitUnknown`]. Any other error means that `path`
+        /// was not touched.
         pub $($async)? fn upload_atomic(
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
@@ -305,15 +334,21 @@ macro_rules! shared_methods {
             options: &UploadOptions,
         ) -> Result<u64> {
             let mut source = $adapter(source);
-            $run!(self.client
-                .upload_atomic(path.borrow(), &mut source, options))
+            $run!(self.client, upload_atomic(path.borrow(), &mut source, options))
         }
 
         /// Wait until the server has answered everything, then close the
         /// connection and let the process end. If it does not within
         /// `SessionOptions::shutdown_timeout` it is killed.
+        ///
+        /// Nobody can ask for dropped changes after this. If any of those that
+        /// [`Sftp::take_dropped_changes`] would give was not made, or may not
+        /// have been, the error is [`Error::Unsettled`] and has them all. A
+        /// dropped atomic upload counts only if its outcome is not known or its
+        /// temporary file is still there. Success means that each was published
+        /// or undone, not which: run another operation and ask before closing.
         pub $($async)? fn close(mut self) -> Result<()> {
-            $run!(self.client.close())
+            $run!(self.client, close())
         }
     };
 }

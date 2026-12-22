@@ -31,7 +31,8 @@ The feature `tokio` adds `straumr_sftp::tokio::Sftp` with the same methods as
 async functions. Other drivers can use the sans-IO `session::Session`.
 Build a typed request with `session::calls`, queue it with
 `Session::request`, and pass its ticket to `Session::take_reply` after
-feeding the server's bytes into the session.
+feeding the server's bytes into the session. A request before the server's
+version is `Error::NotReady` and does no harm.
 
 ## Remote files
 
@@ -51,7 +52,8 @@ attributes report the file type separately in `Attrs::file_type`.
 environment, and refuses unknown host keys. It never asks the terminal for
 anything. An unknown or changed host key is `Error::HostKey`, refused
 credentials are `Error::Authentication`, and everything else is
-`Error::Connect` with what `ssh` said. These categories rest on OpenSSH's
+`Error::Connect` with what `ssh` said. If the time ran out first it is
+`Error::TimedOut`, with what `ssh` had said by then. These categories rest on OpenSSH's
 wording, so use them for messages and not for security decisions.
 
 With diagnostics active, `HostKeyPolicy::AcceptNew` reports a newly recorded
@@ -93,6 +95,57 @@ connection was begun. Two things keep to real time: `ssh` applies
 `connect_timeout` to the network connection itself, and the blocking driver looks
 every few milliseconds whether a process that should end has done so.
 
+## Errors
+
+A message is one line about what this crate was doing. What caused it is only in
+`source()`, so print the whole chain:
+
+```rust
+fn describe(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        text.push_str(": ");
+        text.push_str(&error.to_string());
+        cause = error.source();
+    }
+    text
+}
+```
+
+Messages name local and remote paths, and what the server and `ssh` said. That
+text is `ForeignText`: printed with control characters and line breaks escaped,
+and available without that. The error of your own reader or writer is the source of
+`Error::Local`, unchanged. `Debug` leaves out what it says.
+
+The first failure that ends a session is told once, by whichever call returns next
+after it. All calls after that give `Error::Disconnected`. If the answer to a call
+came before the end, that call has its answer and the next one is told.
+
+As an `io::Error`, everything that nobody should simply try again is `Other`: a
+refused host key, a session that could not be set up, an outcome that is not
+known.
+
+## Changes with an unknown outcome
+
+If the session ends after a request that changes something was sent and before it
+was answered, nobody can tell whether it was carried out. That is
+`Error::Unconfirmed`, with the change and its operands. With any other error every
+such request of the call was answered, or cannot have been carried out. Only the
+data of an upload is different: its checkpoint has what is known to be written,
+and more can be. For the temporary file of an atomic upload ask
+`interrupted_upload`. A failed `write_at` says how much is confirmed, in
+`Error::PartialWrite` or in the change.
+Nothing is ever repeated automatically.
+
+Dropping a Tokio future does not take back what it asked for. The next operation
+waits for the answer first, and never fails because of it.
+`take_dropped_changes` tells what became of such changes. `close` returns
+`Error::Unsettled` if one that nobody has asked about was refused, not completed or
+not answered. A dropped atomic upload that is published or undone is no error
+there. A file handed to `close_file` is closed and accounted for even if
+the future is never polled.
+
 ## Transfers
 
 Reads and writes are pipelined. A download ends at the size the file had when
@@ -100,14 +153,19 @@ opened, and fails with `Error::Changed` if the size or modification time
 changes meanwhile. `Length::UntilEof` reads files without a meaningful size.
 
 To resume, keep the checkpoint and pass it again, on this session or a new one.
+`UploadCheckpoint::resume` makes one from saved numbers. An upload checkpoint
+belongs to one path and one choice of `exclusive`. If an exclusive upload was cut
+short, it goes on in the file it made as soon as a session has read that the file
+was made. Until then each attempt insists on a new file.
 It counts only bytes that were delivered or acknowledged in order. The caller
 must know that the file behind the path is still the same one, and that nobody
 else writes to it: the protocol cannot show that.
 
 `upload_atomic` writes to a temporary name and renames it. If the connection is
 lost during the rename, nobody can tell whether it happened. That is
-`Error::CommitUnknown`. In the same way, any change whose reply was lost may or
-may not have been made.
+`Error::CommitUnknown`. After any other error the target was not touched. Nobody
+else may rename or replace the temporary file meanwhile, since the protocol only
+knows names.
 
 ## Memory allocator
 
@@ -133,6 +191,7 @@ runs on is the application's decision.
 | Reusable reply buffers | Up to four data buffers of at most 256 KiB capacity each |
 | Transfer defaults and ceiling | 32 KiB chunks and 64 requests by default. Transfer windows are capped at half the ordinary slots. Negotiated server limits and packet framing can reduce chunks. |
 | Directory listing | One million entries by default and a fixed 256 MiB estimated memory limit |
+| Outcomes of dropped calls | 1024 changes and 1024 atomic uploads that have ended. Beyond that those that succeeded go first, and what goes is counted. |
 | Transfer size | Optional caller limit for downloads. File offsets are unsigned 64-bit values. |
 | Timeouts | Connection 30 s, idle 60 s, shutdown 60 s and stderr/status collection 2 s by default. Each must be positive and at most one day. |
 

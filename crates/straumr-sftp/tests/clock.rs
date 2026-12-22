@@ -36,7 +36,13 @@ fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
     })
     .unwrap_err();
     assert!(
-        matches!(error, Error::TimedOut(Timeout::Connect)),
+        matches!(
+            error,
+            Error::TimedOut {
+                limit: Timeout::Connect,
+                ..
+            }
+        ),
         "{error}"
     );
 
@@ -50,7 +56,7 @@ fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
         clock.run_out(deadline.min(5 * SECOND), || true);
         let error = sftp.stat(remote("/a")).unwrap_err();
         assert!(
-            matches!(error, Error::TimedOut(which) if which == expected),
+            matches!(error, Error::TimedOut { limit, .. } if limit == expected),
             "{error}"
         );
         assert_eq!(clock.sleeps(), 0);
@@ -96,7 +102,10 @@ fn a_session_can_begin_at_the_end_of_the_clock() {
     clock.run_out(SECOND, || true);
     assert!(matches!(
         sftp.stat(remote("/a")),
-        Err(Error::TimedOut(Timeout::Idle))
+        Err(Error::TimedOut {
+            limit: Timeout::Idle,
+            ..
+        })
     ));
 }
 
@@ -159,7 +168,13 @@ fn a_blocking_wait_is_judged_again_before_what_woke_it_counts() {
     sftp.set_deadline(SECOND);
     let error = sftp.stat(remote("/a")).unwrap_err();
     assert!(
-        matches!(error, Error::TimedOut(Timeout::Deadline)),
+        matches!(
+            error,
+            Error::TimedOut {
+                limit: Timeout::Deadline,
+                ..
+            }
+        ),
         "{error}"
     );
 }
@@ -176,7 +191,13 @@ fn no_local_file_is_opened_once_the_deadline_has_passed() {
             &mut UploadCheckpoint::default(),
         )
     };
-    assert!(matches!(upload(), Err(Error::TimedOut(Timeout::Deadline))));
+    assert!(matches!(
+        upload(),
+        Err(Error::TimedOut {
+            limit: Timeout::Deadline,
+            ..
+        })
+    ));
     assert!(matches!(upload(), Err(Error::Disconnected)));
 }
 
@@ -234,7 +255,13 @@ fn clocks_with_sleeps_of_every_kind_end_a_blocking_wait() {
         })
         .unwrap_err();
         assert!(
-            matches!(error, Error::TimedOut(Timeout::Connect)),
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Connect,
+                    ..
+                }
+            ),
             "{trick:?}: {error}"
         );
     }
