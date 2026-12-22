@@ -12,6 +12,9 @@ use straumr_server::{
     BodyLimit, OwnedRequestHead, Response,
     web::{forwarded::*, headers::*, *},
 };
+fn fails() -> Response {
+    panic!("test handler panic")
+}
 fn head(fields: &str) -> OwnedRequestHead {
     let mut c = ServerConn::new();
     let msg = format!("GET /path?q=a%2Bb HTTP/1.1\r\nHost: example\r\n{fields}\r\n");
@@ -78,7 +81,7 @@ fn streaming_and_admission() {
         BodyLimit(0),
         |r| async move {
             assert_eq!(r.param("rest").map(RawPath::as_str), Some("a/b"));
-            Response::text(straumr_server::FinalStatus::OK, "hello").into()
+            Response::text(straumr_server::FinalStatus::OK, "hello")
         },
     );
     let app = Arc::new(app);
@@ -177,7 +180,7 @@ fn escaped_body_cannot_read_another_request() {
         BodyLimit(100),
         move |req| {
             tx.send(req.body).unwrap();
-            async { Response::new(straumr_server::FinalStatus::FORBIDDEN).into() }
+            async { Response::new(straumr_server::FinalStatus::FORBIDDEN) }
         },
     );
     let app = Arc::new(app);
@@ -313,12 +316,21 @@ fn multipart_limits() {
             );
             let mut m = Multipart::new(req, limits)?;
             let mut data = vec![];
-            while let Some(event) = m.next().await? {
+            loop {
+                let event = match m.next().await {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(error) => {
+                        let again = m.next().await.unwrap_err();
+                        assert_eq!(format!("{again:?}"), format!("{error:?}"));
+                        return Err(error);
+                    }
+                };
                 if let Event::Data(d) = event {
                     data.extend(d);
                 }
             }
-            Ok::<_, std::io::Error>(data)
+            Ok::<_, straumr_server::BodyError>(data)
         })
     };
     let limits = Limits::default();
@@ -336,7 +348,8 @@ fn multipart_limits() {
             ..limits
         },
     ] {
-        assert!(parse(sample, l).is_err());
+        let error = parse(sample, l).unwrap_err();
+        assert!(matches!(error, straumr_server::BodyError::TooLarge));
     }
     for data in [
         sample.replace("name=b", "name=b; name=a"),
@@ -344,7 +357,8 @@ fn multipart_limits() {
         sample.replace("--abc--", "--abc"),
         sample.replace("name=b", "name=b\r\nContent-Type: multipart/mixed"),
     ] {
-        assert!(parse(&data, limits).is_err());
+        let error = parse(&data, limits).unwrap_err();
+        assert!(matches!(error, straumr_server::BodyError::Content(_)));
     }
     assert_eq!(parse("--abc--\r\n", limits).unwrap(), b"");
     assert!(
@@ -604,7 +618,7 @@ fn reject_bombs_before_admission() {
         straumr_server::Method::POST,
         "/",
         BodyLimit(65536),
-        |_| async { panic!("compressed upload reached handler") },
+        |_| async { fails() },
     );
     for coding in ["gzip", "zstd"] {
         let h = head(&format!("Accept-Encoding: {coding}\r\n"));
@@ -632,7 +646,7 @@ fn direct_call_checks_buffered_length_before_dispatch() {
         straumr_server::Method::GET,
         "/path",
         BodyLimit(3),
-        |_| async { Response::new(straumr_server::FinalStatus::NO_CONTENT).into() },
+        |_| async { Response::new(straumr_server::FinalStatus::NO_CONTENT) },
     );
     for (data, status) in [("abc", 204), ("abcd", 413)] {
         let reply = block_on(app.call(Request::new(head(""), data.as_bytes().to_vec())));
@@ -677,7 +691,6 @@ fn synchronous_tile_requests_reuse_the_only_worker_slot() {
             Response::new(straumr_server::FinalStatus::OK)
                 .header("content-encoding", "br")
                 .body(&b"tile"[..])
-                .into()
         },
     );
     let app = Arc::new(app);
@@ -693,13 +706,13 @@ fn synchronous_tile_requests_reuse_the_only_worker_slot() {
 #[test]
 fn blocking_web_handler_panic_reports_connection_identity() {
     use std::{sync::mpsc, time::Duration};
-    use straumr_server::blocking::{ListenerEvent, Phase};
+    use straumr_server::{ListenerEvent, Phase};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        panic!("test handler panic")
+        fails()
     });
     let (tx, rx) = mpsc::sync_channel(4);
     let server = blocking::Server::new(app).tcp(listener).with_events(tx);
@@ -726,7 +739,7 @@ fn blocking_web_handler_panic_reports_connection_identity() {
 #[test]
 fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     use std::{sync::mpsc, time::Duration};
-    use straumr_server::blocking::ListenerEvent;
+    use straumr_server::ListenerEvent;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -876,9 +889,7 @@ fn collection_cap_only_tightens_the_remaining_route_budget() {
             req.body.read_exact(&mut first).await.unwrap();
             let limit = if first[0] == b'a' { 1 } else { u64::MAX };
             let bytes = req.body.collect(BodyLimit(limit)).await.unwrap_or_default();
-            Response::new(straumr_server::FinalStatus::OK)
-                .body(bytes)
-                .into()
+            Response::new(straumr_server::FinalStatus::OK).body(bytes)
         },
     );
     for (data, code) in [("ab", 200), ("abc", 413), ("xyz", 200), ("xyzw", 413)] {
@@ -941,7 +952,7 @@ fn expectation_policy_applies_before_preflight_and_can_route() {
         BodyLimit(0),
         |req| async move {
             assert!(req.head.view().has_unknown_expectation());
-            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
     let app = Arc::new(app);

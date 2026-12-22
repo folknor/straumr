@@ -1,0 +1,653 @@
+//! Whose failure it was. Every operation that can fail says so itself, and the
+//! answer travels beside the error to whoever reports it: neither the kind of
+//! an error nor what is behind it tells the client's connection from a database
+//! of the application's.
+use crate::{FinalStatus, PeerError};
+use std::{error::Error, fmt, io, sync::Arc};
+pub use straumr_diagnostics::ServerPhase as Phase;
+
+/// Why a request body could not be had. It is the direct payload of every
+/// [`io::Error`] that reading a [`web::Body`](crate::web::Body) gives, see
+/// [`of`](Self::of), and a body that has failed fails the same way again.
+///
+/// As a reply it gives its [`status`](Self::status).
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum BodyError {
+    /// The client was too slow.
+    Timeout(UploadLimit),
+    /// More than the application takes: the route's limit, that of
+    /// [`web::Body::collect`](crate::web::Body::collect) or
+    /// [`Config::collection_limit`](crate::blocking::Config::collection_limit),
+    /// or one of a multipart reader's.
+    TooLarge,
+    /// The client broke HTTP, left before the end, or sent more than
+    /// [`Limits::max_body`](crate::Limits::max_body).
+    Malformed(PeerError),
+    /// It is not what the handler asked for. JSON and forms are judged once
+    /// all of it is there, and a multipart form as it comes.
+    Content(ContentError),
+    /// The connection failed.
+    Io(Arc<io::Error>),
+    /// This server does not hand it out: the request was refused at its head,
+    /// or has been answered since. The client is not at fault.
+    Unavailable,
+    /// The system gave this server no thread to wait for the client on.
+    NoThread(Arc<io::Error>),
+    /// This server lost track of the upload, through a panic in a read for one.
+    Invariant,
+}
+
+/// The budget that ended an upload. A wait names the one that bounded it, the
+/// total if both did, and whatever finds the total over without having waited
+/// names that. The first to be noticed counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadLimit {
+    /// The time for all of it.
+    Total,
+    /// The time for the next piece.
+    Progress,
+}
+
+/// Content that is not what it should be. It never holds any of it, and
+/// neither does it say what a parser said, which may quote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentError {
+    format: Format,
+    position: Option<(usize, usize)>,
+}
+
+/// What a body was read as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Format {
+    Json,
+    /// `application/x-www-form-urlencoded`.
+    Form,
+    /// `multipart/form-data`, its `Content-Type` included.
+    Multipart,
+}
+
+impl ContentError {
+    #[cfg(any(feature = "form", feature = "multipart"))]
+    pub(crate) fn new(format: Format) -> Self {
+        Self {
+            format,
+            position: None,
+        }
+    }
+    #[cfg(feature = "json")]
+    pub(crate) fn json(error: &serde_json::Error) -> Self {
+        Self {
+            format: Format::Json,
+            position: Some((error.line(), error.column())),
+        }
+    }
+    pub fn format(&self) -> Format {
+        self.format
+    }
+    /// Where a JSON parser stopped, counted from one.
+    pub fn line(&self) -> Option<usize> {
+        self.position.map(|(line, _)| line)
+    }
+    /// The byte in that line, counted from one, or zero ahead of the first.
+    pub fn column(&self) -> Option<usize> {
+        self.position.map(|(_, column)| column)
+    }
+}
+impl fmt::Display for ContentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.format {
+            Format::Json => "the content is not the expected JSON",
+            Format::Form => "the content is not the expected form",
+            Format::Multipart => "the content is not a valid multipart form",
+        })?;
+        match self.position {
+            Some((line, column)) => write!(f, ", at line {line}, column {column}"),
+            None => Ok(()),
+        }
+    }
+}
+impl Error for ContentError {}
+impl From<ContentError> for BodyError {
+    fn from(error: ContentError) -> Self {
+        Self::Content(error)
+    }
+}
+
+impl BodyError {
+    /// The failure of a body, if that is what `error` says itself. What only
+    /// has one among its causes may have failed on something else, and what an
+    /// adapter makes up, as `read_exact` does behind a good end, has none.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    /// The status that says whose fault it was: 400, 408, 413 or what the
+    /// [`PeerError`] has for the client, 503 if there was no thread, and 500
+    /// for the rest.
+    pub fn status(&self) -> FinalStatus {
+        match self {
+            Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
+            Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
+            Self::Malformed(error) => error.status(),
+            Self::Content(_) | Self::Io(_) => FinalStatus::BAD_REQUEST,
+            Self::NoThread(_) => FinalStatus::SERVICE_UNAVAILABLE,
+            Self::Unavailable | Self::Invariant => FinalStatus::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// The kind of the [`io::Error`] this turns into. None of them means that
+    /// the read can be tried again.
+    pub fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Timeout(_) => io::ErrorKind::TimedOut,
+            Self::TooLarge | Self::Malformed(_) | Self::Content(_) => io::ErrorKind::InvalidData,
+            Self::Io(error) => lasting(error.kind()),
+            Self::Unavailable => io::ErrorKind::UnexpectedEof,
+            Self::NoThread(_) | Self::Invariant => io::ErrorKind::Other,
+        }
+    }
+
+    pub(crate) fn cause(&self) -> FailureCause {
+        match self {
+            Self::Timeout(_) => FailureCause::Timeout,
+            Self::TooLarge => FailureCause::Limit,
+            Self::Malformed(error) => FailureCause::Malformed(*error),
+            Self::Content(_) => FailureCause::Content,
+            Self::Io(error) => FailureCause::wire(error),
+            Self::Unavailable => FailureCause::Application,
+            Self::NoThread(_) | Self::Invariant => FailureCause::Internal,
+        }
+    }
+
+    /// What a read of the client says that had until `limit`.
+    pub(crate) fn read(error: io::Error, limit: UploadLimit) -> Self {
+        if crate::exchange::phase_timeout(&error) {
+            Self::Timeout(limit)
+        } else {
+            Self::Io(Arc::new(error))
+        }
+    }
+}
+impl fmt::Debug for BodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
+            Self::TooLarge => f.write_str("TooLarge"),
+            Self::Malformed(error) => f.debug_tuple("Malformed").field(error).finish(),
+            Self::Content(error) => f.debug_tuple("Content").field(error).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(&Shown(error)).finish(),
+            Self::Unavailable => f.write_str("Unavailable"),
+            Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown(error)).finish(),
+            Self::Invariant => f.write_str("Invariant"),
+        }
+    }
+}
+impl fmt::Display for BodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Timeout(UploadLimit::Total) => "the request body took too long",
+            Self::Timeout(UploadLimit::Progress) => "the request body stalled",
+            Self::TooLarge => "the request body is larger than the application takes",
+            Self::Malformed(_) => "the request body breaks HTTP",
+            Self::Content(_) => "the request body has the wrong content",
+            Self::Io(_) => "the connection failed during the request body",
+            Self::Unavailable => "the request body is not available any more",
+            Self::NoThread(_) => "there is no thread to wait for the request body",
+            Self::Invariant => "the server lost track of the request body",
+        })
+    }
+}
+impl Error for BodyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Malformed(error) => Some(error),
+            Self::Content(error) => Some(error),
+            Self::Io(error) | Self::NoThread(error) => Some(&**error),
+            Self::Timeout(_) | Self::TooLarge | Self::Unavailable | Self::Invariant => None,
+        }
+    }
+}
+impl From<BodyError> for io::Error {
+    fn from(error: BodyError) -> Self {
+        Self::new(error.io_kind(), error)
+    }
+}
+
+/// The connection expired, was aborted, or lost its peer. Returning this
+/// abandons the exchange without claiming to have answered the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancelled {
+    DrainExpired,
+    Forced,
+    ConnectionDeadline,
+    PeerDisconnected(io::ErrorKind),
+}
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DrainExpired => "the server has stopped and waits no longer",
+            Self::Forced => "the server was aborted",
+            Self::ConnectionDeadline => "the time of the connection is up",
+            Self::PeerDisconnected(_) => "the client has left",
+        })
+    }
+}
+impl Error for Cancelled {}
+impl From<Cancelled> for io::Error {
+    fn from(reason: Cancelled) -> Self {
+        let kind = match reason {
+            Cancelled::ConnectionDeadline => io::ErrorKind::TimedOut,
+            Cancelled::PeerDisconnected(kind) => kind,
+            Cancelled::DrainExpired | Cancelled::Forced => io::ErrorKind::ConnectionAborted,
+        };
+        Self::new(kind, reason)
+    }
+}
+
+/// Whose failure it was, decided where it happened and not from the error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum FailureCause {
+    /// The client took longer than a budget of the server or of the system
+    /// allows.
+    Timeout,
+    /// The client broke HTTP.
+    Malformed(PeerError),
+    /// The client sent content that the handler cannot use.
+    Content,
+    /// The client sent more than a limit of the application allows.
+    Limit,
+    /// The connection was ended, by this server or because the client left.
+    Cancelled(Cancelled),
+    /// The connection broke.
+    Transport,
+    /// TLS with the client failed. The error says who refused what. A
+    /// transport that was cut off is [`Transport`](Self::Transport).
+    Tls,
+    /// The application's own: the error of a handler, a reply that cannot be
+    /// sent, or a reply's body whose source failed, had another length or was
+    /// silent for too long. Whatever code that has taken the connection over
+    /// returns is here too, and may only pass on what its connection said.
+    Application,
+    /// This server or its host, such as a thread that could not be started.
+    Internal,
+}
+impl FailureCause {
+    /// What an operation on the client's connection said.
+    pub(crate) fn wire(error: &io::Error) -> Self {
+        if let Some(reason) = crate::time::cancelled(error) {
+            return Self::Cancelled(reason);
+        }
+        #[cfg(feature = "tls")]
+        {
+            use straumr_tls::tls;
+            if tls::Error::of(error).is_some_and(|e| !matches!(e, tls::Error::Truncated)) {
+                return Self::Tls;
+            }
+        }
+        // The system's own timeouts as well. Whether a read permits a 408 is
+        // for exchange::phase_timeout to say, since the socket may be dead.
+        if crate::time::said(error).kind() == io::ErrorKind::TimedOut {
+            Self::Timeout
+        } else {
+            Self::Transport
+        }
+    }
+}
+
+/// Why a connection ended, from a driver that was given just that one. It
+/// turns into its [`io::Error`].
+#[non_exhaustive]
+pub struct ConnectionError {
+    /// What the connection was doing.
+    pub phase: Phase,
+    pub cause: FailureCause,
+    pub error: io::Error,
+}
+impl fmt::Debug for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionError")
+            .field("phase", &self.phase)
+            .field("cause", &self.cause)
+            .field("error", &Shown(&self.error))
+            .finish()
+    }
+}
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.phase {
+            Phase::Setup | Phase::Spawn => "the connection could not be set up",
+            Phase::Handshake => "the handshake failed",
+            Phase::Head => "the connection ended before the next request was there",
+            Phase::Handler => "the connection ended while its request was handled",
+            Phase::Continue => "the client could not be told to send the request body",
+            Phase::Body => "the connection ended during a request body",
+            Phase::Completion => "the connection ended before its request was answered",
+            Phase::Response => "a response was not sent in full",
+            Phase::Linger => "the connection was not closed properly",
+            Phase::Connection => "the time of the connection was up",
+            Phase::Upgrade => "the upgraded connection failed",
+        })
+    }
+}
+impl Error for ConnectionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
+impl From<ConnectionError> for io::Error {
+    fn from(ended: ConnectionError) -> Self {
+        ended.error
+    }
+}
+
+/// An error and whose it was, on the way to whoever reports it. There is no
+/// conversion from an [`io::Error`] on purpose: each place that has one says
+/// where it comes from.
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Failed {
+    /// If that is not what the connection is doing by the time of the report.
+    pub phase: Option<Phase>,
+    pub cause: FailureCause,
+    pub error: io::Error,
+}
+impl Failed {
+    pub fn new(cause: FailureCause, error: io::Error) -> Self {
+        Self {
+            phase: None,
+            cause,
+            error,
+        }
+    }
+    /// From an operation on the client's connection.
+    pub fn wire(error: io::Error) -> Self {
+        Self::new(FailureCause::wire(&error), error)
+    }
+    /// From the application, whatever it says.
+    pub fn application(error: io::Error) -> Self {
+        Self::new(FailureCause::Application, error)
+    }
+    /// What a handler returned. A body that it could not read is not its fault.
+    /// Later, once there is a reply, no error speaks of that any more.
+    #[cfg(feature = "web")]
+    pub fn handler(error: io::Error) -> Self {
+        let cause = BodyError::of(&error).map_or(FailureCause::Application, BodyError::cause);
+        Self::new(cause, error)
+    }
+    pub fn internal(error: io::Error) -> Self {
+        Self::new(FailureCause::Internal, error)
+    }
+    /// From code that has the connection itself, and may have heard from it
+    /// that the server has ended it.
+    #[cfg(feature = "web")]
+    pub fn callback(error: io::Error) -> Self {
+        let reason = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
+        match reason.copied() {
+            Some(reason) => Self::new(FailureCause::Cancelled(reason), error),
+            None => Self::new(FailureCause::Application, error),
+        }
+    }
+    #[cfg(feature = "web")]
+    pub fn at(self, phase: Phase) -> Self {
+        Self {
+            phase: Some(phase),
+            ..self
+        }
+    }
+    /// Pin the phase in which this ended the connection. If its time was up,
+    /// that is the phase, whatever it was doing.
+    #[cfg(feature = "web")]
+    pub fn during(self, phase: Phase) -> Self {
+        let over = self.cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+        self.at(if over { Phase::Connection } else { phase })
+    }
+    pub fn ended(self, current: Phase) -> ConnectionError {
+        ConnectionError {
+            phase: self.phase.unwrap_or(current),
+            cause: self.cause,
+            error: self.error,
+        }
+    }
+}
+impl From<Cancelled> for Failed {
+    fn from(reason: Cancelled) -> Self {
+        Self::new(FailureCause::Cancelled(reason), reason.into())
+    }
+}
+impl From<BodyError> for Failed {
+    fn from(error: BodyError) -> Self {
+        Self::new(error.cause(), error.into())
+    }
+}
+
+/// A source of a reply's body that let its budget pass.
+#[cfg(feature = "web")]
+#[derive(Debug)]
+struct Silent;
+#[cfg(feature = "web")]
+impl fmt::Display for Silent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the source of the response body was silent for too long")
+    }
+}
+#[cfg(feature = "web")]
+impl Error for Silent {}
+#[cfg(feature = "web")]
+pub(crate) fn silent() -> Failed {
+    let error = io::Error::new(io::ErrorKind::TimedOut, Silent);
+    Failed::new(FailureCause::Application, error)
+}
+
+/// Not one of the kinds that ask for another try.
+fn lasting(kind: io::ErrorKind) -> io::ErrorKind {
+    match kind {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => io::ErrorKind::Other,
+        kind => kind,
+    }
+}
+
+/// An error that one side reports, while the other, which can lose or replace
+/// it, has to be told as well.
+#[cfg(feature = "web")]
+#[derive(Clone)]
+pub(crate) struct Kept(Arc<io::Error>);
+#[cfg(feature = "web")]
+impl Kept {
+    pub fn new(error: io::Error) -> Self {
+        Self(Arc::new(error))
+    }
+    pub fn share(&self) -> Arc<io::Error> {
+        Arc::clone(&self.0)
+    }
+    /// For the side that does not report it. What this server recognises by its
+    /// payload keeps that, and anything else is the source of this one. The text of the
+    /// original is somebody else's code and is not asked for.
+    pub fn told(&self) -> io::Error {
+        let error = &*self.0;
+        if let Some(code) = error.raw_os_error() {
+            return io::Error::from_raw_os_error(code);
+        }
+        let kind = lasting(error.kind());
+        if let Some(body) = BodyError::of(error) {
+            return io::Error::new(kind, body.clone());
+        }
+        if let Some(busy) = error.get_ref().and_then(|e| e.downcast_ref()) {
+            return io::Error::new(kind, crate::web::NoWorker::clone(busy));
+        }
+        if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>()) {
+            return io::Error::new(kind, *reason);
+        }
+        if let Some(usage) = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::UsageError>())
+        {
+            return io::Error::new(kind, *usage);
+        }
+        #[cfg(feature = "tls")]
+        if let Some(tls) = straumr_tls::tls::Error::of(error) {
+            return io::Error::new(kind, tls.clone());
+        }
+        io::Error::new(kind, self.clone())
+    }
+    /// The original for the side that does, unless the other has it still.
+    /// What the server recognises it by is the same then.
+    pub fn into_error(self) -> io::Error {
+        Arc::try_unwrap(self.0).unwrap_or_else(|shared| Self(shared).told())
+    }
+}
+#[cfg(feature = "web")]
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Kept").field(&Shown(&self.0)).finish()
+    }
+}
+#[cfg(feature = "web")]
+impl fmt::Display for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the body has failed")
+    }
+}
+#[cfg(feature = "web")]
+impl Error for Kept {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// `Debug` of an error that may be anybody's. One of the system's or of ours is
+/// shown in full. Any other may quote what nobody is to see in a log, and gives
+/// its kind alone. `source` still has it.
+pub(crate) struct Shown<'a>(pub &'a io::Error);
+impl fmt::Debug for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ours = self.0.get_ref().is_none_or(|payload| {
+            let ours = payload.is::<BodyError>()
+                || payload.is::<Cancelled>()
+                || payload.is::<PeerError>()
+                || payload.is::<crate::UsageError>()
+                || payload.is::<crate::HandoffRefused>()
+                || payload.is::<crate::blocking::BufferedFinalRequired>()
+                || crate::time::is_expired(self.0);
+            #[cfg(feature = "web")]
+            let ours = ours
+                || payload.is::<Kept>()
+                || payload.is::<Silent>()
+                || payload.is::<crate::web::NoWorker>();
+            #[cfg(feature = "tls")]
+            let ours = ours
+                || payload.is::<crate::tls::IdentityError>()
+                || payload.is::<straumr_tls::tls::Error>();
+            ours
+        });
+        if ours {
+            return fmt::Debug::fmt(self.0, f);
+        }
+        f.debug_struct("Error")
+            .field("kind", &self.0.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody may ask it for anything but its kind.
+    struct Foreign;
+    impl fmt::Debug for Foreign {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("a foreign Debug was asked");
+        }
+    }
+    impl fmt::Display for Foreign {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("a foreign Display was asked");
+        }
+    }
+    impl Error for Foreign {}
+    fn foreign() -> io::Error {
+        io::Error::new(io::ErrorKind::NotFound, Foreign)
+    }
+
+    #[test]
+    fn a_foreign_error_is_not_asked_for_its_text() {
+        let body = BodyError::Io(Arc::new(foreign()));
+        for nested in [foreign(), body.clone().into()] {
+            let ended = Failed::application(nested).ended(Phase::Response);
+            let text = format!("{ended:?} {ended} {body:?} {body}");
+            assert!(text.contains("NotFound"), "{text}");
+        }
+        assert!(body.source().unwrap().downcast_ref::<io::Error>().is_some());
+    }
+
+    /// The kind and the payload are the application's to choose, and mean
+    /// nothing about the connection there.
+    #[test]
+    fn who_said_it_decides_whose_it_was() {
+        for error in [
+            || io::Error::from(io::ErrorKind::TimedOut),
+            || Cancelled::Forced.into(),
+            || io::ErrorKind::ConnectionReset.into(),
+        ] {
+            assert_eq!(
+                Failed::application(error()).cause,
+                FailureCause::Application
+            );
+            assert_ne!(Failed::wire(error()).cause, FailureCause::Application);
+        }
+        #[cfg(feature = "web")]
+        {
+            let body = BodyError::Malformed(PeerError::UnexpectedEof);
+            let cause = FailureCause::Malformed(PeerError::UnexpectedEof);
+            assert_eq!(Failed::handler(body.clone().into()).cause, cause);
+            // A reply's source that fails with it had it from somewhere else.
+            let source = Failed::application(body.into());
+            assert_eq!(source.cause, FailureCause::Application);
+        }
+    }
+
+    /// Whether or not the other side still has it.
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
+        let shared: [fn() -> io::Error; 4] = [
+            || io::Error::other(crate::UsageError::BodyLengthMismatch),
+            || BodyError::TooLarge.into(),
+            || Cancelled::Forced.into(),
+            || io::Error::from_raw_os_error(2),
+        ];
+        for make in shared {
+            for held in [false, true] {
+                let kept = Kept::new(make());
+                let told = held.then(|| kept.clone());
+                let error = kept.into_error();
+                assert_eq!(error.kind(), make().kind());
+                assert_eq!(error.raw_os_error(), make().raw_os_error());
+                let usage = |e: &io::Error| {
+                    e.get_ref()
+                        .and_then(|e| e.downcast_ref::<crate::UsageError>())
+                        .copied()
+                };
+                assert_eq!(usage(&error), usage(&make()));
+                assert_eq!(
+                    BodyError::of(&error).is_some(),
+                    BodyError::of(&make()).is_some()
+                );
+                assert_eq!(
+                    crate::time::cancelled(&error),
+                    crate::time::cancelled(&make())
+                );
+                drop(told);
+            }
+        }
+        let kept = Kept::new(io::Error::new(io::ErrorKind::WouldBlock, Foreign));
+        let told = kept.told();
+        assert_eq!(told.kind(), io::ErrorKind::Other);
+        assert!(format!("{told} {told:?}").contains("WouldBlock"));
+        let source = told.get_ref().unwrap().source().unwrap();
+        let source = source.downcast_ref::<io::Error>().unwrap();
+        assert!(source.get_ref().unwrap().is::<Foreign>());
+    }
+}

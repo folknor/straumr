@@ -499,7 +499,7 @@ mod tests {
                     wire.read(&mut [0; 4]).unwrap_err(),
                 ];
                 for error in errors {
-                    assert!(error.get_ref().unwrap().is::<blocking::Cancelled>());
+                    assert!(error.get_ref().unwrap().is::<crate::Cancelled>());
                 }
             }
         }

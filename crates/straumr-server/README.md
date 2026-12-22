@@ -23,7 +23,7 @@ server. Everything else is a feature.
 The handler sees the head first and decides whether to read the body.
 
 ```rust,no_run
-use straumr_server::{Response, blocking::{BodyError, Config, Decision, Server}};
+use straumr_server::{BodyError, Response, blocking::{Config, Decision, Server}};
 
 fn main() -> std::io::Result<()> {
     let server = Server::bind("127.0.0.1:8080", Config::default())?;
@@ -31,10 +31,10 @@ fn main() -> std::io::Result<()> {
         if head.method_str() != "POST" {
             return Decision::Respond(Response::new(straumr_server::FinalStatus::METHOD_NOT_ALLOWED).header("allow", "POST"));
         }
-        Decision::ReadBody(|body| match body {
+        Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| match body {
             Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
-            Err(BodyError::Timeout) => Response::new(straumr_server::FinalStatus::REQUEST_TIMEOUT),
-            Err(_) => Response::new(straumr_server::FinalStatus::BAD_REQUEST),
+            // 400, 408 or 413, as it was.
+            Err(error) => Response::new(error.status()),
         })
     })?;
     Ok(())
@@ -139,9 +139,17 @@ fn main() -> io::Result<()> {
 }
 ```
 
-A handler returns a `Response`, a `Reply`, or an `io::Result` of either. An
+A handler returns a `Response`, a `Reply`, or a `Result` of either with an
+`io::Error` or a `BodyError`, async ones and layers included. An
 error becomes a 500, or the right 4xx if the request body was at fault, and a
 logging layer finds it in `Reply::error()`.
+
+`BodyError` is what every read of a body fails with. `collect`, `json`, `form` and
+the multipart reader return it, and `BodyError::of` finds it in the `io::Error` of a
+plain read. It tells a slow client from one that sent too much, broke HTTP or sent
+the wrong content, which says the format, and line and column for JSON, but nothing
+of what a parser said: that may quote the client. An `io::Error` of the
+application's own is always a 500, whatever its kind.
 
 `tcp`, `tls`, `unix` and `bind_unix` each add a listener, as many as you want.
 They share the connection limit and the shutdown. A request's `info.listener`
@@ -150,8 +158,11 @@ so that each listener can trust its own forwarding header. When the limit is rea
 idle keep-alive connections make room for new peers. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
-Middleware can distinguish a request deadline (503) from an upload timeout
-(408) with `reply.request_failure()`. An upload failure forces close. A
+If an upload has failed by the time a reply is there, middleware sees the status
+that the client gets for it. A layer further out can still change that, and a reply
+that cannot be sent becomes a 500 or 503 after them all. `reply.timed_out()` says that a request deadline made it (503), and
+`reply.upload_failure()` how the upload failed, if it did. Both can be true of one
+request. An upload failure forces close. A
 buffered application error keeps its status and content. For other replies,
 including streams and handler I/O errors, the upload failure sets the status.
 
@@ -204,6 +215,54 @@ app.blocking_route(straumr_server::Method::GET, "/events", BodyLimit(0), |req| {
 });
 ```
 
+## What goes wrong
+
+Every server takes a bounded channel with `with_events` and sends it a
+`ListenerEvent` for what it turned away, what failed, and what panicked. It never
+waits for room: `dropped_events` counts what found none. A failure has the
+`Phase` the connection was in and a `FailureCause`, which says whose it was. That is
+decided where it happened. An error of a reply's own source is `Application`, even
+if it looks like one of a socket, and so is a source that is silent for too long.
+
+```rust,no_run
+use std::{net::TcpListener, sync::mpsc};
+use straumr_server::{FailureCause, ListenerEvent, web::{App, blocking::Server}};
+
+# fn main() -> std::io::Result<()> {
+let (tx, events) = mpsc::sync_channel(64);
+let server = Server::new(App::default())
+    .tcp(TcpListener::bind("127.0.0.1:8080")?)
+    .with_events(tx);
+std::thread::spawn(move || {
+    // Ends with the server. Printing an error is up to you: its text is
+    // whatever the application or a library of its put there.
+    for event in events {
+        if let ListenerEvent::Failure { id, phase, cause: FailureCause::Application, error, .. } = event {
+            eprintln!("connection {id}, {phase:?}: {error}");
+            let mut cause = std::error::Error::source(&error);
+            while let Some(next) = cause {
+                eprintln!("  because {next}");
+                cause = next.source();
+            }
+        }
+    }
+});
+server.serve()?;
+# Ok(())
+# }
+```
+
+The channel closes once the server is done, whatever the application has kept of
+its requests. What still holds it open is a connection that outlives the server, a
+worker thread that is still busy, and the outcome of one that nobody has asked for,
+in a future of `Next::run` or a reader of `Reply::into_reader` that a layer has
+started and put aside. `Debug` of these types shows only the kind of an
+error that is not from here, since it may quote anything.
+
+The drivers of a single connection, all named `serve_connection`, take an
+`EventSink` for what they have dealt with themselves. They return what ended the
+connection as a `ConnectionError`, with the same phase and cause.
+
 ## Async
 
 With `tokio`, the same `App` runs on tasks. `route` takes async handlers.
@@ -229,7 +288,7 @@ use straumr_server::{BodyLimit, Response, web::{App, runtime::Server}};
 # async fn run(stop: tokio::sync::oneshot::Receiver<()>) -> std::io::Result<()> {
 let mut app = App::default();
 app.route(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), |req| async move {
-    Response::text(straumr_server::FinalStatus::OK, req.param("name").unwrap().as_str()).into()
+    Response::text(straumr_server::FinalStatus::OK, req.param("name").unwrap().as_str())
 });
 let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
 Server::new(app).tcp(listener, async { stop.await.unwrap() }).await?;
@@ -376,7 +435,8 @@ The small blocking server takes it with `with_tls(acceptor)`.
 
 `Identity::from_pem(chain, key)` loads a real certificate, and
 `acceptor.set_identity(identity)` replaces it while the server runs. Use
-`Acceptor::with_config` for client certificates or to limit the versions.
+`Acceptor::with_config` for client certificates or to limit the versions. If an
+identity cannot be used, `IdentityError::of` finds the part at fault in the error.
 Handlers read the server name, ALPN answer and client certificates from
 `request.info.tls` or `Context::tls()`.
 

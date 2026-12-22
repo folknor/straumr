@@ -4,7 +4,7 @@
 use super::endpoint::{Endpoint, Security, Source};
 use super::*;
 use crate::{
-    Peer,
+    ListenerEvent, Peer,
     admission::{AdmissionQueue, idle_victims},
     time::MAX_WAIT,
 };
@@ -12,89 +12,8 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
-
-pub use straumr_diagnostics::ServerPhase as Phase;
-
-/// Why an operation failed, independently of its transport error details.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FailureCause {
-    Timeout,
-    Malformed(crate::PeerError),
-    Cancelled(Cancelled),
-    Transport,
-    Limit,
-    Internal,
-}
-
-impl FailureCause {
-    fn classify(phase: Phase, error: &io::Error) -> Self {
-        if let Some(reason) = crate::time::cancelled(error) {
-            return Self::Cancelled(reason);
-        }
-        if let Some(e) = error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<crate::PeerError>())
-        {
-            return if matches!(phase, Phase::Head | Phase::Body) {
-                Self::Malformed(*e)
-            } else {
-                Self::Internal
-            };
-        }
-        if error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<crate::UsageError>())
-            .is_some()
-            || error
-                .get_ref()
-                .is_some_and(|e| e.is::<BufferedFinalRequired>() || e.is::<crate::HandoffRefused>())
-        {
-            return Self::Internal;
-        }
-        if phase == Phase::Handler {
-            // The application's own error, whatever its kind.
-            Self::Internal
-        } else if crate::time::said(error).kind() == io::ErrorKind::TimedOut {
-            // Diagnostics include socket timeouts. Use exchange::phase_timeout
-            // to decide whether a read error permits a 408, since the socket
-            // itself may be dead.
-            Self::Timeout
-        } else {
-            Self::Transport
-        }
-    }
-}
-
-/// Best-effort diagnostics. IDs start at one and include rejected accepts.
-#[derive(Debug)]
-pub enum ListenerEvent {
-    Rejected {
-        id: u64,
-        peer: Peer,
-        total: u64,
-    },
-    /// Once per listener and streak until a successful accept.
-    AcceptRetry(io::Error),
-    Failure {
-        id: u64,
-        peer: Peer,
-        listener: usize,
-        phase: Phase,
-        cause: FailureCause,
-        error: io::Error,
-    },
-    Panicked {
-        id: u64,
-        peer: Peer,
-        listener: usize,
-        phase: Phase,
-    },
-    LingerLimit {
-        id: u64,
-    },
-}
 
 #[derive(Default)]
 struct Registry {
@@ -129,7 +48,7 @@ struct Shared {
     clock: OnceLock<fn() -> Instant>,
     changed: Condvar,
     rejected: AtomicU64,
-    dropped: AtomicU64,
+    dropped: Arc<AtomicU64>,
     #[cfg(any(unix, windows))]
     accept_wake: Mutex<Option<AcceptWake>>,
     /// Told of every stop, outside the registry lock.
@@ -314,6 +233,8 @@ impl ShutdownHandle {
     pub fn rejected(&self) -> u64 {
         self.0.rejected.load(Ordering::Relaxed)
     }
+    /// Events that the channel of
+    /// [`Server::with_events`] had no room or no receiver for.
     pub fn dropped_events(&self) -> u64 {
         self.0.dropped.load(Ordering::Relaxed)
     }
@@ -380,60 +301,28 @@ impl StopToken {
 #[derive(Clone, Default)]
 pub(crate) struct Events {
     pub stop: ShutdownHandle,
-    pub tx: Option<mpsc::SyncSender<ListenerEvent>>,
+    pub sink: EventSink,
 }
-
 impl Events {
-    fn emit(&self, event: ListenerEvent) {
-        use straumr_diagnostics::Event;
-        straumr_diagnostics::report!(match &event {
-            ListenerEvent::Rejected { id, .. } => {
-                Event::ServerRejected { id: *id }
-            }
-            ListenerEvent::AcceptRetry(error) => Event::ServerAcceptRetry { kind: error.kind() },
-            ListenerEvent::Failure {
-                id,
-                listener,
-                phase,
-                error,
-                ..
-            } => Event::ServerFailed {
-                id: *id,
-                listener: *listener,
-                phase: *phase,
-                kind: error.kind(),
-            },
-            ListenerEvent::Panicked {
-                id,
-                listener,
-                phase,
-                ..
-            } => Event::ServerPanicked {
-                id: *id,
-                listener: *listener,
-                phase: *phase
-            },
-            ListenerEvent::LingerLimit { id } => Event::ServerLingerLimit { id: *id },
-        });
-        if let Some(tx) = &self.tx
-            && tx.try_send(event).is_err()
-        {
-            self.stop.0.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+    /// The handle knows what is lost, and does not keep the channel open.
+    pub fn with_channel(self, tx: mpsc::SyncSender<ListenerEvent>) -> Self {
+        let sink = EventSink::counting(tx, Arc::clone(&self.stop.0.dropped));
+        Self { sink, ..self }
     }
 }
 
 /// One registered connection, until the last holder drops it.
 pub(crate) struct Slot {
-    pub id: u64,
-    peer: Peer,
-    listener: usize,
+    pub whose: Whose,
+    /// Keeps the channel open that `whose` only knows of.
     events: Events,
     socket: Endpoint,
     // Fields drop in declaration order. Release admission after dropping the
     // worker's socket reference.
     _registration: Registration,
     phase: Mutex<Phase>,
+    /// A panic of this connection has been reported, or none can come.
+    panicked: AtomicBool,
 }
 
 impl Slot {
@@ -458,29 +347,21 @@ impl Slot {
     pub fn current(&self) -> Phase {
         *self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub fn upload_failure(&self, failure: &BodyError) {
-        self.emit(ListenerEvent::Failure {
-            id: self.id,
-            peer: self.peer,
-            listener: self.listener,
-            phase: Phase::Body,
-            cause: failure.cause(),
-            error: failure.error(),
-        });
+    /// Report what ended the connection.
+    pub fn failure(&self, failed: Failed) {
+        self.whose.failure(self.current(), failed);
     }
-    pub fn failure(&self, phase: Phase, error: io::Error) {
-        self.emit(ListenerEvent::Failure {
-            id: self.id,
-            peer: self.peer,
-            listener: self.listener,
-            phase,
-            cause: FailureCause::classify(phase, &error),
-            error,
-        });
+    /// Report a panic, once: whoever unwinds may not be the last to hold this.
+    pub fn panicked(&self, phase: Phase) {
+        if !self.panicked.swap(true, Ordering::Relaxed) {
+            self.whose.panicked(phase);
+        }
     }
 
-    pub fn emit(&self, event: ListenerEvent) {
-        self.events.emit(event);
+    /// A panic that drops this from here on is none of the connection's.
+    #[cfg(feature = "web")]
+    pub fn unwatch(&self) {
+        self.panicked.store(true, Ordering::Relaxed);
     }
 
     // Called both before reading the next head and at dispatch, including
@@ -490,7 +371,7 @@ impl Slot {
         if state.stopped.is_some() {
             return false;
         }
-        let Some(entry) = state.active.get_mut(&self.id) else {
+        let Some(entry) = state.active.get_mut(&self.whose.id) else {
             return false;
         };
         if entry.evicted {
@@ -506,7 +387,7 @@ impl Slot {
     /// is nothing left to shut then, and macOS makes an error of trying.
     pub fn closing(&self) -> bool {
         let mut state = self.stop().lock();
-        state.active.get_mut(&self.id).is_some_and(|entry| {
+        state.active.get_mut(&self.whose.id).is_some_and(|entry| {
             entry.reading_head = false;
             entry.idle = None;
             entry.shut
@@ -516,7 +397,7 @@ impl Slot {
     /// Between requests, `since` then, a connection can be evicted.
     pub fn idle(&self, since: Option<Instant>) {
         let mut state = self.stop().lock();
-        if let Some(entry) = state.active.get_mut(&self.id) {
+        if let Some(entry) = state.active.get_mut(&self.whose.id) {
             entry.idle = since;
         }
         drop(state);
@@ -530,7 +411,7 @@ impl Slot {
         self.stop()
             .lock()
             .active
-            .get(&self.id)
+            .get(&self.whose.id)
             .is_some_and(|entry| entry.reading_head)
     }
 
@@ -538,13 +419,13 @@ impl Slot {
     #[cfg(feature = "tls")]
     pub fn evicted(&self) -> bool {
         let state = self.stop().lock();
-        state.active.get(&self.id).is_some_and(|e| e.evicted)
+        state.active.get(&self.whose.id).is_some_and(|e| e.evicted)
     }
 
     /// Whether the server stops or wants the place for another peer. If it
     /// reads a head, it has been woken for that.
     pub fn woken(&self) -> bool {
-        self.stop().woken(self.id)
+        self.stop().woken(self.whose.id)
     }
     /// The handle to ask [`ShutdownHandle::woken`] once the slot may belong to
     /// another thread. Holding on to the slot itself would keep it taken, and
@@ -585,9 +466,11 @@ impl Slot {
         };
         events.stop.lock().active.insert(1, entry);
         Self {
-            id: 1,
-            peer: Peer::InProcess,
-            listener: 0,
+            whose: Whose {
+                id: 1,
+                ..Whose::default()
+            },
+            panicked: AtomicBool::new(false),
             socket,
             _registration: Registration {
                 id: 1,
@@ -603,7 +486,7 @@ impl Slot {
             Fate::Forced => self.stop().abort(),
             Fate::Evicted => {
                 let mut state = self.stop().lock();
-                let entry = state.active.get_mut(&self.id).unwrap();
+                let entry = state.active.get_mut(&self.whose.id).unwrap();
                 entry.evicted = true;
                 entry.wake(false);
             }
@@ -614,12 +497,7 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.emit(ListenerEvent::Panicked {
-                id: self.id,
-                peer: self.peer,
-                listener: self.listener,
-                phase: self.current(),
-            });
+            self.panicked(self.current());
         }
     }
 }
@@ -683,10 +561,10 @@ impl Server {
 
     /// Attach a bounded channel. A slow or departed consumer loses events
     /// without blocking acceptance or shutdown. Surviving connections keep
-    /// senders alive. Without a channel, per-connection diagnostics are off.
+    /// senders alive. Without a channel only the process-wide diagnostics hear.
     #[must_use]
     pub fn with_events(mut self, tx: mpsc::SyncSender<ListenerEvent>) -> Self {
-        self.events.tx = Some(tx);
+        self.events = self.events.with_channel(tx);
         self
     }
 
@@ -727,16 +605,16 @@ impl Server {
         }
         let (listen, config) = self.into_listener();
         listen.serve(move |slot, origin| {
-            let mut driver = Driver::new(config, origin.start, Some(slot));
+            let mut driver = Driver::new(config, origin.start, Some(slot), Whose::default());
             match Transport::open(&driver.io, slot, config.admission.handshake_timeout) {
                 Ok(stream) => {
                     driver.transport = Some(stream);
                     let mut stream = driver.transport.as_ref().expect("installed above");
-                    if let Err(error) = driver.drive(&mut stream, &handler) {
-                        slot.failure(slot.current(), error);
+                    if let Err(failed) = driver.drive(&mut stream, &handler) {
+                        slot.failure(failed);
                     }
                 }
-                Err(error) if !slot.stopping() => slot.failure(slot.current(), error),
+                Err(failed) if !slot.stopping() => slot.failure(failed),
                 Err(_) => {}
             }
             || {}
@@ -815,7 +693,7 @@ impl Listen {
         let mut waiting = AdmissionQueue::new(self.admission, self.transport.connection_timeout);
         let result = self.accept_loop(&Arc::new(run), &mut waiting);
         for peer in waiting.drain() {
-            self.reject(peer.id, peer.origin.peer);
+            self.reject(peer.id, &peer.origin);
         }
         result
     }
@@ -852,7 +730,7 @@ impl Listen {
                 // time is up meanwhile may be let in.
                 let free = self.admission.max_connections.saturating_sub(stop.active());
                 for peer in waiting.expire(stop.now()) {
-                    self.reject(peer.id, peer.origin.peer);
+                    self.reject(peer.id, &peer.origin);
                 }
                 let Some(peer) = waiting.admit(free) else {
                     break;
@@ -878,7 +756,9 @@ impl Listen {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) if retryable_accept(&error) => {
                         if retry.fail(stop.now(), self.admission.accept_retry) {
-                            self.events.emit(ListenerEvent::AcceptRetry(error));
+                            let listener = source;
+                            let event = ListenerEvent::AcceptRetry { listener, error };
+                            self.events.sink.emit(event);
                         }
                         continue;
                     }
@@ -898,9 +778,9 @@ impl Listen {
                     next = next.and_then(|peer| self.admit(peer, run, waiting));
                 }
                 if let Some(next) = next
-                    && waiting.push(origin_start, next).is_err()
+                    && let Err(next) = waiting.push(origin_start, next)
                 {
-                    self.reject(id, peer);
+                    self.reject(id, &next.origin);
                 }
             }
             if quiet {
@@ -964,11 +844,15 @@ impl Listen {
         stop.pause(delay);
     }
 
-    fn reject(&self, id: u64, peer: Peer) {
+    fn reject(&self, id: u64, origin: &Origin) {
         let rejected = &self.events.stop.0.rejected;
         let total = rejected.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        self.events
-            .emit(ListenerEvent::Rejected { id, peer, total });
+        self.events.sink.emit(ListenerEvent::Rejected {
+            id,
+            peer: origin.peer,
+            listener: origin.source,
+            total,
+        });
     }
 
     /// Start a connection. Hands the peer back while there is no slot.
@@ -982,7 +866,7 @@ impl Listen {
             let mut state = self.events.stop.lock();
             if state.stopped.is_some() {
                 drop(state);
-                self.reject(peer.id, peer.origin.peer);
+                self.reject(peer.id, &peer.origin);
                 return None;
             }
             if state.active.len() >= self.admission.max_connections {
@@ -1004,10 +888,15 @@ impl Listen {
             id,
             listener: origin.source
         });
-        let slot = Slot {
+        let whose = Whose {
             id,
             peer: origin.peer,
             listener: origin.source,
+            events: self.events.sink.weak(),
+        };
+        let slot = Slot {
+            whose: whose.clone(),
+            panicked: AtomicBool::new(false),
             socket,
             _registration: Registration {
                 id,
@@ -1022,12 +911,10 @@ impl Listen {
             // connection, or a stop came first. That is no reason to keep
             // everybody else waiting, and costs one accepted peer each time.
             if !slot.closing() {
-                slot.failure(Phase::Setup, error);
+                slot.failure(Failed::wire(error));
             }
             return None;
         }
-        let peer = origin.peer;
-        let listener = origin.source;
         let worker = Arc::clone(run);
         let spawned = crate::spawn_named("straumr-conn", move || {
             // Drop application state before releasing registration on unwind too.
@@ -1039,14 +926,7 @@ impl Listen {
             then();
         });
         if let Err(error) = spawned {
-            self.events.emit(ListenerEvent::Failure {
-                id,
-                peer,
-                listener,
-                phase: Phase::Spawn,
-                cause: FailureCause::Internal,
-                error,
-            });
+            whose.failure(Phase::Spawn, Failed::internal(error));
             self.pause(self.admission.accept_retry, waiting);
         }
         None

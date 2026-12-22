@@ -9,8 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    BodyLimit, Response,
-    blocking::{self, BodyError, Decision, ListenerEvent, Phase},
+    BodyError, BodyLimit, ListenerEvent, Phase, Response,
+    blocking::{self, Decision},
     tls::{Acceptor, Identity, Info},
     web::{self, App, ContextInfo, Reply, runtime},
 };
@@ -28,8 +28,10 @@ const TIME: Duration = Duration::from_secs(5);
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const LAST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
-type Finish =
-    fn(Result<Vec<u8>, BodyError>, &blocking::Context<'_>) -> Result<Response, blocking::Cancelled>;
+type Finish = fn(
+    Result<Vec<u8>, BodyError>,
+    &blocking::Context<'_>,
+) -> Result<Response, straumr_server::Cancelled>;
 type ContextAnswer = Decision<Finish>;
 
 fn identity() -> Identity {
@@ -89,7 +91,6 @@ fn app() -> App {
                 straumr_server::FinalStatus::OK,
                 &describe(req.info.tls.as_deref()),
             )
-            .into()
         },
     );
     app.route(
@@ -503,8 +504,8 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
         match events.recv_timeout(TIME).unwrap() {
             ListenerEvent::Failure { phase, cause, .. } => {
                 assert_eq!(phase, Phase::Connection);
-                let expired = blocking::Cancelled::ConnectionDeadline;
-                assert_eq!(cause, blocking::FailureCause::Cancelled(expired));
+                let expired = straumr_server::Cancelled::ConnectionDeadline;
+                assert_eq!(cause, straumr_server::FailureCause::Cancelled(expired));
             }
             other => panic!("{other:?}"),
         }
@@ -703,7 +704,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     match event {
         ListenerEvent::Failure { phase, cause, .. } => {
             assert_eq!(phase, Phase::Upgrade);
-            assert_eq!(cause, blocking::FailureCause::Timeout);
+            assert_eq!(cause, straumr_server::FailureCause::Timeout);
         }
         other => panic!("{other:?}"),
     }
@@ -754,7 +755,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     match events.recv_timeout(TIME).unwrap() {
         ListenerEvent::Failure { phase, cause, .. } => {
             assert_eq!(phase, Phase::Upgrade);
-            assert_eq!(cause, blocking::FailureCause::Timeout);
+            assert_eq!(cause, straumr_server::FailureCause::Timeout);
         }
         other => panic!("{other:?}"),
     }
@@ -920,9 +921,15 @@ fn websocket_over_a_blocking_stream() {
             tls: Some(std::sync::Arc::<_>::clone(stream.info())),
             ..ContextInfo::default()
         };
-        let up = web::serve_connection(stream, &app(), web::Config::default(), info)
-            .unwrap()
-            .unwrap();
+        let up = web::serve_connection(
+            stream,
+            &app(),
+            web::Config::default(),
+            info,
+            Default::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             describe(up.info.tls.as_deref()).find("sni=localhost"),
             Some(0)
@@ -1109,7 +1116,7 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
                 (1, Some(info)) => describe(Some(&info)),
                 _ => panic!("wrong listener security"),
             };
-            Response::text(straumr_server::FinalStatus::OK, &body).into()
+            Response::text(straumr_server::FinalStatus::OK, &body)
         },
     );
     let (stop, rx) = tokio::sync::oneshot::channel();

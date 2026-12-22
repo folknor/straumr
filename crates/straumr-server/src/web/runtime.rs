@@ -20,10 +20,8 @@
 //!     let mut app = App::default();
 //!     app.request_timeout(Duration::from_secs(15));
 //!     app.route(straumr_server::Method::POST, "/heartbeat", BodyLimit(1 << 20), |req| async move {
-//!         match req.body.collect(BodyLimit(1 << 20)).await {
-//!             Ok(_) => Response::new(straumr_server::FinalStatus::NO_CONTENT).into(),
-//!             Err(_) => Response::new(straumr_server::FinalStatus::BAD_REQUEST).into(),
-//!         }
+//!         let read = req.body.collect(BodyLimit(1 << 20)).await;
+//!         read.map(|_| Response::new(straumr_server::FinalStatus::NO_CONTENT))
 //!     });
 //!     let mut server = Server::new(app);
 //!     server.admission.max_connections = 256;
@@ -32,12 +30,13 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, Peer, Source, Threads, Upgrade, Upgraded,
+    App, Config, ContextInfo, Peer, Source, Threads, Upgrade, Upgraded, Whose,
     drive::{self, Wire},
 };
 use crate::{
+    Cancelled, ConnectionError, EventSink, ListenerEvent, Phase,
     admission::{AcceptBackoff, AdmissionQueue, idle_victims},
-    blocking::{Cancelled, Phase},
+    failure::{Failed, silent},
     time::{Deadline, MAX_WAIT, expired, left},
 };
 use futures_lite::FutureExt as _;
@@ -48,6 +47,7 @@ use std::{
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
+        mpsc::SyncSender,
     },
     time::{Duration, Instant},
 };
@@ -157,8 +157,7 @@ struct Socket<'a, S> {
     /// Another peer waits for the place.
     evicted: bool,
     head: bool,
-    id: u64,
-    listener: usize,
+    whose: Whose,
     phase: &'a mut Phase,
 }
 impl<S> Socket<'_, S> {
@@ -212,30 +211,35 @@ struct Handshake {
     budget: Duration,
 }
 impl Handshake {
-    async fn within<T>(self, opening: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    /// The opening says whose failure its own is. An error of its that looks
+    /// like the end of this budget may be that of another.
+    async fn within<T>(
+        self,
+        opening: impl Future<Output = Result<T, Failed>>,
+    ) -> Result<T, Failed> {
         let end = Deadline::after((self.clock)(), self.budget);
-        timed(self.clock, end, opening).await
+        let in_time = || left(end, (self.clock)()).map_err(Failed::wire);
+        in_time()?;
+        let opened = within(self.clock, end, opening).await;
+        let opened = opened.ok_or_else(|| Failed::wire(expired()))??;
+        in_time()?;
+        Ok(opened)
     }
 }
 // One outer timer includes queueing, handshake, exchanges and any upgrade.
 // A connection timeout aborts the operation even while a handler is pending.
-// The flag beside an error says that the timeout caused it, which the error
-// alone, possibly one of the application's, could not prove.
 async fn bounded<T>(
     cfg: crate::TransportConfig,
     start: Instant,
-    task: impl Future<Output = io::Result<T>>,
-) -> Result<T, (bool, io::Error)> {
-    let over = || (true, io::Error::from(Cancelled::ConnectionDeadline));
+    task: impl Future<Output = Result<T, Failed>>,
+) -> Result<T, Failed> {
+    let over = || Failed::from(Cancelled::ConnectionDeadline).at(Phase::Connection);
     let clock = cfg.clocks.monotonic;
     let end = Deadline::after(start, cfg.connection_timeout.unwrap_or(Duration::MAX));
     if end.passed(clock()) {
         return Err(over());
     }
-    let done = within(clock, end, task)
-        .await
-        .ok_or_else(over)?
-        .map_err(|e| (false, e))?;
+    let done = within(clock, end, task).await.ok_or_else(over)??;
     if end.passed(clock()) {
         return Err(over());
     }
@@ -294,7 +298,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         .await
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
-        use straumr_diagnostics::{Event, report};
         *self.phase = Phase::Linger;
         if self.evicted {
             // A goodbye that has to wait for the peer would hold the place.
@@ -331,26 +334,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
                 Ok(n) => left -= n,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) => {
-                    report!(Event::ServerFailed {
-                        id: self.id,
-                        listener: self.listener,
-                        phase: Phase::Linger,
-                        kind: error.kind(),
-                    });
+                    self.whose.failure(Phase::Linger, Failed::wire(error));
                     return Ok(());
                 }
             }
         }
-        report!(Event::ServerLingerLimit { id: self.id });
+        self.whose.linger_limit();
         Ok(())
     }
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
-        timed(
-            self.cfg.transport.clocks.monotonic,
-            Deadline::after((self.cfg.transport.clocks.monotonic)(), self.cfg.silence),
-            futures_lite::AsyncReadExt::read(r.reader(), b),
-        )
-        .await
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
+        let clock = self.cfg.transport.clocks.monotonic;
+        let end = Deadline::after(clock(), self.cfg.silence);
+        if end.passed(clock()) {
+            return Err(silent());
+        }
+        let read = within(clock, end, futures_lite::AsyncReadExt::read(r.reader(), b));
+        let n = read
+            .await
+            .ok_or_else(silent)?
+            .map_err(Failed::application)?;
+        if end.passed(clock()) {
+            return Err(silent());
+        }
+        Ok(n)
     }
     fn takes(&self, upgrade: &Upgrade) -> bool {
         self.can_upgrade && matches!(upgrade, Upgrade::State(_))
@@ -378,6 +384,7 @@ struct Host<'a> {
     can_upgrade: bool,
     threads: &'a Threads,
     phase: &'a mut Phase,
+    whose: Whose,
 }
 async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
@@ -385,7 +392,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: Config,
     mut info: ContextInfo,
     host: Host<'_>,
-) -> io::Result<Option<Upgraded<S>>> {
+) -> Result<Option<Upgraded<S>>, Failed> {
     let (_hold, rx) = watch::channel(false);
     let mut wire = Socket {
         stream,
@@ -396,11 +403,11 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         idle: false,
         evicted: false,
         head: true,
-        id: info.id,
-        listener: info.listener,
+        whose: host.whose.clone(),
         phase: host.phase,
     };
-    let result = drive::drive(&mut wire, app, cfg, &mut info, host.threads).await?;
+    let served = drive::drive(&mut wire, app, cfg, &mut info, host.whose, host.threads);
+    let result = served.await?;
     Ok(result.map(|(leftover, upgrade)| Upgraded {
         stream: wire.stream,
         leftover,
@@ -408,14 +415,24 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         info,
     }))
 }
+/// Drive one stream of your own.
+///
+/// What went wrong and was answered goes to `events`, for the connection that
+/// `info` names. What ends the connection is returned, and nowhere else.
 pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     app: &App,
     cfg: Config,
     info: ContextInfo,
-) -> io::Result<Option<Upgraded<S>>> {
+    events: EventSink,
+) -> Result<Option<Upgraded<S>>, ConnectionError> {
     let idle = IdleRegistration::new(Arc::default(), info.id);
-    bounded(
+    let whose = Whose {
+        events: events.weak(),
+        ..info.whose()
+    };
+    let mut phase = Phase::Setup;
+    let served = bounded(
         cfg.transport,
         (cfg.transport.clocks.monotonic)(),
         connection(
@@ -427,18 +444,21 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 idle: &idle,
                 can_upgrade: true,
                 threads: &Threads::shared(),
-                phase: &mut Phase::Setup,
+                phase: &mut phase,
+                whose,
             },
         ),
     )
-    .await
-    .map_err(|(_, error)| error)
+    .await;
+    served.map_err(|failed| failed.ended(phase))
 }
 
 impl App {
     /// Add a deadline for inner middleware, upload and handler work. Register
-    /// after logging to let the logger observe a 503 on expiry. A returned
-    /// response stream or upgraded session has its own lifetime.
+    /// after logging to let the logger observe a 503 on expiry, which
+    /// [`Reply::timed_out`](super::Reply::timed_out) tells from any other. A
+    /// returned response stream or upgraded session has its own lifetime. The
+    /// filters around an answer to a failed upload run within the budget.
     ///
     /// Requires a Tokio runtime with time enabled, including in-process calls.
     /// Futures must yield. An interim Continue write has its own write deadline
@@ -458,25 +478,30 @@ impl App {
             let mut reply = super::Reply::from(
                 crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).close(),
             );
-            reply.failure = Some(super::RequestFailure::RequestTimeout);
+            reply.trouble().timed_out = true;
             reply
         });
     }
 }
 
-/// Counts accepted sockets refused during admission, including queued sockets
-/// discarded on shutdown. Clones can outlive the server.
+/// Counts what a server has turned away or could not tell. Clones can outlive
+/// the server, and do not keep its event channel open.
 #[derive(Clone, Default)]
-pub struct AdmissionStats(Arc<AtomicU64>);
+pub struct AdmissionStats {
+    rejected: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+}
 
 impl AdmissionStats {
+    /// Accepted sockets refused during admission, including queued ones
+    /// discarded on shutdown.
     pub fn rejected(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.rejected.load(Ordering::Relaxed)
     }
-
-    fn reject(&self, id: u64) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRejected { id });
+    /// Events that the channel of [`Server::with_events`] had no room or no
+    /// receiver for.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -496,6 +521,7 @@ pub struct Server {
     /// [`max_workers`](App::max_workers), shared with every server of the app.
     pub worker_idle_timeout: Duration,
     admission_stats: AdmissionStats,
+    events: EventSink,
 }
 impl Server {
     pub fn new(app: App) -> Self {
@@ -512,7 +538,30 @@ impl Server {
             listener: 0,
             worker_idle_timeout: Duration::from_secs(10),
             admission_stats: AdmissionStats::default(),
+            events: EventSink::default(),
         }
+    }
+    /// Attach a bounded channel for what goes wrong, as on the blocking
+    /// servers. A receiver that is slow or gone loses events, which
+    /// [`AdmissionStats::dropped_events`] counts, and holds up nothing. The
+    /// channel closes once the server is done, whatever the application still
+    /// has of its requests. Only work on another thread that may still have a
+    /// panic to report holds it open for longer, see
+    /// [`EventSink`](crate::EventSink).
+    #[must_use]
+    pub fn with_events(mut self, tx: SyncSender<ListenerEvent>) -> Self {
+        self.events = EventSink::counting(tx, Arc::clone(&self.admission_stats.dropped));
+        self
+    }
+    fn reject(&self, id: u64, peer: Peer, listener: usize) {
+        let rejected = &self.admission_stats.rejected;
+        let total = rejected.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.events.emit(ListenerEvent::Rejected {
+            id,
+            peer,
+            listener,
+            total,
+        });
     }
     /// Obtain a live counter before transferring the server to its driver.
     pub fn admission_stats(&self) -> AdmissionStats {
@@ -550,7 +599,11 @@ impl Server {
         .await
     }
     /// The accept hook runs inside admission and may perform a TLS handshake.
-    /// It must finish within `handshake_timeout`.
+    /// It must finish within `handshake_timeout`. An error it returns is
+    /// reported as [`Application`](crate::FailureCause::Application), unless its
+    /// payload is a [`Cancelled`] or it is directly that of a TLS stream of
+    /// straumr-tls. That is taken for the stream it makes of this socket, so
+    /// wrap the error of any other.
     /// The upgrade callback owns the socket until it returns or drain expires.
     pub async fn tcp_with<S, H, F, U, G>(
         self,
@@ -574,8 +627,8 @@ impl Server {
                 let accept = Arc::clone(&accept);
                 async move {
                     // What the hook does before its future counts as well.
-                    let opened = handshake.within(async { accept(s).await }).await;
-                    opened.map(Ready::from)
+                    let opening = async { accept(s).await.map_err(hooked) };
+                    handshake.within(opening).await.map(Ready::from)
                 }
             },
             Some(upgrade),
@@ -630,7 +683,8 @@ impl Server {
             move |s, handshake: Handshake| {
                 let acceptor = acceptor.clone();
                 async move {
-                    let (stream, info) = handshake.within(acceptor.accept_async(s)).await?;
+                    let opening = async { acceptor.accept_async(s).await.map_err(Failed::wire) };
+                    let (stream, info) = handshake.within(opening).await?;
                     Ok(Ready {
                         stream,
                         tls: Some(info),
@@ -665,7 +719,7 @@ impl Server {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         H: Fn(L::Stream, Handshake) -> F + Send + Sync + 'static,
-        F: Future<Output = io::Result<Ready<S>>> + Send,
+        F: Future<Output = Result<Ready<S>, Failed>> + Send,
         U: Fn(Upgraded<S>) -> G + Send + Sync + 'static,
         G: Future<Output = io::Result<()>> + Send,
     {
@@ -693,8 +747,8 @@ impl Server {
         let mut cursor = 0;
         let result = loop {
             let now = (self.config.transport.clocks.monotonic)();
-            for (_, _, _, id, _) in pending.expire(now) {
-                self.admission_stats.reject(id);
+            for (_, peer, listener, id, _) in pending.expire(now) {
+                self.reject(id, peer, listener);
             }
             let wait = pending.next_deadline(now);
             evict.evict(pending.evict_wanted(slots.available_permits()));
@@ -710,8 +764,8 @@ impl Server {
                 },
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
                 _ = std::future::ready(()), if !pending.is_empty() && slots.available_permits() != 0 => {
-                    for (_, _, _, id, _) in pending.expire((self.config.transport.clocks.monotonic)()) {
-                        self.admission_stats.reject(id);
+                    for (_, peer, listener, id, _) in pending.expire((self.config.transport.clocks.monotonic)()) {
+                        self.reject(id, peer, listener);
                     }
                     let Some((stream, peer, listener, id, start)) = pending.admit(slots.available_permits()) else {
                         continue;
@@ -730,14 +784,15 @@ impl Server {
                             (stream, peer, listener, id, start, permit)
                         } else {
                             if pending.push(start, (stream, peer, listener, id, start)).is_err() {
-                                self.admission_stats.reject(id);
+                                self.reject(id, peer, listener);
                             }
                             continue;
                         }
                     }
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
                         if retries[index].fail((self.config.transport.clocks.monotonic)(), self.admission.accept_retry) {
-                            report!(Diagnostic::ServerAcceptRetry { kind: e.kind() });
+                            let listener = self.listener + index;
+                            self.events.emit(ListenerEvent::AcceptRetry { listener, error: e });
                         }
                         continue;
                     }
@@ -753,6 +808,11 @@ impl Server {
                 shutdown: Some(rx.clone()),
                 ..ContextInfo::default()
             };
+            let whose = Whose {
+                events: self.events.weak(),
+                ..info.whose()
+            };
+            let events = self.events.clone();
             let app = std::sync::Arc::<_>::clone(&self.app);
             let cfg = self.config;
             let handshake = Handshake {
@@ -766,9 +826,12 @@ impl Server {
             tasks.spawn(async move {
                 let idle = IdleRegistration::new(evict, id);
                 let _permit = permit;
+                // For as long as there may be something to report.
+                let _events = events;
                 let mut phase = Phase::Setup;
                 let result = std::panic::AssertUnwindSafe(bounded(cfg.transport, start, async {
-                    stream.setup(tcp, cfg.transport.write_timeout)?;
+                    let setup = stream.setup(tcp, cfg.transport.write_timeout);
+                    setup.map_err(Failed::wire)?;
                     phase = Phase::Handshake;
                     let ready = tokio::select! {
                         _ = stopped(&mut rx) => return Ok(()),
@@ -791,34 +854,29 @@ impl Server {
                         can_upgrade: hooks.1.is_some(),
                         threads: &threads,
                         phase: &mut phase,
+                        whose: whose.clone(),
                     };
                     if let Some(up) = connection(ready.stream, &app, cfg, info, host).await? {
                         phase = Phase::Upgrade;
-                        let callback = hooks.1.as_ref().ok_or(io::ErrorKind::Unsupported)?;
-                        callback(up).await?;
+                        // No handoff is taken without it.
+                        if let Some(callback) = &hooks.1 {
+                            let done = callback(up).await;
+                            done.map_err(|e| Failed::callback(e).during(Phase::Upgrade))?;
+                        }
                     }
-                    Ok::<(), io::Error>(())
+                    Ok(())
                 }))
                 .catch_unwind()
                 .await;
                 match result {
                     Ok(Ok(())) => {}
-                    Ok(Err((expired, error))) => report!(Diagnostic::ServerFailed {
-                        id,
-                        listener,
-                        phase: if expired { Phase::Connection } else { phase },
-                        kind: error.kind(),
-                    }),
-                    Err(_) => report!(Diagnostic::ServerPanicked {
-                        id,
-                        listener,
-                        phase
-                    }),
+                    Ok(Err(failed)) => whose.failure(phase, failed),
+                    Err(_) => whose.panicked(phase),
                 }
             });
         };
-        for (_, _, _, id, _) in pending.drain() {
-            self.admission_stats.reject(id);
+        for (_, peer, listener, id, _) in pending.drain() {
+            self.reject(id, peer, listener);
         }
         stop.send_replace(true);
         report!(Diagnostic::ServerStopping { forced: false });
@@ -850,6 +908,16 @@ impl Server {
         }
         result
     }
+}
+/// What an accept hook returned.
+fn hooked(error: io::Error) -> Failed {
+    #[cfg(feature = "tls")]
+    if straumr_tls::tls::Error::of(&error).is_some()
+        || straumr_tls::transport_error(&error).is_some()
+    {
+        return Failed::wire(error);
+    }
+    Failed::callback(error)
 }
 /// An accepted stream, after any handshake.
 struct Ready<S> {

@@ -3,6 +3,7 @@
 //! where it runs, on its worker or on the connection's thread, and any other
 //! is read through them.
 use super::{Producer, Reader, SyncReader, drive::BLOCK, sync::terminal};
+use crate::failure::Kept;
 use futures_lite::{AsyncRead, io::Cursor};
 use std::{
     io::{self, Write},
@@ -55,6 +56,10 @@ pub trait BodyFilter: Send + 'static {
 
 fn mismatch(error: crate::UsageError) -> io::Error {
     io::Error::other(error)
+}
+/// Somebody has caught a panic, and what it left out is missing.
+pub(super) fn broken_off() -> io::Error {
+    io::Error::other("a panic has broken off the body")
 }
 
 struct Stage {
@@ -192,8 +197,9 @@ impl Chain {
 /// Where a synchronous body goes.
 pub(super) trait BodySink: Write {
     /// Fails once nobody wants the rest. Ask before every block of a source:
-    /// a filter may give nothing for it, or less than makes for a write.
-    fn alive(&self) -> io::Result<()>;
+    /// a filter may give nothing for it, or less than makes for a write. A
+    /// sink that fails keeps that in mind, since whoever asks may not.
+    fn alive(&mut self) -> io::Result<()>;
 }
 
 /// The source of a synchronous body.
@@ -240,11 +246,13 @@ impl Work {
         let fed = self.feed(&mut out);
         // The first failure counts, also if the source has made something
         // else of it, or nothing.
-        if let Some(error) = out.failed {
-            return Err(error);
+        if let Some(first) = out.failed {
+            // It may have come back through the source.
+            drop(fed);
+            return Err(first.into_error());
         }
         if out.broken {
-            return Err(io::Error::other("a panic has broken off the body"));
+            return Err(broken_off());
         }
         fed?;
         out.finish()
@@ -260,27 +268,23 @@ struct FilterWriter<'a> {
     output: Vec<u8>,
     /// What the body has failed with, kept with its cause for whoever waits
     /// for it.
-    failed: Option<io::Error>,
+    failed: Option<Kept>,
     /// Set during every call, since a source may catch a panic after which
     /// output is missing.
     broken: bool,
 }
 impl FilterWriter<'_> {
     fn guard<T>(&mut self, call: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
-        if let Some(error) = &self.failed {
-            return Err(error.kind().into());
+        if let Some(first) = &self.failed {
+            return Err(first.told());
         }
         if self.broken {
-            return Err(io::ErrorKind::Other.into());
+            return Err(broken_off());
         }
         self.broken = true;
         let result = call(self);
         self.broken = false;
-        result.map_err(|error| {
-            // Kept first: its text is the application's code.
-            let error = self.failed.insert(error);
-            io::Error::new(error.kind(), error.to_string())
-        })
+        result.map_err(|error| self.failed.insert(Kept::new(error)).told())
     }
     fn pass(&mut self) -> io::Result<()> {
         self.sink.alive()?;
@@ -322,7 +326,7 @@ impl Write for FilterWriter<'_> {
     }
 }
 impl BodySink for FilterWriter<'_> {
-    fn alive(&self) -> io::Result<()> {
+    fn alive(&mut self) -> io::Result<()> {
         self.sink.alive()
     }
 }

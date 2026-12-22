@@ -1,22 +1,5 @@
 use super::*;
 
-/// The connection expired, was aborted, or lost its peer. Returning this
-/// abandons the exchange without claiming to have answered the request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cancelled {
-    DrainExpired,
-    Forced,
-    ConnectionDeadline,
-    PeerDisconnected(io::ErrorKind),
-}
-
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-impl std::error::Error for Cancelled {}
-
 /// A reply channel closing does not establish whether a job ran. The
 /// application must arbitrate withdrawal against claim on both failure paths.
 #[derive(Debug, PartialEq, Eq)]
@@ -131,16 +114,5 @@ impl<'a> Context<'a> {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
-    }
-}
-
-impl From<Cancelled> for io::Error {
-    fn from(reason: Cancelled) -> Self {
-        let kind = match reason {
-            Cancelled::ConnectionDeadline => io::ErrorKind::TimedOut,
-            Cancelled::PeerDisconnected(kind) => kind,
-            Cancelled::DrainExpired | Cancelled::Forced => io::ErrorKind::ConnectionAborted,
-        };
-        io::Error::new(kind, reason)
     }
 }

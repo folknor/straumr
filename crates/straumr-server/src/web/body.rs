@@ -1,10 +1,13 @@
 use super::drive;
 use crate::{
-    BodyLimit,
-    blocking::BodyError,
+    BodyError, BodyLimit,
     exchange::{BodyBudget, UploadState, Waiting},
 };
-use futures_lite::{AsyncRead, AsyncReadExt, Stream, future::block_on, io::Cursor};
+use futures_lite::{
+    AsyncRead, Stream,
+    future::{block_on, poll_fn},
+    io::Cursor,
+};
 use std::{
     io::{self, Read},
     pin::Pin,
@@ -12,7 +15,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-pub(super) type Packet = io::Result<Vec<u8>>;
+pub(super) type Packet = Result<Vec<u8>, BodyError>;
 pub(super) type Receiver = Pin<Box<async_channel::Receiver<Packet>>>;
 
 /// The upload a driver feeds, packet by packet.
@@ -27,17 +30,18 @@ pub(super) struct Incoming {
     pub(super) ended: bool,
     pub(super) current: Cursor<Vec<u8>>,
 }
-impl AsyncRead for Incoming {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
+impl Feed for Incoming {
+    fn poll_feed(
+        &mut self,
         cx: &mut Context<'_>,
         out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        _: bool,
+    ) -> Poll<Result<usize, BodyError>> {
         if self.ended || out.is_empty() {
             return Poll::Ready(Ok(0));
         }
         loop {
-            let n = ready!(Pin::new(&mut self.current).poll_read(cx, out))?;
+            let n = take(&mut self.current, out);
             if n > 0 {
                 return Poll::Ready(Ok(n));
             }
@@ -47,11 +51,11 @@ impl AsyncRead for Incoming {
                 spent.clear();
                 self.back
                     .try_send(spent)
-                    .map_err(|_| io::ErrorKind::UnexpectedEof)?;
+                    .map_err(|_| BodyError::Unavailable)?;
                 self.pending = true;
             }
             let packet =
-                ready!(self.data.as_mut().poll_next(cx)).ok_or(io::ErrorKind::UnexpectedEof)??;
+                ready!(self.data.as_mut().poll_next(cx)).ok_or(BodyError::Unavailable)??;
             self.pending = false;
             if packet.is_empty() {
                 self.ended = true;
@@ -60,6 +64,15 @@ impl AsyncRead for Incoming {
             self.current = Cursor::new(packet);
         }
     }
+}
+
+fn take(from: &mut Cursor<Vec<u8>>, out: &mut [u8]) -> usize {
+    let at = usize::try_from(from.position()).unwrap_or(usize::MAX);
+    let rest = from.get_ref().get(at..).unwrap_or_default();
+    let n = rest.len().min(out.len());
+    out[..n].copy_from_slice(&rest[..n]);
+    from.set_position((at + n) as u64);
+    n
 }
 
 /// Where the bytes of a request body come from.
@@ -71,21 +84,26 @@ pub(super) trait Feed: Send {
         cx: &mut Context<'_>,
         buf: &mut [u8],
         blocks: bool,
-    ) -> Poll<io::Result<usize>>;
+    ) -> Poll<Result<usize, BodyError>>;
 }
-impl<R: AsyncRead + Unpin + Send> Feed for R {
+/// A body that is all there.
+impl Feed for Cursor<Vec<u8>> {
     fn poll_feed(
         &mut self,
-        cx: &mut Context<'_>,
+        _: &mut Context<'_>,
         buf: &mut [u8],
         _: bool,
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(self).poll_read(cx, buf)
+    ) -> Poll<Result<usize, BodyError>> {
+        Poll::Ready(Ok(take(self, buf)))
     }
 }
 
 /// Owned futures-io reader, suitable for forwarding directly to straumr-http.
 /// It never blocks the thread that polls it, whichever that is.
+///
+/// Every error of a read has a [`BodyError`] in it, which says what became of
+/// the body and has the status for it: see [`BodyError::of`]. The methods here
+/// that read all of it return that itself.
 pub struct Body {
     pub(super) source: Option<Box<dyn Feed>>,
     pub(super) budget: BodyBudget,
@@ -112,34 +130,7 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        // Whoever polled last need not be the one who does now.
-        self.stop_waiting();
-        if self.source.is_none() {
-            return Poll::Ready(if buf.is_empty() || self.state.finished() {
-                Ok(0)
-            } else {
-                Err(io::ErrorKind::PermissionDenied.into())
-            });
-        }
-        if !self.state.open(!buf.is_empty())? {
-            return Poll::Ready(Ok(0));
-        }
-        let cap = self.budget.read_size(buf.len());
-        let blocks = self.blocks;
-        let source = self.source.as_mut();
-        let source = source.ok_or(io::ErrorKind::PermissionDenied)?;
-        let polled = source.poll_feed(cx, &mut buf[..cap], blocks);
-        if polled.is_pending() {
-            self.waits = true;
-            ready!(self.state.poll_closed(Waiting::Reader, cx));
-            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-        }
-        let n = ready!(polled)?;
-        if self.budget.take(n).is_err() {
-            return Poll::Ready(Err(self.state.fail(BodyError::TooLarge)));
-        }
-        self.state.delivered(n)?;
-        Poll::Ready(Ok(n))
+        self.poll_body(cx, buf).map_err(Into::into)
     }
 }
 impl From<Vec<u8>> for Body {
@@ -161,6 +152,45 @@ impl Body {
             waits: false,
         }
     }
+    fn poll_body(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<Result<usize, BodyError>> {
+        // Whoever polled last need not be the one who does now.
+        self.stop_waiting();
+        let Some(source) = &mut self.source else {
+            return Poll::Ready(if buf.is_empty() || self.state.finished() {
+                Ok(0)
+            } else {
+                Err(self.state.gone())
+            });
+        };
+        if !self.state.open(!buf.is_empty())? {
+            return Poll::Ready(Ok(0));
+        }
+        let cap = self.budget.read_size(buf.len());
+        let polled = source.poll_feed(cx, &mut buf[..cap], self.blocks);
+        if polled.is_pending() {
+            self.waits = true;
+            ready!(self.state.poll_closed(Waiting::Reader, cx));
+            return Poll::Ready(Err(self.state.gone()));
+        }
+        let n = match ready!(polled) {
+            Ok(n) => n,
+            // The source may have ended before it could say why.
+            Err(BodyError::Unavailable) => return Poll::Ready(Err(self.state.gone())),
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        if self.budget.take(n).is_err() {
+            return Poll::Ready(Err(self.state.fail(BodyError::TooLarge)));
+        }
+        self.state.delivered(n)?;
+        Poll::Ready(Ok(n))
+    }
+    pub(super) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BodyError> {
+        poll_fn(|cx| self.poll_body(cx, buf)).await
+    }
     fn stop_waiting(&mut self) {
         if std::mem::take(&mut self.waits) {
             self.state.stop_waiting(Waiting::Reader);
@@ -180,7 +210,7 @@ impl Body {
         BlockingBody(self)
     }
     /// Collect only up to the route limit and the caller's independent cap.
-    pub async fn collect(mut self, cap: BodyLimit) -> io::Result<Vec<u8>> {
+    pub async fn collect(mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         self.budget.restrict_collection(cap);
         let mut data = Vec::new();
         // Incoming yields between packets. Growing the read buffer to its
@@ -194,13 +224,27 @@ impl Body {
             data.extend_from_slice(&buf[..n]);
         }
     }
+    /// Content that is no JSON, or none for a `T`, is a
+    /// [`BodyError::Content`]. The connection stays, since all of it was read.
+    /// What the parser said may quote the client. To see it, parse what
+    /// [`collect`](Self::collect) gives.
     #[cfg(feature = "json")]
-    pub async fn json<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
-        serde_json::from_slice(&self.collect(cap).await?).map_err(io::Error::other)
+    pub async fn json<T: serde::de::DeserializeOwned>(
+        self,
+        cap: BodyLimit,
+    ) -> Result<T, BodyError> {
+        serde_json::from_slice(&self.collect(cap).await?)
+            .map_err(|error| crate::ContentError::json(&error).into())
     }
+    /// As [`collect`](Self::collect), for a form in the encoding of a query.
+    /// Any other content is a [`BodyError::Content`].
     #[cfg(feature = "form")]
-    pub async fn form<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
-        serde_urlencoded::from_bytes(&self.collect(cap).await?).map_err(io::Error::other)
+    pub async fn form<T: serde::de::DeserializeOwned>(
+        self,
+        cap: BodyLimit,
+    ) -> Result<T, BodyError> {
+        serde_urlencoded::from_bytes(&self.collect(cap).await?)
+            .map_err(|_| crate::ContentError::new(crate::Format::Form).into())
     }
 }
 
@@ -208,20 +252,20 @@ impl Body {
 pub struct BlockingBody(Body);
 impl Read for BlockingBody {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        block_on(futures_lite::AsyncReadExt::read(&mut self.0, buf))
+        Ok(block_on(self.0.read(buf))?)
     }
 }
 impl BlockingBody {
     /// The whole body, up to the route limit and this cap.
-    pub fn collect(self, cap: BodyLimit) -> io::Result<Vec<u8>> {
+    pub fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         block_on(self.0.collect(cap))
     }
     #[cfg(feature = "json")]
-    pub fn json<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
+    pub fn json<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> Result<T, BodyError> {
         block_on(self.0.json(cap))
     }
     #[cfg(feature = "form")]
-    pub fn form<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
+    pub fn form<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> Result<T, BodyError> {
         block_on(self.0.form(cap))
     }
 }

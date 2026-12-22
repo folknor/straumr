@@ -21,9 +21,10 @@
 //!     let mut size = 0u64;
 //!     loop {
 //!         match request.body.read(&mut buf).await {
-//!             Ok(0) => return Response::text(straumr_server::FinalStatus::OK, &size.to_string()).into(),
+//!             Ok(0) => return Ok(Response::text(straumr_server::FinalStatus::OK, &size.to_string())),
 //!             Ok(n) => size += n as u64,
-//!             Err(_) => return Response::new(straumr_server::FinalStatus::BAD_REQUEST).into(),
+//!             // It becomes the reply that says what was wrong.
+//!             Err(error) => return Err(error),
 //!         }
 //!     }
 //! });
@@ -31,7 +32,7 @@
 //! let bytes = block_on(app.exchange(input, Config::default())).unwrap();
 //! assert!(bytes.ends_with(b"\r\n\r\n3"));
 //! ```
-use crate::OwnedRequestHead;
+use crate::{OwnedRequestHead, events::Whose};
 use std::sync::Arc;
 mod app;
 mod body;
@@ -47,8 +48,8 @@ pub use body::{BlockingBody, Body};
 use body::{Incoming, Packet};
 pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
+pub use reply::Reply;
 use reply::{Producer, Reader, ReplyBody, Source, SyncReader, Upgrade};
-pub use reply::{Reply, RequestFailure};
 pub mod blocking;
 pub(crate) mod drive;
 #[cfg(unix)]
@@ -95,6 +96,16 @@ pub struct ContextInfo {
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<crate::tls::Info>>,
 }
+impl ContextInfo {
+    fn whose(&self) -> Whose {
+        Whose {
+            id: self.id,
+            peer: self.peer,
+            listener: self.listener,
+            ..Whose::default()
+        }
+    }
+}
 pub struct Request {
     pub head: OwnedRequestHead,
     pub body: Body,
@@ -105,6 +116,8 @@ pub struct Request {
     /// caller. None means those of the chain of layers it is given to, or the
     /// process-wide default.
     threads: Option<Threads>,
+    /// The connection to report for, set by its driver.
+    whose: Option<Whose>,
 }
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -125,7 +138,12 @@ impl Request {
             params: Params::default(),
             route_unknown_expectations: false,
             threads: None,
+            whose: None,
         }
+    }
+    /// A request that no driver has made reaches the diagnostics alone.
+    fn whose(&self) -> Whose {
+        self.whose.clone().unwrap_or_else(|| self.info.whose())
     }
     /// Run this request's offloaded synchronous work, and its reply's
     /// synchronous body, on `threads` instead of the process-wide default.

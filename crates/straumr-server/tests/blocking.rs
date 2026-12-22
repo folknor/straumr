@@ -4,10 +4,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use straumr_server::blocking::{
-    BodyError, Config, Decision, ListenerEvent, Server, Stream, serve_connection,
-};
-use straumr_server::{BodyLimit, RequestHead, Response};
+use straumr_server::blocking::{Config, Decision, Server, Stream, serve_connection};
+use straumr_server::{BodyError, BodyLimit, ListenerEvent, Phase, RequestHead, Response};
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -15,8 +13,7 @@ const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 fn echo(_: &RequestHead<'_>) -> Answer {
     Decision::ReadBody(|body| match body {
         Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
-        Err(BodyError::Timeout) => Response::new(straumr_server::FinalStatus::REQUEST_TIMEOUT),
-        Err(_) => Response::new(straumr_server::FinalStatus::BAD_REQUEST),
+        Err(error) => Response::new(error.status()),
     })
 }
 
@@ -284,14 +281,20 @@ fn test_slow_response_progress_does_not_refresh_write_deadline() {
         ..Config::default()
     };
     let start = Instant::now();
-    let error = serve_connection(stream, config, |_| -> Answer {
-        Decision::Respond(Response::text(
-            straumr_server::FinalStatus::OK,
-            &"x".repeat(4096),
-        ))
-    })
+    let error = serve_connection(
+        stream,
+        config,
+        straumr_server::EventSink::default(),
+        |_| -> Answer {
+            Decision::Respond(Response::text(
+                straumr_server::FinalStatus::OK,
+                &"x".repeat(4096),
+            ))
+        },
+    )
     .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error.phase, Phase::Response);
+    assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
@@ -394,7 +397,7 @@ fn test_tcp_backpressure_ends_the_response_write() {
     }
     assert!(matches!(
         finished.recv_timeout(Duration::from_secs(2)).unwrap(),
-        ListenerEvent::Failure {phase: straumr_server::blocking::Phase::Response,error,..} if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+        ListenerEvent::Failure {phase: straumr_server::Phase::Response,error,..} if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     ));
     stop.shutdown();
     join.join().unwrap();
@@ -620,7 +623,7 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
 
 #[test]
 fn panic_and_invalid_output_are_observable_and_release_capacity() {
-    use straumr_server::blocking::Phase;
+    use straumr_server::Phase;
     let server = Server::bind(
         "127.0.0.1:0",
         Config {
@@ -752,7 +755,7 @@ fn force_ends_an_in_progress_write() {
     assert_eq!(stop.wait(Duration::from_secs(2)), 0);
     join.join().unwrap();
     assert!(
-        matches!(rx.recv().unwrap(), ListenerEvent::Failure{phase:straumr_server::blocking::Phase::Response,cause:straumr_server::blocking::FailureCause::Cancelled(straumr_server::blocking::Cancelled::Forced),error,..} if error.kind()==io::ErrorKind::ConnectionAborted)
+        matches!(rx.recv().unwrap(), ListenerEvent::Failure{phase:straumr_server::Phase::Response,cause:straumr_server::FailureCause::Cancelled(straumr_server::Cancelled::Forced),error,..} if error.kind()==io::ErrorKind::ConnectionAborted)
     );
 }
 
@@ -820,10 +823,7 @@ fn late_reader_after_upload_over_discard_limit() {
 
 #[test]
 fn listener_classifies_head_failures_even_with_empty_responses() {
-    use straumr_server::{
-        HeadErrors,
-        blocking::{FailureCause, Phase},
-    };
+    use straumr_server::{FailureCause, HeadErrors, Phase};
     let mut cfg = Config::default();
     cfg.exchange.head_errors = HeadErrors::Empty;
     cfg.exchange.head_timeouts.head = Duration::from_millis(100);

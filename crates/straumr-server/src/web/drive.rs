@@ -1,14 +1,16 @@
 use super::*;
 use crate::{
-    BodyPlan, BodyToken, Progress, ServerConn,
+    BodyError, BodyPlan, BodyToken, Cancelled, ConnectionError, EventSink, FailureCause, Phase,
+    Progress, ServerConn,
     blocking::{
-        BodyError, Phase, Stream,
+        Stream,
         transport::{Conn, Socket},
     },
     exchange::{
         Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting, head_out,
         prepare,
     },
+    failure::{Failed, Kept, silent},
     time::Deadline,
 };
 use futures_lite::future::{block_on, or, poll_fn};
@@ -87,8 +89,10 @@ pub(crate) trait Wire {
     }
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
     async fn close(&mut self, unread: bool) -> io::Result<()>;
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
-        r.reader().read(b).await
+    /// Read the source of a reply. What goes wrong with it is the
+    /// application's, its silence included, and not the connection's.
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
+        r.reader().read(b).await.map_err(Failed::application)
     }
     /// Run the handler of a request that has a body, feeding it that body.
     async fn exchange(
@@ -98,7 +102,7 @@ pub(crate) trait Wire {
         cfg: Config,
         mut req: Request,
         state: Arc<UploadState>,
-    ) -> io::Result<Reply>
+    ) -> Result<Reply, Failed>
     where
         Self: Sized,
     {
@@ -121,7 +125,7 @@ pub(crate) trait Wire {
     }
     /// Fails once a stop or a deadline has ended the connection. It does not
     /// look at the peer: that takes a write.
-    fn alive(&self) -> io::Result<()> {
+    fn alive(&self) -> Result<(), Cancelled> {
         Ok(())
     }
     /// Whether this driver can deliver this kind of handoff. Check before
@@ -130,21 +134,9 @@ pub(crate) trait Wire {
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::State(_))
     }
-    fn upload_failure(&self, info: &ContextInfo, error: &BodyError) {
-        self.failure(info, Phase::Body, error.error());
-    }
-    /// Report a failure the exchange answers itself, once. An error that ends
-    /// the connection is returned instead: a listener reports it with the
-    /// last [`phase`](Self::phase), a standalone driver hands it to its caller.
-    fn failure(&self, info: &ContextInfo, phase: Phase, error: io::Error) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
-            id: info.id,
-            listener: info.listener,
-            phase,
-            kind: error.kind(),
-        });
-    }
-    /// What the exchange does from here on.
+    /// What the exchange does from here on. An error that ends the connection
+    /// is returned, and reported or handed over with the last of these. One
+    /// that the exchange answers itself it reports by itself, once.
     fn phase(&mut self, _phase: Phase) {}
     fn stopping(&self) -> bool {
         false
@@ -161,27 +153,35 @@ pub(crate) trait Wire {
 /// their own here. An early answer during
 /// a blocking read can wait until the read budget expires. Keep an external
 /// socket handle if the entire exchange must be interruptible.
+///
+/// What went wrong and was answered goes to `events`, for the connection that
+/// `info` names. What ends the connection is returned, and nowhere else.
 pub fn serve_connection<S: Stream>(
     stream: S,
     app: &App,
     cfg: Config,
     mut info: ContextInfo,
-) -> io::Result<Option<Upgraded<S>>> {
-    let mut wire = Socket::new(stream, &cfg, &info);
+    events: EventSink,
+) -> Result<Option<Upgraded<S>>, ConnectionError> {
+    let whose = Whose {
+        events: events.weak(),
+        ..info.whose()
+    };
+    let mut wire = Socket::new(stream, &cfg, whose.clone());
     let threads = Threads::shared();
-    Ok(
-        block_on(drive(&mut wire, app, cfg, &mut info, &threads))?.map(|(leftover, upgrade)| {
-            Upgraded {
-                stream: wire.stream,
-                leftover,
-                state: upgrade.into_state(),
-                info,
-            }
-        }),
-    )
+    let served = block_on(drive(&mut wire, app, cfg, &mut info, whose, &threads));
+    // Only a worker that is still busy may have something to report.
+    drop(events);
+    let upgrade = served.map_err(|failed| failed.ended(wire.io.current()))?;
+    Ok(upgrade.map(|(leftover, upgrade)| Upgraded {
+        stream: wire.stream,
+        leftover,
+        state: upgrade.into_state(),
+        info,
+    }))
 }
 impl<S: Stream> Socket<S> {
-    pub(crate) fn new(stream: S, cfg: &Config, info: &ContextInfo) -> Self {
+    pub(crate) fn new(stream: S, cfg: &Config, whose: Whose) -> Self {
         Self {
             stream,
             io: Conn::new(
@@ -189,7 +189,7 @@ impl<S: Stream> Socket<S> {
                 Duration::MAX,
                 (cfg.transport.clocks.monotonic)(),
                 None,
-                (info.id, info.listener),
+                whose,
             ),
             silence: cfg.silence,
         }
@@ -198,19 +198,28 @@ impl<S: Stream> Socket<S> {
 impl<S> Socket<S> {
     /// Read from an asynchronous source on this thread, for as long as it may
     /// be silent and the connection has time.
-    pub(super) fn pull(&self, source: &mut Source, buf: &mut [u8]) -> io::Result<usize> {
+    pub(super) fn pull(&self, source: &mut Source, buf: &mut [u8]) -> Result<usize, Failed> {
         let deadline = Deadline::after(self.io.now(), self.silence);
+        let left = || {
+            self.io.left(deadline).map_err(|error| {
+                if crate::exchange::phase_timeout(&error) {
+                    silent()
+                } else {
+                    Failed::wire(error)
+                }
+            })
+        };
         let signal = blocking::Signal::here();
         let waker = Waker::from(Arc::clone(&signal));
         let mut cx = task::Context::from_waker(&waker);
         let reader = source.reader();
         loop {
-            self.io.left(deadline)?;
+            left()?;
             if let Poll::Ready(result) = Pin::new(&mut **reader).poll_read(&mut cx, buf) {
-                return result;
+                return result.map_err(Failed::application);
             }
             if !signal.take() {
-                let left = self.io.left(deadline)?;
+                let left = left()?;
                 thread::park_timeout(left.min(self.io.read_slice()));
             }
         }
@@ -226,15 +235,17 @@ impl<S: Stream> Wire for Socket<S> {
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         self.io.close(&mut self.stream, unread)
     }
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
         self.pull(r, b)
     }
-    fn alive(&self) -> io::Result<()> {
-        self.io.remaining()?;
-        Ok(())
+    fn alive(&self) -> Result<(), Cancelled> {
+        self.io.remaining().map(drop)
+    }
+    fn phase(&mut self, phase: Phase) {
+        self.io.phase(phase);
     }
 }
-struct Memory<'a>(&'a [u8], Vec<u8>);
+struct Memory<'a>(&'a [u8], Vec<u8>, Phase);
 impl Wire for Memory<'_> {
     fn takes(&self, _: &Upgrade) -> bool {
         // App::exchange returns bytes only.
@@ -261,22 +272,21 @@ impl Wire for Memory<'_> {
     async fn close(&mut self, _: bool) -> io::Result<()> {
         Ok(())
     }
+    fn phase(&mut self, phase: Phase) {
+        self.2 = phase;
+    }
 }
 impl App {
     /// Exercise the entire HTTP path in memory. Use only with finite replies.
     /// Await it in a Tokio runtime if the handlers need one: workers find it
     /// as they do under [`call`](Self::call).
-    pub async fn exchange(&self, input: &[u8], config: Config) -> io::Result<Vec<u8>> {
-        let mut wire = Memory(input, vec![]);
+    pub async fn exchange(&self, input: &[u8], config: Config) -> Result<Vec<u8>, ConnectionError> {
+        let mut wire = Memory(input, vec![], Phase::Setup);
         let threads = Threads::shared();
-        drive(
-            &mut wire,
-            self,
-            config,
-            &mut ContextInfo::default(),
-            &threads,
-        )
-        .await?;
+        let mut info = ContextInfo::default();
+        let whose = Whose::default();
+        let served = drive(&mut wire, self, config, &mut info, whose, &threads).await;
+        served.map_err(|failed| failed.ended(wire.2))?;
         Ok(wire.1)
     }
 }
@@ -286,14 +296,19 @@ impl Config {
         Deadline::after((self.transport.clocks.monotonic)(), duration)
     }
 }
-async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline, cap: usize) -> io::Result<()> {
+async fn receive(
+    w: &mut impl Wire,
+    c: &mut ServerConn,
+    d: Deadline,
+    cap: usize,
+) -> Result<(), Failed> {
     let dest = c.read_buf();
     let n = dest.len().min(cap);
     let dest = &mut dest[..n];
     if dest.is_empty() {
-        return Err(io::Error::other("parser input full"));
+        return Err(Failed::internal(io::Error::other("parser input full")));
     }
-    let n = w.read(dest, d).await?;
+    let n = w.read(dest, d).await.map_err(Failed::wire)?;
     if n == 0 {
         c.feed_eof();
     } else {
@@ -307,7 +322,7 @@ enum Waited {
     Reply(Reply),
     /// Nobody wants the rest of the body.
     Closed,
-    Received(io::Result<()>),
+    Received(Result<(), Failed>),
 }
 struct Upload {
     /// Each demand for a packet brings back the one the reader emptied.
@@ -364,7 +379,7 @@ impl Upload {
         c: &mut ServerConn,
         cfg: &Config,
         mut task: TaskOrBorrow<'_>,
-    ) -> io::Result<Reply> {
+    ) -> Result<Reply, Failed> {
         let mut events = 0;
         let mut terminal = None;
         loop {
@@ -423,12 +438,12 @@ impl Upload {
                         let Some(interim) = self.state.interim(&mut self.pump, c) else {
                             return Ok(task.await);
                         };
-                        if let Err(e) = w.write(&interim?, d).await {
-                            w.phase(Phase::Continue);
-                            return Err(e);
+                        let interim = interim.map_err(Failed::internal)?;
+                        if let Err(e) = w.write(&interim, d).await {
+                            return Err(self.state.lose_wire(Phase::Continue, e));
                         }
                     }
-                    Ok(UploadStep::Read(d)) => {
+                    Ok(UploadStep::Read(d, limit)) => {
                         if !self.spare.is_empty() {
                             break;
                         }
@@ -457,11 +472,13 @@ impl Upload {
                             Waited::Closed => return Ok(task.await),
                             Waited::Received(Ok(())) => {}
                             Waited::Received(Err(e)) => {
-                                if !crate::exchange::phase_timeout(&e) {
-                                    w.phase(Phase::Body);
-                                    return Err(e);
+                                if e.cause == FailureCause::Internal {
+                                    return Err(e.at(Phase::Body));
                                 }
-                                self.fail(BodyError::read(e));
+                                if !crate::exchange::phase_timeout(&e.error) {
+                                    return Err(self.state.lose_wire(Phase::Body, e.error));
+                                }
+                                self.fail(BodyError::Timeout(limit));
                                 return Ok(task.await);
                             }
                         }
@@ -485,24 +502,48 @@ struct Sink<'a, W> {
     cfg: Config,
     buf: Vec<u8>,
     out: Vec<u8>,
-    failed: Option<io::ErrorKind>,
+    /// The first failure counts, whatever the producer makes of it.
+    failed: Option<Broken>,
+}
+enum Broken {
+    /// A panic came through here, with the block half gone.
+    Unwound,
+    Failed(FailureCause, Kept),
 }
 impl<W: Wire> Sink<'_, W> {
+    /// Keep a failure, and return what the producer is told of it.
+    fn latch(&mut self, failed: Failed) -> io::Error {
+        let first = Kept::new(failed.error);
+        let told = first.told();
+        self.failed = Some(Broken::Failed(failed.cause, first));
+        told
+    }
+    fn open(&self) -> io::Result<()> {
+        match &self.failed {
+            None => Ok(()),
+            Some(Broken::Unwound) => Err(filter::broken_off()),
+            Some(Broken::Failed(_, first)) => Err(first.told()),
+        }
+    }
     fn send(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        // A producer may catch a panic from in here, with the block half gone.
-        self.failed = Some(io::ErrorKind::Other);
+        // A producer may catch it.
+        self.failed = Some(Broken::Unwound);
         self.out.clear();
-        self.c
-            .send_body(self.token, &self.buf, &mut self.out)
-            .map_err(io::Error::other)?;
-        block_on(
-            self.w
-                .write(&self.out, self.cfg.budget(self.cfg.transport.write_timeout)),
-        )
-        .inspect_err(|e| self.failed = Some(e.kind()))?;
+        let framed = self.c.send_body(self.token, &self.buf, &mut self.out);
+        let sent = match framed {
+            // The length was checked before.
+            Err(error) => Err(Failed::internal(io::Error::other(error))),
+            Ok(()) => {
+                let end = self.cfg.budget(self.cfg.transport.write_timeout);
+                block_on(self.w.write(&self.out, end)).map_err(Failed::wire)
+            }
+        };
+        if let Err(failed) = sent {
+            return Err(self.latch(failed));
+        }
         self.failed = None;
         self.buf.clear();
         Ok(())
@@ -511,23 +552,40 @@ impl<W: Wire> Sink<'_, W> {
     // Only send_body spends bytes. Preview both pending blocks on a copy
     // before allowing even a partial write to flush the previous block.
     fn check(&mut self, more: usize) -> io::Result<Option<BodyLength>> {
-        if let Some(kind) = self.failed {
-            return Err(kind.into());
-        }
+        self.open()?;
         let mut length = self.c.response_body_length();
         if let Some(left) = &mut length {
-            left.consume(self.buf.len())
-                .and_then(|()| left.consume(more))
-                .map_err(io::Error::other)
-                .inspect_err(|e| self.failed = Some(e.kind()))?;
+            let fits = left
+                .consume(self.buf.len())
+                .and_then(|()| left.consume(more));
+            fits.map_err(|error| self.wrong_length(error))?;
         }
         Ok(length)
     }
-    fn finish(mut self) -> io::Result<()> {
+    fn wrong_length(&mut self, error: crate::UsageError) -> io::Error {
+        self.latch(Failed::application(io::Error::other(error)))
+    }
+    fn finish(&mut self) -> io::Result<()> {
         if let Some(left) = self.check(0)? {
-            left.finish().map_err(io::Error::other)?;
+            left.finish().map_err(|error| self.wrong_length(error))?;
         }
         self.send()
+    }
+    /// The end of a body whose producer has returned `done`.
+    fn end(mut self, done: io::Result<()>) -> Result<(), Failed> {
+        let done = match done {
+            Ok(()) if self.failed.is_none() => self.finish(),
+            done => done,
+        };
+        match self.failed {
+            None => done.map_err(Failed::application),
+            Some(Broken::Unwound) => Err(Failed::application(filter::broken_off())),
+            Some(Broken::Failed(cause, first)) => {
+                // It may be what the producer was told.
+                drop(done);
+                Err(Failed::new(cause, first.into_error()))
+            }
+        }
     }
 }
 impl<W: Wire> io::Write for Sink<'_, W> {
@@ -551,8 +609,9 @@ impl<W: Wire> io::Write for Sink<'_, W> {
     }
 }
 impl<W: Wire> filter::BodySink for Sink<'_, W> {
-    fn alive(&self) -> io::Result<()> {
-        self.w.alive()
+    fn alive(&mut self) -> io::Result<()> {
+        self.open()?;
+        self.w.alive().map_err(|gone| self.latch(gone.into()))
     }
 }
 /// Read a source that has been joined or launched, or a synchronous one on a
@@ -563,19 +622,20 @@ async fn pull(
     source: &mut Source,
     held: bool,
     buf: &mut [u8],
-) -> io::Result<usize> {
+) -> Result<usize, Failed> {
     if held {
         let reader = source.reader();
         poll_fn(move |cx| {
             w.alive()?;
-            Pin::new(&mut *reader).poll_read(cx, buf)
+            let read = Pin::new(&mut *reader).poll_read(cx, buf);
+            read.map_err(Failed::application)
         })
         .await
     } else {
         w.source(source, buf).await
     }
 }
-async fn expect_eof(w: &mut impl Wire, source: &mut Source, held: bool) -> io::Result<()> {
+async fn expect_eof(w: &mut impl Wire, source: &mut Source, held: bool) -> Result<(), Failed> {
     if w.inline()
         && let Source::Push(producer) = source
     {
@@ -583,7 +643,8 @@ async fn expect_eof(w: &mut impl Wire, source: &mut Source, held: bool) -> io::R
         return reply::run_empty(producer, &|| w.alive());
     }
     let extra = pull(w, source, held, &mut [0]).await?;
-    BodyLength::new(0).consume(extra).map_err(io::Error::other)
+    let length = BodyLength::new(0).consume(extra);
+    length.map_err(|error| Failed::application(io::Error::other(error)))
 }
 
 /// Why a reply's head did not go out.
@@ -592,9 +653,9 @@ enum Unsent {
     /// thread to give.
     Busy,
     /// It cannot be sent as it is. The client gets a 500 instead.
-    Refused(io::Error),
+    Refused(Failed),
     /// There is nobody left to answer.
-    Gone(io::Error),
+    Gone(Failed),
 }
 
 /// Check before the head that a source declared empty is, and with it all of
@@ -604,7 +665,7 @@ async fn check_empty(
     body: &mut reply::Streamed,
     admitted: Option<sync::Admitted>,
     whole: bool,
-) -> io::Result<()> {
+) -> Result<(), Failed> {
     if let Some(admitted) = admitted {
         body.launch_empty(admitted);
     }
@@ -643,19 +704,16 @@ async fn commit(
             let mut offload = reply.offload.take().expect("set by Next::run");
             // The reply may come from another app, which was called with a
             // request of its own.
-            offload.whose = site.info.into();
+            offload.whose = site.whose.clone();
             admitted = Some(offload.admit().map_err(|_| Unsent::Busy)?);
         }
         if body.declared(&reply.response) == Some(0) {
             // For length zero the head itself completes the download.
             let whole = reply.response.outgoing_body() == crate::OutgoingBody::Length(0);
             let checked = check_empty(w, body, admitted.take(), whole).await;
-            checked.map_err(|error| {
-                if crate::exchange::cancelled(&error) {
-                    Unsent::Gone(error)
-                } else {
-                    Unsent::Refused(error)
-                }
+            checked.map_err(|failed| match failed.cause {
+                FailureCause::Cancelled(_) => Unsent::Gone(failed),
+                _ => Unsent::Refused(failed),
             })?;
         }
     }
@@ -689,7 +747,20 @@ struct Out {
 struct Site<'a> {
     app: &'a App,
     cfg: &'a Config,
-    info: &'a ContextInfo,
+    whose: &'a Whose,
+}
+
+/// Give the head the odd bytes of a body that is there, if they fit into its
+/// block, and return the rest. That makes for one block less, or none in the
+/// end for a small body, and copies no more than it takes.
+fn with_head<'a>(out: &mut Vec<u8>, body: &'a [u8]) -> &'a [u8] {
+    let odd = body.len() % BLOCK;
+    if out.len() + odd > BLOCK {
+        return body;
+    }
+    let (first, rest) = body.split_at(odd);
+    out.extend_from_slice(first);
+    rest
 }
 
 /// Send a reply. `unread` says that part of the request was not read, which
@@ -702,8 +773,8 @@ async fn answer(
     mut reply: Reply,
     unread: bool,
     bufs: &mut Out,
-) -> io::Result<Option<Upgrade>> {
-    let Site { app, cfg, info } = *site;
+) -> Result<Option<Upgrade>, Failed> {
+    let Site { app, cfg, whose } = *site;
     w.phase(Phase::Response);
     // CONNECT success depends on the request method. The wire must also
     // be able to deliver the requested handoff before we send its head, and
@@ -718,28 +789,32 @@ async fn answer(
     let sent = if taken {
         commit(w, c, site, &mut reply, out).await
     } else {
-        Err(Unsent::Refused(crate::HandoffRefused.into()))
+        let refused = crate::HandoffRefused.into();
+        Err(Unsent::Refused(Failed::application(refused)))
     };
     let (plan, mut admitted) = match sent {
         Ok(sent) => sent,
         Err(unsent) => {
             let instead = match unsent {
-                Unsent::Gone(error) => return Err(error),
-                Unsent::Refused(error) => Err(error),
+                Unsent::Gone(failed) => return Err(failed),
+                Unsent::Refused(failed) => Err(failed),
                 Unsent::Busy => {
                     let busy = crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE);
                     Ok(app.decorate(busy.into()).response)
                 }
             };
-            let (plan, response) = head_out(c, instead, &clocks.date(), out, |error| {
-                w.failure(info, Phase::Response, error);
+            let (plan, response) = head_out(c, instead, &clocks.date(), out, |failed| {
+                whose.failure(Phase::Response, failed);
             })?;
             reply = Reply::from(response);
             (plan, None)
         }
     };
-    w.write(out, cfg.budget(cfg.transport.write_timeout))
-        .await?;
+    let rest = match plan {
+        BodyPlan::Raw => with_head(out, reply.response.body_bytes().unwrap_or_default()),
+        _ => &[],
+    };
+    send(w, cfg, out).await?;
     match plan {
         BodyPlan::None => {
             if let ReplyBody::Upgrade(upgrade) = reply.body
@@ -749,9 +824,8 @@ async fn answer(
             }
         }
         BodyPlan::Raw => {
-            for part in reply.response.body_bytes().unwrap().chunks(BLOCK) {
-                w.write(part, cfg.budget(cfg.transport.write_timeout))
-                    .await?;
+            for part in rest.chunks(BLOCK) {
+                send(w, cfg, part).await?;
             }
         }
         BodyPlan::Stream(token) => {
@@ -774,8 +848,8 @@ async fn answer(
                     out: Vec::new(),
                     failed: None,
                 };
-                work.run(chain, &mut sink)?;
-                sink.finish()?;
+                let done = work.run(chain, &mut sink);
+                sink.end(done)?;
             } else if !c.length_reached() {
                 let buf = &mut bufs.block;
                 buf.resize(BLOCK, 0);
@@ -789,29 +863,47 @@ async fn answer(
                     }
                     out.clear();
                     c.send_body(token, &buf[..n], out)
-                        .map_err(io::Error::other)?;
+                        .map_err(|error| engine(&error))?;
                     // Once Content-Length bytes are on the wire there is no
                     // way to signal a late source error. Hold the final block.
                     let last = c.length_reached();
                     if last {
                         expect_eof(w, source, held).await?;
                     }
-                    w.write(out, cfg.budget(cfg.transport.write_timeout))
-                        .await?;
+                    send(w, cfg, out).await?;
                     if last {
                         break;
                     }
                 }
             }
             out.clear();
-            c.end_body(token, out).map_err(io::Error::other)?;
+            c.end_body(token, out).map_err(|error| engine(&error))?;
             if !out.is_empty() {
-                w.write(out, cfg.budget(cfg.transport.write_timeout))
-                    .await?;
+                send(w, cfg, out).await?;
             }
         }
     }
     Ok(None)
+}
+
+async fn send(w: &mut impl Wire, cfg: &Config, bytes: &[u8]) -> Result<(), Failed> {
+    let end = cfg.budget(cfg.transport.write_timeout);
+    w.write(bytes, end).await.map_err(Failed::wire)
+}
+
+/// What the engine says of a body's bytes: they are more or less than declared,
+/// or it is not in the state for any.
+fn engine(error: &crate::UsageError) -> Failed {
+    let failed = io::Error::other(*error);
+    if *error == crate::UsageError::BodyLengthMismatch {
+        Failed::application(failed)
+    } else {
+        Failed::internal(failed)
+    }
+}
+
+async fn close(w: &mut impl Wire, unread: bool) -> Result<(), Failed> {
+    w.close(unread).await.map_err(Failed::wire)
 }
 
 pub(crate) async fn drive(
@@ -819,8 +911,9 @@ pub(crate) async fn drive(
     app: &App,
     cfg: Config,
     info: &mut ContextInfo,
+    whose: Whose,
     threads: &Threads,
-) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
+) -> Result<Option<(Vec<u8>, Upgrade)>, Failed> {
     info.clocks = cfg.transport.clocks;
     let now = cfg.transport.clocks.monotonic;
     let (mut exchange, mut c) = Exchange::new(cfg.exchange, now);
@@ -828,7 +921,7 @@ pub(crate) async fn drive(
     let site = Site {
         app,
         cfg: &cfg,
-        info,
+        whose: &whose,
     };
     w.phase(Phase::Head);
     w.head(true);
@@ -836,14 +929,14 @@ pub(crate) async fn drive(
         let head = loop {
             if w.stopping() {
                 // TLS peers are owed a close_notify.
-                w.close(false).await?;
+                close(w, false).await?;
                 return Ok(None);
             }
-            match exchange.poll(&mut c)? {
+            match exchange.poll(&mut c).map_err(Failed::internal)? {
                 Head::Call(h) => break Ok(h.to_owned()),
                 Head::Again => continue,
                 Head::Close => {
-                    w.close(false).await?;
+                    close(w, false).await?;
                     return Ok(None);
                 }
                 Head::Read(d) => {
@@ -870,11 +963,12 @@ pub(crate) async fn drive(
                             .idle_read(&mut first[..cap.min(512)], d, shrink_at, &mut shrink)
                             .await;
                         w.idle(None);
-                        n.and_then(|n| {
+                        n.map_err(Failed::wire).and_then(|n| {
                             if n == 0 {
                                 c.feed_eof();
                             } else if c.feed(&first[..n]) != n {
-                                return Err(io::Error::other("HTTP head buffer is full"));
+                                let full = io::Error::other("HTTP head buffer is full");
+                                return Err(Failed::internal(full));
                             }
                             Ok(())
                         })
@@ -882,7 +976,7 @@ pub(crate) async fn drive(
                         receive(w, &mut c, d, cap).await
                     };
                     if let Err(e) = result {
-                        if !crate::exchange::phase_timeout(&e) {
+                        if !crate::exchange::phase_timeout(&e.error) {
                             return Err(e);
                         }
                         break Err(HeadFailure::Timeout);
@@ -892,20 +986,20 @@ pub(crate) async fn drive(
             }
         };
         if !w.head(false) {
-            w.close(false).await?;
+            close(w, false).await?;
             return Ok(None);
         }
         let head = match head {
             Ok(head) => head,
             Err(failure) => {
-                w.failure(info, Phase::Head, failure.error());
+                whose.failure(Phase::Head, failure.failed());
                 let mut unread = false;
                 if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
                     unread = true;
                     let reply = app.decorate(response.into());
                     answer(w, &mut c, &site, &exchange, reply, unread, &mut bufs).await?;
                 }
-                w.close(unread).await?;
+                close(w, unread).await?;
                 return Ok(None);
             }
         };
@@ -913,6 +1007,7 @@ pub(crate) async fn drive(
         req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
         req.info = info.clone();
         req.threads = Some(threads.clone());
+        req.whose = Some(whose.clone());
         w.phase(Phase::Handler);
         let framing = req.head.view().framing();
         let state = Arc::new(UploadState::wire(
@@ -929,11 +1024,18 @@ pub(crate) async fn drive(
         };
         // A handler that passes a failed upload on is reported for both: it
         // may as well have failed on something else after that.
-        if let Some(error) = reply.error.take() {
-            w.failure(info, Phase::Handler, error);
+        let (error, spoiled) = match reply.trouble.take() {
+            Some(trouble) => (trouble.error, trouble.spoiled),
+            None => (None, None),
+        };
+        if let Some(error) = error {
+            whose.failure(Phase::Handler, Failed::handler(error));
         }
         if let Some(e) = state.failure() {
-            w.upload_failure(info, e);
+            whose.upload_failure(e);
+        }
+        if let Some(error) = spoiled {
+            whose.failure(Phase::Response, Failed::application(error));
         }
         let unread = !state.finished();
         Exchange::before_reply(&mut c, unread, w.stopping());
@@ -949,7 +1051,7 @@ pub(crate) async fn drive(
             w.phase(Phase::Head);
             !w.stopping() && w.head(true)
         }) {
-            w.close(discard).await?;
+            close(w, discard).await?;
             return Ok(None);
         }
     }
@@ -979,13 +1081,14 @@ mod tests {
             }
         });
         let get = b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n";
-        let mut wire = Memory(get, Vec::new());
+        let mut wire = Memory(get, Vec::new(), Phase::Setup);
         let mut info = ContextInfo::default();
         block_on(drive(
             &mut wire,
             &app,
             Config::default(),
             &mut info,
+            Whose::default(),
             &threads,
         ))
         .unwrap();

@@ -81,6 +81,9 @@ impl Stream for Script<'_> {
 }
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
+fn driver(config: Config, start: Instant) -> Driver {
+    Driver::new(config, start, None, Whose::default())
+}
 fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
     Decision::Respond(Response::new(crate::FinalStatus::FORBIDDEN))
 }
@@ -100,8 +103,8 @@ fn partial_output_and_flush_share_one_deadline() {
             },
             ..Config::default()
         };
-        let result = Driver::new(config, clock(), None).drive(&mut stream, &reject);
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let result = driver(config, clock()).drive(&mut stream, &reject);
+        assert_eq!(result.unwrap_err().error.kind(), io::ErrorKind::TimedOut);
         assert!(!stream.output.is_empty());
         if size == 1 {
             assert_eq!(stream.attempts[1..], [ms(10), ms(7), ms(4), ms(1)]);
@@ -137,15 +140,14 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
             },
             ..Config::default()
         };
-        let result =
-            Driver::new(config, start, None).drive(&mut stream, &|_, _| -> Answer { panic!() });
+        let result = driver(config, start).drive(&mut stream, &|_, _| -> Answer { panic!() });
         if total.is_none() {
             result.unwrap();
             assert_eq!(stream.attempts[..4], [ms(10), ms(7), ms(4), ms(1)]);
             assert!(stream.output.starts_with(b"HTTP/1.1 408 "));
             assert!(stream.finished);
         } else {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(result.unwrap_err().error.kind(), io::ErrorKind::TimedOut);
             assert!(stream.attempts.is_empty());
         }
     }
@@ -193,11 +195,12 @@ fn a_transport_timeout_is_not_the_drivers() {
                 body_timeout: ms(10),
                 ..Config::default()
             };
-            let error = Driver::new(config, clock(), None)
+            let error = driver(config, clock())
                 .drive(&mut Dead(input, late), &|_, _| -> Answer {
                     Decision::ReadBody(|_, _| panic!("nobody waits for this"))
                 })
-                .unwrap_err();
+                .unwrap_err()
+                .error;
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert!(!crate::exchange::phase_timeout(&error));
         }
@@ -231,7 +234,7 @@ fn a_stream_that_failed_a_read_is_not_read_again() {
     }
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\na";
     let mut stream = Half(input, false, Vec::new());
-    Driver::new(Config::default(), Instant::now(), None)
+    driver(Config::default(), Instant::now())
         .drive(&mut stream, &|_, _| -> Answer {
             Decision::ReadBody(|body, _| {
                 assert!(matches!(body, Err(BodyError::Io(_))));
@@ -257,7 +260,7 @@ fn a_budget_that_is_off_stays_off() {
     pump.waited(ms(5));
     assert!(matches!(
         pump.poll(&mut conn, clock()),
-        Ok(UploadStep::Read(Deadline::NEVER))
+        Ok(UploadStep::Read(Deadline::NEVER, UploadLimit::Total))
     ));
 
     for (idle, first) in [
@@ -371,14 +374,14 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
             body_timeout: ms(10),
             ..Config::default()
         };
-        let result = Driver::new(config, clock(), None).drive(&mut stream, &|_, _| -> Answer {
+        let result = driver(config, clock()).drive(&mut stream, &|_, _| -> Answer {
             Decision::ReadBody(|body, _| {
-                assert!(matches!(body, Err(BodyError::Timeout)));
+                assert!(matches!(body, Err(BodyError::Timeout(UploadLimit::Total))));
                 Ok(Response::new(crate::FinalStatus::REQUEST_TIMEOUT))
             })
         });
         if slow {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(result.unwrap_err().error.kind(), io::ErrorKind::TimedOut);
             assert_eq!(stream.output, b"HT");
         } else {
             result.unwrap();
@@ -406,13 +409,13 @@ fn outer_expiry_suppresses_completion_or_output() {
             },
             ..Config::default()
         };
-        let result = Driver::new(config, clock(), None).drive(&mut stream, &|_, _| -> Answer {
+        let result = driver(config, clock()).drive(&mut stream, &|_, _| -> Answer {
             if !during_body {
                 CLOCK.set(clock() + ms(5));
             }
             Decision::ReadBody(|_, _| panic!("late completion"))
         });
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(result.unwrap_err().error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(stream.output.is_empty(), !during_body);
     }
 }
@@ -446,9 +449,7 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
             stream.read_size = 1;
             config.exchange.head_timeouts.head = Duration::from_secs(1);
         }
-        Driver::new(config, clock(), None)
-            .drive(&mut stream, &reject)
-            .unwrap();
+        driver(config, clock()).drive(&mut stream, &reject).unwrap();
         assert!(stream.finished);
         assert_eq!(stream.input.len(), 12 - reads);
     }
@@ -470,7 +471,7 @@ fn independent_collection_cap_and_bare_errors() {
             collection_limit: BodyLimit(2),
             ..Config::default()
         };
-        Driver::new(config, clock(), None)
+        driver(config, clock())
             .drive(&mut stream, &|_, _| -> Answer {
                 Decision::ReadBody(|body, _| {
                     assert!(matches!(body, Err(BodyError::TooLarge)));
@@ -494,9 +495,7 @@ fn independent_collection_cap_and_bare_errors() {
             },
             ..Config::default()
         };
-        Driver::new(config, clock(), None)
-            .drive(&mut stream, &reject)
-            .unwrap();
+        driver(config, clock()).drive(&mut stream, &reject).unwrap();
         if input.ends_with(b"\n") {
             assert!(stream.output.starts_with(b"HTTP/1.1 400 "));
             assert!(stream.output.ends_with(b"\r\n\r\n"));
@@ -536,9 +535,7 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
             },
             ..Config::default()
         };
-        Driver::new(config, clock(), None)
-            .drive(&mut stream, &reject)
-            .unwrap();
+        driver(config, clock()).drive(&mut stream, &reject).unwrap();
         assert!(stream.output.is_empty());
         assert_eq!(stream.input.len(), if input.len() == 5 { 2 } else { 0 });
     }
@@ -560,7 +557,7 @@ fn standalone_web_socket_uses_one_connection_deadline() {
     };
     let mut stream = Script::new(GET);
     stream.delay[0] = ms(6);
-    let mut wire = transport::Socket::new(stream, &cfg, &Default::default());
+    let mut wire = transport::Socket::new(stream, &cfg, Whose::default());
     let request_budget = Deadline::after(clock(), ms(100));
     assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
     let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();

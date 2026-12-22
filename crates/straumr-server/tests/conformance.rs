@@ -30,9 +30,10 @@ use std::{
 };
 use straumr_diagnostics::Event;
 use straumr_server::{
-    Admission, BodyLimit, Clocks, ExchangeConfig, FinalStatus, HeadErrors, HeadTimeouts, Method,
-    RequestHead, Response, TransportConfig,
-    blocking::{self, BodyError, Decision, FailureCause, ListenerEvent, Phase, Stream},
+    Admission, BodyError, BodyLimit, Clocks, ConnectionError, EventSink, ExchangeConfig,
+    FailureCause, FinalStatus, HeadErrors, HeadTimeouts, ListenerEvent, Method, Phase, RequestHead,
+    Response, TransportConfig,
+    blocking::{self, Decision, Stream},
     router::Router,
     stub::{self, Rule, Stub},
     web::{self, App, ContextInfo, Reply, runtime},
@@ -155,6 +156,8 @@ struct Row {
     calls: usize,
     /// Failures the driver answered.
     failures: &'static [Failure],
+    /// The upload fails by a limit of the application's, not of HTTP.
+    over: bool,
     /// The error that ended the connection: returned by a standalone driver,
     /// reported by a listener.
     ends: Option<Failure>,
@@ -189,6 +192,7 @@ const fn row(
         want: Want::Wire(want),
         calls,
         failures: &[],
+        over: false,
         ends: None,
         panics: None,
         write_timeout: WATCHDOG,
@@ -230,10 +234,10 @@ const ROWS: &[Row] = &[
         "HTTP/1.1 404 Not Found\ncontent-length: 0\nDATE\n\nHTTP/1.1 405 Method Not Allowed\ncontent-length: 0\nDATE\nallow: GET, HEAD\n\n", 0) },
 
     // Bodies that fail. Three limits answer 413, each at its own place.
-    Row { failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("chunks over the application's limit",
+    Row { over: true, failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("chunks over the application's limit",
         &["POST /echo HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n9\n123456789\n0\n\nGET /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
-    Row { needs: Needs::Collector, failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("a declared length over the collection limit is a failed body",
+    Row { needs: Needs::Collector, over: true, failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("a declared length over the collection limit is a failed body",
         &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 9\nExpect: 100-continue\n\n"],
         "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
     Row { needs: Needs::WebBody, ..row("a declared length over the route's limit is no route",
@@ -1012,7 +1016,7 @@ fn app(row: &Row, calls: &Calls) -> App {
         timed.fetch_add(1, Ordering::SeqCst);
         async {
             tokio::time::sleep(Duration::from_millis(1)).await;
-            Response::new(FinalStatus::OK).body(TEXT).into()
+            Response::new(FinalStatus::OK).body(TEXT)
         }
     });
 
@@ -1216,19 +1220,27 @@ static PANICS: Mutex<Vec<Phase>> = Mutex::new(Vec::new());
 struct Outcome {
     out: Vec<u8>,
     /// From the standalone drivers.
-    result: io::Result<()>,
-    /// From the listeners that have a channel for it.
+    result: Result<(), ConnectionError>,
+    /// From all that have a channel for it.
     events: Option<Vec<(Failure, FailureCause)>>,
+    /// Those from the same channel.
+    panics: Vec<Phase>,
     leftover: Option<Vec<u8>>,
     /// Whether the stub's expectations were met.
     verified: Option<bool>,
 }
 impl Outcome {
-    fn listener(out: Vec<u8>, events: Option<mpsc::Receiver<ListenerEvent>>) -> Self {
+    /// Wherever the driver has no channel, or nobody else may keep it open.
+    fn new(out: Vec<u8>, events: Option<mpsc::Receiver<ListenerEvent>>) -> Self {
+        let mut panics = Vec::new();
         let events = events.map(|events| {
             events
-                .try_iter()
+                .iter()
                 .filter_map(|event| match event {
+                    ListenerEvent::Panicked { phase, .. } => {
+                        panics.push(phase);
+                        None
+                    }
                     ListenerEvent::Failure {
                         phase,
                         error,
@@ -1243,13 +1255,16 @@ impl Outcome {
             out,
             result: Ok(()),
             events,
+            panics,
             leftover: None,
             verified: None,
         }
     }
 }
 
-fn split<T>(result: io::Result<Option<T>>) -> (io::Result<()>, Option<T>) {
+fn split<T>(
+    result: Result<Option<T>, ConnectionError>,
+) -> (Result<(), ConnectionError>, Option<T>) {
     match result {
         Ok(up) => (Ok(()), up),
         Err(error) => (Err(error), None),
@@ -1266,13 +1281,8 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
         finished: false,
         out: Arc::clone(&out),
     };
-    let standalone = |result: io::Result<()>, out: Vec<u8>| Outcome {
-        out,
-        result,
-        events: None,
-        leftover: None,
-        verified: None,
-    };
+    let (tx, events) = mpsc::sync_channel(16);
+    let sink = || EventSink::new(tx.clone());
     let rt = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1281,17 +1291,24 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
     };
     match driver {
         Callback => {
-            let result =
-                blocking::serve_connection(script(), row.callback(), callback(Arc::clone(calls)));
-            standalone(result, out.lock().unwrap().clone())
+            let handler = callback(Arc::clone(calls));
+            let result = blocking::serve_connection(script(), row.callback(), sink(), handler);
+            drop(tx);
+            Outcome {
+                result,
+                ..Outcome::new(out.lock().unwrap().clone(), Some(events))
+            }
         }
         Web => {
             let app = app(row, calls);
-            let result = web::serve_connection(script(), &app, row.web(), ContextInfo::default());
+            let result =
+                web::serve_connection(script(), &app, row.web(), ContextInfo::default(), sink());
             let (result, up) = split(result);
+            drop(tx);
             Outcome {
+                result,
                 leftover: up.map(|up| up.leftover),
-                ..standalone(result, out.lock().unwrap().clone())
+                ..Outcome::new(out.lock().unwrap().clone(), Some(events))
             }
         }
         Memory => {
@@ -1302,14 +1319,17 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             } else {
                 block_on(app.exchange(&input, row.web()))
             };
-            match result {
-                Ok(out) => standalone(Ok(()), out),
-                // The bytes before the error are not returned.
-                Err(error) => standalone(Err(error), Vec::new()),
+            // The bytes before the error are not returned.
+            let (result, out) = match result {
+                Ok(out) => (Ok(()), out),
+                Err(error) => (Err(error), Vec::new()),
+            };
+            Outcome {
+                result,
+                ..Outcome::new(out, None)
             }
         }
         CallbackServer => {
-            let (tx, events) = mpsc::sync_channel(16);
             let server = blocking::Server::bind("127.0.0.1:0", row.callback())
                 .unwrap()
                 .with_events(tx);
@@ -1319,10 +1339,9 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let out = talk(addr, &segments, row.end, row.queued);
             stop.shutdown();
             assert_eq!(task.join().unwrap().unwrap(), 0);
-            Outcome::listener(out, Some(events))
+            Outcome::new(out, Some(events))
         }
         WebServer => {
-            let (tx, events) = mpsc::sync_channel(16);
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let mut server = web::blocking::Server::new(app(row, calls))
@@ -1339,7 +1358,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let out = talk(addr, &segments, row.end, row.queued);
             stop.shutdown();
             assert_eq!(task.join().unwrap().unwrap(), 0);
-            Outcome::listener(out, Some(events))
+            Outcome::new(out, Some(events))
         }
         Stub => {
             // A failed upload never becomes a call the rules could match.
@@ -1366,14 +1385,14 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             assert_eq!(dropped.is_ok(), verified);
             Outcome {
                 verified: Some(verified),
-                ..Outcome::listener(out, None)
+                ..Outcome::new(out, None)
             }
         }
         Tokio => {
             let app = app(row, calls);
             let config = row.web();
             let end = row.end;
-            rt().block_on(async {
+            let (result, leftover, out) = rt().block_on(async {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let (stream, mut peer) = tokio::io::duplex(1 << 16);
                 let client = async {
@@ -1396,10 +1415,11 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                 // The stream goes with the result, or the peer waits for more.
                 let server = async {
                     if delivery == Drip {
-                        let served = runtime::serve_connection(ByByte(stream), &app, config, info);
+                        let served =
+                            runtime::serve_connection(ByByte(stream), &app, config, info, sink());
                         served.await.map(|up| up.map(|up| up.leftover))
                     } else {
-                        let served = runtime::serve_connection(stream, &app, config, info);
+                        let served = runtime::serve_connection(stream, &app, config, info, sink());
                         served.await.map(|up| up.map(|up| up.leftover))
                     }
                 };
@@ -1408,14 +1428,17 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                         .await
                         .unwrap();
                 let (result, leftover) = split(result);
-                Outcome {
-                    leftover,
-                    ..standalone(result, out)
-                }
-            })
+                (result, leftover, out)
+            });
+            drop(tx);
+            Outcome {
+                result,
+                leftover,
+                ..Outcome::new(out, Some(events))
+            }
         }
         TokioServer => {
-            let mut server = runtime::Server::new(app(row, calls));
+            let mut server = runtime::Server::new(app(row, calls)).with_events(tx);
             server.config = row.web();
             server.admission = row.admission(server.admission);
             if let Some(all) = row.budgets {
@@ -1434,8 +1457,23 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                     .unwrap();
                 rx.await.unwrap()
             });
-            Outcome::listener(out, None)
+            Outcome::new(out, Some(events))
         }
+    }
+}
+
+/// Whether `cause` says whose failure this was. A handler may pass on what was
+/// wrong with its request.
+fn blamed((phase, kind): Failure, cause: FailureCause, over: bool) -> bool {
+    match (phase, kind) {
+        (Phase::Response, _) => cause == FailureCause::Application,
+        (Phase::Handler, ErrorKind::InvalidData) => matches!(cause, FailureCause::Malformed(_)),
+        (Phase::Handler, _) => cause == FailureCause::Application,
+        (_, ErrorKind::TimedOut) => cause == FailureCause::Timeout,
+        (Phase::Body, ErrorKind::ConnectionReset) => cause == FailureCause::Transport,
+        (_, ErrorKind::InvalidData) if over => cause == FailureCause::Limit,
+        (_, ErrorKind::InvalidData) => matches!(cause, FailureCause::Malformed(_)),
+        _ => false,
     }
 }
 
@@ -1489,17 +1527,32 @@ fn every_driver_serves_the_same_exchange() {
 
             let seen = std::mem::take(&mut *SEEN.lock().unwrap());
             let mut failures = row.failures.to_vec();
+            let ended = got.result.err();
             if listens {
                 failures.extend(row.ends);
             } else {
-                let ends = got.result.err().map(|error| error.kind());
-                assert_eq!(ends, row.ends.map(|(_, kind)| kind), "{at}");
+                // Returned, and told to nobody else.
+                let ends = ended.as_ref().map(|e| (e.phase, e.error.kind()));
+                assert_eq!(ends, row.ends, "{at}");
             }
             assert_eq!(seen, failures, "{at}");
+            if let Some(ended) = &ended {
+                let failure = row.ends.unwrap();
+                assert!(blamed(failure, ended.cause, false), "{at}: {ended:?}");
+            }
             if let Some(events) = got.events {
-                let (events, why): (Vec<_>, Vec<_>) = events.into_iter().unzip();
+                let (events, mut why): (Vec<_>, Vec<_>) = events.into_iter().unzip();
                 assert_eq!(events, failures, "{at}: events");
-                // Both listeners blame the same side.
+                assert_eq!(got.panics, expected, "{at}: panics");
+                // All drivers blame the same side, and the right one.
+                why.extend(ended.map(|e| e.cause));
+                let all = row.failures.iter().chain(&row.ends);
+                for (failure, cause) in all.zip(&why) {
+                    assert!(
+                        blamed(*failure, *cause, row.over),
+                        "{at}: {failure:?}, {cause:?}"
+                    );
+                }
                 assert_eq!(*causes.get_or_insert(why.clone()), why, "{at}: causes");
             }
             let leftover = row.leftover.map(|bytes| bytes.as_bytes().to_vec());

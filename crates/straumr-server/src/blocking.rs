@@ -9,7 +9,7 @@
 //!
 //! ```no_run
 //! use std::{sync::mpsc, time::{Duration, Instant}};
-//! use straumr_server::{BodyLimit, Limits, Response, blocking::*};
+//! use straumr_server::{BodyError, BodyLimit, Limits, Response, blocking::*};
 //!
 //! fn serve(queue: mpsc::SyncSender<(Vec<u8>, mpsc::Sender<Response>)>) -> std::io::Result<usize> {
 //!     let config = Config {
@@ -41,8 +41,7 @@
 //!         Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
 //!             let bytes = match body {
 //!                 Ok(bytes) => bytes,
-//!                 Err(BodyError::Timeout) => return Ok(Response::new(straumr_server::FinalStatus::REQUEST_TIMEOUT)),
-//!                 Err(_) => return Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST)),
+//!                 Err(error) => return Ok(Response::new(error.status())),
 //!             };
 //!             ctx.check()?;
 //!             let (sender, receiver) = mpsc::channel();
@@ -89,20 +88,23 @@ impl std::fmt::Display for BufferedFinalRequired {
 impl std::error::Error for BufferedFinalRequired {}
 
 use crate::{
-    BodyFraming, BodyLimit, RequestHead, Response, ServerConn,
+    BodyError, BodyFraming, BodyLimit, Cancelled, ConnectionError, EventSink, Phase, RequestHead,
+    Response, ServerConn, UploadLimit,
+    events::Whose,
     exchange::{
-        BodyBudget, Exchange, Head, HeadFailure, UploadPump, UploadStep, expectation_refusal,
-        head_out,
+        BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadPump, UploadStep,
+        expectation_refusal, head_out,
     },
+    failure::Failed,
 };
 mod context;
 pub(crate) mod endpoint;
 pub(crate) mod listener;
-pub use context::{Cancelled, Context, Wait};
+pub use context::{Context, Wait};
 use listener::Slot;
 pub(crate) mod transport;
 pub use endpoint::Socket;
-pub use listener::{FailureCause, ListenerEvent, Phase, Server, ShutdownHandle, StopToken};
+pub use listener::{Server, ShutdownHandle, StopToken};
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -179,38 +181,6 @@ pub enum Decision<F = fn(Result<Vec<u8>, BodyError>) -> Response> {
     ReadBody(F),
 }
 
-/// Failure collecting an admitted body. Its callback may return an application response.
-#[derive(Debug)]
-pub enum BodyError {
-    Timeout,
-    TooLarge,
-    Malformed(crate::PeerError),
-    Io(io::Error),
-    Invariant,
-}
-
-impl std::fmt::Display for BodyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooLarge => f.write_str("body exceeds upload limit"),
-            Self::Invariant => f.write_str("unexpected HTTP upload state"),
-            Self::Timeout => f.write_str("request body deadline expired"),
-            Self::Malformed(error) => std::fmt::Display::fmt(error, f),
-            Self::Io(error) => std::fmt::Display::fmt(error, f),
-        }
-    }
-}
-
-impl std::error::Error for BodyError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Timeout | Self::TooLarge | Self::Invariant => None,
-            Self::Malformed(error) => Some(error),
-            Self::Io(error) => Some(error),
-        }
-    }
-}
-
 impl Config {
     pub(crate) fn validate_simple(self) -> io::Result<()> {
         if self.cancel_on_disconnect {
@@ -240,15 +210,33 @@ where
 
 /// Drive a blocking stream. A head read can include body bytes. No further
 /// reads are made before the handler decides whether to collect the body.
-pub fn serve_connection<S, H, F>(mut stream: S, config: Config, handler: H) -> io::Result<()>
+///
+/// A failure that was answered goes to `events`, under the number zero, and
+/// the one that ends the connection is returned.
+pub fn serve_connection<S, H, F>(
+    mut stream: S,
+    config: Config,
+    events: EventSink,
+    handler: H,
+) -> Result<(), ConnectionError>
 where
     S: Stream,
     H: Fn(&RequestHead<'_>) -> Decision<F>,
     F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
 {
-    config.validate_simple()?;
-    Driver::new(config, (config.transport.clocks.monotonic)(), None)
-        .drive(&mut stream, &|head, _| simple(handler(head)))
+    let whose = Whose {
+        events: events.weak(),
+        ..Whose::default()
+    };
+    let start = (config.transport.clocks.monotonic)();
+    let driver = Driver::new(config, start, None, whose);
+    let served = config
+        .validate_simple()
+        .map_err(Failed::application)
+        .and_then(|()| driver.drive(&mut stream, &|head, _| simple(handler(head))));
+    // There is nothing to report any more.
+    drop(events);
+    served.map_err(|failed| failed.ended(driver.io.current()))
 }
 
 /// Applications share the request driver. A scripted final response may
@@ -260,7 +248,7 @@ pub(crate) trait Final<S>: From<Response> {
         stream: &mut S,
         conn: &mut ServerConn,
         exchange: &Exchange,
-    ) -> io::Result<std::ops::ControlFlow<()>>;
+    ) -> Result<std::ops::ControlFlow<()>, Failed>;
 }
 
 impl<S: Stream> Final<S> for Response {
@@ -270,7 +258,7 @@ impl<S: Stream> Final<S> for Response {
         stream: &mut S,
         conn: &mut ServerConn,
         exchange: &Exchange,
-    ) -> io::Result<std::ops::ControlFlow<()>> {
+    ) -> Result<std::ops::ControlFlow<()>, Failed> {
         driver.send(stream, conn, exchange, self)?;
         Ok(std::ops::ControlFlow::Continue(()))
     }
@@ -283,7 +271,13 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    pub(crate) fn new(config: Config, start: Instant, slot: Option<&std::sync::Arc<Slot>>) -> Self {
+    /// `whose` it is without a slot, which knows that itself.
+    pub(crate) fn new(
+        config: Config,
+        start: Instant,
+        slot: Option<&std::sync::Arc<Slot>>,
+        whose: Whose,
+    ) -> Self {
         Self {
             config,
             io: Conn::new(
@@ -291,7 +285,7 @@ impl Driver {
                 config.admission.drain_timeout,
                 start,
                 slot,
-                (0, 0),
+                whose,
             ),
             transport: None,
         }
@@ -304,15 +298,16 @@ impl Driver {
         conn: &mut ServerConn,
         deadline: Deadline,
         cap: usize,
-    ) -> io::Result<()> {
+    ) -> Result<(), Failed> {
         let buf = conn.read_buf();
         let n = buf.len().min(cap);
         if n == 0 {
-            return Err(io::Error::other(
+            return Err(Failed::internal(io::Error::other(
                 "HTTP parser requested input without space",
-            ));
+            )));
         }
-        let n = self.io.read(stream, deadline, &mut buf[..n])?;
+        let read = self.io.read(stream, deadline, &mut buf[..n]);
+        let n = read.map_err(Failed::wire)?;
         if n == 0 {
             conn.feed_eof();
         } else {
@@ -328,7 +323,7 @@ impl Driver {
         deadline: Deadline,
         mut budget: BodyBudget,
         expect: bool,
-    ) -> io::Result<Collected> {
+    ) -> Result<Collected, Failed> {
         let mut pump = UploadPump::new(
             deadline,
             Duration::MAX,
@@ -340,7 +335,7 @@ impl Driver {
             self.io.remaining()?;
             let step = pump.poll(conn, self.io.now());
             if deadline.passed(self.io.now()) {
-                return Ok(Err(BodyError::Timeout));
+                return Ok(Err(BodyError::Timeout(UploadLimit::Total)));
             }
             match step {
                 Err(error) => return Ok(Err(error)),
@@ -351,15 +346,17 @@ impl Driver {
                     body.extend_from_slice(bytes);
                 }
                 Ok(UploadStep::End) => return Ok(Ok(body)),
-                Ok(UploadStep::Read(d)) => {
+                Ok(UploadStep::Read(d, limit)) => {
                     if let Err(e) = self.receive(stream, conn, d, usize::MAX) {
-                        return Ok(Err(BodyError::read(e)));
+                        return Ok(Err(BodyError::read(e.error, limit)));
                     }
                 }
                 Ok(UploadStep::Continue(d)) => {
                     self.io.phase(Phase::Continue);
                     // A partial interim response forbids any final response.
-                    self.io.output(stream, d, &[&pump.interim(conn)?])?;
+                    let interim = pump.interim(conn).map_err(Failed::internal)?;
+                    let sent = self.io.output(stream, d, &[&interim]);
+                    sent.map_err(Failed::wire)?;
                     self.io.phase(Phase::Body);
                 }
             }
@@ -372,29 +369,35 @@ impl Driver {
         conn: &mut ServerConn,
         exchange: &Exchange,
         response: Response,
-    ) -> io::Result<()> {
+    ) -> Result<(), Failed> {
         let deadline = self.io.write_deadline();
         let mut out = Vec::new();
         let date = self.io.date();
         let candidate = if exchange.hands_off(response.status()) {
-            Err(crate::HandoffRefused.into())
+            Err(Failed::application(crate::HandoffRefused.into()))
         } else if response.body_bytes().is_none() {
-            Err(io::Error::new(
+            Err(Failed::application(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 BufferedFinalRequired,
-            ))
+            )))
         } else {
             Ok(response)
         };
-        let (plan, response) = head_out(conn, candidate, &date, &mut out, |error| {
-            self.io.failure(Phase::Response, error);
+        let (plan, response) = head_out(conn, candidate, &date, &mut out, |failed| {
+            self.io.failure(Phase::Response, failed);
         })?;
-        let body = if plan == crate::BodyPlan::Raw {
+        let mut body = if plan == crate::BodyPlan::Raw {
             response.body_bytes().unwrap_or_default()
         } else {
             &[]
         };
-        self.io.output(stream, deadline, &[&out, body])
+        // A small one goes out in the same write. More of a large one would
+        // save none: the stream is offered all of that at once.
+        if out.len() + body.len() <= BLOCK {
+            out.extend_from_slice(std::mem::take(&mut body));
+        }
+        let sent = self.io.output(stream, deadline, &[&out, body]);
+        sent.map_err(Failed::wire)
     }
 
     fn head_error(
@@ -403,18 +406,22 @@ impl Driver {
         conn: &mut ServerConn,
         exchange: &Exchange,
         error: HeadFailure,
-    ) -> io::Result<()> {
+    ) -> Result<(), Failed> {
         self.io.remaining()?;
         if self.io.slot().is_some_and(|s| !s.transition(false)) {
-            return self.io.close(stream, false);
+            return self.close(stream, false);
         }
-        self.io.failure(Phase::Head, error.error());
+        self.io.failure(Phase::Head, error.failed());
         let Some(response) = self.config.exchange.head_errors.response(conn, error) else {
-            return self.io.close(stream, false);
+            return self.close(stream, false);
         };
         self.io.phase(Phase::Response);
         self.send(stream, conn, exchange, response)?;
-        self.io.close(stream, true)
+        self.close(stream, true)
+    }
+
+    fn close(&self, stream: &mut impl Stream, unread: bool) -> Result<(), Failed> {
+        self.io.close(stream, unread).map_err(Failed::wire)
     }
 
     fn admitted<F, R>(
@@ -424,7 +431,7 @@ impl Driver {
         framing: BodyFraming,
         expect: bool,
         complete: F,
-    ) -> io::Result<(R, bool)>
+    ) -> Result<(R, bool), Failed>
     where
         F: FnOnce(Collected, &Context<'_>) -> Result<R, Cancelled>,
     {
@@ -452,7 +459,9 @@ impl Driver {
                         | io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err(e);
+                let cause = crate::FailureCause::wire(&e);
+                let error = std::sync::Arc::into_inner(e).expect("nobody was told of it");
+                return Err(Failed::new(cause, error));
             }
             Err(ref e) => {
                 self.io.upload_failure(e);
@@ -468,7 +477,7 @@ impl Driver {
         Ok((response, failed))
     }
 
-    pub(crate) fn drive<S, H, F, R>(&self, stream: &mut S, handler: &H) -> io::Result<()>
+    pub(crate) fn drive<S, H, F, R>(&self, stream: &mut S, handler: &H) -> Result<(), Failed>
     where
         S: Stream,
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F>,
@@ -482,15 +491,15 @@ impl Driver {
             self.io.phase(Phase::Head);
             let (decision, expect, framing) = loop {
                 if self.io.slot().is_some_and(Slot::woken) {
-                    return self.io.close(stream, false);
+                    return self.close(stream, false);
                 }
                 self.io.remaining()?;
-                let event = exchange.poll(&mut conn)?;
+                let event = exchange.poll(&mut conn).map_err(Failed::internal)?;
                 self.io.remaining()?;
                 match event {
                     Head::Call(head) => {
                         if self.io.slot().is_some_and(|s| !s.transition(false)) {
-                            return self.io.close(stream, false);
+                            return self.close(stream, false);
                         }
                         self.io.phase(Phase::Handler);
                         let ctx = Context::new(self, false);
@@ -520,10 +529,10 @@ impl Driver {
                         }
                         if let Err(e) = received {
                             if self.io.slot().is_some_and(Slot::woken) {
-                                return self.io.close(stream, false);
+                                return self.close(stream, false);
                             }
                             self.io.remaining()?;
-                            if !crate::exchange::phase_timeout(&e) {
+                            if !crate::exchange::phase_timeout(&e.error) {
                                 return Err(e);
                             }
                             return self.head_error(
@@ -535,7 +544,7 @@ impl Driver {
                         }
                     }
                     Head::Again => continue,
-                    Head::Close => return self.io.close(stream, false),
+                    Head::Close => return self.close(stream, false),
                     Head::Failed(error) => {
                         return self.head_error(stream, &mut conn, &exchange, error);
                     }
@@ -563,7 +572,7 @@ impl Driver {
             if let Some(discard) = exchange.finish(&conn, unread, || {
                 self.io.slot().is_none_or(|s| s.transition(true))
             }) {
-                return self.io.close(stream, discard);
+                return self.close(stream, discard);
             }
         }
     }

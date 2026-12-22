@@ -2,12 +2,14 @@
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
 use super::{
-    App, ContextInfo, Next, Reader, Reply, Request, Task,
+    App, ContextInfo, Next, Reader, Reply, Request, Task, Whose,
     drive::BLOCK,
     filter::{self, BodySink, Chain},
 };
 use crate::{
-    BodyLimit, Response,
+    BodyLimit, Cancelled, Phase, Response,
+    events::Owing,
+    failure::Failed,
     time::{Deadline, MAX_WAIT},
 };
 use futures_lite::{AsyncRead, Stream as _, future::block_on, io::Cursor};
@@ -27,7 +29,6 @@ use std::{
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
-use straumr_diagnostics::ServerPhase;
 
 /// Counts running synchronous calls against a limit, without a queue. The
 /// limit is the app's, not a server's: every server sharing the app shares
@@ -358,10 +359,8 @@ impl Offload {
     /// have nobody to write it. The error's cause is a [`NoWorker`].
     pub fn admit(self) -> io::Result<Admitted> {
         let permit = self.workers.permit().ok_or(NoWorker(None))?;
-        let thread = self.threads.reserve().map_err(|error| {
-            no_thread(self.whose, &error);
-            NoWorker(Some(error))
-        })?;
+        let thread = self.threads.reserve();
+        let thread = thread.map_err(|error| no_thread(&self.whose, error))?;
         Ok(Admitted {
             thread,
             permit,
@@ -378,28 +377,11 @@ pub(crate) struct Admitted {
     whose: Whose,
     ambient: Ambient,
 }
-pub(super) fn no_thread(whose: Whose, error: &io::Error) {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
-        id: whose.id,
-        listener: whose.listener,
-        phase: straumr_diagnostics::ServerPhase::Spawn,
-        kind: error.kind(),
-    });
-}
-/// The connection that work on another thread is reported for. It comes from
-/// the call, not from a request that a layer has put in the place of its own.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Whose {
-    id: u64,
-    listener: usize,
-}
-impl From<&ContextInfo> for Whose {
-    fn from(info: &ContextInfo) -> Self {
-        Self {
-            id: info.id,
-            listener: info.listener,
-        }
-    }
+/// Report it, and pass it on to whoever answers for want of the worker.
+fn no_thread(whose: &Whose, error: io::Error) -> NoWorker {
+    let busy = NoWorker(Some(Arc::new(error)));
+    whose.failure(Phase::Spawn, Failed::internal(busy.clone().into()));
+    busy
 }
 
 /// There is no worker to run a synchronous body: as many run as
@@ -407,8 +389,8 @@ impl From<&ContextInfo> for Whose {
 /// then the [`source`](std::error::Error::source). It is the cause of the
 /// [`io::Error`] from [`Reply::into_reader`], and a handler or layer that
 /// returns that error answers 503.
-#[derive(Debug)]
-pub struct NoWorker(Option<io::Error>);
+#[derive(Clone, Debug)]
+pub struct NoWorker(Option<Arc<io::Error>>);
 impl std::fmt::Display for NoWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match &self.0 {
@@ -419,7 +401,7 @@ impl std::fmt::Display for NoWorker {
 }
 impl std::error::Error for NoWorker {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.as_ref().map(|error| error as _)
+        self.0.as_ref().map(|error| &**error as _)
     }
 }
 impl From<NoWorker> for io::Error {
@@ -438,8 +420,8 @@ impl From<NoWorker> for io::Error {
 /// one, it reports itself wherever it is dropped.
 pub(super) struct Panicked {
     payload: Option<Box<dyn Any + Send>>,
-    whose: Whose,
-    phase: ServerPhase,
+    owing: Owing,
+    phase: Phase,
 }
 impl Panicked {
     /// As if the work had run in place. Whoever catches it from here on has
@@ -453,11 +435,7 @@ impl Drop for Panicked {
         let Some(payload) = self.payload.take() else {
             return;
         };
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPanicked {
-            id: self.whose.id,
-            listener: self.whose.listener,
-            phase: self.phase,
-        });
+        self.owing.panicked(self.phase);
         // It is the application's, and this may run in the middle of another
         // panic, where a second one would end the process.
         if let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
@@ -472,8 +450,8 @@ impl Drop for Panicked {
 fn perform<T, W>(
     tx: async_channel::Sender<Result<T, Panicked>>,
     permit: Permit,
-    whose: Whose,
-    phase: ServerPhase,
+    owing: Owing,
+    phase: Phase,
     mut with: W,
     job: impl FnOnce(&mut W) -> T,
 ) {
@@ -484,7 +462,7 @@ fn perform<T, W>(
     }))
     .map_err(|payload| Panicked {
         payload: Some(payload),
-        whose,
+        owing,
         phase,
     });
     // A keep-alive peer may issue its next request immediately.
@@ -553,7 +531,7 @@ impl AsyncRead for Checked {
 /// still wants to know.
 pub(super) fn check(
     admitted: Admitted,
-    job: impl FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<()> + Send + 'static,
+    job: impl FnOnce(&dyn Fn() -> Result<(), Cancelled>) -> io::Result<()> + Send + 'static,
 ) -> Reader {
     let Admitted {
         thread,
@@ -563,16 +541,18 @@ pub(super) fn check(
     } = admitted;
     let (tx, rx) = async_channel::bounded(1);
     let asked = tx.clone();
+    let owing = whose.owing();
     let work = move || {
         let job = move |(): &mut ()| {
             job(&|| {
                 if asked.is_closed() {
-                    return Err(io::ErrorKind::BrokenPipe.into());
+                    let gone = io::ErrorKind::BrokenPipe;
+                    return Err(Cancelled::PeerDisconnected(gone));
                 }
                 Ok(())
             })
         };
-        perform(tx, permit, whose, ServerPhase::Response, (), job);
+        perform(tx, permit, owing, Phase::Response, (), job);
     };
     thread.run(Box::new(move || ambient.run(work)));
     Box::new(Checked::new(rx))
@@ -589,15 +569,16 @@ async fn launch(
     let thread = match threads.reserve() {
         Ok(thread) => thread,
         Err(error) => {
-            no_thread(whose, &error);
+            no_thread(&whose, error);
             return unavailable();
         }
     };
+    let owing = whose.owing();
     let (tx, rx) = async_channel::bounded(1);
     // Async handlers inside a synchronous layer still need their runtime.
     let ambient = Ambient::here();
     thread.run(Box::new(move || {
-        ambient.run(|| perform(tx, permit, whose, ServerPhase::Handler, (), |()| job(req)));
+        ambient.run(|| perform(tx, permit, owing, Phase::Handler, (), |()| job(req)));
     }));
     match rx.recv().await {
         Ok(Ok(reply)) => reply,
@@ -625,7 +606,8 @@ impl SyncNext {
 
 impl App {
     /// A route with a plain, blocking handler. It returns a [`Response`], a
-    /// [`Reply`], or an [`io::Result`] of either, so `?` works.
+    /// [`Reply`], or a [`Result`] of either with an [`io::Error`] or a
+    /// [`BodyError`](crate::BodyError), so `?` works.
     ///
     /// On [`blocking::Server`](super::blocking::Server) it runs on the
     /// connection's thread, unless a layer has moved the request away from
@@ -691,13 +673,13 @@ impl App {
     /// beyond. Offloaded calls also count against [`max_workers`](Self::max_workers).
     /// An executing handler retains its slot until it returns, even
     /// after shutdown.
-    pub fn sync_route(
+    pub fn sync_route<R: Into<Reply>>(
         &mut self,
         method: crate::Method,
         path: &str,
         limit: BodyLimit,
         parallel: usize,
-        handler: impl Fn(Request) -> Reply + Send + Sync + 'static,
+        handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) {
         let slots = Arc::new(Workers::new(parallel));
         self.synchronous(method, path, limit, Some(slots), handler);
@@ -730,7 +712,7 @@ impl App {
         let layer = Arc::new(layer);
         self.layers.push(Arc::new(move |req, next| {
             let (workers, layer) = (Arc::clone(&workers), Arc::clone(&layer));
-            let (leave, whose) = (next.leave, next.offload.whose);
+            let (leave, whose) = (next.leave, next.offload.whose.clone());
             Box::pin(workers.run(req, leave, whose, move |req| {
                 layer(req, SyncNext(next)).into()
             }))
@@ -858,7 +840,7 @@ impl Write for PipeWriter {
     }
 }
 impl BodySink for PipeWriter {
-    fn alive(&self) -> io::Result<()> {
+    fn alive(&mut self) -> io::Result<()> {
         if self.ready.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -939,6 +921,7 @@ pub(super) fn pipe(
         whose,
         ambient,
     } = admitted;
+    let owing = whose.owing();
     let joins = matches!(source, filter::Work::Read(_));
     let (ended, end) = async_channel::bounded(1);
     let (out, reader) = ends(joins, length, Checked::new(end));
@@ -948,8 +931,8 @@ pub(super) fn pipe(
         perform(
             ended,
             permit,
-            whose,
-            ServerPhase::Response,
+            owing,
+            Phase::Response,
             out,
             move |out: &mut PipeWriter| source.run(chain, out).and_then(|()| out.flush()),
         );
@@ -1051,8 +1034,8 @@ mod pipe_tests {
             let (out, mut reader) = ends(false, None, Checked::new(end));
             let permit = Arc::new(Workers::new(1)).permit().unwrap();
             let worker = std::thread::spawn(move || {
-                let phase = ServerPhase::Response;
-                perform(tx, permit, Whose::default(), phase, out, |out| {
+                let owing = Whose::default().owing();
+                perform(tx, permit, owing, Phase::Response, out, |out| {
                     out.write_all(b"last")?;
                     out.flush()?;
                     match case {
@@ -1358,7 +1341,14 @@ mod tests {
         let (permit, bomb) = (workers.permit().unwrap(), Bomb);
         let ended = catch_unwind(AssertUnwindSafe(|| {
             let job = move |(): &mut ()| std::mem::forget(bomb);
-            perform(tx, permit, Whose::default(), ServerPhase::Response, (), job);
+            perform(
+                tx,
+                permit,
+                Whose::default().owing(),
+                Phase::Response,
+                (),
+                job,
+            );
         }));
         // The thread ends with the panic handed on, not the panic itself.
         assert!(ended.unwrap_err().is::<()>());
@@ -1401,7 +1391,7 @@ mod tests {
         let mut app = App::default();
         app.layer(|req, next| async move {
             drop(tokio::spawn(next.run(req)));
-            Response::new(FinalStatus::NO_CONTENT).into()
+            Response::new(FinalStatus::NO_CONTENT)
         });
         app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
             tx.send(seen().0).unwrap();
@@ -1555,7 +1545,7 @@ mod tests {
             }
         });
         app.sync_route(Method::GET, "/", BodyLimit(0), 1, |_| {
-            Response::new(FinalStatus::OK).into()
+            Response::new(FinalStatus::OK)
         });
         let mut held = Box::pin(app.call(Request::new(head(), Vec::new())));
         assert!(block_on(futures_lite::future::poll_once(&mut held)).is_none());

@@ -59,14 +59,15 @@ use super::{
     park::{Interest, Poller, Times},
 };
 use crate::{
-    ServerConn,
+    BodyError, Cancelled, ListenerEvent, Phase, ServerConn,
     blocking::{
-        BodyError, Cancelled, ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
+        ShutdownHandle, StopToken, Stream as _,
         endpoint::{self, Security},
         listener::{Events, Listen, Origin, Slot},
         transport::{Socket, Transport},
     },
     exchange::{UploadPump, UploadState, UploadStep},
+    failure::Failed,
     time::Deadline,
 };
 use futures_lite::Stream as _;
@@ -174,7 +175,7 @@ impl Server {
     /// and blocks nothing.
     #[must_use]
     pub fn with_events(mut self, tx: SyncSender<ListenerEvent>) -> Self {
-        self.events.tx = Some(tx);
+        self.events = self.events.with_channel(tx);
         self
     }
 
@@ -267,11 +268,11 @@ impl Worker {
             std::sync::Arc::<_>::clone(&cell),
         );
         let future = Box::pin(async move {
-            if let Err(Ended(phase, error)) = worker.run(&owned, origin, &inner).await {
-                let phase = phase.unwrap_or_else(|| owned.current());
+            if let Err(failed) = worker.run(&owned, origin, &inner).await {
+                let phase = failed.phase.unwrap_or_else(|| owned.current());
                 // Cutting a handshake short is part of stopping.
                 if phase != Phase::Handshake || !owned.woken() {
-                    owned.failure(phase, error);
+                    owned.failure(failed.at(phase));
                 }
             }
         });
@@ -283,7 +284,7 @@ impl Worker {
         }
     }
 
-    async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> Result<(), Ended> {
+    async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> Result<(), Failed> {
         let link = Socket::open(
             slot,
             self.config.transport,
@@ -294,7 +295,7 @@ impl Worker {
         let (total, read_slice) = (link.total(), link.io.read_slice());
         let mut info = ContextInfo {
             peer: origin.peer,
-            id: slot.id,
+            id: slot.whose.id,
             listener: origin.source,
             #[cfg(feature = "tokio")]
             shutdown: None,
@@ -308,13 +309,24 @@ impl Worker {
             head: true,
             cell,
         };
-        let done = drive(&mut wire, &self.app, self.config, &mut info, &self.threads).await?;
-        let Some((leftover, upgrade)) = done else {
+        let whose = slot.whose.clone();
+        let done = drive(
+            &mut wire,
+            &self.app,
+            self.config,
+            &mut info,
+            whose,
+            &self.threads,
+        );
+        let Some((leftover, upgrade)) = done.await? else {
             return Ok(());
         };
         let link = wire.link.take().expect("returned by the exchange");
-        slot.phase(Phase::Upgrade);
+        link.io.phase(Phase::Upgrade);
         link.remaining()?;
+        // From here on the stream may go anywhere, and the slot with it, so a
+        // panic is not left for that to find.
+        let _unwinding = Unwinding(slot);
         let mut stream = Stream {
             link,
             read: READ_TIMEOUT,
@@ -330,12 +342,14 @@ impl Worker {
             info,
         };
         match upgrade {
-            Upgrade::Takeover(session) => Ok(session(up(stream))?),
+            Upgrade::Takeover(session) => {
+                session(up(stream)).map_err(|error| upgraded(Failed::callback(error)))
+            }
             Upgrade::Session(open) => {
                 let clock = self.config.transport.clocks.monotonic;
                 let drain = self.admission.drain_timeout;
                 let outbox = Outbox::new(
-                    (slot.socket().clone(), slot.id),
+                    (slot.socket().clone(), slot.whose.id),
                     &self.poller,
                     (slot.handle(), drain),
                     total,
@@ -346,37 +360,34 @@ impl Worker {
                 stream.outbox = Some(Arc::clone(&outbox));
                 let rung = Arc::new(AtomicBool::new(false));
                 let notify = Notify {
-                    key: slot.id,
+                    key: slot.whose.id,
                     rung: std::sync::Arc::<_>::clone(&rung),
                     poller: Arc::downgrade(&self.poller),
                 };
                 let open = || open(up(stream), notify);
                 let times = (total, clock, drain);
                 let ended = parked(slot, open, rung, cell, Owner(outbox), times).await;
-                ended.map_err(Ended::session)
+                ended.map_err(upgraded)
             }
             Upgrade::State(_) => unreachable!("refused before the 101"),
         }
     }
 }
 
-/// Why a connection is over, and in which phase if that is not the current one.
-struct Ended(Option<Phase>, io::Error);
-impl Ended {
-    /// By what ended a parked session, whatever has run out since. The stream
-    /// may be in use on another thread still, and that changes the phase.
-    fn session(error: io::Error) -> Self {
-        let phase = if crate::time::cancelled(&error) == Some(Cancelled::ConnectionDeadline) {
-            Phase::Connection
-        } else {
-            Phase::Upgrade
-        };
-        Self(Some(phase), error)
-    }
+/// What ended an upgraded connection, whatever has run out since. The stream may
+/// be in use on another thread still, and that changes the phase.
+fn upgraded(failed: Failed) -> Failed {
+    failed.during(Phase::Upgrade)
 }
-impl<E: Into<io::Error>> From<E> for Ended {
-    fn from(error: E) -> Self {
-        Self(None, error.into())
+/// Reports a panic of the code that a connection was handed to.
+struct Unwinding<'a>(&'a Slot);
+impl Drop for Unwinding<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.panicked(Phase::Upgrade);
+        }
+        // Whoever has the stream now may panic over something else.
+        self.0.unwatch();
     }
 }
 
@@ -389,7 +400,7 @@ async fn parked(
     cell: &ParkCell,
     owner: Owner,
     (end, clock, drain): (Deadline, fn() -> Instant, Duration),
-) -> io::Result<()> {
+) -> Result<(), Failed> {
     let outbox = &owner.0;
     let mut told = false;
     // What there is to tell without waiting, whatever a wake was for.
@@ -423,7 +434,7 @@ async fn parked(
                 let ask = Ask::Sent(times, Arc::clone(outbox));
                 Parking(cell, Some(ask)).await;
             }
-            Rest::Failed(error) => return Err(error),
+            Rest::Failed(error) => return Err(Failed::wire(error)),
         }
     };
     // The session's own error comes first, unless it only passes on that its
@@ -431,14 +442,14 @@ async fn parked(
     // find out just then.
     let own = |ended: io::Result<()>| match ended {
         Err(error) if outbox.is_behind(&error) => Ok(()),
-        ended => ended,
+        ended => ended.map_err(Failed::callback),
     };
     // What a session that is done with has sent goes out as well.
-    let last = async |ended: io::Result<()>| {
+    let last = async |ended: Result<(), Failed>| {
         let sent = sent().await;
         ended.and(sent)
     };
-    outbox.begin()?;
+    outbox.begin().map_err(Failed::wire)?;
     let mut session = match open() {
         Ok(session) => session,
         Err(error) => return last(own(Err(error))).await,
@@ -477,12 +488,12 @@ async fn parked(
             };
             Parking(cell, Some(ask)).await;
             // What ended it comes before what has run out since.
-            outbox.check()?;
+            outbox.check().map_err(Failed::wire)?;
             let event = due(&mut told).unwrap_or(Event::Readable);
             in_time()?;
             event
         };
-        outbox.begin()?;
+        outbox.begin().map_err(Failed::wire)?;
         let ended = match session.on(event) {
             Ok(Next::Wait) => continue,
             Ok(Next::Close) => Ok(()),
@@ -670,7 +681,7 @@ impl Exec {
             }) = ask
             {
                 let poller = std::sync::Arc::<_>::clone(&self.poller);
-                let (id, handle) = (self.slot.id, self.slot.handle());
+                let (id, handle) = (self.slot.whose.id, self.slot.handle());
                 poller.park(
                     id,
                     self.slot.socket().clone(),
@@ -691,7 +702,7 @@ impl Exec {
             }
             if !signal.take() {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerExecutorFallback {
-                    id: self.slot.id,
+                    id: self.slot.whose.id,
                 });
                 loop {
                     thread::park();
@@ -769,12 +780,12 @@ impl Wire for Direct<'_> {
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         self.link().close(unread)
     }
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
         if let Source::Blocking(reader) = r {
             loop {
                 match reader.read(b) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => self.alive()?,
-                    result => return result,
+                    result => return result.map_err(Failed::application),
                 }
             }
         }
@@ -787,7 +798,7 @@ impl Wire for Direct<'_> {
         cfg: Config,
         mut req: Request,
         state: Arc<UploadState>,
-    ) -> io::Result<Reply> {
+    ) -> Result<Reply, Failed> {
         let expect = req.head.view().expects_continue();
         let upload = Upload {
             link: self.link.take().expect("returned by the exchange"),
@@ -806,7 +817,6 @@ impl Wire for Direct<'_> {
         let borrowed = Borrowed {
             lent: Arc::clone(&lease.0),
             threads: req.threads.clone().unwrap_or_else(super::Threads::shared),
-            whose: (&req.info).into(),
             waiting: None,
         };
         req.body = Body::new(Box::new(borrowed), state);
@@ -815,29 +825,22 @@ impl Wire for Direct<'_> {
         self.link = Some(upload.link);
         *c = upload.conn;
         match upload.broken {
-            Some(error) => Err(error),
+            Some(failed) => Err(failed),
             None => Ok(reply),
         }
     }
     fn inline(&self) -> bool {
         true
     }
-    fn alive(&self) -> io::Result<()> {
+    fn alive(&self) -> Result<(), Cancelled> {
         let link = self.link.as_ref().expect("returned by the exchange");
-        link.remaining()?;
-        Ok(())
+        link.remaining().map(drop)
     }
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::Takeover(_) | Upgrade::Session(_))
     }
-    fn upload_failure(&self, _: &ContextInfo, error: &BodyError) {
-        self.slot().upload_failure(error);
-    }
-    fn failure(&self, _: &ContextInfo, phase: Phase, error: io::Error) {
-        self.slot().failure(phase, error);
-    }
     fn phase(&mut self, phase: Phase) {
-        self.slot().phase(phase);
+        self.link().io.phase(phase);
     }
     fn stopping(&self) -> bool {
         self.slot().woken()
@@ -862,33 +865,30 @@ struct Upload {
     at: usize,
     ended: bool,
     /// The transport failed, so there is nobody to answer.
-    broken: Option<io::Error>,
+    broken: Option<Failed>,
 }
 impl Upload {
-    fn fail(&self, failure: BodyError) -> io::Error {
+    fn fail(&self, failure: BodyError) -> BodyError {
         self.state.fail(failure)
     }
+    /// The connection failed. The body says so too, to whoever still has it.
     fn lost(&mut self, phase: Phase, error: io::Error) {
-        // A cancellation has named its own phase already.
-        if !crate::exchange::cancelled(&error) {
-            self.link.slot().phase(phase);
-        }
-        self.broken = Some(error);
+        self.broken = Some(self.state.lose_wire(phase, error));
+    }
+    /// It cannot be told any more what the parser has seen.
+    fn astray(&mut self, how: &'static str) {
+        self.state.lose(BodyError::Invariant);
+        let failed = Failed::internal(io::Error::other(how));
+        self.broken = Some(failed.at(Phase::Body));
     }
     /// None if the peer has to be waited for, which [`wait`](Self::wait) does,
     /// here or elsewhere.
-    fn read(&mut self, out: &mut [u8]) -> Option<io::Result<usize>> {
+    fn read(&mut self, out: &mut [u8]) -> Option<Result<usize, BodyError>> {
         if self.ended || out.is_empty() {
             return Some(Ok(0));
         }
-        if self.state.closed() {
-            return Some(Err(ErrorKind::UnexpectedEof.into()));
-        }
-        if let Some(error) = &self.broken {
-            return Some(Err(error.kind().into()));
-        }
-        if let Some(failure) = self.state.failure() {
-            return Some(Err(failure.error()));
+        if self.state.closed() || self.broken.is_some() || self.state.failure().is_some() {
+            return Some(Err(self.state.gone()));
         }
         if self.at < self.rest.len() {
             let n = out.len().min(self.rest.len() - self.at);
@@ -912,7 +912,7 @@ impl Upload {
                     self.ended = true;
                     return Some(Ok(0));
                 }
-                Ok(UploadStep::Read(_) | UploadStep::Continue(_)) => return None,
+                Ok(UploadStep::Read(..) | UploadStep::Continue(_)) => return None,
             }
         }
     }
@@ -934,17 +934,18 @@ impl Upload {
                         continue;
                     }
                 }
-                Ok(UploadStep::Read(d)) => self.receive(start, d),
+                Ok(UploadStep::Read(d, limit)) => self.receive(start, d, limit),
                 Ok(UploadStep::Data(_) | UploadStep::End) => unreachable!("not a need"),
             }
             return;
         }
     }
-    fn receive(&mut self, start: Instant, end: Deadline) {
+    fn receive(&mut self, start: Instant, end: Deadline, limit: crate::UploadLimit) {
         let buf = self.conn.read_buf();
-        let result = if buf.is_empty() {
-            Err(io::Error::other("parser input full"))
-        } else {
+        if buf.is_empty() {
+            return self.astray("parser input full");
+        }
+        let result = {
             let given_up = std::cell::Cell::new(false);
             let gone = || {
                 self.state.closed().then(|| {
@@ -967,7 +968,9 @@ impl Upload {
             Ok(n) => {
                 self.conn.commit(n);
             }
-            Err(e) if crate::exchange::phase_timeout(&e) => drop(self.fail(BodyError::read(e))),
+            Err(e) if crate::exchange::phase_timeout(&e) => {
+                drop(self.fail(BodyError::Timeout(limit)));
+            }
             Err(e) => self.lost(Phase::Body, e),
         }
     }
@@ -985,10 +988,7 @@ impl Lent {
             self.upload.clear_poison();
             let mut upload = poisoned.into_inner();
             if let Some(upload) = &mut *upload {
-                upload.lost(
-                    Phase::Body,
-                    io::Error::other("a read of the upload panicked"),
-                );
+                upload.astray("a read of the upload panicked");
             }
             upload
         })
@@ -1023,7 +1023,6 @@ impl Drop for Lease {
 struct Borrowed {
     lent: Arc<Lent>,
     threads: super::Threads,
-    whose: super::sync::Whose,
     /// Closed as soon as a thread that waits for the peer is done. Nobody
     /// else touches the connection until then, the lock would block.
     waiting: Option<Pin<Box<async_channel::Receiver<()>>>>,
@@ -1034,7 +1033,7 @@ impl Feed for Borrowed {
         cx: &mut Context<'_>,
         buf: &mut [u8],
         blocks: bool,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<Result<usize, BodyError>> {
         loop {
             if let Some(waiting) = &mut self.waiting {
                 ready!(waiting.as_mut().poll_next(cx));
@@ -1049,11 +1048,12 @@ impl Feed for Borrowed {
                     continue;
                 }
             } else {
-                return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
+                return Poll::Ready(Err(BodyError::Unavailable));
             }
+            // The driver reports it, as it does any failure of an upload.
             let thread = self.threads.reserve().map_err(|error| {
-                super::sync::no_thread(self.whose, &error);
-                io::Error::other(error)
+                let failure = BodyError::NoThread(Arc::new(error));
+                self.lent.state.fail(failure)
             })?;
             let (done, waiting) = async_channel::bounded(1);
             let lent = Arc::clone(&self.lent);
@@ -1154,7 +1154,7 @@ fn over(outbox: &Outbox, mut error: io::Error) -> io::Error {
     // What came first counts, and that may have been something else.
     if crate::time::is_expired(&error) {
         error = outbox.fail(error);
-    } else if crate::exchange::cancelled(&error) {
+    } else if crate::time::cancelled(&error).is_some() {
         error = outbox.check().err().unwrap_or(error);
     }
     crate::time::for_application(error)

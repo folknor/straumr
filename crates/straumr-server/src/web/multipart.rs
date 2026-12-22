@@ -1,8 +1,10 @@
 //! Incremental form-data reader. Consume through Ok(None) before publishing
 //! any upload. Filenames are untrusted metadata, never filesystem paths.
+//!
+//! A form that is none is a [`BodyError::Content`], and one that is over a
+//! limit [`BodyError::TooLarge`]. A reader that has failed says so again.
 use super::{Body, Request, headers::unique};
-use futures_lite::AsyncReadExt;
-use std::io;
+use crate::{BodyError, ContentError, Format};
 use straumr_http_core::grammar::is_token;
 
 #[derive(Clone, Copy)]
@@ -38,7 +40,7 @@ enum State {
     Data,
     Tail,
     Done,
-    Failed,
+    Failed(BodyError),
 }
 pub struct Multipart {
     body: Body,
@@ -49,10 +51,10 @@ pub struct Multipart {
     left: u64,
     eof: bool,
 }
-fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid multipart form")
+fn invalid() -> BodyError {
+    ContentError::new(Format::Multipart).into()
 }
-fn params<'a>(s: &'a str, kind: &str) -> io::Result<Vec<(&'a str, String)>> {
+fn params<'a>(s: &'a str, kind: &str) -> Result<Vec<(&'a str, String)>, BodyError> {
     let (k, mut rest) = s.split_once(';').ok_or_else(invalid)?;
     if !k.trim_ascii().eq_ignore_ascii_case(kind) {
         return Err(invalid());
@@ -97,7 +99,7 @@ fn params<'a>(s: &'a str, kind: &str) -> io::Result<Vec<(&'a str, String)>> {
         rest = tail.strip_prefix(';').ok_or_else(invalid)?;
     }
 }
-fn headers(data: &[u8]) -> io::Result<Event> {
+fn headers(data: &[u8]) -> Result<Event, BodyError> {
     let mut name = None;
     let mut filename = None;
     let mut content_type = None;
@@ -148,8 +150,9 @@ fn headers(data: &[u8]) -> io::Result<Event> {
     })
 }
 impl Multipart {
-    pub fn new(req: Request, limits: Limits) -> io::Result<Self> {
-        let ty = unique(&req.head.view(), "content-type")?.ok_or_else(invalid)?;
+    pub fn new(req: Request, limits: Limits) -> Result<Self, BodyError> {
+        let ty = unique(&req.head.view(), "content-type").map_err(|_| invalid())?;
+        let ty = ty.ok_or_else(invalid)?;
         let boundary = params(ty, "multipart/form-data")?
             .into_iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("boundary"))
@@ -173,25 +176,26 @@ impl Multipart {
             eof: false,
         })
     }
-    pub async fn next(&mut self) -> io::Result<Option<Event>> {
+    pub async fn next(&mut self) -> Result<Option<Event>, BodyError> {
         let result = self.advance().await;
-        if result.is_err() {
-            self.state = State::Failed;
+        if let Err(error) = &result {
+            self.state = State::Failed(error.clone());
         }
         result
     }
     /// [`next`](Self::next) for a synchronous handler.
-    pub fn next_blocking(&mut self) -> io::Result<Option<Event>> {
+    pub fn next_blocking(&mut self) -> Result<Option<Event>, BodyError> {
         futures_lite::future::block_on(self.next())
     }
-    fn take(&mut self, n: usize) -> io::Result<Option<Event>> {
-        self.left = self.left.checked_sub(n as u64).ok_or_else(invalid)?;
+    fn take(&mut self, n: usize) -> Result<Option<Event>, BodyError> {
+        let left = self.left.checked_sub(n as u64);
+        self.left = left.ok_or(BodyError::TooLarge)?;
         Ok(Some(Event::Data(self.buf.drain(..n).collect())))
     }
-    async fn advance(&mut self) -> io::Result<Option<Event>> {
+    async fn advance(&mut self) -> Result<Option<Event>, BodyError> {
         loop {
             let size = self.buf.len();
-            match self.state {
+            match &self.state {
                 State::First if size >= self.marker.len() => {
                     let end = self.marker.len();
                     if self.buf[..end - 2] != self.marker[2..] {
@@ -208,7 +212,7 @@ impl Multipart {
                 State::Headers => {
                     if let Some(n) = self.buf.windows(4).position(|s| s == b"\r\n\r\n") {
                         if n > self.limits.header || self.limits.parts == 0 {
-                            return Err(invalid());
+                            return Err(BodyError::TooLarge);
                         }
                         let event = headers(&self.buf[..n])?;
                         self.buf.drain(..n + 4);
@@ -218,7 +222,7 @@ impl Multipart {
                         return Ok(Some(event));
                     }
                     if size > self.limits.header.saturating_add(3) {
-                        return Err(invalid());
+                        return Err(BodyError::TooLarge);
                     }
                 }
                 State::Data => {
@@ -251,19 +255,19 @@ impl Multipart {
                     }
                 }
                 State::Done => return Ok(None),
-                State::Failed => return Err(invalid()),
+                State::Failed(error) => return Err(error.clone()),
                 _ => {}
             }
             if self.eof {
                 return Err(invalid());
             }
-            let mut buf = vec![0; 8192];
+            // One past the limit tells more from the end. Reading on would
+            // make it a matter of luck how much of the body is left.
+            let most = self.limits.total.saturating_add(1).min(8192);
+            let mut buf = vec![0; usize::try_from(most).unwrap_or(8192)];
             let n = self.body.read(&mut buf).await?;
-            self.limits.total = self
-                .limits
-                .total
-                .checked_sub(n as u64)
-                .ok_or_else(invalid)?;
+            let total = self.limits.total.checked_sub(n as u64);
+            self.limits.total = total.ok_or(BodyError::TooLarge)?;
             self.buf.extend_from_slice(&buf[..n]);
             self.eof = n == 0;
         }

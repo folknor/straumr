@@ -37,7 +37,7 @@ async fn scale_idle() {
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+        Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
     let mut server = Server::new(app);
     server.admission.max_connections = 10000;

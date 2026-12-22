@@ -1,11 +1,20 @@
 use super::{
     Threads, Upgraded, blocking,
-    filter::{BodyFilter, Chain, Filtered, Measured, Work},
+    filter::{BodyFilter, Chain, Filtered, Measured, Work, broken_off},
     sync,
 };
-use crate::{OutgoingBody, Response};
+use crate::{
+    BodyError, Cancelled, FailureCause, OutgoingBody, Response,
+    exchange::UploadState,
+    failure::{Failed, Kept},
+};
 use futures_lite::{AsyncRead, io::Cursor};
-use std::{any::Any, borrow::Cow, io, sync::Arc};
+use std::{
+    any::Any,
+    borrow::Cow,
+    io,
+    sync::{Arc, Weak},
+};
 use straumr_http_core::BodyLength;
 
 pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
@@ -133,36 +142,69 @@ impl Streamed {
                     }
                 }
             }),
-            Source::Push(producer) => {
-                sync::check(admitted, move |alive| run_empty(producer, alive))
-            }
+            Source::Push(producer) => sync::check(admitted, move |alive| {
+                run_empty(producer, alive).map_err(|failed| failed.error)
+            }),
             Source::Async(_) | Source::Held(_) => unreachable!("nothing to offload"),
         });
     }
 }
 /// Run a producer that announced an empty body. A flush asks whether it is
-/// `alive`, that is whether anybody still waits for it.
-pub(super) fn run_empty(producer: Producer, alive: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+/// `alive`, that is whether anybody still waits for it. The first failure
+/// counts, whatever the producer makes of it.
+pub(super) fn run_empty(
+    producer: Producer,
+    alive: &dyn Fn() -> Result<(), Cancelled>,
+) -> Result<(), Failed> {
     struct Nothing<'a> {
-        alive: &'a dyn Fn() -> io::Result<()>,
-        error: Option<crate::UsageError>,
+        alive: &'a dyn Fn() -> Result<(), Cancelled>,
+        failed: Option<(FailureCause, Kept)>,
+        /// Set while it is asked, since the producer may catch a panic.
+        broken: bool,
+    }
+    impl Nothing<'_> {
+        fn check(&mut self, call: impl FnOnce(&Self) -> Result<(), Failed>) -> io::Result<()> {
+            if let Some((_, first)) = &self.failed {
+                return Err(first.told());
+            }
+            if self.broken {
+                return Err(broken_off());
+            }
+            self.broken = true;
+            let result = call(self);
+            self.broken = false;
+            result.map_err(|failed| {
+                let (_, first) = self.failed.insert((failed.cause, Kept::new(failed.error)));
+                first.told()
+            })
+        }
     }
     impl io::Write for Nothing<'_> {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            BodyLength::new(0)
-                .consume(data.len())
-                .inspect_err(|e| self.error = Some(*e))
-                .map_err(io::Error::other)?;
+            self.check(|_| {
+                let length = BodyLength::new(0).consume(data.len());
+                length.map_err(|e| Failed::application(io::Error::other(e)))
+            })?;
             Ok(0)
         }
         fn flush(&mut self) -> io::Result<()> {
-            (self.alive)()
+            self.check(|sink| Ok((sink.alive)()?))
         }
     }
-    let mut sink = Nothing { alive, error: None };
+    let mut sink = Nothing {
+        alive,
+        failed: None,
+        broken: false,
+    };
     let done = producer(&mut sink);
-    // Whatever it has made of that.
-    sink.error.map_or(done, |e| Err(io::Error::other(e)))
+    if let Some((cause, first)) = sink.failed {
+        drop(done);
+        return Err(Failed::new(cause, first.into_error()));
+    }
+    if sink.broken {
+        return Err(Failed::application(broken_off()));
+    }
+    done.map_err(Failed::application)
 }
 pub(crate) enum Upgrade {
     State(Box<dyn Any + Send>),
@@ -188,20 +230,30 @@ pub(super) enum ReplyBody {
     Upgrade(Upgrade),
 }
 
-/// Outcome observed by middleware even if the response status is overridden.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RequestFailure {
-    RequestTimeout,
-    Upload(crate::blocking::FailureCause),
+/// What went wrong with a request, beside the reply that came of it.
+#[derive(Default)]
+pub(super) struct Trouble {
+    /// What the handler returned in place of a reply.
+    pub(super) error: Option<io::Error>,
+    /// The first filter that failed ahead of the head, while the answer to a
+    /// failed upload was completed.
+    pub(super) spoiled: Option<io::Error>,
+    /// The time for the request was over, and this is what came of it.
+    pub(super) timed_out: bool,
+    /// How the upload failed of the request that this answers, as seen by
+    /// whoever has the reply now.
+    upload: Option<BodyError>,
+    /// The upload whose failure this is the ordinary answer to, in place of
+    /// the application's. It may be that of a request a layer made, and gone.
+    replaced: Option<Weak<UploadState>>,
 }
-
 /// A buffered response, a response with a producer, or a protocol handoff.
 /// Use [Self::header] to add fields without replacing the body or its framing.
 pub struct Reply {
     pub(super) response: Response,
     pub(super) body: ReplyBody,
-    pub(super) error: Option<io::Error>,
-    pub(super) failure: Option<RequestFailure>,
+    /// Boxed, since few replies have any.
+    pub(super) trouble: Option<Box<Trouble>>,
     pub(super) offload: Option<sync::Offload>,
 }
 impl From<Response> for Reply {
@@ -212,26 +264,36 @@ impl From<Response> for Reply {
         Self::new(response, ReplyBody::Buffered)
     }
 }
-/// A 500, or the 400, 408 or 413 of a request body that could not be read.
-/// Logging layers find the cause in [`Reply::error`]. A [`NoWorker`](super::NoWorker)
+/// A 500, or the [`status`](BodyError::status) of a [`BodyError`] if the error
+/// is that of a request body, see [`BodyError::of`]. No other error is taken for
+/// the client's fault, whatever its kind. Logging layers find it in
+/// [`Reply::error`]. A [`NoWorker`](super::NoWorker)
 /// is no failure of the handler: it gives the 503 without a cause that every
 /// other part of a request gives that finds no worker.
 impl From<io::Error> for Reply {
     fn from(error: io::Error) -> Self {
+        if let Some(body) = BodyError::of(&error) {
+            let status = body.status();
+            return Self::failed(status, error);
+        }
         if error
             .get_ref()
             .is_some_and(<dyn std::error::Error + Send + Sync>::is::<sync::NoWorker>)
         {
             return sync::unavailable();
         }
-        let mut reply = Self::from(Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR));
-        reply.error = Some(error);
-        reply
+        Self::failed(crate::FinalStatus::INTERNAL_SERVER_ERROR, error)
     }
 }
-impl<T: Into<Reply>> From<io::Result<T>> for Reply {
-    fn from(result: io::Result<T>) -> Self {
-        result.map_or_else(Self::from, T::into)
+/// Its [`status`](BodyError::status), with the error in [`Reply::error`].
+impl From<BodyError> for Reply {
+    fn from(error: BodyError) -> Self {
+        Self::failed(error.status(), error.into())
+    }
+}
+impl<T: Into<Reply>, E: Into<Reply>> From<Result<T, E>> for Reply {
+    fn from(result: Result<T, E>) -> Self {
+        result.map_or_else(E::into, T::into)
     }
 }
 impl Reply {
@@ -239,24 +301,32 @@ impl Reply {
         Self {
             response,
             body,
-            error: None,
-            failure: None,
+            trouble: None,
             offload: None,
         }
     }
+    pub(super) fn trouble(&mut self) -> &mut Trouble {
+        self.trouble.get_or_insert_default()
+    }
+    fn failed(status: crate::FinalStatus, error: io::Error) -> Self {
+        let mut reply = Self::from(Response::new(status));
+        reply.trouble().error = Some(error);
+        reply
+    }
     /// Say where a synchronous body runs. A reply passed on from another app
-    /// keeps that one's limit.
+    /// keeps that one's limit, and is reported for whoever has it now.
     pub(super) fn attach(&mut self, offload: sync::Offload) {
-        if let ReplyBody::Stream(body) = &self.body
+        if let Some(inner) = &mut self.offload {
+            inner.whose = offload.whose;
+        } else if let ReplyBody::Stream(body) = &self.body
             && body.offloads(false)
-            && self.offload.is_none()
         {
             self.offload = Some(offload);
         }
     }
     fn invalid(message: &'static str) -> Self {
         let mut reply = Self::new(crate::invalid_response(), ReplyBody::Buffered);
-        reply.error = Some(io::Error::new(io::ErrorKind::InvalidInput, message));
+        reply.trouble().error = Some(io::Error::new(io::ErrorKind::InvalidInput, message));
         reply
     }
     fn handoff(response: Response, upgrade: Upgrade) -> Self {
@@ -284,15 +354,71 @@ impl Reply {
         self.response = self.response.without_header(name);
         self
     }
-    /// Upload failures and request deadlines remain distinguishable to
-    /// middleware even when a handler supplies its own buffered error.
-    pub fn request_failure(&self) -> Option<RequestFailure> {
-        self.failure
+    /// Whether this reply is what became of the time that
+    /// `App::request_timeout` allows. The upload may have failed as well.
+    pub fn timed_out(&self) -> bool {
+        self.trouble.as_ref().is_some_and(|t| t.timed_out)
     }
-    /// The error a handler returned in place of a reply. The client never
-    /// sees it.
+    /// How the upload of the request failed that the layer has passed on, as
+    /// far as was known when the reply came. The
+    /// application's own answer stands if it is a buffered error, and any other
+    /// reply has been replaced by the ordinary one for this failure. The
+    /// connection closes in either case.
+    ///
+    /// Content that a handler cannot use is no failed upload. That is in
+    /// [`error`](Self::error) if the handler has returned it.
+    pub fn upload_failure(&self) -> Option<&BodyError> {
+        self.trouble.as_ref()?.upload.as_ref()
+    }
+    /// The error a handler returned in place of a reply, or else that of a
+    /// [`filter`](Self::filter_body) around the answer to a failed upload. The
+    /// client never sees it.
     pub fn error(&self) -> Option<&io::Error> {
-        self.error.as_ref()
+        let trouble = self.trouble.as_ref()?;
+        trouble.error.as_ref().or(trouble.spoiled.as_ref())
+    }
+    /// See to it that the reply is the one a failed upload gets. Every layer
+    /// has this done for the request it passed on, and so has the app for the
+    /// one it was given. Few have to wait for that, and the task of a request
+    /// is not to carry around what those need.
+    pub(super) fn settled(mut self, upload: Arc<UploadState>) -> Result<Self, super::Task<Self>> {
+        let Some(failure) = upload.failure() else {
+            if let Some(trouble) = &mut self.trouble {
+                trouble.upload = None;
+            }
+            return Ok(self);
+        };
+        let status = failure.status();
+        self.trouble().upload = Some(failure.clone());
+        Err(Box::pin(self.answer_upload(upload, status)))
+    }
+    async fn answer_upload(mut self, upload: Arc<UploadState>, status: crate::FinalStatus) -> Self {
+        let trouble = self.trouble();
+        let deliberate = match &trouble.replaced {
+            // By an inner layer. Those since may have added to it.
+            Some(by) => std::ptr::eq(by.as_ptr(), Arc::as_ptr(&upload)),
+            None => trouble.error.is_none(),
+        };
+        // Without a connection there is nobody to run any filters for.
+        let mut kept = deliberate
+            && !upload.lost()
+            && self.buffered()
+            && self.response.status().as_u16() >= 400;
+        // Such an answer must not fail any more once its head is out.
+        if kept && let Err(error) = self.settle().await {
+            self.trouble().spoiled.get_or_insert(error);
+            kept = false;
+        }
+        if !kept {
+            self.response = Response::new(status);
+            self.body = ReplyBody::Buffered;
+            self.offload = None;
+            self.trouble().replaced = Some(Arc::downgrade(&upload));
+        }
+        // It rules out reuse, streaming and handoff.
+        let response = std::mem::replace(&mut self.response, crate::invalid_response());
+        self.response = response.close();
+        self
     }
     pub(super) fn body(head: Response, len: Option<u64>, source: Source) -> Self {
         if head.status() == 101 {
@@ -524,7 +650,7 @@ impl Reply {
     /// [`App`](super::App) returns it, whatever becomes of the reply or of
     /// the connection. If that
     /// fails, the reply is the ordinary one for the upload, with the reason in
-    /// [`error`](Self::error).
+    /// [`error`](Self::error), unless the handler has left one there.
     #[must_use]
     pub fn filter_body(mut self, filter: impl BodyFilter) -> Self {
         if matches!(self.response.status().as_u16(), 204 | 205 | 304) {
@@ -625,7 +751,7 @@ impl Reply {
         let own = || sync::Offload {
             workers: Arc::clone(&WORKERS),
             threads: Threads::shared(),
-            whose: sync::Whose::default(),
+            whose: super::Whose::default(),
             ambient: sync::Ambient::here(),
         };
         let mut body = match self.body {

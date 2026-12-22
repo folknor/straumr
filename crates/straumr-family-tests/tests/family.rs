@@ -8,7 +8,7 @@ use std::{
 use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_server::{
-    BodyLimit, Response,
+    BodyLimit, EventSink, Response,
     tls::{Acceptor, Identity},
     web::{self, App, Reply},
 };
@@ -35,7 +35,7 @@ fn app() -> App {
         straumr_http_core::Method::GET,
         "/",
         BodyLimit(0),
-        |_| async { Response::text(straumr_http_core::FinalStatus::OK, "family").into() },
+        |_| async { Response::text(straumr_http_core::FinalStatus::OK, "family") },
     );
     app.route(
         straumr_http_core::Method::POST,
@@ -137,9 +137,14 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
     let task = thread::spawn(move || {
         let socket = accept_until(&listener, Instant::now() + LIMIT).unwrap();
         let stream = acceptor.accept(socket, LIMIT).unwrap();
-        if let Some(mut up) =
-            web::serve_connection(stream, &app(), server_config(), web::ContextInfo::default())
-                .unwrap()
+        if let Some(mut up) = web::serve_connection(
+            stream,
+            &app(),
+            server_config(),
+            web::ContextInfo::default(),
+            EventSink::default(),
+        )
+        .unwrap()
         {
             up.stream.set_read_timeout(LIMIT);
             up.stream.set_write_timeout(LIMIT);
@@ -327,6 +332,7 @@ mod asynchronous {
                     &app(),
                     server_config(),
                     web::ContextInfo::default(),
+                    EventSink::default(),
                 )
                 .await
                 .unwrap()

@@ -8,8 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    BodyLimit, Response,
-    blocking::{ListenerEvent, Phase, ShutdownHandle},
+    BodyError, BodyLimit, EventSink, ListenerEvent, Phase, Response,
+    blocking::ShutdownHandle,
     web::{
         App, Peer, Reply, Request, Upgraded,
         blocking::{Event, Next, Notify, Server, Stream},
@@ -114,7 +114,7 @@ fn plain_handlers_layers_and_errors() {
         "/none",
         BodyLimit(0),
         0,
-        |_| unreachable!(),
+        |_| -> Response { unreachable!() },
     );
     app.route(
         straumr_server::Method::GET,
@@ -122,7 +122,7 @@ fn plain_handlers_layers_and_errors() {
         BodyLimit(0),
         |_| async {
             futures_lite::future::yield_now().await;
-            Response::text(straumr_server::FinalStatus::OK, "async").into()
+            Response::text(straumr_server::FinalStatus::OK, "async")
         },
     );
     let server = Running::start(Server::new(app));
@@ -330,9 +330,10 @@ fn slow_clients() {
         straumr_server::Method::POST,
         "/",
         BodyLimit(100),
-        move |req| -> io::Result<Response> {
+        move |req| {
             let result = req.body.blocking().collect(BodyLimit(100));
-            tx.send(result.as_ref().err().map(io::Error::kind)).unwrap();
+            tx.send(result.as_ref().err().map(BodyError::io_kind))
+                .unwrap();
             result.map(|data| Response::new(straumr_server::FinalStatus::OK).body(data))
         },
     );
@@ -915,7 +916,7 @@ fn a_parked_session_holds_no_thread_for_a_peer_that_takes_nothing() {
 /// it is not called again.
 #[test]
 fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
-    use straumr_server::blocking::FailureCause;
+    use straumr_server::FailureCause;
     let spend = |stream: &mut Stream, how: &str| {
         stream.set_write_timeout(Duration::ZERO);
         let error = match how {
@@ -984,7 +985,7 @@ fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
 /// by what became of that.
 #[test]
 fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
-    use straumr_server::blocking::FailureCause;
+    use straumr_server::FailureCause;
     for passed_on in [true, false] {
         let (failed, events) = mpsc::sync_channel(4);
         let (server, connect) = demo(
@@ -1015,7 +1016,12 @@ fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
                 ..
             } => {
                 assert_eq!(phase, Phase::Upgrade);
-                assert_eq!(cause == FailureCause::Timeout, passed_on, "{error:?}");
+                let expected = if passed_on {
+                    FailureCause::Timeout
+                } else {
+                    FailureCause::Application
+                };
+                assert_eq!(cause, expected, "{error:?}");
                 assert_eq!(error.to_string() == "out of news", !passed_on);
             }
             other => panic!("{other:?}"),
@@ -1195,7 +1201,7 @@ fn a_session_that_is_done_with_has_sent_everything() {
 
 #[test]
 fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
-    use straumr_server::blocking::{Cancelled, FailureCause};
+    use straumr_server::{Cancelled, FailureCause};
     for total in [None, Some(SHORT)] {
         let (tx, events) = mpsc::sync_channel(4);
         let (server, connect) = demo(
@@ -1294,7 +1300,7 @@ fn limited_routes_share_the_app_offload_budget() {
     let mut app = App::default();
     app.max_workers(0);
     app.sync_route(straumr_server::Method::GET, "/", BodyLimit(0), 1, |_| {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+        Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
     let request = get("/");
     let reply = futures_lite::future::block_on(app.exchange(&request, Default::default())).unwrap();
@@ -1450,8 +1456,14 @@ fn compressed_writer_silence_ends_a_connection_that_needs_a_worker() {
         ..Default::default()
     };
     let socket = straumr_server::blocking::Socket::new(listener.accept().unwrap().0).unwrap();
-    let served = straumr_server::web::serve_connection(socket, &app, config, Default::default());
-    assert_eq!(served.err().unwrap().kind(), ErrorKind::TimedOut);
+    let served = straumr_server::web::serve_connection(
+        socket,
+        &app,
+        config,
+        Default::default(),
+        EventSink::default(),
+    );
+    assert_eq!(served.err().unwrap().error.kind(), ErrorKind::TimedOut);
     let mut wire = Vec::new();
     peer.read_to_end(&mut wire).unwrap();
     assert!(wire.starts_with(b"HTTP/1.1 200") && !wire.ends_with(b"0\r\n\r\n"));
@@ -1498,11 +1510,11 @@ fn fixed_writer_cannot_flush_the_last_block_on_an_empty_write() {
 
 #[test]
 fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
-    use straumr_server::blocking::{Cancelled, FailureCause};
+    use straumr_server::{Cancelled, FailureCause};
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::POST, "/", BodyLimit(1), |req| {
         let error = req.body.blocking().collect(BodyLimit(1)).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(error.io_kind(), ErrorKind::TimedOut);
         Response::new(straumr_server::FinalStatus::BAD_REQUEST)
     });
     let (tx, events) = mpsc::sync_channel(4);
@@ -1526,7 +1538,7 @@ fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
 
 #[test]
 fn connection_timeout_ends_the_waits_of_a_silent_peer() {
-    use straumr_server::blocking::{Cancelled, FailureCause};
+    use straumr_server::{Cancelled, FailureCause};
     let (tx, events) = mpsc::sync_channel(8);
     let mut server = Server::new(parked(std::sync::Arc::default())).with_events(tx);
     server.config.transport.connection_timeout = Some(SHORT * 2);
@@ -1556,7 +1568,7 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
 /// connection must not look like one.
 #[test]
 fn a_session_that_took_over_hears_that_its_time_is_up() {
-    use straumr_server::blocking::{Cancelled, FailureCause};
+    use straumr_server::{Cancelled, FailureCause};
     let (heard, end) = mpsc::channel();
     let mut app = App::default();
     app.blocking_route(
@@ -1618,7 +1630,7 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
 /// Its own server has shut the socket, which reads as the end of the peer.
 #[test]
 fn a_session_that_took_over_hears_that_it_is_cut_off() {
-    use straumr_server::blocking::Cancelled;
+    use straumr_server::Cancelled;
     let (heard, end) = mpsc::channel();
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
@@ -1729,6 +1741,7 @@ fn the_blocking_server_needs_no_worker_whatever_thread_it_is_on() {
 #[test]
 fn a_silent_source_ends_with_its_budget_or_the_connection() {
     use straumr_server::{
+        Cancelled, FailureCause,
         blocking::Socket,
         web::{Config, ContextInfo, serve_connection},
     };
@@ -1747,10 +1760,22 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         cfg.transport.connection_timeout = total;
         let start = Instant::now();
         let stream = Socket::new(listener.accept().unwrap().0).unwrap();
-        let error = serve_connection(stream, &app, cfg, ContextInfo::default())
-            .err()
-            .expect("the source never ends");
-        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        let error = serve_connection(
+            stream,
+            &app,
+            cfg,
+            ContextInfo::default(),
+            EventSink::default(),
+        )
+        .err()
+        .expect("the source never ends");
+        // The application's in the one case, and nobody's in the other.
+        let cause = match total {
+            None => FailureCause::Application,
+            Some(_) => FailureCause::Cancelled(Cancelled::ConnectionDeadline),
+        };
+        assert_eq!(error.cause, cause);
+        assert_eq!(error.error.kind(), ErrorKind::TimedOut);
         assert!(start.elapsed() >= SHORT && start.elapsed() < TIME);
     }
 }

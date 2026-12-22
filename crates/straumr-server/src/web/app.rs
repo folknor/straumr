@@ -1,9 +1,9 @@
 use super::{Params, Reply, Request, Threads, cors, sync};
-use crate::{BodyLimit, Response, router::Router};
+use crate::{BodyLimit, Response, events::Whose, router::Router};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-type Handler = Arc<dyn Fn(Request, sync::Leave, sync::Whose) -> Task<Reply> + Send + Sync>;
+type Handler = Arc<dyn Fn(Request, sync::Leave, Whose) -> Task<Reply> + Send + Sync>;
 type Layer = Arc<dyn Fn(Request, Next) -> Task<Reply> + Send + Sync>;
 /// The remainder of the middleware chain. The first registered layer runs first.
 pub struct Next {
@@ -18,6 +18,10 @@ pub struct Next {
     pub(super) offload: sync::Offload,
 }
 impl Next {
+    /// If the upload has failed by the time the reply is there, that has the
+    /// status the client is going to get, unless a layer further out makes
+    /// another or the reply turns out to be one that cannot be sent. See
+    /// [`Reply::upload_failure`].
     pub fn run(mut self, mut req: Request) -> impl Future<Output = Reply> + Send {
         // The request moves into the boxed task now, so the returned future
         // holds a pointer rather than a second copy of the request.
@@ -34,7 +38,7 @@ impl Next {
                 (layer(req, self), offload)
             }
             None => (
-                (self.handler)(req, self.leave, self.offload.whose),
+                (self.handler)(req, self.leave, self.offload.whose.clone()),
                 self.offload,
             ),
         };
@@ -42,11 +46,10 @@ impl Next {
             let mut reply = task.await;
             // Before any layer sees it, since one may start the body itself.
             reply.attach(offload);
-            // Logging middleware runs before App::call makes its final override.
-            if let Some(error) = upload.failure() {
-                reply.failure = Some(super::RequestFailure::Upload(error.cause()));
+            match reply.settled(upload) {
+                Ok(reply) => reply,
+                Err(task) => task.await,
             }
-            reply
         }
     }
 }
@@ -67,29 +70,40 @@ impl App {
     pub fn permissive_cors(&mut self) {
         self.cors = true;
     }
-    pub fn layer<F: Future<Output = Reply> + Send + 'static>(
-        &mut self,
-        layer: impl Fn(Request, Next) -> F + Send + Sync + 'static,
-    ) {
-        self.layers
-            .push(Arc::new(move |req, next| Box::pin(layer(req, next))));
+    pub fn layer<F>(&mut self, layer: impl Fn(Request, Next) -> F + Send + Sync + 'static)
+    where
+        F: Future<Output: Into<Reply>> + Send + 'static,
+    {
+        self.layers.push(Arc::new(move |req, next| {
+            let layer = layer(req, next);
+            Box::pin(async move { layer.await.into() })
+        }));
     }
     /// Register a method and raw path with optional :param and final *rest.
     /// Each request has its own decoded byte budget. Capture shared state
     /// in the closure. A duplicate route shape is a configuration error.
-    pub fn route<F: Future<Output = Reply> + Send + 'static>(
+    ///
+    /// The handler returns a [`Response`], a [`Reply`], or a [`Result`] of one
+    /// with an [`io::Error`](std::io::Error) or a
+    /// [`BodyError`](crate::BodyError), so `?` works.
+    pub fn route<F>(
         &mut self,
         method: crate::Method,
         path: &str,
         limit: BodyLimit,
         handler: impl Fn(Request) -> F + Send + Sync + 'static,
-    ) {
+    ) where
+        F: Future<Output: Into<Reply>> + Send + 'static,
+    {
         self.routes.insert_app(
             method,
             path,
             RouteEntry {
                 limit,
-                handler: Arc::new(move |req, _, _| Box::pin(handler(req))),
+                handler: Arc::new(move |req, _, _| {
+                    let handler = handler(req);
+                    Box::pin(async move { handler.await.into() })
+                }),
             },
         );
     }
@@ -114,13 +128,17 @@ impl App {
     pub(super) async fn serve(&self, mut req: Request, leave: sync::Leave) -> Reply {
         let head = req.head.view();
         let refusal = crate::exchange::expectation_refusal(&head, req.route_unknown_expectations);
+        let upload = Arc::clone(&req.body.state);
         if refusal.is_none()
             && self.cors
             && let Some(reply) = cors::preflight(&head)
         {
-            return reply.into();
+            upload.close();
+            return match Reply::from(reply).settled(upload) {
+                Ok(reply) => reply,
+                Err(task) => task.await,
+            };
         }
-        let upload = Arc::clone(&req.body.state);
         let handler: Handler =
             match refusal.map_or_else(|| self.dispatch(&mut req), |r| Err(Box::new(r))) {
                 Ok(handler) => handler,
@@ -141,34 +159,18 @@ impl App {
             offload: sync::Offload {
                 workers: Arc::clone(&self.workers),
                 threads: req.threads.clone().unwrap_or_else(Threads::shared),
-                whose: (&req.info).into(),
+                whose: req.whose(),
                 ambient: sync::Ambient::here(),
             },
         };
-        let mut reply = next.run(req).await;
+        let reply = next.run(req).await;
         // Everything below, and the driver after it, sees the upload as it is
         // now, whoever still holds the body.
         upload.close();
-        if let Some(failure) = upload.failure() {
-            // Preserve only deliberate buffered error replies. An upload
-            // failure always rules out reuse, streaming and handoff.
-            let deliberate = reply.buffered()
-                && reply.response.status().as_u16() >= 400
-                && reply.error.is_none();
-            // Such an answer cannot fail any more, so its filters are done
-            // with here.
-            let settled = if deliberate {
-                reply.settle().await
-            } else {
-                reply.error.take().map_or(Ok(()), Err)
-            };
-            if !deliberate || settled.is_err() {
-                reply = Response::new(failure.status()).into();
-                reply.error = settled.err();
-            }
-            reply.failure = Some(super::RequestFailure::Upload(failure.cause()));
-            reply.response = reply.response.close();
-        }
+        let reply = match reply.settled(upload) {
+            Ok(reply) => reply,
+            Err(task) => task.await,
+        };
         self.decorate(reply)
     }
     pub(super) fn decorate(&self, mut reply: Reply) -> Reply {

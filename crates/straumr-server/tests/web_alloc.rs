@@ -217,8 +217,13 @@ mod drive {
             .unwrap();
         let check = async |readable_at_expiry: bool| {
             let (mut peer, server) = duplex(4096);
-            let mut serving =
-                std::pin::pin!(serve_connection(server, &app, cfg, Default::default()));
+            let mut serving = std::pin::pin!(serve_connection(
+                server,
+                &app,
+                cfg,
+                Default::default(),
+                Default::default()
+            ));
             let get = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
             // Time before the first request cannot age the reply's buffers.
             peer.write_all(b"\r\n").await.unwrap();
@@ -391,7 +396,7 @@ mod drive {
                 }
                 let chunks = format!("{:03} {whole:03}", total / PACKET);
                 assert_eq!(total % PACKET, 0);
-                Response::text(straumr_server::FinalStatus::OK, &chunks).into()
+                Response::text(straumr_server::FinalStatus::OK, &chunks)
             },
         );
         let run = |packets: u8| {
@@ -411,8 +416,13 @@ mod drive {
             };
             let (done, m) = measure(|| {
                 let info = straumr_server::web::ContextInfo::default();
-                let served =
-                    straumr_server::web::serve_connection(stream, &app, Config::default(), info);
+                let served = straumr_server::web::serve_connection(
+                    stream,
+                    &app,
+                    Config::default(),
+                    info,
+                    Default::default(),
+                );
                 served.map(|upgraded| upgraded.is_none())
             });
             assert!(done.unwrap());

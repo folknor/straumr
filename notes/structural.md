@@ -37,15 +37,16 @@ better than either. From reading XNU and this crate, not run.
 
 ## Server
 
-## STR-620 - A small buffered reply goes out in two writes
+## STR-660 - An inner app gives an upload a new limit
 
-`answer` in `straumr-server/src/web/drive.rs` writes the head and then the body, and
-`Conn::output` in `blocking/transport.rs` does the same for the small blocking server.
-That is two system calls for a reply of a few bytes, and two TLS records over HTTPS. It
-was the same before `e25f99c`. Move: the first block of a buffered body goes into the head's
-buffer if both fit in one block. The write budget is then one for both, which the text
-of `TransportConfig::write_timeout` has to say. `brokkr bench http-reply --depth 1,32
---requests 500000` measures it. The gain was not measured.
+`App::dispatch` in straumr-server's `web/app.rs` sets `req.body.budget` to the limit of its
+own route. An app that is called with a request of another one, whose route or layer has
+read part of a chunked upload already, so lets through what that one's limit had left
+over and more. `Body::collect` only tightens a budget. Move: take the smaller of what is
+left and the route's limit, which is right for a fresh body too, since that has none.
+`BodyBudget::admit` has to be asked with the route's own limit before that, because the
+declared length does not shrink with what was read. To settle: whether a limit should
+follow an upload into a request that a layer makes from it. From reading.
 
 ## TLS
 

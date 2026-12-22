@@ -2,7 +2,7 @@
 #![cfg(all(feature = "tokio", feature = "json", feature = "form"))]
 
 use straumr_server::{
-    BodyLimit, Response,
+    BodyLimit, EventSink, Response,
     web::{runtime::Server, *},
 };
 use tokio::{
@@ -74,12 +74,10 @@ async fn portal_over_unix() {
                 .await
                 .unwrap();
             assert_eq!(fields["name"], "Portal User");
-            Response::new(straumr_server::FinalStatus::NO_CONTENT)
-                .header(
-                    "set-cookie",
-                    headers::session("sid", "example", true, None).unwrap(),
-                )
-                .into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT).header(
+                "set-cookie",
+                headers::session("sid", "example", true, None).unwrap(),
+            )
         },
     );
     app.route(
@@ -162,7 +160,7 @@ async fn gateway_upload_sizes() {
                 }
             }
             assert_eq!((n, count), (FILE, 1));
-            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
     app.route(
@@ -176,9 +174,7 @@ async fn gateway_upload_sizes() {
                 .await
                 .unwrap();
             assert_eq!(value["ok"], true);
-            Response::new(straumr_server::FinalStatus::NO_CONTENT)
-                .close()
-                .into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT).close()
         },
     );
     let (mut peer, s) = tokio::io::duplex(64 << 10);
@@ -207,7 +203,13 @@ async fn gateway_upload_sizes() {
         assert_eq!(replies.matches("HTTP/1.1 204").count(), 2, "{replies}");
     };
     let (result, ()) = tokio::join!(
-        runtime::serve_connection(s, &app, Config::default(), ContextInfo::default()),
+        runtime::serve_connection(
+            s,
+            &app,
+            Config::default(),
+            ContextInfo::default(),
+            EventSink::default()
+        ),
         send
     );
     result.unwrap();

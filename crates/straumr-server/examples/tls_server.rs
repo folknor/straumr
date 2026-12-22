@@ -1,6 +1,6 @@
 use straumr_server::{
-    Response,
-    blocking::{BodyError, Config, Decision, Server},
+    BodyError, Response,
+    blocking::{Config, Decision, Server},
     tls::{Acceptor, Identity},
 };
 

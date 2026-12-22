@@ -5,7 +5,7 @@
 //! whether to respond or allow the driver to collect the body.
 //!
 //! ```no_run
-//! use straumr_server::{Response, blocking::{BodyError, Config, Decision, Server}};
+//! use straumr_server::{BodyError, Response, blocking::{Config, Decision, Server}};
 //!
 //! let server = Server::bind("127.0.0.1:8080", Config::default())?;
 //! server.serve(|head| {
@@ -18,10 +18,9 @@
 //!     if head.content_length().is_none() {
 //!         return Decision::Respond(Response::new(straumr_server::FinalStatus::LENGTH_REQUIRED));
 //!     }
-//!     Decision::ReadBody(|body| match body {
+//!     Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| match body {
 //!         Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
-//!         Err(BodyError::Timeout) => Response::new(straumr_server::FinalStatus::REQUEST_TIMEOUT),
-//!         Err(_) => Response::new(straumr_server::FinalStatus::BAD_REQUEST),
+//!         Err(error) => Response::new(error.status()),
 //!     })
 //! })?;
 //! # Ok::<(), std::io::Error>(())
@@ -53,8 +52,14 @@ use straumr_http_core::{BodyToken, OutgoingBody};
 pub use straumr_time::{Deadline, NonZeroDuration};
 
 pub mod blocking;
+mod events;
 mod exchange;
+mod failure;
+pub use events::{EventSink, ListenerEvent};
 pub use exchange::{HandoffRefused, HeadErrors};
+pub use failure::{
+    BodyError, Cancelled, ConnectionError, ContentError, FailureCause, Format, Phase, UploadLimit,
+};
 pub mod router;
 
 /// Compiles the examples of the README.
@@ -70,6 +75,24 @@ const _: () = {
     assert::<blocking::Config>();
     assert::<blocking::ShutdownHandle>();
     assert::<blocking::StopToken>();
+
+    // An error goes to whoever reports it, on whatever thread.
+    const fn error<T: std::error::Error + Send + Sync + 'static>() {}
+    error::<BodyError>();
+    error::<Cancelled>();
+    error::<ConnectionError>();
+    error::<ContentError>();
+    error::<HandoffRefused>();
+    error::<blocking::BufferedFinalRequired>();
+    assert::<ListenerEvent>();
+    assert::<EventSink>();
+    #[cfg(feature = "web")]
+    {
+        error::<web::NoWorker>();
+        error::<web::forwarded::WalkError>();
+    }
+    #[cfg(feature = "tls")]
+    error::<tls::IdentityError>();
 };
 
 #[cfg(feature = "stub")]
@@ -112,7 +135,8 @@ pub struct TransportConfig {
     /// The blocking server and the stub allow this for a whole final
     /// response, an interim one included in the time to collect the body. The
     /// web servers, whose bodies have no bounded size, allow it for the head
-    /// and again for each block.
+    /// and again for each block of 16 KiB. The odd bytes of a buffered body go
+    /// out with the head if both fit in one block, and share its time.
     pub write_timeout: Duration,
     pub linger_timeout: Duration,
     pub linger_bytes: usize,

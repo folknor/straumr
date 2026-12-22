@@ -1,6 +1,6 @@
 //! The server's side of a timeout. What one means is `straumr_time`'s to say.
 //! This says whose it was, and what may be tried again.
-use crate::blocking::Cancelled;
+use crate::Cancelled;
 use std::{
     fmt, io, thread,
     time::{Duration, Instant},

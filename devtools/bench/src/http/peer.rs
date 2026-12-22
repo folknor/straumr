@@ -22,7 +22,8 @@ use std::time::Duration;
 use straumr_http_core::h2::conn::{self, Event, ResponsePlan, ServerConn};
 use straumr_http_core::h2::frame::StreamId;
 use straumr_http_core::h2::hpack::HeaderField;
-use straumr_server::blocking::{BodyError, Config, Decision, Server};
+use straumr_server::BodyError;
+use straumr_server::blocking::{Config, Decision, Server};
 use straumr_server::{ExchangeConfig, FinalStatus, HeadTimeouts, RequestHead, Response};
 
 /// Longer than any observation window, so no server budget ends a pooled

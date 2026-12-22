@@ -1,12 +1,11 @@
 //! Per-request decisions shared by the server drivers.
 use crate::{
-    BodyFraming, BodyLimit, BodyPlan, HttpDate, Method, PeerError, PreparedResponse, Progress,
-    Response, ServerConn,
+    BodyError, ExchangeConfig, RequestHead, ServerEvent, UploadLimit, failure::Failed,
+    time::Deadline,
 };
 use crate::{
-    ExchangeConfig, RequestHead, ServerEvent,
-    blocking::{BodyError, FailureCause},
-    time::Deadline,
+    BodyFraming, BodyLimit, BodyPlan, HttpDate, Method, PeerError, PreparedResponse, Progress,
+    Response, ServerConn,
 };
 #[cfg(feature = "web")]
 use std::task::{Context, Poll, Waker};
@@ -20,12 +19,6 @@ use std::{
 /// eligible for a 408 response.
 pub(crate) fn phase_timeout(error: &io::Error) -> bool {
     crate::time::is_expired(error)
-}
-
-/// The connection itself is over, so there is nobody left to answer.
-#[cfg(feature = "web")]
-pub(crate) fn cancelled(error: &io::Error) -> bool {
-    crate::time::cancelled(error).is_some()
 }
 
 /// A handler answered with a 101, or a 2xx to CONNECT, that this driver
@@ -147,24 +140,25 @@ impl HeadErrors {
     }
 }
 
-/// Validate a response before anything is done for it or written.
+/// Validate a response before anything is done for it or written. One that
+/// cannot be sent is the application's mistake.
 pub(crate) fn prepare<'a>(
     conn: &'a mut ServerConn,
     response: &'a Response,
-) -> io::Result<PreparedResponse<'a>> {
+) -> Result<PreparedResponse<'a>, Failed> {
     conn.prepare_response(response)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        .map_err(|e| Failed::application(io::Error::new(io::ErrorKind::InvalidInput, e)))
 }
 
 /// Driver preflight and engine validation share one recovery point. Report the
 /// original error once, then propagate any failure of the fallback itself.
 pub(crate) fn head_out(
     conn: &mut ServerConn,
-    candidate: io::Result<Response>,
+    candidate: Result<Response, Failed>,
     date: &HttpDate,
     out: &mut Vec<u8>,
-    report: impl FnOnce(io::Error),
-) -> io::Result<(BodyPlan, Response)> {
+    report: impl FnOnce(Failed),
+) -> Result<(BodyPlan, Response), Failed> {
     out.clear();
     let mut write = |response: Response| {
         let plan = prepare(conn, &response)?.commit(Some(date), out);
@@ -172,7 +166,7 @@ pub(crate) fn head_out(
     };
     candidate.and_then(&mut write).or_else(|error| {
         report(error);
-        write(crate::invalid_response())
+        write(crate::invalid_response()).map_err(|failed| Failed::internal(failed.error))
     })
 }
 
@@ -314,56 +308,14 @@ pub(crate) fn expectation_refusal(head: &RequestHead<'_>, route_unknown: bool) -
 }
 
 impl HeadFailure {
-    pub fn error(&self) -> io::Error {
+    pub fn failed(&self) -> Failed {
+        use crate::FailureCause;
         match self {
-            Self::Parse(e) => io::Error::new(io::ErrorKind::InvalidData, *e),
-            Self::Timeout => io::ErrorKind::TimedOut.into(),
-        }
-    }
-}
-
-impl BodyError {
-    pub fn status(&self) -> crate::FinalStatus {
-        match self {
-            Self::Timeout => crate::FinalStatus::REQUEST_TIMEOUT,
-            Self::TooLarge => crate::FinalStatus::CONTENT_TOO_LARGE,
-            Self::Malformed(e) => e.status(),
-            Self::Io(_) => crate::FinalStatus::BAD_REQUEST,
-            Self::Invariant => crate::FinalStatus::INTERNAL_SERVER_ERROR,
-        }
-    }
-
-    pub fn io_kind(&self) -> io::ErrorKind {
-        match self {
-            Self::Timeout => io::ErrorKind::TimedOut,
-            Self::TooLarge | Self::Malformed(_) => io::ErrorKind::InvalidData,
-            Self::Io(e) => e.kind(),
-            Self::Invariant => io::ErrorKind::Other,
-        }
-    }
-
-    pub(crate) fn cause(&self) -> FailureCause {
-        match self {
-            Self::Timeout => FailureCause::Timeout,
-            Self::TooLarge => FailureCause::Limit,
-            Self::Malformed(e) => FailureCause::Malformed(*e),
-            Self::Io(_) => FailureCause::Transport,
-            Self::Invariant => FailureCause::Internal,
-        }
-    }
-
-    pub(crate) fn error(&self) -> io::Error {
-        match self {
-            Self::Malformed(e) => io::Error::new(self.io_kind(), *e),
-            _ => io::Error::new(self.io_kind(), self.to_string()),
-        }
-    }
-
-    pub(crate) fn read(e: io::Error) -> Self {
-        if phase_timeout(&e) {
-            Self::Timeout
-        } else {
-            Self::Io(e)
+            Self::Parse(e) => Failed::new(
+                FailureCause::Malformed(*e),
+                io::Error::new(io::ErrorKind::InvalidData, *e),
+            ),
+            Self::Timeout => Failed::new(FailureCause::Timeout, io::ErrorKind::TimedOut.into()),
         }
     }
 }
@@ -402,6 +354,9 @@ struct UploadFlow {
     /// The exchange has moved on to its reply, or the application has dropped
     /// the body. In-process bodies stay open.
     closed: bool,
+    /// The connection is lost, so no answer goes out, whatever is made of the
+    /// failure.
+    lost: bool,
     /// One per side to avoid allocating a channel per upload just for
     /// closure. Clone, drop and wake outside the lock since all three can
     /// run the executor's code.
@@ -435,23 +390,42 @@ impl UploadState {
     pub fn failure(&self) -> Option<&BodyError> {
         self.failure.get()
     }
-    /// Record the first failure, unless the exchange no longer waits for one.
-    pub fn fail(&self, failure: BodyError) -> io::Error {
+    /// Record the first failure, unless the exchange no longer waits for one,
+    /// and return what a reader is told from here on.
+    pub fn fail(&self, failure: BodyError) -> BodyError {
         let flow = self.flow();
         if flow.closed {
-            return io::ErrorKind::UnexpectedEof.into();
+            return self.gone();
         }
-        self.failure.get_or_init(|| failure).error()
+        self.failure.get_or_init(|| failure).clone()
+    }
+    /// The same for a failure that nobody is left to be told of over there.
+    pub fn lose(&self, failure: BodyError) {
+        self.flow().lost = true;
+        let _told = self.fail(failure);
+    }
+    /// The connection failed with `error` while the body was wanted: the
+    /// driver returns this, and who still reads the body is told as well.
+    pub fn lose_wire(&self, phase: crate::Phase, error: io::Error) -> Failed {
+        let cause = crate::FailureCause::wire(&error);
+        let kept = crate::failure::Kept::new(error);
+        self.lose(BodyError::Io(kept.share()));
+        Failed::new(cause, kept.into_error()).during(phase)
+    }
+    pub fn lost(&self) -> bool {
+        self.flow().lost
+    }
+    /// What there is to say of a body that gives nothing any more. How it
+    /// failed stays true after the exchange has moved on.
+    pub fn gone(&self) -> BodyError {
+        self.failure().cloned().unwrap_or(BodyError::Unavailable)
     }
     /// Before a read: false if there is nothing to ask the source for, since
     /// the body has ended or the caller has no room (`wanted`).
-    pub fn open(&self, wanted: bool) -> io::Result<bool> {
+    pub fn open(&self, wanted: bool) -> Result<bool, BodyError> {
         let flow = self.flow();
-        if flow.closed {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        if let Some(failure) = self.failure() {
-            return Err(failure.error());
+        if flow.closed || self.failure().is_some() {
+            return Err(self.gone());
         }
         if flow.read || !wanted {
             return Ok(false);
@@ -460,16 +434,16 @@ impl UploadState {
         if let Some((total, now)) = self.total
             && total.passed(now())
         {
-            return Err(self.fail(BodyError::Timeout));
+            return Err(self.fail(BodyError::Timeout(UploadLimit::Total)));
         }
         Ok(true)
     }
     /// After a read into a nonempty buffer. Bytes that lost the race against
     /// the end of the exchange are not delivered.
-    pub fn delivered(&self, n: usize) -> io::Result<()> {
+    pub fn delivered(&self, n: usize) -> Result<(), BodyError> {
         let mut flow = self.flow();
         if flow.closed {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return Err(self.gone());
         }
         if let Some(left) = &mut flow.left {
             *left = left.saturating_sub(n as u64);
@@ -543,7 +517,7 @@ pub(crate) struct UploadPump {
 }
 pub(crate) enum UploadStep<'a> {
     Continue(Deadline),
-    Read(Deadline),
+    Read(Deadline, UploadLimit),
     Data(&'a [u8]),
     End,
 }
@@ -565,7 +539,7 @@ impl UploadPump {
         now: Instant,
     ) -> Result<UploadStep<'a>, BodyError> {
         if self.total.passed(now) {
-            return Err(BodyError::Timeout);
+            return Err(BodyError::Timeout(UploadLimit::Total));
         }
         match conn.poll().map_err(BodyError::Malformed)? {
             ServerEvent::Body(bytes) => {
@@ -587,12 +561,17 @@ impl UploadPump {
     /// leave it to somebody else.
     pub fn need(&self, now: Instant) -> Result<UploadStep<'static>, BodyError> {
         if self.total.passed(now) {
-            return Err(BodyError::Timeout);
+            return Err(BodyError::Timeout(UploadLimit::Total));
         }
         Ok(if self.expect {
             UploadStep::Continue(Deadline::after(now, self.write).min(self.total))
         } else {
-            UploadStep::Read(Deadline::after(now, self.window).min(self.total))
+            let progress = Deadline::after(now, self.window);
+            if progress < self.total {
+                UploadStep::Read(progress, UploadLimit::Progress)
+            } else {
+                UploadStep::Read(self.total, UploadLimit::Total)
+            }
         })
     }
     /// The interim response, to be sent now. It is asked for no more.

@@ -5,7 +5,7 @@
 //! sees a later [`Acceptor::set_identity`].
 //!
 //! ```no_run
-//! use straumr_server::{Response, blocking::{BodyError, Config, Decision, Server}};
+//! use straumr_server::{BodyError, Response, blocking::{Config, Decision, Server}};
 //! use straumr_server::tls::{Acceptor, Identity};
 //!
 //! let identity = Identity::self_signed(&["localhost", "::1"])?;
@@ -59,31 +59,51 @@ fn invalid(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
 }
 
+/// Why an [`Identity`] cannot be used. It is the direct payload of the
+/// [`io::Error`] that says so, see [`of`](Self::of), and its source is the
+/// reason.
 #[derive(Debug)]
-struct IdentityInput {
+pub struct IdentityError {
     field: IdentityField,
     source: Box<dyn Error + Send + Sync>,
 }
 
-#[derive(Debug)]
-enum IdentityField {
+/// The part of an [`Identity`] that is at fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IdentityField {
+    /// The certificate at this place in the chain. The leaf is at zero, also
+    /// where there is none.
     Certificate(usize),
     PrivateKey,
+    /// Each can be read, but the key is not that of the leaf.
     LeafAndKey,
 }
 
-impl std::fmt::Display for IdentityInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.field {
-            IdentityField::Certificate(index) => write!(f, "certificate at index {index}"),
-            IdentityField::PrivateKey => f.write_str("private key"),
-            IdentityField::LeafAndKey => f.write_str("leaf certificate and private key"),
-        }?;
-        write!(f, ": {}", self.source)
+impl IdentityError {
+    pub fn field(&self) -> IdentityField {
+        self.field
+    }
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
     }
 }
 
-impl Error for IdentityInput {
+impl std::fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.field {
+            IdentityField::Certificate(index) => {
+                write!(f, "the certificate at index {index} cannot be used")
+            }
+            IdentityField::PrivateKey => f.write_str("the private key cannot be used"),
+            IdentityField::LeafAndKey => {
+                f.write_str("the leaf certificate and the private key do not go together")
+            }
+        }
+    }
+}
+
+impl Error for IdentityError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.source.as_ref())
     }
@@ -93,7 +113,7 @@ fn identity_input(
     field: IdentityField,
     error: impl Into<Box<dyn Error + Send + Sync>>,
 ) -> io::Error {
-    invalid(IdentityInput {
+    invalid(IdentityError {
         field,
         source: error.into(),
     })
@@ -106,6 +126,7 @@ pub struct Identity(tls::Identity);
 impl Identity {
     /// Read every certificate in `chain` and one unencrypted private key in
     /// PKCS#8, SEC1 or PKCS#1 form. Fails if the key is not the leaf's.
+    /// The [`IdentityError`] in the error names the part at fault.
     pub fn from_pem(chain: &str, key: &str) -> io::Result<Self> {
         const END: &str = "-----END CERTIFICATE-----";
         let mut certs = Vec::new();
@@ -151,12 +172,20 @@ impl Identity {
         let key = match key {
             AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
             AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
-            _ => return Err(invalid("the private key cannot sign")),
+            _ => {
+                let error = "a key of this kind cannot sign";
+                return Err(identity_input(IdentityField::PrivateKey, error));
+            }
         };
         let identity = tls::Identity::new(chain, key);
-        identity
-            .check_key_matches_leaf()
-            .map_err(|error| identity_input(IdentityField::LeafAndKey, error))?;
+        identity.check_key_matches_leaf().map_err(|error| {
+            let field = match error {
+                tls::ConfigError::IdentityKeyMismatch => IdentityField::LeafAndKey,
+                // There is no leaf, or none that can be read.
+                _ => IdentityField::Certificate(0),
+            };
+            identity_input(field, error)
+        })?;
         Ok(Self(identity))
     }
 

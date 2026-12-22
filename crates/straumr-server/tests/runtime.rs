@@ -1,7 +1,7 @@
 #![cfg(all(feature = "web", feature = "tokio"))]
 use std::{io, time::Duration};
 use straumr_server::{
-    BodyLimit, Response,
+    BodyLimit, EventSink, Response,
     web::{
         runtime::{self, Server},
         *,
@@ -13,6 +13,9 @@ use tokio::{
     sync::oneshot,
     time::{sleep, timeout},
 };
+fn fails() -> Response {
+    panic!("test handler panic")
+}
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const SHORT: Duration = Duration::from_millis(75);
 const LONG: Duration = Duration::from_secs(5);
@@ -65,13 +68,13 @@ async fn slow_reader_silence_and_truncation() {
         };
         let result = timeout(
             Duration::from_secs(2),
-            runtime::serve_connection(s, &app, cfg, ContextInfo::default()),
+            runtime::serve_connection(s, &app, cfg, ContextInfo::default(), EventSink::default()),
         )
         .await
         .unwrap();
         let error = result.err().unwrap();
         if kind <= 1 {
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
         }
         let mut out = vec![];
         peer.read_to_end(&mut out).await.unwrap();
@@ -113,9 +116,15 @@ async fn rejects_undeliverable_handoffs_before_switching() {
     });
     let (s, mut peer) = tokio::io::duplex(1024);
     peer.write_all(SWITCH).await.unwrap();
-    let up = runtime::serve_connection(s, &app, Config::default(), ContextInfo::default())
-        .await
-        .unwrap();
+    let up = runtime::serve_connection(
+        s,
+        &app,
+        Config::default(),
+        ContextInfo::default(),
+        EventSink::default(),
+    )
+    .await
+    .unwrap();
     assert!(up.is_none());
     out.clear();
     peer.read_to_end(&mut out).await.unwrap();
@@ -135,7 +144,7 @@ async fn shutdown_during_upload_and_upgrade() {
             BodyLimit(10),
             |r| async move {
                 drop(r.body.collect(BodyLimit(10)).await);
-                Response::new(straumr_server::FinalStatus::OK).into()
+                Response::new(straumr_server::FinalStatus::OK)
             },
         );
         let mut server = Server::new(app);
@@ -285,9 +294,7 @@ async fn unix_listener() {
         |r| async move {
             assert!(matches!(r.info.peer, Peer::Unix));
             assert_eq!(r.info.listener, 7);
-            Response::new(straumr_server::FinalStatus::NO_CONTENT)
-                .close()
-                .into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT).close()
         },
     );
     let (tx, rx) = oneshot::channel();
@@ -311,17 +318,17 @@ async fn cancelled_demand_and_error_latch() {
         let mut app = App::default();
         app.permissive_cors();
         app.layer(move |r, next| async move {
-            use straumr_server::blocking::FailureCause;
+            use straumr_server::{BodyError, UploadLimit};
             let reply = next.run(r).await;
             match test {
-                0 => assert_eq!(reply.request_failure(), None),
-                1 => assert_eq!(
-                    reply.request_failure(),
-                    Some(RequestFailure::Upload(FailureCause::Timeout))
-                ),
+                0 => assert!(reply.upload_failure().is_none()),
+                1 => assert!(matches!(
+                    reply.upload_failure(),
+                    Some(BodyError::Timeout(UploadLimit::Progress))
+                )),
                 _ => assert!(matches!(
-                    reply.request_failure(),
-                    Some(RequestFailure::Upload(FailureCause::Malformed(_)))
+                    reply.upload_failure(),
+                    Some(BodyError::Malformed(_))
                 )),
             }
             reply
@@ -340,18 +347,17 @@ async fn cancelled_demand_and_error_latch() {
                     );
                     drop(r.body);
                     sleep(Duration::from_millis(100)).await;
-                    return Response::new(straumr_server::FinalStatus::FORBIDDEN).into();
+                    return Response::new(straumr_server::FinalStatus::FORBIDDEN);
                 }
                 assert!(r.body.read(&mut [0; 1]).await.is_err());
                 assert!(r.body.read(&mut [0; 1]).await.is_err());
                 if test == 1 {
-                    return Response::new(straumr_server::FinalStatus::OK).into();
+                    return Response::new(straumr_server::FinalStatus::OK);
                 }
                 Response::text(
                     straumr_server::FinalStatus::BAD_REQUEST,
                     "application rejected framing",
                 )
-                .into()
             },
         );
         peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -370,7 +376,7 @@ async fn cancelled_demand_and_error_latch() {
         };
         timeout(
             Duration::from_secs(2),
-            runtime::serve_connection(s, &app, cfg, ContextInfo::default()),
+            runtime::serve_connection(s, &app, cfg, ContextInfo::default(), EventSink::default()),
         )
         .await
         .unwrap()
@@ -392,7 +398,7 @@ async fn separate_idle_timer() {
     let (mut peer, s) = tokio::io::duplex(512);
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+        Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
     let cfg = Config {
         exchange: straumr_server::ExchangeConfig {
@@ -405,7 +411,7 @@ async fn separate_idle_timer() {
         ..Config::default()
     };
     let task = tokio::spawn(async move {
-        runtime::serve_connection(s, &app, cfg, ContextInfo::default())
+        runtime::serve_connection(s, &app, cfg, ContextInfo::default(), EventSink::default())
             .await
             .unwrap()
     });
@@ -442,10 +448,16 @@ async fn early_websocket_frame() {
         },
     );
     peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").await.unwrap();
-    let up = runtime::serve_connection(s, &app, Config::default(), ContextInfo::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let up = runtime::serve_connection(
+        s,
+        &app,
+        Config::default(),
+        ContextInfo::default(),
+        EventSink::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(up.leftover.len(), 7);
     let mut ws = straumr_ws::tokio::WebSocket::from_upgraded(
         up.stream,
@@ -469,13 +481,20 @@ async fn stalled_upload_never_fakes_eof() {
                 tokio::spawn(async move {
                     tx.send(r.body.collect(BodyLimit(100)).await).await.unwrap();
                 });
-                std::future::pending().await
+                std::future::pending::<Response>().await
             }
         },
     );
     let (mut peer, s) = tokio::io::duplex(1024);
     let task = tokio::spawn(async move {
-        runtime::serve_connection(s, &app, Config::default(), ContextInfo::default()).await
+        runtime::serve_connection(
+            s,
+            &app,
+            Config::default(),
+            ContextInfo::default(),
+            EventSink::default(),
+        )
+        .await
     });
     peer.write_all(
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n",
@@ -495,12 +514,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
     let mut app = App::default();
     app.layer(|r, next| async move {
         let reply = next.run(r).await;
-        if reply.response().status() == 503 {
-            assert_eq!(
-                reply.request_failure(),
-                Some(RequestFailure::RequestTimeout)
-            );
-        }
+        assert_eq!(reply.timed_out(), reply.response().status() == 503);
         reply.header("x-observed", "yes")
     });
     app.request_timeout(SHORT);
@@ -510,11 +524,11 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
         BodyLimit(1024),
         |r| async move {
             r.body.collect(BodyLimit(1024)).await.unwrap();
-            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| {
-        std::future::pending()
+        std::future::pending::<Response>()
     });
     app.route(
         straumr_server::Method::GET,
@@ -552,7 +566,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
         };
         timeout(
             Duration::from_secs(2),
-            runtime::serve_connection(s, &app, cfg, ContextInfo::default()),
+            runtime::serve_connection(s, &app, cfg, ContextInfo::default(), EventSink::default()),
         )
         .await
         .unwrap()
@@ -668,8 +682,14 @@ async fn erroring_download_never_commits_the_final_block() {
         peer.write_all(format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes())
             .await
             .unwrap();
-        let result =
-            runtime::serve_connection(s, &app, Config::default(), ContextInfo::default()).await;
+        let result = runtime::serve_connection(
+            s,
+            &app,
+            Config::default(),
+            ContextInfo::default(),
+            EventSink::default(),
+        )
+        .await;
         let mut out = String::new();
         peer.read_to_string(&mut out).await.unwrap();
         let (headers, body) = out.split_once("\r\n\r\n").unwrap();
@@ -703,7 +723,7 @@ async fn zero_linger_still_finishes_the_response() {
         straumr_server::Method::POST,
         "/",
         BodyLimit(10),
-        |_| async { Response::new(straumr_server::FinalStatus::FORBIDDEN).into() },
+        |_| async { Response::new(straumr_server::FinalStatus::FORBIDDEN) },
     );
     let config = Config {
         transport: straumr_server::TransportConfig {
@@ -714,7 +734,13 @@ async fn zero_linger_still_finishes_the_response() {
     };
     timeout(
         Duration::from_secs(1),
-        runtime::serve_connection(stream, &app, config, ContextInfo::default()),
+        runtime::serve_connection(
+            stream,
+            &app,
+            config,
+            ContextInfo::default(),
+            EventSink::default(),
+        ),
     )
     .await
     .expect("the driver must not wait for the unread body")
@@ -884,7 +910,9 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     let mut info = ContextInfo::default();
     (info.id, info.listener) = (7, listener);
     let serving = tokio::spawn(async move {
-        let done = runtime::serve_connection(stream, &app, Config::default(), info).await;
+        let done =
+            runtime::serve_connection(stream, &app, Config::default(), info, EventSink::default())
+                .await;
         done.map(drop)
     });
     timeout(LONG, running.recv()).await.unwrap().unwrap();
@@ -1011,9 +1039,7 @@ fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
                     let task = handle.spawn(read);
                     async {
                         let body = task.await.unwrap().unwrap();
-                        Response::new(straumr_server::FinalStatus::OK)
-                            .body(body)
-                            .into()
+                        Response::new(straumr_server::FinalStatus::OK).body(body)
                     }
                 },
             );
@@ -1081,7 +1107,7 @@ fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
                 });
                 async {
                     task.await.unwrap();
-                    Response::text(straumr_server::FinalStatus::OK, "early").into()
+                    Response::text(straumr_server::FinalStatus::OK, "early")
                 }
             },
         );
@@ -1116,9 +1142,7 @@ fn a_body_read_can_race_something_else_on_the_blocking_server() {
                     assert_eq!(first, None);
                     // The read goes on, for whoever asks next.
                     let rest = body.blocking().collect(BodyLimit(6));
-                    Response::new(straumr_server::FinalStatus::OK)
-                        .body(rest.unwrap())
-                        .into()
+                    Response::new(straumr_server::FinalStatus::OK).body(rest.unwrap())
                 }
             },
         );
@@ -1151,7 +1175,7 @@ fn an_upload_ends_with_the_app_it_was_given_to() {
                 async move {
                     tx.send(read).await.unwrap();
                     reads.recv_timeout(LONG).expect("the read blocks");
-                    Response::text(straumr_server::FinalStatus::OK, "early").into()
+                    Response::text(straumr_server::FinalStatus::OK, "early")
                 }
             },
         );
@@ -1166,7 +1190,7 @@ fn an_upload_ends_with_the_app_it_was_given_to() {
                 async move {
                     let reply = inner.call(req).await;
                     let read = readers.recv().await.unwrap().await.unwrap();
-                    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                    assert_eq!(read.unwrap_err().io_kind(), io::ErrorKind::UnexpectedEof);
                     reply
                 }
             },
@@ -1200,7 +1224,7 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
                     tokio::task::yield_now().await;
                 }
                 tx.send(read).await.unwrap();
-                Response::text(straumr_server::FinalStatus::OK, "early").into()
+                Response::text(straumr_server::FinalStatus::OK, "early")
             }
         },
     );
@@ -1215,7 +1239,7 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
             async move {
                 let reply = inner.call(req).await;
                 let read = readers.recv().await.unwrap().await.unwrap();
-                assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(read.unwrap_err().io_kind(), io::ErrorKind::UnexpectedEof);
                 reply
             }
         },
@@ -1227,7 +1251,14 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
         ..Config::default()
     };
     let serving = tokio::spawn(async move {
-        let done = runtime::serve_connection(stream, &app, config, ContextInfo::default()).await;
+        let done = runtime::serve_connection(
+            stream,
+            &app,
+            config,
+            ContextInfo::default(),
+            EventSink::default(),
+        )
+        .await;
         done.map(drop)
     });
     let mut out = [0; 17];
@@ -1260,7 +1291,7 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
                 let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut buf);
                 assert!(futures_lite::future::poll_once(read).await.is_none());
                 kept.send(req.body).await.unwrap();
-                Response::text(straumr_server::FinalStatus::OK, "early").into()
+                Response::text(straumr_server::FinalStatus::OK, "early")
             }
         },
     );
@@ -1288,7 +1319,9 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
     .unwrap();
     let serving = tokio::spawn(async move {
         let info = ContextInfo::default();
-        let done = runtime::serve_connection(stream, &app, Config::default(), info).await;
+        let done =
+            runtime::serve_connection(stream, &app, Config::default(), info, EventSink::default())
+                .await;
         done.map(drop)
     });
     let mut out = [0; 17];
@@ -1311,8 +1344,8 @@ fn a_refused_body_is_no_longer_waited_for() {
         inner.layer(|mut req, _| async move {
             std::thread::sleep(SHORT * 6);
             let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut [0; 6]).await;
-            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-            Response::text(straumr_server::FinalStatus::OK, "fallback").into()
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            Response::text(straumr_server::FinalStatus::OK, "fallback")
         });
         let inner = std::sync::Arc::new(inner);
         let mut app = App::default();
@@ -1362,7 +1395,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
             let read = waiting(tx.clone(), req.body.collect(BodyLimit(6)));
             async {
                 assert!(read.await.is_err());
-                Response::new(straumr_server::FinalStatus::OK).into()
+                Response::new(straumr_server::FinalStatus::OK)
             }
         },
     );
@@ -1389,8 +1422,8 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     assert!(
         matches!(
             &failure,
-            straumr_server::blocking::ListenerEvent::Failure {
-                phase: straumr_server::blocking::Phase::Body,
+            straumr_server::ListenerEvent::Failure {
+                phase: straumr_server::Phase::Body,
                 error,
                 ..
             } if error.kind() == io::ErrorKind::Other
@@ -1410,7 +1443,7 @@ async fn handler_panic_reports_connection_identity() {
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        panic!("test handler panic")
+        fails()
     });
     let mut server = Server::new(app);
     server.listener = LISTENER;
@@ -1449,7 +1482,7 @@ async fn partial_head_timeout_uses_configured_presentation() {
         let (s, mut peer) = tokio::io::duplex(512);
         peer.write_all(b"GET /").await.unwrap();
         assert!(
-            runtime::serve_connection(s, &app, cfg, ContextInfo::default())
+            runtime::serve_connection(s, &app, cfg, ContextInfo::default(), EventSink::default())
                 .await
                 .unwrap()
                 .is_none()
@@ -1483,7 +1516,6 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
                 straumr_server::FinalStatus::OK,
                 &format!("{}-{}", r.info.listener, r.info.id),
             )
-            .into()
         },
     );
     let mut server = Server::new(app);
@@ -1560,7 +1592,7 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
     let app = || {
         let mut app = App::default();
         app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
         });
         app
     };
@@ -1607,7 +1639,7 @@ async fn mixed_listeners_share_slots_and_shutdown() {
         |r| async move {
             assert!(matches!(r.info.peer, Peer::Unix));
             assert_eq!(r.info.listener, 1);
-            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
     let mut server = Server::new(app);
@@ -1666,11 +1698,17 @@ async fn total_deadline_preempts_the_first_read() {
     cfg.transport.connection_timeout = Some(Duration::ZERO);
     let result = timeout(
         SHORT,
-        runtime::serve_connection(s, &App::default(), cfg, ContextInfo::default()),
+        runtime::serve_connection(
+            s,
+            &App::default(),
+            cfg,
+            ContextInfo::default(),
+            EventSink::default(),
+        ),
     )
     .await
     .unwrap();
-    assert!(matches!(result,Err(e) if e.kind()==io::ErrorKind::TimedOut));
+    assert!(matches!(result,Err(e) if e.error.kind()==io::ErrorKind::TimedOut));
 }
 
 /// A synchronous layer runs on a worker, which may block. An asynchronous one
@@ -1761,7 +1799,7 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
     }
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+        Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
     let mut server = Server::new(app);
     server.admission.max_connections = 1;

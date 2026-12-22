@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    BodyLimit, Deadline, Response,
+    BodyLimit, Deadline, EventSink, Response,
     blocking::{Socket, Stream},
     web::*,
 };
@@ -33,7 +33,7 @@ fn app() -> App {
         BodyLimit(0),
         |req| async move {
             assert_eq!(req.head.view().query(), Some("code=x&state=y"));
-            Response::text(straumr_server::FinalStatus::OK, "done").into()
+            Response::text(straumr_server::FinalStatus::OK, "done")
         },
     );
     app.sync_route(
@@ -59,7 +59,14 @@ fn curl_node() {
     let server = thread::spawn(move || {
         for _ in 0..2 {
             let stream = Socket::new(listener.accept().unwrap().0).unwrap();
-            serve_connection(stream, &app(), config(), ContextInfo::default()).unwrap();
+            serve_connection(
+                stream,
+                &app(),
+                config(),
+                ContextInfo::default(),
+                EventSink::default(),
+            )
+            .unwrap();
         }
     });
     let url = format!("http://{addr}/echo");
@@ -125,6 +132,7 @@ fn websocket() {
         &server,
         config(),
         ContextInfo::default(),
+        EventSink::default(),
     )
     .unwrap()
     .unwrap();
@@ -237,7 +245,14 @@ fn tls_callback() {
             write_end: handshake,
         };
         let stream = Tls(TlsStream::new(socket, Connection::server(&cfg).unwrap()).unwrap());
-        serve_connection(stream, &app(), config(), ContextInfo::default()).unwrap();
+        serve_connection(
+            stream,
+            &app(),
+            config(),
+            ContextInfo::default(),
+            EventSink::default(),
+        )
+        .unwrap();
     });
     let cfg = TlsConfig::builder()
         .os_rng()

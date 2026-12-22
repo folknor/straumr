@@ -8,12 +8,27 @@ pub enum Forwarding {
     RealIp,
     Forwarded,
 }
-#[derive(Debug, PartialEq, Eq)]
+/// Why there is no client address to trust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WalkError {
+    /// A trusted proxy has not sent the header.
     Missing,
+    /// The header is not of its form, or names no address.
     Malformed,
+    /// There are more trusted proxies than the limit.
     TooManyHops,
 }
+impl std::fmt::Display for WalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "a trusted proxy sent no forwarding header",
+            Self::Malformed => "the forwarding header is malformed",
+            Self::TooManyHops => "the forwarding header has too many hops",
+        })
+    }
+}
+impl std::error::Error for WalkError {}
 /// Only trust proxies that append to or replace the selected field. Walk
 /// repeated field lines from right to left. Never fall back to another field.
 pub fn client_ip(

@@ -15,15 +15,15 @@ use std::{
 };
 use straumr_http_core::{OutgoingBody, ServerConn, ServerEvent};
 use straumr_server::{
-    BodyLimit, FinalStatus, Method, OwnedRequestHead, Response, UsageError,
-    web::{
-        self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, RequestFailure,
-        blocking::Server,
-    },
+    BodyError, BodyLimit, EventSink, FinalStatus, Method, OwnedRequestHead, Response, UsageError,
+    web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
 
 const TIME: Duration = Duration::from_secs(10);
 
+fn unanswered() -> Response {
+    panic!("the layer answers")
+}
 fn ok() -> Response {
     Response::new(FinalStatus::OK)
 }
@@ -532,7 +532,13 @@ fn serve(app: App, server: bool, config: Config) -> (TcpStream, impl FnOnce()) {
             let socket = straumr_server::blocking::Socket::new(stream)?;
             let info = ContextInfo::default();
             // What ends a connection is for the peer to see here.
-            drop(web::serve_connection(socket, &app, config, info));
+            drop(web::serve_connection(
+                socket,
+                &app,
+                config,
+                info,
+                EventSink::default(),
+            ));
             Ok(())
         })
     };
@@ -694,15 +700,13 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
         let mut outer = App::default();
         let inner = Arc::new(app);
         // Without a route the upload would be refused at its head.
-        outer.route(Method::POST, "/", BodyLimit(9), |_| async {
-            panic!("the layer answers")
-        });
+        outer.route(Method::POST, "/", BodyLimit(9), |_| async { unanswered() });
         outer.layer(move |req, _| {
             let (inner, tx) = (Arc::clone(&inner), tx.clone());
             async move {
                 let reply = inner.call(req).await;
                 let error = reply.error().map(ToString::to_string);
-                tx.send((reply.request_failure(), error)).unwrap();
+                tx.send((reply.upload_failure().cloned(), error)).unwrap();
                 reply
             }
         });
@@ -714,7 +718,7 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
         let out = block_on(outer.exchange(post, config)).unwrap();
         let out = String::from_utf8(out).unwrap();
         let (failure, error) = rx.recv().unwrap();
-        assert!(matches!(failure, Some(RequestFailure::Upload(_))));
+        assert!(matches!(failure, Some(BodyError::Malformed(_))));
         assert!(out.contains("connection: close\r\n"), "{out}");
         if fails {
             assert!(out.starts_with("HTTP/1.1 400 "), "{out}");

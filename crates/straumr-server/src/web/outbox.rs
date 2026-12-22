@@ -36,11 +36,13 @@ use super::{
     sync::Job,
 };
 use crate::{
+    Cancelled,
     blocking::{
-        Cancelled, ShutdownHandle,
+        ShutdownHandle,
         endpoint::{Endpoint, SAMPLE},
     },
     exchange::BLOCK,
+    failure::Shown,
     time::{Deadline, cancelled, expired},
 };
 use std::{
@@ -469,9 +471,14 @@ impl State {
 
 /// Why the output of a session was not sent. It is the payload of the error
 /// that everybody gets, and is known again behind whatever wraps that.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Failure(Arc<io::Error>);
 
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Failure").field(&Shown(&self.0)).finish()
+    }
+}
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the output of the session was not sent")

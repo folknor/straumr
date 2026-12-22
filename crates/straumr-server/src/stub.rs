@@ -27,12 +27,13 @@
 //! [Reply::disconnect] to close the socket before the final response, and add
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
 use crate::{
-    BodyPlan, OwnedRequestHead, Response, ServerConn,
+    BodyError, BodyPlan, OwnedRequestHead, Response, ServerConn,
     blocking::{
-        BodyError, Config, Context, Decision, Driver, Final, Server, ShutdownHandle,
-        endpoint::Endpoint,
+        Config, Context, Decision, Driver, Final, Server, ShutdownHandle, endpoint::Endpoint,
     },
+    events::Whose,
     exchange::Exchange,
+    failure::Failed,
     time::Deadline,
 };
 use std::{
@@ -171,16 +172,17 @@ impl Reply {
         stream: &mut &Endpoint,
         conn: &mut ServerConn,
         exchange: &Exchange,
-    ) -> io::Result<ControlFlow<()>> {
+    ) -> Result<ControlFlow<()>, Failed> {
         let deadline = driver.io.write_deadline();
-        let pause = |delay: Duration| -> io::Result<()> {
+        let pause = |delay: Duration| -> Result<(), Failed> {
             // Nothing wakes this, so it looks up for a forced stop.
             const STEP: Duration = Duration::from_millis(50);
             let until = Deadline::after(driver.io.now(), delay);
             while !until.passed(driver.io.now()) {
                 let left = until.left(driver.io.now());
-                thread::sleep(left.min(driver.io.left(deadline)?).min(STEP));
-                driver.io.left(deadline)?;
+                let budget = driver.io.left(deadline).map_err(Failed::wire)?;
+                thread::sleep(left.min(budget).min(STEP));
+                driver.io.left(deadline).map_err(Failed::wire)?;
             }
             Ok(())
         };
@@ -191,17 +193,22 @@ impl Reply {
         let candidate = if self.hand_off == exchange.hands_off(response.status()) {
             Ok(response)
         } else {
-            Err(crate::HandoffRefused.into())
+            Err(Failed::application(crate::HandoffRefused.into()))
         };
         let date = driver.io.date();
         let mut out = Vec::new();
         let (plan, response) =
-            crate::exchange::head_out(conn, candidate, &date, &mut out, |error| {
+            crate::exchange::head_out(conn, candidate, &date, &mut out, |failed| {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
-                    kind: error.kind(),
+                    kind: failed.error.kind(),
                 });
             })?;
-        driver.io.output(stream, deadline, &[&out])?;
+        let output = |stream: &mut &Endpoint, data: &[u8]| {
+            let sent = driver.io.output(stream, deadline, &[data]);
+            sent.map_err(Failed::wire)
+        };
+        let engine = |error| Failed::application(io::Error::other(error));
+        output(stream, &out)?;
         // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
             BodyPlan::Raw => vec![response.body_bytes().unwrap_or_default()],
@@ -215,11 +222,10 @@ impl Reply {
                 pause(self.chunk_delay)?;
                 if let BodyPlan::Stream(token) = plan {
                     out.clear();
-                    conn.send_body(token, data, &mut out)
-                        .map_err(io::Error::other)?;
-                    driver.io.output(stream, deadline, &[&out])?;
+                    conn.send_body(token, data, &mut out).map_err(engine)?;
+                    output(stream, &out)?;
                 } else {
-                    driver.io.output(stream, deadline, &[data])?;
+                    output(stream, data)?;
                 }
             }
             if let Some(left) = &mut remaining {
@@ -233,8 +239,8 @@ impl Reply {
             && remaining != Some(0)
         {
             out.clear();
-            conn.end_body(token, &mut out).map_err(io::Error::other)?;
-            driver.io.output(stream, deadline, &[&out])?;
+            conn.end_body(token, &mut out).map_err(engine)?;
+            output(stream, &out)?;
         }
         Ok(if remaining == Some(0) {
             ControlFlow::Break(())
@@ -257,12 +263,12 @@ impl Final<&Endpoint> for Reply {
         stream: &mut &Endpoint,
         conn: &mut ServerConn,
         exchange: &Exchange,
-    ) -> io::Result<ControlFlow<()>> {
+    ) -> Result<ControlFlow<()>, Failed> {
         let reset = self.reset;
         let result = self.reply(driver, stream, conn, exchange);
         if reset {
             // A normal half-close would turn the intended reset into a FIN.
-            stream.reset_on_close()?;
+            stream.reset_on_close().map_err(Failed::wire)?;
             return result.map(|_| ControlFlow::Break(()));
         }
         result
@@ -344,7 +350,7 @@ impl Stub {
         let worker = crate::spawn_named("straumr-stub", move || {
             listener
                 .serve(move |slot, origin| {
-                    let driver = Driver::new(config, origin.start, Some(slot));
+                    let driver = Driver::new(config, origin.start, Some(slot), Whose::default());
                     let result = driver.drive(&mut slot.socket(), &|head, _| {
                         let head = head.to_owned();
                         let mut pending = Incomplete::start(&tracker);
@@ -354,9 +360,10 @@ impl Stub {
                             Ok(pending.complete(head, body, rules, log))
                         })
                     });
-                    if let Err(error) = result {
+                    if let Err(failed) = result {
+                        let kind = failed.error.kind();
                         straumr_diagnostics::report!(
-                            straumr_diagnostics::Event::ServerStubFailed { kind: error.kind() }
+                            straumr_diagnostics::Event::ServerStubFailed { kind }
                         );
                     }
                     || {}

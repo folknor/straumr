@@ -11,8 +11,10 @@ pub(crate) struct Conn {
     drain: Duration,
     total: Deadline,
     slot: Option<std::sync::Arc<Slot>>,
-    /// Connection and listener numbers to report without a slot.
-    standalone: (u64, usize),
+    /// Whom to report for.
+    whose: Whose,
+    /// What the connection is doing. A slot says so to other threads too.
+    phase: Cell<Phase>,
     discarded: Cell<bool>,
     /// A read has failed for good, so there is nothing more to read.
     ended: Cell<bool>,
@@ -24,15 +26,16 @@ impl Conn {
         drain: Duration,
         start: Instant,
         slot: Option<&std::sync::Arc<Slot>>,
-        standalone: (u64, usize),
+        whose: Whose,
     ) -> Self {
         let total = Deadline::after(start, config.connection_timeout.unwrap_or(Duration::MAX));
         Self {
             config,
             drain,
             total,
+            whose: slot.map_or(whose, |slot| slot.whose.clone()),
             slot: slot.cloned(),
-            standalone,
+            phase: Cell::new(Phase::Setup),
             discarded: Cell::new(false),
             ended: Cell::new(false),
         }
@@ -47,32 +50,24 @@ impl Conn {
     }
 
     pub(super) fn id(&self) -> u64 {
-        self.slot().map_or(self.standalone.0, |s| s.id)
+        self.whose.id
     }
-    pub(super) fn phase(&self, phase: Phase) {
+    pub(crate) fn phase(&self, phase: Phase) {
+        self.phase.set(phase);
         if let Some(slot) = self.slot() {
             slot.phase(phase);
         }
     }
+    pub(crate) fn current(&self) -> Phase {
+        self.phase.get()
+    }
     /// Report a failure the driver answers itself. One that ends the
     /// connection is returned instead, and reported once by whoever owns it.
-    pub(crate) fn failure(&self, phase: Phase, error: io::Error) {
-        if let Some(slot) = self.slot() {
-            slot.failure(phase, error);
-        } else {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
-                id: self.standalone.0,
-                listener: self.standalone.1,
-                phase,
-                kind: error.kind(),
-            });
-        }
+    pub(crate) fn failure(&self, phase: Phase, failed: Failed) {
+        self.whose.failure(phase, failed);
     }
     pub(super) fn upload_failure(&self, error: &BodyError) {
-        match self.slot() {
-            Some(slot) => slot.upload_failure(error),
-            None => self.failure(Phase::Body, error.error()),
-        }
+        self.whose.upload_failure(error);
     }
 
     pub(crate) fn remaining(&self) -> Result<Duration, Cancelled> {
@@ -234,18 +229,12 @@ impl Conn {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => {
                     self.remaining()?;
-                    self.failure(Phase::Linger, e);
+                    self.failure(Phase::Linger, Failed::wire(e));
                     return Ok(());
                 }
             }
         }
-        if let Some(slot) = self.slot() {
-            slot.emit(ListenerEvent::LingerLimit { id: self.id() });
-        } else {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerLingerLimit {
-                id: self.id()
-            });
-        }
+        self.whose.linger_limit();
         Ok(())
     }
 }
@@ -350,24 +339,29 @@ impl Transport {
         }
     }
 
-    pub(super) fn open(conn: &Conn, slot: &Arc<Slot>, _handshake: Duration) -> io::Result<Self> {
+    pub(super) fn open(
+        conn: &Conn,
+        slot: &Arc<Slot>,
+        _handshake: Duration,
+    ) -> Result<Self, Failed> {
         #[cfg(feature = "tls")]
         if let endpoint::Security::Tls(acceptor) = slot.socket().security() {
             conn.phase(Phase::Handshake);
             let end = Deadline::after(conn.now(), _handshake);
-            conn.left(end)?;
+            conn.left(end).map_err(Failed::wire)?;
+            let tcp = slot.tcp().ok_or(io::ErrorKind::Unsupported);
             let stream = crate::tls::Stream::accept(
-                acceptor.connection()?,
-                slot.tcp().ok_or(io::ErrorKind::Unsupported)?,
+                acceptor.connection().map_err(Failed::internal)?,
+                tcp.map_err(|kind| Failed::internal(kind.into()))?,
                 Some((Arc::clone(slot), conn.drain)),
                 end.min(conn.total),
                 conn.config.clocks.monotonic,
             );
             // Name the connection's own budget if that is what ran out.
             conn.remaining()?;
-            let stream = stream?;
+            let stream = stream.map_err(Failed::wire)?;
             // The last flight can be done just too late.
-            conn.left(end)?;
+            conn.left(end).map_err(Failed::wire)?;
             let info = Arc::clone(stream.info());
             return Ok(Self::Tls(Box::new(std::cell::RefCell::new(stream)), info));
         }
@@ -438,8 +432,9 @@ impl Socket<Transport> {
         admission: crate::Admission,
         start: Instant,
         silence: Duration,
-    ) -> io::Result<Self> {
-        let io = Conn::new(cfg, admission.drain_timeout, start, Some(slot), (0, 0));
+    ) -> Result<Self, Failed> {
+        let drain = admission.drain_timeout;
+        let io = Conn::new(cfg, drain, start, Some(slot), Whose::default());
         let stream = Transport::open(&io, slot, admission.handshake_timeout)?;
         Ok(Self {
             stream,
