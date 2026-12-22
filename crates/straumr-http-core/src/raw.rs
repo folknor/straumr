@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
-    FieldSpan, Limits, PeerError, RequestHead, Span, UsageError,
+    FieldSpan, InvalidHead, Limits, PeerError, RequestHead, Span, UsageError,
     grammar::{check_field_value, is_ows, is_token},
     memchr::find_byte,
     method::Kind,
@@ -322,12 +322,12 @@ impl OwnedRequestHead {
     ///
     /// # Errors
     ///
-    /// [`UsageError::InvalidState`], naming the first rule that failed.
+    /// [`UsageError::InvalidHead`], naming the first rule that failed.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{UsageError, OwnedRequestHead, ServerConn, ServerEvent};
+    /// use straumr_http_core::{InvalidHead, OwnedRequestHead, ServerConn, ServerEvent, UsageError};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -337,7 +337,7 @@ impl OwnedRequestHead {
     /// bytes[16] = b' '; // the first field name now starts with a space
     /// assert!(matches!(
     ///     OwnedRequestHead::from_parts(bytes, fields, facts),
-    ///     Err(UsageError::InvalidState(_))
+    ///     Err(UsageError::InvalidHead(InvalidHead::FieldName))
     /// ));
     /// # Ok::<(), std::io::Error>(())
     /// ```
@@ -346,7 +346,7 @@ impl OwnedRequestHead {
         fields: Vec<FieldSpan>,
         facts: HeadFacts,
     ) -> Result<Self, UsageError> {
-        validate(&bytes, &fields, &facts.info).map_err(UsageError::InvalidState)?;
+        validate(&bytes, &fields, &facts.info).map_err(UsageError::InvalidHead)?;
         Ok(Self {
             block: crate::headers::FieldBlock { bytes, fields },
             facts,
@@ -413,99 +413,99 @@ impl fmt::Debug for OwnedRequestHead {
 }
 
 /// The checks behind [`OwnedRequestHead::from_parts`].
-fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), crate::InvalidState> {
+fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), InvalidHead> {
     let len = bytes.len();
     let sl = Span {
         start: 0,
         end: info.start_line,
     };
     if !sl.fits(len) || sl.is_empty() {
-        return Err(crate::InvalidState::StartLineSpan);
+        return Err(InvalidHead::StartLineSpan);
     }
     if bytes.get(sl.end as usize..sl.end as usize + 2) != Some(b"\r\n") {
-        return Err(crate::InvalidState::StartLineEnd);
+        return Err(InvalidHead::StartLineEnd);
     }
     // method SP target SP version
     let m = info.method_span;
     let t = info.target;
     if m.start != sl.start || m.is_empty() || !m.fits(len) {
-        return Err(crate::InvalidState::MethodSpan);
+        return Err(InvalidHead::MethodSpan);
     }
     if !is_token(m.get(bytes)) || Kind::from_bytes(m.get(bytes)) != info.method {
-        return Err(crate::InvalidState::MethodMismatch);
+        return Err(InvalidHead::MethodMismatch);
     }
     if t.start != m.end + 1
         || t.is_empty()
         || t.end >= sl.end
         || bytes.get(m.end as usize) != Some(&b' ')
     {
-        return Err(crate::InvalidState::TargetSpan);
+        return Err(InvalidHead::TargetSpan);
     }
     if bytes.get(t.end as usize) != Some(&b' ') {
-        return Err(crate::InvalidState::TargetEnd);
+        return Err(InvalidHead::TargetEnd);
     }
     if check_target(info.method, t.get(bytes)).is_err() {
-        return Err(crate::InvalidState::InvalidTarget);
+        return Err(InvalidHead::InvalidTarget);
     }
     let version = Span {
         start: t.end + 1,
         end: sl.end,
     };
     if parse_version(version.get(bytes)) != Ok(info.version) {
-        return Err(crate::InvalidState::VersionMismatch);
+        return Err(InvalidHead::VersionMismatch);
     }
     let inside_target = |s: Span| s.start >= t.start && s.end <= t.end && s.start <= s.end;
     if !inside_target(info.origin) {
-        return Err(crate::InvalidState::OriginSpan);
+        return Err(InvalidHead::OriginSpan);
     }
     if info.authority.is_some_and(|a| !inside_target(a)) {
-        return Err(crate::InvalidState::AuthoritySpan);
+        return Err(InvalidHead::AuthoritySpan);
     }
     // Field lines, back to back after the start line.
     let mut pos = sl.end as usize + 2;
     for field in fields {
         let (name, value) = (field.name, field.value);
         if name.start as usize != pos || name.is_empty() || !name.fits(len) {
-            return Err(crate::InvalidState::FieldStart);
+            return Err(InvalidHead::FieldStart);
         }
         if !is_token(name.get(bytes)) || bytes.get(name.end as usize) != Some(&b':') {
-            return Err(crate::InvalidState::FieldName);
+            return Err(InvalidHead::FieldName);
         }
         if !value.fits(len) || value.start < name.end + 1 {
-            return Err(crate::InvalidState::ValueSpan);
+            return Err(InvalidHead::ValueSpan);
         }
         let lead = Span {
             start: name.end + 1,
             end: value.start,
         };
         if !lead.get(bytes).iter().all(|&b| is_ows(b)) {
-            return Err(crate::InvalidState::BeforeValue);
+            return Err(InvalidHead::BeforeValue);
         }
         let v = value.get(bytes);
         if v.first().is_some_and(|&b| is_ows(b)) || v.last().is_some_and(|&b| is_ows(b)) {
-            return Err(crate::InvalidState::ValueWhitespace);
+            return Err(InvalidHead::ValueWhitespace);
         }
         if check_field_value(v).is_err() {
-            return Err(crate::InvalidState::FieldValue);
+            return Err(InvalidHead::FieldValue);
         }
         let mut end = value.end as usize;
         while bytes.get(end).is_some_and(|&b| is_ows(b)) {
             end += 1;
         }
         if bytes.get(end..end + 2) != Some(b"\r\n") {
-            return Err(crate::InvalidState::FieldEnd);
+            return Err(InvalidHead::FieldEnd);
         }
         pos = end + 2;
     }
     if pos + 2 != len || bytes.get(pos..) != Some(b"\r\n") {
-        return Err(crate::InvalidState::HeadEnd);
+        return Err(InvalidHead::HeadEnd);
     }
     if let Some(host) = info.host {
         let is_host_value = fields
             .iter()
             .any(|f| f.value == host && f.name.get(bytes).eq_ignore_ascii_case(b"host"));
         if !is_host_value {
-            return Err(crate::InvalidState::HostSpan);
+            return Err(InvalidHead::HostSpan);
         }
     }
     Ok(())
@@ -773,7 +773,7 @@ mod tests {
         let refused = |b: Vec<u8>, f: Vec<FieldSpan>, facts: HeadFacts| {
             matches!(
                 OwnedRequestHead::from_parts(b, f, facts),
-                Err(UsageError::InvalidState(_))
+                Err(UsageError::InvalidHead(_))
             )
         };
         // Bytes changed under the spans.
@@ -782,7 +782,10 @@ mod tests {
             v[i] = b;
             v
         };
-        assert!(refused(tamper_byte(0, b'P'), fields.clone(), facts)); // method
+        assert_eq!(
+            OwnedRequestHead::from_parts(tamper_byte(0, b'P'), fields.clone(), facts),
+            Err(UsageError::InvalidHead(InvalidHead::MethodMismatch))
+        );
         assert!(refused(tamper_byte(3, b'_'), fields.clone(), facts)); // SP after method
         assert!(refused(tamper_byte(5, b'#'), fields.clone(), facts)); // target byte
         assert!(refused(tamper_byte(13, b'2'), fields.clone(), facts)); // version

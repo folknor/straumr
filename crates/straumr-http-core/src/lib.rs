@@ -69,7 +69,7 @@ pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]
 pub use client::{ClientConn, ClientEvent, ClientLeniency};
 pub use date::{DateCache, HttpDate, RetryAfter};
-pub use error::{InvalidState, PeerError, UsageError};
+pub use error::{InvalidHead, InvalidState, PeerError, UsageError};
 pub use grammar::{Authority, OriginForm};
 mod scheme;
 pub use forward::HopByHop;

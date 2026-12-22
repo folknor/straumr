@@ -260,9 +260,11 @@ pub enum UsageError {
     TrailerNotAllowed,
     /// The operation cannot be performed in the current state.
     InvalidState(InvalidState),
+    /// The copied parts of a request head are inconsistent.
+    InvalidHead(InvalidHead),
 }
 
-/// The condition preventing a call or reconstruction of an owned head.
+/// The condition preventing a call in the current state.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InvalidState {
@@ -282,25 +284,6 @@ pub enum InvalidState {
     ReachedEof,
     UploadRefused,
     PipelineFull,
-    StartLineSpan,
-    StartLineEnd,
-    MethodSpan,
-    MethodMismatch,
-    TargetSpan,
-    TargetEnd,
-    InvalidTarget,
-    VersionMismatch,
-    OriginSpan,
-    AuthoritySpan,
-    FieldStart,
-    FieldName,
-    ValueSpan,
-    BeforeValue,
-    ValueWhitespace,
-    FieldValue,
-    FieldEnd,
-    HeadEnd,
-    HostSpan,
 }
 impl fmt::Display for InvalidState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -321,6 +304,37 @@ impl fmt::Display for InvalidState {
             Self::ReachedEof => "the connection has reached EOF",
             Self::UploadRefused => "the server answered instead of sending 100 Continue",
             Self::PipelineFull => "the pipeline depth is exhausted",
+        })
+    }
+}
+
+/// The first rule broken by the parts given to [`crate::OwnedRequestHead::from_parts`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InvalidHead {
+    StartLineSpan,
+    StartLineEnd,
+    MethodSpan,
+    MethodMismatch,
+    TargetSpan,
+    TargetEnd,
+    InvalidTarget,
+    VersionMismatch,
+    OriginSpan,
+    AuthoritySpan,
+    FieldStart,
+    FieldName,
+    ValueSpan,
+    BeforeValue,
+    ValueWhitespace,
+    FieldValue,
+    FieldEnd,
+    HeadEnd,
+    HostSpan,
+}
+impl fmt::Display for InvalidHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
             Self::StartLineSpan => "the start line span is outside the head",
             Self::StartLineEnd => "the start line does not end in CRLF",
             Self::MethodSpan => "the method span does not start the start line",
@@ -370,6 +384,7 @@ impl fmt::Display for UsageError {
                 "101 names a protocol the request did not offer (or h2c); \
                  answer with an offered protocol or a normal response"
             }
+            Self::InvalidHead(rule) => return write!(f, "invalid request head: {rule}"),
             Self::InvalidState(rule) => return write!(f, "invalid state: {rule}"),
         })
     }
@@ -465,25 +480,25 @@ mod tests {
         UsageError::InvalidState(InvalidState::ReachedEof),
         UsageError::InvalidState(InvalidState::UploadRefused),
         UsageError::InvalidState(InvalidState::PipelineFull),
-        UsageError::InvalidState(InvalidState::StartLineSpan),
-        UsageError::InvalidState(InvalidState::StartLineEnd),
-        UsageError::InvalidState(InvalidState::MethodSpan),
-        UsageError::InvalidState(InvalidState::MethodMismatch),
-        UsageError::InvalidState(InvalidState::TargetSpan),
-        UsageError::InvalidState(InvalidState::TargetEnd),
-        UsageError::InvalidState(InvalidState::InvalidTarget),
-        UsageError::InvalidState(InvalidState::VersionMismatch),
-        UsageError::InvalidState(InvalidState::OriginSpan),
-        UsageError::InvalidState(InvalidState::AuthoritySpan),
-        UsageError::InvalidState(InvalidState::FieldStart),
-        UsageError::InvalidState(InvalidState::FieldName),
-        UsageError::InvalidState(InvalidState::ValueSpan),
-        UsageError::InvalidState(InvalidState::BeforeValue),
-        UsageError::InvalidState(InvalidState::ValueWhitespace),
-        UsageError::InvalidState(InvalidState::FieldValue),
-        UsageError::InvalidState(InvalidState::FieldEnd),
-        UsageError::InvalidState(InvalidState::HeadEnd),
-        UsageError::InvalidState(InvalidState::HostSpan),
+        UsageError::InvalidHead(InvalidHead::StartLineSpan),
+        UsageError::InvalidHead(InvalidHead::StartLineEnd),
+        UsageError::InvalidHead(InvalidHead::MethodSpan),
+        UsageError::InvalidHead(InvalidHead::MethodMismatch),
+        UsageError::InvalidHead(InvalidHead::TargetSpan),
+        UsageError::InvalidHead(InvalidHead::TargetEnd),
+        UsageError::InvalidHead(InvalidHead::InvalidTarget),
+        UsageError::InvalidHead(InvalidHead::VersionMismatch),
+        UsageError::InvalidHead(InvalidHead::OriginSpan),
+        UsageError::InvalidHead(InvalidHead::AuthoritySpan),
+        UsageError::InvalidHead(InvalidHead::FieldStart),
+        UsageError::InvalidHead(InvalidHead::FieldName),
+        UsageError::InvalidHead(InvalidHead::ValueSpan),
+        UsageError::InvalidHead(InvalidHead::BeforeValue),
+        UsageError::InvalidHead(InvalidHead::ValueWhitespace),
+        UsageError::InvalidHead(InvalidHead::FieldValue),
+        UsageError::InvalidHead(InvalidHead::FieldEnd),
+        UsageError::InvalidHead(InvalidHead::HeadEnd),
+        UsageError::InvalidHead(InvalidHead::HostSpan),
     ];
     #[test]
     fn status_mapping() {

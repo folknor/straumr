@@ -177,9 +177,6 @@ in straumr-http's `tls.rs` puts "unexpected ALPN" in an `io::Error`. The session
 given then offered more than the caller says, through a factory or a session built
 apart, so it is a wrong setting and not the origin's fault.
 
-**ERR-45 - `InvalidState` in straumr-http-core is two types in one.** It mixes calls
-out of order with the rules that a stored head breaks in `raw.rs`.
-
 **ERR-46 - `Protocol` of straumr-sftp holds only text.** A caller cannot tell which
 rule the server broke.
 
