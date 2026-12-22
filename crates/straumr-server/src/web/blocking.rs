@@ -7,8 +7,9 @@
 //! upload has a second thread do that. Between requests, and before the
 //! first, a connection waits on a readiness poller instead (epoll, kqueue, or
 //! `poll` where neither exists) and costs its socket and its parked state.
-//! So does a [`Reply::session`](super::Reply::session) between its events,
-//! which suits many mostly idle WebSockets. Finished threads wait a while for
+//! So does a [`Reply::session`](super::Reply::session) between its events and
+//! while its peer is slow to take what it sent, which suits many mostly idle
+//! WebSockets. Finished threads wait a while for
 //! the next connection that has work before they end.
 //! Async response sources, including compressed writers on workers, have
 //! a per-read [`Config::silence`] budget.
@@ -53,7 +54,8 @@ use super::{
     App, Body, Config, ContextInfo, Reply, Request, Source, Upgrade, Upgraded,
     body::Feed,
     drive::{Wire, drive},
-    park::{Poller, Times},
+    outbox::{Outbox, Owner, Rest},
+    park::{Interest, Poller, Times},
 };
 use crate::{
     ServerConn,
@@ -98,6 +100,13 @@ pub struct Server {
     /// between two looks at a connection the poller cannot watch. A day at
     /// most.
     pub poll_retry: crate::NonZeroDuration,
+    /// How much a parked session can leave to the server to send, in bytes on
+    /// the wire. A peer that takes nothing costs a buffer for that and no
+    /// thread. A session that sends more in one call waits on its thread for
+    /// room, as a handler does. One write over TLS can go past it, and less
+    /// than 16 KiB counts as that. The default is 32 MiB, as much as a
+    /// WebSocket queues for its peer by default.
+    pub session_output: usize,
     places: Vec<endpoint::Source>,
     #[cfg(unix)]
     files: Vec<super::local::SocketFile>,
@@ -112,6 +121,7 @@ impl Server {
             admission: crate::Admission::default(),
             worker_idle_timeout: Duration::from_secs(10),
             poll_retry: crate::NonZeroDuration::new(crate::ACCEPT_RETRY).unwrap(),
+            session_output: 32 << 20,
             places: Vec::new(),
             #[cfg(unix)]
             files: Vec::new(),
@@ -212,6 +222,7 @@ impl Server {
             app: self.app,
             config: self.config,
             admission: self.admission,
+            session_output: self.session_output,
             stop: StopToken::new(self.events.stop.clone()),
         });
         let result = Listen {
@@ -237,6 +248,7 @@ struct Worker {
     app: Arc<App>,
     config: Config,
     admission: crate::Admission,
+    session_output: usize,
     stop: StopToken,
 }
 
@@ -306,7 +318,7 @@ impl Worker {
             write: self.config.transport.write_timeout,
             told: false,
             read_slice,
-            waits: true,
+            outbox: None,
         };
         let up = |stream: Stream| Upgraded {
             stream,
@@ -317,17 +329,27 @@ impl Worker {
         match upgrade {
             Upgrade::Takeover(session) => session(up(stream)),
             Upgrade::Session(open) => {
-                stream.waits = false;
+                let clock = self.config.transport.clocks.monotonic;
+                let drain = self.admission.drain_timeout;
+                let outbox = Outbox::new(
+                    (slot.socket().clone(), slot.id),
+                    &self.poller,
+                    (slot.handle(), drain),
+                    total,
+                    clock,
+                    (self.session_output, stream.write),
+                );
+                stream.link.stream = stream.link.stream.queue(Arc::clone(&outbox));
+                stream.outbox = Some(Arc::clone(&outbox));
                 let rung = Arc::new(AtomicBool::new(false));
                 let notify = Notify {
                     key: slot.id,
                     rung: std::sync::Arc::<_>::clone(&rung),
                     poller: Arc::downgrade(&self.poller),
                 };
-                let session = open(up(stream), notify)?;
-                let clock = self.config.transport.clocks.monotonic;
-                let drain = self.admission.drain_timeout;
-                parked(slot, session, rung, cell, (total, clock, drain)).await
+                let open = || open(up(stream), notify);
+                let times = (total, clock, drain);
+                parked(slot, open, rung, cell, Owner(outbox), times).await
             }
             Upgrade::State(_) => unreachable!("refused before the 101"),
         }
@@ -338,12 +360,13 @@ impl Worker {
 /// It holds the stream, so the time of the connection is watched here as well.
 async fn parked(
     slot: &Slot,
-    mut session: Box<dyn Session>,
+    open: impl FnOnce() -> io::Result<Box<dyn Session>>,
     rung: Arc<AtomicBool>,
     cell: &ParkCell,
+    owner: Owner,
     (end, clock, drain): (Deadline, fn() -> Instant, Duration),
 ) -> io::Result<()> {
-    let mut event = Event::Readable;
+    let outbox = &owner.0;
     let mut told = false;
     // What there is to tell without waiting, whatever a wake was for.
     let due = |told: &mut bool| {
@@ -363,17 +386,69 @@ async fn parked(
         }
         Ok(())
     };
-    loop {
-        in_time()?;
-        if let Next::Close = session.on(event)? {
-            return Ok(());
+    // Everything the session has sent, also while it was opened or dropped. It
+    // is not called before that is out, as if it had waited for it itself.
+    let sent = async || loop {
+        match outbox.rest() {
+            Rest::Sent => return Ok(()),
+            Rest::Queued => {
+                // If the connection has to wait for a thread after that.
+                let times = Times {
+                    wake: None,
+                    end: end.instant(),
+                };
+                let ask = Ask::Sent(times, Arc::clone(outbox));
+                Parking(cell, Some(ask)).await;
+            }
+            Rest::Failed(error) => return Err(error),
         }
-        event = if let Some(event) = due(&mut told) {
+    };
+    let named = |error: io::Error| {
+        let reason = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
+        if reason == Some(&Cancelled::ConnectionDeadline) {
+            slot.phase(Phase::Connection);
+        }
+        error
+    };
+    // The session's own error comes first, unless it only passes on that its
+    // output cannot be sent. Asked before the session is dropped, which may
+    // find out just then.
+    let own = |ended: io::Result<()>| if outbox.told() { Ok(()) } else { ended };
+    // What a session that is done with has sent goes out as well.
+    let last = async |ended: io::Result<()>| {
+        let sent = sent().await;
+        ended.and_then(|()| sent.map_err(named))
+    };
+    outbox.begin();
+    let mut session = match open() {
+        Ok(session) => session,
+        Err(error) => return last(own(Err(error))).await,
+    };
+    // For what came with the upgrade.
+    let mut first = true;
+    // Whether the last call was only to go on with a read.
+    let mut resumed = false;
+    loop {
+        sent().await.map_err(named)?;
+        // The call took its time. No need to find another thread to say so.
+        in_time()?;
+        // A read that was refused for the sake of output goes on before
+        // anything else, since the peer may have nothing more to send. Once:
+        // the peer may also see to it that there is always another.
+        let owed = outbox.deferred();
+        let event = if std::mem::take(&mut first) {
+            Event::Readable
+        } else if owed && !resumed {
+            resumed = true;
+            Event::Readable
+        } else if let Some(event) = due(&mut told) {
+            resumed = false;
             event
+        } else if owed {
+            Event::Readable
         } else {
-            // The call took its time. No need to find another thread to say so.
-            in_time()?;
-            let ask = Ask {
+            resumed = false;
+            let ask = Ask::Input {
                 times: Times {
                     wake: None,
                     end: end.instant(),
@@ -382,8 +457,19 @@ async fn parked(
                 told,
             };
             Parking(cell, Some(ask)).await;
-            due(&mut told).unwrap_or(Event::Readable)
+            let event = due(&mut told).unwrap_or(Event::Readable);
+            in_time()?;
+            event
         };
+        outbox.begin();
+        let ended = match session.on(event) {
+            Ok(Next::Wait) => continue,
+            Ok(Next::Close) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let ended = own(ended);
+        drop(session);
+        return last(ended).await;
     }
 }
 
@@ -405,16 +491,24 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next {
     /// Wait for the next [`Event`] without a thread. Return it only once a
-    /// read has said [`WouldBlock`](ErrorKind::WouldBlock): what was read
-    /// already and not handled yet waits too.
+    /// read has said [`WouldBlock`](ErrorKind::WouldBlock), or after ringing
+    /// the session's own [`Notify`]: what was read already and not handled yet
+    /// waits too.
     Wait,
-    /// Done. Dropping the session closes the socket, so close the protocol
-    /// first.
+    /// Done. The session is dropped, and the socket closed once the system has
+    /// taken all of its output, so close the protocol first.
     Close,
 }
 
 /// A connection kept by [`Reply::session`](super::Reply::session). Each call
 /// runs on a thread of the server and may block, as a handler may.
+///
+/// Sending does not wait for the peer, up to
+/// [`session_output`](Server::session_output) in one call. What there is no
+/// room for is sent by the server, also while the call goes on, and the next
+/// call comes once the system has taken all of it. A session that has more to
+/// send rings its own [`Notify`] and returns [`Next::Wait`] to go on with it
+/// then.
 pub trait Session: Send + 'static {
     fn on(&mut self, event: Event) -> io::Result<Next>;
 }
@@ -433,8 +527,9 @@ pub struct Notify {
     poller: Weak<Poller>,
 }
 impl Notify {
-    /// The call follows soon, or right after the one in progress. Rings that
-    /// come close together may be told as one.
+    /// The call follows soon, or after the one in progress, or once the peer
+    /// has taken what waits for it. Rings that come close together may be told
+    /// as one.
     pub fn notify(&self) {
         self.rung.store(true, Ordering::Release);
         if let Some(poller) = self.poller.upgrade() {
@@ -444,12 +539,18 @@ impl Notify {
 }
 
 /// What a connection that waits asks of its executor.
-struct Ask {
-    times: Times,
-    /// Whatever ended the wait before it began: this was rung, or the
-    /// connection was woken by a stop or an eviction it has not been `told` of.
-    rung: Option<Arc<AtomicBool>>,
-    told: bool,
+enum Ask {
+    /// To run again when there is input.
+    Input {
+        times: Times,
+        /// Whatever ended the wait before it began: this was rung, or the
+        /// connection was woken by a stop or an eviction it has not been
+        /// `told` of.
+        rung: Option<Arc<AtomicBool>>,
+        told: bool,
+    },
+    /// To run again when the peer has taken all there is, or will not.
+    Sent(Times, Arc<Outbox>),
 }
 #[derive(Default)]
 struct ParkCell(Mutex<Option<Ask>>);
@@ -527,12 +628,22 @@ impl Exec {
                 return;
             }
             let ask = self.cell.lock().take();
-            if let Some(Ask { times, rung, told }) = ask {
+            if let Some(Ask::Sent(times, outbox)) = ask {
+                let poller = std::sync::Arc::<_>::clone(&self.poller);
+                // It may be out by now. Going on right here would nest one
+                // call in the other.
+                if let Some(job) = outbox.wait(Box::new(move || self.run())) {
+                    poller.submit(times, job);
+                }
+                return;
+            }
+            if let Some(Ask::Input { times, rung, told }) = ask {
                 let poller = std::sync::Arc::<_>::clone(&self.poller);
                 let (id, handle) = (self.slot.id, self.slot.handle());
                 poller.park(
                     id,
                     self.slot.socket().clone(),
+                    Interest::Input,
                     times,
                     Box::new(move |_| self.run()),
                 );
@@ -610,7 +721,7 @@ impl Wire for Direct<'_> {
                 shrink();
                 shrink_at = Deadline::NEVER;
             }
-            let ask = Ask {
+            let ask = Ask::Input {
                 times: Times {
                     wake: shrink_at.instant(),
                     end: d.min(self.link().total()).instant(),
@@ -931,11 +1042,18 @@ impl Feed for Borrowed {
 /// ends. A parked session gets [`Event::Stopping`] for that, and its reads
 /// return [`ErrorKind::WouldBlock`] at once when nothing has arrived.
 ///
+/// Writes, flushes and the close of a parked session do not wait either, up to
+/// a limit. What there is no room for is sent by the server: see [`Session`].
+/// Until then only the first read of each call is let through. The next ones
+/// say [`ErrorKind::WouldBlock`], and the session is called again. A panic
+/// loses what is not out yet. On another thread than that of the call a write
+/// waits for the peer as usual.
+///
 /// Whatever returns `TimedOut` can be tried again. A connection that is over,
 /// by `connection_timeout` for one, returns
 /// [`ErrorKind::ConnectionAborted`] or what the system says. It is over as
-/// well if TLS could not send a record in time, or a parked session anything:
-/// nobody would tell the session when the peer reads again.
+/// well if TLS could not send a record in time, or if the peer of a parked
+/// session took nothing for the write timeout.
 ///
 /// Dropping it closes the socket without a TLS close_notify. Call
 /// [`close`](Self::close) first.
@@ -945,8 +1063,8 @@ pub struct Stream {
     write: Duration,
     told: bool,
     read_slice: Duration,
-    /// False in a parked session, whose reads never wait for input.
-    waits: bool,
+    /// That of a parked session, whose reads never wait for input.
+    outbox: Option<Arc<Outbox>>,
 }
 impl Stream {
     /// Bound every later read. The default is a day, and [`Duration::MAX`] is
@@ -955,11 +1073,15 @@ impl Stream {
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read = timeout;
     }
-    /// Bound every later write and the close, and what TLS has to send in a
-    /// read of a parked session. The default is the server's
+    /// Bound every later write and the close. In a parked session this is how
+    /// long the peer may take none of what waits for it. What waits already
+    /// keeps the time it had. The default is the server's
     /// `transport.write_timeout`.
     pub fn set_write_timeout(&mut self, timeout: Duration) {
         self.write = timeout;
+        if let Some(outbox) = &self.outbox {
+            outbox.set_timeout(timeout);
+        }
     }
     /// End the write side, with close_notify on TLS. Reading remains possible.
     pub fn close(&mut self) -> io::Result<()> {
@@ -976,19 +1098,34 @@ impl Stream {
             op(&mut &self.link.stream, left).map_err(|error| self.link.io.blame(error))
         })
         .map_err(|error| {
-            if !self.waits && crate::time::is_expired(&error) {
-                return io::Error::new(ErrorKind::ConnectionAborted, error);
+            if let Some(outbox) = &self.outbox {
+                return over(outbox, error);
             }
             crate::time::for_application(error)
         })
     }
 }
+/// The error of a parked session, which nobody would call to try again.
+fn over(outbox: &Outbox, error: io::Error) -> io::Error {
+    outbox.tell(&error);
+    if crate::time::is_expired(&error) {
+        return io::Error::new(ErrorKind::ConnectionAborted, error);
+    }
+    crate::time::for_application(error)
+}
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !self.waits {
+        if let Some(outbox) = &self.outbox {
+            // It looks at nothing, so it is no read that was owed.
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if !outbox.hear().map_err(|error| over(outbox, error))? {
+                return Err(ErrorKind::WouldBlock.into());
+            }
             let result = self.link.try_read(buf, Deadline::NEVER, self.write);
             return result
-                .map_err(crate::time::for_application)?
+                .map_err(|error| over(outbox, error))?
                 .ok_or(ErrorKind::WouldBlock.into());
         }
         let (link, told) = (&self.link, &mut self.told);
@@ -1017,6 +1154,13 @@ impl Read for Stream {
 }
 impl Write for Stream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let data = match &self.outbox {
+            Some(outbox) if !data.is_empty() => {
+                let room = outbox.room().map_err(|error| over(outbox, error))?;
+                &data[..data.len().min(room)]
+            }
+            _ => data,
+        };
         self.output(|stream, left| stream.write_within(data, left))
     }
     fn flush(&mut self) -> io::Result<()> {

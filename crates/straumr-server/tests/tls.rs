@@ -572,6 +572,90 @@ fn websocket_over_the_threaded_listener() {
     }
 }
 
+/// A peer that takes nothing holds no thread, not even with a key update that
+/// has to be answered, and finds every record whole when it goes on.
+#[test]
+fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
+    use straumr_server::web::blocking::{Event, Next};
+    const FLOOD: usize = 16 << 20;
+    let id = identity();
+    let (tx, calls) = mpsc::channel();
+    let (go, gate) = mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let mut app = App::default();
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        let tx = tx.clone();
+        let mut gate = Some(std::sync::Arc::clone(&gate));
+        let head = Response::switching_protocols("demo");
+        Reply::session(head, move |up, _| {
+            let mut stream = up.stream;
+            Ok(move |_: Event| {
+                // The peer has sent by then. The first read is let through and
+                // has a key update to answer, with no room for that.
+                let first = gate.take();
+                if let Some(gate) = &first {
+                    gate.lock().unwrap().recv().unwrap();
+                    stream.write_all(&vec![7; FLOOD])?;
+                }
+                let next = loop {
+                    let mut buf = [0; 1];
+                    match stream.read(&mut buf) {
+                        Ok(0) => {
+                            stream.close()?;
+                            break Next::Close;
+                        }
+                        Ok(_) => stream.write_all(&buf)?,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break Next::Wait,
+                        Err(e) => return Err(e),
+                    }
+                };
+                if first.is_some() {
+                    tx.send(()).unwrap();
+                }
+                Ok(next)
+            })
+        })
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = web::blocking::Server::new(app).tls(listener, Acceptor::new(id.clone()).unwrap());
+    let stop = server.shutdown_handle();
+    let join = thread::spawn(move || server.serve());
+    for version in [TLSv1_2, TLSv1_3] {
+        let mut peer = connect(addr, trust(&id).versions(version, version)).unwrap();
+        peer.write_all(
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        if version == TLSv1_3 {
+            peer.request_key_update().unwrap();
+        }
+        // One record, whose rest is owed once the output is out. Nothing else
+        // comes to remind anybody of it.
+        peer.write_all(b"abc").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        go.send(()).unwrap();
+        // Before the peer has taken any.
+        calls.recv_timeout(TIME).unwrap();
+        let mut got = vec![0; FLOOD + 3];
+        peer.read_exact(&mut got).unwrap();
+        assert!(got.ends_with(b"\x07abc"), "{version:?}");
+        let updates = u64::from(version == TLSv1_3);
+        assert_eq!(u64::from(peer.connection().peer_key_updates()), updates);
+        peer.close().unwrap();
+        assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0);
+        assert!(peer.connection().received_close_notify());
+    }
+    stop.shutdown();
+    assert_eq!(join.join().unwrap().unwrap(), 0);
+}
+
 #[test]
 fn truncated_upload_and_disconnects() {
     let id = identity();

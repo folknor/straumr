@@ -271,6 +271,9 @@ impl Closing {
 /// What carries an admitted connection.
 pub(crate) enum Transport {
     Plain(Endpoint),
+    /// What a parked session sends does not wait for the peer.
+    #[cfg(feature = "web")]
+    Queued(Endpoint, Arc<crate::web::outbox::Outbox>),
     #[cfg(feature = "tls")]
     Tls(
         Box<std::cell::RefCell<crate::tls::Stream>>,
@@ -281,6 +284,8 @@ impl Transport {
     fn with<T>(&self, op: impl FnOnce(&mut dyn Stream) -> T) -> T {
         match self {
             Self::Plain(socket) => op(&mut &*socket),
+            #[cfg(feature = "web")]
+            Self::Queued(socket, outbox) => op(&mut Queued(socket, outbox)),
             #[cfg(feature = "tls")]
             Self::Tls(stream, _) => op(&mut *stream.borrow_mut()),
         }
@@ -301,7 +306,44 @@ impl Stream for &Transport {
     }
 }
 
+#[cfg(feature = "web")]
+struct Queued<'a>(&'a Endpoint, &'a Arc<crate::web::outbox::Outbox>);
+#[cfg(feature = "web")]
+impl Stream for Queued<'_> {
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
+        let mut socket = self.0;
+        socket.read_within(buf, wait, left)
+    }
+    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
+        let end = Deadline::after(self.1.now(), left);
+        if let Some(n) = self.1.push(data, left)? {
+            return Ok(n);
+        }
+        let mut socket = self.0;
+        socket.write_within(data, end.left(self.1.now()))
+    }
+    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        self.1.check()
+    }
+    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        self.1.finish()
+    }
+}
+
 impl Transport {
+    /// From here on, all output goes through `outbox`.
+    #[cfg(feature = "web")]
+    pub(crate) fn queue(self, outbox: Arc<crate::web::outbox::Outbox>) -> Self {
+        match self {
+            Self::Plain(socket) | Self::Queued(socket, _) => Self::Queued(socket, outbox),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, info) => {
+                stream.borrow_mut().queue(outbox);
+                Self::Tls(stream, info)
+            }
+        }
+    }
+
     pub(super) fn open(conn: &Conn, slot: &Arc<Slot>, _handshake: Duration) -> io::Result<Self> {
         #[cfg(feature = "tls")]
         if let endpoint::Security::Tls(acceptor) = slot.socket().security() {
@@ -331,6 +373,8 @@ impl Transport {
     #[cfg(feature = "tls")]
     pub(crate) fn info(&self) -> Option<&Arc<crate::tls::Info>> {
         match self {
+            #[cfg(feature = "web")]
+            Self::Queued(..) => None,
             Self::Plain(_) => None,
             Self::Tls(_, info) => Some(info),
         }
@@ -344,6 +388,8 @@ impl Transport {
     ) -> io::Result<Option<usize>> {
         match self {
             Self::Plain(socket) => socket.try_read(buf),
+            #[cfg(feature = "web")]
+            Self::Queued(socket, _) => socket.try_read(buf),
             #[cfg(feature = "tls")]
             Self::Tls(stream, _) => stream.borrow_mut().try_read(buf, _left, _reads),
         }

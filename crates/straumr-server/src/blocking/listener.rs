@@ -279,6 +279,18 @@ impl ShutdownHandle {
         evicted.len()
     }
 
+    /// When a stop ends the connections that are left `drain` for the rest of
+    /// their work. Never while there is none.
+    pub(crate) fn end(&self, drain: Duration) -> Result<Deadline, Cancelled> {
+        let state = self.lock();
+        if state.forced {
+            return Err(Cancelled::Forced);
+        }
+        Ok(state
+            .stopped
+            .map_or(Deadline::NEVER, |start| Deadline::after(start, drain)))
+    }
+
     /// Whether the server stops or wants this connection's place for another.
     /// A connection that reads a head has been woken for that.
     pub(crate) fn woken(&self, id: u64) -> bool {
@@ -525,15 +537,8 @@ impl Slot {
     }
 
     pub fn remaining(&self, drain: Duration) -> Result<Duration, Cancelled> {
-        let state = self.stop().lock();
-        if state.forced {
-            return Err(Cancelled::Forced);
-        }
-        match state.stopped {
-            Some(start) => crate::time::left(Deadline::after(start, drain), self.stop().now())
-                .map_err(|_| Cancelled::DrainExpired),
-            None => Ok(Duration::MAX),
-        }
+        let end = self.stop().end(drain)?;
+        crate::time::left(end, self.stop().now()).map_err(|_| Cancelled::DrainExpired)
     }
 }
 

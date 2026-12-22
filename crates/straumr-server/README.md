@@ -242,6 +242,16 @@ from another thread, and when the server stops; its reads never wait for the
 peer to send something. That is the one for many mostly idle sockets. Plain,
 TLS and Unix connections look the same to either.
 
+A `Reply::session` holds no thread for a peer that is slow to read, or that
+stops reading on purpose. What the peer has no room for stays with the server,
+which sends it when there is and calls the session again once the system has
+taken all of it.
+Meanwhile the session hears neither the peer nor its `Notify`. A peer that takes
+nothing for `write_timeout` has lost the connection. `Server::session_output`
+says how much one call may leave that way, 32 MiB unless told otherwise. Past
+it the call waits on its thread. To send more, send a part, ring the session's
+own `Notify` and return `Next::Wait`: the next call comes when that part is out.
+
 ```rust
 use std::io;
 use straumr_server::{BodyLimit, web::{App, Reply, Upgraded, blocking::Stream}};

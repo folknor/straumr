@@ -838,6 +838,332 @@ fn parked_sessions_echo_hear_news_and_drain() {
     assert_eq!(server.ended(), 0);
 }
 
+/// Sixteen megabytes, more than the buffers of any socket between the two.
+const FLOOD: usize = 16 << 20;
+
+/// A server of parked sessions, and connections that have switched to one.
+fn demo<S: straumr_server::web::blocking::Session>(
+    configure: impl FnOnce(&mut Server),
+    open: impl Fn(Upgraded<Stream>, Notify) -> io::Result<S> + Clone + Send + Sync + 'static,
+) -> (Running, impl Fn(&Running) -> TcpStream) {
+    let mut app = App::default();
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        Reply::session(Response::switching_protocols("demo"), open.clone())
+    });
+    let mut server = Server::new(app);
+    configure(&mut server);
+    let connect = |server: &Running| {
+        let mut peer = server.connect();
+        peer.write_all(
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
+        )
+        .unwrap();
+        assert!(head(&mut peer).starts_with("HTTP/1.1 101"));
+        peer
+    };
+    (Running::start(server), connect)
+}
+
+#[test]
+fn a_parked_session_holds_no_thread_for_a_peer_that_takes_nothing() {
+    let (tx, ended) = mpsc::channel();
+    let (server, connect) = demo(
+        |_| {},
+        move |up, _| {
+            let (tx, mut stream) = (tx.clone(), up.stream);
+            let mut first = true;
+            Ok(move |_: Event| {
+                if std::mem::take(&mut first) {
+                    let start = Instant::now();
+                    let result = stream.write_all(&vec![7; FLOOD]);
+                    tx.send((result.is_ok(), start.elapsed())).unwrap();
+                }
+                match stream.read(&mut [0; 8]) {
+                    Ok(0) => Ok(Next::Close),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(Next::Wait),
+                    other => panic!("{other:?}"),
+                }
+            })
+        },
+    );
+    let peers: Vec<_> = (0..4).map(|_| connect(&server)).collect();
+    for _ in &peers {
+        let (sent, took) = ended.recv_timeout(TIME * 4).unwrap();
+        assert!(sent && took < TIME, "sent {sent}, after {took:?}");
+    }
+    for mut peer in peers {
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert!(got.len() == FLOOD && got.iter().all(|b| *b == 7));
+    }
+    server.finish();
+}
+
+/// It is not called while its output waits, whatever happens, and hears of it
+/// all then. The goodbye comes after what was sent before.
+#[test]
+fn a_parked_session_hears_of_a_ring_and_a_stop_once_its_output_is_out() {
+    let (tx, events) = mpsc::channel();
+    let (go, gate) = mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let (server, connect) = demo(
+        |_| {},
+        move |up, notify| {
+            let (tx, mut stream) = (tx.clone(), up.stream);
+            let mut gate = Some(std::sync::Arc::clone(&gate));
+            Ok(move |event: Event| {
+                // By then the peer has sent two bytes. Each is answered at
+                // length, so the second is refused until that is out.
+                if let Some(gate) = gate.take() {
+                    gate.lock().unwrap().recv().unwrap();
+                }
+                let mut seen = Vec::new();
+                let mut byte = [0];
+                loop {
+                    match stream.read(&mut byte) {
+                        Ok(n) => {
+                            assert_eq!(n, 1);
+                            seen.push(byte[0]);
+                            stream.write_all(&vec![7; FLOOD])?;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                let next = if event == Event::Stopping {
+                    stream.write_all(b"bye")?;
+                    stream.close()?;
+                    let late = stream.write(b"x").unwrap_err();
+                    assert_eq!(late.kind(), ErrorKind::BrokenPipe);
+                    Next::Close
+                } else {
+                    Next::Wait
+                };
+                tx.send((event, seen, notify.clone())).unwrap();
+                Ok(next)
+            })
+        },
+    );
+    let mut peer = connect(&server);
+    peer.write_all(b"ab").unwrap();
+    // The bytes are there once the peer's own system has handed them over.
+    thread::sleep(SHORT / 4);
+    go.send(()).unwrap();
+    let hear = || events.recv_timeout(TIME).unwrap();
+    let (event, seen, notify) = hear();
+    assert_eq!((event, &seen[..]), (Event::Readable, &b"a"[..]));
+    for _ in 0..1000 {
+        notify.notify();
+    }
+    assert!(events.recv_timeout(SHORT / 2).is_err());
+    let mut got = vec![0; FLOOD];
+    peer.read_exact(&mut got).unwrap();
+    // The read comes first, whatever else there is.
+    let (event, seen, _) = hear();
+    assert_eq!((event, &seen[..]), (Event::Readable, &b"b"[..]));
+    server.stop.shutdown();
+    assert!(events.recv_timeout(SHORT / 2).is_err());
+    got.clear();
+    peer.read_to_end(&mut got).unwrap();
+    assert!(got.len() == FLOOD + 3 && got.ends_with(b"\x07bye"));
+    assert_eq!(hear().0, Event::Stopping);
+    assert!(events.try_recv().is_err());
+    assert_eq!(server.ended(), 0);
+}
+
+/// A ring that comes while output waits is not lost.
+#[test]
+fn a_parked_session_goes_on_with_more_when_it_rings_itself() {
+    const PARTS: usize = 4;
+    let (tx, calls) = mpsc::channel();
+    let (server, connect) = demo(
+        |server| server.session_output = FLOOD,
+        move |up, notify| {
+            let (tx, mut stream) = (tx.clone(), up.stream);
+            let mut parts = 0;
+            Ok(move |event: Event| {
+                assert_eq!(event == Event::Readable, parts == 0);
+                stream.write_all(&vec![7; FLOOD])?;
+                parts += 1;
+                tx.send(()).unwrap();
+                if parts == PARTS {
+                    return Ok(Next::Close);
+                }
+                notify.notify();
+                Ok(Next::Wait)
+            })
+        },
+    );
+    let mut peer = connect(&server);
+    let mut part = vec![0; FLOOD];
+    for _ in 0..PARTS {
+        calls.recv_timeout(TIME).unwrap();
+        peer.read_exact(&mut part).unwrap();
+    }
+    assert_eq!(peer.read(&mut part).unwrap(), 0);
+    server.finish();
+}
+
+/// Also what it sent before it was there, or on its way out.
+#[test]
+fn a_session_that_is_done_with_has_sent_everything() {
+    struct Last(Option<Stream>, Option<io::Result<Next>>, mpsc::Sender<()>);
+    impl straumr_server::web::blocking::Session for Last {
+        fn on(&mut self, _: Event) -> io::Result<Next> {
+            self.0.as_mut().unwrap().write_all(&vec![7; FLOOD])?;
+            self.1.take().unwrap()
+        }
+    }
+    impl Drop for Last {
+        fn drop(&mut self) {
+            if let Some(stream) = &mut self.0 {
+                stream.write_all(b"last").unwrap();
+                self.2.send(()).unwrap();
+            }
+        }
+    }
+    for how in ["close", "error", "opening"] {
+        let (gone, left) = mpsc::channel();
+        let (tx, events) = mpsc::sync_channel(4);
+        let (server, connect) = demo(
+            |server| {
+                *server = std::mem::replace(server, Server::new(App::default())).with_events(tx);
+            },
+            move |mut up, _| {
+                let end = || io::Error::new(ErrorKind::InvalidData, "done");
+                if how == "opening" {
+                    up.stream.write_all(&vec![7; FLOOD])?;
+                    up.stream.write_all(b"last")?;
+                    gone.send(()).unwrap();
+                    return Err(end());
+                }
+                let next = if how == "close" {
+                    Ok(Next::Close)
+                } else {
+                    Err(end())
+                };
+                Ok(Last(Some(up.stream), Some(next), gone.clone()))
+            },
+        );
+        let mut peer = connect(&server);
+        // Before the peer has read any of it.
+        left.recv_timeout(TIME).unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert!(
+            got.len() == FLOOD + 4 && got.ends_with(b"\x07last"),
+            "{how}"
+        );
+        if how != "close" {
+            match events.recv_timeout(TIME).unwrap() {
+                ListenerEvent::Failure { error, .. } => {
+                    assert_eq!(error.kind(), ErrorKind::InvalidData);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        server.finish();
+        assert!(events.try_recv().is_err(), "{how}");
+    }
+}
+
+#[test]
+fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
+    use straumr_server::blocking::{Cancelled, FailureCause};
+    for total in [None, Some(SHORT)] {
+        let (tx, events) = mpsc::sync_channel(4);
+        let (server, connect) = demo(
+            |server| {
+                server.config.transport.write_timeout = if total.is_none() {
+                    SHORT
+                } else {
+                    Duration::MAX
+                };
+                server.config.transport.connection_timeout = total;
+                server.admission.max_connections = 1;
+                *server = std::mem::replace(server, Server::new(App::default())).with_events(tx);
+            },
+            |mut up, _| {
+                Ok(move |_: Event| {
+                    up.stream.write_all(&vec![7; FLOOD])?;
+                    Ok(Next::Wait)
+                })
+            },
+        );
+        let peer = connect(&server);
+        let ListenerEvent::Failure { phase, cause, .. } = events.recv_timeout(TIME).unwrap() else {
+            panic!("another event");
+        };
+        let expected = match total {
+            None => (Phase::Upgrade, FailureCause::Timeout),
+            Some(_) => (
+                Phase::Connection,
+                FailureCause::Cancelled(Cancelled::ConnectionDeadline),
+            ),
+        };
+        assert_eq!((phase, cause), expected);
+        // The slot is free although the peer is still there.
+        drop(connect(&server));
+        drop(peer);
+        server.stop.abort();
+        server.ended();
+    }
+}
+
+/// The peer reads none of it until it has sent all. The small messages may
+/// come with the end of the big one or be refused until that is answered.
+#[test]
+fn a_parked_websocket_answers_a_peer_that_sends_first() {
+    let server = Running::start(Server::new(parked(std::sync::Arc::default())));
+    let mut peer = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    let big = vec![7; FLOOD / 2];
+    for round in 0..3 {
+        peer.send_binary(&big).unwrap();
+        for small in 0..10 {
+            peer.send_text(&format!("{round}.{small}")).unwrap();
+        }
+        thread::sleep(SHORT / 4);
+        assert!(matches!(peer.read().unwrap(), Message::Binary(got) if got == big));
+        for small in 0..10 {
+            let expected = format!("{round}.{small}");
+            assert_eq!(peer.read().unwrap().as_text(), Some(&*expected));
+        }
+    }
+    server.stop.shutdown();
+    assert!(matches!(peer.read().unwrap(), Message::Close(_)));
+    assert!(matches!(peer.read(), Err(straumr_ws::Error::Closed)));
+    assert_eq!(server.ended(), 0);
+}
+
+/// It has a queue that is too small, so it waits, but not for ever.
+#[test]
+fn a_session_that_sends_more_than_it_may_leave_waits_for_its_peer() {
+    let (tx, sent) = mpsc::channel();
+    let (server, connect) = demo(
+        |server| server.session_output = 0,
+        move |mut up, _| {
+            let tx = tx.clone();
+            Ok(move |_: Event| {
+                tx.send(Duration::ZERO).unwrap();
+                let start = Instant::now();
+                up.stream.write_all(&vec![7; FLOOD])?;
+                up.stream.close()?;
+                tx.send(start.elapsed()).unwrap();
+                Ok(Next::Close)
+            })
+        },
+    );
+    let mut peer = connect(&server);
+    sent.recv_timeout(TIME).unwrap();
+    thread::sleep(SHORT);
+    let mut got = Vec::new();
+    peer.read_to_end(&mut got).unwrap();
+    assert_eq!(got.len(), FLOOD);
+    assert!(sent.recv_timeout(TIME).unwrap() >= SHORT / 2);
+    server.finish();
+}
+
 #[test]
 fn limited_routes_share_the_app_offload_budget() {
     let mut app = App::default();

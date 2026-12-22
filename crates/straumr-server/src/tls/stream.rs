@@ -32,6 +32,9 @@ struct Wire {
     probe: Option<usize>,
     /// Sending the close_notify, which a stop is no reason to leave out.
     closing: bool,
+    /// Where the output of a parked session goes.
+    #[cfg(feature = "web")]
+    outbox: Option<Arc<crate::web::outbox::Outbox>>,
 }
 
 impl Wire {
@@ -48,6 +51,15 @@ impl Wire {
     fn given_up(&self) -> bool {
         self.slot.as_ref().is_some_and(|(slot, _)| slot.evicted())
             || (!self.closing && self.called_back())
+    }
+
+    /// Shut the write side, behind all output.
+    fn shut(&self) -> io::Result<()> {
+        #[cfg(feature = "web")]
+        if let Some(outbox) = &self.outbox {
+            return outbox.finish();
+        }
+        self.socket.shutdown(std::net::Shutdown::Write)
     }
 
     /// What a stop leaves the connection. Nothing goes on after that.
@@ -121,6 +133,15 @@ impl Read for Wire {
 
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Whole, whether or not there is room. What fails here ends the stream.
+        #[cfg(feature = "web")]
+        if let Some(outbox) = &self.outbox {
+            self.remaining()?;
+            let left = self.write_end.left((self.clock)());
+            if let Some(n) = outbox.push(buf, left)? {
+                return Ok(n);
+            }
+        }
         // The TLS stream cannot resume half a record, so even a probe waits.
         // A shut read side ends no wait for output, on any system.
         let step = if self.slot.is_some() {
@@ -139,6 +160,10 @@ impl Write for Wire {
         )
     }
     fn flush(&mut self) -> io::Result<()> {
+        #[cfg(feature = "web")]
+        if let Some(outbox) = &self.outbox {
+            return outbox.check();
+        }
         Ok(())
     }
 }
@@ -178,6 +203,8 @@ impl Stream {
             write_end: end,
             probe: None,
             closing: false,
+            #[cfg(feature = "web")]
+            outbox: None,
         };
         let tls = TlsStream::new(wire, conn).map_err(|error| match error.kind() {
             // No input came before `end`, or no room for output.
@@ -236,7 +263,12 @@ impl Stream {
         self.tls.get_mut().closing = true;
         self.tls.close()?;
         self.finished = true;
-        self.socket.shutdown(std::net::Shutdown::Write)
+        self.tls.get_mut().shut()
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn queue(&mut self, outbox: Arc<crate::web::outbox::Outbox>) {
+        self.tls.get_mut().outbox = Some(outbox);
     }
 
     fn start(&mut self, read: Duration, write: Duration) {
@@ -339,6 +371,8 @@ mod tests {
             write_end: Deadline::NEVER,
             probe: None,
             closing: false,
+            #[cfg(feature = "web")]
+            outbox: None,
         };
         (peer, wire)
     }

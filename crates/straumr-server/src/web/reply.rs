@@ -347,10 +347,13 @@ impl Reply {
     /// sends something, the [`Notify`](blocking::Notify) is rung, or the
     /// server stops. In between it waits on the server's poller. Reads on
     /// its stream never wait for the peer to send something: they say
-    /// [`WouldBlock`](io::ErrorKind::WouldBlock) when nothing has arrived. What
-    /// has to be sent keeps the thread until the peer takes it, also what TLS
-    /// has to answer in a read, and a peer that does not within the write
-    /// timeout has lost the connection. Other drivers answer 500.
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock) when nothing has arrived.
+    /// Writes do not wait for the peer to take it either, up to
+    /// [`session_output`](blocking::Server::session_output) in one call. The
+    /// server keeps what there is no room for, sends it when there is, and
+    /// calls the session again once the system has all of it. A peer that
+    /// takes nothing for the write timeout has lost the connection. Other
+    /// drivers answer 500.
     ///
     /// ```
     /// use std::{io, sync::{Arc, Mutex}};

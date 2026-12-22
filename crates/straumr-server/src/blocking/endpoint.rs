@@ -245,8 +245,26 @@ impl Endpoint {
         dead_code,
         reason = "for the poll fallback, where epoll and kqueue are missing"
     )]
-    pub(crate) fn poll_fd(&self) -> PollFd<'_> {
-        each!(self, s => PollFd::new(s, READABLE))
+    pub(crate) fn poll_fd(&self, flags: PollFlags) -> PollFd<'_> {
+        each!(self, s => PollFd::new(s, flags))
+    }
+    /// Write what there is room for without waiting. `None` if there is none,
+    /// and never zero of something.
+    #[cfg(feature = "web")]
+    pub(crate) fn try_write(&self, data: &[u8]) -> io::Result<Option<usize>> {
+        loop {
+            return match each!(self, s => write(s, data, Duration::ZERO)) {
+                Ok(0) if !data.is_empty() => Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => Ok(Some(n)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+    }
+    #[cfg(feature = "web")]
+    pub(crate) fn wait_for_room(&self, limit: Duration) -> io::Result<bool> {
+        each!(self, s => wait(s, PollFlags::OUT, limit))
     }
     /// Read what is there without waiting. `None` if nothing is.
     pub(crate) fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {

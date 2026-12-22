@@ -53,6 +53,7 @@ pub mod blocking;
 pub(crate) mod drive;
 #[cfg(unix)]
 mod local;
+pub(crate) mod outbox;
 mod park;
 mod sync;
 pub use crate::blocking::StopToken;
