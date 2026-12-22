@@ -733,8 +733,7 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchF
     use std::error::Error as _;
     use straumr_http::ErrorKind;
     use straumr_http::{BlockingClient, Config, Redirect, Request};
-    let timeout = budget.left();
-    if timeout.is_zero() {
+    if budget.expired() {
         return Err(Failed(crate::PacFetchFailure::Deadline));
     }
     let url = url::Url::parse(location).map_err(|_| Failed(crate::PacFetchFailure::Location))?;
@@ -755,15 +754,16 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchF
         }
         return Ok(bytes);
     }
-    let connector = crate::ProxyConnector::new(crate::Resolver::direct()).with_timeout(timeout);
+    let connector =
+        crate::ProxyConnector::new(crate::Resolver::direct()).with_timeout(Duration::MAX);
     let client = BlockingClient::new(Config {
         connector: Arc::new(HttpConnector::new(connector)),
         clock: Some(Arc::clone(budget.clock())),
         // The budget is the only limit, also when it is long or off.
-        connect_timeout: timeout,
-        head_timeout: timeout,
-        idle_timeout: timeout,
-        total_timeout: budget.left(),
+        connect_timeout: Duration::MAX,
+        head_timeout: Duration::MAX,
+        idle_timeout: Duration::MAX,
+        total_timeout: Duration::MAX,
         redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::REDIRECTS).unwrap()),
         decode: false,
         body_limit: limits::SCRIPT_BYTES as u64,
@@ -771,7 +771,7 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchF
         ..Config::default()
     });
     let request = Request::get(location).map_err(|_| Failed(crate::PacFetchFailure::Location))?;
-    let response = match client.send(request) {
+    let response = match client.send_within(request, budget) {
         Ok(response) => response,
         Err(error) => {
             let source = error.source();
@@ -1065,6 +1065,86 @@ mod tests {
                 crate::PacFetchFailure::TooLong
             ))
         ));
+    }
+
+    /// The time runs out behind each of the first readings of the clock in turn,
+    /// as when the thread is held up there. The request begins among them. What
+    /// a server does after that is no answer: one taken for unreachable would
+    /// send everyone past the proxy for a while.
+    #[test]
+    fn a_fetch_held_up_past_its_end_is_out_of_time() {
+        use std::io::{BufRead, BufReader, Write};
+        struct Held {
+            start: Instant,
+            reads: Mutex<usize>,
+            at: usize,
+        }
+        impl straumr_http::Clock for Held {
+            fn now(&self) -> Instant {
+                let mut reads = self.reads.lock().unwrap();
+                *reads += 1;
+                let held = if *reads > self.at { 10 } else { 0 };
+                self.start + Duration::from_secs(held)
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        thread::spawn(move || {
+            for peer in server.incoming() {
+                let mut peer = BufReader::new(peer.unwrap());
+                let body = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+                // Empty if the client gave up before it asked.
+                let head: Vec<_> = (&mut peer)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                if !head
+                    .first()
+                    .is_some_and(|l| l.starts_with("GET /proxy.pac "))
+                {
+                    continue;
+                }
+                let _sent = write!(
+                    peer.get_mut(),
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let load = |path: &str, at| {
+            let clock = Arc::new(Held {
+                start: crate::tuning::monotonic_now(),
+                reads: Mutex::default(),
+                at,
+            });
+            let runtime = Runtime {
+                clock,
+                tuning: crate::PacTuning::default(),
+            };
+            let budget = Cutoff::after(Arc::clone(&runtime.clock), Duration::from_secs(5));
+            load_source(
+                &Source::Location(format!("http://{address}/{path}")),
+                &budget,
+                &runtime,
+            )
+        };
+        assert!(matches!(load("proxy.pac", usize::MAX), Loaded::Script(_)));
+        assert!(matches!(load("closes", usize::MAX), Loaded::Unreachable));
+        for path in ["proxy.pac", "closes"] {
+            for at in 1..=8 {
+                assert!(
+                    matches!(
+                        load(path, at),
+                        Loaded::Failed(crate::PacFailureCause::Fetch(_))
+                    ),
+                    "{path} held at {at}"
+                );
+            }
+        }
     }
 
     #[test]

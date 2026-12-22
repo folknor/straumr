@@ -22,7 +22,6 @@ use std::{
     time::Duration,
 };
 use straumr_http::{Clock, Cutoff};
-use straumr_time::Limit;
 
 type Observer = dyn Fn(&Target, &Error) + Send + Sync;
 /// Both lists keep the one clock they were made with. An attempt can be on
@@ -465,8 +464,8 @@ impl ProxyConnector {
     pub(crate) fn within(&self, outer: &Cutoff) -> (Cutoff, Budget) {
         let (end, first) = outer.cap(self.timeout);
         let budget = match first {
-            Limit::Added => Budget::Full,
-            Limit::Outer => Budget::Shared,
+            straumr_time::Limit::Added => Budget::Full,
+            straumr_time::Limit::Outer => Budget::Shared,
         };
         (end, budget)
     }

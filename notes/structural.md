@@ -39,44 +39,19 @@ buffered, and a 204 has no body), when a known length survives, how the check of
 a body declared empty goes through it, and whether the blocking server can still
 run a wrapped synchronous source in place. From reading, not run.
 
-## STR-300 - A parked session waits for a peer that takes no output
+## STR-370 - Every empty line starts the wait for freeing idle buffers again
 
-A session of `web::blocking::Server` that is parked costs no thread, but one
-that has to send does until the peer takes it, for as long as the write timeout
-says. Under TLS that includes a read, which may have to answer a key update. The
-poller watches for input only, so output that finds no room cannot wait there,
-and a session's expired write ends its connection for the same reason. A few
-peers that stop reading hold as many threads for ten seconds each by default.
-Move: the stream keeps what it could not send, and the poller watches for room
-as well. The asynchronous TLS stream in `straumr-tls` keeps its place in a
-record already, the blocking one does not. From reading, not run.
-
----
-
-## HTTP
-
-## STR-320 - A PAC fetch gets the time again that passed before its request
-
-`fetch` in `straumr-proxy/src/pac/script.rs` hands what is left of its cutoff to
-an HTTP client as a duration, and `Client::send` starts that from a new reading.
-A worker held up in between by longer than was left fetches past the cutoff, and
-what comes of it is kept for every caller. The clock is the same one, so only
-the time in between is granted twice. Move: a `Request` can carry a `Cutoff`
-that ends it beside its timeout, and the fetch passes its own on. From reading,
-not run.
-
-## STR-350 - The empty lines before a request travel with its head
-
-`ServerConn` and `parse_request_head` keep the empty lines a client may send
-before a request in the head's bytes (`RawHead`), and in the input buffer until
-the request is done. Two things follow. An idle connection that got a stray
-empty line cannot free its input buffer or its field index
-(`Buffer::shrink` refuses unread bytes), whatever `idle_buffer_bytes` says, and
-each such line starts `idle_buffer_timeout` again for the response buffers. And
-`straumr-ws` refuses a WebSocket opening handed over by an HTTP server if an
-empty line came before it (`is_http11` in `src/head.rs` wants the start line at
-offset 0, and a row in `straumr-family-tests` pins that), though that line may
-belong to the request before. Move: the engine consumes the lines and only
-counts them, a head starts with its request line everywhere, `from_parts`
-accepts nothing else, and the check in `straumr-ws` goes. To settle: whether a
-standalone opening may then have them too. From reading, not run.
+`idle_read` in `straumr-server/src/web/blocking.rs` and `src/web/runtime.rs`
+works out when to free an idle connection's buffers (`idle_buffer_timeout`) each
+time it is called, and it is called again after every empty line a client sends
+between requests. Such a line, or half of one, before each time runs out keeps
+the response and block buffers for as long as the connection may be idle, and
+the HTTP engine's as well, though the engine itself no longer holds on to the
+lines. The idle timeout and the budget of the request line bound it. Move: count
+the time from when the connection became idle (`Exchange::idle_since`), and once
+it has passed free the buffers at the next wait. Before the first request there
+is no such moment yet. Two texts still tell of the engine as it was: the comment
+on `Config::idle_buffer_bytes` in `src/web/drive.rs` ("An input buffer in which
+an empty line has arrived stays until the next request is done") and the README
+("An empty line that arrives meanwhile keeps the parse buffer and the index").
+From reading, not run.

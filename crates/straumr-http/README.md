@@ -133,6 +133,11 @@ another. Any other value is a limit, however large.
 All of them run on `Config::clock`. Without one that is the operating system's
 clock for the blocking client, and that of the runtime for the Tokio client.
 
+`BlockingClient::send_within` also ends a request at a `Cutoff` its caller
+already has, on that same clock, the reading of the body included. A Tokio
+caller runs all of that, from `send` to the last read, inside `Cutoff::race`
+instead.
+
 The HTTP/2 control budget counts window updates and limits accumulated credit.
 Very long quiet sessions with frequent peer pings can reach the limit.
 The default HTTP/2 stream cap is 32. Set `ClientLimits::h2_streams` to raise

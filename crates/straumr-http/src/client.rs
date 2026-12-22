@@ -370,11 +370,22 @@ impl Client {
     }
 
     pub async fn send(&self, req: Request) -> Result<Response> {
+        self.send_until(req, None).await
+    }
+
+    async fn send_until(&self, req: Request, outer: Option<&Cutoff>) -> Result<Response> {
         // Once for the whole request: what it leaves with a connection is
         // judged there, on the same time.
         let home = Home::current(self.driver);
         let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
-        let total = Cutoff::after(clock, req.timeout.unwrap_or(self.cfg.total_timeout));
+        let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
+        let total = match outer {
+            None => Cutoff::after(clock, timeout),
+            // Connections are pooled on the client's clock, and are given the
+            // end of the request without one.
+            Some(outer) if Arc::ptr_eq(outer.clock(), &clock) => outer.within(timeout),
+            Some(_) => return Err(Error::new(ErrorKind::Invalid)),
+        };
         let mut hop = Hop {
             origin: Arc::new(req.url.origin()),
             pipe: None,
@@ -401,6 +412,10 @@ impl Client {
             // A declared zero is already a complete body on the wire. Prove
             // EOF before acquiring a connection, even with Expect enabled.
             if request.body.length == Some(0) && !request.body.is_empty() {
+                // The reader is the caller's, and is not begun too late.
+                if total.expired() {
+                    return Err(Error::new(ErrorKind::TotalTimeout));
+                }
                 let mut reader = std::mem::replace(&mut request.body, Body::empty()).open();
                 reader
                     .read(&mut [0])
@@ -602,6 +617,19 @@ impl BlockingClient {
     pub fn send(&self, r: Request) -> Result<BlockingResponse> {
         block_on(self.0.send(r)).map(BlockingResponse)
     }
+
+    /// The same as part of something that ends at `cutoff`, for a caller that
+    /// cannot drop the request while it waits for it. The request ends there
+    /// too, the last read of the body included, if its own timeout is not
+    /// first. A timeout worked out from the time left would count again what
+    /// passes until the request begins.
+    ///
+    /// The cutoff has to be on this client's own clock, the same `Arc`:
+    /// [`Config::clock`], or that of [`Driver::Blocking`] without one. Any other
+    /// is [`ErrorKind::Invalid`], since pooled connections run on that clock.
+    pub fn send_within(&self, r: Request, cutoff: &Cutoff) -> Result<BlockingResponse> {
+        block_on(self.0.send_until(r, Some(cutoff))).map(BlockingResponse)
+    }
 }
 #[cfg(feature = "blocking")]
 impl Default for BlockingClient {
@@ -714,5 +742,72 @@ mod clock_tests {
                 .unwrap()
                 .contains(&(time + Duration::from_secs(2)))
         );
+    }
+
+    /// The connector is given the caller's own end, not one that counts from
+    /// when the request began, and a shorter timeout still holds.
+    #[test]
+    fn a_request_within_a_cutoff_ends_with_it() {
+        /// Moved by hand. Its sleeps never end.
+        struct Manual(Mutex<Instant>);
+        impl Clock for Manual {
+            fn now(&self) -> Instant {
+                *self.0.lock().unwrap()
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        struct Unread;
+        impl AsyncRead for Unread {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                panic!("read too late")
+            }
+        }
+        struct Asked(Mutex<Vec<straumr_time::Deadline>>);
+        impl Connector for Asked {
+            fn connect(&self, target: Target) -> Connect {
+                self.0.lock().unwrap().push(target.deadline.end());
+                Box::pin(async { Err(Error::new(ErrorKind::Connect)) })
+            }
+        }
+        let secs = Duration::from_secs;
+        let start = Instant::now();
+        let time = Arc::new(Manual(Mutex::new(start)));
+        let clock: Arc<dyn Clock> = Arc::<Manual>::clone(&time);
+        let asked = Arc::new(Asked(Mutex::default()));
+        let client = BlockingClient::new(Config {
+            clock: Some(Arc::clone(&clock)),
+            connector: Arc::<Asked>::clone(&asked),
+            connect_timeout: Duration::MAX,
+            ..Config::default()
+        });
+        let send = |timeout, cutoff: &Cutoff| {
+            let mut request = Request::get("http://a.test/").unwrap();
+            request.timeout = Some(timeout);
+            client.send_within(request, cutoff).err().unwrap().kind()
+        };
+        let cutoff = Cutoff::after(clock, secs(5));
+        *time.0.lock().unwrap() += secs(2);
+        assert_eq!(send(Duration::MAX, &cutoff), ErrorKind::Connect);
+        assert_eq!(send(secs(1), &cutoff), ErrorKind::Connect);
+        *time.0.lock().unwrap() += secs(3);
+        assert_eq!(send(Duration::MAX, &cutoff), ErrorKind::TotalTimeout);
+        let other = Cutoff::after(Driver::Blocking.clock(), secs(5));
+        assert_eq!(send(Duration::MAX, &other), ErrorKind::Invalid);
+        let ends = [5, 3].map(|s| straumr_time::Deadline::at(start + secs(s)));
+        assert_eq!(*asked.0.lock().unwrap(), ends);
+
+        // Without a clock of its own the client is on its driver's.
+        let client = BlockingClient::default();
+        let spent = Cutoff::after(Driver::Blocking.clock(), Duration::ZERO);
+        let mut request = Request::get("http://127.0.0.1/").unwrap();
+        request.body = Body::stream(Unread, Some(0));
+        let error = client.send_within(request, &spent).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
     }
 }
