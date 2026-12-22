@@ -20,20 +20,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ---
 
-## HTTP core
-
-## STR-680 - A dial to a closed local port can reach itself
-
-If nothing listens on a port of this host that is in the range the system chooses local
-ports from, the system can choose that very port for a connect to it. TCP then connects
-the socket to itself, as a simultaneous open, and `settled` in
-`straumr-http/src/socket/connect.rs` takes it for a connection. The client then reads its
-own request as the answer, which is `Protocol` and not a refusal, and straumr-proxy takes a
-proxy that is down for one that answered. The port stays taken too, so a server that
-restarts there cannot bind. Rare per try, and met by whoever polls a local server until it
-is up. Move: a socket whose local and peer address are the same is closed and tried again
-with another one. The retry has to go around `settled` too, not only around `begin`. From reading, not run.
-
 ## TLS
 
 ## STR-500 - The ResponderID of an OCSP response is neither checked nor always right
@@ -80,16 +66,6 @@ still read, each request that comes with a little data adds another answer, up t
 fails with `PeerFlood`. Seen in a test of `TlsStream`. An answer that is still in the
 engine's queue could cover the later requests.
 
-## STR-670 - Users of straumr-http cannot set the issuer policy without building the configuration
-
-`TlsPolicy` in `straumr-http/src/tls.rs` has overrides for Extended Master Secret, entropy
-and the clock that hold for every constructor. `straumr_tls::tls::IssuerPolicy` can only
-be set with `TlsPolicy::custom`, which gives up `with_roots`, `with_system_trust` and the
-lazily loaded default. Two groups will want it before W4 of the post-quantum plan: whoever
-exercises `refuse_p256()` before the default changes in March 2027, and whoever has a
-private P-256 authority after it. The proxy and WebSocket dialers share the type. Move:
-one more override there, applied like the others in `TlsPolicy::config`.
-
 ## STR-610 - A TLS 1.2 peer can refuse the ECDSA signature it asked for
 
 TLS 1.2 and 1.3 give the same scheme numbers to different algorithms: ECDSA with a hash
@@ -128,7 +104,36 @@ schemes, which RFC 8446 section 4.2.3 does not allow. Move: refuse the first in 
 decoder and the second in `Config::validate`. The policy of W4 in the post-quantum plan
 settles the second anyway. From reading, not run.
 
+## STR-710 - P-384 has no precomputed table for its base point, and most clients pay for it
+
+A client that offers TLS 1.3 with the default groups shares a P-384 key in its first hello,
+even if the server then takes the hybrid or TLS 1.2.
+`mul_generator` in `straumr-tls/src/ec/weierstrass.rs` is the general constant-time
+multiplication, which builds its table of 16 points anew each time, while P-256 has a precomputed table (`ec/p256_gtable.rs`) and
+X25519 one of its own. On a Ryzen 9 9950X3D2 that share takes about 220 of the 240 us of a
+first ClientHello (`brokkr bench tls-key-exchange`); it is probably several times as much on
+Sandy Bridge, where nobody has measured it. A server that settles on P-384 pays it as well,
+and so does every P-384 signature. Move: a fixed-base table for P-384, read by a masked scan
+of whole rows as the one for P-256 is, which saves all the doublings. P-521 could share the
+code. The general multiplication of the peer's point stays as it is.
+
 ## Proxy
+
+## STR-720 - What is known of a proxy's Digest nonce can be lost and starts over
+
+A login keeps the last Digest nonce with its count and with whether its one renewal was
+used up, so that a password that never worked is not sent for ever. Two paths of
+straumr-proxy lose it. `Attempt::initial` in `auth/attempt.rs` begins without it if a
+`LoginProvider` wants the proxy: the next connection asks without a login, and what it is
+offered then counts as new, the same nonce included, or is Basic, although the proxy was
+known to want Digest. With a provider that logs in as somebody else, the nonce of a
+challenge is also lost if a budget ends the handshake before the password has its turn.
+And `Logins::entry` in `logins.rs` drops entries that nobody uses
+once there are `LOGIN_SWEEP` of them, those with a used-up renewal too. Neither sends a
+password that the proxy has plainly refused. Each allows a few more tries where a proxy
+always says `stale=true`. Move: give the kept session to the attempt in the first case, to
+answer with if Digest is what the proxy offers; keep such entries in the second as those
+with a backoff are kept. From reading, not run.
 
 ## STR-401 - An inline PAC script of macOS is not read
 

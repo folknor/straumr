@@ -34,6 +34,7 @@ pub struct TlsPolicy {
     ems: Option<bool>,
     entropy: Option<Arc<dyn straumr_tls::tls::EntropySource>>,
     clock: Option<Arc<dyn straumr_tls::tls::Clock>>,
+    issuers: Option<straumr_tls::tls::IssuerPolicy>,
 }
 impl fmt::Debug for TlsPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -123,6 +124,18 @@ impl TlsPolicy {
         self
     }
 
+    /// Which keys the authorities above a peer's certificate may have, whatever the
+    /// configuration says, for every constructor. See
+    /// [`IssuerPolicy`](straumr_tls::tls::IssuerPolicy).
+    ///
+    /// A verifier of the caller's own that cannot say which path it accepted fails
+    /// with a policy that refuses anything, before a dial. If no certificate is
+    /// verified, neither are the authorities.
+    pub fn with_issuer_policy(mut self, policy: straumr_tls::tls::IssuerPolicy) -> Self {
+        self.issuers = Some(policy);
+        self
+    }
+
     /// Build the client session for a server name, offering these ALPN
     /// protocols, before anything is dialled for it: whatever fails here is a
     /// setting that cannot be used, and no peer's fault.
@@ -179,7 +192,11 @@ impl TlsPolicy {
                 .build()
                 .map_err(unusable)?
         };
-        if self.ems.is_none() && self.entropy.is_none() && self.clock.is_none() {
+        if self.ems.is_none()
+            && self.entropy.is_none()
+            && self.clock.is_none()
+            && self.issuers.is_none()
+        {
             return Ok(config);
         }
         let mut builder = config.to_builder();
@@ -191,6 +208,9 @@ impl TlsPolicy {
         }
         if let Some(clock) = &self.clock {
             builder = builder.clock(Arc::clone(clock));
+        }
+        if let Some(issuers) = &self.issuers {
+            builder = builder.issuer_policy(issuers.clone());
         }
         builder.build().map_err(unusable)
     }
@@ -436,6 +456,98 @@ mod tests {
         assert!(ems(
             &TlsPolicy::custom(move |_, _| lax(false)).require_extended_master_secret(true)
         ));
+    }
+
+    /// The override reaches a handshake whichever constructor built the policy, and
+    /// a policy without one leaves alone what a factory chose.
+    #[test]
+    fn issuers_are_judged_by_the_override_or_else_the_configuration() {
+        use straumr_tls::{
+            ec::{BoxedEcdsaPrivateKey, CurveId},
+            rng::OsRng,
+            tls::{CertificateReason, IssuerPolicy},
+            x509::{CertSigner, DistinguishedName},
+        };
+        let key = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let [from, to] = [now - day, now + day * 90].map(|at| Time::from_unix(at.as_secs()));
+        let valid = Validity::new(from, to);
+        let name = DistinguishedName::common_name;
+        // An authority with a P-256 key, and a server below it.
+        let (authority, leaf) = (key(CurveId::P256), key(CurveId::P256));
+        let signer = CertSigner::Ecdsa(&authority);
+        let root =
+            Certificate::self_signed_general(&signer, &name("ca"), &valid, 1, true, &[]).unwrap();
+        let cert = Certificate::issue_general(
+            &signer,
+            &name("ca"),
+            &name("a.test"),
+            &straumr_tls::x509::AnyPublicKey::Ecdsa(leaf.public_key()),
+            &valid,
+            2,
+            false,
+            &["a.test"],
+        )
+        .unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_der(root.to_der().to_vec()).unwrap();
+        let server = Config::builder()
+            .os_rng()
+            .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(leaf))
+            .build()
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                drop(straumr_tls::TlsStream::new(
+                    socket,
+                    Connection::server(&server).unwrap(),
+                ));
+            }
+        });
+        let strict = {
+            let roots = roots.clone();
+            TlsPolicy::custom(move |name, _| {
+                let config = Config::builder().os_rng().roots(roots.clone());
+                let config = config.issuer_policy(IssuerPolicy::refuse_p256());
+                config.server_name(name).build().map_err(unusable)
+            })
+        };
+        let given = TlsPolicy::with_roots(roots);
+        let refuse = |policy: &TlsPolicy| {
+            policy
+                .clone()
+                .with_issuer_policy(IssuerPolicy::refuse_p256())
+        };
+        for (policy, refused) in [
+            (refuse(&given), true),
+            (given, false),
+            (
+                strict
+                    .clone()
+                    .with_issuer_policy(IssuerPolicy::accept_p256()),
+                false,
+            ),
+            (strict, true),
+            (
+                refuse(&TlsPolicy::dangerously_accept_invalid_certificates()),
+                false,
+            ),
+        ] {
+            let result = futures_lite::future::block_on(async {
+                let io = async_io::Async::<TcpStream>::connect(address)
+                    .await
+                    .unwrap();
+                policy.connect(io, "a.test", &[]).await
+            });
+            let reason = result.err().map(|e| {
+                let error = Error::of(&e).unwrap().certificate().unwrap();
+                error.reason().clone()
+            });
+            assert_eq!(reason, refused.then_some(CertificateReason::P256Issuer));
+        }
     }
 
     #[cfg(feature = "system-trust")]

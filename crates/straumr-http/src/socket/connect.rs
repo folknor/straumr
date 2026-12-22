@@ -12,7 +12,7 @@ pub enum DialError {
     /// This side failed: a socket could not be made or set up, a local policy
     /// forbade the connection, or a resource ran out. That is also said when
     /// several sockets in a row got a local port that was taken for this
-    /// address.
+    /// address, or connected to themselves.
     Local(io::Error),
     /// No address can be used from this host, such as an IPv6 address on a
     /// host without IPv6, or the network is down. It says nothing about the
@@ -208,15 +208,15 @@ fn pending(e: &io::Error) -> bool {
 /// reports a socket as writable only once the connect is over.
 ///
 /// `WouldBlock` asks the reactor to wait for the socket again, and nothing
-/// else is an outer error.
-fn settled(socket: &socket2::SockRef<'_>) -> io::Result<Result<(), DialError>> {
+/// else is an outer error. The address is that of the peer.
+fn settled(socket: &socket2::SockRef<'_>) -> io::Result<Result<socket2::SockAddr, DialError>> {
     match socket.take_error() {
         Err(e) => return Ok(Err(DialError::Local(e))),
         Ok(Some(e)) => return Ok(Err(DialError::of_system(e))),
         Ok(None) => {}
     }
     match socket.peer_addr() {
-        Ok(_) => Ok(Ok(())),
+        Ok(peer) => Ok(Ok(peer)),
         Err(e) if e.kind() == io::ErrorKind::NotConnected || pending(&e) => {
             Err(io::ErrorKind::WouldBlock.into())
         }
@@ -260,30 +260,78 @@ fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Soc
     Ok(socket)
 }
 
-/// How many sockets are tried for one address before a taken port is a failure.
+/// How many sockets are tried for one address before an unusable port is a
+/// failure.
 const PORT_TRIES: usize = 3;
 
-/// Begin a connect. The system chooses the local port, and macOS and Windows can
-/// refuse the pair of ports and addresses that this makes, because a connection
-/// in `TIME_WAIT` still has it for one. Nothing was sent then, and another
-/// socket gets another port, so that is worth trying, if there is time. What
-/// becomes of the last socket is all that counts.
-fn begin<S>(
+/// Why one socket gave no connection.
+enum Fault {
+    /// The local port that the system chose will not do, and another socket gets
+    /// another.
+    Port(io::Error),
+    Final(DialError),
+}
+impl From<DialError> for Fault {
+    fn from(e: DialError) -> Self {
+        match e {
+            DialError::Local(e) if e.kind() == io::ErrorKind::AddrInUse => Self::Port(e),
+            e => Self::Final(e),
+        }
+    }
+}
+
+/// Connect with one socket after the other until the local port is no trouble, if
+/// there is time. What becomes of the last socket is all that counts.
+///
+/// macOS and Windows can refuse the pair of ports and addresses that the port
+/// makes, because a connection in `TIME_WAIT` still has it for one. And the port
+/// can be the very one that is dialled on this host: see [`to_itself`].
+async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
     cutoff: &Cutoff,
-    mut prepare: impl FnMut() -> Result<S, DialError>,
-    connect: impl Fn(&S) -> io::Result<()>,
+    mut connect: impl FnMut() -> F,
 ) -> Result<S, DialError> {
     let mut left = PORT_TRIES;
     loop {
-        let socket = prepare()?;
         left -= 1;
-        match connect(&socket) {
-            Ok(()) => return Ok(socket),
-            Err(e) if pending(&e) => return Ok(socket),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && left > 0 && !cutoff.expired() => {}
-            Err(e) => return Err(DialError::of_system(e)),
+        match connect().await {
+            Ok(socket) => return Ok(socket),
+            Err(Fault::Port(_)) if left > 0 && !cutoff.expired() => {}
+            Err(Fault::Port(e)) => return Err(DialError::Local(e)),
+            Err(Fault::Final(e)) => return Err(e),
         }
     }
+}
+
+/// Begin a connect. Nothing was sent if the port is taken.
+fn begin(result: io::Result<()>) -> Result<(), Fault> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if pending(&e) => Ok(()),
+        Err(e) => Err(DialError::of_system(e).into()),
+    }
+}
+
+/// Whether a TCP socket is connected to itself. If nobody listens on a port of this
+/// host, the system can choose that port for the socket that connects to it, and TCP
+/// then takes the two ends for a simultaneous open. The client would read its own
+/// request as the answer.
+fn to_itself(local: &socket2::SockAddr, peer: &socket2::SockAddr) -> bool {
+    let end = |a: &socket2::SockAddr| a.as_socket().map(|a| (a.ip(), a.port()));
+    end(local).is_some() && end(local) == end(peer)
+}
+
+/// Check a connection that is there. One to itself is given up with a reset, so
+/// that it does not keep the port from a server that comes back.
+///
+/// `peer` is the address that the connection was found to have. Asked again, a
+/// socket whose peer has gone since could say that it has none.
+fn check(socket: &socket2::SockRef<'_>, peer: &socket2::SockAddr) -> Result<(), Fault> {
+    let local = socket.local_addr().map_err(DialError::Local)?;
+    if !to_itself(&local, peer) {
+        return Ok(());
+    }
+    drop(socket.set_linger(Some(Duration::ZERO)));
+    Err(Fault::Port(io::ErrorKind::AddrInUse.into()))
 }
 
 /// Wait for a connect in progress. The reactor's own failures (registering,
@@ -295,20 +343,22 @@ macro_rules! on_async_io {
         // `write_with` asks first and waits after. Tokio's `async_io` waits
         // first by itself.
         s.writable().await.map_err(DialError::Local)?;
-        s.write_with(|s| settled(&s.into()))
+        let peer = s
+            .write_with(|s| settled(&s.into()))
             .await
             .map_err(DialError::Local)??;
-        s
+        (s, peer)
     }};
 }
 #[cfg(feature = "tokio")]
 macro_rules! on_tokio {
     ($stream:expr, $type:ty) => {{
         let s = <$type>::from_std($stream).map_err(DialError::Local)?;
-        s.async_io(tokio::io::Interest::WRITABLE, || settled(&(&s).into()))
+        let peer = s
+            .async_io(tokio::io::Interest::WRITABLE, || settled(&(&s).into()))
             .await
             .map_err(DialError::Local)??;
-        tokio_util::compat::TokioAsyncReadCompatExt::compat(s)
+        (tokio_util::compat::TokioAsyncReadCompatExt::compat(s), peer)
     }};
 }
 
@@ -318,15 +368,26 @@ pub(super) async fn connect(
     keepalive: Option<Duration>,
     cutoff: Cutoff,
 ) -> Result<Socket, DialError> {
-    let to = addr.into();
-    let socket = begin(&cutoff, || prepare(addr, keepalive), |s| s.connect(&to))?;
-    let stream = std::net::TcpStream::from(socket);
-    Ok(match reactor {
-        #[cfg(feature = "blocking")]
-        Driver::Blocking => Socket::AsyncIo(on_async_io!(stream).into()),
-        #[cfg(feature = "tokio")]
-        Driver::Tokio => Socket::Tokio(on_tokio!(stream, tokio::net::TcpStream)),
+    with_a_port(&cutoff, || async move {
+        let socket = prepare(addr, keepalive)?;
+        begin(socket.connect(&addr.into()))?;
+        let stream = std::net::TcpStream::from(socket);
+        Ok(match reactor {
+            #[cfg(feature = "blocking")]
+            Driver::Blocking => {
+                let (s, peer) = on_async_io!(stream);
+                check(&(&s).into(), &peer)?;
+                Socket::AsyncIo(s.into())
+            }
+            #[cfg(feature = "tokio")]
+            Driver::Tokio => {
+                let (s, peer) = on_tokio!(stream, tokio::net::TcpStream);
+                check(&s.get_ref().into(), &peer)?;
+                Socket::Tokio(s)
+            }
+        })
     })
+    .await
 }
 
 /// The address of a Unix socket, or `None` for a path that cannot be one: empty,
@@ -361,12 +422,13 @@ pub(crate) async fn connect_unix(
         Err(e) if !pending(&e) => return Err(DialError::of_system(e)),
         _ => {}
     }
-    let stream = std::os::unix::net::UnixStream::from(socket);
+    // The direct conversion needs a feature of socket2 that this crate leaves off.
+    let stream = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(socket));
     Ok(match reactor {
         #[cfg(feature = "blocking")]
-        Driver::Blocking => Box::new(async_net::unix::UnixStream::from(on_async_io!(stream))),
+        Driver::Blocking => Box::new(async_net::unix::UnixStream::from(on_async_io!(stream).0)),
         #[cfg(feature = "tokio")]
-        Driver::Tokio => Box::new(on_tokio!(stream, tokio::net::UnixStream)),
+        Driver::Tokio => Box::new(on_tokio!(stream, tokio::net::UnixStream).0),
     })
 }
 
@@ -455,12 +517,11 @@ mod tests {
         assert!(DialError::Expired.source().is_none());
     }
 
-    /// A port that is taken is this host's trouble, and another socket has
+    /// A port that will not do is this host's trouble, and another socket has
     /// another. What the last socket meets is what is told.
     #[test]
     fn a_taken_port_is_tried_again_with_another_socket() {
         use io::ErrorKind::{AddrInUse, AddrNotAvailable, ConnectionRefused};
-        use std::cell::Cell;
         struct Still(std::time::Instant);
         impl crate::Clock for Still {
             fn now(&self) -> std::time::Instant {
@@ -482,32 +543,46 @@ mod tests {
             (&long, &[Some(AddrNotAvailable), None], 1, "no route"),
             (&over, &[taken, None], 1, "local"),
         ] {
-            // How many there are, and how many at once.
-            let (made, open) = (Cell::new(0), Cell::new(0));
-            struct Counted<'a>(&'a Cell<usize>, usize);
-            impl Drop for Counted<'_> {
-                fn drop(&mut self) {
-                    self.0.set(self.0.get() - 1);
-                }
-            }
-            let prepare = || {
-                assert_eq!(open.replace(1), 0, "the one before is still open");
-                made.set(made.get() + 1);
-                Ok(Counted(&open, made.get() - 1))
-            };
-            let result = begin(cutoff, prepare, |socket| match steps[socket.1] {
-                Some(kind) => Err(kind.into()),
-                None => Ok(()),
-            });
+            let mut made = 0;
+            let result = futures_lite::future::block_on(with_a_port(cutoff, || {
+                made += 1;
+                let step = steps[made - 1];
+                async move { begin(step.map_or(Ok(()), |kind| Err(kind.into()))) }
+            }));
             let got = match result {
-                Ok(_) => "ok",
+                Ok(()) => "ok",
                 Err(DialError::Local(_)) => "local",
                 Err(DialError::Unreachable(_)) => "unreachable",
                 Err(DialError::NoRoute(_)) => "no route",
                 Err(e) => panic!("{e:?}"),
             };
-            assert_eq!((got, made.get()), (expected, sockets), "{steps:?}");
+            assert_eq!((got, made), (expected, sockets), "{steps:?}");
         }
+    }
+
+    /// Bound to the port first, as the system does with one of its choice.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_connected_to_itself_is_no_connection() {
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let socket = prepare(any, None).unwrap();
+        socket.set_nonblocking(false).unwrap();
+        socket.bind(&any.into()).unwrap();
+        let own = socket.local_addr().unwrap();
+        socket.connect(&own).unwrap();
+        assert!(matches!(
+            check(&(&socket).into(), &own),
+            Err(Fault::Port(_))
+        ));
+        drop(socket);
+        // The port is free at once, without `SO_REUSEADDR`.
+        let server = prepare(any, None).unwrap();
+        server.bind(&own).unwrap();
+        server.listen(1).unwrap();
+        let client = prepare(any, None).unwrap();
+        client.set_nonblocking(false).unwrap();
+        client.connect(&own).unwrap();
+        assert!(check(&(&client).into(), &own).is_ok());
     }
 
     #[cfg(all(unix, feature = "high-level-client"))]
