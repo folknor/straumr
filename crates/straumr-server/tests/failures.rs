@@ -428,13 +428,17 @@ fn a_layer_sees_the_status_that_goes_out() {
 /// The answer to one failed upload is not the answer to another.
 #[test]
 fn an_upload_answers_for_itself_alone() {
-    // Whether the client's upload fails, and that of the layer's request.
-    for (outer, inner, status) in [
-        (true, true, 400),
-        (true, false, 400),
-        (false, true, 409),
-        (false, false, 200),
+    // Whether the client's upload fails, and the size of the layer's: one byte
+    // is fine, two fail when read, and ten are too many for the route.
+    for (outer, size, status) in [
+        (true, 1, 400),
+        (true, 2, 400),
+        (true, 10, 400),
+        (false, 1, 200),
+        (false, 2, 409),
+        (false, 10, 409),
     ] {
+        let inner = size > 1;
         // The layer's request gets a 413, and the client a 400.
         let mut app = App::default();
         app.route(Method::POST, "/", BodyLimit(9), |req| async {
@@ -460,7 +464,7 @@ fn an_upload_answers_for_itself_alone() {
                 let mut out = Vec::new();
                 let read = futures_lite::AsyncReadExt::read_to_end(&mut req.body, &mut out);
                 assert_eq!(read.await.is_err(), outer);
-                let data = vec![0; if inner { 2 } else { 1 }];
+                let data = vec![0; size];
                 let reply = next.run(Request::new(head("POST /"), data)).await;
                 tx.send(reply.upload_failure().is_some()).unwrap();
                 assert_eq!(reply.response().status() == 413, inner);
@@ -480,8 +484,8 @@ fn an_upload_answers_for_itself_alone() {
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
         assert_eq!(out.contains("connection: close"), outer, "{out}");
-        // The inner layer first.
-        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [inner, outer]);
+        // The inner layer first. A body that is refused has not failed.
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [size == 2, outer]);
     }
 }
 

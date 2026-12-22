@@ -92,7 +92,7 @@ use crate::{
     Response, ServerConn, UploadLimit,
     events::Whose,
     exchange::{
-        BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadPump, UploadStep,
+        BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadPump, UploadStep, declared_length,
         expectation_refusal, head_out,
     },
     failure::Failed,
@@ -443,7 +443,7 @@ impl Driver {
         let body = if framing == BodyFraming::None {
             // Nothing to wait for, so no budget can run out.
             Ok(Vec::new())
-        } else if budget.admit(framing, None).is_err() {
+        } else if budget.admit(declared_length(framing)).is_err() {
             Err(BodyError::TooLarge)
         } else {
             self.collect(stream, conn, deadline, budget, expect)?

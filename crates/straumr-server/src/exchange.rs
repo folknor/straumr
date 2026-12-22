@@ -38,49 +38,84 @@ impl From<HandoffRefused> for io::Error {
     }
 }
 
-pub(crate) struct BodyBudget(u64);
+/// How much of one body may be read, counted from its first byte whoever reads
+/// it. `consumed` exceeds `ceiling` only after a refusal.
+pub(crate) struct BodyBudget {
+    ceiling: u64,
+    consumed: u64,
+}
 
 #[derive(Debug)]
 pub(crate) struct TooLarge;
 
-impl BodyBudget {
-    pub(crate) fn collection(limit: BodyLimit) -> BodyBudget {
-        // Even on a narrow target a single Vec must be addressable.
-        BodyBudget(limit.0.min(isize::MAX as u64))
-    }
-    #[cfg(feature = "web")]
-    pub(crate) fn streaming(limit: BodyLimit) -> BodyBudget {
-        BodyBudget(limit.0)
-    }
+/// The most that one Vec can hold, also on a narrow target.
+fn addressable(limit: BodyLimit) -> u64 {
+    limit.0.min(isize::MAX as u64)
 }
 
 impl BodyBudget {
-    /// Admission checks both the wire declaration and any independently
-    /// known in-process length. Neither spends bytes before they are read.
-    pub(crate) fn admit(&self, framing: BodyFraming, known: Option<u64>) -> Result<(), TooLarge> {
-        if matches!(framing, BodyFraming::Length(n) if n > self.0)
-            || known.is_some_and(|n| n > self.0)
-        {
+    pub(crate) fn collection(limit: BodyLimit) -> BodyBudget {
+        BodyBudget {
+            ceiling: addressable(limit),
+            consumed: 0,
+        }
+    }
+    #[cfg(feature = "web")]
+    pub(crate) fn unlimited() -> BodyBudget {
+        BodyBudget {
+            ceiling: u64::MAX,
+            consumed: 0,
+        }
+    }
+
+    /// Refuse a body that is known to be too long. This spends nothing.
+    pub(crate) fn admit(&self, length: Option<u64>) -> Result<(), TooLarge> {
+        if length.is_some_and(|n| n > self.ceiling) {
             Err(TooLarge)
         } else {
             Ok(())
         }
     }
 
+    /// Hold the body to one more limit, or refuse it if it is known to be, or
+    /// has already been, longer. A second time changes nothing, and a body that
+    /// was refused stays so under a wider limit.
+    #[cfg(feature = "web")]
+    pub(crate) fn restrict(
+        &mut self,
+        limit: BodyLimit,
+        length: Option<u64>,
+    ) -> Result<(), TooLarge> {
+        self.ceiling = self.ceiling.min(limit.0);
+        self.admit(Some(self.consumed))?;
+        self.admit(length)
+    }
+
     pub(crate) fn take(&mut self, n: usize) -> Result<(), TooLarge> {
-        self.0 = self.0.checked_sub(n as u64).ok_or(TooLarge)?;
+        let consumed = self.consumed.checked_add(n as u64);
+        self.consumed = consumed.filter(|n| *n <= self.ceiling).ok_or(TooLarge)?;
         Ok(())
     }
 
+    /// The cap is on what is still to be read.
     #[cfg(feature = "web")]
     pub(crate) fn restrict_collection(&mut self, cap: BodyLimit) {
-        self.0 = self.0.min(BodyBudget::collection(cap).0);
+        let end = self.consumed.saturating_add(addressable(cap));
+        self.ceiling = self.ceiling.min(end);
     }
 
     /// Probe one byte past the limit to distinguish exact EOF from overflow.
     #[cfg(feature = "web")]
     pub(crate) fn read_size(&self, available: usize) -> usize {
-        available.min(usize::try_from(self.0.saturating_add(1)).unwrap_or(usize::MAX))
+        let left = self.ceiling.saturating_sub(self.consumed);
+        available.min(usize::try_from(left.saturating_add(1)).unwrap_or(usize::MAX))
+    }
+}
+
+pub(crate) fn declared_length(framing: BodyFraming) -> Option<u64> {
+    match framing {
+        BodyFraming::Length(n) => Some(n),
+        _ => None,
     }
 }
 
@@ -150,8 +185,23 @@ pub(crate) fn prepare<'a>(
         .map_err(|e| Failed::application(io::Error::new(io::ErrorKind::InvalidInput, e)))
 }
 
+/// Write the head of an answer that the server has made itself, in place of one
+/// that cannot be sent. There is nothing to put in the place of this one.
+pub(crate) fn instead(
+    conn: &mut ServerConn,
+    response: Response,
+    date: &HttpDate,
+    out: &mut Vec<u8>,
+) -> Result<(BodyPlan, Response), Failed> {
+    out.clear();
+    let prepared = prepare(conn, &response).map_err(|failed| Failed::internal(failed.error))?;
+    let plan = prepared.commit(Some(date), out);
+    Ok((plan, response))
+}
+
 /// Driver preflight and engine validation share one recovery point. Report the
-/// original error once, then propagate any failure of the fallback itself.
+/// original error once, then propagate any failure of the fallback itself. For
+/// drivers without a policy of their own for the fallback.
 pub(crate) fn head_out(
     conn: &mut ServerConn,
     candidate: Result<Response, Failed>,
@@ -160,13 +210,13 @@ pub(crate) fn head_out(
     report: impl FnOnce(Failed),
 ) -> Result<(BodyPlan, Response), Failed> {
     out.clear();
-    let mut write = |response: Response| {
+    let sent = candidate.and_then(|response| {
         let plan = prepare(conn, &response)?.commit(Some(date), out);
         Ok((plan, response))
-    };
-    candidate.and_then(&mut write).or_else(|error| {
+    });
+    sent.or_else(|error| {
         report(error);
-        write(crate::invalid_response()).map_err(|failed| Failed::internal(failed.error))
+        instead(conn, crate::invalid_response(), date, out)
     })
 }
 
@@ -368,16 +418,18 @@ impl UploadState {
     pub fn wire(framing: BodyFraming, total: Deadline, now: fn() -> Instant) -> Self {
         Self {
             flow: std::sync::Mutex::new(UploadFlow {
-                left: match framing {
-                    BodyFraming::Length(n) => Some(n),
-                    _ => None,
-                },
+                left: declared_length(framing),
                 read: framing == BodyFraming::None,
                 ..UploadFlow::default()
             }),
             total: Some((total, now)),
             ..Self::default()
         }
+    }
+    /// The declared bytes that are still to be delivered. Before the first
+    /// read that is the declared length.
+    pub fn left(&self) -> Option<u64> {
+        self.flow().left
     }
     pub fn total(&self) -> Deadline {
         self.total.map_or(Deadline::NEVER, |(end, _)| end)

@@ -7,8 +7,7 @@ use crate::{
         transport::{Conn, Socket},
     },
     exchange::{
-        Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting, head_out,
-        prepare,
+        Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting, instead, prepare,
     },
     failure::{Failed, Kept, silent},
     time::Deadline,
@@ -795,17 +794,18 @@ async fn answer(
     let (plan, mut admitted) = match sent {
         Ok(sent) => sent,
         Err(unsent) => {
-            let instead = match unsent {
+            let response = match unsent {
                 Unsent::Gone(failed) => return Err(failed),
-                Unsent::Refused(failed) => Err(failed),
-                Unsent::Busy => {
-                    let busy = crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE);
-                    Ok(app.decorate(busy.into()).response)
+                Unsent::Refused(failed) => {
+                    whose.failure(Phase::Response, failed);
+                    crate::invalid_response()
                 }
+                Unsent::Busy => crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE),
             };
-            let (plan, response) = head_out(c, instead, &clocks.date(), out, |failed| {
-                whose.failure(Phase::Response, failed);
-            })?;
+            // What the discarded reply had of these headers does not count: an
+            // invalid one has lost every header that came after its error.
+            let response = app.decorate(response.into()).response;
+            let (plan, response) = instead(c, response, &clocks.date(), out)?;
             reply = Reply::from(response);
             (plan, None)
         }

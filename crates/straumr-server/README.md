@@ -45,8 +45,10 @@ fn main() -> std::io::Result<()> {
 and a time budget per phase. Use the `Limits::try_with_*` setters for
 configuration values that need range validation. The blocking server and
 stub both use `Config::collection_limit`. Set this, each web route limit, and
-the cap passed to `Body::collect` in decoded bytes with `BodyLimit(n)`. Collecting
-after a partial read still respects the route's remaining budget.
+the cap passed to `Body::collect` in decoded bytes with `BodyLimit(n)`. A route's
+limit is on the whole body, from its first byte and whoever reads it, and on one that
+a layer puts in its place. An upload passed on to another `App` keeps the limits it
+has met, so the narrowest one applies, whether its length was declared or not.
 
 Both server configurations group clocks, TCP options and connection, write
 and linger budgets under `transport`. A zero linger timeout skips discarding
@@ -159,8 +161,10 @@ idle keep-alive connections make room for new peers. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
 If an upload has failed by the time a reply is there, middleware sees the status
-that the client gets for it. A layer further out can still change that, and a reply
-that cannot be sent becomes a 500 or 503 after them all. `reply.timed_out()` says that a request deadline made it (503), and
+that the client gets for it. A layer further out can still change that, or was given another upload that has failed
+itself and then counts, and a reply
+that cannot be sent becomes a 500 or 503 after them all, with the headers of
+`permissive_cors` if the app has that, but none that a layer has added. `reply.timed_out()` says that a request deadline made it (503), and
 `reply.upload_failure()` how the upload failed, if it did. Both can be true of one
 request. An upload failure forces close. A
 buffered application error keeps its status and content. For other replies,

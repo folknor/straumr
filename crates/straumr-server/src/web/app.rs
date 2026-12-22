@@ -9,6 +9,8 @@ type Layer = Arc<dyn Fn(Request, Next) -> Task<Reply> + Send + Sync>;
 pub struct Next {
     layers: std::vec::IntoIter<Layer>,
     handler: Handler,
+    /// Of the route that was found, for every body on its way there.
+    limit: Option<BodyLimit>,
     /// Where the rest of the chain may block. It belongs to the chain and not
     /// to the request, which a layer may replace, or give to another app with
     /// a limit of its own.
@@ -20,12 +22,31 @@ pub struct Next {
 impl Next {
     /// If the upload has failed by the time the reply is there, that has the
     /// status the client is going to get, unless a layer further out makes
-    /// another or the reply turns out to be one that cannot be sent. See
+    /// another, was given another upload that has failed itself, or the reply
+    /// turns out to be one that cannot be sent. See
     /// [`Reply::upload_failure`].
+    ///
+    /// The request may be another one than the layer was given. Its body is held
+    /// to the limit of the route all the same, see [`App::route`].
     pub fn run(mut self, mut req: Request) -> impl Future<Output = Reply> + Send {
         // The request moves into the boxed task now, so the returned future
         // holds a pointer rather than a second copy of the request.
         let upload = Arc::clone(&req.body.state);
+        // The only way in for any body, be it the first or one that a layer has
+        // put in its place. One that was let in before is so again.
+        if let Some(limit) = self.limit
+            && req.body.enter(limit).is_err()
+        {
+            // Logging and request taps also see this. No layer may demand an
+            // upload we refused, and whatever they pass on instead, the
+            // handler is out of reach.
+            req.body.refuse();
+            let refused = Arc::downgrade(&upload);
+            self.handler = Arc::new(move |_, _, _| {
+                let refused = std::sync::Weak::clone(&refused);
+                Box::pin(async move { Reply::too_large(refused) })
+            });
+        }
         // A layer may have chosen other threads, or replaced the request with
         // one that has none.
         match &req.threads {
@@ -67,6 +88,12 @@ pub struct App {
 impl App {
     /// Allow all origins without credentials. Preflight bypasses application
     /// authentication. Actual requests still pass through the layers.
+    ///
+    /// The headers are on every other answer of a server for this app, those it
+    /// makes itself included: to a malformed head, and in place of a reply that
+    /// cannot be sent. An app called by another one has them on the replies it
+    /// returns, unless a header was invalid. What the server puts in place of one
+    /// that cannot be sent goes by the app that is served.
     pub fn permissive_cors(&mut self) {
         self.cors = true;
     }
@@ -80,8 +107,24 @@ impl App {
         }));
     }
     /// Register a method and raw path with optional :param and final *rest.
-    /// Each request has its own decoded byte budget. Capture shared state
-    /// in the closure. A duplicate route shape is a configuration error.
+    /// Capture shared state in the closure. A duplicate route shape is a
+    /// configuration error.
+    ///
+    /// Neither the handler nor a layer on the way to it gets more than `limit`
+    /// decoded bytes of a body. That holds for one that a layer has put in the
+    /// place of the client's as well. It counts from the first byte, so what a
+    /// layer or another app has read counts too. One that is known to be longer is
+    /// taken away before the next layer runs, and a 413 stands in for the handler.
+    /// The layers see that, and may answer otherwise.
+    ///
+    /// An upload that is passed on to another app with [`call`](Self::call), also
+    /// in a request made for that, takes its limits along, so the narrowest of
+    /// all its routes applies. Bytes that were read and put into a new
+    /// [`Body`](super::Body) are a new one.
+    ///
+    /// A body knows the length that it came with. The `content-length` that a
+    /// handler finds in the head may be that of another one, after a layer or in a
+    /// request made by hand, and need not be within the limit.
     ///
     /// The handler returns a [`Response`], a [`Reply`], or a [`Result`] of one
     /// with an [`io::Error`](std::io::Error) or a
@@ -139,22 +182,24 @@ impl App {
                 Err(task) => task.await,
             };
         }
-        let handler: Handler =
+        let (handler, limit): (Handler, _) =
             match refusal.map_or_else(|| self.dispatch(&mut req), |r| Err(Box::new(r))) {
-                Ok(handler) => handler,
+                Ok((handler, limit)) => (handler, Some(limit)),
                 Err(response) => {
                     // Logging and request taps also see misses. No layer may
                     // demand an upload we refused at its head.
                     req.body.refuse();
-                    Arc::new(move |_, _, _| {
+                    let miss = move |_, _, _| -> Task<Reply> {
                         let response = (*response).clone();
                         Box::pin(async move { response.into() })
-                    })
+                    };
+                    (Arc::new(miss), None)
                 }
             };
         let next = Next {
             layers: self.layers.clone().into_iter(),
             handler,
+            limit,
             leave,
             offload: sync::Offload {
                 workers: Arc::clone(&self.workers),
@@ -179,7 +224,7 @@ impl App {
         }
         reply
     }
-    fn dispatch(&self, req: &mut Request) -> Result<Handler, Box<Response>> {
+    fn dispatch(&self, req: &mut Request) -> Result<(Handler, BodyLimit), Box<Response>> {
         let head = req.head.view();
         if head.header("content-encoding").is_some() {
             return Err(Box::new(Response::new(
@@ -188,12 +233,7 @@ impl App {
         }
         let matched = self.routes.resolve(&head).map_err(Box::new)?;
         let RouteEntry { limit, handler } = matched.value;
-        let budget = crate::exchange::BodyBudget::streaming(*limit);
-        budget
-            .admit(head.framing(), req.body.known)
-            .map_err(|_| Box::new(Response::new(crate::FinalStatus::CONTENT_TOO_LARGE)))?;
-        req.body.budget = budget;
         req.params = Params::from_captures(matched.params);
-        Ok(std::sync::Arc::clone(handler))
+        Ok((std::sync::Arc::clone(handler), *limit))
     }
 }

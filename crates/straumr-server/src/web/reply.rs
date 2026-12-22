@@ -243,8 +243,9 @@ pub(super) struct Trouble {
     /// How the upload failed of the request that this answers, as seen by
     /// whoever has the reply now.
     upload: Option<BodyError>,
-    /// The upload whose failure this is the ordinary answer to, in place of
-    /// the application's. It may be that of a request a layer made, and gone.
+    /// The upload that this is the ordinary answer to, in place of the
+    /// application's: it has failed, or was refused for its size. It may be
+    /// that of a request a layer made, and gone.
     replaced: Option<Weak<UploadState>>,
 }
 /// A buffered response, a response with a producer, or a protocol handoff.
@@ -311,6 +312,13 @@ impl Reply {
     fn failed(status: crate::FinalStatus, error: io::Error) -> Self {
         let mut reply = Self::from(Response::new(status));
         reply.trouble().error = Some(error);
+        reply
+    }
+    /// The answer to an `upload` that is over the limit of its route. That is no
+    /// failure of the upload, but this does not answer for another one either.
+    pub(super) fn too_large(upload: Weak<UploadState>) -> Self {
+        let mut reply = Self::from(Response::new(crate::FinalStatus::CONTENT_TOO_LARGE));
+        reply.trouble().replaced = Some(upload);
         reply
     }
     /// Say where a synchronous body runs. A reply passed on from another app

@@ -130,6 +130,8 @@ impl std::fmt::Debug for Request {
 }
 impl Request {
     /// Construct an in-process request from a validated head and decoded bytes.
+    /// Nothing compares the two: a route's limit is on the bytes, whatever
+    /// length the head declares.
     pub fn new(head: OwnedRequestHead, data: Vec<u8>) -> Self {
         Self {
             head,

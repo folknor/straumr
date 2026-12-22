@@ -1,7 +1,7 @@
 use super::drive;
 use crate::{
     BodyError, BodyLimit,
-    exchange::{BodyBudget, UploadState, Waiting},
+    exchange::{BodyBudget, TooLarge, UploadState, Waiting},
 };
 use futures_lite::{
     AsyncRead, Stream,
@@ -105,9 +105,12 @@ impl Feed for Cursor<Vec<u8>> {
 /// the body and has the status for it: see [`BodyError::of`]. The methods here
 /// that read all of it return that itself.
 pub struct Body {
-    pub(super) source: Option<Box<dyn Feed>>,
-    pub(super) budget: BodyBudget,
-    pub(super) known: Option<u64>,
+    source: Option<Box<dyn Feed>>,
+    /// It goes wherever the body goes, and so do the limits it has met.
+    budget: BodyBudget,
+    /// All of the body, as declared or as it is there. The head beside it may
+    /// be another one's, since a layer can put the two together as it likes.
+    length: Option<u64>,
     pub(super) state: Arc<UploadState>,
     /// Set for good by [`blocking`](Self::blocking).
     blocks: bool,
@@ -137,16 +140,17 @@ impl From<Vec<u8>> for Body {
     fn from(data: Vec<u8>) -> Self {
         let len = data.len() as u64;
         let mut body = Self::new(Box::new(Cursor::new(data)), Arc::default());
-        body.known = Some(len);
+        body.length = Some(len);
         body
     }
 }
 impl Body {
+    /// Nothing of it may have been read yet.
     pub(super) fn new(source: Box<dyn Feed>, state: Arc<UploadState>) -> Self {
         Self {
             source: Some(source),
-            budget: BodyBudget::streaming(BodyLimit(u64::MAX)),
-            known: None,
+            budget: BodyBudget::unlimited(),
+            length: state.left(),
             state,
             blocks: false,
             waits: false,
@@ -196,6 +200,12 @@ impl Body {
             self.state.stop_waiting(Waiting::Reader);
         }
     }
+    /// Hold the body to the limit of a route, along with those it has met
+    /// before. This is about all of it, with what was read elsewhere, so a
+    /// chunked upload gets no further than one with a declared length.
+    pub(super) fn enter(&mut self, limit: BodyLimit) -> Result<(), TooLarge> {
+        self.budget.restrict(limit, self.length)
+    }
     /// Take the body away from whoever holds it, as if they had dropped it.
     pub(super) fn refuse(&mut self) {
         self.stop_waiting();
@@ -209,7 +219,9 @@ impl Body {
         self.blocks = true;
         BlockingBody(self)
     }
-    /// Collect only up to the route limit and the caller's independent cap.
+    /// Collect only up to the route limit and the caller's independent cap. The
+    /// cap is on what this call reads, the route limit on the whole body. A body
+    /// passed on to another app has the limits of all its routes.
     pub async fn collect(mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         self.budget.restrict_collection(cap);
         let mut data = Vec::new();

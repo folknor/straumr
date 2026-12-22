@@ -1336,11 +1336,21 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
 }
 
 /// It has polled the body already, so a thread waits for the peer when an app
-/// without a route for the request takes the body away.
+/// without a route for the request takes the body away, or one whose route
+/// takes less.
 #[test]
 fn a_refused_body_is_no_longer_waited_for() {
-    let mut moved = Moved::start(SHORT * 4, |_| {
+    a_refused_body_ends_the_wait(false);
+    a_refused_body_ends_the_wait(true);
+}
+fn a_refused_body_ends_the_wait(routed: bool) {
+    let mut moved = Moved::start(SHORT * 4, move |_| {
         let mut inner = App::default();
+        if routed {
+            inner.route(straumr_server::Method::POST, "/", BodyLimit(5), |_| async {
+                panic!("refused") as Response
+            });
+        }
         inner.layer(|mut req, _| async move {
             std::thread::sleep(SHORT * 6);
             let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut [0; 6]).await;
