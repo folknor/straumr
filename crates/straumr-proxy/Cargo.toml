@@ -28,7 +28,6 @@ straumr-http-core = { workspace = true, features = ["client"] }
 straumr-tls = { workspace = true, features = ["legacy-digests"] }
 straumr-http = { workspace = true, features = ["blocking"] }
 async-channel.workspace = true
-async-io.workspace = true
 async-lock.workspace = true
 blocking.workspace = true
 futures-lite.workspace = true

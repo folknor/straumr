@@ -325,7 +325,7 @@ fn invalid(e: straumr_tls::tls::Error) -> io::Error {
 mod tests {
     use super::*;
     use std::{
-        net::{TcpListener, TcpStream},
+        net::TcpListener,
         sync::mpsc,
         thread,
         time::{Duration, SystemTime, UNIX_EPOCH},
@@ -363,14 +363,20 @@ mod tests {
         }
     }
 
+    async fn dial(address: std::net::SocketAddr) -> crate::socket::Socket {
+        use crate::{Cutoff, Driver, socket};
+        let long = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
+        let waits = socket::Waits::default();
+        socket::dial(vec![address], Driver::Blocking, None, &long, &waits)
+            .await
+            .unwrap()
+    }
+
     fn connect(
         policy: &TlsPolicy,
         offer: &[&[u8]],
         also: impl Future<Output = ()>,
-    ) -> (
-        io::Result<TlsStream<async_io::Async<TcpStream>>>,
-        io::Result<()>,
-    ) {
+    ) -> (io::Result<TlsStream<crate::socket::Socket>>, io::Result<()>) {
         // Short-lived, or macOS has more against it than a root it does not
         // know: a server certificate may last 825 days there.
         let day = Duration::from_secs(24 * 60 * 60);
@@ -396,9 +402,7 @@ mod tests {
         });
         let client = futures_lite::future::block_on(futures_lite::future::or(
             async {
-                let io = async_io::Async::<TcpStream>::connect(address)
-                    .await
-                    .unwrap();
+                let io = dial(address).await;
                 policy.connect(io, "127.0.0.1", offer).await
             },
             async {
@@ -585,9 +589,7 @@ mod tests {
             ),
         ] {
             let result = futures_lite::future::block_on(async {
-                let io = async_io::Async::<TcpStream>::connect(address)
-                    .await
-                    .unwrap();
+                let io = dial(address).await;
                 policy.connect(io, "a.test", &[]).await
             });
             let reason = result.err().map(|e| {

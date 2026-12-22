@@ -1572,7 +1572,6 @@ name = "straumr-proxy"
 version = "0.1.0"
 dependencies = [
  "async-channel",
- "async-io",
  "async-lock",
  "base64",
  "blocking",
@@ -1635,6 +1634,7 @@ name = "straumr-test-support"
 version = "0.1.0"
 dependencies = [
  "socket2",
+ "straumr-time",
 ]
 
 [[package]]

@@ -1748,6 +1748,25 @@ mod tests {
         }
     }
 
+    /// Whatever the work gets done meanwhile, its time is not renewed.
+    #[test]
+    fn progress_does_not_put_off_the_end() {
+        let clock = straumr_test_support::HandClock::new();
+        let second = Duration::from_secs(1);
+        let attempt = attempt_until(Cutoff::after(clock.handle(), second * 10));
+        let mut pieces = 0;
+        let work = std::future::poll_fn(|cx| -> Poll<Result<()>> {
+            attempt.network();
+            pieces += 1;
+            clock.advance(second);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        let (error, phase) = future::block_on(attempt.run(work)).unwrap_err();
+        assert!(matches!(error, Error::Timeout { .. }) && phase == Phase::Network);
+        assert_eq!(pieces, 10);
+    }
+
     /// Time that ran out before every address was tried lets the next route be
     /// tried and says nothing about the proxy. A local failure outweighs it.
     #[test]

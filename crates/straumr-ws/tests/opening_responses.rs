@@ -316,7 +316,7 @@ fn test_tcp_opening_restores_timeouts_after_refusal() {
         } else {
             peer.write_all(REFUSAL).unwrap();
         }
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_secs(60);
         if accepting {
             let error =
                 blocking::accept_tcp_until(stream, &straumr_ws::AcceptPolicy::new(), deadline)

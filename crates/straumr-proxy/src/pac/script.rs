@@ -1184,7 +1184,7 @@ mod tests {
             crate::PacTuning::default(),
         );
         let target = Target::parse("https://example.test/").unwrap();
-        let timeout = Duration::from_secs(1);
+        let timeout = LONG;
         let ask = |source: &Source| {
             let mut time = Allowance::new(Arc::clone(&cache.runtime.clock), timeout);
             block_on(cache.evaluate(source, &target, &Runner::Caller, &mut time))
@@ -1392,7 +1392,7 @@ mod tests {
         let scratch = straumr_test_support::Scratch::new("pac-latin1");
         let path = scratch.path().join("proxy.pac");
         let source = Source::Location(url::Url::from_file_path(&path).unwrap().into());
-        let timeout = Duration::from_millis(850);
+        let timeout = LONG;
         let runtime = Runtime::default();
         let target = Target::parse("http://a.x/").unwrap();
         let mut bytes = b"function FindProxyForURL(u, h) { return 'DIRECT'; } //".to_vec();
@@ -1505,6 +1505,13 @@ mod tests {
     }
     /// Gives each path its reply and closes, or keeps quiet at `/silent`.
     fn answering(replies: Vec<(String, Vec<u8>)>) -> crate::testing::Server {
+        answering_and(replies, || {})
+    }
+    /// `silent` runs once `/silent` was asked for.
+    fn answering_and(
+        replies: Vec<(String, Vec<u8>)>,
+        silent: impl Fn() + Send + 'static,
+    ) -> crate::testing::Server {
         use std::io::{BufRead, BufReader, Write};
         let mut quiet = Vec::new();
         crate::testing::Server::new(move |peer| {
@@ -1520,6 +1527,7 @@ mod tests {
                 .unwrap_or_default();
             if path == "/silent" {
                 quiet.push(peer);
+                silent();
             } else if let Some((_, reply)) = replies.iter().find(|(p, _)| p == path) {
                 drop(peer.get_mut().write_all(reply));
             }
@@ -1899,22 +1907,30 @@ mod tests {
     /// ends in an error there, as for a script that is named.
     #[test]
     fn silence_is_not_absence() {
-        let server = answering(vec![
+        let clock = straumr_test_support::HandClock::new();
+        let runtime = Runtime {
+            clock: clock.handle(),
+            tuning: crate::PacTuning::default(),
+        };
+        let replies = vec![
             ("/script".into(), plain("200 OK", "", PAC)),
             (
                 "/to-silent".into(),
                 plain("302 Found", "Location: /silent\r\n", ""),
             ),
-        ]);
+        ];
+        // The time is up once the silent one was asked, and no sooner.
+        let server = answering_and(replies, move || clock.advance(LONG));
         let at = |path| format!("http://{}/{path}", server.address());
-        let (budget, runtime) = within(Duration::from_millis(300));
+        let within = || Cutoff::after(Arc::clone(&runtime.clock), LONG);
+        let budget = within();
         let candidates = ["silent", "script"].map(|path| Ok(Candidate::Guess(at(path))));
         let loaded = search(candidates, &budget, &runtime);
         assert_eq!(verdict(&loaded), "Fetch(Deadline)");
         // Also at the end of a redirect.
         {
-            let (budget, runtime) = within(Duration::from_millis(300));
-            let loaded = search([Ok(Candidate::Guess(at("to-silent")))], &budget, &runtime);
+            let candidates = [Ok(Candidate::Guess(at("to-silent")))];
+            let loaded = search(candidates, &within(), &runtime);
             assert_eq!(verdict(&loaded), "Fetch(Deadline)");
         }
         // Nor is it a verdict on an address that no time was left for.

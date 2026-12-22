@@ -8,11 +8,13 @@ use std::{
     collections::VecDeque,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use common::{client_frame, close_payload, server_frame};
+use straumr_test_support::HandClock;
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message, OwnedCloseFrame,
@@ -138,29 +140,45 @@ fn test_blocking_every_cut_of_a_transcript() {
 /// end before it, and fails with `TimedOut` from then on, at once.
 struct Deadline {
     stream: TcpStream,
-    until: Instant,
+    until: Option<Instant>,
+    /// How many bytes to read before `until` is soon.
+    then_soon: Option<usize>,
 }
 
+const SOON: Duration = Duration::from_millis(150);
+
 impl Deadline {
-    fn left(&self) -> io::Result<Duration> {
-        let left = self.until.saturating_duration_since(Instant::now());
+    /// None without a deadline.
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let Some(until) = self.until else {
+            return Ok(None);
+        };
+        let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        Ok(left)
+        Ok(Some(left))
     }
 }
 
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.left()?))?;
-        self.stream.read(buf)
+        self.stream.set_read_timeout(self.left()?)?;
+        let n = self.stream.read(buf)?;
+        if let Some(left) = &mut self.then_soon {
+            *left -= n;
+            if *left == 0 {
+                self.then_soon = None;
+                self.until = Some(Instant::now() + SOON);
+            }
+        }
+        Ok(n)
     }
 }
 
 impl Write for Deadline {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream.set_write_timeout(self.left()?)?;
         self.stream.write(buf)
     }
 
@@ -188,7 +206,8 @@ fn test_blocking_stream_deadline_ends_the_read() {
     let url = WsUrl::parse(&format!("ws://{addr}/devtools/page/1")).unwrap();
     let stream = Deadline {
         stream: TcpStream::connect((url.host(), url.port())).unwrap(),
-        until: Instant::now() + Duration::from_secs(10),
+        until: None,
+        then_soon: None,
     };
     let hs = ClientHandshake::try_new().unwrap().with_limits(
         Limits::new()
@@ -197,16 +216,17 @@ fn test_blocking_stream_deadline_ends_the_read() {
     );
     let (mut ws, _) = blocking::connect_with(stream, url.authority(), url.target(), &hs).unwrap();
     assert_eq!(ws.connection().limits().max_message(), 1 << 30);
+    // The deadline comes in the middle of the frame.
+    ws.get_mut().then_soon = Some(100);
     ws.send_text("one").unwrap();
     let start = Instant::now();
-    ws.get_mut().until = start + Duration::from_millis(150);
     let error = ws.read().unwrap_err();
     assert!(error.is_timeout(), "{error}");
-    let took = start.elapsed();
-    assert!(took >= Duration::from_millis(140) && took < Duration::from_secs(5));
+    assert!(ws.get_ref().then_soon.is_none());
+    assert!(start.elapsed() >= SOON - Duration::from_millis(10));
     // Past it every call fails at once.
     assert!(ws.read().unwrap_err().is_timeout());
-    ws.get_mut().until = Instant::now() + Duration::from_secs(10);
+    ws.get_mut().until = None;
     ws.send_text("two").unwrap();
     assert_eq!(ws.read().unwrap(), Message::Text("r".repeat(300)));
     ws.finish().unwrap();
@@ -382,7 +402,7 @@ fn test_blocking_close_waits_for_its_echo() {
     let mut script = Script::reads([close.clone()]);
     script.writes = VecDeque::from([1]);
     script.then = Some(io::ErrorKind::WouldBlock);
-    let mut ws = server(script);
+    let (mut ws, _) = closing(script);
     assert!(ws.read().unwrap_err().is_timeout());
     assert!(ws.read().unwrap_err().is_timeout());
     ws.get_mut().then = None;
@@ -395,19 +415,11 @@ fn test_blocking_close_waits_for_its_echo() {
 
     let mut script = Script::reads([close]);
     script.then = Some(io::ErrorKind::WouldBlock);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(50)));
-    let mut ws = WebSocket::from_upgraded(script, &[], conn);
-    let start = Instant::now();
-    let message = loop {
-        match ws.read() {
-            Err(e) if e.is_timeout() => thread::sleep(Duration::from_millis(5)),
-            other => break other.unwrap(),
-        }
-        assert!(start.elapsed() < Duration::from_secs(5));
-    };
+    let (mut ws, clock) = closing(script);
+    assert!(ws.read().unwrap_err().is_timeout());
+    clock.advance(CLOSING * 2);
+    let message = ws.read().unwrap();
     assert!(message.is_close());
-    assert!(start.elapsed() >= Duration::from_millis(50));
     assert!(matches!(
         ws.read(),
         Err(Error::Protocol(WsError::CloseTimeout))
@@ -437,8 +449,15 @@ fn test_blocking_unanswered_close_times_out() {
     assert!(start.elapsed() >= Duration::from_millis(200));
 }
 
-fn closing_in(timeout: Duration) -> Connection {
-    Connection::server().with_keepalive(Keepalive::new().with_close_timeout(timeout))
+const CLOSING: Duration = Duration::from_secs(5);
+
+/// It has that long to close, on the clock that comes with it.
+fn closing<S: Read + Write>(stream: S) -> (WebSocket<S>, Arc<HandClock>) {
+    let clock = HandClock::new();
+    let time = Arc::clone(&clock);
+    let conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
+    let ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, move || time.time());
+    (ws, clock)
 }
 
 /// Past the deadline nothing is written, though the stream would take it.
@@ -447,10 +466,9 @@ fn test_blocking_nothing_is_written_after_the_close_deadline() {
     for answered in [false, true] {
         let mut script = Script::reads([]);
         script.then = Some(io::ErrorKind::WouldBlock);
-        let conn = closing_in(Duration::from_millis(50));
-        let mut ws = WebSocket::from_upgraded(script, &[], conn);
+        let (mut ws, clock) = closing(script);
         assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
-        thread::sleep(Duration::from_millis(80));
+        clock.advance(CLOSING * 2);
         ws.get_mut().then = None;
         ws.get_mut().reads.push_back(if answered {
             Ok([
@@ -524,7 +542,7 @@ fn test_blocking_failed_send_is_final() {
 /// for the peer's Close.
 #[test]
 fn test_blocking_deadline_within_a_write_still_finds_the_close() {
-    struct Slow(Script);
+    struct Slow(Script, Option<Arc<HandClock>>);
     impl Read for Slow {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.0.read(buf)
@@ -535,7 +553,7 @@ fn test_blocking_deadline_within_a_write_still_finds_the_close() {
             if self.0.then.is_some() {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            thread::sleep(Duration::from_millis(120));
+            self.1.as_ref().unwrap().advance(CLOSING * 2);
             self.0.write(&bytes[..1])
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -544,8 +562,8 @@ fn test_blocking_deadline_within_a_write_still_finds_the_close() {
     }
     let mut script = Script::reads([client_frame(0x8, true, &close_payload(1000, ""))]);
     script.then = Some(io::ErrorKind::WouldBlock);
-    let mut ws =
-        WebSocket::from_upgraded(Slow(script), &[], closing_in(Duration::from_millis(100)));
+    let (mut ws, clock) = closing(Slow(script, None));
+    ws.get_mut().1 = Some(clock);
     assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
     ws.get_mut().0.then = None;
     assert!(ws.read().unwrap().is_close());
@@ -557,11 +575,11 @@ fn test_blocking_deadline_within_a_write_still_finds_the_close() {
 fn test_blocking_close_through_the_connection_is_bounded() {
     let mut script = Script::reads([]);
     script.then = Some(io::ErrorKind::WouldBlock);
-    let mut ws = WebSocket::from_upgraded(script, &[], closing_in(Duration::from_millis(30)));
+    let (mut ws, clock) = closing(script);
     ws.connection_mut().close(CloseCode::NORMAL, "").unwrap();
     // Refused, and a call all the same.
     assert!(matches!(ws.send_text("late"), Err(Error::Closed)));
-    thread::sleep(Duration::from_millis(50));
+    clock.advance(CLOSING * 2);
     ws.get_mut().then = None;
     assert!(matches!(
         ws.flush(),

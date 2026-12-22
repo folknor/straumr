@@ -125,12 +125,13 @@ fn test_blocking_idle_timeout_through_read_timeout() {
     let (l, addr) = listener();
     let server = thread::spawn(move || {
         let (stream, _) = l.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
         let policy = AcceptPolicy::new()
             .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_millis(150)));
         let (mut ws, _) = blocking::accept_with(stream, &policy).unwrap();
+        // Not before the client's request has come, however long that takes.
+        ws.get_mut()
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
         loop {
             match ws.read() {
                 Err(e) if e.is_timeout() => {}

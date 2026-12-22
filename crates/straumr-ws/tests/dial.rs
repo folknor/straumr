@@ -17,7 +17,7 @@ use std::{
 
 use straumr_http::{Clock, Connect, Protocol, Sleep, Target, TlsPeer, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
-use straumr_test_support::ClosedPort;
+use straumr_test_support::{ClosedPort, HandClock};
 use straumr_tls::{
     TlsStream,
     ec::{BoxedEcdsaPrivateKey, CurveId},
@@ -137,6 +137,7 @@ fn proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |mut client| {
+        client.set_read_timeout(None).unwrap();
         let head = String::from_utf8(read_head(&mut client)).unwrap();
         let place = head.split(' ').nth(1).unwrap_or_default().to_owned();
         let connect = head.starts_with("CONNECT ");
@@ -188,11 +189,9 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// Dials in both drivers and wants the same kind of failure from each.
 fn fails(url: &str, request: &ClientHandshake, dialer: &Dialer, check: impl Fn(&DialError)) {
-    let start = Instant::now();
     check(&blocking::dial(url, request, dialer).unwrap_err());
     let e = runtime().block_on(async { ws::dial(url, request, dialer).await.unwrap_err() });
     check(&e);
-    assert!(start.elapsed() < LIMIT / 2, "{url}");
 }
 
 /// Dials twice through the blocking route and exchanges messages.
@@ -645,20 +644,49 @@ fn test_system_trust_refuses_a_private_server() {
     });
 }
 
-/// Never finishes, like a lookup that hangs.
-struct Stuck;
+/// The time there is to dial, on a clock that is moved once the dial waits.
+const TIME: Duration = Duration::from_secs(1);
+
+/// Never finishes, like a lookup that hangs. Its time passes meanwhile.
+struct Stuck(Arc<HandClock>);
 impl Connector for Stuck {
     fn connect(&self, _: Target) -> Connect {
-        Box::pin(std::future::pending())
+        let clock = Arc::clone(&self.0);
+        Box::pin(std::future::poll_fn(move |_| {
+            clock.advance(TIME);
+            Poll::Pending
+        }))
     }
+}
+
+/// Takes a request, or the first of a TLS handshake, and lets the time pass
+/// instead of answering. The client does not wait for that before it has said all.
+fn silent_while(clock: &Arc<HandClock>) -> SocketAddr {
+    let clock = Arc::clone(clock);
+    serve(move |mut s| {
+        // However long either takes: only the clock counts.
+        s.set_read_timeout(None).unwrap();
+        let mut start = [0; 5];
+        s.read_exact(&mut start).unwrap();
+        if start[0] == 22 {
+            let length = u16::from_be_bytes([start[3], start[4]]);
+            s.read_exact(&mut vec![0; length.into()]).unwrap();
+        } else {
+            assert!(read_head(&mut s).ends_with(b"\r\n\r\n"));
+        }
+        // It stays until the client goes.
+        clock.advance(TIME);
+        drop(io::copy(&mut s, &mut io::sink()));
+    })
 }
 
 #[test]
 fn test_deadline_at_each_stage() {
-    let silent = silent();
+    let clock = HandClock::new();
+    let silent = silent_while(&clock);
     let (proxy, _) = proxy();
     let (_, policy) = identity(&[]);
-    let short = |d: Dialer| d.with_timeout(SHORT);
+    let short = |d: Dialer| d.with_timeout(TIME).with_clock(clock.handle());
     let local = format!("ws://{silent}/");
     let secure = format!("wss://{silent}/");
     for (url, dialer, stage) in [
@@ -668,7 +696,7 @@ fn test_deadline_at_each_stage() {
         (&secure, Dialer::new().with_tls(policy.clone()), Stage::Tls),
         (
             &local,
-            Dialer::new().with_connector(Arc::new(Stuck)),
+            Dialer::new().with_connector(Arc::new(Stuck(Arc::clone(&clock)))),
             Stage::Connector,
         ),
         // The proxy never answers the CONNECT.
@@ -864,23 +892,52 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
     );
 }
 
+/// A direct route. The time to dial passes once it waits for the connection.
+#[cfg(target_os = "linux")]
+struct Unanswered(Arc<HandClock>);
+#[cfg(target_os = "linux")]
+impl Connector for Unanswered {
+    fn connect(&self, _: Target) -> Connect {
+        unreachable!("the dialer brings a deadline")
+    }
+    /// As the one below says it: the stage is that connector's own.
+    fn connect_until<'a>(
+        &'a self,
+        target: Target,
+        resolver: Option<&'a dyn straumr_http::Resolver>,
+        limits: &'a straumr_http::ClientLimits,
+    ) -> straumr_http::ConnectUntil<'a> {
+        let mut dial = straumr_http::Tcp.connect_until(target, resolver, limits);
+        Box::pin(std::future::poll_fn(move |cx| {
+            let dialled = dial.as_mut().poll(cx);
+            if dialled.is_pending() {
+                self.0.advance(TIME);
+            }
+            dialled
+        }))
+    }
+}
+
 /// A listener whose queue is full leaves the next SYN unanswered.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_deadline_while_connecting() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let (full, filled) = mpsc::channel();
-    let filler = thread::spawn(move || {
-        let mut held = Vec::new();
-        while let Ok(s) = TcpStream::connect_timeout(&addr, SHORT) {
-            held.push(s);
+    let mut held = Vec::new();
+    // On loopback a connection that is answered is there at once.
+    let full = loop {
+        match TcpStream::connect_timeout(&addr, SHORT) {
+            Ok(s) => held.push(s),
+            Err(e) => break e,
         }
-        full.send(held).unwrap();
-    });
-    let held = filled.recv().unwrap();
-    filler.join().unwrap();
-    let dialer = Dialer::new().with_timeout(SHORT);
+    };
+    assert_eq!(full.kind(), io::ErrorKind::TimedOut);
+    let clock = HandClock::new();
+    let dialer = Dialer::new()
+        .with_connector(Arc::new(Unanswered(Arc::clone(&clock))))
+        .with_timeout(TIME)
+        .with_clock(clock.handle());
     fails(&format!("ws://{addr}/"), &request(), &dialer, |e| {
         assert!(
             matches!(

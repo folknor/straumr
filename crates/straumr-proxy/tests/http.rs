@@ -498,31 +498,24 @@ mod whose_tls {
 /// The connector judges the client's deadline on the client's clock.
 mod clocks {
     use super::*;
-    use std::time::{Duration, Instant};
-    use straumr_http::{Clock, Sleep, SystemClock};
+    use std::time::Duration;
+    use straumr_http::{Clock, SystemClock};
     use straumr_proxy::{Proxy, Route};
+    use straumr_test_support::HandClock;
 
-    /// Stands still, so on the system's clock its deadlines are soon past.
-    struct Still(Instant);
-    impl Clock for Still {
-        fn now(&self) -> Instant {
-            self.0
-        }
-        fn sleep_until(&self, _: Instant) -> Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
-
-    const HOUR: Duration = Duration::from_secs(3600);
     /// An hour ahead, so on the system's clock its deadlines are far off.
-    struct Ahead;
-    impl Clock for Ahead {
-        fn now(&self) -> Instant {
-            SystemClock.now() + HOUR
-        }
-        fn sleep_until(&self, at: Instant) -> Sleep {
-            SystemClock.sleep_until(at - HOUR)
-        }
+    fn ahead() -> Arc<HandClock> {
+        HandClock::at(SystemClock.now() + Duration::from_secs(3600))
+    }
+    /// Lets `time` pass on this clock once it has been asked, and does not answer.
+    fn silent(clock: &Arc<HandClock>, time: Duration) -> std::net::SocketAddr {
+        let clock = Arc::clone(clock);
+        serve(move |mut s| {
+            s.set_read_timeout(None).unwrap();
+            assert!(head(&mut s).ends_with(b"\r\n\r\n"));
+            clock.advance(time);
+            drop(std::io::copy(&mut s, &mut std::io::sink()));
+        })
     }
 
     fn config(resolver: Resolver, timeout: Duration) -> Config {
@@ -538,10 +531,11 @@ mod clocks {
         let (origin, _) = http_origin();
         let (addr, _) = proxy(Rules::default());
         let timeout = Duration::from_millis(50);
-        let clock = Arc::new(Still(SystemClock.now()));
+        // Stands still, so on the system's clock its deadlines are soon past.
+        let clock = HandClock::new();
         std::thread::sleep(timeout * 2);
         let c = BlockingClient::new(Config {
-            clock: Some(clock),
+            clock: Some(clock.handle()),
             ..config(explicit(&format!("http://{addr}")), timeout)
         });
         let url = format!("http://localhost:{}/", origin.port());
@@ -555,31 +549,37 @@ mod clocks {
     fn a_silent_proxy_leaves_time_on_the_clients_clock() {
         let (origin, _) = http_origin();
         let (live, _) = proxy(Rules::default());
-        let silent = serve(|_s| std::thread::sleep(LIMIT));
-        let routes = [silent, live]
+        let clock = ahead();
+        let begun = clock.time();
+        let second = Duration::from_secs(1);
+        let routes = [silent(&clock, second), live]
             .map(|a| Route::Proxy(Proxy::parse(&format!("http://{a}")).unwrap()))
             .to_vec();
         let c = BlockingClient::new(Config {
-            clock: Some(Arc::new(Ahead)),
-            ..config(Resolver::routes(routes), Duration::from_secs(2))
+            clock: Some(clock.handle()),
+            ..config(Resolver::routes(routes), second * 2)
         });
         let url = format!("http://localhost:{}/", origin.port());
         let page = c.send(Request::get(&url).unwrap()).unwrap();
         assert_eq!(page.text().unwrap(), "origin");
+        // It was asked, and had its share.
+        assert_eq!(clock.time() - begun, second);
     }
 
     /// The time that ran out was the client's. The connector says so itself.
     #[test]
     fn a_deadline_of_the_client_is_reported_with_its_cause() {
-        let silent = serve(|_s| std::thread::sleep(LIMIT));
+        let clock = ahead();
+        let second = Duration::from_secs(1);
+        let silent = silent(&clock, second);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         let routes = ProxyConnector::new(explicit(&format!("http://{silent}")))
             .on_failure(move |_, e| log.lock().unwrap().push(format!("{e:?}")));
         let c = BlockingClient::new(Config {
-            clock: Some(Arc::new(Ahead)),
+            clock: Some(clock.handle()),
             connector: Arc::new(HttpConnector::new(routes)),
-            ..config(Resolver::direct(), Duration::from_millis(100))
+            ..config(Resolver::direct(), second)
         });
         let error = c.send(Request::get("http://o.x/").unwrap()).err().unwrap();
         assert_eq!(error.kind(), straumr_http::ErrorKind::ConnectTimeout);
@@ -595,48 +595,6 @@ mod clocks {
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
-    /// Moved by hand, which wakes whoever waits for the time that has come.
-    #[derive(Clone)]
-    struct Manual(Arc<Mutex<Moved>>);
-    struct Moved {
-        now: Instant,
-        waiting: Vec<(Instant, std::task::Waker)>,
-    }
-    impl Manual {
-        fn advance(&self, time: Duration) {
-            let mut state = self.0.lock().unwrap();
-            state.now += time;
-            let now = state.now;
-            let (due, left) = std::mem::take(&mut state.waiting)
-                .into_iter()
-                .partition(|(at, _)| *at <= now);
-            state.waiting = left;
-            drop(state);
-            let due: Vec<(Instant, std::task::Waker)> = due;
-            due.into_iter().for_each(|(_, waker)| waker.wake());
-        }
-        fn is_waited_for(&self, end: Instant) -> bool {
-            let state = self.0.lock().unwrap();
-            state.waiting.iter().any(|(at, _)| *at == end)
-        }
-    }
-    impl Clock for Manual {
-        fn now(&self) -> Instant {
-            self.0.lock().unwrap().now
-        }
-        fn sleep_until(&self, at: Instant) -> Sleep {
-            let clock = self.clone();
-            Box::pin(std::future::poll_fn(move |cx| {
-                let mut state = clock.0.lock().unwrap();
-                if at <= state.now {
-                    return std::task::Poll::Ready(());
-                }
-                state.waiting.push((at, cx.waker().clone()));
-                std::task::Poll::Pending
-            }))
-        }
-    }
-
     /// Two requests wait for one dial through a silent proxy, the second since half
     /// a second later. A limit of the connector ends the wait of both. The deadline
     /// of the first is only its own, and the second goes on to dial.
@@ -648,21 +606,22 @@ mod clocks {
             let held = Arc::new(Mutex::new(Vec::new()));
             let keep = Arc::clone(&held);
             let silent = serve(move |s| keep.lock().unwrap().push(s));
-            // Not without end, if there is a dial too few or too many.
-            let give_up = SystemClock.now() + LIMIT / 4;
             let until = |done: &dyn Fn() -> bool| {
-                while !done() && SystemClock.now() < give_up {
+                let give_up = SystemClock.now() + LIMIT;
+                while !done() {
+                    // Without a panic, which would wait for both threads.
+                    if SystemClock.now() > give_up {
+                        eprintln!("a dial too few, or a request that does not end");
+                        std::process::exit(1);
+                    }
                     std::thread::yield_now();
                 }
             };
             let accepted = |count| until(&|| held.lock().unwrap().len() >= count);
-            let clock = Manual(Arc::new(Mutex::new(Moved {
-                now: SystemClock.now(),
-                waiting: Vec::new(),
-            })));
+            let clock = HandClock::new();
             let routes = ProxyConnector::new(explicit(&format!("http://{silent}")));
             let c = BlockingClient::new(Config {
-                clock: Some(Arc::new(clock.clone())),
+                clock: Some(clock.handle()),
                 connector: Arc::new(HttpConnector::new(routes.with_timeout(own))),
                 protocol: Protocol::Http2,
                 connect_timeout: client,
@@ -679,35 +638,33 @@ mod clocks {
                 let first = s.spawn(send);
                 accepted(1);
                 clock.advance(second / 2);
-                let end = clock.now() + client;
                 let other = s.spawn(send);
-                until(&|| clock.is_waited_for(end));
+                // It has joined the dial before it waits.
+                until(&|| clock.waits(client));
                 clock.advance(second / 2);
                 accepted(dials);
                 if dials == 2 {
                     clock.advance(second / 2);
                 }
-                let both = || first.is_finished() && other.is_finished();
-                until(&both);
-                while !both() {
-                    clock.advance(second * 60);
-                    std::thread::yield_now();
-                }
+                until(&|| first.is_finished() && other.is_finished());
             });
             assert_eq!(held.lock().unwrap().len(), dials);
         }
     }
 
-    /// Tokio's clock stood still for a while and runs again.
+    /// Tokio's clock stands still, so on the system's its deadlines are past.
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn the_runtimes_clock_need_not_be_the_systems() {
         let (origin, _) = http_origin();
         let (addr, _) = proxy(Rules::default());
-        let timeout = Duration::from_secs(1);
+        let timeout = Duration::from_millis(50);
+        // Paused time goes on by itself when all are idle, but not while there is
+        // blocking work. It ends with the sender, also if the test fails.
+        let (_held, hold) = std::sync::mpsc::channel::<()>();
+        drop(tokio::task::spawn_blocking(move || hold.recv()));
         tokio::time::pause();
         std::thread::sleep(timeout * 2);
-        tokio::time::resume();
         let c = straumr_http::Client::tokio(config(explicit(&format!("http://{addr}")), timeout));
         let url = format!("http://localhost:{}/", origin.port());
         let page = c.send(Request::get(&url).unwrap()).await.unwrap();
@@ -1211,7 +1168,7 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
 fn public_https_through_local_tunnels() {
     use straumr_http::Protocol;
     let (addr, log) = proxy(Rules::default());
-    for scheme in ["http-connector", "socks5h"] {
+    for scheme in ["http", "socks5h"] {
         for (url, protocol) in [
             ("https://example.com/", Protocol::Http1),
             ("https://www.cloudflare.com/", Protocol::Http2),

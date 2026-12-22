@@ -246,7 +246,8 @@ async fn test_async_handshake_bytewise() {
 }
 
 /// Both ends write more than the pipe holds, and receive at the same time.
-#[tokio::test]
+// Paused time goes on only when every task waits, so none is cut short.
+#[tokio::test(start_paused = true)]
 async fn test_async_split_both_ways_through_a_small_pipe() {
     async fn run(
         mut recv: RecvHalf<DuplexStream>,
@@ -292,7 +293,7 @@ async fn test_async_split_both_ways_through_a_small_pipe() {
 /// The waker trap: the sending half waits for room, then the receiving half
 /// polls the stream's write side for a Pong. A stream keeps the last waker
 /// only, so the sender must be woken through it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_async_reader_writing_a_pong_does_not_strand_the_sender() {
     let (stream, mut peer) = duplex(64);
     let (mut recv, mut send) = server(stream).split();
@@ -929,7 +930,7 @@ async fn test_async_halves_tell_each_other() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_async_cancelled_send_is_sent_once() {
     let (stream, mut peer) = duplex(10);
     let mut ws = server(stream);

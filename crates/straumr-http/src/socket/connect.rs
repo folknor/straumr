@@ -342,9 +342,10 @@ macro_rules! on_async_io {
         let s = async_io::Async::new_nonblocking($stream).map_err(DialError::Local)?;
         // `write_with` asks first and waits after. Tokio's `async_io` waits
         // first by itself.
-        s.writable().await.map_err(DialError::Local)?;
-        let peer = s
-            .write_with(|s| settled(&s.into()))
+        super::reactor::rearmed(s.writable())
+            .await
+            .map_err(DialError::Local)?;
+        let peer = super::reactor::rearmed(s.write_with(|s| settled(&s.into())))
             .await
             .map_err(DialError::Local)??;
         (s, peer)
@@ -377,7 +378,7 @@ pub(super) async fn connect(
             Driver::Blocking => {
                 let (s, peer) = on_async_io!(stream);
                 check(&(&s).into(), &peer)?;
-                Socket::AsyncIo(s.into())
+                Socket::AsyncIo(super::AsyncIoStream::new(s))
             }
             #[cfg(feature = "tokio")]
             Driver::Tokio => {

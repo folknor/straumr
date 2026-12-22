@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+straumr-time.workspace = true
+
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 socket2.workspace = true
 

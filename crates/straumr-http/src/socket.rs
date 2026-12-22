@@ -2,10 +2,14 @@
 use crate::Cutoff;
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
 mod connect;
+#[cfg(feature = "blocking")]
+mod reactor;
 mod tuning;
 pub use connect::{DialError, Wait, Waits};
 #[cfg(all(unix, feature = "high-level-client"))]
 pub(crate) use connect::{connect_unix, unix_address};
+#[cfg(feature = "blocking")]
+pub use reactor::AsyncIoStream;
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};
 
 use std::{
@@ -31,7 +35,7 @@ pub enum Driver {
 #[derive(Debug)]
 pub enum Socket {
     #[cfg(feature = "blocking")]
-    AsyncIo(async_net::TcpStream),
+    AsyncIo(AsyncIoStream),
     #[cfg(feature = "tokio")]
     Tokio(tokio_util::compat::Compat<tokio::net::TcpStream>),
 }
@@ -75,10 +79,7 @@ impl Socket {
         match self {
             #[cfg(feature = "blocking")]
             Self::AsyncIo(s) => {
-                let shared: std::sync::Arc<async_io::Async<std::net::TcpStream>> = s.into();
-                let socket = std::sync::Arc::try_unwrap(shared)
-                    .map_err(|_| io::Error::other("the socket is shared"))?
-                    .into_inner()?;
+                let socket = s.into_std()?;
                 socket.set_nonblocking(false)?;
                 Ok(socket)
             }

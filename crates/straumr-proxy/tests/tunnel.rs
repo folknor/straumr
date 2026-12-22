@@ -1,22 +1,23 @@
 //! Tunnels through real proxies, and proxies that misbehave.
-#![allow(clippy::disallowed_methods, reason = "tests measure elapsed real time")]
 mod support;
 use futures_lite::{AsyncReadExt, AsyncWriteExt, future::block_on};
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        mpsc,
     },
-    thread,
-    time::{Duration, Instant},
+    task::{Context, Poll, Wake, Waker},
+    thread::{self, Thread},
+    time::Duration,
 };
 use straumr_proxy::{
     ConnectError, ConnectStep, DialError, DialStep, DialTarget, Error, Proxy, ProxyConnector,
     ProxyTlsFault, Resolver, Route, RouteTaken, SocksReply, Target, TimeLimit, TlsPolicy,
 };
-use straumr_test_support::ClosedPort;
+use straumr_test_support::{ClosedPort, HandClock};
 use support::*;
 
 fn resolver(routes: &[&str]) -> Resolver {
@@ -33,8 +34,100 @@ const TEN: Duration = Duration::from_secs(10);
 fn through(routes: &[&str]) -> ProxyConnector {
     ProxyConnector::new(resolver(routes)).with_timeout(TEN)
 }
-fn through_on(clock: Arc<Ahead>, routes: &[&str]) -> ProxyConnector {
-    ProxyConnector::new_with_clock(resolver(routes), clock).with_timeout(TEN)
+fn through_on(clock: &Arc<HandClock>, routes: &[&str]) -> ProxyConnector {
+    ProxyConnector::new_with_clock(resolver(routes), clock.handle()).with_timeout(TEN)
+}
+/// Wakes the thread that polls, and says that it did.
+struct Woken(Thread, AtomicBool);
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.1.store(true, SeqCst);
+        self.0.unpark();
+    }
+}
+/// A connection that the test polls itself, so that it knows what the connector
+/// waits for when it moves the clock. It is polled when it was woken, and once more
+/// by `waits_after`. What ends it has to wake it.
+struct Attempt<F> {
+    connect: std::pin::Pin<Box<F>>,
+    woken: Arc<Woken>,
+}
+impl<T, F: Future<Output = Result<T, ConnectError>>> Attempt<F> {
+    fn new(connect: F) -> Self {
+        Self {
+            connect: Box::pin(connect),
+            woken: Arc::new(Woken(thread::current(), AtomicBool::new(true))),
+        }
+    }
+    fn poll(&mut self) -> Poll<F::Output> {
+        self.woken.1.store(false, SeqCst);
+        let waker = Waker::from(Arc::clone(&self.woken));
+        self.connect.as_mut().poll(&mut Context::from_waker(&waker))
+    }
+    fn waits(&mut self) {
+        if let Poll::Ready(result) = self.poll() {
+            panic!("it ended: {:?}", result.err());
+        }
+    }
+    fn is_woken(&self) -> bool {
+        self.woken.1.load(SeqCst)
+    }
+    /// Until it waits for something in a poll that began after `ready` was true.
+    fn waits_after(&mut self, ready: impl Fn() -> bool) {
+        loop {
+            let last = ready();
+            if last || self.is_woken() {
+                self.waits();
+            }
+            if last {
+                return;
+            }
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+    fn wake(&self) {
+        while !self.is_woken() {
+            thread::park();
+        }
+    }
+    fn end(mut self) -> F::Output {
+        loop {
+            self.wake();
+            if let Poll::Ready(result) = self.poll() {
+                return result;
+            }
+        }
+    }
+}
+/// Takes what `hear` reads from each connection, and then says nothing more until
+/// the client goes. It counts those it has heard out.
+fn silent_after(hear: impl Fn(&mut TcpStream) + Send + Sync + 'static) -> (SocketAddr, Asked) {
+    let asked = Asked::default();
+    let count = Arc::clone(&asked);
+    let addr = serve(move |mut s| {
+        // Real time has no say in when it ends.
+        s.set_read_timeout(None).unwrap();
+        hear(&mut s);
+        count.fetch_add(1, SeqCst);
+        drop(std::io::copy(&mut s, &mut std::io::sink()));
+    });
+    (addr, asked)
+}
+type Asked = Arc<AtomicUsize>;
+fn whole_head(s: &mut TcpStream) {
+    assert!(head(s).ends_with(b"\r\n\r\n"));
+}
+/// The record with the ClientHello.
+fn client_hello(s: &mut TcpStream) {
+    let mut header = [0; 5];
+    s.read_exact(&mut header).unwrap();
+    let length = u16::from_be_bytes([header[3], header[4]]);
+    s.read_exact(&mut vec![0; length.into()]).unwrap();
+}
+fn socks_greeting(s: &mut TcpStream) {
+    let mut greeting = [0; 2];
+    s.read_exact(&mut greeting).unwrap();
+    s.read_exact(&mut vec![0; greeting[1].into()]).unwrap();
 }
 fn at(addr: SocketAddr) -> Target {
     Target::new("smtp", "localhost", addr.port()).unwrap()
@@ -259,7 +352,7 @@ fn a_socket_option_that_fails_never_falls_through() {
             let ((proxy, proxy_addr), (origin, origin_addr)) = (quiet(), quiet());
             let c = through(&[&format!("{scheme}://{proxy_addr}"), "direct"])
                 .with_keepalive(Some(idle))
-                .with_timeout(Duration::from_secs(2));
+                .with_timeout(Duration::MAX);
             for _ in 0..2 {
                 let e = why(c.connect_blocking(&at(origin_addr)));
                 assert!(local(&e), "{e:?}");
@@ -287,10 +380,13 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     use straumr_proxy::straumr_tls::tls::{
         CertificateVerifier, ClientConfig, ClientPolicy, PeerCertificates, VerifierError,
     };
-    struct Slow;
+    /// Not done until it is let go.
+    struct Slow(Asked, std::sync::Mutex<mpsc::Receiver<()>>);
     impl CertificateVerifier for Slow {
         fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
-            thread::sleep(Duration::from_secs(3));
+            self.0.fetch_add(1, SeqCst);
+            let held = self.1.lock();
+            let _let_go = held.map(|held| held.recv());
             Ok(())
         }
         fn blocks(&self) -> bool {
@@ -303,27 +399,36 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
         tls: Some(server),
         ..Rules::default()
     });
-    let slow = TlsPolicy::custom(|name, offer| {
+    let asked = Asked::default();
+    let (let_go, held) = mpsc::channel();
+    let slow = Arc::new(Slow(Arc::clone(&asked), std::sync::Mutex::new(held)));
+    let slow = TlsPolicy::custom(move |name, offer| {
         ClientConfig::builder(ClientPolicy::public())
             .server_name(name)
             .alpn(offer.iter().map(|p| p.to_vec()).collect())
-            .platform_verifier(Arc::new(Slow))
+            .platform_verifier(Arc::<Slow>::clone(&slow))
             .build()
             .map_err(std::io::Error::other)
     });
     let route = format!("https://localhost:{}", secure.port());
-    let c = through(&[&route, "direct"])
-        .with_proxy_tls(slow)
-        .with_timeout(Duration::from_millis(600));
-    let e = why(c.connect_blocking(&at(origin)));
+    let clock = HandClock::new();
+    let c = through_on(&clock, &[&route, "direct"]).with_proxy_tls(slow);
+    let target = at(origin);
+    let mut attempt = Attempt::new(c.connect(&target));
+    attempt.waits_after(|| asked.load(SeqCst) == 1);
+    // The proxy's part of the time. The direct route would still have its own.
+    clock.advance(TEN / 2);
+    let e = why(attempt.end());
+    drop(let_go);
     assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
 
-    let silent = serve(|_s| thread::sleep(LIMIT));
+    let (silent, asked) = silent_after(client_hello);
     let (_, policy) = identity(&[]);
-    let c = through(&[&format!("https://{silent}"), "direct"])
-        .with_proxy_tls(policy)
-        .with_timeout(Duration::from_secs(2));
-    talk(&mut c.connect_blocking(&at(origin)).unwrap());
+    let c = through_on(&clock, &[&format!("https://{silent}"), "direct"]).with_proxy_tls(policy);
+    let mut attempt = Attempt::new(c.connect(&target));
+    attempt.waits_after(|| asked.load(SeqCst) == 1);
+    clock.advance(TEN / 2);
+    block_on(talk_async(&mut attempt.end().unwrap()));
 }
 
 /// A proxy that accepts and closes before a byte of TLS never answered, so
@@ -454,58 +559,52 @@ fn socks_tries_the_other_addresses() {
     // localhost has one address on some machines, so ask for a name that
     // always has several only through the first refusal.
     let origin = greeter();
-    let tries = Arc::new(AtomicUsize::new(0));
-    let seen = std::sync::Arc::<_>::clone(&tries);
-    let addr = serve(move |mut s| {
-        let mut buf = [0; 64];
-        drop(s.read(&mut buf));
-        drop(s.write_all(&[5, 2]));
-        drop(s.read(&mut buf));
-        drop(s.write_all(&[1, 0]));
-        drop(s.read(&mut buf));
-        if seen.fetch_add(1, SeqCst) == 0 {
-            drop(s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
-        }
+    let clock = HandClock::new();
+    let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tries = Arc::clone(&tried);
+    let (addr, asked) = silent_after(move |s| {
+        socks_greeting(s);
+        s.write_all(&[5, 2]).unwrap();
+        // The name and the password, of one byte each.
+        s.read_exact(&mut [0; 5]).unwrap();
+        s.write_all(&[1, 0]).unwrap();
+        let mut request = [0; 4];
+        s.read_exact(&mut request).unwrap();
+        let address = if request[3] == 1 { 4 } else { 16 };
+        let mut place = vec![0; address + 2];
+        s.read_exact(&mut place).unwrap();
+        let mut tries = tries.lock().unwrap();
+        tries.push(place);
         // The second connection goes silent.
-        thread::sleep(Duration::from_secs(3));
+        if tries.len() == 1 {
+            s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        }
     });
-    let c = through(&[&format!("socks5://u:p@{addr}"), "direct"])
-        .with_timeout(Duration::from_millis(1500));
-    let e = why(c.connect_blocking(&at(origin)));
+    let c = through_on(&clock, &[&format!("socks5://u:p@{addr}"), "direct"]);
+    let target = at(origin);
+    let mut attempt = Attempt::new(c.connect(&target));
+    attempt.waits_after(|| asked.load(SeqCst) == 2);
+    clock.advance(TEN / 2);
+    let e = why(attempt.end());
+    let tried = tried.lock().unwrap();
+    assert!(tried.len() == 2 && tried[0] != tried[1], "{tried:?}");
     // The refusal survives the silence, and direct is never tried.
     assert!(
         matches!(e, Error::Socks(reply) if reply == SocksReply::V5(4.into())),
         "{e:?}"
     );
 }
+/// The time passes when the connector waits for the proxy, and no sooner, so how
+/// fast this machine is does not matter.
 #[test]
 fn timeouts() {
     let origin = greeter();
-    let slow = serve(|mut s| {
-        head(&mut s);
-        // Never silent for long, so a limit on each read would not end it.
-        for b in b"HTTP/1.1 200 OK\r\nX: ".iter().chain(&[b'x'; 500]) {
-            if s.write_all(&[*b]).is_err() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    });
-    let silent = serve(|_s| thread::sleep(LIMIT));
+    let target = at(origin);
     // Roots of the test's own, so no host trust store (Windows has no root
     // bundle file) decides the outcome before the proxy is reached.
     let (_, policy) = identity(&[]);
-    for (route, expected) in [
-        (format!("http://{slow}"), ConnectStep::Handshake),
-        (format!("http://{silent}"), ConnectStep::Handshake),
-        (format!("socks5h://{silent}"), ConnectStep::Handshake),
-        (format!("https://{silent}"), ConnectStep::ProxyTls),
-    ] {
-        let start = Instant::now();
-        let c = through(&[&route])
-            .with_proxy_tls(policy.clone())
-            .with_timeout(Duration::from_millis(400));
-        let e = why(c.connect_blocking(&at(origin)));
+    let clock = HandClock::new();
+    let expect = |e: Error, expected| {
         let expected = matches!(
             e,
             Error::Timeout {
@@ -514,13 +613,56 @@ fn timeouts() {
                 shared_out: false,
             } if step == expected
         );
-        assert!(expected, "{route} {e:?}");
-        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(expected, "{e:?}");
+    };
+    type Hear = fn(&mut TcpStream);
+    for (scheme, hear, expected) in [
+        ("http", whole_head as Hear, ConnectStep::Handshake),
+        ("socks5h", socks_greeting, ConnectStep::Handshake),
+        ("https", client_hello, ConnectStep::ProxyTls),
+    ] {
+        let (silent, asked) = silent_after(hear);
+        let c =
+            through_on(&clock, &[&format!("{scheme}://{silent}")]).with_proxy_tls(policy.clone());
+        let mut attempt = Attempt::new(c.connect(&target));
+        attempt.waits_after(|| asked.load(SeqCst) == 1);
+        clock.advance(TEN);
+        expect(why(attempt.end()), expected);
     }
+
+    // Never silent for long, so a limit on each read would not end it.
+    let (more, next) = mpsc::channel::<()>();
+    let next = std::sync::Mutex::new(next);
+    let heard = Asked::default();
+    let asked = Arc::clone(&heard);
+    let (slow, _) = silent_after(move |s| {
+        whole_head(s);
+        heard.fetch_add(1, SeqCst);
+        let answer = b"HTTP/1.1 200 OK\r\nX: ".iter().chain(&[b'x'; 500]);
+        for (b, ()) in answer.zip(next.lock().unwrap().iter()) {
+            s.write_all(&[*b]).unwrap();
+        }
+    });
+    let c = through_on(&clock, &[&format!("http://{slow}")]);
+    let mut attempt = Attempt::new(c.connect(&target));
+    attempt.waits_after(|| asked.load(SeqCst) == 1);
+    for _ in 0..10 {
+        more.send(()).unwrap();
+        attempt.wake();
+        attempt.waits();
+        clock.advance(TEN / 10);
+    }
+    expect(why(attempt.end()), ConnectStep::Handshake);
+    drop(more);
+
     // A silent proxy leaves time for the next route.
-    let c = through(&[&format!("http://{silent}"), "direct"]).with_timeout(Duration::from_secs(2));
-    let mut tunnel = c.connect_blocking(&at(origin)).unwrap();
-    talk(&mut tunnel);
+    let (silent, asked) = silent_after(whole_head);
+    let c = through_on(&clock, &[&format!("http://{silent}"), "direct"]);
+    let mut attempt = Attempt::new(c.connect(&target));
+    attempt.waits_after(|| asked.load(SeqCst) == 1);
+    clock.advance(TEN / 2);
+    let mut tunnel = attempt.end().unwrap();
+    block_on(talk_async(&mut tunnel));
     // Which was only given up for its part of the time.
     assert_eq!(tunnel.route(), &RouteTaken::Direct);
     let [first] = tunnel.earlier() else {
@@ -536,38 +678,16 @@ fn timeouts() {
         }
     ));
 }
-/// The system's clock, moved ahead by hand, as for an executor held up.
-struct Ahead(std::sync::Mutex<Duration>);
-impl Ahead {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(std::sync::Mutex::default()))
-    }
-    fn jump(&self, by: Duration) {
-        *self.0.lock().unwrap() += by;
-    }
-}
-impl straumr_http::Clock for Ahead {
-    fn now(&self) -> Instant {
-        Instant::now() + *self.0.lock().unwrap()
-    }
-    fn sleep_until(&self, end: Instant) -> straumr_http::Sleep {
-        if self.now() >= end {
-            return Box::pin(std::future::ready(()));
-        }
-        let real = end - *self.0.lock().unwrap();
-        straumr_http::SystemClock.sleep_until(real)
-    }
-}
 /// The time ran out during the first route. The second is not dialled with
 /// none left, and not taken to be down for it.
 #[test]
 fn a_route_without_time_is_neither_dialled_nor_blamed() {
     let origin = greeter();
-    let clock = Ahead::new();
+    let clock = HandClock::new();
     let jump = Arc::clone(&clock);
     let first = serve(move |mut s| {
         head(&mut s);
-        jump.jump(Duration::from_secs(60));
+        jump.slip(Duration::from_secs(60));
         drop(s);
     });
     let second = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -575,7 +695,7 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
     let second_addr = second.local_addr().unwrap();
     let (third, log) = proxy(Rules::default());
     let routes = [first, second_addr, third].map(|a| format!("http://{a}"));
-    let c = through_on(clock, &[&routes[0], &routes[1], &routes[2]]);
+    let c = through_on(&clock, &[&routes[0], &routes[1], &routes[2]]);
     let e = why(c.connect_blocking(&at(origin)));
     assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     let dialled = second.accept().map(|(_, from)| from);
@@ -606,11 +726,11 @@ fn a_proxy_reached_too_late_is_not_blamed() {
         ..Rules::default()
     });
     let (second, passed_over) = proxy(Rules::default());
-    let clock = Ahead::new();
+    let clock = HandClock::new();
     let jump = Arc::clone(&clock);
     let late = std::sync::Once::new();
     let policy = TlsPolicy::custom(move |name, offer| {
-        late.call_once(|| jump.jump(Duration::from_secs(60)));
+        late.call_once(|| jump.slip(Duration::from_secs(60)));
         ClientConfig::builder(ClientPolicy::public())
             .server_name(name)
             .alpn(offer.iter().map(|p| p.to_vec()).collect())
@@ -619,7 +739,7 @@ fn a_proxy_reached_too_late_is_not_blamed() {
             .map_err(std::io::Error::other)
     });
     let first = format!("https://localhost:{}", first.port());
-    let c = through_on(clock, &[&first, &format!("http://{second}")]).with_proxy_tls(policy);
+    let c = through_on(&clock, &[&first, &format!("http://{second}")]).with_proxy_tls(policy);
     let e = why(c.connect_blocking(&at(origin)));
     assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
@@ -630,10 +750,10 @@ fn a_proxy_reached_too_late_is_not_blamed() {
 /// out on this side, which is final. Nobody is dialled.
 #[test]
 fn a_share_spent_before_the_dial_dials_nobody() {
-    let clock = Ahead::new();
+    let clock = HandClock::new();
     let jump = Arc::clone(&clock);
     let policy = TlsPolicy::custom(move |name, _| {
-        jump.jump(Duration::from_secs(6));
+        jump.slip(Duration::from_secs(6));
         straumr_proxy::straumr_tls::tls::ClientConfig::builder(
             straumr_proxy::straumr_tls::tls::ClientPolicy::public(),
         )
@@ -647,7 +767,7 @@ fn a_share_spent_before_the_dial_dials_nobody() {
         listener
     });
     let [proxy, origin] = quiet.each_ref().map(|l| l.local_addr().unwrap());
-    let c = through_on(clock, &[&format!("https://{proxy}"), "direct"]).with_proxy_tls(policy);
+    let c = through_on(&clock, &[&format!("https://{proxy}"), "direct"]).with_proxy_tls(policy);
     let e = why(c.connect_blocking(&at(origin)));
     assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     for listener in quiet {
@@ -659,48 +779,63 @@ fn a_share_spent_before_the_dial_dials_nobody() {
 /// can hold a password, is not sent.
 #[test]
 fn an_answer_that_comes_too_late_is_not_followed_up() {
-    let clock = Ahead::new();
-    let jump = Arc::clone(&clock);
-    let (tx, rest) = std::sync::mpsc::channel();
+    let clock = HandClock::new();
+    let (tx, rest) = mpsc::channel();
+    let (go, late) = mpsc::channel::<()>();
+    let late = std::sync::Mutex::new(late);
+    let asked = Asked::default();
+    let greeted = Arc::clone(&asked);
     let addr = serve(move |mut s| {
-        let mut greeting = [0; 2];
-        s.read_exact(&mut greeting).unwrap();
-        s.read_exact(&mut vec![0; greeting[1].into()]).unwrap();
-        jump.jump(Duration::from_secs(60));
-        s.write_all(&[5, 2]).unwrap();
+        s.set_read_timeout(None).unwrap();
+        socks_greeting(&mut s);
+        greeted.fetch_add(1, SeqCst);
+        late.lock().unwrap().recv().unwrap();
+        let answered = s.write_all(&[5, 2]).is_ok();
         let mut rest = Vec::new();
         drop(s.read_to_end(&mut rest));
-        tx.send(rest).unwrap();
+        tx.send((answered, rest)).unwrap();
     });
-    let c = through_on(clock, &[&format!("socks5h://u:p@{addr}")]);
+    let c = through_on(&clock, &[&format!("socks5h://u:p@{addr}")]);
     let target = Target::new("x", "o.x", 1).unwrap();
-    let e = why(c.connect_blocking(&target));
+    let mut attempt = Attempt::new(c.connect(&target));
+    attempt.waits_after(|| asked.load(SeqCst) == 1);
+    // Nobody is woken for that. The answer does it.
+    clock.slip(Duration::from_secs(60));
+    go.send(()).unwrap();
+    let e = why(attempt.end());
     assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
-    assert_eq!(rest.recv().unwrap(), b"");
+    assert_eq!(rest.recv().unwrap(), (true, Vec::new()));
 }
 /// A settings read hangs without a limit, and every connection that asked for
 /// it was given up. Another connector still gets its lookup done.
 #[test]
 fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
-    let (release, hang) = std::sync::mpsc::channel::<()>();
+    let (release, hang) = mpsc::channel::<()>();
     let hang = std::sync::Mutex::new(hang);
+    let entered = Asked::default();
+    let hangs = Arc::clone(&entered);
+    let clock = HandClock::new();
     let with = |b: straumr_proxy::ResolverBuilder| {
         let b = b.environment([("", ""); 0]).pac_timeout(Duration::MAX);
-        ProxyConnector::new(b.build()).with_timeout(Duration::from_millis(20))
+        ProxyConnector::new_with_clock(b.build(), clock.handle()).with_timeout(TEN)
     };
     let hung = with(Resolver::builder().settings_reader(move |_| {
+        hangs.fetch_add(1, SeqCst);
         hang.lock().unwrap().recv().unwrap();
         Ok(None)
     }));
     let target = Target::new("smtp", "origin.example", 25).unwrap();
     for _ in 0..40 {
-        let e = why(hung.connect_blocking(&target));
+        let mut attempt = Attempt::new(hung.connect(&target));
+        attempt.waits_after(|| entered.load(SeqCst) > 0 && clock.waits(TEN));
+        clock.advance(TEN);
+        let e = why(attempt.end());
         assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     }
     let other = with(Resolver::builder().settings_reader(|_| Ok(None)));
-    let (tx, found) = std::sync::mpsc::channel();
+    let (tx, found) = mpsc::channel();
     thread::spawn(move || tx.send(block_on(other.check(&target))));
-    let found = found.recv_timeout(Duration::from_secs(5));
+    let found = found.recv_timeout(LIMIT);
     release.send(()).unwrap();
     found.expect("no place for the lookup").unwrap();
 }
@@ -840,10 +975,16 @@ fn half_a_reply_to_a_password_slows_the_next_attempt() {
         count.fetch_add(1, SeqCst);
         drop(s.write_all(b"H"));
     });
-    let c = through(&[&format!("http://u:p@{addr}")]).with_timeout(Duration::from_millis(500));
+    let clock = HandClock::new();
+    let half = Duration::from_millis(500);
+    let c = through_on(&clock, &[&format!("http://u:p@{addr}")]).with_timeout(half);
     let target = Target::new("x", "o.x", 1).unwrap();
     assert!(matches!(why(c.connect_blocking(&target)), Error::Closed));
-    let e = why(c.connect_blocking(&target));
+    let mut attempt = Attempt::new(c.connect(&target));
+    // For its turn with the password, and for the end of its own time.
+    attempt.waits_after(|| clock.waits(Duration::from_secs(2)) && clock.waits(half));
+    clock.advance(half);
+    let e = why(attempt.end());
     let login = ConnectStep::Login;
     assert!(
         matches!(e, Error::Timeout { step, .. } if step == login),
@@ -881,13 +1022,15 @@ fn tls_traffic_without_data_comes_to_an_end() {
             }
         }
     });
-    let start = Instant::now();
-    let c = through(&[&format!("https://localhost:{}", addr.port())]).with_proxy_tls(policy);
+    // Its time does not pass, so nothing but a limit on such traffic ends it.
+    let route = format!("https://localhost:{}", addr.port());
+    let c = through_on(&HandClock::new(), &[&route]).with_proxy_tls(policy);
+    let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
+    let flood = straumr_proxy::straumr_tls::tls::Error::PeerFlood;
     assert!(
-        c.connect_blocking(&Target::new("x", "o.x", 1).unwrap())
-            .is_err()
+        matches!(e.tls(), Some((straumr_proxy::TlsPeer::Proxy, cause)) if *cause == flood),
+        "{e:?}"
     );
-    assert!(start.elapsed() < Duration::from_secs(12));
 }
 #[test]
 #[ignore = "reads the host desktop proxy settings"]
@@ -1425,13 +1568,29 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
 /// The rest of a challenge is the proxy's to send, whatever was prepared meanwhile.
 #[test]
 fn the_step_goes_back_to_the_proxy_after_a_login() {
-    let challenge = serve(|mut s| {
-        head(&mut s);
-        drop(s.write_all(b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 1\r\n\r\n"));
-        thread::sleep(LIMIT);
+    use straumr_proxy::straumr_tls::{rng::OsRng, tls::EntropySource};
+    /// Digest asks for some when the login is prepared.
+    struct Prepared(Asked);
+    impl EntropySource for Prepared {
+        fn fill(&self, dest: &mut [u8]) {
+            self.0.fetch_add(1, SeqCst);
+            EntropySource::fill(&OsRng, dest);
+        }
+    }
+    let (challenge, _) = silent_after(|s| {
+        whole_head(s);
+        s.write_all(b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 1\r\n\r\n")
+            .unwrap();
     });
-    let c = through(&[&format!("http://u:p@{challenge}")]).with_timeout(Duration::from_millis(400));
-    let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
+    let clock = HandClock::new();
+    let prepared = Asked::default();
+    let c = through_on(&clock, &[&format!("http://u:p@{challenge}")])
+        .with_entropy(Arc::new(Prepared(Arc::clone(&prepared))));
+    let target = Target::new("x", "o.x", 1).unwrap();
+    let mut attempt = Attempt::new(c.connect(&target));
+    attempt.waits_after(|| prepared.load(SeqCst) > 0);
+    clock.advance(TEN);
+    let e = why(attempt.end());
     let handshake = ConnectStep::Handshake;
     assert!(
         matches!(e, Error::Timeout { step, .. } if step == handshake),

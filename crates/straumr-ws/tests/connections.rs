@@ -66,7 +66,8 @@ async fn warm(a: &mut DuplexStream, b: &mut DuplexStream) {
     let _ = a.read_exact(&mut got).await.unwrap();
 }
 
-/// Lets every woken task run until it waits again.
+/// Lets every woken task run until it waits again: the time is paused, and goes on
+/// only then.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
@@ -103,7 +104,7 @@ async fn open_and_serve(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_ten_thousand_idle_connections() {
     let (send, _) = broadcast::channel::<PreparedMessage>(4);
     let done = Arc::new(AtomicUsize::new(0));
