@@ -211,7 +211,8 @@ pub struct HeadTimeouts {
     /// see [`Admission`]. For each later head it starts once reading begins.
     pub head: Duration,
     /// Separate budget for the first byte between requests. With `None`,
-    /// the head budget also covers the wait for that byte.
+    /// the head budget also covers the wait for that byte. An empty line, as
+    /// old clients send after a request, is not one and extends nothing.
     pub idle: Option<Duration>,
 }
 impl Default for HeadTimeouts {

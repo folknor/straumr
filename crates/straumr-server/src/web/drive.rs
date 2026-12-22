@@ -6,11 +6,12 @@ use crate::{
         transport::{Conn, Socket},
     },
     exchange::{
-        Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, head_out, prepare,
+        Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting, head_out,
+        prepare,
     },
     time::Deadline,
 };
-use futures_lite::future::{block_on, or};
+use futures_lite::future::{block_on, or, poll_fn};
 use futures_lite::{AsyncReadExt, io::Cursor};
 use std::{
     any::Any,
@@ -20,7 +21,10 @@ use std::{
     task::{self, Poll, Waker},
     thread,
 };
-use std::{num::NonZeroUsize, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    time::{Duration, Instant},
+};
 use straumr_http_core::BodyLength;
 
 #[derive(Clone, Copy, Debug)]
@@ -32,7 +36,8 @@ pub struct Config {
     /// them at once.
     pub idle_buffer_timeout: Duration,
     /// Capacity above which each idle connection buffer is released. The
-    /// default of zero keeps none.
+    /// default of zero keeps none. An input buffer in which an empty line has
+    /// arrived stays until the next request is done.
     pub idle_buffer_bytes: usize,
     /// Time waiting for each 16 KiB of decoded upload progress.
     pub upload_timeout: Duration,
@@ -143,7 +148,8 @@ pub(crate) trait Wire {
     fn head(&mut self, _head: bool) -> bool {
         true
     }
-    fn idle(&mut self, _idle: bool) {}
+    /// Between requests, `since` then, another peer may have the place.
+    fn idle(&mut self, _since: Option<Instant>) {}
 }
 /// Drive one blocking stream of your own, such as a TLS adapter. For listeners
 /// use [`super::blocking::Server`]. Synchronous handlers run on a thread of
@@ -286,6 +292,13 @@ async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline, cap: usize)
     Ok(())
 }
 
+/// What a wait for the peer ended with.
+enum Waited {
+    Reply(Reply),
+    /// Nobody wants the rest of the body.
+    Closed,
+    Received(io::Result<()>),
+}
 struct Upload {
     /// Each demand for a packet brings back the one the reader emptied.
     demand: async_channel::Receiver<Vec<u8>>,
@@ -311,8 +324,7 @@ impl Upload {
         let (send, rx) = async_channel::bounded(1);
         let body = Body::new(
             Box::new(Incoming {
-                back: Some(tx),
-                pull: true,
+                back: tx,
                 data: Box::pin(rx),
                 pending: false,
                 ended: false,
@@ -355,22 +367,25 @@ impl Upload {
                 Ok(Some(spent)) if spent.capacity() > 0 => self.spare = spent,
                 Ok(_) => {}
             }
-            if self.demand.is_closed() {
-                return Ok(task.await);
-            }
             self.spare.clear();
             loop {
+                events += 1;
+                if events == cfg.upload_yield_every.get() {
+                    futures_lite::future::yield_now().await;
+                    events = 0;
+                }
+                // A demand may outlive the reader's interest. Whatever was
+                // found out ahead of the reader is not held against the
+                // request then.
+                if self.state.closed() {
+                    return Ok(task.await);
+                }
                 if let Some(result) = terminal.take() {
                     match result {
                         Ok(()) => drop(self.send.try_send(Ok(Vec::new()))),
                         Err(error) => self.fail(error),
                     }
                     return Ok(task.await);
-                }
-                events += 1;
-                if events == cfg.upload_yield_every.get() {
-                    futures_lite::future::yield_now().await;
-                    events = 0;
                 }
                 let start = (cfg.transport.clocks.monotonic)();
                 match self.pump.poll(c, start) {
@@ -395,7 +410,10 @@ impl Upload {
                         }
                     }
                     Ok(UploadStep::Continue(d)) => {
-                        if let Err(e) = w.write(&self.pump.interim(c)?, d).await {
+                        let Some(interim) = self.state.interim(&mut self.pump, c) else {
+                            return Ok(task.await);
+                        };
+                        if let Err(e) = w.write(&interim?, d).await {
                             w.phase(Phase::Continue);
                             return Err(e);
                         }
@@ -404,45 +422,38 @@ impl Upload {
                         if !self.spare.is_empty() {
                             break;
                         }
-                        let result = or(async { Ok(Some(task.as_mut().await)) }, async {
+                        let waited = or(async { Waited::Reply(task.as_mut().await) }, async {
                             // A cancelled read retains its outstanding demand, but
-                            // dropping the reader withdraws it permanently.
+                            // closing the state withdraws it permanently.
                             or(
-                                async {
-                                    self.send.closed().await;
-                                    Ok(None)
-                                },
-                                async { receive(w, c, d, usize::MAX).await.map(|_| None) },
+                                poll_fn(|cx| {
+                                    let closed = self.state.poll_closed(Waiting::Driver, cx);
+                                    closed.map(|()| Waited::Closed)
+                                }),
+                                async { Waited::Received(receive(w, c, d, usize::MAX).await) },
                             )
                             .await
                         })
                         .await;
+                        self.state.stop_waiting(Waiting::Driver);
                         self.pump.waited(
                             (cfg.transport.clocks.monotonic)().saturating_duration_since(start),
                         );
                         // A connection that is over ends the exchange, also
                         // if nobody wants the body any more: the handler may
                         // take for ever.
-                        let result = match result {
-                            Err(e) if !crate::exchange::phase_timeout(&e) => {
-                                w.phase(Phase::Body);
-                                return Err(e);
-                            }
-                            result => result,
-                        };
-                        if self.send.is_closed() {
-                            if let Ok(Some(reply)) = result {
-                                return Ok(reply);
-                            }
-                            return Ok(task.await);
-                        }
-                        match result {
-                            Ok(Some(reply)) => return Ok(reply),
-                            Err(e) => {
+                        match waited {
+                            Waited::Reply(reply) => return Ok(reply),
+                            Waited::Closed => return Ok(task.await),
+                            Waited::Received(Ok(())) => {}
+                            Waited::Received(Err(e)) => {
+                                if !crate::exchange::phase_timeout(&e) {
+                                    w.phase(Phase::Body);
+                                    return Err(e);
+                                }
                                 self.fail(BodyError::read(e));
                                 return Ok(task.await);
                             }
-                            Ok(None) => {}
                         }
                     }
                 }
@@ -567,13 +578,16 @@ async fn commit(
         && prepared.streams()
     {
         if source.offloads(w.inline()) {
-            let offload = reply.offload.take().expect("set by Next::run");
+            let mut offload = reply.offload.take().expect("set by Next::run");
+            // The reply may come from another app, which was called with a
+            // request of its own.
+            offload.whose = site.info.into();
             admitted = Some(offload.admit().map_err(|_| Unsent::Busy)?);
         }
         // For length zero the head itself completes the download.
         if reply.response.outgoing_body() == crate::OutgoingBody::Length(0) {
             if let Some(admitted) = admitted.take() {
-                source.launch_empty(admitted, site.info.into());
+                source.launch_empty(admitted);
             }
             expect_eof(w, source).await.map_err(|error| {
                 if crate::exchange::cancelled(&error) {
@@ -772,7 +786,7 @@ pub(crate) async fn drive(
                 Head::Read(d) => {
                     let cap = exchange.capacity(&c);
                     let result = if c.progress() == Progress::Idle {
-                        w.idle(c.requests_served() > 0);
+                        w.idle(exchange.idle_since(&c));
                         let mut first = [0; 512];
                         let mut shrink = || {
                             c.shrink_idle_above(cfg.idle_buffer_bytes);
@@ -785,7 +799,7 @@ pub(crate) async fn drive(
                         let n = w
                             .idle_read(&mut first[..cap.min(512)], d, &mut shrink)
                             .await;
-                        w.idle(false);
+                        w.idle(None);
                         n.and_then(|n| {
                             if n == 0 {
                                 c.feed_eof();
@@ -803,7 +817,6 @@ pub(crate) async fn drive(
                         }
                         break Err(HeadFailure::Timeout);
                     }
-                    exchange.received();
                 }
                 Head::Failed(error) => break Err(error),
             }

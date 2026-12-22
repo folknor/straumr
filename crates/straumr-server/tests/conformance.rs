@@ -206,6 +206,10 @@ const ROWS: &[Row] = &[
     row("pipelined requests are answered in order",
         &["GET /text HTTP/1.1\nHost: a\n\nPOST /echo HTTP/1.1\nHost: a\nContent-Length: 2\n\nabHEAD /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhelloHTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nabHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\n", 3),
+    row("a stray empty line after a request asks for nothing",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 2\n\nab\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nab", 1),
+    row("nor do empty lines alone", &["\n\n"], "", 0),
     row("a peer that asks for close gets nothing more",
         &["GET /text HTTP/1.1\nHost: a\nConnection: close\n\nGET /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 200 OK\ncontent-length: 5\nconnection: close\nDATE\n\nhello", 1),
@@ -306,6 +310,11 @@ const ROWS: &[Row] = &[
         &["GET /te"], "", 0) },
     Row { end: End::Stall(Phase::Setup), failures: &[(Phase::Head, ErrorKind::TimedOut)], ..row("an idle connection ends in silence",
         &["GET /text HTTP/1.1\nHost: a\n\n"], "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1) },
+    Row { end: End::Stall(Phase::Setup), failures: &[(Phase::Head, ErrorKind::TimedOut)], ..row("and so does one that got a stray empty line",
+        &["GET /text HTTP/1.1\nHost: a\n\n\n"], "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1) },
+    Row { end: End::Stall(Phase::Head), failures: &[(Phase::Head, ErrorKind::TimedOut)], ..row("a head that stalls behind a request has the time for a head",
+        &["GET /text HTTP/1.1\nHost: a\n\n\nGET /te"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhelloHTTP/1.1 408 Request Timeout\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
 
     Row { needs: Needs::Admission, queued: true, upload: Some(Duration::from_secs(60)), write_timeout: Duration::from_secs(60), ..row("waiting for a slot costs nothing of the time for a head",
         &["GET /text HTTP/1.1\nHost: a\n\n"], "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
@@ -340,6 +349,12 @@ const ROWS: &[Row] = &[
     Row { needs: Needs::WebBody, panics: Some(Phase::Handler), ..row("a handler that panics", &["GET /panic HTTP/1.1\nHost: a\n\n"], "", 1) },
     Row { needs: Needs::WebBody, panics: Some(Phase::Response), ..row("a body declared empty that panics before the head",
         &["GET /zero-panic HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, panics: Some(Phase::Response),
+        want: Want::Cut("HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nabc\n0\n\n"),
+        ..row("a body that panics after its head", &["GET /cut-panic HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, panics: Some(Phase::Response),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a body that panics after its last byte", &["GET /full-panic HTTP/1.1\nHost: a\n\n"], "", 1) },
     Row { needs: Needs::NoTaker, failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("a switch without a taker",
         &["GET /switch HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\n\n"], INVALID, 1) },
 
@@ -682,6 +697,17 @@ fn app(row: &Row, calls: &Calls) -> App {
             out.flush()?;
             Err(ErrorKind::Other.into())
         })
+    });
+    fn panics(out: &mut dyn Write) -> io::Result<()> {
+        out.write_all(b"abc")?;
+        out.flush()?;
+        panic!("{}", PANIC)
+    }
+    get("/cut-panic", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), None, panics)
+    });
+    get("/full-panic", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(3), panics)
     });
     get("/full", |_| {
         Reply::writer(Response::new(FinalStatus::OK), Some(3), |out| {

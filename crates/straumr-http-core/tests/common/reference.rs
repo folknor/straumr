@@ -533,11 +533,12 @@ pub fn reference(input: &[u8]) -> Vec<Seen> {
 /// The request at `*pos`; moves past it. An error says why there is no
 /// request after it.
 fn exchange(input: &[u8], pos: &mut usize, seen: &mut Vec<Seen>) -> Result<(), Stop> {
-    if *pos == input.len() {
-        return Err(Stop::Closed);
-    }
     while input[*pos..].starts_with(b"\r\n") {
         *pos += 2;
+    }
+    // A CR alone began another empty line, not a request.
+    if matches!(input[*pos..], [] | [b'\r']) {
+        return Err(Stop::Closed);
     }
     let start = line(input, pos)?;
     if start.contains(&b'\r') {

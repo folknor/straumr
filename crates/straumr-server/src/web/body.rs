@@ -2,7 +2,7 @@ use super::drive;
 use crate::{
     BodyLimit,
     blocking::BodyError,
-    exchange::{BodyBudget, UploadState},
+    exchange::{BodyBudget, UploadState, Waiting},
 };
 use futures_lite::{AsyncRead, AsyncReadExt, Stream, future::block_on, io::Cursor};
 use std::{
@@ -15,14 +15,13 @@ use std::{
 pub(super) type Packet = io::Result<Vec<u8>>;
 pub(super) type Receiver = Pin<Box<async_channel::Receiver<Packet>>>;
 
+/// The upload a driver feeds, packet by packet.
 pub(super) struct Incoming {
-    /// Where each emptied packet goes back to the sender, to be filled again,
-    /// so packets alternate between a few buffers instead of being freed here,
-    /// often on another thread than the one that allocated them.
-    pub(super) back: Option<async_channel::Sender<Vec<u8>>>,
-    /// Whether the sender waits for the emptied packet as its demand for the
-    /// next one. Otherwise it runs ahead on its own and the return may drop.
-    pub(super) pull: bool,
+    /// Where each emptied packet goes back to the driver, as the demand for
+    /// the next one and to be filled again, so packets alternate between a few
+    /// buffers instead of being freed here, often on another thread than the
+    /// one that allocated them.
+    pub(super) back: async_channel::Sender<Vec<u8>>,
     pub(super) data: Receiver,
     pub(super) pending: bool,
     pub(super) ended: bool,
@@ -46,15 +45,9 @@ impl AsyncRead for Incoming {
                 let mut spent = std::mem::take(self.current.get_mut());
                 self.current.set_position(0);
                 spent.clear();
-                match &self.back {
-                    Some(back) if self.pull => back
-                        .try_send(spent)
-                        .map_err(|_| io::ErrorKind::UnexpectedEof)?,
-                    Some(back) => {
-                        drop(back.try_send(spent));
-                    }
-                    None => {}
-                }
+                self.back
+                    .try_send(spent)
+                    .map_err(|_| io::ErrorKind::UnexpectedEof)?;
                 self.pending = true;
             }
             let packet =
@@ -100,11 +93,16 @@ pub struct Body {
     pub(super) state: Arc<UploadState>,
     /// Set for good by [`blocking`](Self::blocking).
     blocks: bool,
+    /// A read waits, and is woken when the state is closed, which its source
+    /// may know nothing of.
+    waits: bool,
 }
 impl Drop for Body {
     /// Nobody can ask for the rest, so nobody waits for it any longer, and a
     /// peer that is late with it has not failed the request.
     fn drop(&mut self) {
+        // No need to wake whoever drops it.
+        self.stop_waiting();
         self.state.close();
     }
 }
@@ -114,6 +112,8 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        // Whoever polled last need not be the one who does now.
+        self.stop_waiting();
         if self.source.is_none() {
             return Poll::Ready(if buf.is_empty() || self.state.finished() {
                 Ok(0)
@@ -128,7 +128,13 @@ impl AsyncRead for Body {
         let blocks = self.blocks;
         let source = self.source.as_mut();
         let source = source.ok_or(io::ErrorKind::PermissionDenied)?;
-        let n = ready!(source.poll_feed(cx, &mut buf[..cap], blocks))?;
+        let polled = source.poll_feed(cx, &mut buf[..cap], blocks);
+        if polled.is_pending() {
+            self.waits = true;
+            ready!(self.state.poll_closed(Waiting::Reader, cx));
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
+        let n = ready!(polled)?;
         if self.budget.take(n).is_err() {
             return Poll::Ready(Err(self.state.fail(BodyError::TooLarge)));
         }
@@ -152,10 +158,17 @@ impl Body {
             known: None,
             state,
             blocks: false,
+            waits: false,
+        }
+    }
+    fn stop_waiting(&mut self) {
+        if std::mem::take(&mut self.waits) {
+            self.state.stop_waiting(Waiting::Reader);
         }
     }
     /// Take the body away from whoever holds it, as if they had dropped it.
     pub(super) fn refuse(&mut self) {
+        self.stop_waiting();
         self.state.close();
         self.source = None;
     }

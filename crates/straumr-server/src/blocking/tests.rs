@@ -283,11 +283,73 @@ fn a_budget_that_is_off_stays_off() {
             panic!("the next head")
         };
         assert_eq!(end, first);
-        exchange.received();
+        assert_eq!(conn.feed(b"G"), 1);
         let Ok(Head::Read(end)) = exchange.poll(&mut conn) else {
             panic!("the next head")
         };
         assert_eq!(end, Deadline::after(clock(), ms(10)));
+    }
+}
+
+/// Empty lines are no request: they extend nothing, whether they came with the
+/// last request or later, and the peer is idle since that ended. The time for
+/// a head starts with its first byte, or with the end of the last reply if that
+/// byte was there.
+#[test]
+fn empty_lines_do_not_extend_the_time_between_requests() {
+    use crate::exchange::{Exchange, Head};
+    for (idle, along) in [
+        (Some(ms(20)), ""),
+        (Some(ms(20)), "\r\n"),
+        (Some(ms(20)), "\r\nG"),
+        (None, "\r\n"),
+        (None, "G"),
+    ] {
+        CLOCK.set(Instant::now());
+        let config = crate::ExchangeConfig {
+            head_timeouts: crate::HeadTimeouts { head: ms(10), idle },
+            keep_alive: true,
+            ..Default::default()
+        };
+        let (mut exchange, mut conn) = Exchange::new(config, clock);
+        assert_eq!(exchange.idle_since(&conn), None);
+        let wire = [GET, along.as_bytes()].concat();
+        assert_eq!(conn.feed(&wire), wire.len());
+        assert!(matches!(exchange.poll(&mut conn), Ok(Head::Call(_))));
+        conn.respond(
+            &Response::new(crate::FinalStatus::NO_CONTENT),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let end = clock();
+        assert_eq!(exchange.finish(&conn, false, || true), None);
+        // The time until it is polled again is the peer's as well.
+        CLOCK.set(end + ms(1));
+        let mut read = |more: &[u8]| {
+            assert_eq!(conn.feed(more), more.len());
+            loop {
+                match exchange.poll(&mut conn) {
+                    Ok(Head::Again) => {}
+                    Ok(Head::Read(deadline)) => {
+                        return (deadline, exchange.idle_since(&conn));
+                    }
+                    _ => panic!("the next head"),
+                }
+            }
+        };
+        let begun = along.ends_with('G');
+        let budget = idle.filter(|_| !begun).unwrap_or(ms(10));
+        let first = (Deadline::after(end, budget), (!begun).then_some(end));
+        assert_eq!(read(b""), first, "{idle:?} {along:?}");
+        if begun {
+            continue;
+        }
+        for more in [&b"\r"[..], b"\n", b"\r\n\r"] {
+            CLOCK.set(clock() + ms(1));
+            assert_eq!(read(more), first, "{idle:?} {along:?} {more:?}");
+        }
+        let start = if idle.is_some() { clock() } else { end };
+        assert_eq!(read(b"\nG"), (Deadline::after(start, ms(10)), None));
     }
 }
 

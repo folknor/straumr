@@ -847,12 +847,17 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
     }
 }
 
-/// The connection ends while a worker looks at a body that should be empty.
-/// The report names it, whatever request the reply was made for.
+/// The connection ends while a worker runs a body, one that should be empty or
+/// one that has begun. The report names it, whatever request the reply was made
+/// for.
 #[tokio::test(flavor = "current_thread")]
-async fn a_late_panic_of_an_empty_body_is_reported_for_its_connection() {
-    const LISTENER: usize = 455;
-    assert_eq!(panics(LISTENER), []);
+async fn a_late_panic_of_a_body_is_reported_for_its_connection() {
+    for (listener, len) in [(455, Some(0)), (456, None)] {
+        late_panic(listener, len).await;
+    }
+}
+async fn late_panic(listener: usize, len: Option<u64>) {
+    assert_eq!(panics(listener), []);
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
     let (entered, running) = async_channel::bounded(1);
@@ -861,7 +866,7 @@ async fn a_late_panic_of_an_empty_body_is_reported_for_its_connection() {
         let (entered, gate) = (entered.clone(), std::sync::Arc::clone(&gate));
         async move {
             let head = Response::new(straumr_server::FinalStatus::OK);
-            Reply::writer(head, Some(0), move |_| {
+            Reply::writer(head, len, move |_| {
                 entered.send_blocking(()).unwrap();
                 gate.lock().unwrap().recv().unwrap();
                 panic!("test producer panic")
@@ -877,7 +882,7 @@ async fn a_late_panic_of_an_empty_body_is_reported_for_its_connection() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     peer.write_all(GET).await.unwrap();
     let mut info = ContextInfo::default();
-    (info.id, info.listener) = (7, LISTENER);
+    (info.id, info.listener) = (7, listener);
     let serving = tokio::spawn(async move {
         let done = runtime::serve_connection(stream, &app, Config::default(), info).await;
         done.map(drop)
@@ -885,17 +890,17 @@ async fn a_late_panic_of_an_empty_body_is_reported_for_its_connection() {
     timeout(LONG, running.recv()).await.unwrap().unwrap();
     serving.abort();
     assert!(serving.await.unwrap_err().is_cancelled());
-    assert_eq!(panics(LISTENER), []);
+    assert_eq!(panics(listener), []);
     release.send(()).unwrap();
     timeout(LONG, async {
-        while panics(LISTENER).is_empty() {
+        while panics(listener).is_empty() {
             sleep(Duration::from_millis(1)).await;
         }
     })
     .await
     .expect("nobody reports it");
     let response = straumr_diagnostics::ServerPhase::Response;
-    assert_eq!(panics(LISTENER), [(7, response)]);
+    assert_eq!(panics(listener), [(7, response)]);
 }
 
 /// An application on the blocking server that gives requests to a runtime of
@@ -1175,6 +1180,128 @@ fn an_upload_ends_with_the_app_it_was_given_to() {
     moved.finish();
 }
 
+/// The same on Tokio, where the read waits in a task and the peer has nothing
+/// more to say.
+#[tokio::test(flavor = "current_thread")]
+async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
+    use std::sync::Arc;
+    let (tx, readers) = async_channel::bounded(1);
+    let mut inner = App::default();
+    inner.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(6),
+        move |req| {
+            let tx = tx.clone();
+            async move {
+                let (begun, reads) = std::sync::mpsc::channel();
+                let read = tokio::spawn(waiting(begun, req.body.collect(BodyLimit(6))));
+                while reads.try_recv().is_err() {
+                    tokio::task::yield_now().await;
+                }
+                tx.send(read).await.unwrap();
+                Response::text(straumr_server::FinalStatus::OK, "early").into()
+            }
+        },
+    );
+    let inner = Arc::new(inner);
+    let mut app = App::default();
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(6),
+        move |req| {
+            let (inner, readers) = (Arc::clone(&inner), readers.clone());
+            async move {
+                let reply = inner.call(req).await;
+                let read = readers.recv().await.unwrap().await.unwrap();
+                assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                reply
+            }
+        },
+    );
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    peer.write_all(UPLOAD).await.unwrap();
+    let config = Config {
+        upload_timeout: LONG * 2,
+        ..Config::default()
+    };
+    let serving = tokio::spawn(async move {
+        let done = runtime::serve_connection(stream, &app, config, ContextInfo::default()).await;
+        done.map(drop)
+    });
+    let mut out = [0; 17];
+    timeout(LONG, peer.read_exact(&mut out))
+        .await
+        .expect("nobody wakes the reader")
+        .unwrap();
+    assert_eq!(&out, b"HTTP/1.1 200 OK\r\n");
+    drop(peer);
+    timeout(LONG, serving).await.unwrap().unwrap().unwrap();
+}
+
+/// The read was given up, but the body is kept, and with it the wish for input
+/// that the read left behind. Nobody can read the answer to that once the app
+/// has replied, so the peer is not told to go on.
+#[tokio::test(flavor = "current_thread")]
+async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
+    use std::sync::Arc;
+    let (release, gate) = async_channel::bounded::<()>(1);
+    let (kept, body) = async_channel::bounded(1);
+    let mut inner = App::default();
+    inner.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(6),
+        move |mut req| {
+            let kept = kept.clone();
+            async move {
+                let mut buf = [0; 6];
+                let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut buf);
+                assert!(futures_lite::future::poll_once(read).await.is_none());
+                kept.send(req.body).await.unwrap();
+                Response::text(straumr_server::FinalStatus::OK, "early").into()
+            }
+        },
+    );
+    let inner = Arc::new(inner);
+    let mut app = App::default();
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(6),
+        move |req| {
+            let (inner, gate, body) = (Arc::clone(&inner), gate.clone(), body.clone());
+            async move {
+                let reply = inner.call(req).await;
+                gate.recv().await.unwrap();
+                drop(body.recv().await.unwrap());
+                reply
+            }
+        },
+    );
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    peer.write_all(
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\nExpect: 100-continue\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let serving = tokio::spawn(async move {
+        let info = ContextInfo::default();
+        let done = runtime::serve_connection(stream, &app, Config::default(), info).await;
+        done.map(drop)
+    });
+    let mut out = [0; 17];
+    let early = timeout(SHORT, peer.read_exact(&mut out)).await;
+    assert!(early.is_err(), "{}", String::from_utf8_lossy(&out));
+    release.send(()).await.unwrap();
+    let read = timeout(LONG, peer.read_exact(&mut out)).await;
+    read.unwrap().unwrap();
+    assert_eq!(&out, b"HTTP/1.1 200 OK\r\n");
+    drop(peer);
+    timeout(LONG, serving).await.unwrap().unwrap().unwrap();
+}
+
 /// It has polled the body already, so a thread waits for the peer when an app
 /// without a route for the request takes the body away.
 #[test]
@@ -1394,6 +1521,74 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+/// Whoever has been idle for longest makes room, and an empty line does not
+/// make a peer any less idle.
+#[test]
+fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+    fn talk(addr: std::net::SocketAddr) {
+        let connect = || {
+            let peer = TcpStream::connect(addr).unwrap();
+            peer.set_read_timeout(Some(LONG)).unwrap();
+            peer
+        };
+        let ask = || {
+            let mut peer = connect();
+            peer.write_all(GET).unwrap();
+            let mut out = Vec::new();
+            while !out.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                peer.read_exact(&mut byte).unwrap();
+                out.push(byte[0]);
+            }
+            std::thread::sleep(SHORT);
+            peer
+        };
+        let (mut old, mut young) = (ask(), ask());
+        old.write_all(b"\r\n").unwrap();
+        std::thread::sleep(SHORT);
+        let _third = ask();
+        assert_eq!(old.read(&mut [0]).unwrap(), 0);
+        young.set_read_timeout(Some(SHORT)).unwrap();
+        assert!(young.read(&mut [0]).is_err());
+    }
+    let app = || {
+        let mut app = App::default();
+        app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+        });
+        app
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut server = blocking::Server::new(app()).tcp(listener);
+    server.admission.max_connections = 2;
+    let stop = server.shutdown_handle();
+    let serving = std::thread::spawn(move || server.serve());
+    talk(addr);
+    stop.shutdown();
+    assert_eq!(serving.join().unwrap().unwrap(), 0);
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut server = Server::new(app());
+            server.admission.max_connections = 2;
+            let client = tokio::task::spawn_blocking(move || talk(addr));
+            server
+                .tcp(listener, async { client.await.unwrap() })
+                .await
+                .unwrap();
+        });
 }
 
 #[cfg(unix)]

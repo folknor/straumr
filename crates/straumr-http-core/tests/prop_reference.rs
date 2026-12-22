@@ -182,8 +182,13 @@ fn test_what_follows_a_request_agrees() {
     }
     for (input, stop) in [
         (String::new(), Stop::Closed),
-        ("\r\n".into(), Stop::Incomplete),
-        (head("") + "\r\n", Stop::Incomplete),
+        // Empty lines are no request that could be cut off.
+        ("\r".into(), Stop::Closed),
+        ("\r\n\r".into(), Stop::Closed),
+        (head("") + "\r\n", Stop::Closed),
+        ("\r\nG".into(), Stop::Incomplete),
+        ("\rG".into(), Stop::Incomplete),
+        ("\r\n\n".into(), Stop::Refused),
         ("BAD\r\n".into(), Stop::Incomplete),
         ("BAD\n".into(), Stop::Refused),
         ("B\rAD\r\n".into(), Stop::Refused),

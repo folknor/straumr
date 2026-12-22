@@ -8,6 +8,8 @@ use crate::{
     blocking::{BodyError, FailureCause},
     time::Deadline,
 };
+#[cfg(feature = "web")]
+use std::task::{Context, Poll, Waker};
 use std::{
     io,
     time::{Duration, Instant},
@@ -182,7 +184,12 @@ pub(crate) struct Exchange {
     /// for a head starts.
     now: fn() -> Instant,
     deadline: Deadline,
+    /// The deadline is that of the wait between requests, and gives way to
+    /// one for the head as soon as a request begins.
     idle: bool,
+    /// When the last request was done with, since when the connection may
+    /// have been idle. Set whether or not that has a budget of its own.
+    since: Option<Instant>,
     /// The request being answered is a CONNECT. Kept here because the parser
     /// forgets the method when the body of a request turns out malformed,
     /// while a 2xx still tells the client that its tunnel is open.
@@ -209,6 +216,7 @@ impl Exchange {
                 now,
                 deadline: Deadline::after(now(), cfg.head_timeouts.head),
                 idle: false,
+                since: None,
                 connect: false,
             },
             conn,
@@ -216,6 +224,12 @@ impl Exchange {
     }
 
     pub fn poll<'a>(&mut self, conn: &'a mut ServerConn) -> io::Result<Head<'a>> {
+        // Not at the first byte: empty lines are no request, and extend
+        // nothing.
+        if self.idle && conn.progress() != Progress::Idle {
+            self.idle = false;
+            self.deadline = Deadline::after((self.now)(), self.cfg.head_timeouts.head);
+        }
         let event = conn.poll();
         if self.deadline.passed((self.now)()) {
             return Ok(Head::Failed(HeadFailure::Timeout));
@@ -241,10 +255,11 @@ impl Exchange {
             .saturating_sub(conn.remaining_input().len())
     }
 
-    pub fn received(&mut self) {
-        if std::mem::take(&mut self.idle) {
-            self.deadline = Deadline::after((self.now)(), self.cfg.head_timeouts.head);
-        }
+    /// Since when a connection that waits for its next request has done so.
+    /// Another peer may have its place meanwhile. None before the first
+    /// request, and once one has begun.
+    pub fn idle_since(&self, conn: &ServerConn) -> Option<Instant> {
+        self.since.filter(|_| conn.progress() == Progress::Idle)
     }
 
     /// Whether a response with this status gives the connection to another
@@ -282,7 +297,8 @@ impl Exchange {
         }
         self.connect = false;
         let timeouts = self.cfg.head_timeouts;
-        let idle = timeouts.idle.filter(|_| !buffered);
+        let idle = timeouts.idle.filter(|_| conn.progress() == Progress::Idle);
+        self.since = Some(now);
         self.idle = idle.is_some();
         self.deadline = Deadline::after(now, idle.unwrap_or(timeouts.head));
         None
@@ -364,6 +380,15 @@ pub(crate) struct UploadState {
     /// already read when it passed.
     total: Option<(Deadline, fn() -> Instant)>,
 }
+/// Who waits for an upload, and has to hear that nobody wants the rest.
+#[cfg(feature = "web")]
+#[derive(Clone, Copy)]
+pub(crate) enum Waiting {
+    /// The application, in a read.
+    Reader,
+    /// The driver, for the peer.
+    Driver,
+}
 #[cfg(feature = "web")]
 #[derive(Default)]
 struct UploadFlow {
@@ -374,6 +399,8 @@ struct UploadFlow {
     /// The exchange has moved on to its reply, or the application has dropped
     /// the body. In-process bodies stay open.
     closed: bool,
+    /// Woken by that, one for each kind of [`Waiting`].
+    wakers: [Option<Waker>; 2],
 }
 
 #[cfg(feature = "web")]
@@ -386,7 +413,7 @@ impl UploadState {
                     _ => None,
                 },
                 read: framing == BodyFraming::None,
-                closed: false,
+                ..UploadFlow::default()
             }),
             total: Some((total, now)),
             ..Self::default()
@@ -449,9 +476,42 @@ impl UploadState {
     /// read, it cannot read any more, and the state no longer changes: what
     /// the peer does from here on is not held against the request.
     pub fn close(&self) {
-        if self.total.is_some() {
-            self.flow().closed = true;
+        if self.total.is_none() {
+            return;
         }
+        let mut flow = self.flow();
+        flow.closed = true;
+        let wakers = std::mem::take(&mut flow.wakers);
+        // A waker is somebody else's code.
+        drop(flow);
+        wakers.into_iter().flatten().for_each(Waker::wake);
+    }
+    /// Wait until the state is closed. Each side has one task that does.
+    pub fn poll_closed(&self, who: Waiting, cx: &Context<'_>) -> Poll<()> {
+        let waker = cx.waker().clone();
+        let mut flow = self.flow();
+        if flow.closed {
+            return Poll::Ready(());
+        }
+        let old = flow.wakers[who as usize].replace(waker);
+        drop(flow);
+        drop(old);
+        Poll::Pending
+    }
+    /// The wait is over for another reason, and nobody is to be woken.
+    pub fn stop_waiting(&self, who: Waiting) {
+        let old = self.flow().wakers[who as usize].take();
+        drop(old);
+    }
+    /// The interim response, unless nobody wants the body it asks for. Once it
+    /// is given out it has to be sent, whatever happens meanwhile.
+    pub fn interim(
+        &self,
+        pump: &mut UploadPump,
+        conn: &mut ServerConn,
+    ) -> Option<io::Result<Vec<u8>>> {
+        let flow = self.flow();
+        (!flow.closed).then(|| pump.interim(conn))
     }
     /// Whether anybody can still want the rest.
     pub fn closed(&self) -> bool {
@@ -542,5 +602,58 @@ impl UploadPump {
         if let Some(window) = straumr_time::limit(self.window) {
             self.window = window.saturating_sub(elapsed);
         }
+    }
+}
+
+#[cfg(all(test, feature = "web"))]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::Wake,
+    };
+
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Each side is woken on its own, once, and only the task that waited
+    /// last. Whoever stopped waiting is let go of.
+    #[test]
+    fn closing_an_upload_wakes_both_sides() {
+        let state = || UploadState::wire(BodyFraming::Chunked, Deadline::NEVER, Instant::now);
+        let poll = |state: &UploadState, who, task: &Arc<Count>| {
+            let waker = Waker::from(Arc::clone(task));
+            state.poll_closed(who, &Context::from_waker(&waker))
+        };
+        let tasks: [Arc<Count>; 3] = Default::default();
+        let [first, reader, driver] = &tasks;
+        let woken = || tasks.each_ref().map(|task| task.0.load(Ordering::Relaxed));
+
+        let one = state();
+        assert!(poll(&one, Waiting::Reader, first).is_pending());
+        assert!(poll(&one, Waiting::Reader, reader).is_pending());
+        assert!(poll(&one, Waiting::Driver, driver).is_pending());
+        assert_eq!(Arc::strong_count(first), 1);
+        one.close();
+        one.close();
+        assert_eq!(woken(), [0, 1, 1]);
+        assert!(poll(&one, Waiting::Reader, first).is_ready());
+        assert!(poll(&one, Waiting::Driver, first).is_ready());
+
+        let two = state();
+        assert!(poll(&two, Waiting::Reader, reader).is_pending());
+        assert!(poll(&two, Waiting::Driver, driver).is_pending());
+        two.stop_waiting(Waiting::Reader);
+        assert_eq!(Arc::strong_count(reader), 1);
+        two.close();
+        assert_eq!(woken(), [0, 1, 2]);
     }
 }

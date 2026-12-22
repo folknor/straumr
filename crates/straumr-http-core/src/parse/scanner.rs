@@ -283,6 +283,11 @@ impl HeadScanner {
         self.lines.start_line()
     }
 
+    /// Whether a request has begun in `msg`, scanned or not.
+    pub(crate) fn begun(&self, msg: &[u8]) -> bool {
+        self.lines.begun(msg)
+    }
+
     /// Scans `msg` (the bytes from the message start to the end of input).
     /// With `store` the fields are kept in [`fields`](Self::fields);
     /// otherwise they are validated and counted only.
@@ -329,6 +334,20 @@ impl LineScan {
 
     pub(crate) fn start_line(&self) -> Span {
         self.start_line.unwrap_or_default()
+    }
+
+    /// Whether `msg` holds more than the empty lines a request may have before
+    /// it. A CR at its end can only become another one, or an error. The lines
+    /// already stepped over are not looked at again.
+    pub(crate) fn begun(&self, msg: &[u8]) -> bool {
+        if self.start_line.is_some() {
+            return true;
+        }
+        let mut rest = msg.get(self.line_start..).unwrap_or(&[]);
+        while let [b'\r', b'\n', after @ ..] = rest {
+            rest = after;
+        }
+        !matches!(rest, [] | [b'\r'])
     }
 
     /// Scans `msg` (the bytes from the message start to the end of input),

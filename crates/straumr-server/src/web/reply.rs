@@ -63,12 +63,11 @@ impl Source {
     /// Have the worker check that a body declared empty is, which is done
     /// before the head. The first byte settles it, so nothing may wait for a
     /// second. No head is out yet, so a panic ends the connection as it would
-    /// have in place. `whose` connection it is may differ from what the worker
-    /// was reserved for, if the reply comes from another app.
-    pub(super) fn launch_empty(&mut self, admitted: sync::Admitted, whose: sync::Whose) {
+    /// have in place.
+    pub(super) fn launch_empty(&mut self, admitted: sync::Admitted) {
         let empty = Self::Async(Box::new(futures_lite::io::empty()));
         *self = Self::Async(match std::mem::replace(self, empty) {
-            Self::Blocking(mut reader) => sync::check(admitted, whose, move || {
+            Self::Blocking(mut reader) => sync::check(admitted, move || {
                 loop {
                     match reader.read(&mut [0]) {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -78,7 +77,7 @@ impl Source {
                     }
                 }
             }),
-            Self::Push(producer) => sync::check(admitted, whose, move || run_empty(producer)),
+            Self::Push(producer) => sync::check(admitted, move || run_empty(producer)),
             other => other.start(admitted),
         });
     }
@@ -266,7 +265,8 @@ impl Reply {
     /// Write the body from a closure, which runs once the head is accepted. Bytes
     /// leave in blocks, or earlier with `flush`. If the closure fails, panics
     /// or writes another length than `len`, the client sees a cut-off body. One
-    /// declared empty runs before the head, so the client gets a 500 instead.
+    /// declared empty runs before the head, so the client gets a 500 instead,
+    /// or nothing after a panic, which always ends the connection.
     /// HEAD requests never run it, unless a layer has asked for it with
     /// [`into_reader`](Self::into_reader), which always takes a thread.
     ///
@@ -406,7 +406,8 @@ impl Reply {
     /// [`App::max_workers`](super::App::max_workers) of the app the reply came
     /// through, and a synchronous layer that calls this may hold one of those
     /// already. A reply that has not been through an app yet has the
-    /// process-wide workers, 256 of them. Without a worker the error has
+    /// process-wide workers, 256 of them. A read passes on a panic of the
+    /// body's producer, as if that ran right there. Without a worker the error has
     /// [`NoWorker`](super::NoWorker) as its cause and turns into a 503 as a
     /// reply:
     ///

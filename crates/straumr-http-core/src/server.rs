@@ -189,9 +189,12 @@ enum ResponsePhase {
 pub enum Progress {
     /// Between messages: no byte of the next one has been seen. Idle
     /// keep-alive time belongs to this phase, so a request deadline should
-    /// not start here.
+    /// not start here. On a server, the empty lines a client may send before
+    /// a request (RFC 9112 section 2.2) are not part of it, though they use
+    /// up its start-line budget.
     Idle,
-    /// Some bytes of a head have arrived; the head is not complete.
+    /// Some bytes of a head have arrived, and the head has not been reported
+    /// yet.
     Head,
     /// The head is complete and body bytes are still to come.
     Body,
@@ -445,7 +448,8 @@ impl ServerConn {
     }
 
     /// Records that the peer closed its sending side. A connection idle
-    /// between requests then reports [`ServerEvent::Closed`]; one in the
+    /// between requests then reports [`ServerEvent::Closed`], also behind empty
+    /// lines within the start-line budget or half of one; one in the
     /// middle of a request reports [`PeerError::UnexpectedEof`].
     ///
     /// # Examples
@@ -541,7 +545,8 @@ impl ServerConn {
             .map_err(|e| self.fail(e))?;
         let len = match progress {
             Scan::Partial if self.buf.is_eof() => {
-                if self.buf.from(start).is_empty() {
+                // Empty lines ask for nothing, so nothing was cut off.
+                if !self.scanner.begun(self.buf.from(start)) {
                     self.state = RequestPhase::Closed(Persistence::CloseAfter(CloseReason::Eof));
                     return Ok(ServerEvent::Closed);
                 }
@@ -1014,7 +1019,8 @@ impl ServerConn {
 
     /// The connection's phase, for header-read, request, and response
     /// deadlines. [`Progress::Head`] starts at the first byte of a request,
-    /// so idle keep-alive time (`Idle`) is never counted against a request.
+    /// polled for or not, so a pipelined one follows a finished response at
+    /// once, and idle keep-alive time (`Idle`) is never counted against a request.
     ///
     /// # Examples
     ///
@@ -1041,17 +1047,28 @@ impl ServerConn {
         match (&self.state, self.resp) {
             (_, ResponsePhase::Streaming { .. }) => Progress::WritingBody,
             (RequestPhase::Preface | RequestPhase::Head, _) => {
-                if self.buf.from(self.buf.pin()).is_empty() {
-                    Progress::Idle
-                } else {
+                if self.scanner.begun(self.buf.from(self.buf.pin())) {
                     Progress::Head
+                } else {
+                    Progress::Idle
                 }
             }
-            (RequestPhase::Active(_), ResponsePhase::Sent) => {
-                if self.persistence().is_keep_alive() {
-                    Progress::Idle
+            (RequestPhase::Active(exchange), ResponsePhase::Sent) => {
+                if !self.persistence().is_keep_alive() {
+                    return Progress::Closed;
+                }
+                // The scanner still has the finished request. The next one
+                // starts behind it, and behind a trailer section that has
+                // arrived but is still to be reported.
+                let trailers = match &exchange.body {
+                    BodyRead::Reading { decoder, .. } => decoder.trailer_len(),
+                    BodyRead::Complete => 0,
+                };
+                let next = self.buf.unread().get(trailers..).unwrap_or(&[]);
+                if HeadScanner::new().begun(next) {
+                    Progress::Head
                 } else {
-                    Progress::Closed
+                    Progress::Idle
                 }
             }
             (RequestPhase::Active(exchange), _) if !exchange.read() => Progress::Body,

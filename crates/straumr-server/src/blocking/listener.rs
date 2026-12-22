@@ -479,15 +479,15 @@ impl Slot {
         true
     }
 
-    /// Between requests a connection can be evicted.
-    pub fn idle(&self, idle: bool) {
+    /// Between requests, `since` then, a connection can be evicted.
+    pub fn idle(&self, since: Option<Instant>) {
         let mut state = self.stop().lock();
         if let Some(entry) = state.active.get_mut(&self.id) {
-            entry.idle = idle.then(|| self.stop().now());
+            entry.idle = since;
         }
         drop(state);
         #[cfg(any(unix, windows))]
-        if idle {
+        if since.is_some() {
             self.stop().wake_accept();
         }
     }

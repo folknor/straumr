@@ -1,9 +1,7 @@
 //! Synchronous handlers, layers and body producers. A thread that may block,
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
-use super::{
-    App, ContextInfo, Incoming, Next, Packet, Producer, Reader, Reply, Request, Task, drive::BLOCK,
-};
+use super::{App, ContextInfo, Next, Producer, Reader, Reply, Request, Task, drive::BLOCK};
 use crate::{
     BodyLimit, Response,
     time::{Deadline, MAX_WAIT},
@@ -362,6 +360,7 @@ impl Offload {
         Ok(Admitted {
             thread,
             permit,
+            whose: self.whose,
             ambient: self.ambient,
         })
     }
@@ -371,6 +370,7 @@ impl Offload {
 pub(crate) struct Admitted {
     thread: Reserved,
     permit: Permit,
+    whose: Whose,
     ambient: Ambient,
 }
 pub(super) fn no_thread(whose: Whose, error: &io::Error) {
@@ -461,18 +461,23 @@ impl Drop for Panicked {
     }
 }
 /// Do a job on a worker for whoever has the other end of `tx`, unless nobody
-/// does any more. A panic ends the thread, once it has been handed on.
-fn perform<T>(
+/// does any more. A panic ends the thread, once it has been handed on. What
+/// the job works `with` goes after its outcome is there, and not while a panic
+/// unwinds: it may wake somebody.
+fn perform<T, W>(
     tx: async_channel::Sender<Result<T, Panicked>>,
     permit: Permit,
     whose: Whose,
     phase: ServerPhase,
-    job: impl FnOnce() -> T,
+    mut with: W,
+    job: impl FnOnce(&mut W) -> T,
 ) {
-    if tx.is_closed() {
-        return;
-    }
-    let done = catch_unwind(AssertUnwindSafe(job)).map_err(|payload| Panicked {
+    // A job that is not done is dropped in here, which may panic as well.
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        let job = job;
+        (!tx.is_closed()).then(|| job(&mut with))
+    }))
+    .map_err(|payload| Panicked {
         payload: Some(payload),
         whose,
         phase,
@@ -480,8 +485,11 @@ fn perform<T>(
     // A keep-alive peer may issue its next request immediately.
     drop(permit);
     let panicked = done.is_err();
-    drop(tx.try_send(done));
+    if let Some(done) = done.transpose() {
+        drop(tx.try_send(done));
+    }
     drop(tx);
+    drop(with);
     if panicked {
         // Whatever the job left in this thread's locals goes with the thread.
         resume_unwind(Box::new(()));
@@ -489,47 +497,69 @@ fn perform<T>(
 }
 
 /// An error from a source that nobody can ask again. An asynchronous reader
-/// may not return these two kinds, which would call for another try.
+/// may not return these two kinds, which would call for another try. The cause
+/// stays the same, since a [`NoWorker`] is recognised by it.
 pub(super) fn terminal(error: io::Error) -> io::Error {
     match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted if error.get_ref().is_some() => {
+            io::Error::other(error.into_inner().expect("just seen"))
+        }
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => io::Error::other(error),
         _ => error,
     }
 }
-/// The outcome of a [`check`], read as an empty body.
-struct Checked(Pin<Box<async_channel::Receiver<Checking>>>);
+/// The outcome of a body's producer, read as the end of the body.
+struct Checked {
+    outcome: Pin<Box<async_channel::Receiver<Checking>>>,
+    /// It ended well, and does so again for whoever asks. A failure is told
+    /// once and never turns into an end.
+    ended: bool,
+}
 type Checking = Result<io::Result<()>, Panicked>;
+impl Checked {
+    fn new(outcome: async_channel::Receiver<Checking>) -> Self {
+        Self {
+            outcome: Box::pin(outcome),
+            ended: false,
+        }
+    }
+}
 impl AsyncRead for Checked {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        _: &mut [u8],
+        out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        Poll::Ready(match ready!(self.0.as_mut().poll_next(cx)) {
-            Some(Ok(checked)) => checked.map(|()| 0).map_err(terminal),
+        if self.ended || out.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        Poll::Ready(match ready!(self.outcome.as_mut().poll_next(cx)) {
+            Some(Ok(checked)) => {
+                self.ended = checked.is_ok();
+                checked.map(|()| 0).map_err(terminal)
+            }
             Some(Err(panic)) => panic.resume(),
             None => Err(io::ErrorKind::UnexpectedEof.into()),
         })
     }
 }
 /// Run a body that should turn out empty on its worker, and return a reader
-/// that ends once it has. `whose` reply it is may not be the call the worker
-/// was reserved in.
+/// that ends once it has.
 pub(super) fn check(
     admitted: Admitted,
-    whose: Whose,
     job: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> Reader {
     let Admitted {
         thread,
         permit,
+        whose,
         ambient,
     } = admitted;
     let (tx, rx) = async_channel::bounded(1);
     thread.run(Box::new(move || {
-        ambient.run(|| perform(tx, permit, whose, ServerPhase::Response, job));
+        ambient.run(|| perform(tx, permit, whose, ServerPhase::Response, (), |()| job()));
     }));
-    Box::new(Checked(Box::pin(rx)))
+    Box::new(Checked::new(rx))
 }
 
 /// A worker keeps its permit until the call returns, even if nobody waits.
@@ -551,7 +581,7 @@ async fn launch(
     // Async handlers inside a synchronous layer still need their runtime.
     let ambient = Ambient::here();
     thread.run(Box::new(move || {
-        ambient.run(|| perform(tx, permit, whose, ServerPhase::Handler, || job(req)));
+        ambient.run(|| perform(tx, permit, whose, ServerPhase::Handler, (), |()| job(req)));
     }));
     match rx.recv().await {
         Ok(Ok(reply)) => reply,
@@ -737,7 +767,7 @@ impl ContextInfo {
 }
 
 struct PipeWriter {
-    tx: async_channel::Sender<Packet>,
+    tx: async_channel::Sender<Vec<u8>>,
     /// Blocks the reader has emptied, to be filled again here: a block
     /// goes round between the two sides instead of being freed by the reader.
     back: async_channel::Receiver<Vec<u8>>,
@@ -753,7 +783,6 @@ impl Write for PipeWriter {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        // An empty packet would end the body.
         if self.buf.is_empty() {
             return Ok(());
         }
@@ -762,8 +791,43 @@ impl Write for PipeWriter {
             .try_recv()
             .unwrap_or_else(|_| Vec::with_capacity(BLOCK));
         self.tx
-            .send_blocking(Ok(std::mem::replace(&mut self.buf, next)))
+            .send_blocking(std::mem::replace(&mut self.buf, next))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+}
+/// Reads the blocks of a [`PipeWriter`], and then how its producer ended.
+struct Piped {
+    data: Pin<Box<async_channel::Receiver<Vec<u8>>>>,
+    back: async_channel::Sender<Vec<u8>>,
+    current: Cursor<Vec<u8>>,
+    end: Checked,
+}
+impl AsyncRead for Piped {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if out.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            let n = ready!(Pin::new(&mut self.current).poll_read(cx, out))?;
+            if n > 0 {
+                return Poll::Ready(Ok(n));
+            }
+            // An empty one was never a block, or went back already.
+            if !self.current.get_ref().is_empty() {
+                let mut spent = std::mem::take(self.current.get_mut());
+                self.current.set_position(0);
+                spent.clear();
+                drop(self.back.try_send(spent));
+            }
+            match ready!(self.data.as_mut().poll_next(cx)) {
+                Some(block) => self.current = Cursor::new(block),
+                None => return Pin::new(&mut self.end).poll_read(cx, out),
+            }
+        }
     }
 }
 /// Run a producer on a pooled thread, one block ahead of the reader.
@@ -771,33 +835,36 @@ pub(super) fn pipe(producer: Producer, admitted: Admitted) -> Reader {
     let Admitted {
         thread,
         permit,
+        whose,
         ambient,
     } = admitted;
-    let (tx, rx) = async_channel::bounded(1);
+    let (tx, data) = async_channel::bounded(1);
+    let (ended, end) = async_channel::bounded(1);
     // Room for every block in flight, so a spent one is never dropped.
     let (back_tx, back) = async_channel::bounded(3);
     let work = move || {
-        let permit = permit;
-        let mut out = PipeWriter {
+        let out = PipeWriter {
             tx,
             back,
             buf: Vec::with_capacity(BLOCK),
         };
-        // Only this last packet makes a clean end. A panic leaves it out.
-        let end = producer(&mut out).and_then(|()| out.flush());
-        // A keep-alive peer may need the worker again as soon as it sees the
-        // end of this body.
-        drop(permit);
-        drop(out.tx.send_blocking(end.map(|()| Vec::new())));
+        // The outcome is there before the writer goes, so whoever has read
+        // the last block finds it.
+        perform(
+            ended,
+            permit,
+            whose,
+            ServerPhase::Response,
+            out,
+            |out: &mut PipeWriter| producer(out).and_then(|()| out.flush()),
+        );
     };
     thread.run(Box::new(move || ambient.run(work)));
-    Box::new(Incoming {
-        back: Some(back_tx),
-        pull: false,
-        data: Box::pin(rx),
-        pending: false,
-        ended: false,
+    Box::new(Piped {
+        data: Box::pin(data),
+        back: back_tx,
         current: Cursor::new(Vec::new()),
+        end: Checked::new(end),
     })
 }
 
@@ -910,7 +977,7 @@ mod tests {
                 whose: Whose::default(),
                 ambient: Ambient::here(),
             };
-            let mut reader = check(offload.admit().unwrap(), Whose::default(), || result);
+            let mut reader = check(offload.admit().unwrap(), || result);
             block_on(reader.read(&mut [0]))
         };
         assert_eq!(run(Ok(())).unwrap(), 0);
@@ -921,6 +988,90 @@ mod tests {
         ] {
             assert_eq!(run(Err(kind.into())).unwrap_err().kind(), seen);
         }
+    }
+
+    /// A producer that fails for want of a worker says so through every reader
+    /// between it and whoever answers.
+    #[test]
+    fn a_missing_worker_is_recognised_through_a_pipe() {
+        for (error, status) in [
+            (io::Error::from(NoWorker(None)), 503),
+            (io::ErrorKind::WouldBlock.into(), 500),
+            (io::Error::new(io::ErrorKind::Interrupted, "x"), 500),
+        ] {
+            let reply = Reply::writer(Response::new(FinalStatus::OK), None, |out| {
+                out.write_all(b"x")?;
+                out.flush()?;
+                Err(error)
+            });
+            let mut reader = reply.into_reader().unwrap();
+            let mut bytes = Vec::new();
+            assert_eq!(block_on(reader.read(&mut [])).unwrap(), 0);
+            let error = block_on(reader.read_to_end(&mut bytes)).unwrap_err();
+            assert_eq!(bytes, b"x");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(Reply::from(error).response().status(), status);
+            // It is over, but that does not make it a whole body.
+            let again = block_on(reader.read(&mut [0])).unwrap_err();
+            assert_eq!(again.kind(), io::ErrorKind::UnexpectedEof);
+        }
+        let reply = Reply::writer(Response::new(FinalStatus::OK), None, |_| Ok(()));
+        let mut reader = reply.into_reader().unwrap();
+        for _ in 0..2 {
+            assert_eq!(block_on(reader.read(&mut [0])).unwrap(), 0);
+        }
+    }
+
+    /// Whoever reads the body gets the panic itself, as if it had been written
+    /// right there, and only once the place is free again.
+    #[test]
+    fn a_panic_in_a_body_reaches_its_reader() {
+        for compress in [false, true] {
+            let mut app = App::default();
+            app.max_workers(1);
+            app.route(Method::GET, "/", BodyLimit(0), |_| async {
+                Reply::writer(Response::new(FinalStatus::OK), None, |out| {
+                    out.write_all(&[b'x'; 3 * BLOCK])?;
+                    out.flush()?;
+                    std::panic::panic_any("test producer panic")
+                })
+            });
+            for _ in 0..2 {
+                let mut reply = block_on(app.call(Request::new(head(), Vec::new())));
+                if compress {
+                    reply = reply.compress(&head().view());
+                }
+                let mut reader = reply.into_reader().unwrap();
+                let read = catch_unwind(AssertUnwindSafe(|| {
+                    block_on(reader.read_to_end(&mut Vec::new()))
+                }));
+                let payload = read.expect_err("a panic");
+                assert_eq!(payload.downcast_ref(), Some(&"test producer panic"));
+            }
+        }
+    }
+
+    /// Nobody waits for it, so it is not run. What it holds may panic then, and
+    /// that is nobody's but the worker's to catch.
+    #[test]
+    fn a_job_nobody_waits_for_is_dropped_where_its_panic_is_caught() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("test destructor panic");
+            }
+        }
+        let workers = Arc::new(Workers::new(1));
+        let (tx, rx) = async_channel::bounded::<Result<(), _>>(1);
+        drop(rx);
+        let (permit, bomb) = (workers.permit().unwrap(), Bomb);
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            let job = move |(): &mut ()| std::mem::forget(bomb);
+            perform(tx, permit, Whose::default(), ServerPhase::Response, (), job);
+        }));
+        // The thread ends with the panic handed on, not the panic itself.
+        assert!(ended.unwrap_err().is::<()>());
+        assert!(workers.permit().is_some());
     }
 
     /// A layer can replace the request, but not where the app's work runs,

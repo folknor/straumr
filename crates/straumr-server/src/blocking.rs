@@ -506,14 +506,17 @@ impl Driver {
                     }
                     Head::Read(head_deadline) => {
                         let cap = exchange.capacity(&conn);
-                        let idle =
-                            conn.requests_served() != 0 && conn.progress() == crate::Progress::Idle;
-                        if idle && let Some(slot) = self.io.slot() {
-                            slot.idle(true);
+                        let idle = exchange.idle_since(&conn);
+                        if idle.is_some()
+                            && let Some(slot) = self.io.slot()
+                        {
+                            slot.idle(idle);
                         }
                         let received = self.receive(stream, &mut conn, head_deadline, cap);
-                        if idle && let Some(slot) = self.io.slot() {
-                            slot.idle(false);
+                        if idle.is_some()
+                            && let Some(slot) = self.io.slot()
+                        {
+                            slot.idle(None);
                         }
                         if let Err(e) = received {
                             if self.io.slot().is_some_and(Slot::woken) {
@@ -530,7 +533,6 @@ impl Driver {
                                 HeadFailure::Timeout,
                             );
                         }
-                        exchange.received();
                     }
                     Head::Again => continue,
                     Head::Close => return self.io.close(stream, false),

@@ -66,7 +66,8 @@ timeout, incomplete EOF or HTTP/2 preface.
 The listener drivers share `Admission`, with a default of 256 active
 connections. The small blocking server disables queuing by default.
 `HeadTimeouts` supports either one budget for the entire head or a
-separate keep-alive wait for the first byte. On every driver the time for the
+separate keep-alive wait for the first byte. Empty lines before a request,
+which old clients send, are none of it and extend no budget. On every driver the time for the
 first head starts when the server is ready to read it. Waiting for a slot has
 `admission_timeout`, and a TLS handshake has `handshake_timeout`, which starts
 once the connection has its slot. Only `connection_timeout` counts from
@@ -369,7 +370,8 @@ any allocator:
 
 - A connection keeps its parse buffer, field index and response buffers
   from one keep-alive request to the next, and frees them only after it has
-  been idle for a second, so an idle connection holds little. The blocking
+  been idle for a second, so an idle connection holds little. An empty line
+  that arrives meanwhile keeps the parse buffer and the index. The blocking
   `web::serve_connection` frees them as soon as it has to wait for a request.
 - An upload's body chunks go back to the connection to be filled again
   rather than being copied into a new buffer each.

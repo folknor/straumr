@@ -699,8 +699,8 @@ impl Wire for Direct<'_> {
         self.head = head;
         self.slot().transition(head)
     }
-    fn idle(&mut self, idle: bool) {
-        self.slot().idle(idle);
+    fn idle(&mut self, since: Option<Instant>) {
+        self.slot().idle(since);
     }
 }
 
@@ -778,7 +778,9 @@ impl Upload {
             match self.pump.need(start) {
                 Err(e) => drop(self.fail(e)),
                 Ok(UploadStep::Continue(d)) => {
-                    let sent = self.pump.interim(&mut self.conn);
+                    let Some(sent) = self.state.interim(&mut self.pump, &mut self.conn) else {
+                        return;
+                    };
                     if let Err(e) = sent.and_then(|out| self.link.write(&out, d)) {
                         self.lost(Phase::Continue, e);
                     } else {

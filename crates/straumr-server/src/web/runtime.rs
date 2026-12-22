@@ -106,7 +106,7 @@ impl IdleRegistration {
         }
     }
 
-    fn enter(&self, now: Instant) {
+    fn enter(&self, since: Instant) {
         self.pressure
             .entries
             .lock()
@@ -114,7 +114,7 @@ impl IdleRegistration {
             .insert(
                 self.id,
                 IdleEntry {
-                    since: now,
+                    since,
                     evicted: false,
                     wake: Arc::<_>::clone(&self.wake),
                 },
@@ -351,12 +351,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     fn stopping(&self) -> bool {
         *self.stop.borrow()
     }
-    fn idle(&mut self, idle: bool) {
-        if idle {
-            self.idle_registration
-                .enter((self.cfg.transport.clocks.monotonic)());
+    fn idle(&mut self, since: Option<Instant>) {
+        if let Some(since) = since {
+            self.idle_registration.enter(since);
         }
-        self.idle = idle;
+        self.idle = since.is_some();
     }
     fn head(&mut self, head: bool) -> bool {
         self.head = head;

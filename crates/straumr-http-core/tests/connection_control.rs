@@ -266,6 +266,68 @@ fn test_server_progress_answered_at_request_event_stays_idle() {
     }
 }
 
+/// FR-50: empty lines leave a connection `Idle`, and closing there is clean,
+/// but they use up the budget of the start line. The first byte of a request
+/// makes it `Head`, also when it is buffered behind the one just answered.
+#[test]
+fn test_server_progress_empty_lines_are_idle_and_counted() {
+    let sent = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
+    let one = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    let chunked =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nT: 1\r\n\r\n";
+    for (after, expected) in [
+        ("", Progress::Idle),
+        ("\r", Progress::Idle),
+        ("\r\n\r\n\r", Progress::Idle),
+        ("G", Progress::Head),
+        ("\r\nG", Progress::Head),
+        ("\rG", Progress::Head),
+        ("\n", Progress::Head),
+        (one, Progress::Head),
+    ] {
+        // How far the request is polled before it is answered.
+        for (request, polls) in [(one, 1), (one, 2), (chunked, 2), (chunked, 3)] {
+            let mut conn = ServerConn::new();
+            conn.set_report_trailers(true);
+            let wire = format!("{request}{after}");
+            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+            for _ in 0..polls {
+                let _event = conn.poll().unwrap();
+            }
+            conn.respond(&sent, &mut Vec::new()).unwrap();
+            assert_eq!(conn.progress(), expected, "{after:?} at {polls}");
+            if polls == 1 || (request == chunked && polls == 2) {
+                assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
+                assert_eq!(conn.progress(), expected, "{after:?}");
+            }
+            if expected == Progress::Idle {
+                assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+                assert_eq!(conn.progress(), Progress::Idle, "{after:?}");
+                conn.feed_eof();
+                assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
+            }
+        }
+    }
+    // One byte at a time, up to the budget, which the last line exhausts.
+    let limits = Limits::new().try_with_max_start_line(16).unwrap();
+    let mut conn = ServerConn::with_limits(limits);
+    for i in 0..15 {
+        assert_eq!(conn.feed(&b"\r\n"[i % 2..=i % 2]), 1);
+        assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+        assert_eq!(conn.progress(), Progress::Idle);
+    }
+    assert_eq!(conn.feed(b"\n"), 1);
+    conn.feed_eof();
+    assert_eq!(conn.poll().unwrap_err(), PeerError::StartLineTooLong);
+    // A complete request line is a request, whatever follows it.
+    let mut conn = ServerConn::new();
+    let _feed_result = conn.feed(b"\r\nGET / HTTP/1.1\r\n\r");
+    assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+    assert_eq!(conn.progress(), Progress::Head);
+    conn.feed_eof();
+    assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
+}
+
 /// FR-50: the client's progress at every step.
 #[test]
 fn test_client_progress_follows_each_phase() {
