@@ -1,4 +1,4 @@
--- chain-verify: a fixed count of Config::verify_server_chain calls over one
+-- chain-verify: a fixed count of CertificatePolicy::verify_server_chain calls over one
 -- committed chain fixture (straumr-bench chain-verify), at the instant its
 -- manifest pins. Every call must verify; anything else fails the run.
 --

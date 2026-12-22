@@ -55,6 +55,7 @@ pub(crate) use revocation::check_stapled_ocsp_for_issuer;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 #[allow(unused_imports)]
 pub use store::RootCertStore;
+pub use verify::CertificatePolicy;
 #[allow(unused_imports)]
 pub(crate) use verify::{is_self_signed, platform_leaf, verification_time};
 

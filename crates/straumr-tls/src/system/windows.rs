@@ -72,7 +72,7 @@ impl CertificateVerifier for Verifier {
             peer.chain.as_slice(),
             name,
             peer.name_exempt,
-            peer.ocsp_response,
+            peer.ocsp_response(),
             peer.verification_time,
             &self.0,
         )

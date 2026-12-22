@@ -458,13 +458,37 @@ impl CaFixture {
 
     /// A CRL signed by this CA revoking `serial`.
     fn crl_revoking(&self, serial: u8) -> crate::tls::CrlStore {
+        let mut store = crate::tls::CrlStore::new();
+        store.add_der(self.crl_der_revoking(serial)).unwrap();
+        store
+    }
+
+    fn crl_der_revoking(&self, serial: u8) -> Vec<u8> {
         let mut b =
             crate::x509::CrlBuilder::new(&self.ca_name, Time::utc(2030, 1, 1, 0, 0, 0), None);
         b.revoke(&[serial], Time::utc(2030, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&CertSigner::Ecdsa(&self.ca_key)).unwrap();
-        let mut store = crate::tls::CrlStore::new();
-        store.add_der(crl.to_der().to_vec()).unwrap();
-        store
+        crl.to_der().to_vec()
+    }
+
+    /// An OCSP response for the certificate `leaf` signed by this CA.
+    fn ocsp(&self, leaf: &[u8], revoked: bool) -> Vec<u8> {
+        use crate::x509::OcspResponseBuilder;
+        let cert = Certificate::from_der(leaf.to_vec()).unwrap();
+        let issuer = Certificate::from_der(self.ca_der.clone()).unwrap();
+        let from = Time::utc(2030, 1, 1, 0, 0, 0);
+        let until = Some(Time::utc(2033, 1, 1, 0, 0, 0));
+        let builder = if revoked {
+            OcspResponseBuilder::revoked(&cert, &issuer, from.clone(), until, from, None)
+        } else {
+            OcspResponseBuilder::good(&cert, &issuer, from, until)
+        };
+        builder
+            .unwrap()
+            .sign(&CertSigner::Ecdsa(&self.ca_key))
+            .unwrap()
+            .to_der()
+            .to_vec()
     }
 }
 
@@ -605,30 +629,7 @@ fn hostname_exemption_forgives_the_name_alone() {
     );
     let (leaf, key) = ca.issue(b"exempt-leaf", OTHER, 90, &validity());
     let (old, old_key) = ca.issue(b"exempt-old", OTHER, 91, &expired);
-    let staple = |revoked: bool| {
-        let cert = Certificate::from_der(leaf.clone()).unwrap();
-        let issuer = Certificate::from_der(ca.ca_der.clone()).unwrap();
-        let until = Some(Time::utc(2033, 1, 1, 0, 0, 0));
-        let from = Time::utc(2030, 1, 1, 0, 0, 0);
-        let builder = if revoked {
-            crate::x509::OcspResponseBuilder::revoked(
-                &cert,
-                &issuer,
-                from.clone(),
-                until,
-                from,
-                None,
-            )
-        } else {
-            crate::x509::OcspResponseBuilder::good(&cert, &issuer, from, until)
-        };
-        builder
-            .unwrap()
-            .sign(&CertSigner::Ecdsa(&ca.ca_key))
-            .unwrap()
-            .to_der()
-            .to_vec()
-    };
+    let staple = |revoked: bool| ca.ocsp(&leaf, revoked);
     // The versions of the client and the server. The last pair downgrades.
     for (min, max, server_max) in [
         (TLSv1_2, TLSv1_2, TLSv1_2),
@@ -1425,5 +1426,448 @@ fn ticket_lifetime_bounds_resumption_on_both_versions() {
             std::sync::atomic::Ordering::Relaxed,
         );
         assert_eq!(resume(session), (false, false), "{v:?}: expired ticket");
+    }
+}
+
+/// A wall clock good for one reading once wound: after that every fixture has
+/// expired. Before it is wound it reads [`now`].
+#[derive(Default)]
+struct OneReading(std::sync::Mutex<Option<usize>>);
+
+impl OneReading {
+    fn wind(&self) {
+        *self.0.lock().unwrap() = Some(0);
+    }
+}
+
+impl crate::tls::Clock for OneReading {
+    fn unix_seconds(&self) -> Option<u64> {
+        let mut readings = self.0.lock().unwrap();
+        if let Some(count) = readings.as_mut() {
+            *count += 1;
+            if *count > 1 {
+                return Some(Time::utc(2040, 1, 1, 0, 0, 0).to_unix());
+            }
+        }
+        Some(now().to_unix())
+    }
+    fn monotonic(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
+/// A verifier that checks the peer against a policy of its own, for either
+/// role, and keeps the verdict.
+struct Delegate {
+    policy: crate::tls::CertificatePolicy,
+    verdicts: std::sync::Mutex<Vec<Result<(), Error>>>,
+}
+
+impl Delegate {
+    fn new(policy: crate::tls::CertificatePolicy) -> alloc::sync::Arc<Self> {
+        alloc::sync::Arc::new(Self {
+            policy,
+            verdicts: std::sync::Mutex::default(),
+        })
+    }
+    /// The verdict of the only call, if there was one.
+    fn verdict(&self) -> Option<Result<(), Error>> {
+        let verdicts = self.verdicts.lock().unwrap();
+        assert!(verdicts.len() <= 1);
+        verdicts.first().cloned()
+    }
+}
+
+impl crate::tls::CertificateVerifier for Delegate {
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "A poisoned fixture lock must fail the test"
+    )]
+    fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        let (verdict, wrong_role) = if peer.peer_is_server() {
+            (
+                peer.verify_server_with(&self.policy),
+                peer.verify_client_with(&self.policy),
+            )
+        } else {
+            (
+                peer.verify_client_with(&self.policy),
+                peer.verify_server_with(&self.policy),
+            )
+        };
+        assert_eq!(wrong_role, Err(Error::InappropriateState));
+        self.verdicts.lock().unwrap().push(verdict.clone());
+        verdict.map_err(|e| {
+            e.certificate_rejection()
+                .unwrap_or(AlertDescription::InternalError)
+        })
+    }
+}
+
+/// A verifier that checks the server against the policy of a configuration
+/// comes to the verdict that configuration comes to, staples included and at
+/// the handshake's one reading of the clock.
+#[test]
+fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    let ca = CaFixture::new(b"policy-ca");
+    let stranger = CaFixture::new(b"policy-stranger");
+    let expired = Validity::new(
+        Time::utc(2020, 1, 1, 0, 0, 0),
+        Time::utc(2021, 1, 1, 0, 0, 0),
+    );
+    let good = ca.issue(b"policy-leaf", HOST, 60, &validity());
+    let old = ca.issue(b"policy-old", HOST, 61, &expired);
+    let other = ca.issue(b"policy-other", "other.example", 62, &validity());
+    let ocsp = |revoked| Some(ca.ocsp(&good.0, revoked));
+    let crl = |serial| Some(ca.crl_der_revoking(serial));
+    let none = crate::tls::CrlStore::new;
+    let revoked = Err(Error::CertificateRevoked);
+    for v in [TLSv1_2, TLSv1_3] {
+        // TLS 1.2 has no place for a stapled CRL.
+        let stapled_crl = if v == TLSv1_3 {
+            revoked.clone()
+        } else {
+            Ok(())
+        };
+        for (what, identity, roots, crls, ocsp, stapled, expected) in [
+            ("good", &good, ca.roots(), none(), None, None, Ok(())),
+            (
+                "staples",
+                &good,
+                ca.roots(),
+                none(),
+                ocsp(false),
+                crl(9),
+                Ok(()),
+            ),
+            (
+                "issuer",
+                &good,
+                stranger.roots(),
+                none(),
+                None,
+                None,
+                Err(Error::UnknownIssuer),
+            ),
+            (
+                "expired",
+                &old,
+                ca.roots(),
+                none(),
+                None,
+                None,
+                Err(Error::CertificateExpired),
+            ),
+            (
+                "name",
+                &other,
+                ca.roots(),
+                none(),
+                None,
+                None,
+                Err(Error::CertificateNameMismatch),
+            ),
+            (
+                "configured CRL",
+                &good,
+                ca.roots(),
+                ca.crl_revoking(60),
+                None,
+                None,
+                revoked.clone(),
+            ),
+            (
+                "stapled OCSP",
+                &good,
+                ca.roots(),
+                none(),
+                ocsp(true),
+                None,
+                revoked.clone(),
+            ),
+            (
+                "stapled CRL",
+                &good,
+                ca.roots(),
+                none(),
+                None,
+                crl(60),
+                stapled_crl.clone(),
+            ),
+            (
+                "configured CRL beside a stapled one",
+                &good,
+                ca.roots(),
+                ca.crl_revoking(60),
+                None,
+                crl(9),
+                revoked.clone(),
+            ),
+            (
+                "stapled CRL beside a configured one",
+                &good,
+                ca.roots(),
+                ca.crl_revoking(9),
+                None,
+                crl(60),
+                stapled_crl,
+            ),
+        ] {
+            let mut server = server_builder(v, v, vec![identity.0.clone()], identity.1.clone());
+            if let Some(der) = ocsp {
+                server = server.stapled_ocsp_response(der);
+            }
+            if let Some(der) = stapled {
+                server = server.stapled_crl(der);
+            }
+            let server = server.build().unwrap();
+            let connect = |client: ConfigBuilder| {
+                let clock = alloc::sync::Arc::new(OneReading::default());
+                let client = client
+                    .clock(std::sync::Arc::<OneReading>::clone(&clock))
+                    .build()
+                    .unwrap();
+                let mut client = Connection::client(&client).unwrap();
+                clock.wind();
+                run(&mut client, &mut Connection::server(&server).unwrap()).client
+            };
+            let direct = Config::builder()
+                .os_rng()
+                .versions(v, v)
+                .server_name(HOST)
+                .roots(roots)
+                .crls(crls)
+                .build()
+                .unwrap();
+            let policy = direct.server_policy().unwrap();
+            assert_eq!(
+                connect(direct.to_builder()),
+                expected,
+                "{v:?} {what}: built-in"
+            );
+
+            let delegate = Delegate::new(policy);
+            let result = connect(
+                unverifying_client(v, v)
+                    .certificate_verifier(std::sync::Arc::<Delegate>::clone(&delegate)),
+            );
+            assert_eq!(delegate.verdict(), Some(expected.clone()), "{v:?} {what}");
+            assert_eq!(result.is_ok(), expected.is_ok(), "{v:?} {what}");
+        }
+
+        // Only the handshake's own exemption leaves out the name. Turning
+        // verification off is not one.
+        let server = server_builder(v, v, vec![other.0.clone()], other.1.clone())
+            .build()
+            .unwrap();
+        let base = verifying_client(v, v, ca.roots())
+            .dangerously_accept_invalid_hostnames()
+            .build()
+            .unwrap();
+        let policy = base.server_policy().unwrap();
+        for (client, expected) in [
+            (base.to_builder(), Ok(())),
+            (
+                unverifying_client(v, v).verification_time(now()),
+                Err(Error::CertificateNameMismatch),
+            ),
+        ] {
+            let delegate = Delegate::new(policy.clone());
+            let client = client
+                .certificate_verifier(std::sync::Arc::<Delegate>::clone(&delegate))
+                .build()
+                .unwrap();
+            let mut client = Connection::client(&client).unwrap();
+            let out = run(&mut client, &mut Connection::server(&server).unwrap());
+            assert_eq!(delegate.verdict(), Some(expected.clone()), "{v:?}");
+            assert_eq!(out.client.is_ok(), expected.is_ok(), "{v:?}");
+        }
+    }
+}
+
+/// A verifier beside the built-in verification judges anew, on everything the
+/// server sent: a pinned leaf needs no CRL of its issuer, the issuing CA does.
+#[test]
+fn a_verifier_with_a_policy_gets_the_staples_after_the_built_in_check() {
+    let v = ProtocolVersion::TLSv1_3;
+    let ca = CaFixture::new(b"policy-both-ca");
+    let (leaf, key) = ca.issue(b"policy-both", HOST, 70, &validity());
+    for (serial, expected) in [(9, Ok(())), (70, Err(Error::CertificateRevoked))] {
+        let server = server_builder(v, v, vec![leaf.clone()], key.clone())
+            .stapled_crl(ca.crl_der_revoking(serial))
+            .build()
+            .unwrap();
+        let delegate = Delegate::new(crate::tls::CertificatePolicy::new(ca.roots()));
+        for (verifier, result) in [
+            (None, Ok(())),
+            (
+                Some(std::sync::Arc::<Delegate>::clone(&delegate)),
+                if serial == 70 {
+                    Err(Error::CertificateRejected(
+                        AlertDescription::CertificateRevoked,
+                    ))
+                } else {
+                    Ok(())
+                },
+            ),
+        ] {
+            let mut client = verifying_client(v, v, roots_of(&leaf));
+            if let Some(verifier) = verifier {
+                client = client.certificate_verifier(verifier);
+            }
+            let mut client = Connection::client(&client.build().unwrap()).unwrap();
+            let out = run(&mut client, &mut Connection::server(&server).unwrap());
+            assert_eq!(out.client, result, "{serial}");
+        }
+        assert_eq!(delegate.verdict(), Some(expected), "{serial}");
+    }
+}
+
+/// The same for a client's certificates, which only the client-auth roots
+/// certify.
+#[test]
+fn a_verifier_with_a_policy_judges_clients_too() {
+    let ca = CaFixture::new(b"policy-client-ca");
+    let stranger = CaFixture::new(b"policy-client-stranger");
+    let (server_leaf, server_key) = ca.issue(b"policy-srv", HOST, 2, &validity());
+    // Good for clients alone, so the purpose shows.
+    let client_key = ecdsa_key(b"policy-cli");
+    let client_leaf = Certificate::issue_with_extensions(
+        &CertSigner::Ecdsa(&ca.ca_key),
+        &ca.ca_name,
+        &DistinguishedName::common_name("client.example"),
+        &crate::x509::AnyPublicKey::Ecdsa(client_key.public_key()),
+        &validity(),
+        3,
+        &[crate::x509::extension::extended_key_usage(&[
+            crate::x509::oid::ID_KP_CLIENT_AUTH,
+        ])],
+    )
+    .unwrap()
+    .to_der()
+    .to_vec();
+    let client_key = SigningKey::Ecdsa(client_key);
+    for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let config = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
+            .roots(stranger.roots())
+            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
+            .build()
+            .unwrap();
+        for (policy, expected) in [
+            (config.client_policy(), Ok(())),
+            (config.server_policy(), Err(Error::UnknownIssuer)),
+            (
+                config
+                    .client_policy()
+                    .map(|policy| policy.with_crls(ca.crl_revoking(3))),
+                Err(Error::CertificateRevoked),
+            ),
+        ] {
+            let delegate = Delegate::new(policy.unwrap());
+            let clock = alloc::sync::Arc::new(OneReading::default());
+            let server = config
+                .to_builder()
+                .clock(std::sync::Arc::<OneReading>::clone(&clock))
+                .certificate_verifier(std::sync::Arc::<Delegate>::clone(&delegate))
+                .build()
+                .unwrap();
+            let client = unverifying_client(v, v)
+                .identity(vec![client_leaf.clone()], client_key.clone())
+                .build()
+                .unwrap();
+            let mut server = Connection::server(&server).unwrap();
+            clock.wind();
+            let out = run(&mut Connection::client(&client).unwrap(), &mut server);
+            assert_eq!(delegate.verdict(), Some(expected.clone()), "{v:?}");
+            assert_eq!(out.server.is_ok(), expected.is_ok(), "{v:?}");
+        }
+    }
+}
+
+/// Without a time or without a name there is nothing to judge at or for, and
+/// no other time or exemption takes its place.
+#[test]
+fn a_policy_does_not_supply_a_missing_time_or_name() {
+    let ca = CaFixture::new(b"policy-gap-ca");
+    let (leaf, _) = ca.issue(b"policy-gap", HOST, 5, &validity());
+    let chain = crate::tls::CertChain::new(vec![leaf]).unwrap();
+    let name = crate::tls::ReferenceName::parse(HOST).unwrap();
+    let now = now();
+    let policy = crate::tls::CertificatePolicy::new(ca.roots());
+    for name_exempt in [false, true] {
+        let peer = crate::tls::PeerCertificates {
+            chain: &chain,
+            server_name: Some(&name),
+            verification: CertificateVerification::Unchecked,
+            name_exempt,
+            peer_is_server: true,
+            stapled: crate::tls::conn::peer::Stapled::default(),
+            verification_time: Some(&now),
+        };
+        assert_eq!(peer.verify_server_with(&policy), Ok(()));
+        let mut nameless = peer;
+        nameless.server_name = None;
+        assert_eq!(
+            nameless.verify_server_with(&policy),
+            Err(Error::MissingServerName)
+        );
+        let mut timeless = peer;
+        timeless.verification_time = None;
+        assert_eq!(
+            timeless.verify_server_with(&policy),
+            Err(Error::NoVerificationTime)
+        );
+        timeless.peer_is_server = false;
+        assert_eq!(
+            timeless.verify_client_with(&policy),
+            Err(Error::NoVerificationTime)
+        );
+    }
+}
+
+/// A configuration hands out only a policy it judges with itself.
+#[test]
+fn a_configuration_gives_the_policies_it_uses() {
+    struct Nobody;
+    impl crate::tls::CertificateVerifier for Nobody {
+        fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            Err(AlertDescription::UnknownCa)
+        }
+    }
+    let ca = CaFixture::new(b"policy-mode-ca");
+    let build = |b: ConfigBuilder| b.build().unwrap();
+    let roots = || Config::builder().os_rng().roots(ca.roots());
+    let strict = build(roots());
+    assert!(strict.server_policy().is_some());
+    assert!(strict.client_policy().is_none());
+    assert!(
+        build(roots().dangerously_accept_invalid_hostnames())
+            .server_policy()
+            .is_some()
+    );
+    // The roots are still configured, but nothing is checked against them.
+    let dangerous = build(roots().dangerously_accept_invalid_certificates());
+    assert!(!dangerous.roots.is_empty() && dangerous.server_policy().is_none());
+    let platform = Config::builder()
+        .os_rng()
+        .platform_verifier(alloc::sync::Arc::new(Nobody));
+    assert!(build(platform).server_policy().is_none());
+
+    // The signature policy goes along: P-256 is below this floor.
+    let (leaf, _) = ca.issue(b"policy-mode", HOST, 6, &validity());
+    let chain = [leaf];
+    for (bits, ok) in [(256, true), (384, false)] {
+        let config = build(
+            roots()
+                .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
+                .signature_policy(
+                    crate::signature_registry::SignaturePolicy::modern().with_min_ec_bits(bits),
+                ),
+        );
+        let server = config.server_policy().unwrap();
+        let client = config.client_policy().unwrap();
+        assert_eq!(server.verify_server_path(&chain, &now()).is_ok(), ok);
+        assert_eq!(client.verify_client_chain(&chain, &now()).is_ok(), ok);
     }
 }

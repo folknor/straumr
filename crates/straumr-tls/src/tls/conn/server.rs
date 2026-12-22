@@ -2287,29 +2287,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // server's signature-algorithm whitelist to every chain signature and
         // enforcing the client cert's validity period at the one verification
         // time. mTLS: leaf is a client cert, so require `id-kp-clientAuth` EKU.
-        let now = crate::tls::pki::verification_time(
-            self.config.common.verification_time.as_ref(),
-            &*self.config.common.clock,
-        )?;
-        let leaf_key = super::peer::verify_client(
-            &policy.roots,
-            &self.config.common.crls,
-            &chain,
-            &now,
-            &self.config.common.signature_policy,
-        )?;
-        super::peer::run_certificate_verifier(
-            &self.config.common.certificate_verifier,
-            &crate::tls::PeerCertificates {
-                chain: &chain,
-                server_name: None,
-                verification: crate::tls::CertificateVerification::Chain,
-                name_exempt: false,
-                peer_is_server: false,
-                ocsp_response: None,
-                verification_time: Some(&now),
-            },
-        )?;
+        let leaf_key = super::peer::judge_client(&self.config.common, &policy.roots, &chain)?;
         self.client_cert_chain = Some(chain);
         self.client_leaf_key = Some(leaf_key);
         self.state = State::WaitClientCertVerify;

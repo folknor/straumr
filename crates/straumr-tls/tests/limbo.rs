@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use straumr_tls::{
     der::pem_decode,
-    tls::{Config, CrlStore, Error, ReferenceName, RootCertStore},
+    tls::{CertificatePolicy, CrlStore, Error, ReferenceName, RootCertStore},
     x509::{Certificate, Time},
 };
 
@@ -29,7 +29,7 @@ fn validate(t: &Value) -> Result<(), Error> {
     for c in t["untrusted_intermediates"].as_array().unwrap() {
         chain.push(der(c)?);
     }
-    let time = t["validation_time"].as_str().map(|s| {
+    let pinned = t["validation_time"].as_str().map(|s| {
         assert!(s.ends_with("+00:00"));
         let mut parts = s[..19].split(['-', 'T', ':']);
         let year = parts.next().unwrap().parse().unwrap();
@@ -37,11 +37,11 @@ fn validate(t: &Value) -> Result<(), Error> {
         Time::utc_checked(year, part(), part(), part(), part(), part()).unwrap()
     });
     let server = t["validation_kind"] == "SERVER";
-    let mut builder = Config::builder().roots(roots).crls(crls);
-    if let Some(time) = time {
-        builder = builder.verification_time(time);
-    }
-    let cfg = builder.build()?;
+    let time = pinned.unwrap_or_else(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        Time::from_unix(now.unwrap().as_secs())
+    });
+    let policy = CertificatePolicy::new(roots).with_crls(crls);
     let name = t["expected_peer_name"]["value"].as_str();
     if let Some(name) = name
         && (t["expected_peer_name"]["kind"] == "IP") != name.parse::<core::net::IpAddr>().is_ok()
@@ -50,15 +50,16 @@ fn validate(t: &Value) -> Result<(), Error> {
     }
     if server {
         if let Some(name) = name {
-            cfg.verify_server_chain(
+            policy.verify_server_chain(
                 &chain,
                 &ReferenceName::parse(name).ok_or(Error::BadCertificate)?,
+                &time,
             )?;
         } else {
-            cfg.verify_server_path(&chain)?;
+            policy.verify_server_path(&chain, &time)?;
         }
     } else {
-        cfg.verify_client_chain(&chain)?;
+        policy.verify_client_chain(&chain, &time)?;
     }
     let leaf = Certificate::parse_der(&chain[0]).map_err(|_| Error::BadCertificate)?;
     if !server {

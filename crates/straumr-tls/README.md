@@ -132,8 +132,7 @@ for the union of all enabled sources.
 The client configuration normalizes a DNS name with IDNA and drops one
 terminal dot. Supply IP addresses without URL brackets. Only DNS names
 go into SNI. The same `tls::ReferenceName` identifies the peer for session
-resumption and certificate checks. Verifier callbacks can pass it directly
-to `Config::verify_server_chain` or `RootCertStore::verify_server`.
+resumption and certificate checks.
 
 Server identity requires a SAN. The verifier matches IP SANs by address
 bytes and never falls back to the common name. A wildcard covers one entire leftmost label and
@@ -173,10 +172,31 @@ validate. A delegated responder certificate is checked for distrust, usage,
 issuer and validity, and against the CRLs like the leaf unless it carries
 `id-pkix-ocsp-nocheck`.
 
-`Config::verify_server_chain` checks the built-in path and service name.
-`verify_server_path` omits the name. `verify_client_chain` checks the client
-purpose using client-auth roots if configured. The application authorizes
-the authenticated client. These offline checks do not run callbacks.
+`CertificatePolicy` holds roots, CRLs and a signature policy for checks of
+your own. It has no clock: every check is told the moment it judges at. A
+`CertificateVerifier` hands it the peer it was shown:
+
+```rust,ignore
+fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+    peer.verify_server_with(&self.policy)
+        .map_err(|e| e.certificate_rejection().unwrap_or(AlertDescription::InternalError))
+}
+```
+
+That judges at the handshake's own verification time and covers the stapled
+OCSP response and CRLs. The service name is compared unless the configuration of
+the handshake exempts it, see `dangerously_accept_invalid_hostnames` below.
+Turning certificate verification off is no exemption. `verify_client_with` does
+the same for a client certificate, against the policy's roots, and the
+application still authorizes the client.
+
+For a chain from elsewhere, `verify_server_chain` checks the path and the
+service name at the time given, `verify_server_path` omits the name and
+`verify_client_chain` checks the client purpose. They know nothing of staples,
+so they do not replace the calls above. `Config::server_policy` and
+`client_policy` return what a configuration checks with. `server_policy` is
+`None` if a platform verifier decides or verification is off, `client_policy`
+without `client_auth`.
 `ConfigBuilder::platform_verifier` and `TlsConnector::with_platform_verifier`
 delegate server trust, time and revocation to a mandatory X.509 verifier.
 The TLS layer checks leaf syntax, usage, SAN and proof of possession. This

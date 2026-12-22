@@ -4,7 +4,7 @@ use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{OsRng, RngCore},
     rsa::Ps256Signer,
-    tls::{Config, ReferenceName, RootCertStore},
+    tls::{CertificatePolicy, Config, ReferenceName, RootCertStore},
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
         KeyUsageBits as Ku, Time, Validity, extension::*, oid,
@@ -34,6 +34,7 @@ fn pki_names_and_loopback() {
     let mut roots = RootCertStore::new();
     roots.add_pem(&cert.to_pem()).unwrap();
     let chain = [cert.to_der().to_vec()];
+    let policy = CertificatePolicy::new(roots);
     for host in [
         "127.0.0.1",
         "::1",
@@ -42,8 +43,8 @@ fn pki_names_and_loopback() {
         "SÆHRIMNIR.test.",
         "saehrimnir.test",
     ] {
-        roots
-            .verify_server(&chain, &ReferenceName::parse(host).unwrap(), &now())
+        policy
+            .verify_server_chain(&chain, &ReferenceName::parse(host).unwrap(), &now())
             .unwrap();
     }
     for host in [
@@ -60,16 +61,15 @@ fn pki_names_and_loopback() {
         assert!(ReferenceName::parse(host).is_none(), "{host}");
     }
     let attacker = ReferenceName::parse("saehrimnir.test.attacker").unwrap();
-    assert!(roots.verify_server(&chain, &attacker, &now()).is_err());
+    assert!(
+        policy
+            .verify_server_chain(&chain, &attacker, &now())
+            .is_err()
+    );
     Config::builder()
         .try_identity(chain.to_vec(), straumr_tls::tls::SigningKey::Ecdsa(k))
         .unwrap();
-    let cfg = Config::builder()
-        .roots(roots)
-        .verification_time(now())
-        .build()
-        .unwrap();
-    assert!(cfg.verify_client_chain(&chain).is_err());
+    assert!(policy.verify_client_chain(&chain, &now()).is_err());
 }
 
 #[test]
@@ -273,8 +273,8 @@ fn pki_openssl_differential() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            g.roots()
-                .verify_server(
+            CertificatePolicy::new(g.roots())
+                .verify_server_chain(
                     &[leaf.to_der().to_vec(), inter.to_der().to_vec()],
                     &ReferenceName::parse(name).unwrap(),
                     &time
@@ -288,7 +288,7 @@ fn pki_openssl_differential() {
 #[test]
 fn pki_alternate_paths_and_mutations() {
     let g = Graph::new();
-    let roots = g.roots();
+    let policy = CertificatePolicy::new(g.roots());
     let good = g
         .intermediate(true, Ku::KEY_CERT_SIGN, vec![])
         .to_der()
@@ -316,10 +316,10 @@ fn pki_alternate_paths_and_mutations() {
     .to_vec();
     for mut tail in [vec![wrong.clone(), loop_ca.clone()], vec![loop_ca, wrong]] {
         tail.insert(0, leaf.clone());
-        assert!(roots.verify_server(&tail, host, &now()).is_err());
+        assert!(policy.verify_server_chain(&tail, host, &now()).is_err());
         tail.push(good.clone());
         tail.push(vec![0x30, 0]);
-        roots.verify_server(&tail, host, &now()).unwrap();
+        policy.verify_server_chain(&tail, host, &now()).unwrap();
     }
     let mut chain = [leaf.clone(), good];
     // One random bit in a signed certificate. Any accepted mutation would
@@ -331,7 +331,7 @@ fn pki_alternate_paths_and_mutations() {
         let index = n % leaf.len();
         chain[0][index] ^= 1 << ((n >> 20) % 8);
         assert!(
-            roots.verify_server(&chain, host, &now()).is_err(),
+            policy.verify_server_chain(&chain, host, &now()).is_err(),
             "byte {index}"
         );
         chain[0][index] = leaf[index];
@@ -410,7 +410,16 @@ fn pki_public_hosts() {
                     })
                     .collect();
                 assert_eq!(
-                    cfg.verify_server_chain(&chain, &ReferenceName::parse(host).unwrap()),
+                    cfg.server_policy().unwrap().verify_server_chain(
+                        &chain,
+                        &ReferenceName::parse(host).unwrap(),
+                        &Time::from_unix(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs()
+                        ),
+                    ),
                     Err(expected),
                     "{host}"
                 );

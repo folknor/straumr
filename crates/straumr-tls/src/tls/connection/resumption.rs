@@ -75,9 +75,12 @@ impl ResumptionSession {
         super::super::conn::peer::verify_server(
             &trust,
             chain,
+            super::super::conn::peer::Stapled {
+                ocsp: evidence.staple.as_deref(),
+                crls: None,
+            },
             name,
             crate::tls::config::NameCheck::Required,
-            evidence.staple.as_deref(),
             &time,
         )
         .is_ok()

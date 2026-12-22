@@ -643,38 +643,152 @@ pub enum CertificateVerification {
     ChainAndName,
 }
 
-/// What a [`CertificateVerifier`] is shown.
+/// What a [`CertificateVerifier`] is shown: what the peer presented, and the
+/// moment the handshake judges it at.
+///
+/// Read-only, and made by a handshake alone. To check the peer against roots,
+/// CRLs or signature rules of your own, use
+/// [`verify_server_with`](Self::verify_server_with) or
+/// [`verify_client_with`](Self::verify_client_with): they judge the evidence
+/// the built-in verification judges, at the same time, and read no clock.
+///
+/// ```compile_fail,E0616
+/// # use straumr_tls::tls::PeerCertificates;
+/// fn unstapled(mut peer: PeerCertificates<'_>) {
+///     peer.verification_time = None;
+/// }
+/// ```
 #[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
 pub struct PeerCertificates<'a> {
+    pub(crate) chain: &'a super::CertChain,
+    pub(crate) server_name: Option<&'a super::ReferenceName>,
+    pub(crate) verification: CertificateVerification,
+    pub(crate) name_exempt: bool,
+    pub(crate) peer_is_server: bool,
+    pub(crate) stapled: super::conn::peer::Stapled<'a>,
+    pub(crate) verification_time: Option<&'a Time>,
+}
+
+impl<'a> PeerCertificates<'a> {
     /// The peer's chain as received, DER, leaf first.
-    pub chain: &'a super::CertChain,
+    pub fn chain(&self) -> &'a super::CertChain {
+        self.chain
+    }
+
     /// The client's normalized reference identity. Absent on the server
     /// and on clients with verification disabled and no name configured.
-    pub server_name: Option<&'a super::ReferenceName>,
+    pub fn server_name(&self) -> Option<&'a super::ReferenceName> {
+        self.server_name
+    }
+
     /// What the built-in verification established before this call.
-    pub verification: CertificateVerification,
+    pub fn verification(&self) -> CertificateVerification {
+        self.verification
+    }
+
     /// The configuration
     /// [accepts a certificate for another name](ConfigBuilder::dangerously_accept_invalid_hostnames).
     /// A verifier that compares the name itself should then not refuse for
     /// that, and only for that. A request, not a finding: it says nothing
     /// about whether the name matches. Always `false` for client
     /// certificates and with verification disabled.
-    pub name_exempt: bool,
+    pub fn name_exempt(&self) -> bool {
+        self.name_exempt
+    }
+
     /// `true` when this is a server's chain (we are the client), `false`
     /// for a client certificate a server checks (mTLS).
-    pub peer_is_server: bool,
+    pub fn peer_is_server(&self) -> bool {
+        self.peer_is_server
+    }
+
     /// The DER `OCSPResponse` the server stapled (RFC 6066 §8), unchecked
-    /// when [`verification`](Self::verification) is `Unchecked`. `None` when the server
-    /// stapled nothing and on the server role.
-    pub ocsp_response: Option<&'a [u8]>,
-    /// The time the chain is to be valid at: [`Config::verification_time`]
-    /// when pinned, else a reading of [`Config::clock`]. `None` when neither
-    /// gives a time, which the built-in verification refuses with
-    /// [`Error::NoVerificationTime`](super::Error::NoVerificationTime). It is
-    /// the reading the built-in verification used. A platform
-    /// verifier checks validity at this time, not its own clock.
-    pub verification_time: Option<&'a Time>,
+    /// when [`verification`](Self::verification()) is `Unchecked`. `None` when
+    /// the server stapled nothing and on the server role.
+    pub fn ocsp_response(&self) -> Option<&'a [u8]> {
+        self.stapled.ocsp
+    }
+
+    /// The time the chain is to be valid at:
+    /// [`ConfigBuilder::verification_time`] when pinned, else a reading of
+    /// [`ConfigBuilder::clock`]. It is the reading the built-in verification
+    /// used, and a verifier checks validity at this time, not at a clock of
+    /// its own.
+    ///
+    /// `None` when neither gives a time, which the built-in verification
+    /// refuses with
+    /// [`Error::NoVerificationTime`](super::Error::NoVerificationTime), as do
+    /// the checks here. A verifier of its own making should refuse too:
+    /// another time in its place would be a second judgement.
+    pub fn verification_time(&self) -> Option<&'a Time> {
+        self.verification_time
+    }
+
+    /// Checks a server against `policy` with the built-in checks, as if the
+    /// handshake had been configured with it: path, validity and usage, the
+    /// service name, and what the server stapled (its OCSP response and
+    /// CRLs), all at [`verification_time`](Self::verification_time()).
+    ///
+    /// The name is left out only where the handshake's own configuration
+    /// [exempts it](Self::name_exempt()). Disabling verification does not, so
+    /// under [`ConfigBuilder::dangerously_accept_invalid_certificates`] this
+    /// compares it.
+    ///
+    /// Fails with [`Error::InappropriateState`](super::Error::InappropriateState)
+    /// for a client's certificates, with
+    /// [`Error::NoVerificationTime`](super::Error::NoVerificationTime) without
+    /// a time and with
+    /// [`Error::MissingServerName`](super::Error::MissingServerName) without a
+    /// name, exempt or not.
+    /// [`Error::certificate_rejection`](super::Error::certificate_rejection)
+    /// gives the alert for a verifier to return; where it gives none, the
+    /// fault is not the certificate's and `internal_error` is right.
+    pub fn verify_server_with(
+        &self,
+        policy: &super::CertificatePolicy,
+    ) -> Result<(), super::Error> {
+        if !self.peer_is_server {
+            return Err(super::Error::InappropriateState);
+        }
+        let name = self.server_name.ok_or(super::Error::MissingServerName)?;
+        let time = self
+            .verification_time
+            .ok_or(super::Error::NoVerificationTime)?;
+        let check = if self.name_exempt {
+            NameCheck::Exempt
+        } else {
+            NameCheck::Required
+        };
+        super::conn::peer::verify_server(
+            &policy.trust(),
+            self.chain,
+            self.stapled,
+            name,
+            check,
+            time,
+        )
+        .map(|_| ())
+    }
+
+    /// Checks a client's certificates against `policy`, whose roots are then
+    /// the ones trusted to certify clients, at
+    /// [`verification_time`](Self::verification_time()).
+    ///
+    /// Fails with [`Error::InappropriateState`](super::Error::InappropriateState)
+    /// for a server's certificates. The other errors are those of
+    /// [`verify_server_with`](Self::verify_server_with).
+    pub fn verify_client_with(
+        &self,
+        policy: &super::CertificatePolicy,
+    ) -> Result<(), super::Error> {
+        if self.peer_is_server {
+            return Err(super::Error::InappropriateState);
+        }
+        let time = self
+            .verification_time
+            .ok_or(super::Error::NoVerificationTime)?;
+        policy.verify_client_chain(self.chain.as_slice(), time)
+    }
 }
 
 /// A caller-supplied entropy source (e.g. a TPM/HSM RNG), installed via
@@ -786,6 +900,35 @@ impl Config {
         let mut named = self.clone();
         named.server_name = Some(name);
         named
+    }
+
+    /// What the built-in verification checks a server against. `None` where it
+    /// does not judge servers: under
+    /// [`ConfigBuilder::platform_verifier`] and
+    /// [`ConfigBuilder::dangerously_accept_invalid_certificates`].
+    ///
+    /// The policy holds no time and no name. A pinned
+    /// [`ConfigBuilder::verification_time`], a hostname exemption and an
+    /// additional [`CertificateVerifier`] stay with the configuration.
+    pub fn server_policy(&self) -> Option<super::CertificatePolicy> {
+        (self.server_auth.chain_status() == ChainStatus::Verified)
+            .then(|| self.policy_over(&self.roots))
+    }
+
+    /// What a server checks client certificates against, or `None` without
+    /// [`ConfigBuilder::client_auth`]. The roots for servers are never used
+    /// in its place. See [`server_policy`](Self::server_policy) for what is
+    /// left out.
+    pub fn client_policy(&self) -> Option<super::CertificatePolicy> {
+        self.client_auth
+            .as_ref()
+            .map(|auth| self.policy_over(&auth.roots))
+    }
+
+    fn policy_over(&self, roots: &RootCertStore) -> super::CertificatePolicy {
+        super::CertificatePolicy::new(roots.clone())
+            .with_crls(self.crls.clone())
+            .with_signature_policy(self.signature_policy.clone())
     }
 
     /// The ALPN protocols: a client's offer, or a server's accepted set, in
@@ -1565,7 +1708,7 @@ impl ConfigBuilder {
     /// Replaces an exemption set before. Under a later
     /// [`dangerously_accept_invalid_hostnames`](Self::dangerously_accept_invalid_hostnames)
     /// TLS no longer compares the SAN, and tells the verifier through
-    /// [`PeerCertificates::name_exempt`].
+    /// [`PeerCertificates::name_exempt()`].
     pub fn platform_verifier(mut self, verifier: Arc<dyn CertificateVerifier>) -> Self {
         self.inner.server_auth = ServerAuth::Platform(verifier, NameCheck::Required);
         self

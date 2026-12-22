@@ -5,8 +5,8 @@
 //!   copied into each load (`add_der` takes it by value), a memcpy beside
 //!   the parse.
 //! * `crl-verify`: `--root --intermediate --leaf --crl --manifest PATH
-//!   --case absent|revoked --count N`. One `Config` holding the CRL, reused
-//!   for N `verify_server_chain` calls of the leaf and its intermediate at
+//!   --case absent|revoked --count N`. One `CertificatePolicy` holding the CRL,
+//!   reused for N `verify_server_chain` calls of the leaf and its intermediate at
 //!   the manifest's verification instant. `absent` must verify;
 //!   `revoked` must fail with `Error::CertificateRevoked` and nothing else.
 //! * `chain-verify`: `--roots --chain --crls --manifest PATH --count N`.
@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::Path;
 use straumr_tls::rsa::BoxedRsaPrivateKey;
-use straumr_tls::tls::{Config, CrlStore, Error, ReferenceName, RootCertStore};
+use straumr_tls::tls::{CertificatePolicy, CrlStore, Error, ReferenceName, RootCertStore};
 use straumr_tls::x509::{Certificate, CertificateRevocationList, Time};
 
 /// This family's subcommands.
@@ -133,14 +133,22 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let mut crls = CrlStore::new();
     crls.add_der(crl.clone())
         .map_err(|e| format!("crl: {e:?}"))?;
-    let config = config(roots, crls, manifest.time()?)?;
+    let policy = CertificatePolicy::new(roots).with_crls(crls);
+    let time = manifest.time()?;
     let name = manifest.hostname()?;
     let chain = vec![leaf, intermediate];
-    check_once(&config, &chain, &name, |r| case.accepts(r), case.name())?;
+    check_once(
+        &policy,
+        &chain,
+        &name,
+        &time,
+        |r| case.accepts(r),
+        case.name(),
+    )?;
 
     phases.open_window();
     for i in 0..count {
-        let result = config.verify_server_chain(black_box(&chain), &name);
+        let result = policy.verify_server_chain(black_box(&chain), &name, &time);
         if !case.accepts(&result) {
             return Err(format!(
                 "call {i}: expected {}, got {result:?}",
@@ -203,13 +211,14 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
         crls.add_der(der.clone())
             .map_err(|e| format!("crl: {e:?}"))?;
     }
-    let config = config(roots, crls, manifest.time()?)?;
+    let policy = CertificatePolicy::new(roots).with_crls(crls);
+    let time = manifest.time()?;
     let name = manifest.hostname()?;
-    check_once(&config, &chain, &name, Result::is_ok, "verified")?;
+    check_once(&policy, &chain, &name, &time, Result::is_ok, "verified")?;
 
     phases.open_window();
     for i in 0..count {
-        let result = config.verify_server_chain(black_box(&chain), &name);
+        let result = policy.verify_server_chain(black_box(&chain), &name, &time);
         if let Err(e) = result {
             return Err(format!("call {i}: expected verified, got {e:?}"));
         }
@@ -264,26 +273,17 @@ fn crl_entries(der: &[u8], path: &Path) -> Result<usize, Failure> {
     Ok(crl.entries().map_err(refused)?.len())
 }
 
-/// A configuration verifying against `roots` and `crls` at `at`.
-fn config(roots: RootCertStore, crls: CrlStore, at: Time) -> Result<Config, Failure> {
-    Config::builder()
-        .roots(roots)
-        .crls(crls)
-        .verification_time(at)
-        .build()
-        .map_err(|e| format!("config: {e:?}"))
-}
-
 /// One verification before the window, so a fixture that does not give the
 /// expected outcome fails setup.
 fn check_once(
-    config: &Config,
+    policy: &CertificatePolicy,
     chain: &[Vec<u8>],
     name: &ReferenceName,
+    time: &Time,
     accepts: impl Fn(&Result<(), Error>) -> bool,
     expected: &str,
 ) -> Outcome {
-    let result = config.verify_server_chain(chain, name);
+    let result = policy.verify_server_chain(chain, name, time);
     if accepts(&result) {
         Ok(())
     } else {

@@ -1521,8 +1521,10 @@ impl ClientConnection12 {
             &super::peer::ServerEvidence {
                 cert_type: self.negotiated_server_cert_type,
                 chain: self.cert_chain.as_ref().ok_or(Error::BadCertificate)?,
-                staple: self.peer_ocsp_response.as_deref(),
-                crls: None,
+                stapled: super::peer::Stapled {
+                    ocsp: self.peer_ocsp_response.as_deref(),
+                    crls: None,
+                },
             },
             |key| {
                 // The leaf's key family must match the suite's signature half.

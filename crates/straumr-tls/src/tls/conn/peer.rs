@@ -14,35 +14,56 @@ use crate::tls::{CertType, Error};
 use crate::x509::{AnyPublicKey, Certificate, Time};
 use alloc::vec::Vec;
 
-/// What a server chain is checked against.
+/// What a chain is checked against.
 pub(crate) struct Trust<'a> {
     pub(crate) roots: &'a RootCertStore,
-    /// The CRLs in effect: the configured ones, plus any the peer stapled
-    /// when the engine accepts those.
+    /// The configured CRLs, without any the peer stapled.
     pub(crate) crls: &'a CrlStore,
     pub(crate) policy: &'a SignaturePolicy,
 }
 
+/// What a server stapled to its certificates, unjudged.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Stapled<'a> {
+    /// The OCSP response.
+    pub(crate) ocsp: Option<&'a [u8]>,
+    /// CRLs, which count beside the configured ones. Only what the peer sent:
+    /// every judgement merges them with its own.
+    pub(crate) crls: Option<&'a CrlStore>,
+}
+
+impl core::fmt::Debug for Stapled<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Stapled")
+            .field("ocsp", &self.ocsp)
+            .field("crls", &self.crls.map_or(0, CrlStore::len))
+            .finish()
+    }
+}
+
 /// Validates a server's chain for [`ChainPurpose::Server`], matches its leaf
 /// against `name` unless `check` exempts it, and checks the stapled OCSP
-/// response if there is one, all at `time`: the one sequence live handshakes
-/// and resumption share. Returns the leaf key.
+/// response if there is one, all at `time`: the one sequence live handshakes,
+/// resumption and a verifier's own policy share. Returns the leaf key.
 ///
 /// The staple is checked against the leaf's issuer within the validated path
 /// (the matched anchor when the leaf anchors directly), never the peer's
-/// `chain[1]`, which is unvalidated when the path closed at the leaf. Both
-/// `revoked` and `unknown` are refused.
+/// `chain[1]`, which is unvalidated when the path closed at the leaf. The CRL
+/// checks of a delegated responder go on with what the path left of its
+/// signature budget. Both `revoked` and `unknown` are refused.
 pub(crate) fn verify_server(
     trust: &Trust<'_>,
     chain: &crate::tls::CertChain,
+    stapled: Stapled<'_>,
     name: &crate::tls::ReferenceName,
     check: NameCheck,
-    staple: Option<&[u8]>,
     time: &Time,
 ) -> Result<AnyPublicKey, Error> {
+    let merged = stapled.crls.map(|crls| trust.crls.merged_with(crls));
+    let crls = merged.as_ref().unwrap_or(trust.crls);
     let path = Verifier::new(
         trust.roots,
-        trust.crls,
+        crls,
         CheckTime::At(time),
         trust.policy,
         ChainPurpose::Server,
@@ -52,10 +73,10 @@ pub(crate) fn verify_server(
         NameCheck::Required => path.verify_hostname(name)?,
         NameCheck::Exempt => {}
     }
-    if let Some(staple) = staple {
+    if let Some(staple) = stapled.ocsp {
         crate::tls::pki::check_stapled_ocsp_for_issuer(
             trust.roots,
-            trust.crls,
+            crls,
             &path.leaf_issuer,
             path.serial(),
             staple,
@@ -72,10 +93,7 @@ pub(super) struct ServerEvidence<'a> {
     pub(super) cert_type: CertType,
     /// The certificates, or one bare `SubjectPublicKeyInfo`.
     pub(super) chain: &'a crate::tls::CertChain,
-    /// The stapled OCSP response.
-    pub(super) staple: Option<&'a [u8]>,
-    /// Stapled CRLs, which count beside the configured ones.
-    pub(super) crls: Option<&'a CrlStore>,
+    pub(super) stapled: Stapled<'a>,
 }
 
 /// The one judgement of a server in a live handshake, for both versions, and
@@ -103,18 +121,17 @@ pub(super) fn judge_server(
     }
     let now = crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock);
     let key = if common.chain_status == ChainStatus::Verified {
-        let merged = evidence.crls.map(|crls| common.crls.merged_with(crls));
         let trust = Trust {
             roots: &common.roots,
-            crls: merged.as_ref().unwrap_or(&common.crls),
+            crls: &common.crls,
             policy,
         };
         verify_server(
             &trust,
             chain,
+            evidence.stapled,
             name.ok_or(Error::MissingServerName)?,
             common.name_check,
-            evidence.staple,
             now.as_ref().map_err(Clone::clone)?,
         )?
     } else {
@@ -130,33 +147,60 @@ pub(super) fn judge_server(
             verification: common.server_verification(),
             name_exempt: common.name_check == NameCheck::Exempt,
             peer_is_server: true,
-            ocsp_response: evidence.staple,
+            stapled: evidence.stapled,
             verification_time: now.as_ref().ok(),
         },
     )?;
     Ok(key)
 }
 
-/// Validates the certificate chain a client presented to a server that
-/// requested one (RFC 8446 §4.4.2.4 / RFC 5246 §7.4.6) for
-/// [`ChainPurpose::Client`] (a leaf carrying `extKeyUsage` must list
-/// `id-kp-clientAuth`), and returns the leaf key its `CertificateVerify` is
-/// then checked under. Shared by the TLS 1.2 and TLS 1.3 servers.
-pub(crate) fn verify_client(
+/// The one judgement of a client's certificate chain (RFC 8446 §4.4.2.4 / RFC
+/// 5246 §7.4.6), for both versions: the built-in checks against the
+/// client-auth `roots`, then the caller's verifier, at one reading of the
+/// clock. Returns the leaf key its `CertificateVerify` is then checked under.
+pub(super) fn judge_client(
+    common: &crate::tls::opts::EngineCommon,
     roots: &RootCertStore,
-    crls: &CrlStore,
     chain: &crate::tls::CertChain,
+) -> Result<AnyPublicKey, Error> {
+    let now =
+        crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock)?;
+    let trust = Trust {
+        roots,
+        crls: &common.crls,
+        policy: &common.signature_policy,
+    };
+    let key = verify_client(&trust, chain.as_slice(), &now)?;
+    run_certificate_verifier(
+        &common.certificate_verifier,
+        &crate::tls::PeerCertificates {
+            chain,
+            server_name: None,
+            verification: crate::tls::CertificateVerification::Chain,
+            name_exempt: false,
+            peer_is_server: false,
+            stapled: Stapled::default(),
+            verification_time: Some(&now),
+        },
+    )?;
+    Ok(key)
+}
+
+/// Validates a client's chain for [`ChainPurpose::Client`] (a leaf carrying
+/// `extKeyUsage` must list `id-kp-clientAuth`) and returns the leaf key.
+pub(crate) fn verify_client(
+    trust: &Trust<'_>,
+    chain: &[Vec<u8>],
     time: &Time,
-    policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, Error> {
     Verifier::new(
-        roots,
-        crls,
+        trust.roots,
+        trust.crls,
         CheckTime::At(time),
-        policy,
+        trust.policy,
         ChainPurpose::Client,
     )
-    .verify(chain.as_slice())
+    .verify(chain)
     .map(|path| path.leaf_key)
 }
 

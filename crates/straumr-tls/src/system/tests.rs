@@ -351,12 +351,24 @@ fn names() -> (alloc::string::String, alloc::string::String) {
     )
 }
 
+/// A minute ago, for clocks read in whole seconds.
+fn wall() -> Time {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    Time::from_unix(now.as_secs() - 60)
+}
+
 /// Setting the system trust replaces earlier roots, on every platform.
 #[test]
 fn system_trust_replaces_roots() {
     let mut roots = crate::tls::RootCertStore::new();
-    let other = root("other", &key(), true, Ku::KEY_CERT_SIGN);
-    roots.add_der(other.to_der().to_vec()).unwrap();
+    let other = Pki::new();
+    roots.add_der(other.root.to_der().to_vec()).unwrap();
+    let chain = other.chain(&other.leaf(&current(), oid::ID_KP_SERVER_AUTH));
+    crate::tls::CertificatePolicy::new(roots.clone())
+        .verify_server_path(&chain, &wall())
+        .unwrap();
     let config = crate::tls::Config::builder()
         .os_rng()
         .server_name("server.example")
@@ -365,8 +377,12 @@ fn system_trust_replaces_roots() {
         .build()
         .unwrap();
     assert!(crate::tls::Connection::client(&config).is_ok());
-    let chain = [other.to_der().to_vec()];
-    assert!(config.verify_server_path(&chain).is_err());
+    // Windows and macOS decide themselves.
+    let decides = cfg!(any(windows, target_os = "macos"));
+    assert_eq!(config.server_policy().is_none(), decides);
+    if let Some(policy) = config.server_policy() {
+        assert!(policy.verify_server_path(&chain, &wall()).is_err());
+    }
 }
 
 /// A CA, an intermediate and the key that signs leaves.
@@ -432,9 +448,10 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
 }
 
 /// [`ask`], with or without the hostname exemption.
-// The Windows arm unwraps inside a closure, where the lint does not look.
+// The Windows and macOS arms unwrap inside a closure, where the lint does not
+// look.
 #[cfg_attr(
-    not(windows),
+    not(any(windows, target_os = "macos")),
     expect(
         clippy::unwrap_in_result,
         reason = "The fixture anchors must load before the platform verdict is compared"
@@ -451,26 +468,13 @@ fn ask_exempting(
     #[cfg(windows)]
     {
         let extras: Vec<_> = ders.map(|d| Extra::parse(d).unwrap()).collect();
-        super::windows::check(
-            chain,
-            &name,
-            exempt,
-            None,
-            Some(&on_windows::wall()),
-            &extras,
-        )
-        .map_err(Some)
+        super::windows::check(chain, &name, exempt, None, Some(&wall()), &extras).map_err(Some)
     }
     #[cfg(target_os = "macos")]
     {
         use crate::tls::{CertificateVerifier, PeerCertificates};
         let verifier = super::macos::Verifier(ders.map(|d| Extra::parse(d).unwrap()).collect());
-        let now = Time::from_unix(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        );
+        let now = wall();
         verifier
             .verify(&PeerCertificates {
                 chain: &crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?,
@@ -478,7 +482,7 @@ fn ask_exempting(
                 verification: crate::tls::CertificateVerification::Unchecked,
                 name_exempt: exempt,
                 peer_is_server: true,
-                ocsp_response: None,
+                stapled: Default::default(),
                 verification_time: Some(&now),
             })
             .map_err(Some)
@@ -490,10 +494,11 @@ fn ask_exempting(
             .system_trust(&trust)
             .build()
             .unwrap();
+        let policy = config.server_policy().unwrap();
         if exempt {
-            config.verify_server_path(chain)
+            policy.verify_server_path(chain, &wall())
         } else {
-            config.verify_server_chain(chain, &name)
+            policy.verify_server_chain(chain, &name, &wall())
         }
         .map_err(|e| e.certificate_rejection())
     }
@@ -605,9 +610,12 @@ fn system_from_sources() {
         .system_trust(&trust)
         .build()
         .unwrap()
+        .server_policy()
+        .unwrap()
         .verify_server_chain(
             &[cert.to_der().to_vec()],
             &crate::tls::ReferenceName::parse("localhost").unwrap(),
+            &wall(),
         )
         .unwrap();
     let absent = dir.path().join("absent.pem");
@@ -677,14 +685,6 @@ mod on_windows {
             ),
             Ok(())
         );
-    }
-
-    /// A minute ago, for clocks read in whole seconds.
-    pub(super) fn wall() -> Time {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap();
-        Time::from_unix(now.as_secs() - 60)
     }
 
     /// Windows checks validity at the time it is given, not its own clock:

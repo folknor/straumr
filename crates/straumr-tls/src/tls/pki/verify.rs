@@ -32,6 +32,7 @@ use super::{
 };
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::config::NameCheck;
+use crate::tls::conn::peer::{Trust, verify_client};
 use crate::tls::{Error, ReferenceName};
 use crate::x509::cert::CertFields;
 use crate::x509::{AnyPublicKey, CaStatus, Certificate, KeyUsage, KeyUsageBit, Time, cert::CaRole};
@@ -128,9 +129,8 @@ pub(super) fn leaf_issuer(
 }
 
 /// The one rule for the time a live verification checks validity at, in
-/// every engine and every `Config` entry point: the pinned
-/// `verification_time` if there is one, else the configured clock. Neither
-/// is [`Error::NoVerificationTime`]: checking with no time would skip every
+/// every engine: the pinned `verification_time` if there is one, else the
+/// configured clock. Neither is [`Error::NoVerificationTime`]: checking with no time would skip every
 /// notBefore, notAfter and OCSP freshness check, so it fails closed.
 pub(crate) fn verification_time(
     pinned: Option<&Time>,
@@ -228,68 +228,109 @@ pub(crate) fn platform_leaf(
     }
 }
 
-impl crate::tls::Config {
-    /// Validate a server path without a service identity. This alone does
-    /// not authenticate any hostname. Use verify_server_chain for TLS.
-    pub fn verify_server_path(&self, chain: &[Vec<u8>]) -> Result<(), Error> {
-        self.server_path(chain).map(|_| ())
+/// What makes a certificate chain trusted: roots, CRLs and the signature
+/// algorithms and key sizes allowed.
+///
+/// It holds no clock and no pinned time. Every check says at which moment the
+/// chain is to be valid, and one that is part of a handshake uses the
+/// handshake's: a [`CertificateVerifier`](crate::tls::CertificateVerifier)
+/// calls
+/// [`PeerCertificates::verify_server_with`](crate::tls::PeerCertificates::verify_server_with)
+/// or
+/// [`PeerCertificates::verify_client_with`](crate::tls::PeerCertificates::verify_client_with),
+/// which also check what the peer stapled. The checks here are for chains that
+/// come from elsewhere. They run no callbacks and no network I/O.
+///
+/// ```
+/// use straumr_tls::tls::{
+///     AlertDescription, CertificatePolicy, CertificateVerifier, PeerCertificates,
+/// };
+///
+/// struct OwnRoots(CertificatePolicy);
+///
+/// impl CertificateVerifier for OwnRoots {
+///     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+///         peer.verify_server_with(&self.0).map_err(|e| {
+///             e.certificate_rejection()
+///                 .unwrap_or(AlertDescription::InternalError)
+///         })
+///     }
+/// }
+/// ```
+#[derive(Clone)]
+pub struct CertificatePolicy {
+    roots: RootCertStore,
+    crls: CrlStore,
+    signature_policy: SignaturePolicy,
+}
+
+impl CertificatePolicy {
+    /// Trusts `roots`, with no CRLs and [`SignaturePolicy::modern`].
+    pub fn new(roots: RootCertStore) -> Self {
+        Self {
+            roots,
+            crls: CrlStore::new(),
+            signature_policy: SignaturePolicy::modern(),
+        }
     }
 
-    fn server_path<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedChain<'d>, Error> {
-        let now = verification_time(self.verification_time.as_ref(), &*self.clock)?;
+    /// Replaces the CRLs consulted.
+    pub fn with_crls(mut self, crls: CrlStore) -> Self {
+        self.crls = crls;
+        self
+    }
+
+    /// Replaces the signature-algorithm policy.
+    pub fn with_signature_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.signature_policy = policy;
+        self
+    }
+
+    pub(crate) fn trust(&self) -> Trust<'_> {
+        Trust {
+            roots: &self.roots,
+            crls: &self.crls,
+            policy: &self.signature_policy,
+        }
+    }
+
+    fn server_path<'d>(
+        &self,
+        chain: &'d [Vec<u8>],
+        time: &Time,
+    ) -> Result<VerifiedChain<'d>, Error> {
         Verifier::new(
             &self.roots,
             &self.crls,
-            CheckTime::At(&now),
+            CheckTime::At(time),
             &self.signature_policy,
             ChainPurpose::Server,
         )
         .verify(chain)
     }
-    /// Check a server chain using this configuration's built-in roots, CRLs,
-    /// clock and algorithm policy. No application callbacks or network I/O.
-    pub fn verify_server_chain(
-        &self,
-        chain: &[Vec<u8>],
-        name: &ReferenceName,
-    ) -> Result<(), Error> {
-        self.server_path(chain)?.verify_hostname(name)
-    }
-    /// Check the TLS client purpose against the client-auth roots, or the
-    /// configured roots when there is no separate client-auth store.
-    /// Applications still need to authorize the certified client identity.
-    pub fn verify_client_chain(&self, chain: &[Vec<u8>]) -> Result<(), Error> {
-        let now = verification_time(self.verification_time.as_ref(), &*self.clock)?;
-        Verifier::new(
-            self.client_auth.as_ref().map_or(&self.roots, |a| &a.roots),
-            &self.crls,
-            CheckTime::At(&now),
-            &self.signature_policy,
-            ChainPurpose::Client,
-        )
-        .verify(chain)
-        .map(|_| ())
-    }
-}
 
-impl RootCertStore {
-    /// Check a leaf-first TLS server chain and its service identity at a supplied UTC time.
-    /// Uses [`SignaturePolicy::modern`] and an empty CRL store.
-    pub fn verify_server(
+    /// Checks a leaf-first server chain and that its leaf is for `name`, at
+    /// `time`.
+    pub fn verify_server_chain(
         &self,
         chain: &[Vec<u8>],
         name: &ReferenceName,
         time: &Time,
     ) -> Result<(), Error> {
-        Verifier::new(
-            self,
-            &CrlStore::new(),
-            CheckTime::At(time),
-            &SignaturePolicy::modern(),
-            ChainPurpose::Server,
-        )
-        .verify(chain)?
-        .verify_hostname(name)
+        self.server_path(chain, time)?.verify_hostname(name)
+    }
+
+    /// Checks a leaf-first server chain at `time` without a service identity.
+    /// This alone does not authenticate any host: see
+    /// [`verify_server_chain`](Self::verify_server_chain).
+    pub fn verify_server_path(&self, chain: &[Vec<u8>], time: &Time) -> Result<(), Error> {
+        self.server_path(chain, time).map(|_| ())
+    }
+
+    /// Checks a leaf-first chain for the TLS client purpose at `time`. The
+    /// application still has to authorize the certified identity.
+    pub fn verify_client_chain(&self, chain: &[Vec<u8>], time: &Time) -> Result<(), Error> {
+        verify_client(&self.trust(), chain, time).map(|_| ())
     }
 }
 

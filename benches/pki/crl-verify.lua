@@ -1,4 +1,4 @@
--- crl-verify: a fixed count of Config::verify_server_chain calls against one
+-- crl-verify: a fixed count of CertificatePolicy::verify_server_chain calls against one
 -- store holding a committed CRL (straumr-bench crl-verify). The chain is
 -- the fixture's leaf and its intermediate, the root is the one trust
 -- anchor, and the CRL, issued by the intermediate, covers the leaf edge.

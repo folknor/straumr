@@ -2360,8 +2360,10 @@ impl ClientConnection {
             &super::peer::ServerEvidence {
                 cert_type: self.negotiated_server_cert_type,
                 chain,
-                staple: self.peer_ocsp_response.as_deref(),
-                crls: Some(&self.stapled_crls),
+                stapled: super::peer::Stapled {
+                    ocsp: self.peer_ocsp_response.as_deref(),
+                    crls: Some(&self.stapled_crls),
+                },
             },
             // The scheme alone decides which keys fit, and the signature
             // check holds the key to it.

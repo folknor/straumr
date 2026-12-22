@@ -260,7 +260,7 @@ impl CertificateVerifier for Verifier {
             if SecTrustSetVerifyDate(trust.0, date.0) != 0 {
                 return Err(FAILED);
             }
-            if let Some(staple) = peer.ocsp_response {
+            if let Some(staple) = peer.ocsp_response() {
                 let staple = Owned::data(staple)?;
                 if SecTrustSetOCSPResponse(trust.0, staple.0) != 0 {
                     return Err(FAILED);
