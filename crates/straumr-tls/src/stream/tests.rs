@@ -484,7 +484,7 @@ fn the_answer_to_a_goodbye_waits_behind_what_was_written() {
 /// Has the peer ask for new keys again and again, with data in between that keeps
 /// every other limit away.
 fn ask(pipe: &mut Pipe) {
-    pipe.peer.request_key_update().unwrap();
+    pipe.peer.insist_on_key_update().unwrap();
     pipe.peer.send(b"!").unwrap();
     pipe.collect();
 }
@@ -862,14 +862,25 @@ mod sides {
         for over in [0, 1] {
             let (tasks, mut s) = (Tasks::new(), open(TLS13));
             // A header, the content type and a tag are around the data.
-            s.get_mut().say(&vec![7; budget + over - 22]);
+            let said = vec![7; budget + over - 22];
+            s.get_mut().say(&said);
             assert_eq!(s.get_ref().inbox.len(), budget + over);
             s.get_mut().piece = 1;
-            assert_eq!(tasks.read(&mut s).is_ready(), over == 0);
-            assert_eq!(tasks.woken().0, over == 1);
+            let mut got = Vec::new();
+            let mut read = || {
+                let waker = Waker::from(Arc::clone(&tasks.reader));
+                s.poll_plain::<Lone>(&mut Context::from_waker(&waker), |data| {
+                    got.extend_from_slice(data);
+                    data.len()
+                })
+            };
             if over == 1 {
-                assert!(tasks.read(&mut s).is_ready());
+                assert!(read().is_pending());
+                assert!(tasks.woken().0);
             }
+            assert!(matches!(read(), Poll::Ready(Ok(()))));
+            assert!(!tasks.woken().0);
+            assert_eq!(got, said);
         }
     }
 }

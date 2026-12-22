@@ -76,8 +76,6 @@ pub struct RootCertStore {
     /// Indices into `anchors` by subject `Name` DER, in insertion order.
     by_subject: Arc<BTreeMap<Vec<u8>, Vec<usize>>>,
     distrusted: Arc<Distrust>,
-    /// Whether any anchor may issue certificates.
-    has_issuer: bool,
 }
 
 /// The distrust list of a [`RootCertStore`]: SHA-256 hashes of refused
@@ -163,15 +161,19 @@ impl RootCertStore {
             key_usage,
             policy_limits,
         };
-        self.has_issuer |= anchor.issues();
         Arc::make_mut(&mut self.anchors).push(anchor);
         Ok(())
     }
 
-    /// Whether anybody here may issue certificates. All others are trusted as
-    /// themselves.
+    /// Whether anybody here may issue certificates and is not distrusted. All
+    /// others are trusted as themselves or not at all. It stops at the first one,
+    /// so a bundle of roots costs no more than a small store.
     pub(crate) fn has_issuer(&self) -> bool {
-        self.has_issuer
+        self.anchors.iter().any(|anchor| {
+            anchor.issues()
+                && !self.anchor_cert_distrusted(anchor)
+                && self.check_distrust_spki(&anchor.spki_der).is_ok()
+        })
     }
 
     /// The number of trust anchors held.

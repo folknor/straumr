@@ -82,6 +82,11 @@ pub(super) trait SessionEngine: Send {
     fn request_key_update(&mut self) -> Result<(), Error> {
         Err(Error::InappropriateState)
     }
+    /// Asks for an update whether or not an earlier request was answered.
+    #[cfg(test)]
+    fn insist_on_key_update(&mut self) -> Result<(), Error> {
+        Err(Error::InappropriateState)
+    }
     /// A version selector that has decided hands over the engine it built;
     /// the facade swaps it in, so nothing dispatches twice afterwards.
     /// Asked after every feed, failed ones included: the engine owns the
@@ -229,6 +234,10 @@ impl SessionEngine for ServerConnection<ConfigRng> {
     }
     fn request_key_update(&mut self) -> Result<(), Error> {
         ServerConnection::request_key_update(self)
+    }
+    #[cfg(test)]
+    fn insist_on_key_update(&mut self) -> Result<(), Error> {
+        self.emit_key_update_for_test()
     }
 }
 

@@ -518,6 +518,21 @@ impl ClientConnection {
         Ok(conn)
     }
 
+    fn offered_versions(&self) -> Versions {
+        if self.offer_tls12 {
+            Versions::Both
+        } else {
+            Versions::Tls13
+        }
+    }
+
+    /// The `signature_algorithms` of our hellos, which is what the scheme of a
+    /// server is held against. One list serves every version offered.
+    fn offered_schemes(&self) -> Vec<SignatureScheme> {
+        let policy = &self.config.common.signature_policy;
+        policy.schemes(self.offered_versions(), Use::Handshake)
+    }
+
     /// Builds a ClientHello that offers `groups` and has a `key_share` entry for
     /// each of `share_groups`, which are among them and in the same order.
     /// `extra_extensions` (typically the HRR-supplied `cookie`) are appended
@@ -533,11 +548,6 @@ impl ClientConnection {
         extra_extensions: &[crate::tls::codec::RawExtension],
     ) -> Result<(Vec<u8>, Vec<ExtensionType>), Error> {
         let offer_tls12 = self.offer_tls12;
-        let versions = if offer_tls12 {
-            Versions::Both
-        } else {
-            Versions::Tls13
-        };
         let policy = &self.config.common.signature_policy;
         // The caller prepares key shares before building the hello.
         let mut key_shares = Vec::new();
@@ -552,8 +562,8 @@ impl ClientConnection {
         }
         let mut extensions = alloc::vec![
             ext::supported_groups_list(groups),
-            ext::signature_algorithms_list(&policy.schemes(versions, Use::Handshake)),
-            ext::certificate_schemes(policy, versions),
+            ext::signature_algorithms_list(&self.offered_schemes()),
+            ext::certificate_schemes(policy, self.offered_versions()),
             if offer_tls12 {
                 // Offer both 1.3 and 1.2 so a 1.2-only server can negotiate.
                 ext::client_supported_versions_with_tls12()
@@ -1437,12 +1447,9 @@ impl ClientConnection {
         // RFC 8446 §4.4.3: "The receiver of a CertificateVerify message MUST
         // verify that the signature algorithm was one offered in
         // `signature_algorithms`." A scheme we never advertised is a
-        // protocol violation - reject it before any verification work.
-        let policy = &self.config.common.signature_policy;
-        if !policy
-            .schemes(Versions::Tls13, Use::Handshake)
-            .contains(&scheme)
-        {
+        // protocol violation - reject it before any verification work. One that
+        // was only meant for TLS 1.2 was advertised, and the policy refuses it.
+        if !self.offered_schemes().contains(&scheme) {
             return Err(Error::IllegalParameter);
         }
 

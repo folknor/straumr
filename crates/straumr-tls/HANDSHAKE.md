@@ -153,8 +153,8 @@ They decline renegotiation.
   1,024-event budget covers empty records and selected control traffic
   between nonempty application records. 64 key updates in a row are accepted, not
   counting one that may answer a request of ours. These are local resource limits.
-* What a peer sends obliges this side to at most one key update for each
-  application record it sends itself, so output that the peer does not take
+* What a peer sends obliges this side to at most one key update, and one more for
+  each application record it sends itself, so output that the peer does not take
   stays as it is while input is read.
 
 ## Conformance evidence

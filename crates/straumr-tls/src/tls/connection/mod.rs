@@ -692,6 +692,13 @@ impl Connection {
         self.engine.request_key_update()
     }
 
+    /// Test hook: a TLS 1.3 server that asks again and again, which
+    /// [`request_key_update`](Self::request_key_update) does not.
+    #[cfg(test)]
+    pub(crate) fn insist_on_key_update(&mut self) -> Result<(), Error> {
+        self.engine.insist_on_key_update()
+    }
+
     /// Number of TLS 1.3 `KeyUpdate` messages received from the peer so
     /// far.
     pub fn peer_key_updates(&self) -> u64 {

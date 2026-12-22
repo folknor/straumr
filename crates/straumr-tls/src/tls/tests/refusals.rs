@@ -139,6 +139,25 @@ fn a_signature_outside_the_policy_names_the_algorithm() {
     );
 }
 
+/// One list of schemes serves both versions, so a server of TLS 1.3 can pick one that
+/// was listed for TLS 1.2. It did nothing wrong, and is told what the policy says.
+#[test]
+fn a_scheme_offered_for_the_other_version_is_the_policys_to_refuse() {
+    let ends = Ends::new();
+    let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
+    let policy = SignaturePolicy::empty()
+        .permit(AlgorithmId::EcdsaP384Sha256)
+        .permit(AlgorithmId::EcdsaP384Sha384);
+    let refused = Error::DisallowedSignature {
+        scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
+        algorithm: AlgorithmId::EcdsaP256Sha256,
+    };
+    let roots = roots_of(&ends.server.0);
+    let client = verifying_client(v12, v13, roots).signature_policy(policy);
+    let outcome = connect(client, ends.server(v13));
+    assert_eq!(outcome, (Err(refused), hears(51)));
+}
+
 /// A list of signature schemes cannot be empty (RFC 8446 section 4.2.3). Where the
 /// policy leaves a version none, that version is off for whoever would have to send
 /// the list. A server that asks for no certificate has none to send.

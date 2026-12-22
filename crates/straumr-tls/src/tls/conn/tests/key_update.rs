@@ -359,6 +359,21 @@ fn a_request_waits_for_the_one_before_it() {
     assert_eq!(client.sent_key_updates(), u64::from(rounds));
     assert_eq!(server.sent_key_updates(), 1);
 
+    // That server would have answered once however often it was asked. One that
+    // sends data in between answers every request, and here the client hears of
+    // no answer, so it may not have made a second one.
+    let (mut client, mut server) = connected_pair(b"ku-unheard");
+    for _ in 0..rounds {
+        client.send_application_data(b"tick").unwrap();
+        client.request_key_update().unwrap();
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        server.send_application_data(b"tock").unwrap();
+        server.write_tls();
+    }
+    assert_eq!(client.sent_key_updates(), u64::from(rounds));
+    assert_eq!(server.sent_key_updates(), 1);
+
     // An answer to each.
     let (mut client, mut server) = connected_pair(b"ku-eager");
     for _ in 0..rounds {

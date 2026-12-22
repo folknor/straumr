@@ -764,7 +764,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     }
 
     #[cfg(test)]
-    pub(super) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
+    pub(in crate::tls) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
         self.core.emit_key_update_for_test()
     }
 

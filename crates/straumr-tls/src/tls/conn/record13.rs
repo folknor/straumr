@@ -576,14 +576,19 @@ impl ConnectionCore {
     /// The `KeyUpdate` that must precede the next application record: the
     /// reply owed to the peer's request (it rotates the write key, so the
     /// soft-limit check is moot), or the automatic one once the per-key
-    /// record budget is nearly spent.
+    /// record budget is nearly spent. With no update left, the last key is
+    /// used up to its own limit.
     fn before_application_record(&mut self) -> Result<(), Error> {
-        if self.traffic.as_ref().is_some_and(|t| t.reply_pending) {
+        let Some(traffic) = &self.traffic else {
+            return Ok(());
+        };
+        if traffic.reply_pending {
             return self.reply_to_key_update();
         }
-        if self
-            .write_seq()
-            .is_some_and(|seq| seq >= KEY_UPDATE_SOFT_LIMIT)
+        if traffic.sent < MAX_SENT_KEY_UPDATES
+            && self
+                .write_seq()
+                .is_some_and(|seq| seq >= KEY_UPDATE_SOFT_LIMIT)
         {
             self.emit_key_update(false)?;
         }
@@ -675,9 +680,11 @@ impl ConnectionCore {
     /// a `KeyUpdate` of ours.
     ///
     /// Flood-guarded by `MAX_CONSECUTIVE_KEY_UPDATES`: each inbound
-    /// `KeyUpdate(update_requested)` costs us two HKDF-Expand-Label pairs,
-    /// an AEAD key schedule and an outbound record, and a peer that never
-    /// reads can stream them back to back. A `KeyUpdate` that was the only
+    /// `KeyUpdate` costs us two HKDF-Expand-Label pairs and an AEAD key
+    /// schedule, and a peer that never reads can stream them back to back.
+    /// Requests are not answered one by one, see
+    /// [`discharge_key_update_reply`](Self::discharge_key_update_reply), so they
+    /// cost no more output than the first one. A `KeyUpdate` that was the only
     /// record under the key it retires extends the run; any other traffic
     /// under that key resets it. Past the limit the connection is failed as
     /// `PeerFlood`. One update that may be the answer to a request of ours is
@@ -1585,6 +1592,12 @@ mod tests {
             core.send_application_data(b"x").unwrap();
             assert!(!core.write_tls().is_empty());
         }
+        // The key it is left with has its whole budget, and a write of several
+        // records does not stop within it.
+        core.set_write_seq_for_test(KEY_UPDATE_SOFT_LIMIT);
+        let data = alloc::vec![7; 3 * MAX_PLAINTEXT_FRAGMENT];
+        core.send_application_data(&data).unwrap();
+        assert_eq!(core.write_seq(), Some(KEY_UPDATE_SOFT_LIMIT + 3));
     }
 
     /// RFC 8446 §5.1: a plaintext record longer than 2^14 bytes is a

@@ -5,7 +5,8 @@ use super::options::*;
 use crate::ec::BoxedEcdsaPrivateKey;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
-    CertificatePolicy, Config, ConfigBuilder, Error, ProtocolVersion, RootCertStore, SigningKey,
+    CertificatePolicy, Config, ConfigBuilder, Connection, Error, ProtocolVersion, RootCertStore,
+    SigningKey,
 };
 use crate::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder, Time,
@@ -384,10 +385,17 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     let pins = roots_of(&der);
     let mut both = pins.clone();
     both.add_der(ca.der()).unwrap();
+    // A CA that is distrusted signs nothing that counts.
+    let mut by_cert = both.clone();
+    by_cert.distrust_cert_sha256(crate::hash::sha256(&ca.der()));
+    let mut by_key = both.clone();
+    by_key.distrust_spki_sha256(crate::hash::sha256(ca.cert.spki_der().unwrap()));
     let staple = ca.says(&leaf, Says::Good).unwrap();
     for v in [ProtocolVersion::TLSv1_2, V13] {
         for (name, chain, key, roots, asks) in [
             ("pin", &der, key.clone(), pins.clone(), false),
+            ("no such CA", &der, key.clone(), by_cert.clone(), false),
+            ("no such key", &der, key.clone(), by_key.clone(), false),
             (
                 "self-signed",
                 &own,
@@ -413,11 +421,29 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
         }
     }
     // A server that sends one all the same.
-    let unasked = server(vec![der], &key, vec![Some(staple)]);
+    let unasked = server(vec![der.clone()], &key, vec![Some(staple.clone())]);
     assert_eq!(
         connect(client(&pins), &unasked).0,
         Err(Error::UnsupportedExtension)
     );
+    // The TLS 1.2 one answers the hello of somebody who did ask.
+    let v12 = ProtocolVersion::TLSv1_2;
+    let hello = |roots: &RootCertStore| {
+        let config = verifying_client(v12, v12, roots.clone()).build().unwrap();
+        let mut client = Connection::client(&config).unwrap();
+        let hello = client.pop().unwrap();
+        (client, hello)
+    };
+    let (_, asking) = hello(&both);
+    let (mut quiet, _) = hello(&pins);
+    let config = server_builder(v12, v12, vec![der], key)
+        .stapled_ocsp_response(staple)
+        .build()
+        .unwrap();
+    let mut server = Connection::server(&config).unwrap();
+    server.feed(&asking).unwrap();
+    let answer = quiet.feed(&server.pop().unwrap());
+    assert_eq!(answer, Err(Error::UnsupportedExtension));
 }
 
 /// One that was asked for still has to satisfy (RFC 6066 section 8), so it takes a

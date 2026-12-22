@@ -54,8 +54,8 @@ pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 /// shared by both TLS 1.3 engines.
 ///
 /// Each inbound `KeyUpdate` costs two HKDF-Expand-Label pairs plus an AEAD
-/// key schedule. They cost no output: we answer at most once for each
-/// application record we send.
+/// key schedule. They cost no output worth a limit: we answer at most once,
+/// and once more for each application record we send.
 ///
 /// The rule is a bound on the *run* of back-to-back updates, not a lifetime
 /// count: a `KeyUpdate` that was the only record deprotected under the read
