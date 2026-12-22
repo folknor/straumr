@@ -44,7 +44,7 @@ comes of it. A combination that cannot be used fails there, before there is a pe
 | | Public | Private |
 | --- | --- | --- |
 | Versions | TLS 1.3 and 1.2 | TLS 1.3 |
-| Key exchange | see below | X25519MLKEM768 |
+| Key exchange | see below | X25519MLKEM768 by default, SecP384r1MLKEM1024 by explicit choice |
 | Handshake signatures | RSA from 2048 bits, P-256, P-384 | P-384 with SHA-384 |
 | Certificates | the same, P-521 and RSA PKCS#1 with SHA-512 | P-384 |
 | Verification | can be switched off, in part or in whole | always |
@@ -142,18 +142,32 @@ either case, before the hello or after it.
 | TLS 1.3 | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
 | TLS 1.2 | P-384, X25519, P-256 | P-384, X25519 |
 
-These are the groups of the public profile, best first. The private one has
-X25519MLKEM768 alone. `key_exchange_groups`, `hybrid_only` and `no_256_bit_key_exchange` of a
-policy take some of them away. The order stays.
+These are the groups of the public profile, best first. `ClientPolicy::private()` and
+`ServerPolicy::private()` use X25519MLKEM768 alone. To use SecP384r1MLKEM1024 alone, choose
+`ClientPolicy::private_p384_mlkem1024()` and `ServerPolicy::private_p384_mlkem1024()`.
+The private authentication rules are the same. There is no fallback.
+`key_exchange_groups`, `hybrid_only` and `no_256_bit_key_exchange` can only remove groups
+from the starting choice. The order stays.
+
+[RFC 10024 §§4 and 7.3](https://www.rfc-editor.org/rfc/rfc10024.html#section-4)
+assigns SecP384r1MLKEM1024 code point `0x11ed`. Each share starts with a 97-byte uncompressed
+P-384 point. The client appends a 1568-byte ML-KEM-1024 encapsulation key and the server
+a 1568-byte ciphertext. The 48-byte ECDHE x-coordinate precedes the 32-byte ML-KEM
+secret. X25519MLKEM768 puts ML-KEM first throughout.
+
+Both ends [validate the point](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.8.2).
+The server checks the encapsulation key under FIPS 203 §7.2. A bad point, invalid key or
+wrong length in a well-framed hybrid share is `illegal_parameter`. A ciphertext of the
+right length goes through ML-KEM decapsulation with implicit rejection.
 
 * A server uses its first group that the client supports. In TLS 1.3 it asks for a
   key share if the client sent none for that group, even if it has one for a worse
   group. So a client that supports P-384 and shares only X25519 pays a round trip.
-* A client can only prefer. Its first hello has key shares for X25519MLKEM768 and
+* A public client can only prefer. Its first hello has key shares for X25519MLKEM768 and
   P-384, and none for X25519 and P-256, since a server may take any share it gets. A
   server that wants one of these asks for it and gets it. `ClientPolicy::first_shares`
   leaves out some of what is shared.
-* So the defaults do not rule out a key exchange over a curve of 256 bits alone: a
+* So the public defaults do not rule out a key exchange over a curve of 256 bits alone: a
   server without the hybrid and P-384 gets one. Check the group where that
   matters, or narrow the policy with `no_256_bit_key_exchange`.
 * In TLS 1.2 the client's list limits the curves of certificates as well. That is
@@ -235,6 +249,7 @@ examples and the code responsible for each rule.
 | --- | --- | --- |
 | [TLS 1.3 negotiation](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1), retry, PSK identity order and transcript | `conn/client.rs`, `conn/server.rs`, `codec/extension.rs` | `retry_keeps_unknown_extensions_and_psk_order`, `empty_retry_cookie_is_not_a_valid_change`, `rejects_hrr_nonempty_session_id_echo` |
 | [The group and its key share](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.8): what each role prefers, what a client shares and when a server asks | `groups.rs`, `conn/client.rs`, `conn/server.rs`, `connection/translate.rs` | `default_hellos_have_exactly_these_groups_and_shares`, `the_best_common_group_wins_shared_or_not`, `default_server_refuses_clients_without_a_common_group`, `cookie_only_hrr_keeps_ch1_key_shares`, `a_retry_never_repeats_an_x25519_key`, `rejects_server_hello_key_share_for_a_group_without_a_client_share` |
+| [Hybrid key shares](https://www.rfc-editor.org/rfc/rfc10024.html#section-4), order, validation and retry | `crypto/kex/tls13.rs`, `crypto/kex.rs` | `openssl_secp384r1_mlkem1024`, `openssl_secp384r1_mlkem1024_malformed_shares`, `hybrid_share_lengths_are_illegal_parameters`, `a_retry_never_repeats_a_p384_key` |
 | What a profile forbids is refused as a leaf, an issuer, a responder, a signature and a group, for each role and version, from peers that ignore the offer | `policy.rs`, `conn/peer.rs`, `pki/`, `crypto/sign.rs`, all engines | `a_client_takes_only_the_leaves_of_its_profile`, `a_server_takes_only_the_leaves_of_its_profile`, `the_issuers_of_a_server_have_keys_of_the_profile`, `the_issuers_of_a_client_have_keys_of_the_profile`, `an_ocsp_responder_has_a_key_of_the_profile`, `a_crl_is_signed_with_what_the_policy_permits`, `a_handshake_signature_is_one_that_was_offered`, `a_client_that_has_only_rsa_left_is_as_strict_with_it`, `every_engine_holds_the_signature_to_its_own_policy`, `a_client_that_checks_no_chain_still_checks_the_signature`, `a_key_exchange_has_a_group_of_the_profile`, `a_server_cannot_choose_another_group` |
 | The exact offer of a client and the exact terms of a server, by profile | `policy.rs`, `plan.rs` | `the_exact_offer_of_each_profile`, `the_exact_terms_of_each_server_profile`, `a_profile_takes_more_certificates_than_it_can_name`, `an_impossible_narrowing_builds_nothing` |
 | Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
@@ -257,7 +272,7 @@ examples and the code responsible for each rule.
 | Ed25519 authenticates nobody | `signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |
 
 Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that
-supports X25519MLKEM768, the EMS switch and `s_server -status_all` (3.6). The local peers exchange data
+supports X25519MLKEM768, SecP384r1MLKEM1024, the EMS switch and `s_server -status_all` (3.6). The local peers exchange data
 in both directions. The suite tests cross compatible group and signing
 choices, check client certificates per suite, and force a retry on each
 TLS 1.3 suite. A peer that wants PKCS#1 with SHA-512 is refused in either role. An OpenSSL

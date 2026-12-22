@@ -10,13 +10,11 @@
 use super::common::{CloseReason, Closed};
 use super::common::{Engine13, drive13};
 use super::record13::{ConnectionCore, TrafficSecrets};
-use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
-use crate::ec::{BoxedEcdhPrivateKey, CurveId};
-use crate::tls::SupportedCipherSuite;
-
-use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey};
+#[cfg(test)]
+use crate::ec::CurveId;
 use crate::rng::RngCore;
 use crate::tls::ReferenceName;
+use crate::tls::SupportedCipherSuite;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
@@ -24,7 +22,7 @@ use crate::tls::codec::{
     validate_new_session_ticket, with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::{
-    KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data, kex,
+    KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data,
     lookup_suite, tls_exporter, verify_signature,
 };
 use crate::tls::plan::ClientPlan;
@@ -37,7 +35,7 @@ use crate::tls::{
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::zeroize::Zeroizing;
+use crate::tls::crypto::kex::tls13::ClientExchange;
 
 use crate::tls::limits::MAX_HRR_COOKIE_LEN;
 
@@ -92,9 +90,9 @@ struct HrrSelection {
 }
 
 /// The client handshake progress.
-#[derive(PartialEq, Eq)]
 enum State {
-    WaitServerHello,
+    // Advancing or closing drops every ephemeral key, including unused reservations.
+    WaitServerHello(ClientExchange),
     WaitEncryptedExtensions,
     WaitCertificate,
     WaitCertificateVerify,
@@ -124,18 +122,6 @@ struct PendingClientFlight {
     sats: Secret,
 }
 
-/// The client's ephemeral (EC)DHE private keys, one per group, drawn up
-/// front so a HelloRetryRequest needs no RNG. The hybrid has an X25519 key of its
-/// own: RFC 9954 section 3.2 lets a key appear under several groups of one
-/// ClientHello, but says nothing of a second one, which a retry for X25519 would
-/// make of it.
-struct EcEphemerals {
-    x25519: X25519PrivateKey,
-    p256: BoxedEcdhPrivateKey,
-    p384: BoxedEcdhPrivateKey,
-    hybrid_x25519: X25519PrivateKey,
-}
-
 /// A TLS 1.3 client connection.
 pub struct ClientConnection {
     pub(crate) signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
@@ -147,34 +133,12 @@ pub struct ClientConnection {
     /// client `CertificateVerify` signature.
     pending_flight: Option<PendingClientFlight>,
 
-    /// Ephemeral (EC)DHE private keys for the hello's key shares. Dropped
-    /// (and zeroized) once the ServerHello's key agreement is done; `None`
-    /// from then on.
-    ec_eph: Option<EcEphemerals>,
-    /// Ephemeral ML-KEM-768 key. Derived from `mlkem_seeds` by
-    /// [`Self::mlkem768`] when a share first needs it (`None` until then):
-    /// a client that neither shares the hybrid nor is asked for it does not pay
-    /// the key generation.
-    mlkem: Option<MlKem768DecapsKey>,
-    mlkem_seeds: Zeroizing<[u8; 64]>,
-    /// The `key_exchange` value of every group a hello has carried a share
-    /// for, computed once by [`Self::prepare_key_shares`] and reused by
-    /// every build of the hello: after a HelloRetryRequest with only a cookie,
-    /// CH2 repeats CH1's shares (RFC 8446 §4.1.2). That a group is in here does
-    /// not say which hello shared it, see `ch1_share_groups`.
-    key_shares: Vec<(NamedGroup, Vec<u8>)>,
-
     /// CH1 state retained for HelloRetryRequest replay (RFC 8446 §4.1.2):
     /// CH2 has the same client_random, suites and groups. Only its key shares
     /// are narrowed to the HRR-selected group.
     client_random: Random,
     offered_suites: Vec<CipherSuite>,
     offered_groups: Vec<NamedGroup>,
-    /// The groups CH1 actually carried a `key_share` for (a subset of
-    /// `offered_groups`). RFC 8446 §4.1.4: a HelloRetryRequest that selects
-    /// one of these is a protocol violation - the server already had a
-    /// usable share - and the client MUST abort with `illegal_parameter`.
-    ch1_share_groups: Vec<NamedGroup>,
     /// The extensions of the last ClientHello sent, which are the ones the
     /// server may answer (RFC 8446 §4.2).
     offered_extensions: Vec<ExtensionType>,
@@ -398,13 +362,7 @@ impl ClientConnection {
 
 impl ClientConnection {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
-    /// `rng` supplies the ephemeral key shares and the client random. Offers all
-    /// supported cipher suites and both key-exchange groups.
-    ///
-    /// Errors with [`ConfigError::NoUsableCipherSuites`](crate::tls::ConfigError::NoUsableCipherSuites) when a non-empty
-    /// [`ClientConfig::cipher_suites`] restriction excludes every TLS 1.3
-    /// suite - failing closed at construction instead of silently widening
-    /// the offer back to the defaults.
+    /// Reserve entropy for every group in the offer, including possible retries.
     pub fn new<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
@@ -455,13 +413,7 @@ impl ClientConnection {
         groups: &[NamedGroup],
         share_groups: &[NamedGroup],
     ) -> Result<Self, Error> {
-        let x25519 = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
-        let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
-        let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
-        let hybrid_x25519 = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
-        let mut mlkem_seeds = Zeroizing::new([0u8; 64]);
-        rng.try_fill_bytes(&mut mlkem_seeds[..])
-            .map_err(Error::Entropy)?;
+        let exchange = ClientExchange::new(groups, share_groups, rng)?;
         // Whether this ClientHello also offers TLS 1.2 (set by the
         // version-spanning client front-end via `ClientConfig::offer_tls12`).
         // Captured before `config` is moved into the struct below.
@@ -476,21 +428,11 @@ impl ClientConnection {
             )?,
             config,
             server_name,
-            state: State::WaitServerHello,
+            state: State::WaitServerHello(exchange),
             pending_flight: None,
-            ec_eph: Some(EcEphemerals {
-                x25519,
-                p256,
-                p384,
-                hybrid_x25519,
-            }),
-            mlkem: None,
-            mlkem_seeds,
-            key_shares: Vec::new(),
             client_random: random,
             offered_suites: suites.to_vec(),
             offered_groups: groups.to_vec(),
-            ch1_share_groups: share_groups.to_vec(),
             offered_extensions: Vec::new(),
             hrr: None,
             negotiated_group: None,
@@ -510,9 +452,7 @@ impl ClientConnection {
             downgrade_to_tls12: false,
             sent_client_hello: Vec::new(),
         };
-        conn.prepare_key_shares(share_groups);
-        let (hello, offered) =
-            conn.build_client_hello(random, suites, groups, share_groups, &[])?;
+        let (hello, offered) = conn.build_client_hello(&[])?;
         conn.offered_extensions = offered;
         // Retain the exact emitted ClientHello bytes so a TLS 1.2 downgrade can
         // seed the 1.2 engine's transcript with them (the 1.2 server hashed
@@ -522,34 +462,17 @@ impl ClientConnection {
         Ok(conn)
     }
 
-    /// Builds a ClientHello that offers `groups` and has a `key_share` entry for
-    /// each of `share_groups`, which are among them and in the same order.
-    /// `extra_extensions` (typically the HRR-supplied `cookie`) are appended
-    /// verbatim.
-    ///
-    /// With the bytes come the types of the extensions they carry.
+    /// Rebuild the same offer on retry with the current shares and any cookie.
     fn build_client_hello(
         &self,
-        random: Random,
-        suites: &[CipherSuite],
-        groups: &[NamedGroup],
-        share_groups: &[NamedGroup],
         extra_extensions: &[crate::tls::codec::RawExtension],
     ) -> Result<(Vec<u8>, Vec<ExtensionType>), Error> {
+        let State::WaitServerHello(exchange) = &self.state else {
+            return Err(Error::InappropriateState);
+        };
         let offer_tls12 = self.offer_tls12;
-        // The caller prepares key shares before building the hello.
-        let mut key_shares = Vec::new();
-        for &g in share_groups {
-            match self.key_shares.iter().find(|(k, _)| *k == g) {
-                Some((_, share)) => key_shares.push((g, share.clone())),
-                None => {
-                    debug_assert!(false, "key share for {g:?} not prepared");
-                    return Err(Error::InappropriateState);
-                }
-            }
-        }
         let mut extensions = alloc::vec![
-            ext::supported_groups_list(groups),
+            ext::supported_groups_list(&self.offered_groups),
             ext::signature_algorithms_list(&self.config.plan.schemes),
             if offer_tls12 {
                 // Offer both 1.3 and 1.2 so a 1.2-only server can negotiate.
@@ -557,7 +480,7 @@ impl ClientConnection {
             } else {
                 ext::client_supported_versions()
             },
-            ext::client_key_shares(&key_shares),
+            exchange.extension(),
         ];
         let chain = ext::certificate_schemes(&self.config.plan.certificate_schemes);
         extensions.extend(chain);
@@ -615,11 +538,11 @@ impl ClientConnection {
             // RFC 8446 §4.1.2: TLS 1.3 keeps `legacy_version = 0x0303` and
             // signals the real version via `supported_versions`.
             legacy_version: 0x0303,
-            random,
+            random: self.client_random,
             // Empty: nothing resumes, and the rest of the middlebox
             // compatibility mode (RFC 8446 §D.4) is not offered.
             session_id: Vec::new(),
-            cipher_suites: suites.to_vec(),
+            cipher_suites: self.offered_suites.clone(),
             extensions,
         }
         .try_encode()?;
@@ -706,7 +629,7 @@ impl ClientConnection {
     /// were NOT transmitted. The automatic `KeyUpdate` normally rekeys long
     /// before that point (see `ConnectionCore::send_application_data`).
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.state != State::Connected {
+        if !matches!(self.state, State::Connected) {
             return Err(Error::InappropriateState);
         }
         self.core.send_application_data(data)
@@ -793,7 +716,7 @@ impl ClientConnection {
         let (msg_type, body) = read_handshake(&mut c)?;
 
         match self.state {
-            State::WaitServerHello => self.on_server_hello(msg_type, body, msg),
+            State::WaitServerHello(_) => self.on_server_hello(msg_type, body, msg),
             State::WaitEncryptedExtensions => self.on_encrypted_extensions(msg_type, msg),
             State::WaitCertificate => self.on_certificate(msg_type, body, msg),
             State::WaitCertificateVerify => self.on_certificate_verify(msg_type, body, msg),
@@ -831,7 +754,7 @@ impl ClientConnection {
     /// Returns `Err(InappropriateState)` if called before the handshake
     /// completes.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
-        if self.state != State::Connected {
+        if !matches!(self.state, State::Connected) {
             return Err(Error::InappropriateState);
         }
         self.core.request_key_update()
@@ -951,46 +874,16 @@ impl ClientConnection {
 
         // The server's key share is the only key exchange there is: without
         // one, RFC 8446 §9.2 calls for `missing_extension`.
-        let retry_group = self.hrr.and_then(|h| h.group);
         let ks_ext =
             ext::find(&sh.extensions, ExtensionType::KEY_SHARE).ok_or(Error::MissingExtension)?;
         let (group, server_pub) = ext::parse_server_key_share(ks_ext)?;
-        // RFC 8446 §4.1.3: the server's key_share group MUST be one the client
-        // offered (and for which we therefore hold a private key). Reject any
-        // other group with illegal_parameter (mirrors the HRR path's check).
-        if !self.offered_groups.contains(&group) {
-            return Err(Error::IllegalParameter);
-        }
-        match retry_group {
-            Some(hrr_group) => {
-                if group != hrr_group {
-                    return Err(Error::IllegalParameter);
-                }
-            }
-            // RFC 8446 §4.2.8: without a HelloRetryRequest "the server selects
-            // one of the KeyShareEntry values the client offered" - a group
-            // merely listed in `supported_groups` without a share is not one
-            // of them. A server wanting such a group must ask for it through
-            // an HRR; answering with it directly is `illegal_parameter`. The
-            // same holds after a cookie-only HRR, since CH2 repeats CH1's
-            // shares unchanged (§4.1.2).
-            None => {
-                if !self.ch1_share_groups.contains(&group) {
-                    return Err(Error::IllegalParameter);
-                }
-            }
-        }
-        let shared = self.key_agreement(group, &server_pub)?;
+        // Only keys in the last ClientHello can complete the exchange.
+        let State::WaitServerHello(exchange) = &self.state else {
+            return Err(Error::InappropriateState);
+        };
+        let shared = exchange.agree(group, &server_pub)?;
         self.negotiated_group = Some(group);
-        // The key exchange is complete: drop
-        // every ephemeral key-exchange secret - the (EC)DHE and ML-KEM
-        // private keys (zeroized on drop) and the seeds
-        // they were derived from. No later message needs them, and keeping
-        // them for the connection's lifetime only widens the window in
-        // which a memory disclosure could recover the handshake secret.
-        self.ec_eph = None;
-        self.mlkem = None;
-        crate::Zeroize::zeroize(&mut self.mlkem_seeds[..]);
+        self.state = State::WaitEncryptedExtensions;
 
         let mut ks = KeySchedule::new(suite.hash);
         ks.enter_handshake(shared.as_slice());
@@ -1024,7 +917,6 @@ impl ClientConnection {
             client_secret: chts,
             server_secret: shts,
         });
-        self.state = State::WaitEncryptedExtensions;
         Ok(())
     }
 
@@ -1080,22 +972,9 @@ impl ClientConnection {
 
         // The HRR carries either a `key_share(selected_group)` or a `cookie`
         // (or both). The selected group, if present, must be in our offer.
-        let selected_group =
-            match ext::find(&hrr.extensions, crate::tls::codec::ExtensionType::KEY_SHARE) {
-                Some(body) => {
-                    let g = ext::parse_hrr_key_share(body)?;
-                    if !self.offered_groups.contains(&g) {
-                        return Err(Error::IllegalParameter);
-                    }
-                    // RFC 8446 §4.1.4: the selected group MUST NOT be one
-                    // CH1 already supplied a key_share for.
-                    if self.ch1_share_groups.contains(&g) {
-                        return Err(Error::IllegalParameter);
-                    }
-                    Some(g)
-                }
-                None => None,
-            };
+        let selected_group = ext::find(&hrr.extensions, ExtensionType::KEY_SHARE)
+            .map(ext::parse_hrr_key_share)
+            .transpose()?;
         // If neither a new group nor a cookie is present, the HRR makes no
         // change and per RFC §4.1.4 the client MUST abort with
         // illegal_parameter (otherwise we'd loop).
@@ -1121,6 +1000,11 @@ impl ClientConnection {
             return Err(Error::IllegalParameter);
         }
 
+        let State::WaitServerHello(exchange) = &mut self.state else {
+            return Err(Error::InappropriateState);
+        };
+        exchange.retry(selected_group)?;
+
         // Pin the negotiated hash so the transcript helpers below can
         // run (HRR is the first message after CH1 where we know it).
         self.core.transcript.set_alg(suite.hash);
@@ -1128,29 +1012,10 @@ impl ClientConnection {
         self.core.transcript.replace_with_message_hash();
         self.core.transcript.update(raw);
 
-        // Build CH2: same client_random, same offered_suites/groups, narrow
-        // the key_share list to the selected group, echo the cookie verbatim.
-        // RFC 8446 §4.1.2: the only `key_share` change CH2 may make is
-        // replacing the list with a single share for the HRR-selected group.
-        // A cookie-only HRR (no `key_share`) therefore repeats CH1's shares
-        // exactly, also where there were none.
-        let share_groups: alloc::vec::Vec<NamedGroup> = match selected_group {
-            Some(g) => alloc::vec![g],
-            None => self.ch1_share_groups.clone(),
-        };
-        // A share for the HRR-selected group, when CH1 carried none (the
-        // key material was drawn at construction, so no RNG is needed).
-        self.prepare_key_shares(&share_groups);
         let extras: alloc::vec::Vec<crate::tls::codec::RawExtension> =
             cookie_ext.into_iter().collect();
 
-        let (ch2_wire, offered) = self.build_client_hello(
-            self.client_random,
-            &self.offered_suites.clone(),
-            &self.offered_groups.clone(),
-            &share_groups,
-            &extras,
-        )?;
+        let (ch2_wire, offered) = self.build_client_hello(&extras)?;
         self.core.emit_handshake(&ch2_wire);
         self.offered_extensions = offered;
         self.hrr = Some(HrrSelection {
@@ -1161,128 +1026,9 @@ impl ClientConnection {
         Ok(())
     }
 
-    fn key_agreement(&self, group: NamedGroup, server_pub: &[u8]) -> Result<Secret, Error> {
-        let eph = self.ec_eph.as_ref().ok_or(Error::InappropriateState)?;
-        match group {
-            NamedGroup::X25519 => {
-                let peer: [u8; 32] = server_pub.try_into().map_err(|_| Error::Decode)?;
-                let peer = X25519PublicKey::from_bytes(peer);
-                // RFC 8446 §7.4.2: reject the all-zero (small-order) DH output.
-                let shared = eph
-                    .x25519
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::IllegalParameter)?;
-                let secret = Secret::new(&shared);
-                Ok(secret)
-            }
-            NamedGroup::SECP256R1 => {
-                // Uncompressed form only (RFC 8446 §4.2.8.2).
-                let peer = kex::peer_point(CurveId::P256, server_pub)?;
-                let shared = eph
-                    .p256
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::PeerMisbehaved)?;
-                let secret = Secret::new(&shared);
-                Ok(secret)
-            }
-            NamedGroup::SECP384R1 => {
-                // Uncompressed form only (RFC 8446 §4.2.8.2).
-                let peer = kex::peer_point(CurveId::P384, server_pub)?;
-                let shared = eph
-                    .p384
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::PeerMisbehaved)?;
-                let secret = Secret::new(&shared);
-                Ok(secret)
-            }
-            NamedGroup::X25519MLKEM768 => {
-                // Server share: ML-KEM ciphertext (1088) ‖ X25519 key (32).
-                if server_pub.len() != CIPHERTEXT_BYTES + 32 {
-                    return Err(Error::Decode);
-                }
-                let mut ct = [0u8; CIPHERTEXT_BYTES];
-                ct.copy_from_slice(&server_pub[..CIPHERTEXT_BYTES]);
-                let peer: [u8; 32] = server_pub[CIPHERTEXT_BYTES..]
-                    .try_into()
-                    .map_err(|_| Error::Decode)?;
-                let peer = X25519PublicKey::from_bytes(peer);
-                let dk = self.mlkem.as_ref().ok_or(Error::IllegalParameter)?;
-                let ml_ss = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
-                // RFC 8446 §7.4.2: reject the all-zero X25519 contribution.
-                // The ML-KEM contribution remains pristine even if X25519 is
-                // small-order, but TLS 1.3 mandates aborting either way.
-                let x_ss = eph
-                    .hybrid_x25519
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::IllegalParameter)?;
-                // Combined secret: ML-KEM shared secret first, then X25519.
-                let mut combined = crate::Zeroizing::new([0u8; 64]);
-                combined[..32].copy_from_slice(&ml_ss);
-                combined[32..].copy_from_slice(&x_ss);
-                let secret = Secret::new(&combined[..]);
-                Ok(secret)
-            }
-            _ => Err(Error::HandshakeFailure),
-        }
-    }
-
-    /// Whether any ephemeral key-exchange secret is still held (tests).
     #[cfg(test)]
     pub(crate) fn holds_ephemeral_keys(&self) -> bool {
-        self.ec_eph.is_some() || self.mlkem.is_some() || self.mlkem_seeds.iter().any(|&b| b != 0)
-    }
-
-    /// The ephemeral (EC)DHE keys; only called while building a hello,
-    /// before the ServerHello drops them (checked by the caller).
-    fn eph(&self) -> &EcEphemerals {
-        self.ec_eph
-            .as_ref()
-            .expect("ephemeral keys live until the ServerHello")
-    }
-
-    /// The ML-KEM-768 key, derived from its seeds on first use (and the
-    /// seeds wiped: the key keeps its own zeroizing copy).
-    fn mlkem768(&mut self) -> &MlKem768DecapsKey {
-        let seeds = &mut self.mlkem_seeds;
-        self.mlkem.get_or_insert_with(|| {
-            let (d, z) = seeds[..64].split_at(32);
-            let (dk, _) = MlKem768DecapsKey::from_seeds(
-                d.try_into().expect("32-byte seed"),
-                z.try_into().expect("32-byte seed"),
-            );
-            crate::Zeroize::zeroize(&mut seeds[..64]);
-            dk
-        })
-    }
-
-    /// Computes the `key_exchange` value of every one of `share_groups` that no
-    /// earlier hello carried, into `key_shares`; the ML-KEM key is derived here.
-    fn prepare_key_shares(&mut self, share_groups: &[NamedGroup]) {
-        // Hellos are only built before the ServerHello, while the keys
-        // still exist.
-        if self.ec_eph.is_none() {
-            return;
-        }
-        for &g in share_groups {
-            if self.key_shares.iter().any(|(k, _)| *k == g) {
-                continue;
-            }
-            let share = match g {
-                NamedGroup::X25519 => self.eph().x25519.public_key().as_bytes().to_vec(),
-                NamedGroup::SECP256R1 => self.eph().p256.public_key().to_sec1(),
-                NamedGroup::SECP384R1 => self.eph().p384.public_key().to_sec1(),
-                NamedGroup::X25519MLKEM768 => {
-                    // RFC 9954 §3.1: ML-KEM-768 encapsulation key ‖ X25519
-                    // key.
-                    let x = self.eph().hybrid_x25519.public_key();
-                    let mut share = self.mlkem768().encapsulation_key().to_bytes().to_vec();
-                    share.extend_from_slice(x.as_bytes());
-                    share
-                }
-                _ => continue,
-            };
-            self.key_shares.push((g, share));
-        }
+        matches!(self.state, State::WaitServerHello(_))
     }
 
     pub(crate) fn on_encrypted_extensions(
@@ -1609,7 +1355,9 @@ impl ClientConnection {
     pub(crate) fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
         // Nothing follows our own close_notify, the rest of a flight
         // included.
-        if self.state != State::AwaitingCertVerifySignature || self.core.sent_close_notify() {
+        if !matches!(self.state, State::AwaitingCertVerifySignature)
+            || self.core.sent_close_notify()
+        {
             return Err(Error::InappropriateState);
         }
         let pf = self

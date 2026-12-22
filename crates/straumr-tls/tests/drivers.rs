@@ -553,7 +553,12 @@ mod http {
 #[test]
 fn drivers_excluded_configuration() {
     use straumr_tls::tls::NamedGroup;
-    for code in [0x19, 0x11eb, 0x11ed, 0x100, 0x101, 0x102, 0x103, 0x104] {
+    let hybrid = NamedGroup::Secp384r1MlKem1024;
+    assert_eq!(NamedGroup::from_codepoint(0x11ed), Some(hybrid));
+    assert_eq!(NamedGroup::from_name("SecP384r1MLKEM1024"), Some(hybrid));
+    assert_eq!(hybrid.name(), "SecP384r1MLKEM1024");
+    assert_eq!(hybrid.codepoint(), 0x11ed);
+    for code in [0x19, 0x11eb, 0x100, 0x101, 0x102, 0x103, 0x104] {
         assert_eq!(NamedGroup::from_codepoint(code), None);
     }
     for code in [0x002f, 0x009c] {

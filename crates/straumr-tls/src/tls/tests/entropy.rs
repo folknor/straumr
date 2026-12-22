@@ -15,7 +15,11 @@ fn client_reports_entropy_failure_during_key_generation() {
         }
     }
 
-    for config in [tls13_client_cfg(), tls12_client_cfg()] {
+    let retry = ClientConfig::builder(ClientPolicy::private_p384_mlkem1024().first_shares(&[]))
+        .server_name(super::options::HOST)
+        .build()
+        .unwrap();
+    for config in [tls13_client_cfg(), tls12_client_cfg(), retry] {
         let config = config.to_builder().rng(Arc::new(Unavailable));
         let config = config.build().unwrap();
         assert!(matches!(
@@ -23,6 +27,80 @@ fn client_reports_entropy_failure_during_key_generation() {
             Err(Error::Entropy(RngError::Unavailable))
         ));
     }
+}
+
+/// The hybrid scalar and both ML-KEM seeds have to be reserved even if
+/// the client will first send an empty key_share.
+#[test]
+fn a_p384_hybrid_retry_needs_no_more_entropy() {
+    use super::options::{HOST, now, roots_of, self_signed, validity};
+    use crate::rng::RngError;
+    use crate::tls::pair::run;
+    use alloc::vec;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Script {
+        draws: AtomicUsize,
+        fail_at_seeds: bool,
+    }
+    impl EntropySource for Script {
+        fn fill(&self, _: &mut [u8]) {
+            panic!("expected fallible entropy");
+        }
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+            match self.draws.fetch_add(1, Ordering::Relaxed) {
+                0 => assert_eq!(dest.len(), 48), // P-384 scalar
+                1 => {
+                    assert_eq!(dest.len(), 64); // ML-KEM seeds
+                    if self.fail_at_seeds {
+                        return Err(RngError::Unavailable);
+                    }
+                }
+                2 => assert_eq!(dest.len(), 32), // client random
+                _ => panic!("no entropy after CH1"),
+            }
+            dest.fill(1);
+            Ok(())
+        }
+    }
+    let key = crate::test_util::p384_key(b"retry");
+    let leaf = self_signed(&CertSigner::Ecdsa(&key), &validity());
+    let config = ClientConfig::builder(ClientPolicy::private_p384_mlkem1024().first_shares(&[]))
+        .roots(roots_of(&leaf))
+        .verification_time(now())
+        .server_name(HOST)
+        .build()
+        .unwrap();
+    let start = |fail_at_seeds| {
+        let source = Arc::new(Script {
+            draws: AtomicUsize::new(0),
+            fail_at_seeds,
+        });
+        let config = config
+            .to_builder()
+            .rng(Arc::clone(&source) as Arc<dyn EntropySource>)
+            .build()
+            .unwrap();
+        let client = Connection::client(&config);
+        assert_eq!(
+            source.draws.load(Ordering::Relaxed),
+            if fail_at_seeds { 2 } else { 3 }
+        );
+        client
+    };
+    assert!(matches!(
+        start(true),
+        Err(Error::Entropy(RngError::Unavailable))
+    ));
+    let mut client = start(false).unwrap();
+    let own = Identity::new(vec![leaf], crate::tls::SigningKey::Ecdsa(key)).unwrap();
+    let server = ServerConfig::builder(ServerPolicy::private_p384_mlkem1024(), own)
+        .verification_time(now())
+        .build()
+        .unwrap();
+    let out = run(&mut client, &mut Connection::server(&server));
+    assert_eq!((out.client, out.server), (Ok(()), Ok(())));
+    assert!(client.handshake_info().unwrap().retried);
 }
 
 /// A caller-supplied [`EntropySource`] (here an HMAC-DRBG behind a mutex)

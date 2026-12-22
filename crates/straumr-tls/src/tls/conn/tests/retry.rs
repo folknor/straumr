@@ -235,12 +235,16 @@ fn empty_retry_cookie_is_not_a_valid_change() {
 fn cookie_only_hrr_keeps_ch1_key_shares() {
     for shares in [
         &[NamedGroup::X25519MLKEM768, NamedGroup::SECP384R1][..],
+        &[NamedGroup::SECP384R1MLKEM1024],
         &[NamedGroup::X25519],
         &[],
     ] {
         let mut crng = HmacDrbg::<Sha256>::new(b"cookie-hrr-client", b"nonce", &[]);
         let mut config = client_config(RootCertStore::new());
         let known = |g: &NamedGroup| crate::tls::NamedGroup::from_wire(*g).unwrap();
+        if shares.contains(&NamedGroup::SECP384R1MLKEM1024) {
+            config.plan.groups = alloc::vec![crate::tls::NamedGroup::Secp384r1MlKem1024];
+        }
         config.plan.shares = shares.iter().map(known).collect();
         let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
         let first = client.write_tls();
@@ -263,18 +267,27 @@ fn cookie_only_hrr_keeps_ch1_key_shares() {
 /// other never sends the same public key again.
 #[test]
 fn a_retry_never_repeats_an_x25519_key() {
+    independent_keys([NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
+}
+
+#[test]
+fn a_retry_never_repeats_a_p384_key() {
+    independent_keys([NamedGroup::SECP384R1MLKEM1024, NamedGroup::SECP384R1]);
+}
+
+fn independent_keys(both: [NamedGroup; 2]) {
     use crate::mlkem::ENCAPS_KEY_BYTES;
-    const BOTH: [NamedGroup; 2] = [NamedGroup::X25519MLKEM768, NamedGroup::X25519];
     let keys = |shares: &[(NamedGroup, Vec<u8>)]| {
         shares
             .iter()
             .map(|(g, share)| match *g {
                 NamedGroup::X25519MLKEM768 => share[ENCAPS_KEY_BYTES..].to_vec(),
+                NamedGroup::SECP384R1MLKEM1024 => share[..97].to_vec(),
                 _ => share.clone(),
             })
             .collect::<Vec<_>>()
     };
-    for (first, second) in [(BOTH[0], BOTH[1]), (BOTH[1], BOTH[0])] {
+    for (first, second) in [(both[0], both[1]), (both[1], both[0])] {
         let (server_config, cert_der) = rsa_server();
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
@@ -285,7 +298,7 @@ fn a_retry_never_repeats_an_x25519_key() {
             loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
-            &BOTH,
+            &both,
             &[first],
         );
         let mut server =
@@ -305,6 +318,7 @@ fn a_retry_never_repeats_an_x25519_key() {
         drive_pair(&mut client, &mut server);
         assert!(client.is_handshake_complete() && server.is_handshake_complete());
         assert_eq!(client.negotiated_group(), Some(second));
+        assert!(!client.holds_ephemeral_keys());
     }
     // Nor are they the same within one hello.
     let mut crng = HmacDrbg::<Sha256>::new(b"x25519-both", b"nonce", &[]);
@@ -313,7 +327,7 @@ fn a_retry_never_repeats_an_x25519_key() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &BOTH,
+        &both,
     );
     let keys = keys(&client_hello_shares(&client.write_tls()));
     assert_ne!(keys[0], keys[1]);
@@ -502,7 +516,7 @@ fn client_rejects_hrr_selecting_an_already_shared_group() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(b"hrr-shared-c", b"nonce", &[]);
-    // Shares for BOTH offered groups.
+    // Shares for both offered groups.
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),

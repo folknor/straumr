@@ -87,9 +87,10 @@ u16_id!(
         SECP521R1 = 0x0019,
         /// x25519.
         X25519 = 0x001d,
-        /// X25519MLKEM768 hybrid (draft-ietf-tls-ecdhe-mlkem): ML-KEM-768
-        /// combined with X25519.
+        /// X25519MLKEM768 (RFC 10024 §7.1).
         X25519MLKEM768 = 0x11ec,
+        /// SecP384r1MLKEM1024 (RFC 10024 §7.3).
+        SECP384R1MLKEM1024 = 0x11ed,
     }
 );
 

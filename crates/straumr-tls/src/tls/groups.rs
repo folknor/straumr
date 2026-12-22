@@ -6,7 +6,7 @@
 use super::codec::NamedGroup as Wire;
 use alloc::vec::Vec;
 
-/// A key-exchange group of TLS 1.3 or, but for the hybrid, of TLS 1.2.
+/// A key-exchange group of TLS 1.3 or, but for the hybrids, of TLS 1.2.
 ///
 /// `#[non_exhaustive]`: new groups (further PQ hybrids above all) keep
 /// arriving, and each one would otherwise break every downstream exhaustive
@@ -23,6 +23,25 @@ pub enum NamedGroup {
     X25519,
     /// X25519MLKEM768 PQ-hybrid (RFC 10024).
     X25519MlKem768,
+    /// SecP384r1MLKEM1024 (RFC 10024), by explicit private policy only.
+    Secp384r1MlKem1024,
+}
+
+/// Each private policy starts with exactly one hybrid. Narrowing a policy
+/// cannot switch to the other one or permit a fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrivateExchange {
+    X25519MlKem768,
+    Secp384r1MlKem1024,
+}
+
+impl PrivateExchange {
+    pub(super) const fn groups(self) -> &'static [NamedGroup] {
+        match self {
+            Self::X25519MlKem768 => &[NamedGroup::X25519MlKem768],
+            Self::Secp384r1MlKem1024 => &[NamedGroup::Secp384r1MlKem1024],
+        }
+    }
 }
 
 impl NamedGroup {
@@ -30,8 +49,9 @@ impl NamedGroup {
     /// Neither role uses all of them because they are listed here: the profiles of
     /// [`ClientPolicy`](super::ClientPolicy) and [`ServerPolicy`](super::ServerPolicy) say
     /// which they have.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::X25519MlKem768,
+        Self::Secp384r1MlKem1024,
         Self::Secp384r1,
         Self::X25519,
         Self::Secp256r1,
@@ -54,13 +74,10 @@ impl NamedGroup {
     /// to the list of the client.
     pub(crate) const SERVER: [Self; 3] = [Self::X25519MlKem768, Self::Secp384r1, Self::X25519];
 
-    /// What both ends use where both are ours.
-    pub(crate) const PRIVATE: [Self; 1] = [Self::X25519MlKem768];
-
     /// Whether the secret rests on ML-KEM as well as on a curve.
     pub(crate) const fn is_hybrid(self) -> bool {
         match self {
-            Self::X25519MlKem768 => true,
+            Self::X25519MlKem768 | Self::Secp384r1MlKem1024 => true,
             Self::Secp384r1 | Self::X25519 | Self::Secp256r1 => false,
         }
     }
@@ -69,7 +86,7 @@ impl NamedGroup {
     pub(crate) const fn is_256_bit_curve(self) -> bool {
         match self {
             Self::X25519 | Self::Secp256r1 => true,
-            Self::X25519MlKem768 | Self::Secp384r1 => false,
+            Self::X25519MlKem768 | Self::Secp384r1MlKem1024 | Self::Secp384r1 => false,
         }
     }
 
@@ -77,7 +94,7 @@ impl NamedGroup {
     /// being told to, if it offers it at all.
     const fn shared_by_default(self) -> bool {
         match self {
-            Self::X25519MlKem768 | Self::Secp384r1 => true,
+            Self::X25519MlKem768 | Self::Secp384r1MlKem1024 | Self::Secp384r1 => true,
             Self::X25519 | Self::Secp256r1 => false,
         }
     }
@@ -85,7 +102,7 @@ impl NamedGroup {
     /// Whether TLS 1.2 has the group.
     pub(crate) const fn in_tls12(self) -> bool {
         match self {
-            Self::X25519MlKem768 => false,
+            Self::X25519MlKem768 | Self::Secp384r1MlKem1024 => false,
             Self::Secp384r1 | Self::X25519 | Self::Secp256r1 => true,
         }
     }
@@ -96,7 +113,7 @@ impl NamedGroup {
         match self {
             Self::Secp256r1 => Some(crate::ec::CurveId::P256),
             Self::Secp384r1 => Some(crate::ec::CurveId::P384),
-            Self::X25519 | Self::X25519MlKem768 => None,
+            Self::X25519 | Self::X25519MlKem768 | Self::Secp384r1MlKem1024 => None,
         }
     }
 
@@ -107,6 +124,7 @@ impl NamedGroup {
             NamedGroup::Secp384r1 => "secp384r1",
             NamedGroup::X25519 => "x25519",
             NamedGroup::X25519MlKem768 => "X25519MLKEM768",
+            NamedGroup::Secp384r1MlKem1024 => "SecP384r1MLKEM1024",
         }
     }
 
@@ -139,6 +157,7 @@ impl NamedGroup {
             Wire::SECP384R1 => Some(NamedGroup::Secp384r1),
             Wire::X25519 => Some(NamedGroup::X25519),
             Wire::X25519MLKEM768 => Some(NamedGroup::X25519MlKem768),
+            Wire::SECP384R1MLKEM1024 => Some(NamedGroup::Secp384r1MlKem1024),
             _ => None,
         }
     }
@@ -150,6 +169,7 @@ impl NamedGroup {
             NamedGroup::Secp384r1 => Wire::SECP384R1,
             NamedGroup::X25519 => Wire::X25519,
             NamedGroup::X25519MlKem768 => Wire::X25519MLKEM768,
+            NamedGroup::Secp384r1MlKem1024 => Wire::SECP384R1MLKEM1024,
         }
     }
 }
@@ -158,9 +178,9 @@ impl NamedGroup {
 /// shares for by default, in the order of the offer (RFC 8446 section 4.2.8). A policy can
 /// leave some of them out.
 ///
-/// These are the hybrid and P-384. A server
+/// These are the hybrids and P-384. A server
 /// may take any share it gets, so one for a standalone 256-bit curve would invite
-/// it to use that curve. Only an offer with neither of the two shares its first
+/// it to use that curve. Only an offer without any of them shares its first
 /// group.
 pub(crate) fn first_shares(offer: &[NamedGroup]) -> Vec<NamedGroup> {
     let mut shares = filtered(offer, NamedGroup::shared_by_default);
@@ -191,7 +211,7 @@ pub(crate) fn wire12(groups: &[NamedGroup]) -> Vec<Wire> {
 
 #[cfg(test)]
 mod tests {
-    use super::NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+    use super::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519MlKem768};
     use super::*;
 
     /// Codepoints as registered (RFC 8446 §4.2.7, RFC 10024 §7).
@@ -199,6 +219,7 @@ mod tests {
     fn codepoints_and_names_round_trip() {
         let expected = [
             (X25519MlKem768, 0x11ec, "X25519MLKEM768"),
+            (Secp384r1MlKem1024, 0x11ed, "SecP384r1MLKEM1024"),
             (Secp384r1, 0x0018, "secp384r1"),
             (X25519, 0x001d, "x25519"),
             (Secp256r1, 0x0017, "secp256r1"),
@@ -250,19 +271,15 @@ mod tests {
     #[test]
     fn default_shares_never_speculate_on_a_256_bit_curve_beside_a_better_group() {
         let offers = offers();
-        assert_eq!(offers.len(), 64);
+        assert_eq!(offers.len(), 325);
         for offer in offers {
             let shares = first_shares(&offer);
-            let expected: &[NamedGroup] = match (
-                offer.iter().position(|g| *g == X25519MlKem768),
-                offer.iter().position(|g| *g == Secp384r1),
-            ) {
-                (Some(hybrid), Some(p384)) if hybrid < p384 => &[X25519MlKem768, Secp384r1],
-                (Some(_), Some(_)) => &[Secp384r1, X25519MlKem768],
-                (Some(_), None) => &[X25519MlKem768],
-                (None, Some(_)) => &[Secp384r1],
-                (None, None) => &offer[..1],
-            };
+            let preferred = [X25519MlKem768, Secp384r1MlKem1024, Secp384r1];
+            let mut expected = offer.clone();
+            expected.retain(|group| preferred.contains(group));
+            if expected.is_empty() {
+                expected.push(offer[0]);
+            }
             assert_eq!(shares, expected, "{offer:?}");
         }
     }

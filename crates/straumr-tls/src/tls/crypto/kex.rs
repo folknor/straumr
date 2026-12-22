@@ -1,4 +1,5 @@
-//! Uncompressed NIST ECDHE point validation for TLS.
+//! Key exchange and uncompressed NIST ECDHE point validation for TLS.
+pub(crate) mod tls13;
 use crate::ec::{BoxedEcPublicKey, CurveId};
 use crate::tls::Error;
 /// Length of an uncompressed SEC1 point on `curve`: `0x04 ‖ X ‖ Y`.

@@ -66,6 +66,129 @@ enum Case {
     Mutual,
     Retry,
     Hybrid,
+    BadShare(Damage),
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Damage {
+    Short,
+    Long,
+    CompressedTag,
+    OutOfRange,
+    OffCurve,
+    InvalidEncapsulationKey,
+    ChangedCiphertext,
+}
+
+/// OpenSSL supplies a real hello. Change just its key_exchange and keep
+/// every enclosing TLS vector well framed, so rejection tests the group.
+fn damaged_hello(socket: &mut TcpStream, client_hello: bool, damage: Damage) -> Vec<u8> {
+    fn length(bytes: &[u8], at: usize) -> usize {
+        usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]))
+    }
+    let mut hello = Vec::new();
+    loop {
+        let mut header = [0; 5];
+        socket.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 22);
+        let start = hello.len();
+        hello.resize(start + length(&header, 3), 0);
+        socket.read_exact(&mut hello[start..]).unwrap();
+        if hello.len() >= 4 && hello.len() >= 4 + length(&hello, 2) {
+            break;
+        }
+    }
+    assert_eq!(hello[0], if client_hello { 1 } else { 2 });
+    assert_eq!(hello[1], 0);
+    assert_eq!(hello.len(), 4 + length(&hello, 2));
+    // Header, version, random, session ID, suites, compression.
+    let mut at = 4 + 2 + 32;
+    at += 1 + usize::from(hello[at]);
+    if client_hello {
+        at += 2 + length(&hello, at);
+        at += 1 + usize::from(hello[at]);
+    } else {
+        at += 2 + 1;
+    }
+    let mut lengths = vec![2, at];
+    at += 2;
+    while length(&hello, at) != 51 {
+        at += 4 + length(&hello, at + 2);
+    }
+    lengths.push(at + 2);
+    let end = at + 4 + length(&hello, at + 2);
+    at += 4;
+    if client_hello {
+        lengths.push(at);
+        at += 2;
+    }
+    assert_eq!(length(&hello, at), 0x11ed);
+    assert_eq!(length(&hello, at + 2), 1665);
+    lengths.push(at + 2);
+    at += 4;
+    assert_eq!(end, at + 1665);
+    assert_eq!(hello[at], 4);
+    match damage {
+        Damage::Short | Damage::Long => {
+            let delta = if damage == Damage::Short {
+                hello.remove(end - 1);
+                -1
+            } else {
+                hello.insert(end, 0);
+                1
+            };
+            for offset in lengths {
+                let len = length(&hello, offset).checked_add_signed(delta).unwrap();
+                hello[offset..offset + 2]
+                    .copy_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+            }
+        }
+        Damage::CompressedTag => hello[at] = 2,
+        Damage::OutOfRange => hello[at + 1..at + 49].fill(0xff),
+        Damage::OffCurve => hello[at + 1..at + 97].fill(0),
+        Damage::InvalidEncapsulationKey => hello[at + 97..at + 100].fill(0xff),
+        Damage::ChangedCiphertext => hello[at + 97] ^= 1,
+    }
+    let mut record = vec![22, 3, 3];
+    record.extend_from_slice(&u16::try_from(hello.len()).unwrap().to_be_bytes());
+    record.extend_from_slice(&hello);
+    record
+}
+
+#[test]
+fn openssl_secp384r1_mlkem1024() {
+    for case in [Case::Normal, Case::Retry, Case::Mutual] {
+        scenario(
+            0x1302,
+            "TLS_AES_256_GCM_SHA384",
+            "SecP384r1MLKEM1024",
+            "p384",
+            "",
+            case,
+        );
+    }
+}
+
+#[test]
+fn openssl_secp384r1_mlkem1024_malformed_shares() {
+    for damage in [
+        Damage::Short,
+        Damage::Long,
+        Damage::CompressedTag,
+        Damage::OutOfRange,
+        Damage::OffCurve,
+        Damage::InvalidEncapsulationKey,
+        Damage::ChangedCiphertext,
+    ] {
+        scenario(
+            0x1301,
+            "TLS_AES_128_GCM_SHA256",
+            "SecP384r1MLKEM1024",
+            "p384",
+            "",
+            Case::BadShare(damage),
+        );
+    }
 }
 
 fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case: Case) {
@@ -79,6 +202,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     let v13 = code >> 8 == 0x13;
     let v = if v13 { TLSv1_3 } else { TLSv1_2 };
     let target = NamedGroup::from_name(group).unwrap();
+    let private = target == NamedGroup::Secp384r1MlKem1024;
     let mut groups = vec![target];
     let mut openssl_groups = group.to_owned();
     // In TLS 1.2 the offer also constrains the certificate's curve.
@@ -99,7 +223,9 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     let client = || {
         let both = matches!(case, Case::Hybrid | Case::StrictHybrid)
             || (!v13 && case == Case::Mutual && !scheme.is_empty());
-        let policy = if both {
+        let policy = if private {
+            ClientPolicy::private_p384_mlkem1024().cipher_suites(&[id(code)])
+        } else if both {
             ClientPolicy::public().cipher_suites(&[id(code), id(0x1301)])
         } else {
             ClientPolicy::public()
@@ -108,6 +234,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         };
         let policy = match case {
             Case::Hybrid | Case::StrictHybrid => policy,
+            Case::Retry if private => policy.first_shares(&[]),
             Case::Retry => policy
                 .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp384r1])
                 .first_shares(&[]),
@@ -128,9 +255,13 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         builder.build().unwrap()
     };
     // The groups say nothing of the certificate here. P-256 is none that a server has.
-    let server_policy = ServerPolicy::public()
-        .versions(&[v])
-        .cipher_suites(&[id(code)]);
+    let server_policy = if private {
+        ServerPolicy::private_p384_mlkem1024()
+    } else {
+        ServerPolicy::public()
+    }
+    .versions(&[v])
+    .cipher_suites(&[id(code)]);
     let no_group = target == NamedGroup::Secp256r1;
     let server_policy = if no_group {
         server_policy
@@ -146,6 +277,13 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     }
     let ours = ours.build();
     for server in [false, true] {
+        if matches!(
+            (server, case),
+            (true, Case::BadShare(Damage::ChangedCiphertext))
+                | (false, Case::BadShare(Damage::InvalidEncapsulationKey))
+        ) {
+            continue;
+        }
         if server && kind == "p521" {
             assert_eq!(
                 ours.as_ref().err(),
@@ -204,6 +342,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             // Its own list as a server says nothing of its certificate, but it does of
             // that of a client.
             match (server, case) {
+                (true, Case::Retry) if private => "X25519:SecP384r1MLKEM1024",
                 (true, Case::Retry) => "X25519:secp384r1",
                 (true, _) | (false, Case::Mutual) => &openssl_groups,
                 (false, _) => group,
@@ -253,6 +392,32 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             Connection::client(&client()).unwrap()
         };
         assert_eq!(conn.extended_master_secret(), None);
+        if let Case::BadShare(damage) = case {
+            let mut socket = socket;
+            let mut conn = conn;
+            if !server {
+                socket.write_all(&conn.pop().unwrap()).unwrap();
+            }
+            let hello = damaged_hello(&mut socket, server, damage);
+            if damage == Damage::ChangedCiphertext {
+                // A full-length ciphertext passes share parsing. The changed
+                // secret and transcript cannot authenticate the next flight.
+                assert_eq!(conn.feed(&hello), Ok(hello.len()));
+                let mut buf = [0; 4096];
+                loop {
+                    let n = socket.read(&mut buf).unwrap();
+                    assert_ne!(n, 0);
+                    if let Err(error) = conn.feed(&buf[..n]) {
+                        assert_eq!(error, Error::BadRecordMac);
+                        break;
+                    }
+                }
+            } else {
+                assert_eq!(conn.feed(&hello), Err(Error::IllegalParameter));
+                assert_eq!(conn.pop().unwrap(), [21, 3, 3, 0, 2, 2, 47]);
+            }
+            continue;
+        }
         let handshake = TlsStream::new(socket, conn);
         // No handshake is signed with PKCS#1 and SHA-512 or with P-521, whoever is the
         // server, and ours has no P-256 for the key exchange.
@@ -304,8 +469,11 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 cert.to_der()
             );
         }
-        if case == Case::Retry {
-            assert!(tls.connection().hello_retry_request_used());
+        if private || case == Case::Retry {
+            assert_eq!(
+                tls.connection().hello_retry_request_used(),
+                case == Case::Retry
+            );
         }
         assert_eq!(tls.connection().negotiated_version(), Some(v));
         assert_eq!(

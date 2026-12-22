@@ -19,9 +19,10 @@ use super::common::{Engine13, drive13};
 use super::record13::{ConnectionCore, TrafficSecrets};
 #[cfg(test)]
 use crate::ec::BoxedEcdsaPrivateKey;
-use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
+#[cfg(test)]
+use crate::ec::x25519::X25519PrivateKey;
+#[cfg(test)]
 use crate::ec::{BoxedEcdhPrivateKey, CurveId};
-use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
 use crate::rng::RngCore;
 #[cfg(test)]
 use crate::rsa::BoxedRsaPrivateKey;
@@ -1085,7 +1086,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         self.rng
             .try_fill_bytes(&mut random)
             .map_err(Error::Entropy)?;
-        let (server_pub, shared) = self.key_agreement(group, client_pub)?;
+        let (server_pub, shared) = kex::tls13::server(group, client_pub, &mut self.rng)?;
 
         // ServerHello with the selected suite and key share.
         let server_hello = ServerHello {
@@ -1289,87 +1290,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         self.pending_flight
             .as_ref()
             .map(|pf| (pf.scheme, pf.content.clone()))
-    }
-
-    fn key_agreement(
-        &mut self,
-        group: NamedGroup,
-        client_pub: &[u8],
-    ) -> Result<(Vec<u8>, Secret), Error> {
-        match group {
-            NamedGroup::X25519 => {
-                let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
-                let peer: [u8; 32] = client_pub.try_into().map_err(|_| Error::Decode)?;
-                let peer = X25519PublicKey::from_bytes(peer);
-                // RFC 8446 §7.4.2: reject the all-zero (small-order) DH output.
-                let shared = sk
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::IllegalParameter)?;
-                let secret = Secret::new(&shared);
-                Ok((sk.public_key().as_bytes().to_vec(), secret))
-            }
-            NamedGroup::SECP256R1 => {
-                let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut self.rng)
-                    .map_err(Error::Entropy)?;
-                // Uncompressed form only (RFC 8446 §4.2.8.2).
-                let peer = kex::peer_point(CurveId::P256, client_pub)?;
-                let shared = sk
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::PeerMisbehaved)?;
-                let secret = Secret::new(&shared);
-                Ok((sk.public_key().to_sec1(), secret))
-            }
-            NamedGroup::SECP384R1 => {
-                let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P384, &mut self.rng)
-                    .map_err(Error::Entropy)?;
-                // Uncompressed form only (RFC 8446 §4.2.8.2).
-                let peer = kex::peer_point(CurveId::P384, client_pub)?;
-                let shared = sk
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::PeerMisbehaved)?;
-                let secret = Secret::new(&shared);
-                Ok((sk.public_key().to_sec1(), secret))
-            }
-            NamedGroup::X25519MLKEM768 => {
-                // Client share: ML-KEM-768 encapsulation key (1184) ‖ X25519 (32).
-                if client_pub.len() != ENCAPS_KEY_BYTES + 32 {
-                    return Err(Error::Decode);
-                }
-                let mut ek = [0u8; ENCAPS_KEY_BYTES];
-                ek.copy_from_slice(&client_pub[..ENCAPS_KEY_BYTES]);
-                let peer: [u8; 32] = client_pub[ENCAPS_KEY_BYTES..]
-                    .try_into()
-                    .map_err(|_| Error::Decode)?;
-                let peer = X25519PublicKey::from_bytes(peer);
-
-                // FIPS 203 §7.2: validate the peer's encapsulation key
-                // before any cryptographic operation on it. An attacker who
-                // supplies off-modulus coefficients can otherwise probe the
-                // encapsulator's noise polynomials.
-                let validated_ek = MlKem768EncapsKey::from_bytes_validated(ek)
-                    .map_err(|_| Error::IllegalParameter)?;
-                let (ct, ml_ss) = validated_ek
-                    .try_encapsulate(&mut self.rng)
-                    .map_err(Error::Entropy)?;
-                let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
-                // RFC 8446 §7.4.2: reject the all-zero X25519 contribution
-                // even though the ML-KEM half is independently secure.
-                let x_ss = sk
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::IllegalParameter)?;
-
-                // Server share: ML-KEM ciphertext ‖ X25519 key.
-                let mut share = ct.to_bytes().to_vec();
-                share.extend_from_slice(sk.public_key().as_bytes());
-                // Combined secret: ML-KEM shared secret first, then X25519.
-                let mut combined = crate::Zeroizing::new([0u8; 64]);
-                combined[..32].copy_from_slice(&ml_ss);
-                combined[32..].copy_from_slice(&x_ss);
-                let secret = Secret::new(&combined[..]);
-                Ok((share, secret))
-            }
-            _ => Err(Error::HandshakeFailure),
-        }
     }
 
     fn send_encrypted_extensions(&mut self) {

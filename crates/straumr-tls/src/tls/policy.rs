@@ -12,7 +12,7 @@
 
 use super::codec::SignatureScheme;
 use super::config::{ConfigError, Versions};
-use super::groups::{self, NamedGroup};
+use super::groups::{self, NamedGroup, PrivateExchange};
 use super::identity::Identity;
 use super::pki::IssuerPolicy;
 use super::plan::{ClientPlan, ServerPlan, Wanted};
@@ -27,14 +27,18 @@ enum Profile {
     PublicClient,
     PublicServer,
     /// The same for both roles.
-    Private,
+    Private(PrivateExchange),
 }
 
 impl Profile {
+    const fn is_private(self) -> bool {
+        matches!(self, Self::Private(_))
+    }
+
     const fn versions(self) -> Versions {
         match self {
             Self::PublicClient | Self::PublicServer => Versions::Both,
-            Self::Private => Versions::Tls13,
+            Self::Private(_) => Versions::Tls13,
         }
     }
 
@@ -43,7 +47,7 @@ impl Profile {
         match self {
             Self::PublicClient => &NamedGroup::CLIENT,
             Self::PublicServer => &NamedGroup::SERVER,
-            Self::Private => &NamedGroup::PRIVATE,
+            Self::Private(exchange) => exchange.groups(),
         }
     }
 
@@ -55,14 +59,14 @@ impl Profile {
     const fn has_rsa(self) -> bool {
         match self {
             Self::PublicClient | Self::PublicServer => true,
-            Self::Private => false,
+            Self::Private(_) => false,
         }
     }
 
     fn signatures(self) -> SignaturePolicy {
         match self {
             Self::PublicClient | Self::PublicServer => SignaturePolicy::modern(),
-            Self::Private => SignaturePolicy::private(),
+            Self::Private(_) => SignaturePolicy::private(),
         }
     }
 }
@@ -344,7 +348,17 @@ impl ClientPolicy {
     ///
     /// No key exchange and no signature rests on a 256-bit curve alone.
     pub fn private() -> Self {
-        Self(Requested::new(Profile::Private))
+        Self(Requested::new(Profile::Private(
+            PrivateExchange::X25519MlKem768,
+        )))
+    }
+
+    /// Like [`private`](Self::private), with SecP384r1MLKEM1024 as the only key
+    /// exchange. Both ends must choose it explicitly. There is no fallback.
+    pub fn private_p384_mlkem1024() -> Self {
+        Self(Requested::new(Profile::Private(
+            PrivateExchange::Secp384r1MlKem1024,
+        )))
     }
 
     /// Permits no other versions than these. One that the profile does not have is
@@ -428,8 +442,8 @@ impl ClientPolicy {
     /// Shares a key in the first hello for no other groups than these. With none, every
     /// server of TLS 1.3 has to ask for one, which costs a round trip.
     ///
-    /// By default these are X25519MLKEM768 and P-384 as far as they are permitted, or the
-    /// first group if neither is. Any other is
+    /// By default these are the hybrids and P-384 as far as they are permitted, or the
+    /// first group if none of those are. Any other is
     /// [`NotInProfile`](ConfigError::NotInProfile): a server may take whatever share it gets,
     /// so one for X25519 would invite it to use that where it could do better. This is judged
     /// for all calls together, by the groups that are permitted in the end.
@@ -459,7 +473,7 @@ impl ClientPolicy {
     }
 
     pub(crate) fn is_private(&self) -> bool {
-        self.0.profile == Profile::Private
+        self.0.profile.is_private()
     }
 }
 
@@ -510,7 +524,13 @@ impl ServerPolicy {
     /// own, and only a leaf that it trusts as itself has none. The issuers of such a leaf
     /// need not be sent.
     pub fn private() -> Self {
-        Self::new(Profile::Private)
+        Self::new(Profile::Private(PrivateExchange::X25519MlKem768))
+    }
+
+    /// Like [`private`](Self::private), with SecP384r1MLKEM1024 as the only key
+    /// exchange. Both ends must choose it explicitly. There is no fallback.
+    pub fn private_p384_mlkem1024() -> Self {
+        Self::new(Profile::Private(PrivateExchange::Secp384r1MlKem1024))
     }
 
     /// See [`ClientPolicy::versions`].
@@ -588,7 +608,7 @@ impl ServerPolicy {
     }
 
     pub(crate) fn is_private(&self) -> bool {
-        self.requested.profile == Profile::Private
+        self.requested.profile.is_private()
     }
 
     pub(crate) fn follows_client_order(&self) -> bool {
@@ -695,7 +715,7 @@ impl Offer {
 
 #[cfg(test)]
 mod tests {
-    use super::NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+    use super::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519MlKem768};
     use super::ProtocolVersion::{TLSv1_2, TLSv1_3};
     use super::SupportedCipherSuite as Suite;
     use super::*;
@@ -781,6 +801,10 @@ mod tests {
                 Some(vec![0x0503]),
             )
         );
+        let mut expected = of(ClientPolicy::private());
+        expected.1 = vec![0x11ed];
+        expected.2 = vec![0x11ed];
+        assert_eq!(of(ClientPolicy::private_p384_mlkem1024()), expected);
         assert_eq!(ClientPolicy::default(), ClientPolicy::public());
     }
 
@@ -863,6 +887,7 @@ mod tests {
                 ]),
             public().tls13_only().issuers(IssuerPolicy::refuse_p256()),
             ClientPolicy::private(),
+            ClientPolicy::private_p384_mlkem1024(),
         ] {
             let offer = in_numbers(&policy.offer().unwrap());
             assert_eq!(
@@ -878,6 +903,7 @@ mod tests {
     struct Leaves {
         versions: Option<&'static [u16]>,
         groups: Option<&'static [u16]>,
+        shares: Option<&'static [u16]>,
         suites: Option<&'static [u16]>,
         /// A rule, which names nothing that the profile would have to have.
         rule: bool,
@@ -921,10 +947,14 @@ mod tests {
                 groups(&[0x1d, 0x11ec], false),
             ),
             (|p| p.key_exchange_groups(&[X25519]), groups(&[0x1d], false)),
-            (ClientPolicy::hybrid_only, groups(&[0x11ec], true)),
+            (
+                |p| p.key_exchange_groups(&[Secp384r1MlKem1024]),
+                groups(&[0x11ed], false),
+            ),
+            (ClientPolicy::hybrid_only, groups(&[0x11ec, 0x11ed], true)),
             (
                 ClientPolicy::no_256_bit_key_exchange,
-                groups(&[0x11ec, 0x18], true),
+                groups(&[0x11ec, 0x11ed, 0x18], true),
             ),
             (
                 ClientPolicy::no_256_bit_authentication,
@@ -972,9 +1002,28 @@ mod tests {
                     ..none
                 },
             ),
-            // Judged by the groups in the end, so there is nothing to say of it here.
-            (|p| p.first_shares(&[X25519MlKem768]), none),
-            (|p| p.first_shares(&[]), none),
+            // Membership is judged immediately, eligibility to share at the end.
+            (
+                |p| p.first_shares(&[X25519MlKem768]),
+                Leaves {
+                    shares: Some(&[0x11ec]),
+                    ..none
+                },
+            ),
+            (
+                |p| p.first_shares(&[Secp384r1MlKem1024]),
+                Leaves {
+                    shares: Some(&[0x11ed]),
+                    ..none
+                },
+            ),
+            (
+                |p| p.first_shares(&[]),
+                Leaves {
+                    shares: Some(&[]),
+                    ..none
+                },
+            ),
         ]
     }
 
@@ -996,6 +1045,12 @@ mod tests {
                 &ALL[..],
             ),
             (ClientPolicy::private(), &[0x0304], &[0x11ec], &ALL[..3]),
+            (
+                ClientPolicy::private_p384_mlkem1024(),
+                &[0x0304],
+                &[0x11ed],
+                &ALL[..3],
+            ),
         ] {
             let public = groups.len() > 1;
             let mut seen: BTreeMap<Vec<usize>, Result<Numbers, ()>> = BTreeMap::new();
@@ -1012,6 +1067,7 @@ mod tests {
                 let foreign = made.iter().any(|call| {
                     outside(versions, call.versions)
                         || !call.rule && outside(groups, call.groups)
+                        || outside(groups, call.shares)
                         || outside(suites, call.suites)
                 });
                 let permitted = [
@@ -1065,6 +1121,9 @@ mod tests {
                     assert!(within(&offer.0, &permitted[0]), "{path:?}");
                     assert!(within(&offer.1, &permitted[1]), "{path:?}");
                     assert!(within(&offer.2, &offer.1), "{path:?}");
+                    if offer.0.contains(&0x0304) && made.iter().any(|call| call.shares.is_some()) {
+                        assert_eq!(offer.2, left(groups, |l| l.shares), "{path:?}");
+                    }
                     assert!(within(&offer.3, &permitted[2]), "{path:?}");
                     offer.3 = sorted(core::mem::take(&mut offer.3));
                 }

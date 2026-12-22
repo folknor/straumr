@@ -300,6 +300,56 @@ fn the_server_hello_after_a_retry_keeps_to_the_shares() {
     }
 }
 
+/// The vector is well framed but the selected group requires another length
+/// (RFC 10024 §4.2). Neither role may report a framing error.
+#[test]
+fn hybrid_share_lengths_are_illegal_parameters() {
+    for (group, client_len, server_len) in [
+        (NamedGroup::X25519MLKEM768, 1216usize, 1120),
+        (NamedGroup::SECP384R1MLKEM1024, 1665, 1665),
+    ] {
+        for delta in [-1, 1] {
+            let mut rng = HmacDrbg::<Sha256>::new(b"hybrid-length", b"nonce", &[]);
+            let mut client = ClientConnection::new_with_offer(
+                client_config(RootCertStore::new()),
+                loopback(),
+                &mut rng,
+                &[CipherSuite::AES_128_GCM_SHA256],
+                &[group],
+            );
+            let hello = client.write_tls();
+            let record = read_record(&hello).unwrap().unwrap();
+            let mut ch = ClientHello::decode(&record.fragment[4..]).unwrap();
+            let ks = ch
+                .extensions
+                .iter_mut()
+                .find(|e| e.0 == crate::tls::codec::ExtensionType::KEY_SHARE)
+                .unwrap();
+            let mut shares = ext::parse_client_key_shares(&ks.1).unwrap();
+            assert_eq!(shares[0].1.len(), client_len);
+            shares[0]
+                .1
+                .resize(client_len.checked_add_signed(delta).unwrap(), 0);
+            *ks = ext::client_key_shares(&shares);
+            let mut wire = Vec::new();
+            crate::tls::codec::write_record(
+                &mut wire,
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                &ch.encode(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(rsa_server().0.with_groups(all_groups()), rng);
+            server.read_tls(&wire);
+            assert_eq!(server.process_new_packets(), Err(Error::IllegalParameter));
+            let key = alloc::vec![1; usize::checked_add_signed(server_len,delta).unwrap()];
+            client.read_tls(&synthetic_tls13_server_hello(group, &key));
+            assert_eq!(client.process_new_packets(), Err(Error::IllegalParameter));
+            assert!(!client.holds_ephemeral_keys());
+        }
+    }
+}
+
 /// RFC 8446 §4.2.8.2: a hostile `key_share` for a NIST curve aborts the
 /// handshake with `illegal_parameter` on whichever side receives it - the
 /// server on a tampered ClientHello share, the client on a tampered

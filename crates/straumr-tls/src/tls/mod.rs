@@ -4,7 +4,7 @@
 //! [Connection::feed] and [Connection::pop] for wire I/O. Application bytes
 //! pass through [Connection::send] and [Connection::recv]. For blocking I/O
 //! use [crate::TlsStream]. The TLS 1.2 suites require ECDHE and use AES-GCM
-//! or ChaCha20-Poly1305. TLS 1.3 also supports X25519MLKEM768.
+//! or ChaCha20-Poly1305. TLS 1.3 also supports X25519MLKEM768 and SecP384r1MLKEM1024.
 
 pub(crate) mod codec;
 pub(crate) mod config;
