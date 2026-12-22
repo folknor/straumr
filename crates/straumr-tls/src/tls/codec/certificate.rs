@@ -5,7 +5,7 @@ use crate::tls::pki::{CertificateReason, MAX_CERTIFICATE_ENTRIES, PathLimit};
 use alloc::vec::Vec;
 
 /// The sender determines which per-entry extensions we requested. TLS 1.2
-/// X.509 chains have no such field. Its raw public key uses separate framing.
+/// chains have no such field.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CertificateFormat {
     Tls12,

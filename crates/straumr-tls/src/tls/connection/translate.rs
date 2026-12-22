@@ -7,12 +7,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::super::config::{Config, ConfigError, NameCheck, ServerAuth};
-use super::super::conn::ResumptionSessionKind;
 use super::super::error::{AlertDescription, Error};
 use super::super::opts::EngineCommon;
 use super::super::version::ProtocolVersion;
 use super::super::{CertificateError, CertificateReason, VerifierError};
-use super::resumption::{PreparedClient, ResumptionSession};
 use super::{ConfigRng, config_rng};
 
 /// A platform verifier, with the configuration's signature policy for
@@ -89,8 +87,6 @@ pub(super) fn common(cfg: &Config) -> Arc<EngineCommon> {
 
 fn tls13_client_config(cfg: &Config) -> super::super::conn::ClientConfig {
     let mut cc = super::super::conn::ClientConfig::from_common(common(cfg));
-    cc.psk_modes = cfg.psk_modes.clone();
-    cc.external_psks = cfg.external_psks.clone();
     if let Some(groups) = &cfg.key_shares {
         cc.key_share_groups = groups.iter().map(|g| g.to_wire()).collect();
     }
@@ -101,37 +97,14 @@ fn tls13_client_config(cfg: &Config) -> super::super::conn::ClientConfig {
     cc
 }
 
-/// The TLS 1.3 client engine configuration for one connection: the
-/// configuration's translation, made once and shared, plus the session
-/// this connection offers.
-fn client13(
+pub(super) fn build_tls13_client(
     cfg: &Config,
-    resumption: Option<&ResumptionSession>,
-) -> super::super::conn::ClientConfig {
-    let mut cc = cfg
+) -> Result<super::super::conn::ClientConnection, Error> {
+    let cc = cfg
         .engines
         .client13
         .get_or_init(|| tls13_client_config(cfg))
         .clone();
-    match resumption {
-        Some(ResumptionSession(ResumptionSessionKind::Tls13(s), _)) => {
-            cc = cc.with_session(s.clone());
-        }
-        // A stored 1.2 session presents its ticket in the hybrid hello; the
-        // downgraded engine picks the rest of it up through `client12`.
-        Some(ResumptionSession(ResumptionSessionKind::Tls12(s), _)) if cc.offer_tls12 => {
-            cc.tls12_session = Some(s.clone());
-        }
-        _ => {}
-    }
-    cc
-}
-
-pub(super) fn build_tls13_client(
-    cfg: &Config,
-    prepared: &PreparedClient,
-) -> Result<super::super::conn::ClientConnection, Error> {
-    let cc = client13(cfg, prepared.resumption.as_ref());
     super::super::conn::ClientConnection::new(cc, cfg.server_name.clone(), &mut config_rng(cfg)?)
 }
 
@@ -160,22 +133,11 @@ fn tls12_client_config(cfg: &Config) -> super::super::conn::ClientConfig12 {
     cc
 }
 
-/// The TLS 1.2 client engine configuration for one connection: the shared
-/// translation plus the RFC 5077 ticket session this connection offers (a
-/// 1.3 session is ignored here - version mismatch).
-fn client12(
-    cfg: &Config,
-    resumption: Option<&ResumptionSession>,
-) -> super::super::conn::ClientConfig12 {
-    let mut cc = cfg
-        .engines
+fn client12(cfg: &Config) -> super::super::conn::ClientConfig12 {
+    cfg.engines
         .client12
         .get_or_init(|| tls12_client_config(cfg))
-        .clone();
-    if let Some(ResumptionSession(ResumptionSessionKind::Tls12(s), _)) = resumption {
-        cc = cc.with_session(s.clone());
-    }
-    cc
+        .clone()
 }
 
 /// What a version-spanning client keeps to build its TLS 1.2 engine should
@@ -190,9 +152,9 @@ pub(super) struct Downgrade {
 impl Downgrade {
     /// What a version-spanning client keeps for a downgrade, or why it
     /// cannot have one: that fails only a server that does pick TLS 1.2.
-    pub(super) fn new(cfg: &Config, prepared: &PreparedClient) -> Result<Self, Error> {
+    pub(super) fn new(cfg: &Config) -> Result<Self, Error> {
         Ok(Downgrade {
-            config: client12(cfg, prepared.resumption.as_ref()),
+            config: client12(cfg),
             server_name: cfg.server_name.clone(),
             rng: config_rng(cfg)?,
         })
@@ -222,34 +184,18 @@ impl Downgrade {
 
 pub(super) fn build_tls12_client(
     cfg: &Config,
-    prepared: &PreparedClient,
 ) -> Result<super::super::conn::ClientConnection12, Error> {
-    let cc = client12(cfg, prepared.resumption.as_ref());
+    let cc = client12(cfg);
     super::super::conn::ClientConnection12::new(cc, cfg.server_name.clone(), &mut config_rng(cfg)?)
 }
 
 fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig, Error> {
     let common = common(cfg);
-    let identity = match &common.identity {
-        Some(id) => Arc::clone(id),
-        // A PSK-only server can never select a certificate signature scheme.
-        None if !cfg.external_psks.is_empty() => {
-            Arc::new(crate::tls::opts::EngineIdentity::from_key(
-                None,
-                crate::tls::SigningKey::External {
-                    schemes: Vec::new(),
-                },
-            ))
-        }
-        None => return Err(ConfigError::MissingIdentity.into()),
-    };
+    let identity = common
+        .identity
+        .clone()
+        .ok_or(ConfigError::MissingIdentity)?;
     let mut sc = super::super::conn::ServerConfig::from_common(common, identity);
-    sc.psk_modes = cfg.psk_modes.clone();
-    sc.external_psks = cfg.external_psks.clone();
-    sc.max_early_data_size = cfg.max_early_data_size;
-    if let Some(window) = &cfg.replay_window {
-        sc.replay_window = window.clone();
-    }
     sc.stapled_crl = cfg.stapled_crl.clone();
     #[cfg(test)]
     sc.chain_ocsp_responses

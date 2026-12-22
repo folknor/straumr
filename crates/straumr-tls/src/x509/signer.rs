@@ -1,12 +1,12 @@
 //! A signing key for issuing certificates and certification requests - RSA
-//! (PKCS#1 v1.5 or PSS), ECDSA or Ed25519.
+//! (PKCS#1 v1.5 or PSS) or ECDSA.
 
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use alloc::vec::Vec;
 
 use super::{AnyPublicKey, Error, PssRestriction, algorithm_identifier, oid};
 use crate::der::{encode_sequence, oid_tlv};
-use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
+use crate::ec::BoxedEcdsaPrivateKey;
 use crate::hash::{Digest, HashId, Sha256, Sha384, Sha512};
 
 use crate::rsa::BoxedRsaPrivateKey;
@@ -17,12 +17,11 @@ use crate::rsa::BoxedRsaPrivateKey;
 /// as [`RsaPss`](Self::RsaPss), RSASSA-PSS over the named SHA-2 digest
 /// (`id-RSASSA-PSS` with explicit `RSASSA-PSS-params`, RFC 4055); ECDSA
 /// signs `ecdsa-with-SHAxxx` with the hash matched to the curve (P-256 →
-/// SHA-256, P-384 → SHA-384, P-521 → SHA-512); Ed25519 signs `id-Ed25519`
-/// (PureEdDSA over SHA-512, RFC 8410).
+/// SHA-256, P-384 → SHA-384, P-521 → SHA-512).
 ///
 /// Every variant signs **deterministically** through the public issuance
 /// APIs (`Certificate::self_signed_general`, `issue_general`, the CSR / CRL /
-/// OCSP builders): RSA PKCS#1 v1.5 and Ed25519 are deterministic by
+/// OCSP builders): RSA PKCS#1 v1.5 is deterministic by
 /// construction, ECDSA derives its nonce per RFC 6979, and RSA-PSS derives
 /// its salt from the key's modulus and the message (the salt is public - a
 /// verifier recovers it - so it needs no fresh randomness). No RNG is
@@ -48,9 +47,6 @@ pub enum CertSigner<'a> {
     RsaPss(&'a BoxedRsaPrivateKey, HashId),
     /// An ECDSA signing key.
     Ecdsa(&'a BoxedEcdsaPrivateKey),
-
-    /// An Ed25519 signing key.
-    Ed25519(&'a Ed25519PrivateKey),
 }
 
 /// The signature algorithm of an externally held (TPM/HSM) CA key.
@@ -96,8 +92,6 @@ pub enum SignatureAlgId {
     EcdsaSha384,
     /// `ecdsa-with-SHA512`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
     EcdsaSha512,
-    /// `id-Ed25519` (PureEdDSA, RFC 8410). Signature is the raw 64-byte R‖S.
-    Ed25519,
 }
 
 impl SignatureAlgId {
@@ -113,7 +107,6 @@ impl SignatureAlgId {
             SignatureAlgId::EcdsaSha256 => oid::ECDSA_WITH_SHA256,
             SignatureAlgId::EcdsaSha384 => oid::ECDSA_WITH_SHA384,
             SignatureAlgId::EcdsaSha512 => oid::ECDSA_WITH_SHA512,
-            SignatureAlgId::Ed25519 => oid::ID_ED25519,
         }
     }
 
@@ -183,7 +176,6 @@ impl CertSigner<'_> {
                 HashId::Sha384 => SignatureAlgId::EcdsaSha384,
                 HashId::Sha512 => SignatureAlgId::EcdsaSha512,
             },
-            Self::Ed25519(_) => SignatureAlgId::Ed25519,
         }
         .algorithm_identifier()
     }
@@ -198,8 +190,6 @@ impl CertSigner<'_> {
                 HashId::Sha512 => sign_pss_deterministic::<Sha512>(k, tbs),
             },
             CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Ec)?.to_der()),
-            // Ed25519 is PureEdDSA: the raw 64-byte R‖S over the message itself.
-            CertSigner::Ed25519(k) => Ok(k.sign(tbs).to_bytes().to_vec()),
         }
     }
 
@@ -211,8 +201,6 @@ impl CertSigner<'_> {
                 AnyPublicKey::RsaPss(k.public_key(), PssRestriction::for_hash(*hash))
             }
             CertSigner::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
-
-            CertSigner::Ed25519(k) => AnyPublicKey::Ed25519(k.public_key()),
         }
     }
 }

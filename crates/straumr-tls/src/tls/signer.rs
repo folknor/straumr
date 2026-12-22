@@ -108,7 +108,7 @@ pub enum SignProgress {
     Pending,
     /// The signature is ready: the raw `signatureValue` bytes for the
     /// negotiated scheme (e.g. an ECDSA `Ecdsa-Sig-Value` DER `SEQUENCE`, or
-    /// RSA-PSS / EdDSA raw bytes).
+    /// the raw bytes of RSA-PSS).
     Done(Vec<u8>),
 }
 
@@ -304,7 +304,7 @@ pub struct LocalSigner {
 
 impl LocalSigner {
     /// Wrap an in-process [`SigningKey`]. Intended for the in-process variants
-    /// (`Rsa`/`Ecdsa`/`Ed25519`); wrapping
+    /// (`Rsa`/`Ecdsa`); wrapping
     /// [`SigningKey::External`](super::config::SigningKey::External) is a
     /// misuse and fails at sign time.
     pub fn new(key: SigningKey) -> Self {

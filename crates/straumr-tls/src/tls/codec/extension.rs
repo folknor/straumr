@@ -40,6 +40,7 @@ fn places(ty: ExtensionType) -> Option<&'static [ServerMessage]> {
         | ExtensionType::SUPPORTED_GROUPS
         | ExtensionType::ALPN
         | ExtensionType::RECORD_SIZE_LIMIT
+        // Raw public keys (RFC 7250), which nothing here offers or answers.
         | ExtensionType::CLIENT_CERTIFICATE_TYPE
         | ExtensionType::SERVER_CERTIFICATE_TYPE => &[EncryptedExtensions],
         ExtensionType::EARLY_DATA => &[EncryptedExtensions, NewSessionTicket],
@@ -207,10 +208,8 @@ pub(crate) fn signature_algorithms_list(schemes: &[SignatureScheme]) -> RawExten
 /// the RFC 5246 §7.4.1.4.1 `(sha256, rsa)` / `(sha384, rsa)` PKCS#1 v1.5
 /// pairs, which RFC 8446 forbids only in TLS 1.3 handshake signatures:
 /// a 1.2 server whose RSA identity signs nothing else (Mbed TLS's) could
-/// otherwise not authenticate to us at all. `ed25519` / `ed448` stay: RFC
-/// 8422 §5.1.3 defines them for TLS 1.2 as the pairs (8, 7) and (8, 8).
-/// `(sha512, rsa)` is left out, as `SignaturePolicy::modern()` does not
-/// admit it.
+/// otherwise not authenticate to us at all. `(sha512, rsa)` is left out, as
+/// `SignaturePolicy::modern()` does not admit it.
 pub(crate) fn offered_signature_schemes_tls12() -> Vec<SignatureScheme> {
     let mut out: Vec<SignatureScheme> = offered_signature_schemes()
         .into_iter()
@@ -227,7 +226,6 @@ pub(crate) fn offered_signature_schemes_tls12() -> Vec<SignatureScheme> {
 pub(crate) fn offered_signature_schemes() -> Vec<SignatureScheme> {
     // Both PSS families support all three digests. PSS SPKIs may pin one.
     alloc::vec![
-        SignatureScheme::ED25519,
         SignatureScheme::ECDSA_SECP256R1_SHA256,
         SignatureScheme::ECDSA_SECP384R1_SHA384,
         SignatureScheme::ECDSA_SECP521R1_SHA512,
@@ -341,15 +339,6 @@ pub(crate) fn parse_extended_master_secret(body: &[u8]) -> Result<(), Error> {
         return Err(Error::Decode);
     }
     Ok(())
-}
-
-/// `session_ticket` (RFC 5077) carrying an opaque ticket. In ClientHello an
-/// empty body advertises support; a non-empty body resumes. In ServerHello an
-/// empty body signals the server will issue a fresh NewSessionTicket (RFC 5077
-/// §3.2).
-// Used by the TLS 1.2 session-ticket plumbing (commit 5).
-pub(crate) fn session_ticket(ticket: &[u8]) -> RawExtension {
-    (ExtensionType::SESSION_TICKET, ticket.to_vec())
 }
 
 /// `record_size_limit` (RFC 8449): a single u16 in `64..=2^14+1` advertising
@@ -502,95 +491,6 @@ pub(crate) fn parse_certificate_status(body: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::Decode);
     }
     Ok(ocsp)
-}
-
-/// Builds a `client_certificate_type` / `server_certificate_type` extension
-/// (RFC 7250 §3) for ClientHello. `ty` selects which of the two codepoints
-/// to use; `types` is the ordered preference list of certificate-type IDs
-/// (`0 = X509`, `2 = RawPublicKey`). The wire encoding is a `u8`-length list
-/// of `u8`s - the RFC 7250 §3 "CertificateTypeList" struct.
-pub(crate) fn cert_type_list(ty: ExtensionType, types: &super::CertTypePreference) -> RawExtension {
-    let mut body = Vec::new();
-    with_len_u8(&mut body, |b| {
-        b.extend(types.as_slice().iter().map(|t| t.codepoint()));
-    });
-    (ty, body)
-}
-
-/// Parses a ClientHello `client_certificate_type` / `server_certificate_type`
-/// body into the offered preference list. The list MUST be non-empty
-/// (RFC 7250 §3 - `CertificateType cert_types<1..2^8-1>`).
-pub(crate) fn parse_cert_type_list(body: &[u8]) -> Result<&[u8], Error> {
-    let mut c = ReadCursor::new(body);
-    let list = c.vec_u8()?;
-    c.expect_empty()?;
-    if list.is_empty() {
-        return Err(Error::IllegalParameter);
-    }
-    Ok(list)
-}
-
-/// The peer's first usable preference for a certificate of ours or its own, and
-/// whether to echo the selection. Silence means X.509. Having no type in common
-/// is an error only if the certificate `is_sent`: a PSK handshake and a
-/// resumption have none. A malformed offer always is.
-pub(crate) fn select_cert_type(
-    body: Option<&[u8]>,
-    prefs: &super::CertTypePreference,
-    raw_available: bool,
-    is_sent: bool,
-) -> Result<(super::CertType, bool), Error> {
-    match body {
-        Some(body) => match prefs.select(parse_cert_type_list(body)?, raw_available) {
-            Some(ty) => Ok((ty, true)),
-            None if is_sent => Err(Error::NoCommonCertificateType),
-            None => Ok((super::CertType::X509, false)),
-        },
-        None if !is_sent || prefs.as_slice().contains(&super::CertType::X509) => {
-            Ok((super::CertType::X509, false))
-        }
-        None => Err(Error::NoCommonCertificateType),
-    }
-}
-
-/// [`select_cert_type`] for the client's certificate. RFC 7250 §4.2 has a
-/// server that does not send a `CertificateRequest` leave the answer out, a
-/// type in common or not.
-pub(crate) fn select_client_cert_type(
-    body: Option<&[u8]>,
-    prefs: &super::CertTypePreference,
-    raw_available: bool,
-    is_requested: bool,
-) -> Result<(super::CertType, bool), Error> {
-    let selected = select_cert_type(body, prefs, raw_available, is_requested)?;
-    Ok(if is_requested {
-        selected
-    } else {
-        (super::CertType::X509, false)
-    })
-}
-
-/// Builds a `client_certificate_type` / `server_certificate_type` extension
-/// for the server's reply (RFC 7250 §3) - EncryptedExtensions on TLS 1.3,
-/// ServerHello on TLS 1.2: the bare selected byte.
-pub(crate) fn cert_type_selection(ty: ExtensionType, selected: super::CertType) -> RawExtension {
-    let body = alloc::vec![selected.codepoint()];
-    (ty, body)
-}
-
-/// Parses a server-reply (EncryptedExtensions / TLS 1.2 ServerHello)
-/// `client_certificate_type` / `server_certificate_type` body: a single
-/// `u8` (RFC 7250 §3).
-pub(crate) fn parse_cert_type_selection(
-    body: &[u8],
-    offered: &super::CertTypePreference,
-) -> Result<super::CertType, Error> {
-    let mut c = ReadCursor::new(body);
-    let v = c.u8()?;
-    c.expect_empty()?;
-    super::CertType::from_codepoint(v)
-        .filter(|ty| offered.as_slice().contains(ty))
-        .ok_or(Error::IllegalParameter)
 }
 
 /// `server_name` (SNI) carrying a single host name.
@@ -765,158 +665,140 @@ pub(crate) fn client_offers_tls13(body: &[u8]) -> Result<bool, Error> {
     Ok(found)
 }
 
-/// `psk_key_exchange_modes` (RFC 8446 §4.2.9): a `u8`-length list of mode
-/// bytes (`0 = psk_ke`, `1 = psk_dhe_ke`).
+/// `psk_key_exchange_modes` (RFC 8446 §4.2.9), which no client here sends: a
+/// `u8`-length list of mode bytes (`0 = psk_ke`, `1 = psk_dhe_ke`).
+#[cfg(test)]
 pub(crate) fn psk_key_exchange_modes(modes: &[u8]) -> RawExtension {
     let mut body = Vec::new();
     with_len_u8(&mut body, |b| b.extend_from_slice(modes));
     (ExtensionType::PSK_KEY_EXCHANGE_MODES, body)
 }
 
-/// Parses a `psk_key_exchange_modes` body into the list of advertised modes.
+/// Parses a `psk_key_exchange_modes` body into the list of advertised modes,
+/// known or not.
 pub(crate) fn parse_psk_key_exchange_modes(body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut c = ReadCursor::new(body);
     let list = c.vec_u8()?;
     c.expect_empty()?;
     if list.is_empty() {
-        return Err(Error::IllegalParameter);
+        return Err(Error::Decode);
     }
     Ok(list.to_vec())
 }
 
-/// `early_data` extension body. In ClientHello / EncryptedExtensions, the body
-/// is empty; in NewSessionTicket it carries a `uint32 max_early_data_size`.
-// Used by 0-RTT plumbing in a follow-up commit.
-pub(crate) fn early_data_empty() -> RawExtension {
-    (ExtensionType::EARLY_DATA, Vec::new())
-}
+/// The bytes a PSK binder may have, `PskBinderEntry<32..255>` (RFC 8446
+/// §4.2.11). Which of them fits the hash of a PSK is for a server that uses one.
+const PSK_BINDER_MIN: usize = 32;
 
-/// `early_data` carrying `max_early_data_size` (for NewSessionTicket).
-// Used by 0-RTT plumbing in a follow-up commit.
-pub(crate) fn early_data_with_size(max: u32) -> RawExtension {
-    (ExtensionType::EARLY_DATA, max.to_be_bytes().to_vec())
-}
-
-/// Builds a client-side `pre_shared_key` extension carrying `identities` and
-/// placeholder zero binders. Each identity is `(identity_bytes,
-/// obfuscated_ticket_age, hash_len)` - a ticket or an external PSK
-/// identity - and its binder is `hash_len` bytes of zero (the length of the
-/// hash the PSK goes with, RFC 8446 §4.2.11.2).
-///
-/// Returns `(extension, binders_field_len)` where `binders_field_len` is the
-/// number of bytes at the END of the extension body occupied by the binders
-/// field (`u16 outer_len ‖ for each binder: u8 inner_len ‖ binder_bytes`).
-/// The caller can subtract this length from the assembled ClientHello bytes
-/// to obtain the "truncated ClientHello" that the binders are HMAC'd over
-/// (RFC 8446 §4.2.11.2).
-///
-/// Returns `Err(HandshakeFailure)` when the identities or binders would
-/// overflow their `u16` wire vectors (the ticket bytes are server-issued, so
-/// their size is peer-influenced and must not reach the encoder's length
-/// assertion).
-pub(crate) fn client_pre_shared_key_placeholder(
-    identities: &[(Vec<u8>, u32, usize)],
-) -> Result<(RawExtension, usize), Error> {
-    let ids_len = identities.iter().fold(0usize, |acc, (id, _, _)| {
-        acc.saturating_add(2 + id.len() + 4)
-    });
-    let binders_len = identities.iter().fold(0usize, |acc, (_, _, hash_len)| {
-        acc.saturating_add(1 + hash_len)
-    });
-    if ids_len > 0xFFFF
-        || binders_len > 0xFFFF
-        || identities
-            .iter()
-            .any(|(id, _, hash_len)| id.len() > 0xFFFF || *hash_len > 0xFF)
-    {
-        return Err(Error::HandshakeFailure);
+/// Checks the `pre_shared_key` of a ClientHello, which this server never
+/// selects from, and gives back what a second ClientHello has to repeat: each
+/// identity, with the length of its binder. That length tells which hash its
+/// PSK goes with. Ages and binders change between the two hellos and are not
+/// kept.
+pub(crate) fn check_client_pre_shared_key(body: &[u8]) -> Result<Vec<(Vec<u8>, usize)>, Error> {
+    let mut c = ReadCursor::new(body);
+    let mut identities = ReadCursor::new(c.vec_u16()?);
+    let mut binders = ReadCursor::new(c.vec_u16()?);
+    c.expect_empty()?;
+    if identities.is_empty() || binders.is_empty() {
+        return Err(Error::Decode);
     }
+    let mut offered = Vec::new();
+    while !identities.is_empty() {
+        let identity = identities.vec_u16()?;
+        let _obfuscated_ticket_age = identities.u32()?;
+        if identity.is_empty() {
+            return Err(Error::Decode);
+        }
+        offered.push((identity.to_vec(), 0));
+    }
+    let mut count = 0;
+    while !binders.is_empty() {
+        let len = binders.vec_u8()?.len();
+        if len < PSK_BINDER_MIN {
+            return Err(Error::Decode);
+        }
+        if let Some(entry) = offered.get_mut(count) {
+            entry.1 = len;
+        }
+        count += 1;
+    }
+    // Both lists are well-formed here, but they contradict each other.
+    if count != offered.len() {
+        return Err(Error::IllegalParameter);
+    }
+    Ok(offered)
+}
+
+/// A `pre_shared_key` for a ClientHello, which no client here sends: each
+/// identity with the length of its binder, whose bytes are zero.
+#[cfg(test)]
+pub(crate) fn client_pre_shared_key(offered: &[(&[u8], usize)]) -> RawExtension {
     let mut body = Vec::new();
-    // identities<7..2^16-1>
     with_len_u16(&mut body, |list| {
-        for (id, age, _) in identities {
-            with_len_u16(list, |b| b.extend_from_slice(id));
-            list.extend_from_slice(&age.to_be_bytes());
+        for (identity, _) in offered {
+            with_len_u16(list, |b| b.extend_from_slice(identity));
+            list.extend_from_slice(&[0; 4]);
         }
     });
-    // binders<33..2^16-1>: u16 outer length + for each binder: u8 inner length
-    // + `hash_len` zeros.
-    let binders_start = body.len();
     with_len_u16(&mut body, |list| {
-        for (_, _, hash_len) in identities {
-            with_len_u8(list, |b| b.extend(core::iter::repeat_n(0u8, *hash_len)));
+        for (_, len) in offered {
+            with_len_u8(list, |b| b.resize(b.len() + len, 0));
         }
     });
-    let binders_len = body.len() - binders_start;
-    Ok(((ExtensionType::PRE_SHARED_KEY, body), binders_len))
-}
-
-/// A parsed `pre_shared_key` extension from a ClientHello: a list of offered
-/// `(ticket_bytes, obfuscated_age)` identities and a parallel list of their
-/// binders.
-pub(crate) type ClientPsk = (Vec<(Vec<u8>, u32)>, Vec<Vec<u8>>);
-
-/// Parses a client-side `pre_shared_key` extension body. Returns
-/// `(identities, binders)`. Each identity is `(ticket_bytes, obfuscated_age)`.
-pub(crate) fn parse_client_pre_shared_key(body: &[u8]) -> Result<ClientPsk, Error> {
-    let mut c = ReadCursor::new(body);
-    let identities_bytes = c.vec_u16()?;
-    let binders_bytes = c.vec_u16()?;
-    c.expect_empty()?;
-
-    let mut id_cur = ReadCursor::new(identities_bytes);
-    let mut identities = Vec::new();
-    while !id_cur.is_empty() {
-        let id = id_cur.vec_u16()?.to_vec();
-        if id.is_empty() {
-            return Err(Error::IllegalParameter);
-        }
-        let age = id_cur.u32()?;
-        identities.push((id, age));
-    }
-    if identities.is_empty() {
-        return Err(Error::IllegalParameter);
-    }
-
-    let mut bin_cur = ReadCursor::new(binders_bytes);
-    let mut binders = Vec::new();
-    while !bin_cur.is_empty() {
-        let b = bin_cur.vec_u8()?.to_vec();
-        // RFC 8446 §4.2.11.2: a binder is HMAC output sized to the PSK's hash.
-        // TLS 1.3 only defines SHA-256 (32) and SHA-384 (48) cipher suites, so
-        // any other length is malformed - reject it here rather than at the
-        // later constant-time binder comparison (which already enforces an
-        // exact match against the negotiated hash length).
-        if b.len() != 32 && b.len() != 48 {
-            return Err(Error::IllegalParameter);
-        }
-        binders.push(b);
-    }
-    if binders.len() != identities.len() {
-        return Err(Error::IllegalParameter);
-    }
-    Ok((identities, binders))
-}
-
-/// Server-side `pre_shared_key` extension: carries only the selected identity
-/// index (RFC 8446 §4.2.11).
-pub(crate) fn server_pre_shared_key(selected_identity: u16) -> RawExtension {
-    let mut body = Vec::with_capacity(2);
-    body.extend_from_slice(&selected_identity.to_be_bytes());
     (ExtensionType::PRE_SHARED_KEY, body)
-}
-
-/// Parses the server-side `pre_shared_key` extension body (a single u16).
-pub(crate) fn parse_server_pre_shared_key(body: &[u8]) -> Result<u16, Error> {
-    let mut c = ReadCursor::new(body);
-    let v = c.u16()?;
-    c.expect_empty()?;
-    Ok(v)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An offer that is never looked up is still held to its form (RFC 8446
+    /// §4.2.11). Binders fit hashes this crate has no suite for as well.
+    #[test]
+    fn offered_psks_are_checked_and_not_judged() {
+        let good = client_pre_shared_key(&[(b"a", 32), (b"bc", 48), (b"d", 64), (b"e", 255)]).1;
+        assert_eq!(
+            check_client_pre_shared_key(&good).unwrap(),
+            [
+                (b"a".to_vec(), 32),
+                (b"bc".to_vec(), 48),
+                (b"d".to_vec(), 64),
+                (b"e".to_vec(), 255)
+            ]
+        );
+        let one = client_pre_shared_key(&[(b"a", 32)]).1;
+        let two = client_pre_shared_key(&[(b"a", 32), (b"b", 32)]).1;
+        // The identities of one offer with the binders of the other.
+        let mixed = |ids: &[u8], binders: &[u8]| {
+            let split = |body: &[u8]| 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+            [&ids[..split(ids)], &binders[split(binders)..]].concat()
+        };
+        let trailing = [&one[..], &[0]].concat();
+        for (body, expected) in [
+            (mixed(&one, &two), Error::IllegalParameter),
+            (mixed(&two, &one), Error::IllegalParameter),
+            (client_pre_shared_key(&[(b"a", 31)]).1, Error::Decode),
+            (client_pre_shared_key(&[(b"", 32)]).1, Error::Decode),
+            (client_pre_shared_key(&[]).1, Error::Decode),
+            (one[..one.len() - 1].to_vec(), Error::Decode),
+            (trailing, Error::Decode),
+            (Vec::new(), Error::Decode),
+        ] {
+            assert_eq!(
+                check_client_pre_shared_key(&body),
+                Err(expected),
+                "{body:?}"
+            );
+        }
+        assert_eq!(
+            parse_psk_key_exchange_modes(&[2, 1, 99]),
+            Ok(alloc::vec![1, 99])
+        );
+        for body in [&[0][..], &[2, 1], &[1, 1, 1], &[]] {
+            assert_eq!(parse_psk_key_exchange_modes(body), Err(Error::Decode));
+        }
+    }
 
     /// TLS-CORE-7(b) - `supported_versions` is exactly one length-prefixed
     /// list; trailing bytes are a malformed extension, not padding.

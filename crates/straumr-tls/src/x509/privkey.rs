@@ -10,7 +10,7 @@
 
 use super::{Error, oid};
 use crate::der::{Reader, pem_decode, pkcs8::PrivateKeyInfo, tag};
-use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey, X25519PrivateKey};
+use crate::ec::{BoxedEcdsaPrivateKey, X25519PrivateKey};
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
@@ -31,8 +31,6 @@ pub enum AnyPrivateKey {
     Rsa(BoxedRsaPrivateKey),
     /// An ECDSA private key on one of the supported curves.
     Ecdsa(BoxedEcdsaPrivateKey),
-    /// An Ed25519 private key.
-    Ed25519(Ed25519PrivateKey),
     /// An X25519 key-agreement private key.
     X25519(X25519PrivateKey),
 }
@@ -43,7 +41,6 @@ impl core::fmt::Debug for AnyPrivateKey {
         let kind = match self {
             AnyPrivateKey::Rsa(_) => "Rsa",
             AnyPrivateKey::Ecdsa(_) => "Ecdsa",
-            AnyPrivateKey::Ed25519(_) => "Ed25519",
             AnyPrivateKey::X25519(_) => "X25519",
         };
         write!(f, "AnyPrivateKey::{kind}(<redacted>)")
@@ -77,9 +74,9 @@ impl AnyPrivateKey {
     /// OCSP responses (e.g. via [`Certificate::self_signed_with_sans`] or
     /// [`Certificate::self_signed_general`]).
     ///
-    /// The signature variants (RSA, ECDSA, Ed25519) map directly; the
+    /// The signature variants (RSA, ECDSA) map directly; the
     /// key-agreement variant (X25519) cannot produce signatures and
-    /// return [`Error::UnsupportedAlgorithm`].
+    /// returns [`Error::UnsupportedAlgorithm`].
     ///
     /// [`CertSigner`]: crate::x509::CertSigner
     /// [`Certificate::self_signed_with_sans`]: crate::x509::Certificate::self_signed_with_sans
@@ -89,7 +86,6 @@ impl AnyPrivateKey {
         Ok(match self {
             AnyPrivateKey::Rsa(k) => CertSigner::Rsa(k),
             AnyPrivateKey::Ecdsa(k) => CertSigner::Ecdsa(k),
-            AnyPrivateKey::Ed25519(k) => CertSigner::Ed25519(k),
             AnyPrivateKey::X25519(_) => {
                 return Err(Error::UnsupportedAlgorithm);
             }
@@ -132,10 +128,6 @@ impl AnyPrivateKey {
         } else if alg == oid::EC_PUBLIC_KEY {
             Ok(AnyPrivateKey::Ecdsa(
                 BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(Error::Ec)?,
-            ))
-        } else if alg == oid::ID_ED25519 {
-            Ok(AnyPrivateKey::Ed25519(
-                Ed25519PrivateKey::from_pkcs8_info(&info).map_err(|_| Error::Malformed)?,
             ))
         } else if alg == oid::ID_X25519 {
             Ok(AnyPrivateKey::X25519(
@@ -206,17 +198,6 @@ mod tests {
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_pem(&pem, Pkcs8ReadOptions::new()).unwrap(),
             AnyPrivateKey::Ecdsa(_)
-        ));
-    }
-
-    #[test]
-    fn dispatch_ed25519() {
-        let mut r = rng(b"any-ed");
-        let sk = Ed25519PrivateKey::generate(&mut r);
-        let der = sk.to_pkcs8_der();
-        assert!(matches!(
-            AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new()).unwrap(),
-            AnyPrivateKey::Ed25519(_)
         ));
     }
 
@@ -326,6 +307,12 @@ x2dqVh/sT12MnE=\n\
         ];
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(der, Pkcs8ReadOptions::new()),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+        // A well-formed Ed25519 key is one of them.
+        let ed25519 = crate::der::pkcs8::encode_curve_private_key(oid::ID_ED25519, &[7; 32]);
+        assert!(matches!(
+            AnyPrivateKey::from_pkcs8_der(&ed25519, Pkcs8ReadOptions::new()),
             Err(Error::UnsupportedAlgorithm)
         ));
     }

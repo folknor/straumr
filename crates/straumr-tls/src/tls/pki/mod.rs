@@ -3,9 +3,9 @@
 use crate::x509::limits::VERIFY_LIMITS;
 
 /// A nonempty TLS certificate list in presentation order, leaf first.
-/// Entries are the original DER bytes. With raw public keys the sole entry
-/// is the SPKI. Construction asserts no trust or path ordering beyond that
-/// supplied by the sender. Path validation produces its own selected path.
+/// Entries are the original DER bytes. Construction asserts no trust or path
+/// ordering beyond that supplied by the sender. Path validation produces its
+/// own selected path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertChain(alloc::vec::Vec<alloc::vec::Vec<u8>>);
 
@@ -15,7 +15,7 @@ impl CertChain {
         (!entries.is_empty()).then_some(Self(entries))
     }
 
-    /// The leaf certificate or raw public key.
+    /// The leaf certificate.
     pub fn leaf(&self) -> &[u8] {
         &self.0[0]
     }

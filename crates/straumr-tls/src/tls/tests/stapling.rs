@@ -117,7 +117,6 @@ enum Says {
 /// A server that sends `chain`, with a response on each entry that has one.
 fn server(chain: Vec<Vec<u8>>, key: &SigningKey, staples: Vec<Option<Vec<u8>>>) -> Config {
     let mut server = server_builder(V13, V13, chain, key.clone())
-        .ticket_key([0x5a; 32])
         .build()
         .unwrap();
     server.chain_ocsp_responses = staples;
@@ -431,33 +430,24 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
     }
 }
 
-/// A session keeps every response, judged or not, and they are judged by the
-/// path that the trust of the day finds.
+/// The client keeps every response, judged or not, by its position in the
+/// chain. A response on a certificate above the anchor decides nothing.
 #[test]
-fn staples_on_issuers_are_judged_again_on_resumption() {
-    let root = Ca::root("staple resume root");
-    let middle = root.ca("staple resume middle", 2);
+fn staples_on_issuers_are_kept_and_judged_below_the_anchor() {
+    let root = Ca::root("staple issuer root");
+    let middle = root.ca("staple issuer middle", 2);
     let (leaf, key) = middle.leaf(3);
     let chain = vec![leaf.to_der().to_vec(), middle.der()];
     let (whole, short) = (roots_of(&root.der()), roots_of(&middle.der()));
-    for (says, whole_resumes) in [(Says::Good, true), (Says::Revoked, false)] {
+    for (says, accepted) in [(Says::Good, true), (Says::Revoked, false)] {
         let staple = root.says(&middle.cert, says);
         let server = server(chain.clone(), &key, vec![None, staple.clone()]);
-        let (result, mut client_end) = connect(client(&short), &server);
+        let (result, end) = connect(client(&short), &server);
         assert_eq!(result, Ok(()));
-        assert_eq!(client_end.peer_ocsp_response(0), None);
-        assert_eq!(client_end.peer_ocsp_response(1), staple.as_deref());
-        assert_eq!(client_end.peer_ocsp_response(2), None);
-        let ticket = client_end.take_session().unwrap();
-        // The server has stopped stapling, which hides nothing.
-        let silent = self::server(chain.clone(), &key, vec![]);
-        for (roots, resumes) in [(&short, true), (&whole, whole_resumes)] {
-            let config = client(roots).resumption_session(ticket.clone());
-            let (result, end) = connect(config, &silent);
-            assert_eq!((result, end.resumed()), (Ok(()), resumes));
-            let kept = staple.as_deref().filter(|_| resumes);
-            assert_eq!(end.peer_ocsp_response(1), kept);
-        }
+        assert_eq!(end.peer_ocsp_response(0), None);
+        assert_eq!(end.peer_ocsp_response(1), staple.as_deref());
+        assert_eq!(end.peer_ocsp_response(2), None);
+        assert_eq!(connect(client(&whole), &server).0.is_ok(), accepted);
     }
 }
 

@@ -266,9 +266,6 @@ impl<S> TlsStream<S> {
         self.plain.drain(..self.offset);
         Ok((self.io, self.conn, self.plain))
     }
-    pub fn take_session(&mut self) -> Option<crate::tls::ResumptionSession> {
-        self.conn.take_session()
-    }
     /// Whether the transport has still to take or flush something: the rest of
     /// a write that returned its count, an answer to the peer, a close_notify.
     /// The next call sends it, a flush for one. After a `WouldBlock` this tells

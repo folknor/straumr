@@ -17,9 +17,6 @@
 //!    policy's key admission (`SignaturePolicy::admit_key`: a named curve
 //!    whose group order meets `min_ec_bits`).
 //!
-//! Ed25519 has a single entry (the OID and the TLS scheme both fully pin
-//! the algorithm).
-//!
 //! ECDSA signatures are DER-encoded `Ecdsa-Sig-Value` per RFC 5480, in both
 //! X.509 chain signatures and TLS 1.3 `CertificateVerify`.
 //!
@@ -27,7 +24,7 @@
 //! is walked once, by `x509::pubkey`, and never again here.
 
 use super::SignatureAlgorithm;
-use crate::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId, Ed25519Signature};
+use crate::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId};
 use crate::hash::{Sha256, Sha384, Sha512};
 use crate::tls::codec::SignatureScheme;
 use crate::x509::{AnyPublicKey, Error, oid};
@@ -192,30 +189,6 @@ strict_ecdsa_entry!(
     &[]
 );
 
-/// `ed25519` - pure Ed25519 (RFC 8032 / RFC 8410).
-/// X.509 OID `1.3.101.112`; TLS scheme `0x0807`.
-pub(crate) struct Ed25519;
-
-impl SignatureAlgorithm for Ed25519 {
-    fn id(&self) -> super::AlgorithmId {
-        super::AlgorithmId::Ed25519
-    }
-    fn x509_oids(&self) -> &'static [&'static [u64]] {
-        &[oid::ID_ED25519]
-    }
-    fn tls_schemes(&self) -> &'static [SignatureScheme] {
-        &[SignatureScheme::ED25519]
-    }
-    fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
-        let AnyPublicKey::Ed25519(key) = key else {
-            return Err(Error::UnsupportedAlgorithm);
-        };
-        let bytes: [u8; 64] = signature.try_into().map_err(|_| Error::Malformed)?;
-        key.verify(message, &Ed25519Signature::from_bytes(bytes))
-            .map_err(|_| Error::Verification)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,12 +277,11 @@ mod tests {
             );
         }
         // The EC floor never touches non-EC keys.
-        let ed =
-            AnyPublicKey::Ed25519(crate::ec::Ed25519PrivateKey::generate(&mut rng).public_key());
+        let rsa = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key());
         assert!(modern.clone().with_min_ec_bits(4096).permits(
             crate::signature_registry::Use::Handshake,
-            find_by_id(crate::signature_registry::AlgorithmId::Ed25519),
-            Some(&ed)
+            find_by_id(crate::signature_registry::AlgorithmId::PssRsaeSha256),
+            Some(&rsa)
         ));
     }
 
@@ -327,43 +299,16 @@ mod tests {
             algo.verify(&pk, b"hi", &sig).err(),
             Some(Error::UnsupportedAlgorithm)
         );
-        let ed =
-            AnyPublicKey::Ed25519(crate::ec::Ed25519PrivateKey::generate(&mut rng).public_key());
+        let rsa = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key());
         for id in [
             crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve,
             crate::signature_registry::AlgorithmId::EcdsaP256Sha256,
         ] {
             assert_eq!(
-                find_by_id(id).verify(&ed, b"hi", &sig).err(),
+                find_by_id(id).verify(&rsa, b"hi", &sig).err(),
                 Some(Error::UnsupportedAlgorithm),
                 "{id}"
             );
         }
-        assert_eq!(
-            find_by_id(crate::signature_registry::AlgorithmId::Ed25519)
-                .verify(&pk, b"hi", &[0; 64])
-                .err(),
-            Some(Error::UnsupportedAlgorithm)
-        );
-    }
-
-    /// The Ed25519 entry verifies a signature under its key, refuses one
-    /// over another message, and a signature of the wrong length is
-    /// malformed.
-    #[test]
-    fn ed25519_verify_via_registry() {
-        use crate::ec::Ed25519PrivateKey;
-        let mut rng = HmacDrbg::<Sha256>::new(b"reg-ed25519", b"n", &[]);
-        let sk = Ed25519PrivateKey::generate(&mut rng);
-        let pk = AnyPublicKey::Ed25519(sk.public_key());
-        let sig = sk.sign(b"hi").to_bytes().to_vec();
-
-        let algo = find_by_id(crate::signature_registry::AlgorithmId::Ed25519);
-        algo.verify(&pk, b"hi", &sig).unwrap();
-        assert!(algo.verify(&pk, b"other", &sig).is_err());
-        assert_eq!(
-            algo.verify(&pk, b"hi", &sig[..63]).err(),
-            Some(Error::Malformed)
-        );
     }
 }

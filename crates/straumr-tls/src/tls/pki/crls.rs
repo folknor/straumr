@@ -42,10 +42,6 @@ pub struct CrlStore {
     crls: Arc<Vec<StoredCrl>>,
     /// Indices into `crls` by issuer `Name` DER, in insertion order.
     by_issuer: Arc<BTreeMap<Vec<u8>, Vec<usize>>>,
-    /// SHA-256 of each CRL's DER, in the same order as `crls`: computed
-    /// once at insertion so session-ticket sealing keys can be bound to the
-    /// store's contents without rehashing every CRL per handshake.
-    digests: Arc<Vec<[u8; 32]>>,
 }
 
 #[derive(Clone)]
@@ -97,18 +93,16 @@ impl CrlStore {
             .map_err(StoreError::CrlAlgorithm)?;
         crl.issuer().map_err(StoreError::CrlIssuer)?;
         let issuer_der = crl.issuer_der().map_err(StoreError::CrlIssuer)?.to_vec();
-        let d: [u8; 32] = <crate::hash::Sha256 as crate::hash::Digest>::digest(crl.to_der());
-        self.push(StoredCrl { crl, issuer_der }, d);
+        self.push(StoredCrl { crl, issuer_der });
         Ok(())
     }
 
-    fn push(&mut self, stored: StoredCrl, digest: [u8; 32]) {
+    fn push(&mut self, stored: StoredCrl) {
         Arc::make_mut(&mut self.by_issuer)
             .entry(stored.issuer_der.clone())
             .or_default()
             .push(self.crls.len());
         Arc::make_mut(&mut self.crls).push(stored);
-        Arc::make_mut(&mut self.digests).push(digest);
     }
 
     /// Adds a CRL from its PEM encoding (RFC 7468 `X509 CRL` label).
@@ -148,16 +142,6 @@ impl CrlStore {
         ))
     }
 
-    /// SHA-256 of every CRL's DER, in insertion order. Session-ticket
-    /// sealing keys mix these in, so a CRL added to (or removed from) a
-    /// listener's store invalidates tickets minted before the change - a
-    /// resumed handshake re-uses the original client authentication and
-    /// would otherwise never consult the new CRL. An empty store yields
-    /// nothing, so tickets of CRL-less listeners are unaffected.
-    pub(crate) fn digests(&self) -> impl Iterator<Item = &[u8; 32]> + '_ {
-        self.digests.iter()
-    }
-
     /// Builds a new store containing every CRL from `self` followed by every
     /// CRL from `other`. Used to unite the connection-config CRLs with
     /// per-connection stapled CRLs at verify time.
@@ -171,8 +155,8 @@ impl CrlStore {
             return other.clone();
         }
         let mut merged = self.clone();
-        for (stored, digest) in other.crls.iter().zip(other.digests.iter()) {
-            merged.push(stored.clone(), *digest);
+        for stored in other.crls.iter() {
+            merged.push(stored.clone());
         }
         merged
     }

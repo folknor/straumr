@@ -4,7 +4,7 @@
 //! construction/parsing of individual extensions lives in the handshake logic.
 
 use super::{
-    CipherSuite, ExtensionType, Random, ReadCursor, put_u8, put_u16, put_u32, with_len_u8,
+    CipherSuite, ExtensionType, Random, ReadCursor, extension as ext, put_u8, put_u16, with_len_u8,
     with_len_u16, with_len_u24,
 };
 use crate::tls::Error;
@@ -19,8 +19,6 @@ pub(crate) mod hs_type {
     pub(crate) const CLIENT_HELLO: u8 = 1;
     pub(crate) const SERVER_HELLO: u8 = 2;
     pub(crate) const NEW_SESSION_TICKET: u8 = 4;
-    /// `end_of_early_data` (RFC 8446 §4.5). Body is empty.
-    pub(crate) const END_OF_EARLY_DATA: u8 = 5;
     pub(crate) const ENCRYPTED_EXTENSIONS: u8 = 8;
     pub(crate) const CERTIFICATE: u8 = 11;
     /// `server_key_exchange` (RFC 5246 §7.4.3). TLS 1.2 only.
@@ -88,9 +86,9 @@ fn encode_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) {
 /// Whether `extensions` fit the `Extension extensions<0..2^16-1>` wire
 /// vector: every body must fit its own `u16` length and the whole block
 /// (4 bytes of type + length per entry, plus bodies) must fit the outer
-/// `u16`. Encoders that may carry peer-influenced bytes (an HRR cookie, a
-/// server-issued ticket) check this first so an oversized input surfaces as
-/// an error instead of tripping the [`with_len_u16`] assertion.
+/// `u16`. An encoder that carries peer-influenced bytes (an HRR cookie)
+/// checks this first so an oversized input surfaces as an error instead of
+/// tripping the [`with_len_u16`] assertion.
 pub(crate) fn extensions_fit(extensions: &[RawExtension]) -> bool {
     let mut total: usize = 0;
     for (_, data) in extensions {
@@ -178,8 +176,7 @@ impl ClientHello {
 
     /// Fallible [`Self::encode`]: returns `Err(HandshakeFailure)` instead of
     /// panicking when a field would overflow its wire length prefix. Use
-    /// whenever the hello carries bytes a peer can influence (an HRR
-    /// `cookie`, a server-issued session ticket).
+    /// whenever the hello carries bytes a peer can influence (an HRR `cookie`).
     pub(crate) fn try_encode(&self) -> Result<Vec<u8>, Error> {
         if self.session_id.len() > 0xFF
             || self.cipher_suites.len() > 0xFFFF / 2
@@ -330,66 +327,53 @@ impl KeyUpdate {
     }
 }
 
-/// A `NewSessionTicket` handshake message (RFC 8446 §4.6.1).
-///
-/// Servers may issue one or more of these any time after the handshake to
-/// enable PSK resumption on subsequent connections. The `extensions` field
-/// most commonly carries the `early_data` extension with the server's
-/// maximum-early-data budget.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Checks the body of a `NewSessionTicket` (RFC 8446 §4.6.1), of which nothing
+/// is kept: no session is ever resumed. The lifetime is not judged, since it
+/// limits only a client that stores the ticket.
+pub(crate) fn validate_new_session_ticket(body: &[u8]) -> Result<(), Error> {
+    let mut c = ReadCursor::new(body);
+    let _ticket_lifetime = c.u32()?;
+    let _ticket_age_add = c.u32()?;
+    let _ticket_nonce = c.vec_u8()?;
+    if c.vec_u16()?.is_empty() {
+        return Err(Error::Decode);
+    }
+    let extensions = parse_extensions(c.vec_u16()?)?;
+    c.expect_empty()?;
+    for (ty, body) in &extensions {
+        ext::check_request(*ty, ext::ServerMessage::NewSessionTicket)?;
+        // `uint32 max_early_data_size` (§4.2.10).
+        if *ty == ExtensionType::EARLY_DATA && body.len() != 4 {
+            return Err(Error::Decode);
+        }
+    }
+    Ok(())
+}
+
+/// A `NewSessionTicket`, for tests that play a server that sends one.
+#[cfg(test)]
 pub(crate) struct NewSessionTicket {
-    /// Hint, in seconds, for how long the ticket may be reused (max 7 days).
     pub(crate) ticket_lifetime: u32,
-    /// Randomizer added to the client's reported ticket-age before sending,
-    /// so age values do not link the same ticket across resumptions.
     pub(crate) ticket_age_add: u32,
-    /// Per-ticket nonce, used in `HKDF-Expand-Label(rms, "resumption", nonce)`
-    /// to derive the PSK.
     pub(crate) ticket_nonce: Vec<u8>,
-    /// Opaque ticket bytes - the client presents these unchanged on resume.
     pub(crate) ticket: Vec<u8>,
-    /// Per-ticket extensions (typically `early_data` only).
     pub(crate) extensions: Vec<RawExtension>,
 }
 
+#[cfg(test)]
 impl NewSessionTicket {
     /// Encodes the full handshake message (type + length + body).
-    // Used by the server-side NST emission (lands in a follow-up commit) and
-    // by codec tests; keep available.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         put_u8(&mut out, hs_type::NEW_SESSION_TICKET);
         with_len_u24(&mut out, |b| {
-            put_u32(b, self.ticket_lifetime);
-            put_u32(b, self.ticket_age_add);
+            b.extend_from_slice(&self.ticket_lifetime.to_be_bytes());
+            b.extend_from_slice(&self.ticket_age_add.to_be_bytes());
             with_len_u8(b, |b| b.extend_from_slice(&self.ticket_nonce));
             with_len_u16(b, |b| b.extend_from_slice(&self.ticket));
             encode_extensions(b, &self.extensions);
         });
         out
-    }
-
-    /// Decodes a `NewSessionTicket` from a handshake message body.
-    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        let ticket_lifetime = c.u32()?;
-        let ticket_age_add = c.u32()?;
-        let ticket_nonce = c.vec_u8()?.to_vec();
-        let ticket = c.vec_u16()?.to_vec();
-        // RFC 8446 §4.6.1: ticket length is `1..2^16-1`; zero-length tickets
-        // are not permitted.
-        if ticket.is_empty() {
-            return Err(Error::Decode);
-        }
-        let extensions = parse_extensions(c.vec_u16()?)?;
-        c.expect_empty()?;
-        Ok(NewSessionTicket {
-            ticket_lifetime,
-            ticket_age_add,
-            ticket_nonce,
-            ticket,
-            extensions,
-        })
     }
 }
 
@@ -524,45 +508,33 @@ mod tests {
     }
 
     #[test]
-    fn new_session_ticket_roundtrip() {
-        let nst = NewSessionTicket {
-            ticket_lifetime: 7200,
-            ticket_age_add: 0x12345678,
-            ticket_nonce: alloc::vec![0xa1, 0xa2],
-            ticket: alloc::vec![0xb0; 48],
-            // No extensions for the standard case.
-            extensions: Vec::new(),
+    fn a_session_ticket_is_held_to_its_form() {
+        let ticket = |ticket: &[u8], extensions: Vec<RawExtension>| {
+            NewSessionTicket {
+                ticket_lifetime: 7200,
+                ticket_age_add: 0x12345678,
+                ticket_nonce: alloc::vec![0xa1, 0xa2],
+                ticket: ticket.to_vec(),
+                extensions,
+            }
+            .encode()
         };
-        let bytes = nst.encode();
-        assert_eq!(bytes[0], hs_type::NEW_SESSION_TICKET);
-        let mut c = ReadCursor::new(&bytes);
-        let (ty, body) = read_handshake(&mut c).unwrap();
-        assert_eq!(ty, hs_type::NEW_SESSION_TICKET);
-        assert_eq!(NewSessionTicket::decode(body).unwrap(), nst);
-    }
-
-    #[test]
-    fn new_session_ticket_rejects_empty_ticket() {
-        // ticket_lifetime=0, ticket_age_add=0, nonce=[], ticket=[], extensions=[]
-        let body = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(NewSessionTicket::decode(&body).is_err());
-    }
-
-    #[test]
-    fn new_session_ticket_with_early_data_ext() {
-        // RFC 8446 §4.6.1: NST extensions may contain `early_data` carrying
-        // a u32 max_early_data_size.
-        let nst = NewSessionTicket {
-            ticket_lifetime: 3600,
-            ticket_age_add: 0xdeadbeef,
-            ticket_nonce: alloc::vec![1, 2, 3, 4],
-            ticket: alloc::vec![0xcc; 100],
-            extensions: alloc::vec![(
-                ExtensionType(0x002a),               // early_data
-                alloc::vec![0x00, 0x00, 0x40, 0x00], // max_early_data_size = 16384
-            )],
-        };
-        let body = &nst.encode()[4..]; // skip type + 3-byte length
-        assert_eq!(NewSessionTicket::decode(body).unwrap(), nst);
+        let early = |body: &[u8]| alloc::vec![(ExtensionType::EARLY_DATA, body.to_vec())];
+        let plain = ticket(&[0xb0; 48], Vec::new());
+        assert_eq!(plain[0], hs_type::NEW_SESSION_TICKET);
+        let trailing = [&plain[..], &[0]].concat();
+        let twice = [early(&[0; 4]), early(&[0; 4])].concat();
+        for (message, expected) in [
+            (plain.clone(), Ok(())),
+            (ticket(&[1], early(&[0, 0, 0x40, 0])), Ok(())),
+            (ticket(&[], Vec::new()), Err(Error::Decode)),
+            (ticket(&[1], early(&[])), Err(Error::Decode)),
+            (ticket(&[1], early(&[0; 5])), Err(Error::Decode)),
+            (ticket(&[1], twice), Err(Error::IllegalParameter)),
+            (plain[..plain.len() - 1].to_vec(), Err(Error::Decode)),
+            (trailing, Err(Error::Decode)),
+        ] {
+            assert_eq!(validate_new_session_ticket(&message[4..]), expected);
+        }
     }
 }

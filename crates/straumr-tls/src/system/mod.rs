@@ -26,7 +26,7 @@ mod windows;
 /// # Ok(()) }
 /// ```
 ///
-/// On Windows every full handshake asks CryptoAPI, so enterprise roots, roots
+/// On Windows every handshake asks CryptoAPI, so enterprise roots, roots
 /// Windows downloads on demand and the Disallowed store of the machine apply. The stores are those of the account the
 /// process runs as, which include the machine's and the enterprise's. A
 /// certificate below the root that is known to be revoked is refused. If
@@ -38,7 +38,7 @@ mod windows;
 /// under the limits Windows itself has. The call blocks the thread that feeds
 /// the connection and no timeout interrupts it, see [`blocks`](Self::blocks).
 ///
-/// On macOS each full handshake evaluates the server with Security.framework
+/// On macOS each handshake evaluates the server with Security.framework
 /// and the current keychain trust settings. This can block, including while
 /// fetching missing intermediates. Caller-supplied roots with existing trust
 /// settings are evaluated under those settings. Explicit file sources use the built-in
@@ -57,7 +57,7 @@ mod windows;
 /// document; a list that looks different is a refusal.
 ///
 /// With platform trust on Windows or macOS, other trust settings in the same
-/// configuration, such as roots, CRLs, raw keys, a fixed time or a changed
+/// configuration, such as roots, CRLs, a fixed time or a changed
 /// signature policy, make [`ConfigBuilder::build`] fail with
 /// [`PlatformVerifierConflict`](crate::tls::ConfigError::PlatformVerifierConflict).
 #[derive(Clone)]

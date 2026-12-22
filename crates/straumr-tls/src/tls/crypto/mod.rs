@@ -20,14 +20,12 @@ pub(crate) use aead::{
 };
 #[allow(unused_imports)]
 pub(crate) use hash::Transcript;
-// External PSKs specify their hash explicitly.
-pub use schedule::HashAlg;
 #[cfg(test)]
-pub(crate) use schedule::finished_key;
+pub(crate) use schedule::HashAlg;
 #[allow(unused_imports)]
 pub(crate) use schedule::{
     KeySchedule, Secret, expand_label_dyn, extract, finished_verify_data, next_traffic_secret,
-    psk_binder, psk_from_resumption, tls_exporter, verify_finished,
+    tls_exporter, verify_finished,
 };
 #[allow(unused_imports)]
 pub(crate) use sign::{certificate_verify_content, verify_signature, verify_signature_tls12};

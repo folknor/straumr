@@ -166,18 +166,17 @@ impl RecordCrypter12 {
         (client, server)
     }
 
-    /// The current sequence counter (next record's `seq_num`). Read by the
-    /// tests (asserting the on-wire explicit nonce) and by the established-
-    /// state export (`crate::tls::handover`).
+    /// The current sequence counter (next record's `seq_num`).
+    #[cfg(test)]
     pub(crate) fn seq(&self) -> u64 {
         self.seq
     }
 
     /// Positions the sequence counter at `seq`, the next record's `seq_num`.
-    /// Only for rebuilding an established connection from an exported
-    /// snapshot: the counter must resume exactly where the exporting process
-    /// stopped, or the GCM explicit nonce / ChaCha20 nonce would repeat.
-    pub(crate) fn set_seq(&mut self, seq: u64) {
+    /// Only for tests of the per-key limits: a counter that went back would
+    /// repeat a nonce.
+    #[cfg(test)]
+    pub(crate) fn set_seq_for_test(&mut self, seq: u64) {
         self.seq = seq;
     }
 
@@ -777,14 +776,6 @@ mod tests {
         }
     }
 
-    /// Test hook: fast-forward the sequence counter to exercise the per-key
-    /// cap without protecting tens of millions of records first.
-    impl RecordCrypter12 {
-        fn set_seq_for_test(&mut self, seq: u64) {
-            self.seq = seq;
-        }
-    }
-
     /// AES-GCM's per-key cap, shared with TLS 1.3.
     const MAX_RECORDS_GCM: u64 = AeadAlg::Aes128Gcm.max_tls_write_records_per_key();
 
@@ -852,7 +843,7 @@ mod tests {
         let ct = ContentType::ApplicationData;
         let alert = ContentType::Alert;
         let (mut writer, mut reader) = pair(AeadAlg::Aes128Gcm, &[1; 16], &[0; 4]);
-        writer.set_seq(MAX_RECORDS_GCM - 2);
+        writer.set_seq_for_test(MAX_RECORDS_GCM - 2);
         assert_eq!(
             writer.check_application_capacity(2),
             Err(Error::TooManyRecords)
@@ -867,7 +858,7 @@ mod tests {
         // authenticate at exactly the expected sequence and record version.
         let seq = MAX_RECORDS_GCM + 1;
         let data = writer.seal(seq, &RecordCrypter12::aad(seq, ct, 1), b"x");
-        reader.set_seq(seq);
+        reader.set_seq_for_test(seq);
         let mut wrong = header(ct, &data);
         wrong[2] = 1;
         assert_eq!(
@@ -883,8 +874,8 @@ mod tests {
             ContentType::ChangeCipherSpec,
         ] {
             let (mut w, mut r) = pair(AeadAlg::ChaCha20Poly1305, &[7; 32], &[0; 12]);
-            w.set_seq(u64::MAX - 1);
-            r.set_seq(u64::MAX - 1);
+            w.set_seq_for_test(u64::MAX - 1);
+            r.set_seq_for_test(u64::MAX - 1);
             let mut wire = Vec::new();
             w.encrypt_into(ty, ProtocolVersion::TLSv1_2, &[1, 0], &mut wire)
                 .unwrap();

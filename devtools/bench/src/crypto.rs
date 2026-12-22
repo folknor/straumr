@@ -105,7 +105,6 @@ impl Identity {
         let (key, kind) = match parsed {
             AnyPrivateKey::Rsa(k) => (SigningKey::Rsa(k), "rsa"),
             AnyPrivateKey::Ecdsa(k) => (SigningKey::Ecdsa(k), "ecdsa"),
-            AnyPrivateKey::Ed25519(k) => (SigningKey::Ed25519(k), "ed25519"),
             other => return Err(format!("{}: {other:?} cannot sign", key.display())),
         };
         let mut roots = RootCertStore::new();
@@ -240,8 +239,8 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     let mut s = Connection::server(&server).map_err(|e| format!("server: {e:?}"))?;
     let mut wire = Vec::new();
     handshake(&mut c, &mut s, &mut wire)?;
-    // The post-handshake flights (tickets and the like), so the window
-    // carries only application data.
+    // Whatever follows the handshake, so the window carries only
+    // application data.
     for _ in 0..2 {
         flight(&mut s, &mut c, &mut wire)?;
         flight(&mut c, &mut s, &mut wire)?;
@@ -358,9 +357,6 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
         let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
         let mut s = Connection::server(&server).map_err(|e| format!("server: {e:?}"))?;
         handshake(&mut c, &mut s, &mut wire)?;
-        if c.resumed() || s.resumed() {
-            return Err("a handshake resumed".to_owned());
-        }
         if c.negotiated_version() != Some(version) {
             return Err(format!("negotiated {:?}", c.negotiated_version()));
         }

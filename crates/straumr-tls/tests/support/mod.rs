@@ -1,5 +1,5 @@
 use straumr_tls::{
-    ec::{BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey},
+    ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
     rsa::BoxedRsaPrivateKey,
     tls::{RootCertStore, SigningKey},
@@ -11,7 +11,6 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
             BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_a.pem"))
                 .unwrap(),
         ),
-        "ed" => SigningKey::Ed25519(Ed25519PrivateKey::generate(&mut OsRng)),
         curve => SigningKey::Ecdsa(
             BoxedEcdsaPrivateKey::try_generate(
                 match curve {
@@ -52,7 +51,6 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
             (signer, pem_encode("PRIVATE KEY", &der))
         }
         SigningKey::Rsa(k) => (CertSigner::Rsa(k), k.to_pkcs8_pem()),
-        SigningKey::Ed25519(k) => (CertSigner::Ed25519(k), k.to_pkcs8_pem()),
         SigningKey::Ecdsa(k) => (CertSigner::Ecdsa(k), k.to_pkcs8_pem()),
         _ => panic!(),
     };

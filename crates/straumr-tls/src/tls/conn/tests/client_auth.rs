@@ -64,7 +64,7 @@ fn rsa_client_certificates_under_mtls() {
 }
 
 /// mTLS happy path: server requires a client cert, client presents an
-/// Ed25519 chain signed by a root the server trusts, both sides reach
+/// P-384 chain signed by a root the server trusts, both sides reach
 /// `Connected` and exchange app data.
 #[test]
 fn mtls_required_round_trip() {
@@ -73,17 +73,16 @@ fn mtls_required_round_trip() {
 
     let (server_config, server_cert_der) = rsa_server();
 
-    // Build an Ed25519 client cert + the root that signed it (here the
+    // Build a P-384 client cert + the root that signed it (here the
     // leaf is self-signed, so the leaf IS the trust anchor).
-    let mut crng_seed = HmacDrbg::<Sha256>::new(b"mtls-client-key", b"nonce", &[]);
-    let client_key = Ed25519PrivateKey::generate(&mut crng_seed);
+    let client_key = crate::test_util::p384_key(b"mtls-client-key");
     let client_name = DistinguishedName::common_name("mtls-client");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2034, 1, 1, 0, 0, 0),
     );
     let client_cert = Certificate::self_signed_general(
-        &CertSigner::Ed25519(&client_key),
+        &CertSigner::Ecdsa(&client_key),
         &client_name,
         &validity,
         1,
@@ -103,7 +102,7 @@ fn mtls_required_round_trip() {
     // Client trusts the server's cert.
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
-    let cc = EngineIdentity::with_ed25519(alloc::vec![client_cert_der], client_key);
+    let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
 
     let mut crng = HmacDrbg::<Sha256>::new(b"mtls-client-rng", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"mtls-server-rng", b"nonce", &[]);
@@ -147,10 +146,9 @@ fn mtls_rejects_untrusted_client() {
     let (server_config, server_cert_der) = rsa_server();
 
     // Trusted client root and an unrelated client cert.
-    let mut tk = HmacDrbg::<Sha256>::new(b"mtls-trusted-root", b"nonce", &[]);
-    let trusted_key = Ed25519PrivateKey::generate(&mut tk);
+    let trusted_key = crate::test_util::p384_key(b"mtls-trusted-root");
     let trusted_cert = Certificate::self_signed_general(
-        &CertSigner::Ed25519(&trusted_key),
+        &CertSigner::Ecdsa(&trusted_key),
         &DistinguishedName::common_name("trusted-root"),
         &Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -163,10 +161,9 @@ fn mtls_rejects_untrusted_client() {
     .unwrap();
     let trusted_der = trusted_cert.to_der().to_vec();
 
-    let mut uk = HmacDrbg::<Sha256>::new(b"mtls-untrusted", b"nonce", &[]);
-    let untrusted_key = Ed25519PrivateKey::generate(&mut uk);
+    let untrusted_key = crate::test_util::p384_key(b"mtls-untrusted");
     let untrusted_cert = Certificate::self_signed_general(
-        &CertSigner::Ed25519(&untrusted_key),
+        &CertSigner::Ecdsa(&untrusted_key),
         &DistinguishedName::common_name("untrusted"),
         &Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -187,7 +184,7 @@ fn mtls_rejects_untrusted_client() {
 
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
-    let cc = EngineIdentity::with_ed25519(alloc::vec![untrusted_der], untrusted_key);
+    let cc = EngineIdentity::with_ecdsa(alloc::vec![untrusted_der], untrusted_key);
 
     let mut crng = HmacDrbg::<Sha256>::new(b"mtls-bad-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"mtls-bad-server", b"nonce", &[]);
@@ -265,7 +262,6 @@ fn mtls_optional_no_cert() {
 /// ways.
 #[test]
 fn tls12_mtls_required_roundtrip() {
-    use crate::ec::Ed25519PrivateKey;
     use crate::tls::opts::EngineIdentity;
     use crate::x509::CertSigner;
 
@@ -273,16 +269,15 @@ fn tls12_mtls_required_roundtrip() {
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
 
-    // Build a self-signed Ed25519 client cert.
-    let mut crng_seed = HmacDrbg::<Sha256>::new(b"mtls12-client-key", b"nonce", &[]);
-    let client_key = Ed25519PrivateKey::generate(&mut crng_seed);
+    // Build a self-signed P-384 client cert.
+    let client_key = crate::test_util::p384_key(b"mtls12-client-key");
     let client_name = DistinguishedName::common_name("mtls12-client");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2034, 1, 1, 0, 0, 0),
     );
     let client_cert = Certificate::self_signed_general(
-        &CertSigner::Ed25519(&client_key),
+        &CertSigner::Ecdsa(&client_key),
         &client_name,
         &validity,
         1,
@@ -298,7 +293,7 @@ fn tls12_mtls_required_roundtrip() {
         .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true)))
         .configure(|opts| opts.verification_time = Some(fixture_time()));
 
-    let cc = EngineIdentity::with_ed25519(alloc::vec![client_cert_der], client_key);
+    let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
     let client_cfg =
         client_config12(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
 
@@ -393,7 +388,6 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
 /// path as the required case, both sides finish.
 #[test]
 fn tls12_mtls_optional_with_cert() {
-    use crate::ec::Ed25519PrivateKey;
     use crate::tls::opts::EngineIdentity;
     use crate::x509::CertSigner;
 
@@ -401,14 +395,13 @@ fn tls12_mtls_optional_with_cert() {
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
 
-    let mut crng_seed = HmacDrbg::<Sha256>::new(b"mtls12-opt-c-key", b"nonce", &[]);
-    let client_key = Ed25519PrivateKey::generate(&mut crng_seed);
+    let client_key = crate::test_util::p384_key(b"mtls12-opt-c-key");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2034, 1, 1, 0, 0, 0),
     );
     let client_cert = Certificate::self_signed_general(
-        &CertSigner::Ed25519(&client_key),
+        &CertSigner::Ecdsa(&client_key),
         &DistinguishedName::common_name("mtls12-opt"),
         &validity,
         1,
@@ -424,7 +417,7 @@ fn tls12_mtls_optional_with_cert() {
         .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, false)))
         .configure(|opts| opts.verification_time = Some(fixture_time()));
 
-    let cc = EngineIdentity::with_ed25519(alloc::vec![client_cert_der], client_key);
+    let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
     let mut crng = HmacDrbg::<Sha256>::new(b"mtls12-opt-c-rng", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"mtls12-opt-s-rng", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
@@ -535,7 +528,7 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
     const ECDSA_SHA1: u16 = 0x0203;
 
     let (server_config, server_cert_der) = rsa_server();
-    let (client_cert_der, _client_key) = ed25519_client_cert(b"cv-scheme");
+    let (client_cert_der, _client_key) = p384_client_cert(b"cv-scheme");
     let mut server_roots = RootCertStore::new();
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let server_config = server_config
@@ -547,7 +540,7 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
     // `WaitClientCertVerify`.
     let cc = EngineIdentity::with_external(
         alloc::vec![client_cert_der],
-        alloc::vec![crate::tls::codec::SignatureScheme::ED25519],
+        alloc::vec![crate::tls::codec::SignatureScheme::ECDSA_SECP384R1_SHA384],
     );
     let mut crng = HmacDrbg::<Sha256>::new(b"cv-scheme-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"cv-scheme-s", b"nonce", &[]);

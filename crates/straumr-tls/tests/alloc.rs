@@ -92,7 +92,7 @@ fn pair(version: straumr_tls::tls::ProtocolVersion) -> (Connection, Connection) 
         }
         assert!(!a.is_empty() || !b.is_empty(), "handshake stalled");
     }
-    // Session tickets and the like, so the rounds below carry only data.
+    // Whatever follows the handshake, so the rounds below carry only data.
     for _ in 0..2 {
         let b = s.pop().unwrap();
         if !b.is_empty() {

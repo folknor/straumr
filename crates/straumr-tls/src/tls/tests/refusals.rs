@@ -228,9 +228,6 @@ impl crate::tls::Clock for Stopped {
     fn unix_seconds(&self) -> Option<u64> {
         None
     }
-    fn monotonic(&self) -> std::time::Instant {
-        std::time::Instant::now()
-    }
 }
 
 /// Without a time nothing can be judged, whoever would do it, and nobody's

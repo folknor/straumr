@@ -172,7 +172,7 @@ impl Certificate {
 
     /// Issues a self-signed certificate carrying a `subjectAltName` with the
     /// given dNSName entries, signed by any [`AnyPrivateKey`] capable of
-    /// signing (RSA, ECDSA, Ed25519). A key-agreement key (X25519) returns [`Error::UnsupportedAlgorithm`].
+    /// signing (RSA, ECDSA). A key-agreement key (X25519) returns [`Error::UnsupportedAlgorithm`].
     pub fn self_signed_with_sans(
         key: &AnyPrivateKey,
         subject: &DistinguishedName,

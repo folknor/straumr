@@ -55,7 +55,7 @@ fn hybrid_only_groups_exclude_tls12_before_building_engines() {
 /// A version-spanning (auto) server negotiates TLS 1.3 with a 1.3 client.
 #[test]
 fn auto_server_completes_with_tls13_client() {
-    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg()).unwrap();
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
@@ -85,7 +85,7 @@ fn auto_server_completes_with_tls12_client() {
 #[test]
 fn pinned_tls13_server_rejects_tls12_client() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
     drop(client.drive());
     let ch = client.pop().unwrap();
     assert!(!ch.is_empty());
@@ -125,7 +125,7 @@ fn auto_server_resolves_on_fragmented_client_hello() {
 /// spending parse budget on records that never advance the message.
 #[test]
 fn auto_server_rejects_zero_length_handshake_fragment() {
-    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg()).unwrap();
     drop(client.drive());
     let ch = client.pop().unwrap();
@@ -139,7 +139,7 @@ fn auto_server_rejects_zero_length_handshake_fragment() {
 #[test]
 fn auto_client_completes_with_tls13_server() {
     let mut client = Connection::client(&auto_client_cfg()).unwrap();
-    let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
     assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
@@ -178,7 +178,7 @@ fn auto_client_auto_server_prefers_tls13() {
 /// 1.2-only server - it offers no 1.2 suites, so there's no overlap.
 #[test]
 fn pinned_tls13_client_rejects_tls12_server() {
-    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&tls12_server_cfg()).unwrap();
     // The pure-1.3 ClientHello offers no 1.2 suite, so the 1.2-only server
     // (or the client, on the server's alert) MUST error out - they cannot

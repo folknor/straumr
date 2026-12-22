@@ -27,7 +27,7 @@ pub mod mlkem;
 pub mod rng;
 pub mod rsa;
 pub mod signature_registry;
-// The two roles share the connection state machine and handover helpers.
+// The two roles share the connection state machine.
 pub mod tls;
 
 /// ALPN protocol identifier for HTTP/1.1.
@@ -88,6 +88,12 @@ pub(crate) mod test_util {
                 (hi << 4) | lo
             })
             .collect()
+    }
+
+    /// The P-384 test key `label` names: the same key for the same label.
+    pub(crate) fn p384_key(label: &[u8]) -> crate::ec::BoxedEcdsaPrivateKey {
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(label, b"p384", &[]);
+        crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P384, &mut rng).unwrap()
     }
 
     /// A fixed 2048-bit RSA test key (32 limbs), parsed from an embedded

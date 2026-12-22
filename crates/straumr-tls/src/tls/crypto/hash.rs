@@ -41,9 +41,8 @@ impl Transcript {
     ///
     /// Post-handshake handshake messages - `KeyUpdate` (RFC 8446 §4.6.3) and
     /// `NewSessionTicket` (§4.6.1) - are not inputs to any transcript hash
-    /// this implementation computes: the last one needed is
-    /// `Hash(CH..client Finished)` for `resumption_master_secret`, taken at
-    /// the `Connected` transition. Continuing to buffer them would let a peer
+    /// this implementation computes: the last one needed covers the peer's
+    /// Finished, at the `Connected` transition. Continuing to buffer them would let a peer
     /// grow our heap for the life of the connection (five bytes per inbound
     /// `KeyUpdate`, never reclaimed) with no ceiling and no backpressure.
     ///

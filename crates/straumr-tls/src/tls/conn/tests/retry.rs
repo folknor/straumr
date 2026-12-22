@@ -202,8 +202,7 @@ fn rejects_sh_suite_switch_after_hrr() {
 
     // Control: the same flow with the HRR-pinned suite passes the pin
     // check and fails later for a different reason (the synthetic SH
-    // has neither key_share nor pre_shared_key - no key exchange at
-    // all, `missing_extension`), proving the rejection above is the pin.
+    // has no key_share, `missing_extension`), proving the rejection above is the pin.
     let mut client = fresh_client(b"hrr-suite-pin-ok");
     let _ch1 = client.write_tls();
     let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP256R1);
@@ -384,8 +383,8 @@ fn hello_retry_request_immutability_violation() {
     assert!(!ch2_record.is_empty(), "client must emit CH2");
 
     // Surgery on CH2: rewrite the `signature_algorithms` body to a
-    // single ED25519 entry so it differs from CH1 (which advertises
-    // the default broader set). u16 list_len(2) ‖ u16 ED25519(0x0807).
+    // single ecdsa_secp384r1_sha384 entry so it differs from CH1 (which
+    // advertises the default broader set). u16 list_len(2) ‖ u16 0x0503.
     let body = &ch2_record[5..];
     let mut c = ReadCursor::new(body);
     let (_ty, hsbody) = read_handshake(&mut c).unwrap();
@@ -393,7 +392,7 @@ fn hello_retry_request_immutability_violation() {
     let _ = ext::find; // keep import live across cfg combos
     for (t, b) in &mut ch2.extensions {
         if *t == ExtensionType::SIGNATURE_ALGORITHMS {
-            *b = alloc::vec![0x00, 0x02, 0x08, 0x07];
+            *b = alloc::vec![0x00, 0x02, 0x05, 0x03];
         }
     }
     let new_body = ch2.encode();
@@ -556,4 +555,124 @@ fn retry_record(selected_group: crate::tls::codec::NamedGroup) -> Vec<u8> {
     )
     .unwrap();
     out
+}
+
+/// The echo of `legacy_session_id` is checked on a HelloRetryRequest as on a
+/// ServerHello (RFC 8446 §4.1.3): this client sent an empty one.
+#[test]
+fn rejects_hrr_nonempty_session_id_echo() {
+    use crate::tls::codec::{ExtensionType, HRR_RANDOM, write_record};
+    let mut client = x25519_client(b"hrr-sid-client");
+    let _ch1 = client.write_tls();
+    let hrr = ServerHello {
+        random: HRR_RANDOM,
+        session_id: alloc::vec![0xAA; 32],
+        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+        extensions: alloc::vec![
+            (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+            (ExtensionType::COOKIE, alloc::vec![0, 1, 7]),
+        ],
+    };
+    let mut record = Vec::new();
+    write_record(
+        &mut record,
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        &hrr.encode(),
+    )
+    .unwrap();
+    client.read_tls(&record);
+    assert_eq!(client.process_new_packets(), Err(Error::IllegalParameter));
+}
+
+/// A ServerHello without a `key_share` leaves no key exchange, which is
+/// `missing_extension` (RFC 8446 §9.2) without a retry as well.
+#[test]
+fn client_refuses_a_server_hello_without_a_key_share() {
+    use crate::tls::codec::{ExtensionType, write_record};
+    let mut client = x25519_client(b"sh-no-share");
+    let _ch1 = client.write_tls();
+    let hello = ServerHello {
+        random: [0xAB; 32],
+        session_id: Vec::new(),
+        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+        extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04])],
+    };
+    let mut record = Vec::new();
+    write_record(
+        &mut record,
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        &hello.encode(),
+    )
+    .unwrap();
+    client.read_tls(&record);
+    assert_eq!(client.process_new_packets(), Err(Error::MissingExtension));
+}
+
+/// The compatibility `change_cipher_spec` follows the server's first handshake
+/// message (RFC 8446 §D.4), so it comes behind a HelloRetryRequest and not
+/// again behind the ServerHello, for a client that sent a session id.
+#[test]
+fn compatibility_ccs_follows_the_first_server_message() {
+    use crate::tls::codec::write_record;
+    for id in [Vec::new(), alloc::vec![0x5a; 32]] {
+        let compatible = !id.is_empty();
+        let (server_config, cert_der) = rsa_server();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert_der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(b"ccs-order-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"ccs-order-s", b"nonce", &[]);
+        let mut client = ClientConnection::new_with_offer_partial_shares(
+            client_config(roots),
+            loopback(),
+            &mut crng,
+            &[CipherSuite::AES_128_GCM_SHA256],
+            &[NamedGroup::X25519, NamedGroup::SECP384R1],
+            &[NamedGroup::X25519],
+        );
+        let mut server = ServerConnection::new(
+            server_config.with_preferred_key_exchange_group(crate::tls::NamedGroup::Secp384r1),
+            srng,
+        );
+        // Our own client sends no session id, so both hellos get it here.
+        let with_id = |record: &[u8]| {
+            let mut hello = decode_ch_record(record);
+            hello.session_id = id.clone();
+            let mut out = Vec::new();
+            write_record(
+                &mut out,
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                &hello.encode(),
+            )
+            .unwrap();
+            out
+        };
+        let types = |mut wire: &[u8]| {
+            let mut types = Vec::new();
+            while let Some(record) = read_record(wire).unwrap() {
+                types.push(record.content_type);
+                wire = &wire[record.len..];
+            }
+            types
+        };
+        server.read_tls(&with_id(&client.write_tls()));
+        server.process_new_packets().unwrap();
+        let retry = server.write_tls();
+        let mut expected = alloc::vec![ContentType::Handshake];
+        if compatible {
+            expected.push(ContentType::ChangeCipherSpec);
+        }
+        assert_eq!(types(&retry), expected);
+        client.read_tls(&retry_record(NamedGroup::SECP384R1));
+        client.process_new_packets().unwrap();
+        let second = client.write_tls();
+        let hello = read_record(&second).unwrap().unwrap().len;
+        server.read_tls(&with_id(&second[..hello]));
+        server.process_new_packets().unwrap();
+        let flight = types(&server.write_tls());
+        assert_eq!(flight[0], ContentType::Handshake);
+        assert_eq!(flight.contains(&ContentType::ChangeCipherSpec), !compatible);
+    }
 }

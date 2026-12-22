@@ -6,8 +6,8 @@ use super::*;
 /// accepted byte.
 #[test]
 fn send_without_pop_is_bounded() {
-    let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
-    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     drive_pair(&mut client, &mut server);
     let chunk = alloc::vec![0x61u8; 64 * 1024];
     let mut accepted = 0usize;
@@ -57,7 +57,7 @@ fn tls12_initial_record_uses_compatibility_version_only_for_client_hello() {
 fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
     for (c, s) in [
         (tls12_client_cfg(), tls12_server_cfg()),
-        (tls13_client_cfg(None), tls13_server_cfg(false)),
+        (tls13_client_cfg(), tls13_server_cfg()),
     ] {
         let mut client = Connection::client(&c).unwrap();
         let mut server = Connection::server(&s).unwrap();
@@ -83,7 +83,7 @@ fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
 /// checks the handshake still completes.
 #[test]
 fn auto_server_resolves_a_client_hello_in_one_byte_records_fed_bytewise() {
-    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg()).unwrap();
     drop(client.drive());
     let ch = client.pop().unwrap();

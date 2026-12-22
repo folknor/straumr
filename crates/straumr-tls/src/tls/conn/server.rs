@@ -14,185 +14,35 @@
 //! `Finished`). It then verifies the client's `Finished` and switches to the
 //! application traffic keys.
 
-use super::PskOutcome;
 use super::common::{CloseReason, Closed};
 use super::common::{Engine13, drive13};
 use super::record13::{ConnectionCore, TrafficSecrets};
 #[cfg(test)]
-use super::resume::FixedClock;
-use super::resume::server::{TicketDomain, TicketPolicy};
-#[cfg(test)]
-use super::resume::ticket13::{
-    TICKET13_AAD, TICKET13_FORMAT, TICKET13_FORMAT_AUTH, TICKET13_FORMAT_SUITE, ticket13_aad,
-};
-use super::resume::ticket13::{TicketPlaintext, decrypt_ticket, seal_ticket13};
-#[cfg(test)]
-use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
+use crate::ec::BoxedEcdsaPrivateKey;
 use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
 use crate::ec::{BoxedEcdhPrivateKey, CurveId};
-#[cfg(test)]
-use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
-#[cfg(test)]
-use crate::hash::{Hmac, Sha256};
 use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
 use crate::rng::RngCore;
 #[cfg(test)]
 use crate::rsa::BoxedRsaPrivateKey;
+use crate::tls::SupportedCipherSuite;
 #[cfg(test)]
 use crate::tls::codec::CipherSuite;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, ClientHello, ExtensionType, HRR_RANDOM, NamedGroup,
-    NewSessionTicket, Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake,
-    with_len_u16, with_len_u24,
+    CertificateFormat, CertificateList, ClientHello, ExtensionType, HRR_RANDOM, NamedGroup, Random,
+    ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake, with_len_u16, with_len_u24,
 };
-#[cfg(test)]
-use crate::tls::crypto::finished_key;
 use crate::tls::crypto::{
-    HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
-    finished_verify_data, kex, psk_binder, psk_from_resumption, tls_exporter,
+    KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
+    finished_verify_data, kex, tls_exporter,
 };
-use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode};
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
-use crate::tls::{CertType, SupportedCipherSuite};
 use alloc::vec::Vec;
 
-use crate::ct::ConstantTimeEq;
+use std::sync::Arc;
 
-use std::sync::{Arc, Mutex};
-
-use crate::tls::limits::{
-    MAX_PSK_IDENTITIES, MAX_SESSION_TICKET_LEN, MAX_TICKET_AGE_DEVIATION_MS,
-    MIN_SKIP_EARLY_DATA_BUDGET, REPLAY_WINDOW_DEFAULT_CAPACITY, REPLAY_WINDOW_RETENTION_MS,
-    SKIP_EARLY_DATA_OVERHEAD,
-};
-
-/// A shared anti-replay set for 0-RTT (RFC 8446 §8). Each connection that
-/// accepts a PSK binder records it here; a binder already in the set is
-/// refused for 0-RTT (the handshake proceeds with 1-RTT instead).
-///
-/// Every server has one. Unless [`ConfigBuilder::replay_window`] installs
-/// another, a server uses the process-wide window ([`ReplayWindow::shared`]),
-/// so two separately built configurations accepting the same ticket key
-/// still refuse each other's replays. A window of its own is for a server
-/// whose tickets no other configuration in the process can open, or one
-/// that needs a different capacity.
-///
-/// Entries live for the longest a captured flight can still pass the §8.2
-/// ticket-age freshness check (twice the allowed ticket-age deviation plus a
-/// second), and only *expired* entries are ever evicted. When the set is
-/// full of live entries, 0-RTT is refused (1-RTT fallback, reported as
-/// `TlsReplayWindowFull`) rather than making room: evicting a live binder
-/// to admit a new one would let an attacker with a single valid ticket
-/// flood the window with fresh binders, flush a victim's binder, and replay
-/// the victim's captured early data. This is still a best-effort defense:
-/// the spec acknowledges that 0-RTT is inherently replayable across
-/// processes and servers that do not share state.
-///
-/// Capacity is the only knob. The retention follows from the ticket-age
-/// deviation the freshness check allows, and that deviation bounds how long
-/// a captured flight stays replayable: a knob for either would let a caller
-/// widen the replay exposure or open a gap between the window and the
-/// check it backs up. Time is read from [`Clock::monotonic`], which a
-/// caller (or a test) may supply through the configuration.
-///
-/// [`ConfigBuilder::replay_window`]: crate::tls::ConfigBuilder::replay_window
-/// [`Clock::monotonic`]: crate::tls::Clock::monotonic
-#[derive(Clone)]
-pub struct ReplayWindow {
-    inner: Arc<Mutex<ReplayWindowInner>>,
-}
-
-impl core::fmt::Debug for ReplayWindow {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("ReplayWindow(..)")
-    }
-}
-
-struct ReplayWindowInner {
-    /// The binders held, each stored once and shared with `order`.
-    seen: std::collections::HashSet<Arc<[u8]>>,
-    /// Insertion order, each with the instant its entry expires. Insertions
-    /// are timestamped monotonically, so the front is always the oldest and
-    /// expiry sweeps stop at the first live entry.
-    order: std::collections::VecDeque<(Arc<[u8]>, std::time::Instant)>,
-    cap: usize,
-}
-
-impl Default for ReplayWindow {
-    fn default() -> Self {
-        ReplayWindow::with_capacity(REPLAY_WINDOW_DEFAULT_CAPACITY)
-    }
-}
-
-impl ReplayWindow {
-    /// A fresh anti-replay set of its own, with the default capacity (16 Ki
-    /// live binders).
-    pub fn new() -> Self {
-        ReplayWindow::default()
-    }
-
-    /// The process-wide window every server uses unless it was given one of
-    /// its own. Clones share one set.
-    pub fn shared() -> Self {
-        static SHARED: std::sync::OnceLock<ReplayWindow> = std::sync::OnceLock::new();
-        SHARED.get_or_init(ReplayWindow::new).clone()
-    }
-
-    /// A fresh anti-replay set holding at most `cap` live binders (at least
-    /// one). Once full, 0-RTT is refused until entries expire: size it for
-    /// the expected 0-RTT handshake rate over about 21 seconds.
-    pub fn with_capacity(cap: usize) -> Self {
-        ReplayWindow {
-            inner: Arc::new(Mutex::new(ReplayWindowInner {
-                seen: Default::default(),
-                order: Default::default(),
-                cap: cap.max(1),
-            })),
-        }
-    }
-
-    /// Whether two handles share one set.
-    #[cfg(test)]
-    pub(crate) fn same_as(&self, other: &ReplayWindow) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    /// Records `binder` and returns whether it was a new entry. `true` means
-    /// the connection may accept 0-RTT; `false` indicates a replay - or a
-    /// window full of live binders, in which case 0-RTT is refused (fail
-    /// closed) rather than a live binder evicted.
-    fn check_and_insert_at(&self, binder: &[u8], now: std::time::Instant) -> bool {
-        // A panic may leave the expiry queue and the seen set out of sync.
-        // Refuse early data while allowing the handshake to proceed.
-        let Ok(mut inner) = self.inner.lock() else {
-            return false;
-        };
-        // Sweep expired entries first: they can no longer pass the
-        // freshness check, so they are only occupying capacity.
-        while let Some((_, expiry)) = inner.order.front()
-            && *expiry <= now
-        {
-            if let Some((old, _)) = inner.order.pop_front() {
-                inner.seen.remove(&old);
-            }
-        }
-        if inner.seen.contains(binder) {
-            return false;
-        }
-        if inner.order.len() >= inner.cap {
-            drop(inner);
-            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsReplayWindowFull);
-            return false;
-        }
-        let expiry = now + std::time::Duration::from_millis(REPLAY_WINDOW_RETENTION_MS);
-        let binder: Arc<[u8]> = Arc::from(binder);
-        inner.seen.insert(Arc::clone(&binder));
-        inner.order.push_back((binder, expiry));
-        true
-    }
-}
-
+use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
 /// Configuration for a TLS server: a certificate chain and its signing key.
 ///
 /// `pub(crate)`: external users build a [`crate::tls::Config`] and call
@@ -200,16 +50,6 @@ impl ReplayWindow {
 pub(crate) struct ServerConfig {
     pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
     identity: Arc<crate::tls::opts::EngineIdentity>,
-    /// Maximum 0-RTT payload (`max_early_data_size`) the server accepts on a
-    /// resumed connection. `None` (default) disables 0-RTT: the server does
-    /// not advertise it in NewSessionTickets and does not accept early
-    /// data even if offered.
-    pub(crate) max_early_data_size: Option<core::num::NonZeroU32>,
-    /// The anti-replay set: a binder presented twice within the
-    /// [`REPLAY_WINDOW_RETENTION_MS`] freshness horizon is refused for
-    /// 0-RTT, as is any binder while the set is full of live entries.
-    /// Defaults to the process-wide [`ReplayWindow::shared`].
-    pub(crate) replay_window: ReplayWindow,
     /// The DER-encoded CRL to staple on an X.509 leaf for a client that asks
     /// for one (this crate's private extension `STAPLED_CRL`).
     /// `Config::validate` made sure that a client can read it and that it
@@ -234,27 +74,9 @@ pub(crate) struct ServerConfig {
     pub(crate) groups: Vec<NamedGroup>,
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<SuiteParams>,
-    /// PSK key-exchange modes (RFC 8446 §4.2.9) this server is willing to
-    /// select, in ITS preference order; `psk_dhe_ke` alone by default. A
-    /// PSK is accepted only in a mode listed here that the client also
-    /// advertised, and tickets are issued only to clients that advertised
-    /// one of them. See [`crate::tls::Config::psk_modes`].
-    pub(crate) psk_modes: Vec<PskKeyExchangeMode>,
-    /// Externally provisioned PSKs (RFC 8446 §4.2.11), looked up by the
-    /// identities a ClientHello offers. See
-    /// [`crate::tls::Config::external_psks`].
-    pub(crate) external_psks: Vec<ExternalPsk>,
 }
 
 impl ServerConfig {
-    fn rejected_early_data_budget(&self) -> usize {
-        (self
-            .max_early_data_size
-            .map_or(0, core::num::NonZeroU32::get) as usize)
-            .max(MIN_SKIP_EARLY_DATA_BUDGET)
-            .saturating_add(SKIP_EARLY_DATA_OVERHEAD)
-    }
-
     #[cfg(test)]
     fn with_groups(mut self, groups: Vec<NamedGroup>) -> Self {
         self.groups = groups;
@@ -266,7 +88,7 @@ impl ServerConfig {
         Self::from_common(
             Arc::default(),
             Arc::new(crate::tls::opts::EngineIdentity::from_key(
-                crate::tls::CertChain::new(cert_chain),
+                crate::tls::CertChain::new(cert_chain).unwrap(),
                 key,
             )),
         )
@@ -278,8 +100,6 @@ impl ServerConfig {
         ServerConfig {
             common,
             identity,
-            max_early_data_size: None,
-            replay_window: ReplayWindow::shared(),
             stapled_crl: None,
             #[cfg(test)]
             chain_ocsp_responses: Vec::new(),
@@ -287,8 +107,6 @@ impl ServerConfig {
             preferred_key_exchange_group: None,
             groups: NamedGroup::TLS13.to_vec(),
             cipher_suites: default_suites(crate::tls::ProtocolVersion::TLSv1_3),
-            psk_modes: alloc::vec![PskKeyExchangeMode::PskDheKe],
-            external_psks: Vec::new(),
         }
     }
 
@@ -306,13 +124,6 @@ impl ServerConfig {
     #[cfg(test)]
     pub fn with_ecdsa(cert_chain: Vec<Vec<u8>>, key: BoxedEcdsaPrivateKey) -> Self {
         Self::from_key(cert_chain, SigningKey::Ecdsa(key))
-    }
-
-    /// A configuration presenting `cert_chain` (leaf first) and signing with an
-    /// Ed25519 private `key`.
-    #[cfg(test)]
-    pub fn with_ed25519(cert_chain: Vec<Vec<u8>>, key: Ed25519PrivateKey) -> Self {
-        Self::from_key(cert_chain, SigningKey::Ed25519(key))
     }
 
     /// A configuration presenting `cert_chain` (leaf first) whose
@@ -338,37 +149,6 @@ impl ServerConfig {
     /// client to redo CH with a share for this group.
     pub fn with_preferred_key_exchange_group(mut self, g: crate::tls::NamedGroup) -> Self {
         self.preferred_key_exchange_group = Some(g);
-        self
-    }
-
-    #[cfg(test)]
-    /// Enables 0-RTT: accept up to `max` bytes of early data on resumed
-    /// connections, and advertise that budget in emitted NewSessionTickets.
-    /// 0-RTT data is replayable by an active attacker; it is delivered
-    /// only through [`ServerConnection::take_early_data`] (never through
-    /// `take_received_plaintext`) and callers should only act on it when
-    /// doing so is idempotent.
-    ///
-    /// Anti-replay (RFC 8446 §8): the server always enforces the §8.2
-    /// ticket-age freshness window (~10 s), which bounds how long a
-    /// captured 0-RTT flight stays replayable but does NOT detect replays
-    /// inside that window. The replay window does, within this process:
-    /// the process-wide one unless [`Self::with_replay_window`] installs
-    /// another.
-    ///
-    /// A pinned certificate time disables both advertisement and acceptance
-    /// of early data, including when a replay window is installed.
-    pub fn with_max_early_data(mut self, max: u32) -> Self {
-        self.max_early_data_size = core::num::NonZeroU32::new(max);
-        self
-    }
-
-    #[cfg(test)]
-    /// Replaces the process-wide [`ReplayWindow`] with `window`. Every
-    /// configuration that accepts the same ticket key must use the same one,
-    /// or a binder seen by one is not refused by the other.
-    pub fn with_replay_window(mut self, window: ReplayWindow) -> Self {
-        self.replay_window = window;
         self
     }
 
@@ -407,15 +187,15 @@ enum State {
 }
 
 /// RFC 8446 §4.1.4. Keep every invariant extension, including unknown
-/// ones, in wire order. We never issue cookies. Binder verification uses
-/// the retry transcript separately and ages can change across the retry.
+/// ones, in wire order. We never issue cookies. PSKs are compared though none
+/// is ever selected: a client may drop those that do not fit the suite of the
+/// retry, but neither add nor reorder any. Ages and binders do change.
 struct Ch1Immutable {
     hello: ClientHello,
     identities: Vec<(Vec<u8>, usize)>,
 }
 
-/// Only the second ClientHello needs the original hello and requested
-/// group. Handover restores the completed outcome directly.
+/// Only the second ClientHello needs the original hello and requested group.
 enum Retry {
     Requested {
         group: NamedGroup,
@@ -437,13 +217,7 @@ impl Ch1Immutable {
             )
         });
         let identities = match ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY) {
-            Some(body) => {
-                let (ids, binders) = ext::parse_client_pre_shared_key(body)?;
-                ids.into_iter()
-                    .zip(binders)
-                    .map(|((id, _), binder)| (id, binder.len()))
-                    .collect()
-            }
+            Some(body) => ext::check_client_pre_shared_key(body)?,
             None => Vec::new(),
         };
         Ok(Self { hello, identities })
@@ -479,11 +253,7 @@ mod retry_tests {
 
     #[test]
     fn retry_keeps_unknown_extensions_and_psk_order() {
-        let psk = |id| {
-            ext::client_pre_shared_key_placeholder(&[(alloc::vec![id], 1, 32)])
-                .unwrap()
-                .0
-        };
+        let psk = |id: u8| ext::client_pre_shared_key(&[(&[id], 32)]);
         let mut hello = ClientHello {
             legacy_version: 0x0303,
             random: [1; 32],
@@ -505,6 +275,29 @@ mod retry_tests {
         first.verify_ch2_matches(&hello, 48).unwrap();
         hello.extensions[1] = psk(3);
         first.verify_ch2_matches(&hello, 32).unwrap();
+        let several = |ids: &[u8]| {
+            let ids: Vec<[u8; 1]> = ids.iter().map(|&id| [id]).collect();
+            let offered: Vec<(&[u8], usize)> = ids.iter().map(|id| (&id[..], 32)).collect();
+            ext::client_pre_shared_key(&offered)
+        };
+        let mut ordered = hello.clone();
+        ordered.extensions[1] = several(&[3, 4]);
+        let two = Ch1Immutable::from_ch(&ordered).unwrap();
+        two.verify_ch2_matches(&ordered, 32).unwrap();
+        for (ids, hash_len, expected) in [
+            (&[4, 3][..], 32, Err(Error::IllegalParameter)),
+            (&[4, 3], 48, Err(Error::IllegalParameter)),
+            (&[3, 4, 5], 32, Err(Error::IllegalParameter)),
+            (&[4], 32, Err(Error::IllegalParameter)),
+            (&[4], 48, Ok(())),
+        ] {
+            ordered.extensions[1] = several(ids);
+            assert_eq!(
+                two.verify_ch2_matches(&ordered, hash_len),
+                expected,
+                "{ids:?}"
+            );
+        }
         hello.extensions[0].1[0] = 8;
         assert_eq!(
             first.verify_ch2_matches(&hello, 32),
@@ -515,15 +308,13 @@ mod retry_tests {
 
 /// What checking the client's Finished needs, derived together at the end
 /// of our flight: the suite, the client handshake and application traffic
-/// secrets, our application traffic secret (whose key our Finished already
-/// installed for writing), and the schedule the resumption secret comes
-/// from.
+/// secrets, and our application traffic secret (whose key our Finished already
+/// installed for writing).
 struct ClientFinishKeys {
     suite: SuiteParams,
     handshake_secret: Secret,
     application_secret: Secret,
     server_application_secret: Secret,
-    ks: KeySchedule,
 }
 
 /// State stashed while the server flight is suspended awaiting an external
@@ -568,28 +359,6 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     /// Surfaced via [`peer_server_name`](Self::peer_server_name) so the
     /// caller can route on the requested hostname.
     peer_server_name: Option<alloc::string::String>,
-    psk: PskOutcome,
-    /// The modes the client advertised in `psk_key_exchange_modes` (wire
-    /// values; empty when it sent none). RFC 8446 §4.2.9: tickets are only
-    /// issued to a client that can use them.
-    client_psk_modes: Vec<u8>,
-    /// Set once after the handshake completes to drive one-shot
-    /// NewSessionTicket emission on the next process loop.
-    pending_nst: bool,
-    /// `resumption_master_secret`, computed at the client's Finished. Seed
-    /// for ticket PSKs.
-    rms: Option<Secret>,
-    /// True if we accepted 0-RTT on this handshake (peer offered early_data
-    /// in CH AND policy allows), for reporting and handover; the live
-    /// early-data window is the core's read epoch.
-    early_data_accepted: bool,
-    /// Test-only: leave `server_certificate_type` out of EncryptedExtensions
-    /// even though the client offered it - the behaviour of a server that
-    /// does not implement RFC 7250 and ignores the extension. Lets a
-    /// loopback test check that a client which offered only RawPublicKey
-    /// fails closed (RFC 7250 §4.2: absence means X.509).
-    #[cfg(test)]
-    suppress_server_cert_type_echo: bool,
     /// Signature scheme negotiated for our `CertificateVerify` (the key's fixed
     /// scheme, or - for an external key - the first advertised scheme the
     /// client also offered). Set while processing the ClientHello.
@@ -609,11 +378,6 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     /// report. `None` until then, and on a connection without client
     /// authentication.
     peer_signature_scheme: Option<SignatureScheme>,
-    /// On a PSK-resumed handshake whose ticket carried a client leaf: the
-    /// unix time that leaf was verified by the original full handshake
-    /// (see [`TicketPlaintext::client_auth_secs`]). Re-embedded, unchanged,
-    /// in the ticket this connection issues.
-    resumed_client_auth_secs: Option<u64>,
     #[cfg(test)]
     server_hs_secret: Option<Secret>,
 
@@ -626,31 +390,10 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     /// Whether the client asked for a stapled CRL. Not looked at without one
     /// to staple.
     peer_requested_crl: bool,
-    /// Whether the client offered the `server_certificate_type` extension
-    /// (RFC 7250 §4.2). When set, the server MUST echo the selection in
-    /// `EncryptedExtensions`; when unset, both peers default to X.509 and
-    /// no extension travels back.
-    peer_offered_server_cert_type: bool,
-    /// Whether `EncryptedExtensions` selects a type for the client's
-    /// certificate: the client offered some and we request one (RFC 7250
-    /// §4.2).
-    pub(super) answers_client_cert_type: bool,
-    /// Test hook: answer without a request, as some servers do.
-    #[cfg(test)]
-    pub(super) answers_unasked: bool,
-    /// The certificate type selected for the server's `Certificate` message
-    /// (`CertType::X509` or `CertType::RawPublicKey`). Default `X509`.
-    negotiated_server_cert_type: CertType,
-    /// The certificate type selected for any client `Certificate` message.
-    /// Default `X509`. Independent of the server-side type per RFC 7250 §3.
-    negotiated_client_cert_type: CertType,
 
     hrr: Option<Retry>,
     /// The group of the key share the ServerHello answered, once fixed.
     negotiated_group: Option<NamedGroup>,
-    /// The client offered 0-RTT (`early_data` in its ClientHello), whether
-    /// or not it was accepted.
-    early_data_offered: bool,
 }
 
 impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
@@ -674,31 +417,16 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             exporter_secret: None,
             alpn_negotiated: None,
             peer_server_name: None,
-            psk: PskOutcome::None,
-            client_psk_modes: Vec::new(),
-            pending_nst: false,
-            rms: None,
-            early_data_accepted: false,
-            #[cfg(test)]
-            suppress_server_cert_type_echo: false,
             client_cert_chain: None,
             client_leaf_key: None,
             peer_signature_scheme: None,
-            resumed_client_auth_secs: None,
             #[cfg(test)]
             server_hs_secret: None,
             peer_offered_ocsp_staple: false,
             peer_requested_crl: false,
-            peer_offered_server_cert_type: false,
-            answers_client_cert_type: false,
-            #[cfg(test)]
-            answers_unasked: false,
-            negotiated_server_cert_type: CertType::X509,
-            negotiated_client_cert_type: CertType::X509,
 
             hrr: None,
             negotiated_group: None,
-            early_data_offered: false,
         }
     }
 
@@ -709,16 +437,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     /// then feed the HRR bytes. The connection is left in
     /// `State::WaitClientHelloRetry` with `Retry::Requested` snapshotted for
     /// CH2 validation.
-    ///
-    /// When CH1 accepted ECH the HRR carries an `encrypted_client_hello`
-    /// extension whose 8-byte payload is the `hrr_accept_confirmation`
-    /// signal (draft-ietf-tls-esni-22 §7.2.1). The signal is built by
-    /// (1) emitting HRR with the extension payload zeroed, (2) computing
-    /// `Transcript-Hash(message_hash(Hash(inner_CH1)) || HRR_zero)`,
-    /// (3) feeding that hash into `hello_retry_request_signal` with the
-    /// inner CH1's random as IKM, and (4) patching the resulting 8 bytes
-    /// into the wire HRR before it goes on the transcript and the record
-    /// stream.
     fn emit_hello_retry_request(
         &mut self,
         ch: &ClientHello,
@@ -742,32 +460,23 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // before we feed HRR bytes.
         self.core.transcript.replace_with_message_hash();
 
-        // Build the HRR extension list. On an ECH-accepted CH1 we
-        // append an `encrypted_client_hello` extension carrying 8 zero
-        // bytes as the placeholder for the HRR signal (draft §7.2.1).
-        #[allow(unused_mut)]
-        let mut hrr_extensions = alloc::vec![
-            ext::hrr_key_share(selected_group),
-            ext::server_supported_versions(),
-        ];
-
-        #[allow(unused_mut)]
-        let mut hrr = ServerHello {
+        let hrr = ServerHello {
             random: HRR_RANDOM,
             session_id: ch.session_id.clone(),
             cipher_suite: suite.suite,
-            extensions: hrr_extensions,
+            extensions: alloc::vec![
+                ext::hrr_key_share(selected_group),
+                ext::server_supported_versions(),
+            ],
         }
         .encode();
 
-        // ECH HRR signal: compute over `(message_hash || HRR_with_zero_payload)`
-        // and patch the 8 signal bytes into the wire HRR. The transcript
-        // currently holds `message_hash(Hash(inner_CH1))` (we already
-        // called `replace_with_message_hash` above); we use
-        // `hash_with_appended` so the HRR-with-zeros doesn't pollute the
-        // real transcript before we patch.
-
         self.core.emit_handshake(&hrr);
+        // RFC 8446 §D.4: right after our first handshake message, which is
+        // this one, for a client in middlebox compatibility mode.
+        if !ch.session_id.is_empty() {
+            self.core.emit_ccs();
+        }
 
         // Stash CH1's binding so we can validate CH2 against it, the suite
         // we picked, and the group we asked for.
@@ -793,40 +502,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         self.peer_signature_scheme
     }
 
-    /// Whether the just-completed handshake accepted 0-RTT data from the
-    /// client. Always `false` on fresh handshakes.
-    pub fn early_data_accepted(&self) -> bool {
-        self.early_data_accepted
-    }
-
-    /// Whether the just-completed handshake resumed a prior session via PSK
-    /// (RFC 8446 §2.2). Always `false` for fresh handshakes, and for a
-    /// handshake under an external PSK, which resumes nothing.
-    pub fn psk_used(&self) -> bool {
-        self.psk.resumed()
-    }
-
-    /// The key-exchange mode of the PSK this handshake selected (RFC 8446
-    /// §4.2.9); `None` when it selected no PSK.
-    pub fn psk_key_exchange_mode(&self) -> Option<PskKeyExchangeMode> {
-        self.psk.mode()
-    }
-
-    /// The identity of the external PSK this handshake selected, if any.
-    pub fn external_psk_identity(&self) -> Option<&[u8]> {
-        self.psk.identity()
-    }
-
     /// The key-exchange group the ServerHello's `key_share` answered, once
     /// the ClientHello has been processed.
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
         self.negotiated_group
-    }
-
-    /// Whether the client offered 0-RTT data (RFC 8446 §4.2.10), accepted
-    /// or not.
-    pub fn early_data_offered(&self) -> bool {
-        self.early_data_offered
     }
 
     /// `true` when this server sent a HelloRetryRequest (RFC 8446 §4.1.4).
@@ -842,19 +521,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     /// Number of `KeyUpdate` messages this server has sent.
     pub fn sent_key_updates(&self) -> u32 {
         self.core.traffic().map_or(0, TrafficSecrets::sent)
-    }
-
-    /// RFC 7250: the negotiated `server_certificate_type` for this server's
-    /// own identity (`0` = X.509, the default; `2` = RawPublicKey).
-    pub fn negotiated_server_cert_type(&self) -> CertType {
-        self.negotiated_server_cert_type
-    }
-
-    /// RFC 7250: the negotiated `client_certificate_type` (`0` = X.509, the
-    /// default; `2` = RawPublicKey). Meaningful once a client certificate
-    /// was received.
-    pub fn negotiated_client_cert_type(&self) -> CertType {
-        self.negotiated_client_cert_type
     }
 
     /// RFC 8449: `true` when the client offered `record_size_limit` and this
@@ -939,7 +605,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     /// The `SignatureScheme` this server signs (or signed) its
     /// `CertificateVerify` under, chosen against the client's
     /// `signature_algorithms` when the ClientHello was processed. `None`
-    /// before that point and on a PSK handshake, which signs nothing.
+    /// before that point.
     #[cfg(test)]
     pub(crate) fn negotiated_signature_scheme(&self) -> Option<SignatureScheme> {
         self.negotiated_sig_scheme
@@ -995,14 +661,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         self.core.emit_unfragmented_application_data_for_test(data);
     }
 
-    /// Test hook: behave like a server that does not implement RFC 7250 -
-    /// negotiate as usual but never echo `server_certificate_type` in
-    /// EncryptedExtensions. See `suppress_server_cert_type_echo`.
-    #[cfg(test)]
-    pub(crate) fn suppress_server_cert_type_echo_for_test(&mut self) {
-        self.suppress_server_cert_type_echo = true;
-    }
-
     /// Test hook: fast-forward the write-side record sequence counter.
     #[cfg(test)]
     pub(crate) fn set_write_seq_for_test(&mut self, seq: u64) {
@@ -1031,10 +689,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     }
 
     /// Removes and returns any received application plaintext.
-    ///
-    /// Never includes 0-RTT early data: bytes the client sent under
-    /// `client_early_traffic_secret` are quarantined in their own buffer
-    /// and must be drained explicitly via [`Self::take_early_data`].
     #[cfg(test)]
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         self.core.take_received()
@@ -1045,19 +699,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     /// places, so nothing allocates.
     pub fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
         self.core.take_received_into(out)
-    }
-
-    /// Removes and returns any accepted 0-RTT early-data plaintext.
-    ///
-    /// Early data is **replayable by an active attacker** (RFC 8446 §8 /
-    /// Appendix E.5): an observer can re-send the captured ClientHello +
-    /// early-data flight to this or another server and have the same bytes
-    /// accepted again (subject to the configured anti-replay window).
-    /// Applications must only act on these bytes if doing so is idempotent.
-    /// Returns an empty vector when no early data was accepted or it has
-    /// already been drained.
-    pub fn take_early_data(&mut self) -> Vec<u8> {
-        self.core.take_early_data()
     }
 
     /// Queues a `close_notify`.
@@ -1115,23 +756,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             State::WaitClientHelloRetry => self.on_client_hello_retry(msg_type, body, msg),
             State::WaitClientCertificate => self.on_client_certificate(msg_type, body, msg),
             State::WaitClientCertVerify => self.on_client_cert_verify(msg_type, body, msg),
-            // Under accepted 0-RTT the client's records open under the early
-            // key until its EndOfEarlyData, which must come first.
-            State::WaitClientFinished if self.core.in_early_data() => {
-                if msg_type != hs_type::END_OF_EARLY_DATA {
-                    return Err(Error::UnexpectedMessage);
-                }
-                if !body.is_empty() {
-                    return Err(Error::IllegalParameter);
-                }
-                // The 0-RTT window closes: application records from here on
-                // are refused until the client Finished authenticates it.
-                self.core.end_early_data()?;
-                // Feed EOED into the transcript so client-Finished MAC
-                // matches the client's view.
-                self.core.transcript.update(msg);
-                Ok(())
-            }
             State::WaitClientFinished => self.on_client_finished(msg_type, body, msg),
             State::Connected => self.on_post_handshake(msg_type, body),
             _ => Err(Error::UnexpectedMessage),
@@ -1195,11 +819,16 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         if ext::find(&ch.extensions, ExtensionType(44)).is_some()
             || ext::find(&ch.extensions, ExtensionType::PADDING)
                 .is_some_and(|p| p.iter().any(|&x| x != 0))
-            || ext::find(&ch.extensions, ExtensionType::EARLY_DATA).is_some_and(|b| {
-                !b.is_empty() || ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY).is_none()
-            })
         {
             return Err(Error::IllegalParameter);
+        }
+        if let Some(body) = ext::find(&ch.extensions, ExtensionType::EARLY_DATA) {
+            if !body.is_empty() {
+                return Err(Error::Decode);
+            }
+            if ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY).is_none() {
+                return Err(Error::IllegalParameter);
+            }
         }
         // RFC 8446 §5: from the first ClientHello on, a peer in middlebox-
         // compatibility mode may send a dummy change_cipher_spec (it does so
@@ -1208,8 +837,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
 
         // RFC 8446 §4.1.4: CH2 after HRR must echo CH1 unmodified except for
         // the narrow list of permitted edits (key_share narrowed to the
-        // requested group, early_data removed, PSK binders recomputed,
-        // optional cookie/padding). Compare the snapshot we stashed at
+        // requested group, early_data removed, PSKs trimmed and their binders
+        // recomputed, optional padding). Compare the snapshot we stashed at
         // HRR-emit time; any drift kills the handshake with
         // `illegal_parameter`.
         let retry_group = if is_retry {
@@ -1244,113 +873,24 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             return Err(Error::InappropriateFallback);
         }
 
-        // RFC 8446 §4.2.11: when pre_shared_key is present, it MUST be the
-        // last extension in the ClientHello (the binders trailer is at the
-        // tail of the wire CH for transcript-binding). Reject CHs where the
-        // PSK extension appears earlier - the truncated-prefix computed in
-        // `try_accept_psk` would otherwise include unrelated extension bytes.
-        if ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY).is_some()
-            && ch.extensions.last().map(|(t, _)| *t) != Some(ExtensionType::PRE_SHARED_KEY)
-        {
-            return Err(Error::IllegalParameter);
-        }
-
-        // PSK resumption: process pre_shared_key + psk_key_exchange_modes
-        // before suite negotiation so we can constrain the suite to the PSK's
-        // hash. Hard-fail on binder mismatch (decrypt_error). On the retry
-        // ClientHello the binder is bound to the HRR-inclusive transcript
-        // (RFC 8446 §4.2.11.2): the running transcript at this point holds
-        // exactly `message_hash(Hash(CH1)) ‖ HRR` (CH2 is appended further
-        // down), which is the prefix the binder hash needs. On CH1 the
-        // transcript is still empty, so the prefix is empty as well.
-        let psk_state = if is_retry {
-            self.try_accept_psk(&ch, raw, self.core.transcript.buffered_bytes())?
-        } else {
-            self.try_accept_psk(&ch, raw, &[])?
-        };
-
-        // 0-RTT acceptance precondition: PSK was selected, the client
-        // offered early_data, and our policy is non-zero. Anti-replay: if a
-        // this binder was seen in the replay window, reject 0-RTT
-        // (proceed with 1-RTT, the spec-compliant fallback). RFC 8446
-        // §4.2.10 forbids 0-RTT after HRR, so on retry we hard-disable it.
-        let client_offered_early = ext::find(&ch.extensions, ExtensionType::EARLY_DATA).is_some();
-        if client_offered_early {
-            self.early_data_offered = true;
-        }
-        // §4.2.10 again: the client protected its early data under the
-        // FIRST identity it offered, so it can only be accepted when that is
-        // the one selected.
-        let mut accept_early = !is_retry
-            && psk_state
-                .as_ref()
-                .is_some_and(|s| s.age_fresh && s.selected_identity == 0)
-            && client_offered_early
-            && self.config.max_early_data_size.is_some();
-        if accept_early
-            && let Some(s) = psk_state.as_ref()
-            && !self
-                .config
-                .replay_window
-                .check_and_insert_at(&s.selected_binder, self.config.common.clock.monotonic())
-        {
-            // Key the replay window on the binder of the *actually-selected*
-            // identity (the first whose ticket decrypted), not `binders[0]`.
-            // Keying on identity index 0 would let an attacker park junk at
-            // index 0 and the real ticket at index 1, then vary the junk
-            // binder to replay the same early-data flight past the window.
-            // A repeat refuses 0-RTT but still allows 1-RTT resumption.
-            accept_early = false;
-        }
-
-        // Keep the RFC 8446 §8 freshness requirement explicit. The replay
-        // window alone forgets binders after the freshness horizon.
-        let freshness_active = psk_state.as_ref().is_some_and(|s| s.age_checked);
-        if accept_early && !freshness_active {
-            accept_early = false;
-        }
-
-        // Negotiate the cipher suite. If we accepted a PSK, the suite must
-        // match the PSK's hash; otherwise pick our preferred suite from the
-        // client's offer. On retry, we reuse the suite picked at CH1 - the
-        // §4.1.4 immutability check guarantees CH2's `cipher_suites` is
-        // byte-identical to CH1's, so re-negotiation would produce the same
-        // result, but using the cached value avoids any risk of drift.
-        let suite = if is_retry {
-            let suite = self.suite.ok_or(Error::HandshakeFailure)?;
-            if psk_state.as_ref().is_some_and(|s| s.hash != suite.hash) {
+        // Every connection authenticates with certificates, so no PSK is ever
+        // selected. What a client offers still has to be well-formed (RFC 8446
+        // §4.2.11): `pre_shared_key` comes last, its lists agree, and
+        // `psk_key_exchange_modes` goes with it (checked further down).
+        let offered_psk = ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY);
+        if let Some(body) = offered_psk {
+            if ch.extensions.last().map(|(t, _)| *t) != Some(ExtensionType::PRE_SHARED_KEY) {
                 return Err(Error::IllegalParameter);
             }
-            suite
-        } else if let Some(ref s) = psk_state {
-            // Prefer the suite the ticket was issued under when the client
-            // still offers it: RFC 8446 §4.2.11 only constrains the KDF hash,
-            // but 0-RTT keys are derived under the issuing suite, so picking
-            // a hash-compatible *different* suite would needlessly refuse
-            // early data below.
-            let preference = &self.config.cipher_suites;
-            preference
-                .iter()
-                .copied()
-                .find(|sp| {
-                    Some(sp.id) == s.suite
-                        && ch.cipher_suites.contains(&sp.suite)
-                        && sp.hash == s.hash
-                })
-                .or_else(|| {
-                    let compatible: Vec<SuiteParams> = preference
-                        .iter()
-                        .copied()
-                        .filter(|sp| sp.hash == s.hash)
-                        .collect();
-                    super::choose_suite(
-                        &compatible,
-                        |sp| sp.suite,
-                        &ch.cipher_suites,
-                        self.config.common.prefer_client_order,
-                    )
-                })
-                .ok_or(Error::HandshakeFailure)?
+            ext::check_client_pre_shared_key(body)?;
+        }
+
+        // On retry, we reuse the suite picked at CH1 - the §4.1.4 immutability
+        // check guarantees CH2's `cipher_suites` is byte-identical to CH1's, so
+        // re-negotiation would produce the same result, but using the cached
+        // value avoids any risk of drift.
+        let suite = if is_retry {
+            self.suite.ok_or(Error::HandshakeFailure)?
         } else {
             super::choose_suite(
                 &self.config.cipher_suites,
@@ -1360,19 +900,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             )
             .ok_or(Error::HandshakeFailure)?
         };
-
-        // RFC 8446 §4.6.1 / §4.2.10: early data is protected with keys
-        // derived from the PSK *under the cipher suite the ticket was issued
-        // with* - the client has already encrypted its 0-RTT records that
-        // way. Accepting early data under any other suite (including a
-        // hash-compatible one) would key it wrong, so refuse 0-RTT unless
-        // the negotiated suite is exactly the ticket's. A legacy ticket that
-        // records no suite is never 0-RTT eligible.
-        // From here on 0-RTT is the PSK that admits it, so the early keys
-        // can only be derived from a PSK that exists.
-        let mut early_psk = psk_state
-            .as_ref()
-            .filter(|s| accept_early && s.suite == Some(suite.id));
 
         // Require TLS 1.3.
         let sv = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS)
@@ -1398,19 +925,17 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         //  * a TLS 1.3 ClientHello MUST carry `key_share` (an empty
         //    `client_shares` list is fine - it requests an HRR) unless it
         //    offers a PSK for PSK-only key exchange (`psk_ke`, §4.2.8 /
-        //    §4.2.9), which needs none. When that PSK is not accepted in
-        //    `psk_ke` there is no key exchange left to run, and the
-        //    handshake fails below - with `handshake_failure`, since the CH
-        //    itself is well-formed.
+        //    §4.2.9), which needs none. No PSK is ever accepted, so that hello
+        //    leaves no key exchange to run, but it is well-formed: it fails
+        //    below with `handshake_failure`.
         let has_key_share = ext::find(&ch.extensions, ExtensionType::KEY_SHARE).is_some();
         let has_supported_groups =
             ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS).is_some();
-        let psk_offered = ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY).is_some();
         let psk_modes = match ext::find(&ch.extensions, ExtensionType::PSK_KEY_EXCHANGE_MODES) {
             Some(modes_body) => Some(ext::parse_psk_key_exchange_modes(modes_body)?),
             None => None,
         };
-        if psk_offered && psk_modes.is_none() {
+        if offered_psk.is_some() && psk_modes.is_none() {
             return Err(Error::MissingExtension);
         }
         if has_key_share != has_supported_groups {
@@ -1432,40 +957,32 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         if let Some(body) = ext::find(&ch.extensions, ExtensionType::SIGNATURE_ALGORITHMS_CERT) {
             ext::parse_signature_algorithms(body)?;
         }
-        let psk_ke_offered = psk_offered
-            && psk_modes
-                .as_deref()
-                .is_some_and(|m| m.contains(&PskKeyExchangeMode::PskKe.wire()));
-        if !has_key_share && !psk_ke_offered {
-            return Err(Error::MissingExtension);
+        if !has_key_share {
+            /// `psk_ke` (RFC 8446 §4.2.9).
+            const PSK_KE: u8 = 0;
+            let psk_ke_offered =
+                offered_psk.is_some() && psk_modes.is_some_and(|modes| modes.contains(&PSK_KE));
+            return Err(if psk_ke_offered {
+                Error::HandshakeFailure
+            } else {
+                Error::MissingExtension
+            });
         }
-        // RFC 8446 §4.2.9: remembered for NewSessionTicket issuance.
-        self.client_psk_modes = psk_modes.unwrap_or_default();
-        // PSK-only key exchange: no (EC)DHE, hence no group to negotiate,
-        // no HelloRetryRequest to ask for one and no `key_share` in the
-        // ServerHello (§4.2.9: "the server MUST NOT supply a key_share").
-        let psk_ke = psk_state
-            .as_ref()
-            .is_some_and(|s| s.mode == PskKeyExchangeMode::PskKe);
-
-        // The client must accept a signature scheme our key can produce -
-        // unless PSK is being used, in which case we sign nothing. For an
+        // The client must accept a signature scheme our key can produce. For an
         // external key this picks the first advertised scheme the client
         // offered; for an in-process key it is the key's fixed scheme. The
         // choice is stashed so the CertificateVerify step reuses it.
         // RFC 8446 §4.2.3: a server authenticating with a certificate MUST
         // abort with `missing_extension` when `signature_algorithms` is
-        // absent (it is only optional for PSK-only key exchange).
-        if psk_state.is_none() {
-            let sig_algs = ext::find(&ch.extensions, ExtensionType::SIGNATURE_ALGORITHMS)
-                .ok_or(Error::MissingExtension)?;
-            let offered = ext::parse_signature_algorithms(sig_algs)?;
-            let scheme = self
-                .config
-                .negotiate_sig_scheme(&offered)
-                .ok_or(Error::HandshakeFailure)?;
-            self.negotiated_sig_scheme = Some(scheme);
-        }
+        // absent, which a client that counts on its PSK may do.
+        let sig_algs = ext::find(&ch.extensions, ExtensionType::SIGNATURE_ALGORITHMS)
+            .ok_or(Error::MissingExtension)?;
+        let offered = ext::parse_signature_algorithms(sig_algs)?;
+        let scheme = self
+            .config
+            .negotiate_sig_scheme(&offered)
+            .ok_or(Error::HandshakeFailure)?;
+        self.negotiated_sig_scheme = Some(scheme);
 
         // SNI: stash the client's offered host_name so multi-tenant servers can
         // route on it. RFC 6066 §3 - silently ignore unknown name_type entries
@@ -1490,20 +1007,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                     .ok_or(Error::NoApplicationProtocol)?;
                 self.alpn_negotiated = Some(pick.clone());
             }
-        }
-
-        // RFC 8446 §4.2.10: early data may only be accepted when the
-        // selected ALPN protocol is identical to the one in use on the
-        // connection that issued the ticket. The ticket stores that
-        // protocol (empty when none was negotiated); the ALPN selection
-        // above runs after the provisional 0-RTT decision, so re-check
-        // here. A mismatch refuses 0-RTT only - the 1-RTT resumption
-        // handshake continues normally (§4.2.10 prescribes rejection,
-        // not an abort).
-        if let Some(s) = early_psk
-            && s.alpn.as_slice() != self.alpn_negotiated.as_deref().unwrap_or(&[])
-        {
-            early_psk = None;
         }
 
         // record_size_limit: parse the peer's advertisement. RFC 8449 §4: a
@@ -1534,35 +1037,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             self.peer_requested_crl = true;
         }
 
-        (
-            self.negotiated_server_cert_type,
-            self.peer_offered_server_cert_type,
-        ) = ext::select_cert_type(
-            ext::find(&ch.extensions, ExtensionType::SERVER_CERTIFICATE_TYPE),
-            &self.config.common.server_cert_type_preference,
-            self.config.common.raw_public_key_spki.is_some(),
-            psk_state.is_none(),
-        )?;
-        (
-            self.negotiated_client_cert_type,
-            self.answers_client_cert_type,
-        ) = ext::select_client_cert_type(
-            ext::find(&ch.extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE),
-            &self.config.common.client_cert_type_preference,
-            !self
-                .config
-                .common
-                .expected_client_raw_public_keys
-                .is_empty(),
-            self.config.common.client_auth.is_some() && psk_state.is_none(),
-        )?;
-        #[cfg(test)]
-        if self.answers_unasked {
-            (
-                self.negotiated_client_cert_type,
-                self.answers_client_cert_type,
-            ) = (CertType::RawPublicKey, true);
-        }
         // On retry, `set_alg` was already called at CH1 time and the
         // transcript already holds `message_hash(Hash(CH1)) || HRR`; we just
         // append CH2 here. RFC 8446 §4.4.1 fixes this ordering.
@@ -1574,16 +1048,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // RFC 8446 §4.1.4 HRR pre-check: if the deployment named a preferred
         // key-exchange group, the client advertised it in
         // `supported_groups`, and the client did NOT include a share for
-        // that group, ask the client to retry. PSK + HRR is supported: the
-        // suite chosen above is already pinned to the PSK's hash, and CH2's
-        // recomputed binder is verified against the HRR-inclusive transcript
-        // (§4.2.11.2) when it arrives; 0-RTT is refused after an HRR
-        // (§4.2.10, `accept_early` is gated on `!is_retry`). ECH + HRR is
-        // supported too (draft §7.2.1 / §7.2.2): `emit_hello_retry_request`
-        // patches the `hrr_accept_confirmation` signal into the HRR
-        // `encrypted_client_hello` extension when CH1 accepted ECH.
+        // that group, ask the client to retry.
         if !is_retry
-            && !psk_ke
             && let Some(preferred_pub) = self.config.preferred_key_exchange_group
             // The preference is a hint inside `ServerConfig::groups`, not a
             // way around it: a group the deployment did not enable (or that
@@ -1605,17 +1071,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                     None => Vec::new(),
                 };
             if supported.contains(&preferred) && !shared_groups.contains(&preferred) {
-                // A 0-RTT client has early-data records on the wire right
-                // behind CH1 (RFC 8446 §4.2.10). No early-traffic key is
-                // installed (the offer is refused by the HRR), so they
-                // would be unreadable ciphertext to the record layer: arm
-                // the skip window so they are discarded - up to the same
-                // budget the post-CH2 fallback uses - instead of killing
-                // the retry with `unexpected_message`.
-                if client_offered_early {
-                    let budget = self.config.rejected_early_data_budget();
-                    self.core.skip_rejected_early_data(budget);
-                }
+                self.skip_early_data_of(&ch);
                 self.emit_hello_retry_request(&ch, suite, preferred)?;
                 return Ok(());
             }
@@ -1625,7 +1081,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // `supported_groups`, ask for the first such group by
         // HelloRetryRequest. A client that neither shared nor advertised
         // any of them cannot be served (`handshake_failure`, §4.2.7).
-        if !is_retry && !psk_ke {
+        if !is_retry {
             let shared_groups: Vec<NamedGroup> =
                 match ext::find(&ch.extensions, ExtensionType::KEY_SHARE) {
                     Some(ks_body) => ext::parse_client_key_shares(ks_body)?
@@ -1652,68 +1108,22 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                     .copied()
                     .find(|g| usable(g) && supported.contains(g))
                     .ok_or(Error::HandshakeFailure)?;
-                if client_offered_early {
-                    let budget = self.config.rejected_early_data_budget();
-                    self.core.skip_rejected_early_data(budget);
-                }
+                self.skip_early_data_of(&ch);
                 self.emit_hello_retry_request(&ch, suite, want)?;
                 return Ok(());
             }
         }
 
-        // 0-RTT: if accepting, derive client_early_traffic_secret from
-        // Hash(ClientHello) NOW (before SH lands in the transcript) and
-        // install it as the read key so subsequent 0-RTT application data
-        // records decrypt under the early key. This must happen before SH
-        // is emitted so the early secret is bound to CH alone.
-        if let Some(s) = early_psk {
-            let psk = &s.psk;
-            let early_ks = KeySchedule::with_psk(suite.hash, psk);
-            let th_ch = self.core.transcript.current_hash();
-            let cets = early_ks.client_early_traffic_secret(th_ch.as_slice());
-            if let Some(kl) = self.config.common.key_log.as_ref() {
-                kl.log("CLIENT_EARLY_TRAFFIC_SECRET", &ch.random, cets.as_slice());
-            }
-            self.early_data_accepted = true;
-            // The early-data epoch: plaintext under this key is replayable
-            // 0-RTT data, quarantined from the buffer
-            // `take_received_plaintext` drains, and debited from
-            // `max_early_data_size` (RFC 8446 §4.2.10).
-            self.core.accept_early_data(
-                suite.crypter(&cets),
-                self.config
-                    .max_early_data_size
-                    .ok_or(Error::InappropriateState)?
-                    .get(),
-                s.record_limit,
-            )?;
-        } else if client_offered_early {
-            // RFC 8446 §4.2.10: the client is already sending 0-RTT
-            // records we have no key for. A server that rejects early
-            // data MUST skip past those records - attempt to deprotect
-            // with the handshake key and discard what fails - rather
-            // than treat the first `bad_record_mac` as fatal, which
-            // would turn every intended 1-RTT fallback (stale ticket,
-            // rotated ticket key, replay-window hit, load-balanced pool)
-            // into a hard connection failure.
-            let budget = self.config.rejected_early_data_budget();
-            self.core.skip_rejected_early_data(budget);
-        }
+        // An answer to CH1. CH2 cannot offer early data (see above).
+        self.skip_early_data_of(&ch);
 
         // Pick a key-exchange group offered by the client. On retry CH2
         // MUST carry exactly one share, for the group we asked for in HRR
-        // (RFC 8446 §4.2.8); anything else is `illegal_parameter`. Under
-        // `psk_ke` the client's shares (if it sent any) are not used.
-        let shares = if psk_ke {
-            Vec::new()
-        } else {
-            let ks_ext = ext::find(&ch.extensions, ExtensionType::KEY_SHARE)
-                .ok_or(Error::HandshakeFailure)?;
-            ext::parse_client_key_shares(ks_ext)?
-        };
-        let client_share: Option<(&NamedGroup, &[u8])> = if psk_ke {
-            None
-        } else if let Some(want) = retry_group {
+        // (RFC 8446 §4.2.8); anything else is `illegal_parameter`.
+        let ks_ext =
+            ext::find(&ch.extensions, ExtensionType::KEY_SHARE).ok_or(Error::HandshakeFailure)?;
+        let shares = ext::parse_client_key_shares(ks_ext)?;
+        let (group, client_pub): (&NamedGroup, &[u8]) = if let Some(want) = retry_group {
             if shares.len() != 1 || shares[0].0 != want {
                 return Err(Error::IllegalParameter);
             }
@@ -1722,7 +1132,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             if !self.config.groups.contains(&want) || !NamedGroup::TLS13.contains(&want) {
                 return Err(Error::HandshakeFailure);
             }
-            Some((&shares[0].0, shares[0].1.as_slice()))
+            (&shares[0].0, shares[0].1.as_slice())
         } else {
             // Server preference order (`ServerConfig::groups`): the first
             // configured group the client shared wins. The share-less case
@@ -1734,85 +1144,32 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                 .filter(|g| NamedGroup::TLS13.contains(g))
                 .find_map(|g| shares.iter().find(|(sg, _)| sg == g))
                 .ok_or(Error::HandshakeFailure)?;
-            Some((g, k.as_slice()))
+            (g, k.as_slice())
         };
-        self.negotiated_group = client_share.map(|(g, _)| *g);
+        self.negotiated_group = Some(*group);
 
         // Server random and ephemeral key share.
         let mut random: Random = [0u8; 32];
         self.rng
             .try_fill_bytes(&mut random)
             .map_err(Error::Entropy)?;
-        // ECH (draft §7.2): when ECH is accepted the last 8 bytes of
-        // `random` carry the `accept_confirmation` MAC, computed below
-        // after the handshake secret is available. Zero them now so the
-        // initial encoding *is* the "zero-placeholder" form the draft
-        // hashes; we patch the real signal back in before emitting.
+        let (server_pub, shared) = self.key_agreement(*group, client_pub)?;
 
-        let ech_accepted = false;
-        if ech_accepted {
-            for b in &mut random[24..32] {
-                *b = 0;
-            }
-        }
-        // `None` under `psk_ke`: the ServerHello then carries no
-        // `key_share` (RFC 8446 §4.2.9) and the key schedule runs on the
-        // PSK alone.
-        let key_exchange: Option<(Vec<u8>, Secret)> = match client_share {
-            Some((group, client_pub)) => Some(self.key_agreement(*group, client_pub)?),
-            None => None,
-        };
-
-        // ServerHello with the selected suite and key share. When PSK is
-        // accepted, also echo `pre_shared_key` with the selected identity.
-        let mut sh_extensions = Vec::with_capacity(3);
-        if let (Some((group, _)), Some((server_pub, _))) = (client_share, key_exchange.as_ref()) {
-            sh_extensions.push(ext::server_key_share(*group, server_pub));
-        }
-        sh_extensions.push(ext::server_supported_versions());
-        // RFC 8446 §4.2.11: `selected_identity` is the index of the identity
-        // whose ticket we actually resumed - not necessarily the first one
-        // the client offered.
-        if let Some(s) = psk_state.as_ref() {
-            sh_extensions.push(ext::server_pre_shared_key(s.selected_identity));
-        }
-        // `mut` is only required on the ECH-accept path (we patch the
-        // accept signal into the encoded bytes). The `cfg_attr` keeps
-        // non-ECH builds clean of `unused_mut`.
-        #[allow(unused_mut)]
-        let mut server_hello = ServerHello {
+        // ServerHello with the selected suite and key share.
+        let server_hello = ServerHello {
             random,
             session_id: ch.session_id.clone(),
             cipher_suite: suite.suite,
-            extensions: sh_extensions,
+            extensions: alloc::vec![
+                ext::server_key_share(*group, &server_pub),
+                ext::server_supported_versions(),
+            ],
         }
         .encode();
 
-        // Derive handshake traffic secrets over Hash(CH..SH). PSK acceptance
-        // changes the early-secret extract (PSK instead of all-zeros).
-        let mut ks = if let Some(ref s) = psk_state {
-            KeySchedule::with_psk(suite.hash, &s.psk)
-        } else {
-            KeySchedule::new(suite.hash)
-        };
-        match key_exchange.as_ref() {
-            Some((_, shared)) => ks.enter_handshake(shared.as_slice()),
-            None => ks.enter_handshake_psk_only(),
-        }
-
-        // ECH accept signal (draft §7.2): compute
-        // `HKDF-Expand-Label(HKDF-Extract(0, ClientHelloInner.random),
-        // "ech accept confirmation", Hash(inner_CH || zero-tail SH), 8)`
-        // and patch the 8 bytes into `sh_bytes[30..38]` (== `random[24..32]`
-        // on the wire). The IKM is the inner CH's `random` - independent of
-        // the key schedule. On the HRR retry path CH2-inner's random equals
-        // CH1-inner's (RFC 8446 §4.1.2, enforced by `verify_ch2_matches`),
-        // so the snapshot taken at decap time is the right value on both
-        // paths. The current transcript already contains the inner CH (we
-        // substituted at the top of `on_client_hello`); we hash with the
-        // zero-tail SH appended so the signal hash does not pollute the
-        // real transcript that emit_handshake_at will feed next.
-
+        // Derive handshake traffic secrets over Hash(CH..SH).
+        let mut ks = KeySchedule::new(suite.hash);
+        ks.enter_handshake(shared.as_slice());
         self.core.emit_handshake(&server_hello);
 
         let th = self.core.transcript.current_hash();
@@ -1832,8 +1189,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             );
         }
 
-        // Under accepted 0-RTT the client handshake key waits in the core
-        // for EndOfEarlyData; otherwise it opens the client's next record.
         self.core.set_write(suite.crypter(&shts));
         let inbound_limit = self
             .config
@@ -1842,63 +1197,62 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             .filter(|_| self.core.record_size_limits().0.is_some());
         self.core
             .install_handshake_read(suite.crypter(&chts), inbound_limit)?;
-        self.core.emit_ccs();
+        // Unless it went out behind the HelloRetryRequest.
+        if !is_retry || ch.session_id.is_empty() {
+            self.core.emit_ccs();
+        }
 
-        // Encrypted server flight. Under PSK resumption we omit Certificate
-        // and CertificateVerify (RFC 8446 §2.2). With mTLS we also emit
-        // CertificateRequest after EE (RFC 8446 §4.3.2). PSK + mTLS is not
-        // useful (resumption already authenticates the client), so the two
-        // are mutually exclusive here.
+        // Encrypted server flight. With mTLS we also emit CertificateRequest
+        // after EE (RFC 8446 §4.3.2).
         self.send_encrypted_extensions();
-        self.psk = psk_state.as_ref().map_or(PskOutcome::None, |s| {
-            PskOutcome::selected(s.mode, s.external.clone())
-        });
-        // Resumption carries the issuing handshake's client identity
-        // forward: restore the leaf so `peer_certificates()` reflects it.
-        if let Some(s) = psk_state.as_ref()
-            && let Some(leaf) = s.client_leaf.as_ref()
-        {
-            self.client_cert_chain = crate::tls::CertChain::new(alloc::vec![leaf.clone()]);
-            self.resumed_client_auth_secs = Some(s.client_auth_secs);
+        if self.config.common.client_auth.is_some() {
+            self.send_certificate_request();
         }
-        if psk_state.is_none() {
-            if self.config.common.client_auth.is_some() {
-                self.send_certificate_request();
-            }
-            self.send_certificate();
-            // CertificateVerify. The signature input is the transcript hash
-            // through Certificate. For an external key we stash the flight
-            // continuation and yield - the caller signs the input and resumes
-            // via `provide_signature`; the rest of the flight (CertificateVerify
-            // + Finished + key install) runs then. For an in-process key we
-            // sign inline and continue.
-            let th = self.core.transcript.current_hash();
-            let content = certificate_verify_content(true, th.as_slice());
-            let scheme = self
-                .negotiated_sig_scheme
-                .expect("signature scheme negotiated during ClientHello");
-            if matches!(self.config.identity.key, SigningKey::External { .. }) {
-                self.pending_flight = Some(PendingServerFlight {
-                    scheme,
-                    content,
-                    suite,
-                    shts,
-                    chts,
-                    ks,
-                    ch_random: ch.random,
-                });
-                self.state = State::AwaitingCertVerifySignature;
-                return Ok(());
-            }
-            let sig = self.config.identity.key.sign(
-                ProtocolVersion::TLSv1_3,
+        self.send_certificate();
+        // CertificateVerify. The signature input is the transcript hash
+        // through Certificate. For an external key we stash the flight
+        // continuation and yield - the caller signs the input and resumes
+        // via `provide_signature`; the rest of the flight (CertificateVerify
+        // + Finished + key install) runs then. For an in-process key we
+        // sign inline and continue.
+        let th = self.core.transcript.current_hash();
+        let content = certificate_verify_content(true, th.as_slice());
+        let scheme = self
+            .negotiated_sig_scheme
+            .expect("signature scheme negotiated during ClientHello");
+        if matches!(self.config.identity.key, SigningKey::External { .. }) {
+            self.pending_flight = Some(PendingServerFlight {
                 scheme,
-                &content,
-                Some(&mut self.rng),
-            )?;
-            self.emit_certificate_verify(scheme, &sig);
+                content,
+                suite,
+                shts,
+                chts,
+                ks,
+                ch_random: ch.random,
+            });
+            self.state = State::AwaitingCertVerifySignature;
+            return Ok(());
         }
+        let sig = self.config.identity.key.sign(
+            ProtocolVersion::TLSv1_3,
+            scheme,
+            &content,
+            Some(&mut self.rng),
+        )?;
+        self.emit_certificate_verify(scheme, &sig);
         self.finish_server_flight(suite, shts, chts, ks, ch.random)
+    }
+
+    /// RFC 8446 §4.2.10: a client that offers early data is already sending it,
+    /// right behind its ClientHello, and we have no key for it. A server that
+    /// declines it has to skip past those records rather than fail on the first
+    /// one, or every client that resumes elsewhere would be refused here
+    /// instead of getting its ordinary handshake.
+    fn skip_early_data_of(&mut self, ch: &ClientHello) {
+        if ext::find(&ch.extensions, ExtensionType::EARLY_DATA).is_some() {
+            self.core
+                .skip_rejected_early_data(REJECTED_EARLY_DATA_BUDGET);
+        }
     }
 
     /// Builds and emits the `CertificateVerify` handshake message from a
@@ -1949,26 +1303,21 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         }
         self.exporter_secret = Some(ems);
 
-        {
-            self.core.set_write(suite.crypter(&sats));
-        }
+        self.core.set_write(suite.crypter(&sats));
 
         self.suite = Some(suite);
-        // Retain the schedule (now sitting at master) so we can derive RMS
-        // when the client's Finished arrives.
         self.client_finish = Some(ClientFinishKeys {
             suite,
             handshake_secret: chts,
             application_secret: cats,
             server_application_secret: sats,
-            ks,
         });
         #[cfg(test)]
         {
             self.server_hs_secret = Some(shts);
         }
         // mTLS: expect Certificate next instead of Finished.
-        self.state = if self.config.common.client_auth.is_some() && self.psk.mode().is_none() {
+        self.state = if self.config.common.client_auth.is_some() {
             State::WaitClientCertificate
         } else {
             State::WaitClientFinished
@@ -2107,72 +1456,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                     crate::tls::codec::put_u16(exts, ty.0);
                     crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
                 }
-                // early_data acknowledgement (empty body) when accepting 0-RTT.
-                if self.early_data_accepted {
-                    let (ty, _) = ext::early_data_empty();
-                    crate::tls::codec::put_u16(exts, ty.0);
-                    crate::tls::codec::with_len_u16(exts, |_| {});
-                }
-                #[cfg(test)]
-                let echo_server_cert_type =
-                    self.peer_offered_server_cert_type && !self.suppress_server_cert_type_echo;
-                #[cfg(not(test))]
-                let echo_server_cert_type = self.peer_offered_server_cert_type;
-                if echo_server_cert_type {
-                    let (ty, body) = ext::cert_type_selection(
-                        ExtensionType::SERVER_CERTIFICATE_TYPE,
-                        self.negotiated_server_cert_type,
-                    );
-                    crate::tls::codec::put_u16(exts, ty.0);
-                    crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
-                }
-                if self.answers_client_cert_type {
-                    let (ty, body) = ext::cert_type_selection(
-                        ExtensionType::CLIENT_CERTIFICATE_TYPE,
-                        self.negotiated_client_cert_type,
-                    );
-                    crate::tls::codec::put_u16(exts, ty.0);
-                    crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
-                }
-                // ECH rejection: draft-ietf-tls-esni-22 §7 has the server
-                // ship its current `ECHConfigList` as `retry_configs` in
-                // an EE `encrypted_client_hello` extension. The state was
-                // set in `on_client_hello` whenever the client offered an
-                // outer-form ECH extension but our HPKE decap failed
-                // (unknown `config_id`, AEAD tag rejection, ...). Without
-                // that state we either had no ECH server configured or
-                // the client never offered ECH at all, and the extension
-                // is omitted entirely.
             });
         });
         self.core.emit_handshake(&msg);
     }
 
     fn send_certificate(&mut self) {
-        // RFC 7250 §4.4: when raw_public_key was negotiated, the
-        // CertificateEntry list collapses to a single entry whose body is
-        // the SPKI DER (not an X.509 cert) and carries no per-cert
-        // extensions. Negotiation already gated on `raw_public_key_spki`
-        // being `Some`.
-        if self.negotiated_server_cert_type == CertType::RawPublicKey {
-            let spki = self
-                .config
-                .common
-                .raw_public_key_spki
-                .as_ref()
-                .expect("raw_public_key_spki present after negotiation");
-            let mut msg = alloc::vec![hs_type::CERTIFICATE];
-            with_len_u24(&mut msg, |b| {
-                b.push(0); // certificate_request_context: empty
-                with_len_u24(b, |list| {
-                    with_len_u24(list, |c| c.extend_from_slice(spki));
-                    // empty per-entry extensions
-                    with_len_u16(list, |_| {});
-                });
-            });
-            self.core.emit_handshake(&msg);
-            return;
-        }
         let mut msg = alloc::vec![hs_type::CERTIFICATE];
         with_len_u24(&mut msg, |b| {
             b.push(0); // certificate_request_context: empty
@@ -2272,31 +1561,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             self.state = State::WaitClientFinished;
             return Ok(());
         };
-        // RFC 7250 §4.4: when raw_public_key was negotiated for the client
-        // direction, the single CertificateEntry body is a bare SPKI DER and
-        // PKI / chain validation does not apply. The application is
-        // responsible for trust establishment over the recovered leaf key.
-        if self.negotiated_client_cert_type == CertType::RawPublicKey {
-            if chain.as_slice().len() != 1 {
-                return Err(crate::tls::CertificateError::new(
-                    crate::tls::CertificateReason::Malformed(None),
-                )
-                .into());
-            }
-            let spki = chain.leaf();
-            // RFC 7250 §4.4 leaves trust establishment to the application -
-            // for a server that means the configured allowlist, since there
-            // is no chain and no PKI behind a raw key. Without a match any
-            // key pair a client generates on the spot would satisfy
-            // `client_auth.required` (and be stamped into resumption
-            // tickets), so fail closed.
-            super::peer::check_raw_key(&self.config.common.expected_client_raw_public_keys, spki)?;
-            let leaf_key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
-            self.client_cert_chain = Some(chain);
-            self.client_leaf_key = Some(leaf_key);
-            self.state = State::WaitClientCertVerify;
-            return Ok(());
-        }
         // Validate the chain against the configured roots, applying the
         // server's signature-algorithm whitelist to every chain signature and
         // enforcing the client cert's validity period at the one verification
@@ -2381,10 +1645,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         )?;
         self.core.transcript.update(raw);
 
-        // Derive resumption_master_secret over Hash(CH..client Finished).
-        let th_rms = self.core.transcript.current_hash();
-        self.rms = Some(keys.ks.resumption_master_secret(th_rms.as_slice()));
-
         // Carry the handshake's negotiated inbound limit across the key change.
         let inbound_limit = self.core.record_size_limits().1;
         let read = suite.crypter(&keys.application_secret);
@@ -2397,138 +1657,11 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                 keys.server_application_secret,
             ),
         )?;
-        // No further transcript hash is needed (RMS was just derived), so
-        // stop buffering handshake bytes: post-handshake `KeyUpdate` /
-        // `NewSessionTicket` traffic must not grow the heap for the life of
-        // the connection.
+        // No further transcript hash is needed, so stop buffering handshake
+        // bytes: post-handshake `KeyUpdate` traffic must not grow the heap for
+        // the life of the connection.
         self.core.transcript.seal();
         self.state = State::Connected;
-
-        // Issue one NewSessionTicket if a ticket key is configured. We do
-        // this immediately on transition to Connected so the ticket rides
-        // out in the same write_tls() drain as our Finished's responses.
-        if self.client_can_use_tickets() {
-            self.pending_nst = true;
-            self.emit_session_ticket()?;
-        }
-        Ok(())
-    }
-
-    /// Emits one NewSessionTicket (RFC 8446 §4.6.1).
-    fn emit_session_ticket(&mut self) -> Result<(), Error> {
-        if !self.pending_nst {
-            return Ok(());
-        }
-        // Nothing follows our own close_notify (RFC 8446 §6.1); sending no
-        // ticket is always allowed.
-        if self.core.sent_close_notify() {
-            self.pending_nst = false;
-            return Ok(());
-        }
-        let policy = self.tickets();
-        let Some(clock) = policy.clock() else {
-            self.pending_nst = false;
-            return Ok(());
-        };
-        let creation = clock.now;
-        let key = policy.seal_key().ok_or(Error::InappropriateState)?;
-        // The suite and resumption_master_secret over Hash(CH..client
-        // Finished), set on on_client_finished.
-        let (Some(suite), Some(rms)) = (self.suite, self.rms.clone()) else {
-            return Err(Error::InappropriateState);
-        };
-
-        // ticket_nonce: 4 random bytes is enough (RFC: <1..255>).
-        let mut ticket_nonce = [0u8; 4];
-        self.rng
-            .try_fill_bytes(&mut ticket_nonce)
-            .map_err(Error::Entropy)?;
-
-        // PSK = HKDF-Expand-Label(rms, "resumption", ticket_nonce).
-        let hash_len = suite.hash.output_len();
-        let mut psk = crate::zeroize::Zeroizing::new(alloc::vec![0u8; hash_len]);
-        psk_from_resumption(suite.hash, &rms, &ticket_nonce, &mut psk);
-
-        // ticket_age_add: 4 random bytes. Generated before the plaintext is
-        // assembled because the ticket embeds a copy - the §8.2 freshness
-        // check needs it back to de-obfuscate the client's reported age.
-        let mut age_add_bytes = [0u8; 4];
-        self.rng
-            .try_fill_bytes(&mut age_add_bytes)
-            .map_err(Error::Entropy)?;
-        let ticket_age_add = u32::from_be_bytes(age_add_bytes);
-
-        // ticket plaintext (see `TicketPlaintext` for the layout). The
-        // client leaf is recorded when this handshake authenticated the
-        // client so a resumed connection can (a) prove it was client-
-        // authenticated to an mTLS-required listener and (b) restore
-        // `peer_certificates()`.
-        let alpn = self.alpn_negotiated.as_ref();
-        let client_leaf = self
-            .client_cert_chain
-            .as_ref()
-            .map(crate::tls::CertChain::leaf);
-        // When the client was authenticated, when was its leaf actually
-        // verified? On a full handshake: now. On a PSK-resumed handshake the
-        // leaf was restored from the presented ticket, which recorded the
-        // original verification time - carry *that* forward rather than
-        // re-stamping the identity with this ticket's `creation`, so a chain
-        // of resumptions expires `ticket_lifetime` after the one real
-        // verification (enforced in `decrypt_ticket`).
-        let client_auth_secs = if self.psk.resumed() {
-            self.resumed_client_auth_secs.unwrap_or(creation)
-        } else {
-            creation
-        };
-        // RFC 8446 §4.6.1: 0-RTT runs under the suite the ticket was issued
-        // with; record it so a resumed handshake that lands on a different
-        // suite can still resume but never accepts early data.
-        let plain = TicketPlaintext {
-            psk,
-            alpn: alpn.cloned().unwrap_or_default(),
-            creation_secs: creation,
-            age_add: ticket_age_add,
-            suite: Some(suite.id),
-            client_leaf: client_leaf.map(<[u8]>::to_vec),
-            client_auth_secs,
-            peer_addr: None,
-            record_limit: self.core.record_size_limits().1,
-        };
-        // Encrypt: 12-byte GCM nonce ‖ AES-256-GCM(plain) ‖ 16-byte tag,
-        // bound to the TLS 1.3 ticket AAD. (`plain` and its PSK are wiped
-        // on drop, and `seal_ticket13` scrubs the serialised copy.)
-        let ticket = seal_ticket13(
-            &mut self.rng,
-            &key,
-            self.peer_server_name.as_deref(),
-            &plain,
-        )?;
-        drop(plain);
-        // A large client leaf makes a ticket no client could present again
-        // (see `MAX_SESSION_TICKET_LEN`, which is also well under the
-        // `opaque ticket<1..2^16-1>` wire field). Issue no ticket instead
-        // (sending none is always allowed in TLS 1.3); dropping the leaf
-        // would resume an authenticated session as an anonymous one.
-        if ticket.len() > MAX_SESSION_TICKET_LEN {
-            self.pending_nst = false;
-            return Ok(());
-        }
-
-        let mut extensions = Vec::new();
-        // Only advertise 0-RTT when it can actually be accepted (not under
-        // a pinned `verification_time`).
-        if let Some(max) = clock.early_data_limit(self.config.max_early_data_size) {
-            extensions.push(ext::early_data_with_size(max.get()));
-        }
-        let nst = NewSessionTicket {
-            ticket_lifetime: self.config.common.ticket_lifetime.seconds(),
-            ticket_age_add,
-            ticket_nonce: ticket_nonce.to_vec(),
-            ticket,
-            extensions,
-        };
-        self.core.emit_handshake(&nst.encode());
-        self.pending_nst = false;
         Ok(())
     }
 
@@ -2539,130 +1672,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             .as_ref()
             .map(|s| s.as_slice().to_vec())
             .unwrap_or_default()
-    }
-}
-
-/// Parses a TLS 1.3 `Certificate` message body into a list of DER
-/// certificates (end-entity first). Mirrors the client-side helper.
-/// Established-state export / import (live process handover, see
-/// `crate::tls::handover`).
-impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
-    /// Snapshots a connected, quiescent TLS 1.3 server for handover.
-    /// `InappropriateState` unless the handshake completed, neither side has
-    /// closed, and the record layer is at a clean boundary (see
-    /// `ConnectionCore::is_quiescent`) with no ticket or signature pending.
-    pub(crate) fn export_established(&self) -> Result<crate::tls::handover::Established, Error> {
-        use crate::tls::handover::{Established, Tls13Detail, VersionDetail};
-        use crate::zeroize::Zeroizing;
-        if self.state != State::Connected
-            || self.pending_flight.is_some()
-            || self.pending_nst
-            || !self.core.is_quiescent()
-        {
-            return Err(Error::InappropriateState);
-        }
-        let suite = self.suite.ok_or(Error::InappropriateState)?;
-        let traffic = self.core.traffic().ok_or(Error::InappropriateState)?;
-        let (read_seq, write_seq) = self.core.record_seqs().ok_or(Error::InappropriateState)?;
-        let secret = |s: &Option<Secret>| -> Result<Zeroizing<Vec<u8>>, Error> {
-            let s = s.as_ref().ok_or(Error::InappropriateState)?;
-            Ok(Zeroizing::new(s.as_slice().to_vec()))
-        };
-        let (peer_limit, inbound_limit) = self.core.record_size_limits();
-        Ok(Established {
-            version: crate::tls::ProtocolVersion::TLSv1_3,
-            suite: suite.id,
-            read_seq,
-            write_seq,
-            alpn: self.alpn_negotiated.clone(),
-            server_name: self.peer_server_name.clone(),
-            group: self.negotiated_group.map(|g| g.0),
-            peer_certificates: self.client_cert_chain.clone(),
-            peer_signature_scheme: self.peer_signature_scheme,
-            peer_record_size_limit: peer_limit,
-            inbound_record_size_limit: inbound_limit,
-            record_size_limit_negotiated: inbound_limit.is_some(),
-            server_cert_type: self.negotiated_server_cert_type,
-            client_cert_type: self.negotiated_client_cert_type,
-            detail: VersionDetail::Tls13(Tls13Detail {
-                client_secret: Zeroizing::new(traffic.read_secret().as_slice().to_vec()),
-                server_secret: Zeroizing::new(traffic.write_secret().as_slice().to_vec()),
-                exporter_secret: secret(&self.exporter_secret)?,
-                resumption_secret: self
-                    .rms
-                    .as_ref()
-                    .map(|s| Zeroizing::new(s.as_slice().to_vec())),
-                peer_key_updates: traffic.received(),
-                sent_key_updates: traffic.sent(),
-                consecutive_key_updates: traffic.consecutive(),
-                psk: self.psk.clone(),
-                hello_retry: self.hello_retry_request_sent(),
-                early_data_offered: self.early_data_offered,
-                early_data_accepted: self.early_data_accepted,
-            }),
-        })
-    }
-
-    /// Rebuilds a connected TLS 1.3 server from an exported snapshot. The
-    /// record layer resumes on the carried traffic secrets at the carried
-    /// sequence numbers; `config` and `rng` serve whatever the connection
-    /// does next (post-handshake messages, alerts).
-    pub(crate) fn import_established(
-        config: impl Into<alloc::sync::Arc<ServerConfig>>,
-        rng: R,
-        st: &crate::tls::handover::Established,
-    ) -> Result<Self, Error> {
-        use crate::tls::handover::VersionDetail;
-        let VersionDetail::Tls13(d) = &st.detail else {
-            return Err(Error::Decode);
-        };
-        let suite = st.suite.params();
-        let mut c = Self::new(config, rng);
-        let cats = Secret::new(&d.client_secret);
-        let sats = Secret::new(&d.server_secret);
-        let mut read = suite.crypter(&cats);
-        read.set_seq(st.read_seq);
-        let mut write = suite.crypter(&sats);
-        write.set_seq(st.write_seq);
-        c.core.set_write(write);
-        if let Some(l) = st.peer_record_size_limit {
-            c.core.set_peer_record_size_limit(l);
-        }
-        // Straight into the application epoch: no middlebox window, no
-        // early-data routing, whatever the snapshot reports about 0-RTT.
-        c.core.install_application(
-            read,
-            st.inbound_record_size_limit,
-            TrafficSecrets::resumed(
-                suite,
-                cats,
-                sats,
-                d.peer_key_updates,
-                d.sent_key_updates,
-                d.consecutive_key_updates,
-            ),
-        )?;
-        c.core.transcript.set_alg(suite.hash);
-        c.core.transcript.seal();
-
-        c.suite = Some(suite);
-        c.exporter_secret = Some(Secret::new(&d.exporter_secret));
-        c.rms = d.resumption_secret.as_ref().map(|r| Secret::new(r));
-        c.alpn_negotiated = st.alpn.clone();
-        c.peer_server_name = st.server_name.clone();
-        c.negotiated_group = st.group.map(NamedGroup);
-        c.client_cert_chain = st.peer_certificates.clone();
-        c.peer_signature_scheme = st.peer_signature_scheme;
-        c.negotiated_server_cert_type = st.server_cert_type;
-        c.negotiated_client_cert_type = st.client_cert_type;
-        c.psk = d.psk.clone();
-        if d.hello_retry {
-            c.hrr = Some(Retry::Completed);
-        }
-        c.early_data_offered = d.early_data_offered;
-        c.early_data_accepted = d.early_data_accepted;
-        c.state = State::Connected;
-        Ok(c)
     }
 }
 
@@ -2684,309 +1693,10 @@ impl<R: RngCore + crate::rng::CryptoRng> Engine13 for ServerConnection<R> {
     }
 }
 
-/// PSK accepted from the client's ClientHello: the recovered PSK bytes and
-/// the hash function that pinned them.
-struct AcceptedPsk {
-    /// The resumption PSK recovered from the ticket, or the external PSK
-    /// the identity named; wiped on drop.
-    psk: crate::zeroize::Zeroizing<Vec<u8>>,
-    hash: HashAlg,
-    /// The key-exchange mode the PSK is used in: the first of the server's
-    /// [`ServerConfig::psk_modes`] the client advertised (RFC 8446 §4.2.9).
-    mode: PskKeyExchangeMode,
-    /// The identity, when this is an external PSK (RFC 8446 §4.2.11) rather
-    /// than a ticket. An external PSK never carries early data here.
-    external: Option<Vec<u8>>,
-    record_limit: Option<crate::tls::RecordSizeLimit>,
-    /// ALPN protocol negotiated on the connection that issued the ticket
-    /// (empty when none was). RFC 8446 §4.2.10: 0-RTT may only be accepted
-    /// when the new connection selects the identical protocol.
-    alpn: Vec<u8>,
-    /// RFC 8446 §8.2: whether the client's reported ticket age
-    /// (de-obfuscated with `ticket_age_add`) agrees with the server-side
-    /// expected age within [`MAX_TICKET_AGE_DEVIATION_MS`]. `false` refuses
-    /// 0-RTT only. Pinned certificate time still allows 1-RTT resumption.
-    age_fresh: bool,
-    /// Whether the §8.2 freshness check ran against a live clock, i.e.
-    /// whether it is an actual anti-replay bound for this flight. `false`
-    /// for an external PSK and under a pinned `verification_time`; the
-    /// 0-RTT acceptance floor in `process_client_hello` refuses early data
-    /// then.
-    age_checked: bool,
-    /// The cipher suite the issuing handshake used, when the ticket records
-    /// one. 0-RTT is refused unless this handshake negotiates the very same
-    /// suite (the early-data keys are derived under it); `None` (a legacy
-    /// ticket) therefore never carries early data.
-    suite: Option<SupportedCipherSuite>,
-    /// Index of the identity that was selected in the client's
-    /// `pre_shared_key.identities` list - echoed back in
-    /// `ServerHello.pre_shared_key.selected_identity` (RFC 8446 §4.2.11) so
-    /// the client seeds its key schedule from the same PSK we did.
-    selected_identity: u16,
-    /// The binder of the identity that was *actually selected* (the first one
-    /// whose ticket decrypted cleanly), not necessarily identity index 0. The
-    /// 0-RTT [`ReplayWindow`] MUST be keyed on this binder: keying on
-    /// `binders.first()` would let an attacker park junk at identity index 0
-    /// and the real ticket at a later index, then vary the index-0 junk binder
-    /// to replay the same early-data flight past the window.
-    selected_binder: Vec<u8>,
-    /// The client leaf certificate (DER) the issuing handshake
-    /// authenticated, when it did; restored into `peer_certificates()`.
-    client_leaf: Option<Vec<u8>>,
-    /// When the leaf was verified by the original full handshake (see
-    /// [`TicketPlaintext::client_auth_secs`]).
-    client_auth_secs: u64,
-}
-
-impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
-    fn tickets(&self) -> TicketPolicy<'_> {
-        TicketPolicy {
-            domain: TicketDomain::Tls13,
-            key: self
-                .config
-                .common
-                .ticket_key
-                .as_ref()
-                .map(crate::tls::Secret32::as_bytes),
-            client_auth: self.config.common.client_auth.as_ref(),
-            crls: &self.config.common.crls,
-            raw_keys: &self.config.common.expected_client_raw_public_keys,
-            verification_time: self.config.common.verification_time.as_ref(),
-            clock: self.config.common.clock.as_ref(),
-        }
-    }
-
-    /// RFC 8446 §4.2.9: "Servers SHOULD NOT send NewSessionTicket with
-    /// tickets that are not compatible with the advertised modes" - and a
-    /// client that sent no `psk_key_exchange_modes` at all cannot resume
-    /// ("servers MUST NOT select a key exchange mode that is not listed by
-    /// the client"). Whether a ticket issued now could ever be redeemed
-    /// here: the client advertised a mode this server selects.
-    fn client_can_use_tickets(&self) -> bool {
-        self.config
-            .psk_modes
-            .iter()
-            .any(|m| self.client_psk_modes.contains(&m.wire()))
-    }
-
-    /// Tries to accept a `pre_shared_key` offer from the ClientHello.
-    ///
-    /// Returns:
-    /// * `Ok(Some(AcceptedPsk))` - pick this PSK, run a resumed handshake.
-    /// * `Ok(None)` - no offered PSK we recognize, or none in a key-exchange
-    ///   mode both sides allow; fall back to a full handshake.
-    /// * `Err(Error::DecryptError)` - a ticket decrypted, or an identity
-    ///   named an external PSK, but its binder is wrong: an active attacker
-    ///   or a tampered CH. Reject hard.
-    ///
-    /// The key-exchange mode is settled first (RFC 8446 §4.2.9): the first
-    /// of [`ServerConfig::psk_modes`] that the client advertised. "The
-    /// server MUST NOT select a key exchange mode that is not listed by the
-    /// client": with no common mode, no PSK is accepted at all. (A client
-    /// advertising `psk_dhe_ke` without a `key_share` is malformed, §9.2;
-    /// the caller's mandatory-extension checks refuse it.)
-    ///
-    /// Each identity (the first [`MAX_PSK_IDENTITIES`] of them) is looked up
-    /// among the external PSKs, then tried as a ticket. External PSKs need
-    /// neither the ticket key nor a clock. They are skipped when this
-    /// listener *requires* a client certificate: a PSK handshake carries
-    /// none (§4.2.11 - PSK and certificate authentication do not combine),
-    /// and the identity of a key is not the certificate the application was
-    /// promised.
-    ///
-    /// `transcript_prefix` is the handshake transcript preceding this
-    /// ClientHello: empty for CH1, and `message_hash(Hash(CH1)) ‖ HRR` for
-    /// the retry ClientHello after a HelloRetryRequest. RFC 8446 §4.2.11.2
-    /// defines the binder over `Transcript-Hash(Truncate(ClientHello1))` on
-    /// the first flight and over `Transcript-Hash(ClientHello1,
-    /// HelloRetryRequest, Truncate(ClientHello2))` on the retry - a CH2
-    /// binder computed over the truncated CH2 alone is rejected.
-    fn try_accept_psk(
-        &self,
-        ch: &ClientHello,
-        raw: &[u8],
-        transcript_prefix: &[u8],
-    ) -> Result<Option<AcceptedPsk>, Error> {
-        let policy = self.tickets();
-        let tickets = policy
-            .clock()
-            .and_then(|clock| Some((clock, policy.seal_key()?)));
-        let external_psks: &[ExternalPsk] = if self
-            .config
-            .common
-            .client_auth
-            .as_ref()
-            .is_some_and(|p| p.required)
-        {
-            &[]
-        } else {
-            &self.config.external_psks
-        };
-        if tickets.is_none() && external_psks.is_empty() {
-            return Ok(None);
-        }
-        let Some(modes_body) = ext::find(&ch.extensions, ExtensionType::PSK_KEY_EXCHANGE_MODES)
-        else {
-            return Ok(None);
-        };
-        let modes = ext::parse_psk_key_exchange_modes(modes_body)?;
-        let Some(mode) = self
-            .config
-            .psk_modes
-            .iter()
-            .copied()
-            .find(|m| modes.contains(&m.wire()))
-        else {
-            return Ok(None);
-        };
-        let Some(psk_body) = ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY) else {
-            return Ok(None);
-        };
-        let (identities, binders) = ext::parse_client_pre_shared_key(psk_body)?;
-        // Binder field at the tail of the CH wire bytes.
-        let binders_field_len: usize = 2 + binders.iter().map(|b| 1 + b.len()).sum::<usize>();
-        if raw.len() < binders_field_len {
-            return Ok(None);
-        }
-        let truncated = &raw[..raw.len() - binders_field_len];
-
-        // RFC 8446 §4.6.1 + §8.1: enforce expiry when opening a ticket.
-        // External PSKs remain usable without a ticket clock.
-        let ticket_lifetime = self.config.common.ticket_lifetime;
-        // The server name this ClientHello asks for: a ticket only opens
-        // under the one it was issued for (`ticket13_aad`). A malformed
-        // `server_name` fails the handshake on the regular parse later.
-        let sni: Option<alloc::string::String> =
-            ext::find(&ch.extensions, ExtensionType::SERVER_NAME)
-                .and_then(|body| ext::parse_server_name(body).ok().flatten());
-
-        // RFC 8446 §4.2.11: pick the first identity whose ticket decrypts
-        // cleanly. Then verify its binder; mismatch is fatal.
-        for (idx, (ticket, obfuscated_age)) in
-            identities.iter().enumerate().take(MAX_PSK_IDENTITIES)
-        {
-            // `identities` came out of a `u16`-length wire vector whose
-            // entries are at least 7 bytes, so the index always fits.
-            let selected_identity = u16::try_from(idx).map_err(|_| Error::IllegalParameter)?;
-            // An external PSK, by identity. The identity is public (it was
-            // just read off the wire), so which entry matches is not a
-            // secret; the comparison is constant-time all the same, and
-            // only the binder check below involves the key.
-            if let Some(ext_psk) = external_psks
-                .iter()
-                .find(|p| p.identity().ct_eq(ticket.as_slice()).declassify())
-            {
-                let hash = ext_psk.hash();
-                let expected = psk_binder(
-                    hash,
-                    ext_psk.secret(),
-                    ext_psk.binder_label(),
-                    transcript_prefix,
-                    truncated,
-                );
-                // RFC 8446 §4.2.11: "If this value is not present or does
-                // not validate, the server MUST abort the handshake."
-                let presented = binders.get(idx).ok_or(Error::DecryptError)?;
-                if presented.len() != hash.output_len()
-                    || !expected.as_slice().ct_eq(presented.as_slice()).declassify()
-                {
-                    return Err(Error::DecryptError);
-                }
-                return Ok(Some(AcceptedPsk {
-                    psk: ext_psk.secret().clone(),
-                    hash,
-                    mode,
-                    external: Some(ext_psk.identity().to_vec()),
-                    record_limit: None,
-                    // No parameters were provisioned with the key for early
-                    // data (RFC 8446 §4.2.10 wants the suite, the ALPN
-                    // protocol, ... agreed out of band), and an external
-                    // PSK has no ticket age to bound a replay by: never
-                    // fresh, so never eligible for 0-RTT.
-                    alpn: Vec::new(),
-                    age_fresh: false,
-                    age_checked: false,
-                    suite: None,
-                    selected_identity,
-                    selected_binder: presented.clone(),
-                    client_leaf: None,
-                    client_auth_secs: 0,
-                }));
-            }
-            let Some((clock, ticket_key)) = tickets.as_ref() else {
-                continue;
-            };
-            let now = clock.now;
-            let Some(decrypted) =
-                decrypt_ticket(ticket_key, sni.as_deref(), ticket, now, ticket_lifetime)
-            else {
-                continue;
-            };
-            if !policy.accepts_client(decrypted.client_leaf.as_deref(), clock) {
-                continue;
-            }
-            let TicketPlaintext {
-                psk,
-                alpn,
-                creation_secs,
-                age_add,
-                suite,
-                client_leaf,
-                client_auth_secs,
-                peer_addr: _,
-                record_limit,
-            } = decrypted;
-            let Some(hash) = super::resume::resumption_hash(suite, psk.len()) else {
-                continue;
-            };
-            let hash_len = hash.output_len();
-
-            let expected = psk_binder(hash, &psk, b"res binder", transcript_prefix, truncated);
-            let presented = binders.get(idx).ok_or(Error::DecryptError)?;
-            if presented.len() != hash_len
-                || !expected.as_slice().ct_eq(presented.as_slice()).declassify()
-            {
-                return Err(Error::DecryptError);
-            }
-            // RFC 8446 §8.2: ticket-age freshness. The client reports the
-            // ticket's age in milliseconds, obfuscated by `ticket_age_add`;
-            // de-obfuscate it and require agreement with our own view
-            // (now − issuance) within a small window. A stale or
-            // forward-dated report marks the PSK as unfit for 0-RTT -
-            // resumption itself is unaffected.
-            //
-            // A pinned certificate time permits 1-RTT resumption only.
-            let age_checked = clock
-                .early_data_limit(self.config.max_early_data_size)
-                .is_some();
-            let age_fresh = age_checked && {
-                let client_age_ms = obfuscated_age.wrapping_sub(age_add) as u64;
-                let expected_age_ms = now.saturating_sub(creation_secs).saturating_mul(1000);
-                client_age_ms.abs_diff(expected_age_ms) <= MAX_TICKET_AGE_DEVIATION_MS
-            };
-            return Ok(Some(AcceptedPsk {
-                psk,
-                hash,
-                mode,
-                external: None,
-                record_limit,
-                alpn,
-                age_fresh,
-                age_checked,
-                suite,
-                selected_identity,
-                selected_binder: presented.clone(),
-                client_leaf,
-                client_auth_secs,
-            }));
-        }
-        Ok(None)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::Sha256;
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::{from_hex_vec, rsa_test_key_a};
     use crate::tls::ContentType;
@@ -3069,46 +1779,6 @@ mod tests {
         );
     }
 
-    /// The 0-RTT anti-replay window must never make room for a new binder by
-    /// dropping a live one: an attacker holding one valid ticket could
-    /// otherwise flood it with fresh binders inside the §8.2 freshness
-    /// window, flush a victim's binder, and replay the victim's early data.
-    /// A full window refuses 0-RTT instead, and only expiry frees a slot.
-    #[test]
-    fn replay_window_does_not_evict_live_binders_when_full() {
-        use std::time::{Duration, Instant};
-        let window = ReplayWindow::with_capacity(4);
-        let t0 = Instant::now();
-        let victim = [0xEEu8; 32];
-        assert!(window.check_and_insert_at(&victim, t0));
-
-        // The attacker's flood fills the remaining capacity ...
-        for i in 0u8..3 {
-            assert!(window.check_and_insert_at(&[i; 32], t0 + Duration::from_millis(1)));
-        }
-        // ... and every further binder is refused while the window is full
-        // of live entries - the victim's binder is NOT pushed out.
-        for i in 3u8..40 {
-            assert!(
-                !window.check_and_insert_at(&[i; 32], t0 + Duration::from_millis(2)),
-                "a full window must refuse 0-RTT rather than evict"
-            );
-        }
-        assert!(
-            !window.check_and_insert_at(&victim, t0 + Duration::from_millis(3)),
-            "the victim's binder must still be remembered after the flood"
-        );
-
-        // Entries expire only once a captured flight can no longer pass the
-        // freshness check; then capacity is reclaimed and the (now
-        // unreplayable) victim binder is a fresh entry again.
-        let just_before = t0 + Duration::from_millis(REPLAY_WINDOW_RETENTION_MS - 1);
-        assert!(!window.check_and_insert_at(&[0x99u8; 32], just_before));
-        let after = t0 + Duration::from_millis(REPLAY_WINDOW_RETENTION_MS + 2);
-        assert!(window.check_and_insert_at(&[0x99u8; 32], after));
-        assert!(window.check_and_insert_at(&victim, after));
-    }
-
     /// A server flight suspended for an external `CertificateVerify`
     /// signature must not outlive the connection: once a fatal error has
     /// parked the engine in `Closed`, `provide_signature` is refused instead
@@ -3187,357 +1857,8 @@ mod tests {
         ));
     }
 
-    /// A fixed wall-clock anchor for the ticket tests: `decrypt_ticket` now
-    /// enforces expiry unconditionally, so the tests pin their own clock
-    /// instead of reading the host's.
-    const TEST_TICKET_NOW: u64 = 1_800_000_000;
-
-    /// Build a synthetic ticket whose plaintext header carries `creation_secs`,
-    /// a zero `ticket_age_add` and a 32-byte PSK; matches the layout emitted
-    /// by `emit_session_ticket`.
-    fn synth_ticket(key: &[u8; 32], creation_secs: u64, alpn: &[u8]) -> Vec<u8> {
-        synth_ticket_with_aad(key, creation_secs, alpn, super::TICKET13_AAD)
-    }
-
-    fn synth_ticket_with_aad(
-        key: &[u8; 32],
-        creation_secs: u64,
-        alpn: &[u8],
-        aad: &[u8],
-    ) -> Vec<u8> {
-        use crate::cipher::{Aes256, Gcm};
-        let mut plain = Vec::with_capacity(1 + 8 + 4 + 1 + 32 + 1 + alpn.len() + 1);
-        plain.push(super::TICKET13_FORMAT);
-        plain.extend_from_slice(&creation_secs.to_be_bytes());
-        plain.extend_from_slice(&0u32.to_be_bytes()); // ticket_age_add
-        plain.push(32);
-        plain.extend_from_slice(&[0xABu8; 32]); // 32-byte PSK
-        plain.push(u8::try_from(alpn.len()).unwrap());
-        plain.extend_from_slice(alpn);
-        plain.push(0); // not client-authenticated
-        let nonce = [0x42u8; 12];
-        let gcm = Gcm::new(Aes256::new(&crate::Zeroizing::new(*key)));
-        let mut buf = plain;
-        let tag = gcm.encrypt(Nonce96(nonce), aad, &mut buf);
-        let mut wire = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
-        wire.extend_from_slice(&nonce);
-        wire.extend_from_slice(&buf);
-        wire.extend_from_slice(&tag.0);
-        wire
-    }
-
-    /// A TLS 1.3 ticket is bound to the SNI of the handshake that issued
-    /// it (RFC 8446 §4.6.1, RFC 6066 §3): it opens for the same name (ASCII
-    /// case-insensitively) and for no other - nor without SNI, nor does a
-    /// no-SNI ticket open under a name.
-    #[test]
-    fn ticket_is_bound_to_issuing_sni() {
-        let key = crate::Zeroizing::new([0x5bu8; 32]);
-        let now = TEST_TICKET_NOW;
-        let named = synth_ticket_with_aad(
-            &key,
-            now,
-            b"",
-            &super::ticket13_aad(Some("Loopback.Example")),
-        );
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                Some("loopback.example"),
-                &named,
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_some()
-        );
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                Some("other.example"),
-                &named,
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &named,
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-        let unnamed = synth_ticket(&key, now, b"");
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &unnamed,
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_some()
-        );
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                Some("loopback.example"),
-                &unnamed,
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-    }
-
-    /// RFC 8446 §4.6.1: a ticket now records the cipher suite its issuing
-    /// handshake ran, because 0-RTT keys are derived under it. A legacy
-    /// (`TICKET13_FORMAT`) ticket still resumes, but names no suite and is
-    /// therefore never 0-RTT eligible.
-    #[test]
-    fn ticket_records_issuing_cipher_suite() {
-        use crate::cipher::{Aes256, Gcm};
-        let key = crate::Zeroizing::new([0x5au8; 32]);
-        let now = TEST_TICKET_NOW;
-
-        // Legacy layout: decodes, but carries no suite.
-        let legacy = super::decrypt_ticket(
-            &key,
-            None,
-            &synth_ticket(&key, now, b""),
-            now,
-            crate::tls::TicketLifetime::default(),
-        )
-        .expect("legacy ticket still resumes");
-        assert!(
-            legacy.suite.is_none(),
-            "a ticket with no recorded suite must not be 0-RTT eligible"
-        );
-
-        // Current layout: the suite round-trips.
-        let suite = CipherSuite::AES_256_GCM_SHA384;
-        let mut plain = Vec::new();
-        plain.push(super::TICKET13_FORMAT_SUITE);
-        plain.extend_from_slice(&now.to_be_bytes());
-        plain.extend_from_slice(&0u32.to_be_bytes());
-        plain.extend_from_slice(&suite.0.to_be_bytes());
-        plain.push(48);
-        plain.extend_from_slice(&[0xABu8; 48]);
-        plain.push(0); // no alpn
-        plain.push(0); // not client-authenticated
-        let nonce = [0x42u8; 12];
-        let gcm = Gcm::new(Aes256::new(&key));
-        let mut buf = plain;
-        let tag = gcm.encrypt(Nonce96(nonce), super::TICKET13_AAD, &mut buf);
-        let mut wire = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
-        wire.extend_from_slice(&nonce);
-        wire.extend_from_slice(&buf);
-        wire.extend_from_slice(&tag.0);
-        let decoded = super::decrypt_ticket(
-            &key,
-            None,
-            &wire,
-            now,
-            crate::tls::TicketLifetime::default(),
-        )
-        .expect("v2 ticket decodes");
-        assert_eq!(decoded.suite, SupportedCipherSuite::from_codepoint(suite.0));
-    }
-
-    /// TLS-CORE-4 - tickets are domain-separated by version and format:
-    /// a TLS 1.2 ticket sealed under the same key (or a pre-v1 ticket sealed
-    /// with empty AAD) must not decrypt as a TLS 1.3 ticket, however its
-    /// plaintext happens to parse.
-    #[test]
-    fn decrypt_ticket_rejects_cross_format_and_legacy_tickets() {
-        let key = crate::Zeroizing::new([0x5au8; 32]);
-        let now = TEST_TICKET_NOW;
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &synth_ticket(&key, now, b""),
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_some()
-        );
-
-        // Same plaintext, sealed under the TLS 1.2 AAD.
-        let t12 =
-            synth_ticket_with_aad(&key, now, b"", super::super::resume::ticket12::TICKET12_AAD);
-        assert!(
-            super::decrypt_ticket(&key, None, &t12, now, crate::tls::TicketLifetime::default())
-                .is_none()
-        );
-        // ... and under the empty AAD older builds used.
-        let legacy = synth_ticket_with_aad(&key, now, b"", &[]);
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &legacy,
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-
-        // A real TLS 1.2 ticket (its own plaintext layout) under the same key.
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"xfmt", b"nonce", &[]);
-        let plain12 = super::super::resume::ticket12::Ticket12Plaintext {
-            cipher_suite: SupportedCipherSuite::EcdheRsaAes128GcmSha256,
-            master_secret: [0x11; 48].into(),
-            creation_time: now,
-            ems_used: true,
-            alpn: None,
-            client_leaf: None,
-        }
-        .encode();
-        let real12 = super::super::resume::ticket12::seal_ticket(&mut rng, &key, plain12).unwrap();
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &real12,
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-    }
-
-    /// E-2 (HIGH #7) - RFC 8446 §4.6.1 + §8.1: `decrypt_ticket` MUST reject
-    /// a ticket whose embedded `creation_unix_time_u64` is older than
-    /// `ticket_lifetime` (plus the small clock-skew tolerance). A year-old
-    /// ticket that still authenticates under the ticket key is silently
-    /// dropped - matching the TLS 1.2 `try_resume` fallback.
-    #[test]
-    fn decrypt_ticket_rejects_expired() {
-        let key = crate::Zeroizing::new([0x5au8; 32]);
-        let creation: u64 = 1_700_000_000; // arbitrary past anchor
-        let now: u64 = creation + 365 * 24 * 3600; // one year later
-
-        let wire = synth_ticket(&key, creation, b"");
-
-        // Fresh at issuance, even under the shortest lifetime.
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &wire,
-                creation,
-                crate::tls::TicketLifetime::new(1).unwrap()
-            )
-            .is_some()
-        );
-
-        // A ticket carrying no timestamp at all (what a clock-less build used
-        // to mint, and which could never be expired) is refused outright,
-        // even with the longest lifetime.
-        let timeless = synth_ticket(&key, 0, b"");
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &timeless,
-                creation,
-                crate::tls::TicketLifetime::new(604800).unwrap()
-            )
-            .is_none()
-        );
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &timeless,
-                creation,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-
-        // Within lifetime: accepted.
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &wire,
-                creation + 30,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_some()
-        );
-
-        // Lifetime exceeded by far: rejected.
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &wire,
-                now,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-
-        // Lifetime exceeded by 1 s past the 60 s skew window: rejected.
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &wire,
-                creation + 7200 + 61,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-
-        // Within the skew window: still accepted.
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &wire,
-                creation + 7200 + 30,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_some()
-        );
-
-        // Future ticket (clock smear) beyond skew: rejected.
-        let wire_future = synth_ticket(&key, creation + 3600, b"");
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &wire_future,
-                creation,
-                crate::tls::TicketLifetime::default()
-            )
-            .is_none()
-        );
-
-        // Zero cannot disable expiry, even the longest lifetime rejects it.
-        assert!(crate::tls::TicketLifetime::new(0).is_err());
-        assert!(
-            super::decrypt_ticket(
-                &key,
-                None,
-                &wire,
-                now,
-                crate::tls::TicketLifetime::new(604800).unwrap()
-            )
-            .is_none()
-        );
-    }
-
     // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension in the
-    // ClientHello. The server's binder-truncation uses the binders trailer
-    // at the wire tail and is only correct under that placement.
+    // ClientHello.
     #[test]
     fn server_rejects_psk_not_last_in_clienthello() {
         use crate::tls::codec::{CipherSuite, ClientHello, ExtensionType};
@@ -3546,17 +1867,11 @@ mod tests {
             data: alloc::vec![0u8; 256],
             pos: 0,
         };
-        // Configure a ticket key so `try_accept_psk` is even reachable -
-        // we want to exercise the "must be last" check, which runs BEFORE
-        // `try_accept_psk`, but we want a ServerConnection wired enough
-        // to call `on_client_hello`.
-        let mut cfg = test_server_config();
-        cfg.options().ticket_key = Some([0xAAu8; 32].into());
-        let mut server = ServerConnection::new(cfg, rng);
+        let mut server = ServerConnection::new(test_server_config(), rng);
 
         // A CH whose extension list is `[PRE_SHARED_KEY, KEY_SHARE]` - PSK
-        // is NOT the last extension. The body of PRE_SHARED_KEY is bogus;
-        // it doesn't matter because the placement check fires first.
+        // is NOT the last extension. The placement check fires before its body
+        // is read.
         let psk_body: alloc::vec::Vec<u8> = alloc::vec![0u8; 4];
         let ks_body: alloc::vec::Vec<u8> = alloc::vec![0u8; 2];
         let ch = ClientHello {
@@ -3777,18 +2092,16 @@ mod tests {
             .into_iter()
             .filter(|(t, _)| *t != ExtensionType::PSK_KEY_EXCHANGE_MODES)
             .collect();
-        let (psk, _) =
-            ext::client_pre_shared_key_placeholder(&[(alloc::vec![0x77u8; 16], 0, 32)]).unwrap();
-        exts.push(psk);
+        exts.push(ext::client_pre_shared_key(&[(&[0x77; 16], 32)]));
         let err = forged_ch_result(exts).unwrap_err();
         assert!(matches!(err, Error::MissingExtension), "{err:?}");
         assert_eq!(err.alert(), AlertDescription::MissingExtension);
     }
 
     /// RFC 8446 §4.2.9: a client that only offers `psk_ke` may legally omit
-    /// `key_share` - that shape is well-formed, so the refusal (we do not
-    /// implement PSK-only key exchange) is `handshake_failure`, not
-    /// `missing_extension`.
+    /// `key_share` - that shape is well-formed, so the refusal (no PSK is ever
+    /// accepted) is `handshake_failure`, not `missing_extension`. Nor does it
+    /// need `signature_algorithms`, which only a certificate calls for.
     #[test]
     fn server_psk_ke_only_without_key_share_is_not_missing_extension() {
         let mut exts: alloc::vec::Vec<_> = well_formed_ch_extensions()
@@ -3800,119 +2113,83 @@ mod tests {
             })
             .collect();
         exts.push(ext::psk_key_exchange_modes(&[0]));
-        let (psk, _) =
-            ext::client_pre_shared_key_placeholder(&[(alloc::vec![0x77u8; 16], 0, 32)]).unwrap();
-        exts.push(psk);
-        let err = forged_ch_result(exts).unwrap_err();
-        assert!(matches!(err, Error::HandshakeFailure), "{err:?}");
+        exts.push(ext::client_pre_shared_key(&[(&[0x77; 16], 32)]));
+        let bare = exts
+            .iter()
+            .filter(|(t, _)| *t != ExtensionType::SIGNATURE_ALGORITHMS)
+            .cloned()
+            .collect();
+        for exts in [exts, bare] {
+            assert_eq!(forged_ch_result(exts), Err(Error::HandshakeFailure));
+        }
     }
 
-    /// Finding #1 (0-RTT anti-replay keyed on the WRONG binder): `try_accept_psk`
-    /// selects the first identity whose ticket DECRYPTS, which need not be index
-    /// 0. The accepted `selected_binder` MUST be the binder of that
-    /// actually-selected identity (so the ReplayWindow is keyed on it), not
-    /// `binders[0]`. We park a junk ticket + junk binder at index 0 and the real
-    /// ticket + its correct binder at index 1, then assert the returned
-    /// `selected_binder` is the index-1 binder.
+    /// An offered PSK is checked and passed over: the certificate handshake
+    /// runs, and needs what one needs.
     #[test]
-    fn try_accept_psk_keys_replay_on_selected_identity_not_index_zero() {
-        let ticket_key = [0xAAu8; 32];
-        let mut cfg = test_server_config();
-        cfg.options().ticket_key = Some(ticket_key.into());
-        cfg.options().verification_time = Some(Time::from_unix(TEST_TICKET_NOW));
-        let server = ServerConnection::new(
-            cfg,
-            ScriptedRng {
-                data: alloc::vec![0u8; 64],
-                pos: 0,
-            },
-        );
-        // Tickets are sealed under the client-auth-bound key, not the raw
-        // configured one.
-        let seal_key = server.tickets().seal_key().expect("ticket key configured");
-        // Real ticket at index 1; PSK is the synth_ticket's fixed `[0xAB; 32]`.
-        // Stamp it with the engine's own clock so it is not rejected as expired.
-        let real_ticket = synth_ticket(&seal_key, crate::tls::connection::clock().unwrap(), b"");
-        let psk = [0xABu8; 32];
-        // Junk ticket at index 0: won't decrypt under `ticket_key`, so the
-        // selection loop skips it via `continue`.
-        let junk_ticket = alloc::vec![0x00u8; real_ticket.len()];
-
-        // Build the PSK extension body, leaving the binder for index 1 (the real
-        // identity) as a placeholder we fill in after computing it over the
-        // truncated transcript. The junk binder at index 0 is arbitrary.
-        let junk_binder = alloc::vec![0x55u8; 32];
-        let mut real_binder = alloc::vec![0x00u8; 32];
-
-        // Helper: assemble the full CH raw bytes given the two binders, then
-        // return (raw, ch). The PSK extension is the LAST extension.
-        let assemble = |b0: &[u8], b1: &[u8]| -> (Vec<u8>, ClientHello) {
-            // identities block: each = vec_u16(identity) || u32(obfuscated_age)
-            let mut ids = Vec::new();
-            for tkt in [&junk_ticket, &real_ticket] {
-                ids.extend_from_slice(&u16::try_from(tkt.len()).unwrap().to_be_bytes());
-                ids.extend_from_slice(tkt);
-                ids.extend_from_slice(&0u32.to_be_bytes());
-            }
-            // binders block: each = vec_u8(binder)
-            let mut bins = Vec::new();
-            for b in [b0, b1] {
-                bins.push(u8::try_from(b.len()).unwrap());
-                bins.extend_from_slice(b);
-            }
-            let mut psk_body = Vec::new();
-            psk_body.extend_from_slice(&u16::try_from(ids.len()).unwrap().to_be_bytes());
-            psk_body.extend_from_slice(&ids);
-            psk_body.extend_from_slice(&u16::try_from(bins.len()).unwrap().to_be_bytes());
-            psk_body.extend_from_slice(&bins);
-
-            // psk_key_exchange_modes = len_u8 || modes; mode 1 = psk_dhe_ke.
-            // Required for `try_accept_psk` to consider the offer; PSK stays last.
-            let modes_body: alloc::vec::Vec<u8> = alloc::vec![1u8, 1u8];
-            let ch = ClientHello {
-                legacy_version: 0x0303,
-                random: [0x11; 32],
-                session_id: alloc::vec::Vec::new(),
-                cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
-                extensions: alloc::vec![
-                    (ExtensionType::PSK_KEY_EXCHANGE_MODES, modes_body),
-                    (ExtensionType::PRE_SHARED_KEY, psk_body),
-                ],
+    fn an_offered_psk_is_checked_and_passed_over() {
+        let outcome = |psk: Vec<u8>, drop: Option<ExtensionType>, retry: bool| {
+            let mut crng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"psk-c", b"n", &[]);
+            let share = X25519PrivateKey::try_generate(&mut crng)
+                .unwrap()
+                .public_key();
+            let shares = if retry {
+                Vec::new()
+            } else {
+                alloc::vec![(NamedGroup::X25519, share.as_bytes().to_vec())]
             };
-            let raw = ch.encode();
-            (raw, ch)
+            let mut extensions = alloc::vec![
+                ext::client_supported_versions(),
+                ext::supported_groups_list(&[NamedGroup::X25519]),
+                ext::signature_algorithms(),
+                ext::psk_key_exchange_modes(&[99, 1]),
+                ext::client_key_shares(&shares),
+                (ExtensionType::PRE_SHARED_KEY, psk),
+            ];
+            extensions.retain(|(ty, _)| Some(*ty) != drop);
+            let raw = ClientHello {
+                legacy_version: 0x0303,
+                random: [0x22; 32],
+                session_id: Vec::new(),
+                cipher_suites: alloc::vec![crate::tls::codec::CipherSuite::AES_128_GCM_SHA256],
+                extensions,
+            }
+            .encode();
+            let mut server = ServerConnection::new(test_server_config(), crng);
+            server
+                .on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw)
+                .map(|()| {
+                    (
+                        server.state == State::WaitClientFinished,
+                        server.hrr.is_some(),
+                    )
+                })
         };
-
-        // First assembly with a placeholder real binder, just to learn the wire
-        // length of the binders field (so we can truncate identically to the
-        // server) - the binder length is fixed (32), so the truncated prefix is
-        // stable regardless of the binder *value*.
-        let (raw, _ch) = assemble(&junk_binder, &real_binder);
-        // binders_field_len = 2 (vec_u16 len prefix) + sum(1 + binder_len).
-        let binders_field_len: usize = 2 + (1 + junk_binder.len()) + (1 + real_binder.len());
-        let truncated = &raw[..raw.len() - binders_field_len];
-
-        // Compute the correct binder for the real identity over the truncated
-        // transcript, mirroring `try_accept_psk`.
-        let ks = KeySchedule::with_psk(HashAlg::Sha256, &psk);
-        let res_bk = ks.binder_key(b"res binder");
-        let fk = finished_key(HashAlg::Sha256, &res_bk);
-        let th = HashAlg::Sha256.hash(truncated);
-        real_binder = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(fk.as_slice()), th.as_slice())
-            .as_ref()
-            .to_vec();
-
-        // Reassemble with the correct real binder (same lengths → same truncation).
-        let (raw, ch) = assemble(&junk_binder, &real_binder);
-
-        let accepted = server
-            .try_accept_psk(&ch, &raw, &[])
-            .expect("try_accept_psk should not error")
-            .expect("the index-1 ticket should be accepted");
-
-        // The replay-key MUST be the selected (index-1) binder, NOT binders[0].
-        assert_eq!(accepted.selected_binder, real_binder);
-        assert_ne!(accepted.selected_binder, junk_binder);
+        // Also with a binder no hash of ours has.
+        let good = ext::client_pre_shared_key(&[(b"ticket", 32), (b"other", 64)]).1;
+        assert_eq!(outcome(good.clone(), None, false), Ok((true, false)));
+        assert_eq!(outcome(good.clone(), None, true), Ok((false, true)));
+        assert_eq!(
+            outcome(good, Some(ExtensionType::SIGNATURE_ALGORITHMS), false),
+            Err(Error::MissingExtension)
+        );
+        // What a client marks as early data has an empty body and a PSK.
+        for (early, psk, expected) in [
+            (&[][..], true, Ok(())),
+            (&[0], true, Err(Error::Decode)),
+            (&[], false, Err(Error::IllegalParameter)),
+        ] {
+            let mut extensions = well_formed_ch_extensions();
+            extensions.push((ExtensionType::EARLY_DATA, early.to_vec()));
+            if psk {
+                extensions.push(ext::client_pre_shared_key(&[(b"ticket", 32)]));
+            }
+            assert_eq!(forged_ch_result(extensions), expected, "{early:?} {psk}");
+        }
+        let short = ext::client_pre_shared_key(&[(b"ticket", 31)]).1;
+        for retry in [false, true] {
+            assert_eq!(outcome(short.clone(), None, retry), Err(Error::Decode));
+        }
     }
 
     /// Builds a TLS 1.3 `Certificate` handshake message (header + body) from a
@@ -3955,20 +2232,18 @@ mod tests {
     /// client cert is rejected. (Self-signed leaf == its own trust anchor.)
     #[test]
     fn tls13_mtls_rejects_expired_client_cert() {
-        use crate::ec::Ed25519PrivateKey;
         use crate::rng::HmacDrbg;
         use crate::tls::pki::RootCertStore;
         use crate::x509::CertSigner;
 
-        let mut seed = HmacDrbg::<crate::hash::Sha256>::new(b"f1-13-expired", b"nonce", &[]);
-        let key = Ed25519PrivateKey::generate(&mut seed);
+        let key = crate::test_util::p384_key(b"f1-13-expired");
         let name = DistinguishedName::common_name("expired-client");
         let validity = Validity::new(
             Time::utc(2020, 1, 1, 0, 0, 0),
             Time::utc(2020, 12, 31, 23, 59, 59),
         );
         let cert = Certificate::self_signed_general(
-            &CertSigner::Ed25519(&key),
+            &CertSigner::Ecdsa(&key),
             &name,
             &validity,
             1,
@@ -3999,20 +2274,18 @@ mod tests {
     /// the same enforced verification time.
     #[test]
     fn tls13_mtls_accepts_valid_client_cert() {
-        use crate::ec::Ed25519PrivateKey;
         use crate::rng::HmacDrbg;
         use crate::tls::pki::RootCertStore;
         use crate::x509::CertSigner;
 
-        let mut seed = HmacDrbg::<crate::hash::Sha256>::new(b"f1-13-valid", b"nonce", &[]);
-        let key = Ed25519PrivateKey::generate(&mut seed);
+        let key = crate::test_util::p384_key(b"f1-13-valid");
         let name = DistinguishedName::common_name("valid-client");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
         let cert = Certificate::self_signed_general(
-            &CertSigner::Ed25519(&key),
+            &CertSigner::Ecdsa(&key),
             &name,
             &validity,
             1,
@@ -4038,533 +2311,6 @@ mod tests {
         assert_eq!(s.client_cert_chain.as_ref().unwrap().as_slice().len(), 1);
         assert!(s.client_leaf_key.is_some());
         assert!(s.state == State::WaitClientCertVerify);
-    }
-
-    /// Builds a single-identity `pre_shared_key` ClientHello carrying
-    /// `ticket`, with the correct `res binder` for `psk` computed over the
-    /// truncated transcript (what `try_accept_psk` recomputes).
-    fn psk_client_hello(ticket: &[u8], psk: &[u8], obfuscated_age: u32) -> (Vec<u8>, ClientHello) {
-        let assemble = |binder: &[u8]| -> (Vec<u8>, ClientHello) {
-            let mut ids = Vec::new();
-            ids.extend_from_slice(&u16::try_from(ticket.len()).unwrap().to_be_bytes());
-            ids.extend_from_slice(ticket);
-            ids.extend_from_slice(&obfuscated_age.to_be_bytes());
-            let mut bins = Vec::new();
-            bins.push(u8::try_from(binder.len()).unwrap());
-            bins.extend_from_slice(binder);
-            let mut psk_body = Vec::new();
-            psk_body.extend_from_slice(&u16::try_from(ids.len()).unwrap().to_be_bytes());
-            psk_body.extend_from_slice(&ids);
-            psk_body.extend_from_slice(&u16::try_from(bins.len()).unwrap().to_be_bytes());
-            psk_body.extend_from_slice(&bins);
-            let modes_body: Vec<u8> = alloc::vec![1u8, 1u8];
-            let ch = ClientHello {
-                legacy_version: 0x0303,
-                random: [0x11; 32],
-                session_id: Vec::new(),
-                cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
-                extensions: alloc::vec![
-                    (ExtensionType::PSK_KEY_EXCHANGE_MODES, modes_body),
-                    (ExtensionType::PRE_SHARED_KEY, psk_body),
-                ],
-            };
-            let raw = ch.encode();
-            (raw, ch)
-        };
-        // The binder length is fixed (32), so a placeholder yields the same
-        // truncation as the final assembly.
-        let placeholder = alloc::vec![0u8; 32];
-        let (raw, _) = assemble(&placeholder);
-        let binders_field_len = 2 + 1 + placeholder.len();
-        let truncated = &raw[..raw.len() - binders_field_len];
-        let ks = KeySchedule::with_psk(HashAlg::Sha256, psk);
-        let res_bk = ks.binder_key(b"res binder");
-        let fk = finished_key(HashAlg::Sha256, &res_bk);
-        let th = HashAlg::Sha256.hash(truncated);
-        let binder = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(fk.as_slice()), th.as_slice())
-            .as_ref()
-            .to_vec();
-        assemble(&binder)
-    }
-
-    /// A self-signed Ed25519 certificate, used as a client-auth trust anchor.
-    fn ticket_test_anchor(label: &[u8]) -> Vec<u8> {
-        use crate::ec::Ed25519PrivateKey;
-        use crate::rng::HmacDrbg;
-        use crate::x509::CertSigner;
-        let mut seed = HmacDrbg::<crate::hash::Sha256>::new(label, b"nonce", &[]);
-        let key = Ed25519PrivateKey::generate(&mut seed);
-        let name = DistinguishedName::common_name("ticket-client-ca");
-        let cert = Certificate::self_signed_general(
-            &CertSigner::Ed25519(&key),
-            &name,
-            &Validity::new(
-                Time::utc(2024, 1, 1, 0, 0, 0),
-                Time::utc(2034, 1, 1, 0, 0, 0),
-            ),
-            1,
-            false,
-            &["ticket-client-ca"],
-        )
-        .unwrap();
-        cert.to_der().to_vec()
-    }
-
-    fn ticket_engine(mut cfg: ServerConfig) -> ServerConnection<ScriptedRng> {
-        cfg.options().clock = Arc::new(FixedClock(Some(TEST_TICKET_NOW)));
-        ServerConnection::new(
-            cfg,
-            ScriptedRng {
-                data: alloc::vec![0u8;64],
-                pos: 0,
-            },
-        )
-    }
-
-    /// A ticket issued by a listener that trusts client-auth root A must NOT
-    /// resume at a listener that shares the ticket key but trusts root B: the
-    /// recorded "the client was authenticated" claim was made against a
-    /// different CA. The mismatched listener falls back to a full handshake
-    /// (`Ok(None)`) - never a hard failure, and never a fail-open.
-    #[test]
-    fn tls13_ticket_is_bound_to_the_client_auth_trust_config() {
-        use crate::tls::pki::RootCertStore;
-        let anchor_a = ticket_test_anchor(b"tls13-ticket-root-a");
-        let anchor_b = ticket_test_anchor(b"tls13-ticket-root-b");
-        let key = [0x33u8; 32];
-        let cfg = |anchor: &Vec<u8>| {
-            let mut roots = RootCertStore::new();
-            roots.add_der(anchor.clone()).unwrap();
-            test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                .configure(|opts| {
-                    opts.client_auth = Some(crate::tls::ClientAuth::new(roots, false));
-                })
-                .configure(|opts| opts.verification_time = Some(Time::from_unix(TEST_TICKET_NOW)))
-        };
-
-        let issuer = ticket_engine(cfg(&anchor_a));
-        let seal_a = issuer.tickets().seal_key().unwrap();
-        let ticket = synth_ticket(&seal_a, TEST_TICKET_NOW, b"");
-        let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
-
-        // Same trust configuration: the PSK is accepted.
-        let same = ticket_engine(cfg(&anchor_a));
-        assert!(
-            same.try_accept_psk(&ch, &raw, &[]).unwrap().is_some(),
-            "the issuing listener must still accept its own ticket"
-        );
-
-        // Different client-auth roots: must not resume.
-        let other = ticket_engine(cfg(&anchor_b));
-        assert!(
-            other.try_accept_psk(&ch, &raw, &[]).unwrap().is_none(),
-            "a listener trusting different client roots must not honour the ticket"
-        );
-
-        // No client auth at all: also a different trust configuration.
-        let anon = ticket_engine(
-            test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                .configure(|opts| opts.verification_time = Some(Time::from_unix(TEST_TICKET_NOW))),
-        );
-        assert!(anon.try_accept_psk(&ch, &raw, &[]).unwrap().is_none());
-
-        // A ticket sealed under the bare `ticket_key` (the pre-binding format)
-        // falls back to a full handshake rather than failing open.
-        let legacy = synth_ticket(&key, TEST_TICKET_NOW, b"");
-        let (raw_legacy, ch_legacy) = psk_client_hello(&legacy, &[0xABu8; 32], 0);
-        let server = ticket_engine(cfg(&anchor_a));
-        assert!(
-            server
-                .try_accept_psk(&ch_legacy, &raw_legacy, &[])
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    /// Only the configured wall clock ages a ticket, even when certificate
-    /// verification is pinned.
-    #[test]
-    fn tls13_ticket_expiry_uses_the_configured_clock() {
-        let key = [0x55u8; 32];
-        let cfg = || {
-            test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                .configure(|opts| {
-                    opts.ticket_lifetime = crate::tls::TicketLifetime::new(3600).unwrap();
-                })
-                .configure(|opts| opts.verification_time = Some(Time::from_unix(TEST_TICKET_NOW)))
-        };
-        let engine = ticket_engine(cfg());
-        assert_eq!(engine.tickets().clock().unwrap().now, TEST_TICKET_NOW);
-        let seal = engine.tickets().seal_key().unwrap();
-
-        let fresh = synth_ticket(&seal, TEST_TICKET_NOW - 60, b"");
-        let (raw, ch) = psk_client_hello(&fresh, &[0xABu8; 32], 60_000);
-        assert!(engine.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
-
-        // Past the lifetime plus the 60 s skew tolerance: refused.
-        let stale = synth_ticket(&seal, TEST_TICKET_NOW - 3600 - 61, b"");
-        let (raw, ch) = psk_client_hello(&stale, &[0xABu8; 32], 0);
-        assert!(engine.try_accept_psk(&ch, &raw, &[]).unwrap().is_none());
-
-        // A ticket with no timestamp at all (what a clock-less build used to
-        // mint) is refused outright rather than living forever.
-        let timeless = synth_ticket(&seal, 0, b"");
-        let (raw, ch) = psk_client_hello(&timeless, &[0xABu8; 32], 0);
-        assert!(engine.try_accept_psk(&ch, &raw, &[]).unwrap().is_none());
-
-        // The configured clock is what is honoured: the same ticket that the
-        // in-window engine accepts is refused only once its wall clock
-        // has moved past the lifetime.
-        let ticket = synth_ticket(&seal, TEST_TICKET_NOW, b"");
-        let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
-        assert!(engine.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
-        let mut late = ticket_engine(
-            test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                .configure(|opts| {
-                    opts.ticket_lifetime = crate::tls::TicketLifetime::new(3600).unwrap();
-                })
-                .configure(|opts| {
-                    opts.verification_time = Some(Time::from_unix(TEST_TICKET_NOW + 4 * 3600));
-                }),
-        );
-        assert!(late.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
-        Arc::get_mut(&mut late.config).unwrap().options().clock =
-            Arc::new(FixedClock(Some(TEST_TICKET_NOW + 4 * 3600)));
-        assert!(late.try_accept_psk(&ch, &raw, &[]).unwrap().is_none());
-    }
-
-    /// With no usable wall clock the server issues no ticket and accepts none:
-    /// a ticket that can never expire is a permanent bearer token.
-    #[test]
-    fn tls13_without_a_clock_no_ticket_is_issued_or_accepted() {
-        let key = [0x66u8; 32];
-        let clocked = ticket_engine(
-            test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                .configure(|opts| opts.verification_time = Some(Time::from_unix(TEST_TICKET_NOW))),
-        );
-        assert!(clocked.tickets().clock().is_some());
-        let seal = clocked.tickets().seal_key().unwrap();
-        let ticket = synth_ticket(&seal, TEST_TICKET_NOW, b"");
-        let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
-        assert!(clocked.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
-
-        // Same key, same ticket - but this listener has no clock.
-        let mut clockless = ticket_engine(
-            test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                .configure(|opts| opts.verification_time = Some(Time::from_unix(0))),
-        );
-        Arc::get_mut(&mut clockless.config).unwrap().options().clock =
-            Arc::new(FixedClock(Some(0)));
-
-        assert!(
-            clockless.tickets().clock().is_none(),
-            "no clock must disable ticket issuance"
-        );
-        assert!(
-            clockless.try_accept_psk(&ch, &raw, &[]).unwrap().is_none(),
-            "a clock-less listener must not accept resumption tickets"
-        );
-    }
-
-    /// Seals a current-format (`TICKET13_FORMAT_AUTH`) ticket carrying the
-    /// fixed `[0xAB; 32]` PSK, a client `leaf`, and the time that leaf was
-    /// verified - the layout `emit_session_ticket` writes.
-    fn synth_authenticated_ticket(
-        key: &[u8; 32],
-        creation_secs: u64,
-        leaf: &[u8],
-        client_auth_secs: u64,
-    ) -> Vec<u8> {
-        let mut plain = Vec::new();
-        plain.push(super::TICKET13_FORMAT_AUTH);
-        plain.extend_from_slice(&creation_secs.to_be_bytes());
-        plain.extend_from_slice(&0u32.to_be_bytes()); // ticket_age_add
-        plain.extend_from_slice(&CipherSuite::AES_128_GCM_SHA256.0.to_be_bytes());
-        plain.push(32);
-        plain.extend_from_slice(&[0xABu8; 32]);
-        plain.push(0); // no alpn
-        plain.push(1); // client-authenticated
-        plain.extend_from_slice(&u16::try_from(leaf.len()).unwrap().to_be_bytes());
-        plain.extend_from_slice(leaf);
-        plain.extend_from_slice(&client_auth_secs.to_be_bytes());
-        let nonce = [0x42u8; 12];
-        let gcm = Gcm::new(Aes256::new(&crate::Zeroizing::new(*key)));
-        let mut buf = plain;
-        let tag = gcm.encrypt(Nonce96(nonce), super::TICKET13_AAD, &mut buf);
-        let mut wire = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
-        wire.extend_from_slice(&nonce);
-        wire.extend_from_slice(&buf);
-        wire.extend_from_slice(&tag.0);
-        wire
-    }
-
-    /// A self-signed Ed25519 client leaf valid over `[from, to]`.
-    fn ticket_test_client_leaf(label: &[u8], from: Time, to: Time) -> Vec<u8> {
-        use crate::ec::Ed25519PrivateKey;
-        use crate::rng::HmacDrbg;
-        use crate::x509::CertSigner;
-        let mut seed = HmacDrbg::<crate::hash::Sha256>::new(label, b"nonce", &[]);
-        let key = Ed25519PrivateKey::generate(&mut seed);
-        Certificate::self_signed_general(
-            &CertSigner::Ed25519(&key),
-            &DistinguishedName::common_name("ticket-client"),
-            &Validity::new(from, to),
-            1,
-            false,
-            &["ticket-client"],
-        )
-        .unwrap()
-        .to_der()
-        .to_vec()
-    }
-
-    /// The recorded client leaf must still be inside its validity period at
-    /// resumption, as the TLS 1.2 engine already demands: an expired
-    /// certificate cannot be carried across a resumed handshake. The ticket
-    /// is skipped (`Ok(None)`, full handshake), never a hard failure.
-    #[test]
-    fn tls13_ticket_rechecks_client_leaf_validity() {
-        use crate::tls::pki::RootCertStore;
-        let leaf = ticket_test_client_leaf(
-            b"tls13-ticket-expiring",
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2026, 6, 1, 0, 0, 0),
-        );
-        let key = [0x44u8; 32];
-        let cfg = |at: Time| {
-            let mut roots = RootCertStore::new();
-            roots.add_der(leaf.clone()).unwrap();
-            test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
-                .configure(|opts| opts.verification_time = Some(at))
-        };
-
-        // In-window: resumption is allowed and the identity restored.
-        let ok = ticket_engine(cfg(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let now = ok.tickets().clock().unwrap().now;
-        let seal = ok.tickets().seal_key().unwrap();
-        let ticket = synth_authenticated_ticket(&seal, now, &leaf, now);
-        let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
-        let accepted = ok.try_accept_psk(&ch, &raw, &[]).unwrap();
-        assert_eq!(accepted.and_then(|a| a.client_leaf), Some(leaf.clone()));
-
-        // After the leaf expired: refused, even though the ticket itself
-        // is fresh.
-        let late = ticket_engine(cfg(Time::utc(2026, 7, 1, 0, 0, 0)));
-        let now = late.tickets().clock().unwrap().now;
-        let ticket = synth_authenticated_ticket(&seal, now, &leaf, now);
-        let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
-        assert!(
-            late.try_accept_psk(&ch, &raw, &[]).unwrap().is_none(),
-            "an expired client leaf must not be resumed"
-        );
-    }
-
-    /// An RFC 7250 raw-public-key identity has no validity period; it stays
-    /// resumable exactly while it is on the listener's allowlist, so
-    /// removing a key from the allowlist also revokes its tickets.
-    #[test]
-    fn tls13_ticket_rechecks_raw_public_key_allowlist() {
-        use crate::tls::pki::RootCertStore;
-        let anchor = ticket_test_anchor(b"tls13-rpk-anchor");
-        let spki = Certificate::from_der(ticket_test_anchor(b"tls13-rpk-client"))
-            .unwrap()
-            .spki_der()
-            .unwrap()
-            .to_vec();
-        let key = [0x45u8; 32];
-        let base = || {
-            let mut roots = RootCertStore::new();
-            roots.add_der(anchor.clone()).unwrap();
-            test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
-                .configure(|opts| opts.verification_time = Some(Time::from_unix(TEST_TICKET_NOW)))
-        };
-
-        let listed = ticket_engine(
-            base().configure(|opts| opts.expected_client_raw_public_keys.push(spki.clone())),
-        );
-        let seal = listed.tickets().seal_key().unwrap();
-        let ticket = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &spki, TEST_TICKET_NOW);
-        let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
-        assert!(listed.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
-
-        // Same trust roots (so the same sealing key), key no longer listed.
-        let delisted = ticket_engine(base());
-        assert_eq!(*delisted.tickets().seal_key().unwrap(), *seal);
-        assert!(
-            delisted.try_accept_psk(&ch, &raw, &[]).unwrap().is_none(),
-            "a raw key removed from the allowlist must not be resumed"
-        );
-        let other = ticket_engine(base().configure(|opts| {
-            opts.expected_client_raw_public_keys
-                .push(alloc::vec![0x30; 44]);
-        }));
-        assert!(other.try_accept_psk(&ch, &raw, &[]).unwrap().is_none());
-    }
-
-    /// A client leaf that fits the ticket plaintext's u16 `leaf_len` but
-    /// pushes the sealed ticket past `NewSessionTicket.ticket<1..2^16-1>`
-    /// used to panic the server in the NST encoder. It now issues no
-    /// ticket; a leaf small enough still gets one.
-    #[test]
-    fn tls13_large_client_leaf_skips_the_session_ticket() {
-        let emit = |leaf_len: usize| -> Vec<u8> {
-            let mut server = ticket_engine(
-                test_server_config()
-                    .configure(|opts| {
-                        opts.ticket_key = Some(crate::tls::Secret32::new([0x48u8; 32]));
-                    })
-                    .configure(|opts| {
-                        opts.verification_time = Some(Time::from_unix(TEST_TICKET_NOW));
-                    }),
-            );
-            server.suite = crate::tls::crypto::lookup_suite(CipherSuite::AES_128_GCM_SHA256);
-            server.rms = Some(Secret::new(&[0x11u8; 32]));
-            server.client_cert_chain =
-                crate::tls::CertChain::new(alloc::vec![alloc::vec![0x30u8; leaf_len]]);
-            server.pending_nst = true;
-            server.emit_session_ticket().unwrap();
-            assert!(!server.pending_nst);
-            server.write_tls()
-        };
-        // ≈65.5 KB: under the u16 leaf field, over the sealed-ticket bound.
-        assert!(
-            emit(65_500).is_empty(),
-            "no NewSessionTicket for a huge leaf"
-        );
-        assert!(emit(u16::MAX as usize).is_empty());
-        // Over the ticket ceiling every client keeps to, though encodable.
-        assert!(emit(MAX_SESSION_TICKET_LEN).is_empty());
-        // A leaf of a few KiB still gets its ticket.
-        let out = emit(4096);
-        let rec = read_record(&out).unwrap().unwrap();
-        assert!(NewSessionTicket::decode(&rec.fragment[4..]).is_ok());
-    }
-
-    /// Ticket chaining: a ticket issued after a PSK-resumed handshake
-    /// re-embeds the restored leaf, but with the time of the *original*
-    /// verification, not the new ticket's creation time - and a ticket
-    /// whose recorded authentication is older than the ticket lifetime is
-    /// refused however fresh the ticket is. Without both, every resumption
-    /// would roll the identity forward and it would never be re-verified.
-    #[test]
-    fn tls13_ticket_chain_is_bounded_by_the_original_authentication() {
-        let leaf = ticket_test_client_leaf(
-            b"tls13-ticket-chain",
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        );
-        let lifetime = 3600u32;
-        let key = [0x46u8; 32];
-        let issue = |psk_used: bool, resumed_auth: Option<u64>| -> super::TicketPlaintext {
-            let mut server = ticket_engine(
-                test_server_config()
-                    .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(key)))
-                    .configure(|opts| {
-                        opts.ticket_lifetime = crate::tls::TicketLifetime::new(lifetime).unwrap();
-                    })
-                    .configure(|opts| {
-                        opts.verification_time = Some(Time::from_unix(TEST_TICKET_NOW));
-                    }),
-            );
-            server.suite = crate::tls::crypto::lookup_suite(CipherSuite::AES_128_GCM_SHA256);
-            server.rms = Some(Secret::new(&[0x11u8; 32]));
-            server.client_cert_chain = crate::tls::CertChain::new(alloc::vec![leaf.clone()]);
-            if psk_used {
-                server.psk = PskOutcome::Resumed {
-                    mode: PskKeyExchangeMode::PskDheKe,
-                };
-            }
-            server.resumed_client_auth_secs = resumed_auth;
-            server.pending_nst = true;
-            server.emit_session_ticket().unwrap();
-            // No write key is installed, so the NewSessionTicket goes out as
-            // a plaintext handshake record.
-            let out = server.write_tls();
-            let rec = read_record(&out).unwrap().unwrap();
-            let nst = NewSessionTicket::decode(&rec.fragment[4..]).unwrap();
-            let seal = server.tickets().seal_key().unwrap();
-            super::decrypt_ticket(
-                &seal,
-                None,
-                &nst.ticket,
-                TEST_TICKET_NOW,
-                crate::tls::TicketLifetime::default(),
-            )
-            .unwrap()
-        };
-
-        // A full handshake stamps the leaf with the issuance time.
-        let fresh = issue(false, None);
-        assert_eq!(fresh.client_leaf.as_deref(), Some(&leaf[..]));
-        assert_eq!(fresh.client_auth_secs, TEST_TICKET_NOW);
-
-        // A resumed handshake carries the original verification time forward.
-        let original = TEST_TICKET_NOW - 3000;
-        let chained = issue(true, Some(original));
-        assert_eq!(chained.client_leaf.as_deref(), Some(&leaf[..]));
-        assert_eq!(chained.creation_secs, TEST_TICKET_NOW);
-        assert_eq!(chained.client_auth_secs, original);
-
-        // Enforcement: a brand-new ticket whose identity was verified more
-        // than one lifetime (+ skew) ago is refused; within it, accepted.
-        let seal = crate::Zeroizing::new([0x47u8; 32]);
-        let stale_auth = TEST_TICKET_NOW - lifetime as u64 - 61;
-        let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, stale_auth);
-        assert!(
-            super::decrypt_ticket(
-                &seal,
-                None,
-                &t,
-                TEST_TICKET_NOW,
-                crate::tls::TicketLifetime::new(lifetime).unwrap()
-            )
-            .is_none()
-        );
-        let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, original);
-        assert!(
-            super::decrypt_ticket(
-                &seal,
-                None,
-                &t,
-                TEST_TICKET_NOW,
-                crate::tls::TicketLifetime::new(lifetime).unwrap()
-            )
-            .is_some()
-        );
-        // An authentication time after issuance, or never stamped, is not
-        // something this engine mints.
-        let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, TEST_TICKET_NOW + 1);
-        assert!(
-            super::decrypt_ticket(
-                &seal,
-                None,
-                &t,
-                TEST_TICKET_NOW,
-                crate::tls::TicketLifetime::new(lifetime).unwrap()
-            )
-            .is_none()
-        );
-        let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, 0);
-        assert!(
-            super::decrypt_ticket(
-                &seal,
-                None,
-                &t,
-                TEST_TICKET_NOW,
-                crate::tls::TicketLifetime::new(lifetime).unwrap()
-            )
-            .is_none()
-        );
     }
 
     /// RFC 8446 §4.2.8.2: P-256/P-384 key shares must be uncompressed
@@ -4606,67 +2352,6 @@ mod tests {
                 Err(Error::IllegalParameter)
             );
         }
-    }
-
-    /// A resumed TLS 1.3 handshake re-uses the issuing handshake's client
-    /// authentication and never consults the CRL store, so the ticket
-    /// sealing key is bound to the store: a CRL added since issuance makes
-    /// older tickets fail to open (full handshake, which checks the CRL).
-    #[test]
-    fn ticket_seal_key_is_bound_to_the_crl_store() {
-        use crate::ec::Ed25519PrivateKey;
-        use crate::rng::HmacDrbg;
-        use crate::x509::{CertSigner, CrlBuilder, DistinguishedName, Time};
-        let crls = |label: &[u8]| {
-            let mut seed = HmacDrbg::<Sha256>::new(label, b"nonce", &[]);
-            let key = Ed25519PrivateKey::generate(&mut seed);
-            let dn = DistinguishedName::common_name("ticket-crl-issuer");
-            let mut b = CrlBuilder::new(&dn, Time::utc(2025, 1, 1, 0, 0, 0), None);
-            b.revoke(&[0x42], Time::utc(2025, 1, 2, 0, 0, 0), None);
-            let crl = b.sign(&CertSigner::Ed25519(&key)).unwrap();
-            let mut store = crate::tls::pki::CrlStore::new();
-            store.add_der(crl.to_der().to_vec()).unwrap();
-            store
-        };
-        let (_, root_der) = {
-            let mut rng = HmacDrbg::<Sha256>::new(b"crl-bind-root", b"nonce", &[]);
-            let key = Ed25519PrivateKey::generate(&mut rng);
-            let cert = crate::x509::Certificate::self_signed_general(
-                &CertSigner::Ed25519(&key),
-                &DistinguishedName::common_name("crl-bind-root"),
-                &crate::x509::Validity::new(
-                    Time::utc(2024, 1, 1, 0, 0, 0),
-                    Time::utc(2034, 1, 1, 0, 0, 0),
-                ),
-                1,
-                true,
-                &[],
-            )
-            .unwrap();
-            (key, cert.to_der().to_vec())
-        };
-        let seal_key = |store: Option<crate::tls::pki::CrlStore>| {
-            let mut roots = crate::tls::RootCertStore::new();
-            roots.add_der(root_der.clone()).unwrap();
-            let mut cfg = test_server_config()
-                .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new([0x36u8; 32])))
-                .configure(|opts| {
-                    opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true));
-                });
-            if let Some(store) = store {
-                cfg = cfg.configure(|opts| opts.crls = store);
-            }
-            *ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"crl-bind-s", b"n", &[]))
-                .tickets()
-                .seal_key()
-                .unwrap()
-        };
-        let none = seal_key(None);
-        assert_eq!(none, seal_key(None));
-        let a = seal_key(Some(crls(b"crl-a")));
-        assert_ne!(none, a, "a CRL added after issuance must change the key");
-        assert_eq!(a, seal_key(Some(crls(b"crl-a"))));
-        assert_ne!(a, seal_key(Some(crls(b"crl-b"))));
     }
 
     /// `with_preferred_key_exchange_group` cannot widen

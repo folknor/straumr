@@ -22,7 +22,7 @@ use crate::der::{Reader, parse_oid, tag};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum SignatureParams {
-    /// No parameters that affect verification: absent (ECDSA, Ed25519) or the `NULL` the PKCS#1 v1.5 OIDs carry.
+    /// No parameters that affect verification: absent (ECDSA) or the `NULL` the PKCS#1 v1.5 OIDs carry.
     #[default]
     None,
     /// The `RSASSA-PSS-params` (RFC 4055 §3.1) following `id-RSASSA-PSS`:
@@ -278,7 +278,7 @@ mod tests {
         );
         assert!(with(oid::SHA256_WITH_RSA, &encode_integer(&[0])).is_err());
         assert!(with(oid::SHA256_WITH_RSA, &encode_sequence(&[])).is_err());
-        // ECDSA, EdDSA and OIDs this crate does not implement: absent only.
+        // ECDSA, and OIDs this crate does not implement: absent only.
         for o in [
             oid::ECDSA_WITH_SHA256,
             oid::ECDSA_WITH_SHA384,

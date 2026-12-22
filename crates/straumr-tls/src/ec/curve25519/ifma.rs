@@ -155,8 +155,6 @@ fn blend<const IMM: i32>(isa: Avx512IfmaVl, a: &[__m256i; 5], b: &[__m256i; 5]) 
     r
 }
 
-/// 32-bit blend immediates selecting whole 64-bit lanes.
-const LANE0: i32 = 0b0000_0011;
 const LANE1: i32 = 0b0000_1100;
 const LANE01: i32 = 0b0000_1111;
 const LANE2: i32 = 0b0011_0000;
@@ -286,7 +284,7 @@ fn ladder_body(isa: Avx512IfmaVl, k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
     // Best-effort wipe of the ladder state left in memory: the stored
     // lanes and the final vector state (lanes 2, 3 hold `(x₃, z₃)`, the
     // other ladder point, which the caller never sees), as
-    // `scalar_mult_ifma` does for its accumulator.
+    // the comb does for its accumulator.
     crate::zeroize::Zeroize::zeroize(&mut lanes);
     cpu::wipe(&mut v.0);
     cpu::wipe(&mut fin.0);
@@ -318,38 +316,12 @@ mod edwards {
     use crate::ec::curve25519::point::Point;
 
     cpu::entry! { Avx512IfmaVl =>
-        /// **Variable-time** `[a]·P + [b]·B` from the wNAF recodings computed
-        /// by `Field::double_scalar_mult_base_vartime` (width 5 for `a`, width 8
-        /// against the static Niels table for `b`, or width 5 against computed
-        /// odd multiples of `B` without the table), `top` being the highest
-        /// nonzero position. Branches and table indices follow the scalars:
-        /// **public inputs only**.
-        pub(crate) fn double_scalar_mult_vartime(
-            naf_a: &[i8; 264],
-            p: &Point,
-            naf_b: &[i8; 264],
-            top: usize,
-            base: &Base,
-        ) -> Point => double_scalar_mult_vartime_body;
-    }
-
-    cpu::entry! { Avx512IfmaVl =>
-        /// The constant-time fixed-base comb of `Field::mul_base` on four
+        /// The constant-time fixed-base comb of `point::mul_base` on four
         /// lanes: 65 unconditional additions of the window entry selected by a
         /// masked scan over all 8 stored points (one barriered equality mask
         /// each) and a masked negation, with the carry digit selecting
         /// `[2^256]B` or the identity. `digits` are secret; the caller wipes them.
         pub(crate) fn mul_base(digits: &[i8; 65]) -> Point => mul_base_body;
-    }
-
-    #[cfg(test)]
-    cpu::entry! { Avx512IfmaVl =>
-        /// The constant-time signed-radix-16 window ladder of
-        /// `Field::scalar_mult` on four lanes: the same digit schedule, the same
-        /// masked scan over the 8 cached multiples and the same masked negation,
-        /// with each doubling and addition being two 4-way multiplications.
-        /// `digits` are the 65 recoded digits (secret; the caller wipes them).
-        pub(crate) fn scalar_mult(digits: &[i8; 65], p: &Point) -> Point => scalar_mult_body;
     }
 
     /// `[Y − X, Y + X, Z, T]` of an extended point, carried.
@@ -370,7 +342,7 @@ mod edwards {
     /// HWCD addition `p + q` (`p` extended, `q` cached): two 4-way
     /// multiplications. Complete for `a = −1`.
     #[inline(always)]
-    pub(super) fn ext_add(isa: Avx512IfmaVl, p: &F4, q: &F4) -> F4 {
+    fn ext_add(isa: Avx512IfmaVl, p: &F4, q: &F4) -> F4 {
         // [A, B, C, D] = [(Y1−X1)(Y2−X2), (Y1+X1)(Y2+X2), 2·Z1·Z2, 2d·T1·T2].
         let m = mul(isa, &diff_sum(isa, p), q);
         let msw = permute::<{ sel(1, 0, 3, 2) }>(isa, &m);
@@ -388,39 +360,6 @@ mod edwards {
             isa,
             &permute::<{ sel(0, 3, 2, 0) }>(isa, &u),
             &permute::<{ sel(2, 1, 3, 1) }>(isa, &u),
-        )
-    }
-
-    /// dbl-2008-hwcd (`a = −1`): one 4-way squaring and one multiplication.
-    /// The input `T` is ignored.
-    #[inline(always)]
-    pub(super) fn ext_double(isa: Avx512IfmaVl, p: &F4) -> F4 {
-        let pp = permute::<{ sel(0, 1, 2, 0) }>(isa, p);
-        let q = permute::<{ sel(0, 1, 2, 1) }>(isa, p);
-        // [X, Y, Z, X + Y] squared: [A, B, Z², K] = [X², Y², Z², (X+Y)²].
-        let v = carry(isa, blend::<LANE3>(isa, &pp.0, &add(isa, &pp, &q)));
-        let s = mul(isa, &v, &v);
-        let zero = F4([isa._mm256_setzero_si256(); 5]);
-        let a4 = permute::<{ sel(0, 0, 0, 0) }>(isa, &s);
-        let b4 = permute::<{ sel(1, 1, 1, 1) }>(isa, &s);
-        // y = [B, 0, 2Z², B], z = [0, B, B, K].
-        let y = F4(blend::<LANE2>(
-            isa,
-            &blend::<{ LANE0 | LANE3 }>(isa, &zero.0, &b4.0),
-            &add(isa, &s, &s),
-        ));
-        let z = F4(blend::<LANE3>(
-            isa,
-            &blend::<{ LANE1 | LANE2 }>(isa, &zero.0, &b4.0),
-            &s.0,
-        ));
-        // w = [A + B, A − B, A − B + 2Z², A + B − K] = [−H, −G, −F, −E].
-        let w = carry(isa, sub(isa, &F4(add(isa, &a4, &y)), &z));
-        // [(−E)(−F), (−G)(−H), (−F)(−G), (−E)(−H)] = [X3, Y3, Z3, T3].
-        mul(
-            isa,
-            &permute::<{ sel(3, 1, 2, 3) }>(isa, &w),
-            &permute::<{ sel(2, 0, 1, 0) }>(isa, &w),
         )
     }
 
@@ -461,59 +400,6 @@ mod edwards {
         };
         crate::zeroize::Zeroize::zeroize(&mut lanes);
         out
-    }
-
-    /// The odd multiples `[1]P, [3]P, ..., [15]P` in cached form (public
-    /// points only).
-    #[inline(always)]
-    fn odd_multiples(isa: Avx512IfmaVl, pv: &F4, k: &F4) -> [F4; 8] {
-        let p2 = to_cached(isa, &ext_double(isa, pv), k);
-        let mut odd = [to_cached(isa, pv, k); 8];
-        let mut acc = *pv;
-        for j in 1..8 {
-            acc = ext_add(isa, &acc, &p2);
-            odd[j] = to_cached(isa, &acc, k);
-        }
-        odd
-    }
-
-    /// What the vartime ladder needs about the base point: nothing with the
-    /// static wNAF-8 table, the point itself without it.
-    pub(crate) type Base = ();
-
-    #[inline(always)]
-    fn double_scalar_mult_vartime_body(
-        isa: Avx512IfmaVl,
-        naf_a: &[i8; 264],
-        p: &Point,
-        naf_b: &[i8; 264],
-        top: usize,
-        base: &Base,
-    ) -> Point {
-        let two = Fe([2, 0, 0, 0, 0]);
-        let k = splat_lanes(isa, [&Fe::ONE, &Fe::ONE, &two, &Fe::D2]);
-        let odd_p = odd_multiples(isa, &splat_lanes(isa, [&p.x, &p.y, &p.z, &p.t]), &k);
-        let () = *base;
-        let mut acc = splat_lanes(isa, [&Fe::ZERO, &Fe::ONE, &Fe::ONE, &Fe::ZERO]);
-        for i in (0..=top).rev() {
-            acc = ext_double(isa, &acc);
-            let d = naf_a[i];
-            if d > 0 {
-                acc = ext_add(isa, &acc, &odd_p[d as usize / 2]);
-            } else if d < 0 {
-                acc = ext_add(isa, &acc, &neg_cached(isa, &odd_p[(-d) as usize / 2]));
-            }
-            let d = naf_b[i];
-            if d != 0 {
-                let c = niels_cached(
-                    isa,
-                    &crate::ec::curve25519::base_table::ED25519_BASE_ODD
-                        [d.unsigned_abs() as usize / 2],
-                );
-                acc = ext_add(isa, &acc, &if d > 0 { c } else { neg_cached(isa, &c) });
-            }
-        }
-        to_point(&acc)
     }
 
     /// A stored affine Niels entry (`(y+x)‖(y−x)‖(2dt)`, canonical limbs)
@@ -567,66 +453,6 @@ mod edwards {
             out
         }
     }
-
-    /// Cached form of an extended point: `[Y−X, Y+X, Z, T]·[1, 1, 2, 2d]`.
-    #[inline(always)]
-    fn to_cached(isa: Avx512IfmaVl, p: &F4, k: &F4) -> F4 {
-        mul(isa, &diff_sum(isa, p), k)
-    }
-
-    /// The body of [`scalar_mult`].
-    #[cfg(test)]
-    #[inline(always)]
-    fn scalar_mult_body(isa: Avx512IfmaVl, digits: &[i8; 65], p: &Point) -> Point {
-        let two = Fe([2, 0, 0, 0, 0]);
-        let k = splat_lanes(isa, [&Fe::ONE, &Fe::ONE, &two, &Fe::D2]);
-        let pv = splat_lanes(isa, [&p.x, &p.y, &p.z, &p.t]);
-        let identity = splat_lanes(isa, [&Fe::ZERO, &Fe::ONE, &Fe::ONE, &Fe::ZERO]);
-        let identity_cached = splat_lanes(isa, [&Fe::ONE, &Fe::ONE, &two, &Fe::ZERO]);
-
-        // table[j] = [j + 1]P, cached.
-        let mut table = [to_cached(isa, &pv, &k); 8];
-        let mut multiple = pv;
-        for j in 1..8 {
-            multiple = ext_add(isa, &multiple, &table[0]);
-            table[j] = to_cached(isa, &multiple, &k);
-        }
-
-        let m64 = isa._mm256_set1_epi64x(mask_from_bit(digits[64] as u64) as i64);
-        let mut acc = select(isa, &identity, &pv, m64);
-        for &d in digits[..64].iter().rev() {
-            acc = ext_double(isa, &acc);
-            acc = ext_double(isa, &acc);
-            acc = ext_double(isa, &acc);
-            acc = ext_double(isa, &acc);
-            // `smask` is 0xff iff d < 0; `mag` = |d| ∈ 0..=8, branch-free.
-            let smask = (d >> 7) as u8;
-            let mag = ((d as u8) ^ smask).wrapping_sub(smask) as u64;
-            let mut c = identity_cached;
-            for j in 0..8 {
-                let m = isa
-                    ._mm256_set1_epi64x(
-                        crate::ec::curve25519::field::eq_mask(j as u64 + 1, mag) as i64
-                    );
-                c = select(isa, &c, &table[j], m);
-            }
-            let neg = neg_cached(isa, &c);
-            let mneg = isa._mm256_set1_epi64x(mask_from_bit((smask & 1) as u64) as i64);
-            c = select(isa, &c, &neg, mneg);
-            acc = ext_add(isa, &acc, &c);
-        }
-
-        let out = to_point(&acc);
-        // Best-effort wipe of the secret-dependent table and state.
-        for j in 0..8 {
-            cpu::wipe(&mut table[j].0);
-        }
-        cpu::wipe(&mut acc.0);
-        out
-    }
 }
 
-pub(crate) use edwards::double_scalar_mult_vartime;
 pub(crate) use edwards::mul_base;
-#[cfg(test)]
-pub(crate) use edwards::scalar_mult;

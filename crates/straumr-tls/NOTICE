@@ -24,7 +24,8 @@ drops AES-192 and SHA-224 groups and records the upstream test count.
 
 Further changes to the purecrypto and ureq adaptations include stricter DER
 and certificate validation, bounded issuer search, identity and revocation
-checks, trust configuration and session revalidation.
+checks, and trust configuration. Session resumption, pre-shared keys, early
+data, raw public keys and Ed25519 signatures were removed.
 
 CryptoAPI calls in src/system/windows.rs adapted from
 https://github.com/rustls/rustls-platform-verifier 0.7.1, commit

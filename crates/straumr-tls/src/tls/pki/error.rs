@@ -58,7 +58,7 @@ pub enum PathLimit {
     Comparisons,
 }
 
-/// Why the peer's certificate, or its raw public key, was refused.
+/// Why the peer's certificate was refused.
 ///
 /// One verification can try several paths and find a fault in each. The reason
 /// is the gravest of them, not a complete list.
@@ -136,8 +136,6 @@ pub enum CertificateReason {
     /// verification says so only of a certificate it trusts. With a platform
     /// verifier the name comes first, and nothing is said about trust.
     NameMismatch,
-    /// The peer's raw public key is not one of those expected.
-    KeyNotPinned,
     /// The peer sent no certificate where it has to have one.
     Missing,
     /// The CRL the server stapled cannot be read: it is malformed, or has an
@@ -223,7 +221,6 @@ impl core::fmt::Display for CertificateReason {
             Self::SelfSigned => "the certificate is self-signed and not trusted",
             Self::Limit(_) => "the verification took too much work",
             Self::NameMismatch => "the certificate is not valid for the requested name",
-            Self::KeyNotPinned => "the raw public key is not one of those expected",
             Self::Missing => "the peer sent no certificate",
             Self::StapledCrl(_) => "the stapled CRL cannot be read",
             Self::Verifier { code: None } => "the certificate verifier refused it",
@@ -351,7 +348,6 @@ impl CertificateReason {
                 PathLimit::Comparisons => Cause::ComparisonLimit,
             },
             Self::NameMismatch => Cause::NameMismatch,
-            Self::KeyNotPinned => Cause::KeyNotPinned,
             Self::Missing => Cause::Missing,
             Self::StapledCrl(_) => Cause::StapledCrl,
             Self::Verifier { .. } => Cause::Verifier,

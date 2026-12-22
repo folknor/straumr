@@ -15,7 +15,7 @@ fn client_reports_entropy_failure_during_key_generation() {
         }
     }
 
-    for mut config in [tls13_client_cfg(None), tls12_client_cfg()] {
+    for mut config in [tls13_client_cfg(), tls12_client_cfg()] {
         config.edit(|c| c.rng = Some(Arc::new(Unavailable)));
         assert!(matches!(
             Connection::client(&config),

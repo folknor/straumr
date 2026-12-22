@@ -1,4 +1,4 @@
-//! P-256, P-384 and P-521 arithmetic, Ed25519 signatures and X25519 key exchange.
+//! P-256, P-384 and P-521 arithmetic, and X25519 key exchange.
 //! Use [BoxedEcdsaPrivateKey] and [CurveId] for runtime selection.
 #![allow(
     clippy::cast_possible_truncation,
@@ -10,7 +10,6 @@ pub mod curves;
 #[cfg(test)]
 mod ecdh;
 mod ecdsa;
-pub mod ed25519;
 mod p256;
 mod p256_field;
 mod p256_gtable;
@@ -20,7 +19,6 @@ pub mod x25519;
 
 pub use boxed::{BoxedEcPublicKey, BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaSignature};
 pub use curves::CurveId;
-pub use ed25519::{Ed25519PrivateKey, Ed25519PublicKey, Ed25519Signature};
 /// Limbs of the widest prime field any curve here uses (P-521), the bound
 /// every fixed-size curve buffer and the field inversion are sized by.
 pub(crate) use weierstrass::MAX_LIMBS as MAX_FIELD_LIMBS;

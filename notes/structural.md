@@ -71,16 +71,6 @@ response out would do as well for that server, so this matters only once a clien
 can insist on one. Move: a limit for TLS. To settle: how long, and whether a
 revocation should age too. From reading, not run.
 
-## STR-503 - A client offers a raw public key that it does not have
-
-RFC 7250 section 4.1 has a client leave out types it cannot provide. Both client
-engines build `client_certificate_type` from `client_cert_type_preference` alone. So
-one without `raw_public_key_spki` can be asked for a raw key and then sends no
-certificate, where a server might have settled for its X.509 chain. Move: offer
-what is configured, or have `build` refuse the preference, which
-`a_client_offering_raw_public_keys_needs_a_pin` now expects to pass. From reading,
-not run.
-
 ## STR-504 - A pinned leaf is refused if its server staples
 
 With the exact certificate of a CA-issued leaf in the store and not its CA, every
@@ -120,6 +110,26 @@ and the policy of the negotiated one still decides. `certificate_schemes` calls
 `advertises` too, for chain signatures, and needs its own answer.
 `a_signature_outside_the_policy_names_the_algorithm` shows the first half in both roles.
 The rest is from reading.
+
+## STR-640 - TLS 1.2 can advertise a record size limit that version does not have
+
+RFC 8449 section 4 allows a `record_size_limit` of 16384 in TLS 1.2 and one more in
+TLS 1.3, for the inner content type, and says not to send more than the version allows. `RecordSizeLimit` takes 16385, and
+`build_client_hello` in `straumr-tls/src/tls/conn/client12.rs` and `send_server_hello`
+in `server12.rs` write it as it is. A strict client may refuse the server for it. What
+is sent and accepted afterwards is bounded correctly. Move: clamp it where a TLS 1.2
+engine writes it. A hello for both versions may name 16385. From reading, not run.
+
+## STR-641 - Empty lists that the TLS grammar does not allow are accepted and can be sent
+
+`CertificateRequest12::decode` in `straumr-tls/src/tls/codec/handshake12.rs` takes an
+empty list of certificate types and a distinguished name of no bytes, where RFC 5246
+section 7.4.4 wants at least one. The client then goes on without a certificate instead
+of `decode_error`. And a `SignaturePolicy` that permits nothing builds a configuration
+whose hello, or request for a client certificate, has an empty list of signature
+schemes, which RFC 8446 section 4.2.3 does not allow. Move: refuse the first in the
+decoder and the second in `Config::validate`. The policy of W4 in the post-quantum plan
+settles the second anyway. From reading, not run.
 
 ## Proxy
 

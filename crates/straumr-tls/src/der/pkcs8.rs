@@ -85,7 +85,7 @@ impl<'a> PrivateKeyInfo<'a> {
 /// STRING, the `privateKey` OCTET STRING wrapping it, and the concatenated
 /// body - is wiped on drop, and the body is allocated at its final size so
 /// no growth leaves an unwiped copy behind; only the returned encoding
-/// outlives the call. Shared by the Ed25519 and X25519 encoders.
+/// outlives the call.
 pub(crate) fn encode_curve_private_key(oid: &[u64], secret: &[u8]) -> alloc::vec::Vec<u8> {
     use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
     use crate::zeroize::Zeroizing;

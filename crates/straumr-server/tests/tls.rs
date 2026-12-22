@@ -1048,7 +1048,7 @@ fn identities_and_configuration() {
     let scratch = straumr_test_support::Scratch::new("server-identity");
     let path = scratch.path().join("identity-key.pem");
     let path = path.to_str().unwrap();
-    for kind in ["P-256", "rsa:2048", "ed25519"] {
+    for kind in ["P-256", "rsa:2048"] {
         let mut args = vec!["req", "-x509", "-nodes", "-subj", "/CN=localhost"];
         args.extend(["-addext", "subjectAltName=DNS:localhost", "-keyout", path]);
         match kind {
@@ -1058,15 +1058,13 @@ fn identities_and_configuration() {
         let cert = openssl(&args);
         let pkcs8 = std::fs::read_to_string(path).unwrap();
         let mut forms = vec![pkcs8];
-        if kind != "ed25519" {
-            let tool = if kind == "P-256" { "ec" } else { "rsa" };
-            let mut args = vec![tool, "-in", path];
-            if tool == "rsa" {
-                args.push("-traditional");
-            }
-            forms.push(openssl(&args));
-            assert!(forms[1].contains(&format!("{} PRIVATE", tool.to_uppercase())));
+        let tool = if kind == "P-256" { "ec" } else { "rsa" };
+        let mut args = vec![tool, "-in", path];
+        if tool == "rsa" {
+            args.push("-traditional");
         }
+        forms.push(openssl(&args));
+        assert!(forms[1].contains(&format!("{} PRIVATE", tool.to_uppercase())));
         for key in forms {
             let id = Identity::from_pem(&cert, &key).unwrap();
             let server = start(Kind::Blocking, Acceptor::new(id.clone()).unwrap(), TIME, 8);

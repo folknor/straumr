@@ -1368,72 +1368,6 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
     }
 }
 
-/// A wall clock the test moves by hand; monotonic time is the real one.
-struct HandClock(std::sync::atomic::AtomicU64);
-
-impl crate::tls::Clock for HandClock {
-    fn unix_seconds(&self) -> Option<u64> {
-        Some(self.0.load(std::sync::atomic::Ordering::Relaxed))
-    }
-
-    fn monotonic(&self) -> std::time::Instant {
-        std::time::Instant::now()
-    }
-}
-
-/// `Config::ticket_lifetime` reaches both servers: a ticket resumes while
-/// it is younger than the configured lifetime, and is refused (a full
-/// handshake instead) once it is older than that plus the clock-skew
-/// allowance.
-#[test]
-fn ticket_lifetime_bounds_resumption_on_both_versions() {
-    const LIFETIME: u32 = 120;
-    let (chain, key) = ecdsa_identity();
-    for v in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
-        let start = now().to_unix();
-        let clock = alloc::sync::Arc::new(HandClock(std::sync::atomic::AtomicU64::new(start)));
-        let server_cfg = server_builder(v, v, chain.clone(), key.clone())
-            .clock(std::sync::Arc::<HandClock>::clone(&clock))
-            .ticket_key([0x42; 32])
-            .ticket_lifetime(crate::tls::TicketLifetime::new(LIFETIME).unwrap())
-            .build()
-            .unwrap();
-        let client = |session: Option<crate::tls::ResumptionSession>| {
-            let mut b = unverifying_client(v, v).clock(std::sync::Arc::<HandClock>::clone(&clock));
-            if let Some(s) = session {
-                b = b.resumption_session(s);
-            }
-            Connection::client(&b.build().unwrap()).unwrap()
-        };
-        let resume = |session| {
-            let mut client = client(Some(session));
-            let mut server = Connection::server(&server_cfg).unwrap();
-            let out = run(&mut client, &mut server);
-            out.client.unwrap();
-            out.server.unwrap();
-            (client.resumed(), server.resumed())
-        };
-
-        let mut first = client(None);
-        let mut server = Connection::server(&server_cfg).unwrap();
-        run(&mut first, &mut server).client.unwrap();
-        let session = first.take_session().expect("a ticket was issued");
-
-        clock.0.store(
-            start + u64::from(LIFETIME) / 2,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        assert_eq!(resume(session.clone()), (true, true), "{v:?}: fresh ticket");
-
-        // Past the lifetime and both servers' skew allowance.
-        clock.0.store(
-            start + u64::from(LIFETIME) + 120,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        assert_eq!(resume(session), (false, false), "{v:?}: expired ticket");
-    }
-}
-
 /// A wall clock good for one reading once wound: after that every fixture has
 /// expired. Before it is wound it reads [`now`].
 #[derive(Default)]
@@ -1455,9 +1389,6 @@ impl crate::tls::Clock for OneReading {
             }
         }
         Some(now().to_unix())
-    }
-    fn monotonic(&self) -> std::time::Instant {
-        std::time::Instant::now()
     }
 }
 
@@ -1745,7 +1676,7 @@ impl Stapling {
         Self { ca, leaf, key }
     }
 
-    /// A server with tickets that staples `crl`, readable or not.
+    /// A server that staples `crl`, readable or not.
     fn server(&self, crl: Option<Vec<u8>>) -> Config {
         let mut server = server_builder(
             ProtocolVersion::TLSv1_2,
@@ -1753,7 +1684,6 @@ impl Stapling {
             vec![self.leaf.clone()],
             self.key.clone(),
         )
-        .ticket_key([0x5a; 32])
         .build()
         .unwrap();
         // `build` would refuse the unreadable ones, and so would the engine
@@ -1793,77 +1723,6 @@ pub(super) fn store_of(crl: Vec<u8>) -> crate::tls::CrlStore {
     let mut store = crate::tls::CrlStore::new();
     store.add_der(crl).unwrap();
     store
-}
-
-/// A session is offered again only if the evidence it came with, the stapled
-/// CRL included, passes the checks of the configuration now in use: a full
-/// handshake on the same evidence would come to the same verdict.
-#[test]
-fn a_stapled_crl_is_judged_again_before_a_session_is_offered() {
-    let s = Stapling::new(b"resume-crl-ca");
-    let session = |client: ConfigBuilder, server: &Config| {
-        let (result, mut client) = connect(client, server);
-        assert_eq!(result, Ok(()));
-        client.take_session().unwrap()
-    };
-
-    // The pin does not consult the CRL that revokes the leaf. Trust in the CA
-    // does, whether or not that configuration asks for CRLs itself. A server
-    // that has since stopped stapling is no way around it.
-    let revoking = s.server(Some(s.ca.crl_der_revoking(70)));
-    let silent = s.server(None);
-    let ticket = session(s.pinned(), &revoking);
-    let (result, client) = connect(s.pinned().resumption_session(ticket.clone()), &silent);
-    assert_eq!((result, client.resumed()), (Ok(()), true));
-    for ask in [true, false] {
-        let config = s.client().request_stapled_crl(ask);
-        let (result, client) = connect(config.resumption_session(ticket.clone()), &silent);
-        assert_eq!((result, client.resumed()), (Ok(()), false), "{ask}");
-    }
-    let (result, _) = connect(s.client().resumption_session(ticket), &revoking);
-    assert_eq!(why(result), Fault::at(Reason::Revoked, 0));
-
-    // Past its nextUpdate the CRL decides nothing any more, as in a full
-    // handshake. The session after a renewal still carries it.
-    let clean = s.server(Some(s.crl(9, Some(Time::utc(2030, 7, 1, 0, 0, 0)))));
-    let ticket = session(s.client(), &clean);
-    let (result, mut client) = connect(s.client().resumption_session(ticket), &clean);
-    assert_eq!((result, client.resumed()), (Ok(()), true));
-    let renewed = client.take_session().unwrap();
-    let later = s.client().verification_time(Time::utc(2030, 8, 1, 0, 0, 0));
-    let (result, mut client) = connect(later.resumption_session(renewed.clone()), &silent);
-    assert_eq!((result, client.resumed()), (Ok(()), false));
-    // That full handshake brought no CRL, and neither does its session.
-    let fresh = client.take_session().unwrap();
-    let later = s.client().verification_time(Time::utc(2030, 8, 1, 0, 0, 0));
-    let (result, client) = connect(later.resumption_session(fresh), &silent);
-    assert_eq!((result, client.resumed()), (Ok(()), true));
-
-    // A server that turns down a session worth offering is judged by what it
-    // sends now, and the next session carries that and not the old evidence.
-    let mut other = s.server(Some(s.crl(9, None)));
-    other.ticket_key = Some([0xa5; 32].into());
-    let (result, mut client) = connect(s.client().resumption_session(renewed.clone()), &other);
-    assert_eq!((result, client.resumed()), (Ok(()), false));
-    let ticket = client.take_session().unwrap();
-    let later = s.client().verification_time(Time::utc(2030, 8, 1, 0, 0, 0));
-    let (result, client) = connect(later.resumption_session(ticket), &other);
-    assert_eq!((result, client.resumed()), (Ok(()), true));
-
-    // The staple can be what makes the path acceptable, then and now.
-    let stale = store_of(s.crl(9, Some(Time::utc(2030, 2, 1, 0, 0, 0))));
-    let client = || s.client().crls(stale.clone());
-    assert_eq!(
-        why(connect(client(), &silent).0),
-        Fault::at(Reason::RevocationUndetermined, 0)
-    );
-    let (result, client) = connect(client().resumption_session(renewed), &silent);
-    assert_eq!((result, client.resumed()), (Ok(()), true));
-
-    // Asking now does not question a session from before.
-    let ticket = session(s.client().request_stapled_crl(false), &revoking);
-    let (result, client) = connect(s.client().resumption_session(ticket), &revoking);
-    assert_eq!((result, client.resumed()), (Ok(()), true));
 }
 
 /// A CRL the server staples is never thrown away unread: one that cannot be
@@ -2020,12 +1879,9 @@ fn a_crl_is_stapled_on_request_only() {
     let tls12 = ProtocolVersion::TLSv1_2;
     let old = server.to_builder().max_version(tls12).build().unwrap();
     let spanning = || s.client().min_version(tls12);
-    let (result, mut client) = connect(spanning(), &old);
+    let (result, client) = connect(spanning(), &old);
     assert_eq!(result, Ok(()));
     assert_eq!(client.negotiated_version(), Some(tls12));
-    let ticket = client.take_session().unwrap();
-    let (result, client) = connect(spanning().resumption_session(ticket), &old);
-    assert_eq!((result, client.resumed()), (Ok(()), true));
 }
 
 /// What `build` says about stapled CRLs: the size of the extension block to

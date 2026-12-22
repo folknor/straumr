@@ -175,7 +175,7 @@ pub enum Error {
     HandshakeFailure,
     /// The negotiated/offered version is unsupported.
     UnsupportedVersion,
-    /// The peer's certificate or raw public key was refused, or a chain that
+    /// The peer's certificate was refused, or a chain that
     /// does not lead from it to a trust anchor.
     /// [`CertificateError::reason`](super::CertificateError::reason) says why,
     /// and [`alert`](super::CertificateError::alert) is sent.
@@ -196,9 +196,6 @@ pub enum Error {
         /// What the policy would have to permit for handshakes.
         algorithm: crate::signature_registry::AlgorithmId,
     },
-    /// The two sides have no kind of certificate in common, X.509 or raw
-    /// public key (RFC 7250). Maps to `unsupported_certificate`.
-    NoCommonCertificateType,
     /// The stream received too many bytes without application data.
     QuietLimit,
     /// The transport ended before the peer sent close_notify.
@@ -243,7 +240,7 @@ pub enum Error {
     /// mandatory for it (RFC 8446 §9.2 - e.g. a `CertificateRequest`
     /// without `signature_algorithms`, §4.3.2). Maps to `missing_extension`.
     MissingExtension,
-    /// A PSK binder, a `Finished` or the peer's handshake signature failed to
+    /// A `Finished` or the peer's handshake signature failed to
     /// verify. Maps to `decrypt_error` (RFC 8446 §6).
     DecryptError,
     /// Server required a client certificate but the client did not present
@@ -275,16 +272,9 @@ pub enum Error {
     ExtendedMasterSecretRequired,
     /// More than 4 MiB of plaintext is waiting for the application.
     PlaintextBufferFull,
-    /// The write exceeds the remaining 0-RTT allowance of the ticket.
-    EarlyDataLimit,
     /// More than 4 MiB of sealed output is waiting to be popped; nothing was
     /// queued, and the connection stays usable once the caller drains it.
     OutputBufferFull,
-    /// [`Connection::import_established`](crate::tls::Connection::import_established)
-    /// was handed a state blob whose format version this build does not
-    /// understand (an exporter newer than the importer, or not an exported
-    /// state at all). Nothing was imported; close the connection.
-    UnsupportedExportFormat,
     /// The first byte received cannot begin a TLS record: the peer speaks
     /// another protocol, such as plain HTTP. Maps to `unexpected_message`.
     NotTls,
@@ -305,9 +295,6 @@ impl core::fmt::Display for Error {
                 "the peer signed under scheme {:#06x} ({algorithm}), which the signature policy refuses",
                 scheme.0
             ),
-            Error::NoCommonCertificateType => {
-                f.write_str("no certificate type in common with the peer")
-            }
             Error::QuietLimit => f.write_str("too much TLS traffic without data"),
             Error::Truncated => f.write_str("TLS EOF without close_notify"),
             Error::OutputQueued => f.write_str("TLS output is still queued"),
@@ -321,7 +308,7 @@ impl core::fmt::Display for Error {
             Error::NoApplicationProtocol => f.write_str("no ALPN overlap with peer"),
             Error::UnsupportedExtension => f.write_str("peer sent an extension we did not offer"),
             Error::MissingExtension => f.write_str("peer omitted a mandatory extension"),
-            Error::DecryptError => f.write_str("TLS handshake signature, binder or MAC is wrong"),
+            Error::DecryptError => f.write_str("TLS handshake signature or MAC is wrong"),
             Error::InappropriateFallback => {
                 f.write_str("TLS_FALLBACK_SCSV offered below our maximum version")
             }
@@ -343,12 +330,8 @@ impl core::fmt::Display for Error {
             Error::ExtendedMasterSecretRequired => {
                 f.write_str("TLS 1.2 requires Extended Master Secret (RFC 7627)")
             }
-            Error::EarlyDataLimit => f.write_str("TLS early data allowance exceeded"),
             Error::PlaintextBufferFull => f.write_str("TLS plaintext receive buffer full"),
             Error::OutputBufferFull => f.write_str("TLS output buffer full; pop before sending"),
-            Error::UnsupportedExportFormat => {
-                f.write_str("unsupported exported connection-state format version")
-            }
             Error::NotTls => f.write_str("peer is not speaking TLS (plain HTTP on a TLS port?)"),
         }
     }
@@ -422,7 +405,6 @@ impl Error {
             Self::HandshakeFailure | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
             Self::UnsupportedVersion => A::ProtocolVersion,
             Self::Certificate(refusal) => refusal.alert(),
-            Self::NoCommonCertificateType => A::UnsupportedCertificate,
             Self::PeerFlood | Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
             Self::RecordOverflow => A::RecordOverflow,
             Self::InappropriateFallback => A::InappropriateFallback,
@@ -444,10 +426,8 @@ impl Error {
             | Self::Entropy(_)
             | Self::UnsupportedSignatureScheme(_)
             | Self::UnsupportedKeyType
-            | Self::EarlyDataLimit
             | Self::PlaintextBufferFull
-            | Self::OutputBufferFull
-            | Self::UnsupportedExportFormat => A::InternalError,
+            | Self::OutputBufferFull => A::InternalError,
         }
     }
 
@@ -471,7 +451,6 @@ mod tests {
         for (error, code) in [
             (Error::NotTls, 10),
             (Error::ExtendedMasterSecretRequired, 40),
-            (Error::NoCommonCertificateType, 43),
             (Error::DecryptError, 51),
             (Error::NoVerificationTime, 80),
             (Error::OutputBufferFull, 80),
@@ -499,7 +478,6 @@ mod tests {
             (Reason::Limit(PathLimit::Signatures), 42),
             (Reason::Purpose, 42),
             (Reason::NameMismatch, 42),
-            (Reason::KeyNotPinned, 42),
             (Reason::Revoked, 44),
             (Reason::Expired, 45),
             (Reason::UnknownIssuer, 48),

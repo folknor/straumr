@@ -12,17 +12,18 @@ mod record;
 pub(crate) use alert::{AlertAction, InboundAlertPolicy};
 pub(crate) use certificate::{CertificateFormat, CertificateList};
 
+#[cfg(test)]
+pub(crate) use handshake::NewSessionTicket;
 #[allow(unused_imports)]
 pub(crate) use handshake::{
-    ClientHello, HRR_RANDOM, KeyUpdate, NewSessionTicket, RawExtension, ServerHello, hs_type,
-    parse_extensions, read_handshake,
+    ClientHello, HRR_RANDOM, KeyUpdate, RawExtension, ServerHello, hs_type, parse_extensions,
+    read_handshake, validate_new_session_ticket,
 };
 #[allow(unused_imports)]
 pub(crate) use handshake12::{
-    CertificateRequest12, ClientKeyExchange, NewSessionTicket12, ServerHelloDone,
-    ServerKeyExchange, signed_message,
+    CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, signed_message,
 };
-pub use primitives::{CertType, CertTypePreference, SignatureScheme};
+pub use primitives::SignatureScheme;
 #[allow(unused_imports)]
 pub(crate) use primitives::{CipherSuite, ExtensionType, NamedGroup, Random};
 #[allow(unused_imports)]
@@ -79,13 +80,6 @@ impl<'a> ReadCursor<'a> {
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    pub(crate) fn u64(&mut self) -> Result<u64, Error> {
-        let b = self.take(8)?;
-        Ok(u64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
     pub(crate) fn u24(&mut self) -> Result<usize, Error> {
         let b = self.take(3)?;
         Ok(((b[0] as usize) << 16) | ((b[1] as usize) << 8) | b[2] as usize)
@@ -126,11 +120,6 @@ pub(crate) fn put_u8(out: &mut Vec<u8>, v: u8) {
 
 #[inline]
 pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_be_bytes());
-}
-
-#[inline]
-pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 

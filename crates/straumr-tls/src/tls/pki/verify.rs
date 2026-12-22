@@ -1038,15 +1038,15 @@ mod tests {
         store.add_der(cert.to_der().to_vec()).unwrap();
 
         // The cert is `sha256WithRSAEncryption`. A policy that permits only
-        // ed25519 must reject it; the default policy must accept it.
-        let ed_only =
-            SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::Ed25519);
+        // P-384 must reject it; the default policy must accept it.
+        let p384_only = SignaturePolicy::empty()
+            .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384);
         assert_eq!(
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
                 CheckTime::Skip,
-                &ed_only,
+                &p384_only,
                 ChainPurpose::Server
             )
             .verify(&[cert.to_der().to_vec()])),
@@ -1810,8 +1810,11 @@ mod tests {
         verify_chain_now(&store, &chain).unwrap();
         let leaf = Certificate::from_der(chain[0].clone()).unwrap();
         let int = Certificate::from_der(chain[1].clone()).unwrap();
-        let (_, root_spki) = store.anchor_identities().next().unwrap();
-        let root_spki_hash = sha256(root_spki);
+        let root = store
+            .anchors_with_subject(int.issuer_der().unwrap())
+            .next()
+            .unwrap();
+        let root_spki_hash = sha256(&root.spki_der);
 
         let with = |f: &dyn Fn(&mut RootCertStore)| {
             let mut s = store.clone();

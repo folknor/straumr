@@ -129,14 +129,6 @@ impl RecordBuffers {
     pub(super) fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
         drain_into(&mut self.app_in, out)
     }
-
-    /// Nothing half-read, half-written or undelivered.
-    pub(super) fn is_drained(&self) -> bool {
-        self.in_off == self.inbuf.len()
-            && self.hs_pending.is_empty()
-            && self.outbuf.is_empty()
-            && self.app_in.is_empty()
-    }
 }
 
 /// Handshake-message bytes waiting, across records, for the rest of their

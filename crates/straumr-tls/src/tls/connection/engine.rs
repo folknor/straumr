@@ -4,9 +4,9 @@
 //!
 //! Each version's own rules live in its impl, once: TLS 1.2 maps an empty
 //! exporter context to "no context" and reports a failed close_notify
-//! write; only TLS 1.3 has early data, external signing and key updates.
-//! The facade keeps what is not the engine's: lifecycle,
-//! the signing broker and resumption evidence.
+//! write; only TLS 1.3 has external signing and key updates.
+//! The facade keeps what is not the engine's: lifecycle and
+//! the signing broker.
 
 use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
@@ -14,11 +14,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::super::conn::{
-    ClientConnection, ClientConnection12, ResumptionSessionKind, ServerConnection,
-    ServerConnection12,
+    ClientConnection, ClientConnection12, ServerConnection, ServerConnection12,
 };
 use super::super::error::{AlertDescription, Error};
-use super::super::psk::PskKeyExchangeMode;
 use super::super::version::ProtocolVersion;
 use super::ConfigRng;
 
@@ -35,22 +33,12 @@ pub(super) struct Negotiated<'a> {
     pub(super) peer_certificates: Option<&'a crate::tls::CertChain>,
     pub(super) peer_signature_scheme: Option<SignatureScheme>,
     pub(super) hello_retry_request: bool,
-    pub(super) psk_mode: Option<PskKeyExchangeMode>,
-    pub(super) external_psk_identity: Option<&'a [u8]>,
-    /// A ticket resumption; an external PSK resumes nothing.
-    pub(super) resumed: bool,
-    pub(super) early_data_accepted: bool,
-    pub(super) early_data_offered: bool,
     pub(super) peer_key_updates: u32,
     pub(super) sent_key_updates: u32,
     /// TLS 1.2 only, and only once the handshake completed.
     pub(super) extended_master_secret: Option<bool>,
-    pub(super) server_cert_type: crate::tls::CertType,
-    pub(super) client_cert_type: crate::tls::CertType,
     /// By position in `peer_certificates`.
     pub(super) peer_ocsp_responses: &'a [Option<Vec<u8>>],
-    /// TLS 1.3 clients only.
-    pub(super) peer_stapled_crl: Option<&'a [u8]>,
     pub(super) record_size_limit: bool,
 }
 
@@ -83,15 +71,6 @@ pub(super) trait SessionEngine: Send {
     fn peer_server_name(&self) -> Option<&str> {
         None
     }
-    fn take_early_data(&mut self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn write_early_data(&mut self, _data: &[u8]) -> Result<(), Error> {
-        Err(Error::InappropriateState)
-    }
-    fn take_session(&mut self) -> Option<ResumptionSessionKind> {
-        None
-    }
     /// The external `CertificateVerify` the engine is parked on: scheme and
     /// signature input.
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
@@ -101,9 +80,6 @@ pub(super) trait SessionEngine: Send {
         Err(Error::InappropriateState)
     }
     fn request_key_update(&mut self) -> Result<(), Error> {
-        Err(Error::InappropriateState)
-    }
-    fn export_established(&self) -> Result<super::super::handover::Established, Error> {
         Err(Error::InappropriateState)
     }
     /// A version selector that has decided hands over the engine it built;
@@ -169,26 +145,12 @@ impl SessionEngine for ClientConnection {
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
             hello_retry_request: self.hello_retry_request_seen(),
-            psk_mode: self.psk_key_exchange_mode(),
-            external_psk_identity: self.external_psk_identity(),
-            resumed: self.psk_accepted(),
-            early_data_accepted: self.early_data_accepted(),
-            early_data_offered: self.early_data_offered(),
             peer_key_updates: self.peer_key_updates(),
             sent_key_updates: self.sent_key_updates(),
             extended_master_secret: None,
-            server_cert_type: self.negotiated_server_cert_type(),
-            client_cert_type: self.negotiated_client_cert_type(),
             peer_ocsp_responses: self.peer_ocsp_responses(),
-            peer_stapled_crl: self.peer_stapled_crl(),
             record_size_limit: self.record_size_limit_negotiated(),
         }
-    }
-    fn write_early_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        ClientConnection::write_early_data(self, data)
-    }
-    fn take_session(&mut self) -> Option<ResumptionSessionKind> {
-        ClientConnection::take_session(self).map(ResumptionSessionKind::Tls13)
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         ClientConnection::pending_signature(self)
@@ -249,26 +211,15 @@ impl SessionEngine for ServerConnection<ConfigRng> {
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
             hello_retry_request: self.hello_retry_request_sent(),
-            psk_mode: self.psk_key_exchange_mode(),
-            external_psk_identity: self.external_psk_identity(),
-            resumed: self.psk_used(),
-            early_data_accepted: self.early_data_accepted(),
-            early_data_offered: self.early_data_offered(),
             peer_key_updates: self.peer_key_updates(),
             sent_key_updates: self.sent_key_updates(),
             extended_master_secret: None,
-            server_cert_type: self.negotiated_server_cert_type(),
-            client_cert_type: self.negotiated_client_cert_type(),
             peer_ocsp_responses: &[],
-            peer_stapled_crl: None,
             record_size_limit: self.record_size_limit_negotiated(),
         }
     }
     fn peer_server_name(&self) -> Option<&str> {
         ServerConnection::peer_server_name(self)
-    }
-    fn take_early_data(&mut self) -> Vec<u8> {
-        ServerConnection::take_early_data(self)
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         ServerConnection::pending_signature(self)
@@ -278,9 +229,6 @@ impl SessionEngine for ServerConnection<ConfigRng> {
     }
     fn request_key_update(&mut self) -> Result<(), Error> {
         ServerConnection::request_key_update(self)
-    }
-    fn export_established(&self) -> Result<super::super::handover::Established, Error> {
-        ServerConnection::export_established(self)
     }
 }
 
@@ -332,16 +280,10 @@ impl SessionEngine for ClientConnection12 {
             alpn: self.alpn_protocol(),
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
-            resumed: self.did_resume(),
-            server_cert_type: self.negotiated_server_cert_type,
-            client_cert_type: self.negotiated_client_cert_type,
             extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
             peer_ocsp_responses: self.peer_ocsp_responses(),
             ..Negotiated::default()
         }
-    }
-    fn take_session(&mut self) -> Option<ResumptionSessionKind> {
-        ClientConnection12::take_session(self).map(ResumptionSessionKind::Tls12)
     }
 }
 
@@ -392,17 +334,11 @@ impl SessionEngine for ServerConnection12<ConfigRng> {
             alpn: self.alpn_protocol(),
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
-            resumed: self.did_resume(),
-            server_cert_type: self.negotiated_server_cert_type,
-            client_cert_type: self.negotiated_client_cert_type,
             extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
             ..Negotiated::default()
         }
     }
     fn peer_server_name(&self) -> Option<&str> {
         ServerConnection12::peer_server_name(self)
-    }
-    fn export_established(&self) -> Result<super::super::handover::Established, Error> {
-        ServerConnection12::export_established(self)
     }
 }

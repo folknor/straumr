@@ -32,8 +32,8 @@ and call `Connection::server`. See `tests/support/mod.rs` for self-signing.
 For virtual hosting, call `tls::ClientHelloPeeker::default()` once per
 connection. Pass the entire growing buffer to `feed` until it returns
 `Some(info)`, then feed the original bytes to the selected server connection.
-Use `tls::RecordSizeLimit::new(bytes)` and `tls::TicketLifetime::new(seconds)`
-to validate limits before passing them to the configuration builder.
+Use `tls::RecordSizeLimit::new(bytes)` to validate a limit before passing it to
+the configuration builder.
 
 The parser accepts PKCS#8 through `x509::AnyPrivateKey`.
 
@@ -127,8 +127,7 @@ match tls_error(&error) {
 
 ## What a refusal says
 
-`Error::Certificate` is the refusal of a certificate, or of a pinned raw key, by
-this side. Its `reason()` is what the check found, and `alert()` what the peer is
+`Error::Certificate` is the refusal of a certificate by this side. Its `reason()` is what the check found, and `alert()` what the peer is
 told. `position()` counts from the leaf, 0, in the chain as the peer sent it. It is
 evidence from one attempted path and not a verdict: the fault can lie with the
 issuer that was tried, and other certificates may be at fault too. It is `None`
@@ -167,7 +166,7 @@ fn chain(error: &dyn std::error::Error) -> String {
 Some old TLS 1.2 servers lack Extended Master Secret and are refused with
 `Error::ExtendedMasterSecretRequired`. For such a server only, use
 `TlsConnector::default().require_extended_master_secret(false)`. This gives up
-session tickets and exporters. See [HANDSHAKE.md](HANDSHAKE.md).
+exporters. See [HANDSHAKE.md](HANDSHAKE.md).
 
 The vendored implementation includes shared internal code from a larger
 toolkit. Some low-level modules and their upstream documentation refer to
@@ -193,8 +192,8 @@ lets the machine decide.
 
 The client configuration normalizes a DNS name with IDNA and drops one
 terminal dot. Supply IP addresses without URL brackets. Only DNS names
-go into SNI. The same `tls::ReferenceName` identifies the peer for session
-resumption and certificate checks.
+go into SNI. The same `tls::ReferenceName` identifies the peer for certificate
+checks.
 
 Server identity requires a SAN. The verifier matches IP SANs by address
 bytes and never falls back to the common name. A wildcard covers one entire leftmost label and
@@ -287,8 +286,8 @@ without `client_auth`.
 `ConfigBuilder::platform_verifier` and `TlsConnector::with_platform_verifier`
 delegate server trust, time and revocation to a mandatory X.509 verifier.
 The TLS layer checks leaf syntax, usage, SAN and proof of possession. This
-mode excludes separate roots, CRLs, custom time or signature policy, raw
-keys, external PSKs, a request for a stapled CRL and a second verifier.
+mode excludes separate roots, CRLs, custom time or signature policy, a request
+for a stapled CRL and a second verifier.
 
 With the `system-trust` feature, `SystemTrust` asks the machine. One line
 serves every platform:
@@ -299,14 +298,14 @@ let connector = straumr_tls::TlsConnector::with_system_trust(&trust);
 let builder = straumr_tls::tls::Config::builder().system_trust(&trust);
 ```
 
-On Windows CryptoAPI decides in every full handshake, with the trusted and
+On Windows CryptoAPI decides in every handshake, with the trusted and
 disallowed stores of the account the process runs as. It checks every
 certificate below the root for revocation, and is told to spend at most five
 seconds in total on fetching revocation data. A status that stays unknown,
 as without a network, does not fail the handshake. Missing intermediates and
 roots are fetched under the limits Windows has for that. The whole check
 blocks the thread that feeds the connection and no timeout interrupts it.
-On macOS Security.framework decides in every full handshake, with the current keychain
+On macOS Security.framework decides in every handshake, with the current keychain
 trust settings. Both are given every stapled OCSP response. If one verifies along
 the path the system chose and says that a certificate there is revoked, the
 server is refused even if the system did not use it. Elsewhere, and on macOS
@@ -341,12 +340,10 @@ settings and pinned keys. The verifier therefore reads the list of faults that
 hands it back only if it holds the name mismatch and nothing else. A list that
 looks any different is a refusal.
 
-Before offering a verified session, the client rechecks the original chain,
-name, OCSP responses and stapled CRL with the current policy. Renewal retains the original age
-limit of one day for TLS 1.2 or seven days for TLS 1.3. Client credentials,
-custom verifiers, raw keys and external PSKs disable client tickets.
-A server configured for optional or required client authentication ignores
-the ticket key.
+Every connection makes a full handshake and judges the peer's certificate afresh.
+There is no session resumption, no pre-shared key, no early data, no raw public
+key and no Ed25519 certificate. See
+[HANDSHAKE.md](HANDSHAKE.md) for what happens to a peer that uses one.
 
 ## Local identities and signing
 

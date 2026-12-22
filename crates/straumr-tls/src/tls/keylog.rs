@@ -25,7 +25,6 @@
 //! | `CLIENT_TRAFFIC_SECRET_0` | TLS 1.3 application secret |
 //! | `SERVER_TRAFFIC_SECRET_0` | TLS 1.3 application secret |
 //! | `EXPORTER_SECRET` | TLS 1.3 exporter master secret |
-//! | `CLIENT_EARLY_TRAFFIC_SECRET` | TLS 1.3 0-RTT |
 //!
 //! The convenience implementation [`WriterKeyLog`] wraps any
 //! `std::io::Write` (file, stderr, `Vec<u8>` for tests, ...) behind a

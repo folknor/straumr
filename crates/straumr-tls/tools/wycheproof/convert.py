@@ -41,7 +41,7 @@ INCLUDE = [
     "ecdh_secp384r1_ecpoint", "ecdh_secp521r1", "ecdh_secp521r1_ecpoint",
     "ecdsa_secp256r1_sha256", "ecdsa_secp256r1_sha512", "ecdsa_secp384r1_sha256",
     "ecdsa_secp384r1_sha384", "ecdsa_secp384r1_sha512", "ecdsa_secp521r1_sha512",
-    "ed25519", "hkdf_sha1", "hkdf_sha256", "hkdf_sha384", "hkdf_sha512",
+    "hkdf_sha1", "hkdf_sha256", "hkdf_sha384", "hkdf_sha512",
     "hmac_sha1", "hmac_sha256", "hmac_sha384", "hmac_sha3_256", "hmac_sha3_512",
     "hmac_sha512", "mlkem_768", "mlkem_768_encaps", "mlkem_768_keygen_seed",
     "mlkem_768_semi_expanded_decaps", "pbes2_hmacsha1_aes_128",

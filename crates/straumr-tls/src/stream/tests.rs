@@ -130,7 +130,7 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
         wakers: [None, None],
     };
     let mut stream = TlsStream::new(pipe, Connection::client(&client).unwrap()).unwrap();
-    // Tickets, for one.
+    // Takes in whatever follows the handshake.
     let error = stream.read(&mut [0]).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
     stream

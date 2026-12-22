@@ -103,7 +103,7 @@ fn rejects_expired_certificate() {
 #[test]
 fn stapled_crl_no_revocation() {
     use crate::x509::{CrlBuilder, DistinguishedName};
-    let (mut server_config, root_der, _leaf_der, _seed) = ca_signed_ed25519_leaf();
+    let (mut server_config, root_der, _leaf_der) = ca_signed_p384_leaf();
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
     // Empty CRL.
     let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
@@ -136,7 +136,7 @@ fn stapled_crl_no_revocation() {
 #[test]
 fn stapled_crl_revokes_leaf() {
     use crate::x509::{CrlBuilder, DistinguishedName};
-    let (mut server_config, root_der, _leaf_der, _seed) = ca_signed_ed25519_leaf();
+    let (mut server_config, root_der, _leaf_der) = ca_signed_p384_leaf();
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
     // Revoke the leaf's serial (7).
     let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
@@ -167,7 +167,7 @@ fn stapled_crl_revokes_leaf() {
 /// handshake is identical to a non-CRL setup (regression guard).
 #[test]
 fn no_staple_handshake_unchanged() {
-    let (server_config, root_der, _leaf, _seed) = ca_signed_ed25519_leaf();
+    let (server_config, root_der, _leaf) = ca_signed_p384_leaf();
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
     let mut config = client_config(roots);
@@ -187,7 +187,7 @@ fn no_staple_handshake_unchanged() {
 #[test]
 fn stapled_crl_skipped_when_verification_disabled() {
     use crate::x509::{CrlBuilder, DistinguishedName};
-    let (mut server_config, _root_der, _leaf_der, _seed) = ca_signed_ed25519_leaf();
+    let (mut server_config, _root_der, _leaf_der) = ca_signed_p384_leaf();
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
     let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let signer = CertSigner::Rsa(&signer_key);
@@ -217,7 +217,7 @@ fn stapled_crl_skipped_when_verification_disabled() {
 fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
     use crate::tls::codec::ExtensionType;
     for (crl, expected) in [(true, Err(crate::tls::Error::Decode)), (false, Ok(()))] {
-        let (mut server_config, _root_der, _leaf_der, _seed) = ca_signed_ed25519_leaf();
+        let (mut server_config, _root_der, _leaf_der) = ca_signed_p384_leaf();
         if crl {
             server_config = server_config.with_stapled_crl(alloc::vec![0x30, 0x00]);
         }
@@ -253,7 +253,7 @@ fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
 #[test]
 fn stapled_ocsp_good() {
     use crate::x509::OcspResponseBuilder;
-    let (mut server_config, root_der, leaf_der, _seed) = ca_signed_ed25519_leaf();
+    let (mut server_config, root_der, leaf_der) = ca_signed_p384_leaf();
     let ca_signer_key =
         BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let ca_signer = CertSigner::Rsa(&ca_signer_key);
@@ -295,7 +295,7 @@ fn stapled_ocsp_good() {
 #[test]
 fn stapled_ocsp_revoked() {
     use crate::x509::OcspResponseBuilder;
-    let (mut server_config, root_der, leaf_der, _seed) = ca_signed_ed25519_leaf();
+    let (mut server_config, root_der, leaf_der) = ca_signed_p384_leaf();
     let ca_signer_key =
         BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let ca_signer = CertSigner::Rsa(&ca_signer_key);
@@ -335,7 +335,7 @@ fn stapled_ocsp_revoked() {
 #[test]
 fn stapled_ocsp_expired_rejected() {
     use crate::x509::OcspResponseBuilder;
-    let (mut server_config, root_der, leaf_der, _seed) = ca_signed_ed25519_leaf();
+    let (mut server_config, root_der, leaf_der) = ca_signed_p384_leaf();
     let ca_signer_key =
         BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let ca_signer = CertSigner::Rsa(&ca_signer_key);
@@ -514,10 +514,6 @@ impl crate::tls::Clock for ScriptedClock {
         let at = script.1.min(script.0.len() - 1);
         script.1 += 1;
         script.0[at]
-    }
-
-    fn monotonic(&self) -> std::time::Instant {
-        std::time::Instant::now()
     }
 }
 
@@ -734,9 +730,9 @@ fn rsa_pss_server(hash: Option<crate::hash::HashId>) -> (ServerConfig, Vec<u8>) 
 /// (`server_config`, `root_der`, `leaf_serial_u64`). The CA is rsa_test_key_a,
 /// the leaf signed with the same CA key for simplicity (the leaf's key
 /// itself is irrelevant - TLS 1.3 uses the CA-signed cert + a
-/// CertificateVerify under the LEAF key, so we use a fresh Ed25519 leaf).
+/// CertificateVerify under the LEAF key, so we use a fresh P-384 leaf).
 #[allow(clippy::type_complexity)]
-fn ca_signed_ed25519_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>, [u8; 32]) {
+fn ca_signed_p384_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>) {
     use crate::x509::DistinguishedName;
     let ca_key = rsa_test_key_a();
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
@@ -746,15 +742,12 @@ fn ca_signed_ed25519_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>, [u8; 32]) {
     );
     let root = Certificate::self_signed(&ca_key, &ca_name, &validity, 1, true).unwrap();
 
-    // Leaf key (Ed25519) - small SPKI, fast verify.
-    let mut rng = HmacDrbg::<Sha256>::new(b"stapling-leaf", b"nonce", &[]);
-    let leaf_key = Ed25519PrivateKey::generate(&mut rng);
-    let leaf_seed = [0u8; 32];
+    let leaf_key = crate::test_util::p384_key(b"stapling-leaf");
     let leaf = Certificate::issue_general(
         &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
         &ca_name,
         &DistinguishedName::common_name("loopback.example"),
-        &crate::x509::AnyPublicKey::Ed25519(leaf_key.public_key()),
+        &crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key()),
         &validity,
         7, // leaf serial = 7
         false,
@@ -763,13 +756,8 @@ fn ca_signed_ed25519_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>, [u8; 32]) {
     .unwrap();
 
     let chain = alloc::vec![leaf.to_der().to_vec(), root.to_der().to_vec()];
-    let cfg = ServerConfig::with_ed25519(chain, leaf_key);
-    (
-        cfg,
-        root.to_der().to_vec(),
-        leaf.to_der().to_vec(),
-        leaf_seed,
-    )
+    let cfg = ServerConfig::with_ecdsa(chain, leaf_key);
+    (cfg, root.to_der().to_vec(), leaf.to_der().to_vec())
 }
 
 /// An RSA-CA-signed P-256 leaf, returning the server config (chain
@@ -803,4 +791,45 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
     let chain = alloc::vec![leaf.to_der().to_vec(), root.to_der().to_vec()];
     let cfg = ServerConfig12::with_ecdsa(chain, leaf_key);
     (cfg, root.to_der().to_vec(), leaf.to_der().to_vec())
+}
+
+/// Ed25519 authenticates no server and no client, with its key in the leaf or
+/// in the issuer. OpenSSL issued these four, and the root is trusted.
+#[test]
+fn ed25519_is_refused_from_either_role() {
+    use super::peer::{ServerEvidence, Stapled, judge_client, judge_server};
+    let der = |pem| crate::der::pem_decode(pem, "CERTIFICATE").unwrap();
+    let root = der(include_str!(
+        "../../../../testdata/ed25519_refusal_root.pem"
+    ));
+    let leaf = der(include_str!("../../../../testdata/ed25519_leaf.pem"));
+    let intermediate = der(include_str!(
+        "../../../../testdata/ed25519_intermediate.pem"
+    ));
+    let issued = der(include_str!("../../../../testdata/ed25519_issued_leaf.pem"));
+    let mut roots = RootCertStore::new();
+    roots.add_der(root).unwrap();
+    for (chain, expected) in [
+        (alloc::vec![leaf], Fault::at(Reason::DisallowedKey, 0)),
+        (
+            alloc::vec![issued, intermediate],
+            Fault::at(
+                Reason::RejectedIssuerCandidate(Reason::DisallowedKey.into()),
+                1,
+            ),
+        ),
+    ] {
+        let chain = crate::tls::CertChain::new(chain).unwrap();
+        let mut config = client_config(roots.clone());
+        config.options().verification_time = Some(fixture_time());
+        let common = &config.options().clone();
+        let evidence = ServerEvidence {
+            chain: &chain,
+            stapled: Stapled::default(),
+        };
+        let server = judge_server(common, loopback().as_ref(), &evidence, |_| Ok(()));
+        assert_eq!(why_err(server.err().unwrap()), expected);
+        let client = judge_client(common, &roots, &chain);
+        assert_eq!(why_err(client.err().unwrap()), expected);
+    }
 }

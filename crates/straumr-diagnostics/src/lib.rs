@@ -138,7 +138,6 @@ pub enum Event {
         kind: std::io::ErrorKind,
     },
     TlsKeyLogUnavailable,
-    TlsOversizedTicket,
     /// One step of a candidate path failed: the certificate at `index` in
     /// the peer's chain did not chain to the anchor (`anchor`) or to the
     /// in-chain issuer it was tried with. Other paths may still succeed.
@@ -150,10 +149,6 @@ pub enum Event {
     /// The platform verifier was handed no server name to check, so it
     /// refused without asking the platform.
     TlsPlatformNameMissing,
-    TlsReplayWindowFull,
-    TlsResumptionDiscarded {
-        eligible: bool,
-    },
     TlsServerSelected12,
     TlsWindowsTrustRejected {
         policy: u32,
@@ -319,8 +314,6 @@ pub enum CertificateRejection {
     ComparisonLimit,
     /// Issued for another name than the one asked for.
     NameMismatch,
-    /// A raw public key that is not one of those expected.
-    KeyNotPinned,
     /// No certificate was sent.
     Missing,
     /// A stapled CRL that cannot be read.

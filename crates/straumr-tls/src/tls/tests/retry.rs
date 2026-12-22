@@ -16,7 +16,7 @@ fn key_shares_limits_the_first_hello_and_hrr_recovers() {
         .key_shares(&[NamedGroup::X25519])
         .build()
         .unwrap();
-    let mut server_cfg = tls13_server_cfg(false);
+    let mut server_cfg = tls13_server_cfg();
     server_cfg.edit(|c| c.preferred_key_exchange_group = Some(NamedGroup::Secp256r1));
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();

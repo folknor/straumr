@@ -9,7 +9,7 @@ use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, oid_tlv, parse_oid,
     pem_decode, pem_encode, tag,
 };
-use crate::ec::{BoxedEcPublicKey, CurveId, Ed25519PublicKey, X25519PublicKey};
+use crate::ec::{BoxedEcPublicKey, CurveId, X25519PublicKey};
 use crate::hash::HashId;
 use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
 
@@ -280,8 +280,6 @@ pub enum AnyPublicKey {
     RsaPss(BoxedRsaPublicKey, PssRestriction),
     /// An ECDSA public key on one of the supported curves.
     Ecdsa(BoxedEcPublicKey),
-    /// An Ed25519 public key.
-    Ed25519(Ed25519PublicKey),
     /// An X25519 key-agreement public key.
     X25519(X25519PublicKey),
 }
@@ -314,12 +312,8 @@ impl AnyPublicKey {
                 );
                 encode_sequence(&[algid, encode_bit_string(&k.to_sec1())].concat())
             }
-            AnyPublicKey::Ed25519(k) => {
-                // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
-                let algid = encode_sequence(&oid_tlv(oid::ID_ED25519));
-                encode_sequence(&[algid, encode_bit_string(&k.to_bytes())].concat())
-            }
             AnyPublicKey::X25519(k) => {
+                // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
                 let algid = encode_sequence(&oid_tlv(oid::ID_X25519));
                 encode_sequence(&[algid, encode_bit_string(k.as_bytes())].concat())
             }
@@ -343,8 +337,10 @@ impl AnyPublicKey {
     ///   SHA-1 DER default, is [`Error::UnsupportedAlgorithm`]); yields
     ///   [`AnyPublicKey::RsaPss`] with the [`PssRestriction`] preserved.
     /// * `id-ecPublicKey` - named-curve OID, then no trailing junk.
-    /// * `id-Ed25519` - no parameters.
     /// * `id-X25519` - no parameters.
+    ///
+    /// Any other algorithm, `id-Ed25519` among them, is
+    /// [`Error::UnsupportedAlgorithm`].
     pub fn from_spki_der(der: &[u8]) -> Result<Self, Error> {
         Self::from_spki_der_with_rsa_policy(der, &RsaPolicy::DEFAULT)
     }
@@ -401,15 +397,9 @@ impl AnyPublicKey {
             Ok(AnyPublicKey::Ecdsa(
                 BoxedEcPublicKey::from_sec1(curve, key_bits).map_err(Error::Ec)?,
             ))
-        } else if alg.as_slice() == oid::ID_ED25519 {
+        } else if alg.as_slice() == oid::ID_X25519 {
             // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
             // parameters at all.
-            algid.finish()?;
-            let key_bits = spki.read_bit_string()?;
-            spki.finish()?;
-            let bytes: [u8; 32] = key_bits.try_into().map_err(|_| Error::Malformed)?;
-            Ok(AnyPublicKey::Ed25519(Ed25519PublicKey::from_bytes(bytes)))
-        } else if alg.as_slice() == oid::ID_X25519 {
             algid.finish()?;
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
@@ -441,7 +431,7 @@ impl AnyPublicKey {
     /// ([`SignatureAlgorithm::verify_with_params`](crate::signature_registry::SignatureAlgorithm::verify_with_params)).
     /// RSA signatures are PKCS#1 v1.5 or RSA-PSS (the OID fixes which; the
     /// `RSASSA-PSS-params` fix the digest and salt length); ECDSA
-    /// signatures are DER `Ecdsa-Sig-Value`; Ed25519 is raw 64-byte R‖S.
+    /// signatures are DER `Ecdsa-Sig-Value`.
     ///
     /// An [`RsaPss`](Self::RsaPss) key honours its RFC 4055 restriction:
     /// only `id-RSASSA-PSS` signatures are accepted, and only with
@@ -645,28 +635,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ed25519_spki_roundtrip_and_verify() {
-        use crate::ec::Ed25519PrivateKey;
-        let mut rng = HmacDrbg::<Sha256>::new(b"spki-ed", b"n", &[]);
-        let sk = Ed25519PrivateKey::generate(&mut rng);
-        let any = AnyPublicKey::Ed25519(sk.public_key());
-
-        let pem = any.to_spki_pem();
-        let parsed = AnyPublicKey::from_spki_pem(&pem).unwrap();
-        assert!(matches!(parsed, AnyPublicKey::Ed25519(_)));
-
-        // Ed25519 signatures are raw 64-byte R‖S, verified under id-Ed25519.
-        let sig = sk.sign(b"hello").to_bytes();
-        let alg = SignatureAlgorithmIdentifier::from_oid(oid::ID_ED25519);
-        parsed.verify(&alg, b"hello", &sig).unwrap();
-        assert!(parsed.verify(&alg, b"other", &sig).is_err());
-    }
-
     // H-7: RFC 3279 §2.3.1 - rsaEncryption REQUIRES explicit NULL
     // parameters in the AlgorithmIdentifier. An SPKI that places an
     // ECParameters OID (or any other tag) where NULL belongs must be
-    // rejected. id-Ed25519 likewise requires NO parameters; id-ecPublicKey
+    // rejected. id-X25519 likewise requires NO parameters; id-ecPublicKey
     // requires exactly the namedCurve OID and nothing trailing.
     #[test]
     fn spki_rsa_requires_null_params() {

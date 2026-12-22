@@ -62,7 +62,6 @@ enum Case {
     StrictHybrid,
     Mutual,
     Retry,
-    Resume,
     Hybrid,
 }
 
@@ -116,226 +115,195 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             listener.set_nonblocking(true).unwrap();
             listener
         });
-        let mut peer_addr = None;
-        let mut stored = None;
-        let mut persistent = None;
-        for second in [false, true] {
-            if second && case != Case::Resume {
-                break;
+        let mut cmd = straumr_test_support::require_peer("openssl");
+        cmd.current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if server {
+            cmd.args([
+                "s_client",
+                "-connect",
+                &listen.as_ref().unwrap().local_addr().unwrap().to_string(),
+                "-servername",
+                "localhost",
+                "-CAfile",
+                "cert.pem",
+                "-verify_return_error",
+                "-verify_hostname",
+                "localhost",
+                "-quiet",
+            ]);
+        } else {
+            cmd.args([
+                "s_server",
+                "-accept",
+                "127.0.0.1:0",
+                "-cert",
+                "cert.pem",
+                "-key",
+                "key.pem",
+                "-rev",
+            ]);
+        }
+        cmd.args(if v13 {
+            ["-tls1_3", "-ciphersuites"]
+        } else {
+            ["-tls1_2", "-cipher"]
+        })
+        .arg(suite)
+        .args([
+            "-groups",
+            if server && case == Case::Retry {
+                "X25519:secp384r1"
+            } else {
+                &openssl_groups
+            },
+            "-alpn",
+            "http/1.1",
+        ]);
+        if !scheme.is_empty() {
+            cmd.args(["-sigalgs", scheme]);
+        }
+        match case {
+            Case::Legacy | Case::Strict | Case::StrictHybrid => {
+                cmd.arg("-no_ems");
             }
-            let mut cmd = straumr_test_support::require_peer("openssl");
-            cmd.current_dir(dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
-            if server {
+            Case::Mutual if server => {
+                cmd.args(["-cert", "cert.pem", "-key", "key.pem"]);
+            }
+            Case::Mutual => {
                 cmd.args([
-                    "s_client",
-                    "-connect",
-                    &listen.as_ref().unwrap().local_addr().unwrap().to_string(),
-                    "-servername",
-                    "localhost",
+                    "-Verify",
+                    "1",
+                    "-verify_return_error",
                     "-CAfile",
                     "cert.pem",
-                    "-verify_return_error",
-                    "-verify_hostname",
-                    "localhost",
-                    "-quiet",
-                ]);
-            } else {
-                cmd.args([
-                    "s_server",
-                    "-accept",
-                    "127.0.0.1:0",
-                    "-cert",
-                    "cert.pem",
-                    "-key",
-                    "key.pem",
-                    "-rev",
                 ]);
             }
-            cmd.args(if v13 {
-                ["-tls1_3", "-ciphersuites"]
+            _ => (),
+        }
+        let mut peer = Peer(cmd.spawn().unwrap());
+        let peer_addr = (!server).then(|| accept_addr(&mut peer));
+        let start = Instant::now();
+        let socket = loop {
+            if let Ok(s) = match &listen {
+                Some(l) => l.accept().map(|x| x.0),
+                None => TcpStream::connect(peer_addr.unwrap()),
+            } {
+                break bound(s);
+            }
+            assert!(
+                peer.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(4)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut builder = cfg(server);
+        if !matches!(case, Case::Retry | Case::Hybrid | Case::StrictHybrid) {
+            builder = builder.key_exchange_groups(&groups);
+            if v13 && !server {
+                builder = builder.key_shares(&[target]);
+            }
+        }
+        if server || case == Case::Mutual {
+            builder = builder.identity(vec![cert.to_der().to_vec()], key.clone());
+        }
+        if case == Case::Retry {
+            builder = if server {
+                builder.key_exchange_groups(&[NamedGroup::Secp384r1])
             } else {
-                ["-tls1_2", "-cipher"]
-            })
-            .arg(suite)
-            .args([
-                "-groups",
-                if server && case == Case::Retry {
-                    "X25519:secp384r1"
-                } else {
-                    &openssl_groups
-                },
-                "-alpn",
-                "http/1.1",
-            ]);
-            if !scheme.is_empty() {
-                cmd.args(["-sigalgs", scheme]);
-            }
-            match case {
-                Case::Legacy | Case::Strict | Case::StrictHybrid => {
-                    cmd.arg("-no_ems");
-                }
-                Case::Mutual if server => {
-                    cmd.args(["-cert", "cert.pem", "-key", "key.pem"]);
-                }
-                Case::Mutual => {
-                    cmd.args([
-                        "-Verify",
-                        "1",
-                        "-verify_return_error",
-                        "-CAfile",
-                        "cert.pem",
-                    ]);
-                }
-                Case::Resume if server => {
-                    cmd.args([if second { "-sess_in" } else { "-sess_out" }, "session.pem"]);
-                }
-                _ => (),
-            }
-            let mut peer = persistent
-                .take()
-                .unwrap_or_else(|| Peer(cmd.spawn().unwrap()));
-            if !server && peer_addr.is_none() {
-                peer_addr = Some(accept_addr(&mut peer));
-            }
-            let start = Instant::now();
-            let socket = loop {
-                if let Ok(s) = match &listen {
-                    Some(l) => l.accept().map(|x| x.0),
-                    None => TcpStream::connect(peer_addr.unwrap()),
-                } {
-                    break bound(s);
-                }
-                assert!(
-                    peer.0.try_wait().unwrap().is_none()
-                        && start.elapsed() < Duration::from_secs(4)
-                );
-                std::thread::sleep(Duration::from_millis(10));
+                builder
+                    .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp384r1])
+                    .key_shares(&[NamedGroup::X25519])
             };
-            let mut builder = cfg(server);
-            if !matches!(case, Case::Retry | Case::Hybrid | Case::StrictHybrid) {
-                builder = builder.key_exchange_groups(&groups);
-                if v13 && !server {
-                    builder = builder.key_shares(&[target]);
-                }
+        }
+        let conn = if server {
+            if case == Case::Mutual {
+                builder = builder.client_auth(ClientAuth::new(roots.clone(), true));
             }
-            if server || case == Case::Mutual {
-                builder = builder.identity(vec![cert.to_der().to_vec()], key.clone());
-            }
-            if case == Case::Retry {
-                builder = if server {
-                    builder.key_exchange_groups(&[NamedGroup::Secp384r1])
-                } else {
-                    builder
-                        .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp384r1])
-                        .key_shares(&[NamedGroup::X25519])
-                };
-            }
-            let conn = if server {
-                if case == Case::Mutual {
-                    builder = builder.client_auth(ClientAuth::new(roots.clone(), true));
-                }
-                if case == Case::Resume || case == Case::Legacy {
-                    builder = builder.ticket_key([42; 32]);
-                }
-                Connection::server(&builder.build().unwrap())
-            } else {
-                if second {
-                    builder = builder.resumption_session(stored.take().unwrap());
-                }
-                Connection::client(
-                    &builder
-                        .roots(roots.clone())
-                        .server_name("localhost")
-                        .build()
-                        .unwrap(),
-                )
-            }
-            .unwrap();
-            assert_eq!(conn.extended_master_secret(), None);
-            let handshake = TlsStream::new(socket, conn);
-            // Modern verification policy excludes PKCS#1 SHA-512. A server
-            // restricted to it must fail to find a shared signature scheme.
-            // The reverse direction tests signing for a peer requesting it.
-            if !server && scheme == "rsa_pkcs1_sha512" {
-                use straumr_tls::tls::{AlertDescription, Error};
-                let err = handshake.expect_err("client offered a prohibited scheme");
-                assert!(matches!(
-                    err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
-                    Some(Error::AlertReceived(AlertDescription::HandshakeFailure))
-                ));
-                continue;
-            }
-            if matches!(case, Case::Strict | Case::StrictHybrid) {
-                let e = handshake.expect_err("missing EMS");
-                let cause = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
-                assert!(
-                    matches!(cause, Some(Error::ExtendedMasterSecretRequired)),
-                    "{e:?}"
-                );
-                break;
-            }
-            let mut tls = handshake.unwrap();
-            assert_eq!(tls.connection().resumed(), second);
-            assert_eq!(
-                tls.connection().extended_master_secret(),
-                (!v13).then_some(case != Case::Legacy)
+            Connection::server(&builder.build().unwrap())
+        } else {
+            Connection::client(
+                &builder
+                    .roots(roots.clone())
+                    .server_name("localhost")
+                    .build()
+                    .unwrap(),
+            )
+        }
+        .unwrap();
+        assert_eq!(conn.extended_master_secret(), None);
+        let handshake = TlsStream::new(socket, conn);
+        // Modern verification policy excludes PKCS#1 SHA-512. A server
+        // restricted to it must fail to find a shared signature scheme.
+        // The reverse direction tests signing for a peer requesting it.
+        if !server && scheme == "rsa_pkcs1_sha512" {
+            use straumr_tls::tls::{AlertDescription, Error};
+            let err = handshake.expect_err("client offered a prohibited scheme");
+            assert!(matches!(
+                err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                Some(Error::AlertReceived(AlertDescription::HandshakeFailure))
+            ));
+            continue;
+        }
+        if matches!(case, Case::Strict | Case::StrictHybrid) {
+            let e = handshake.expect_err("missing EMS");
+            let cause = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+            assert!(
+                matches!(cause, Some(Error::ExtendedMasterSecretRequired)),
+                "{e:?}"
             );
-            if case == Case::Legacy {
-                assert!(
-                    tls.connection()
-                        .tls_exporter(b"test", &[], &mut [0; 16])
-                        .is_err()
-                );
-                assert!(tls.take_session().is_none());
-            }
-            if case == Case::Mutual || (!server && second) {
-                assert_eq!(
-                    tls.connection().peer_certificates().unwrap().leaf(),
-                    cert.to_der()
-                );
-            }
-            if case == Case::Retry {
-                assert!(tls.connection().hello_retry_request_used());
-            }
-            assert_eq!(tls.connection().negotiated_version(), Some(v));
-            assert_eq!(
+            continue;
+        }
+        let mut tls = handshake.unwrap();
+        assert_eq!(
+            tls.connection().extended_master_secret(),
+            (!v13).then_some(case != Case::Legacy)
+        );
+        if case == Case::Legacy {
+            assert!(
                 tls.connection()
-                    .negotiated_cipher_suite()
-                    .map(straumr_tls::tls::SupportedCipherSuite::codepoint),
-                Some(code)
+                    .tls_exporter(b"test", &[], &mut [0; 16])
+                    .is_err()
             );
-            assert_eq!(tls.connection().alpn_selected(), Some(&b"http/1.1"[..]));
-            if !second || v13 {
-                assert!(
-                    tls.connection()
-                        .negotiated_group()
-                        .unwrap()
-                        .name()
-                        .eq_ignore_ascii_case(group)
-                );
-            }
-            if server {
-                peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
-            }
-            tls.write_all(b"ping\n").unwrap();
-            let mut buf = [0; 5];
-            tls.read_exact(&mut buf).unwrap();
-            assert_eq!(&buf, b"gnip\n");
-            if !server && case == Case::Resume && !second {
-                stored = Some(tls.take_session().expect("ticket"));
-            }
-            tls.close().unwrap();
-            if server {
-                let mut line = String::new();
-                BufReader::new(peer.0.stdout.take().unwrap())
-                    .read_line(&mut line)
-                    .unwrap();
-                assert_eq!(line, "ping\n");
-            } else if !second && case == Case::Resume {
-                persistent = Some(peer);
-            }
+        }
+        if case == Case::Mutual {
+            assert_eq!(
+                tls.connection().peer_certificates().unwrap().leaf(),
+                cert.to_der()
+            );
+        }
+        if case == Case::Retry {
+            assert!(tls.connection().hello_retry_request_used());
+        }
+        assert_eq!(tls.connection().negotiated_version(), Some(v));
+        assert_eq!(
+            tls.connection()
+                .negotiated_cipher_suite()
+                .map(straumr_tls::tls::SupportedCipherSuite::codepoint),
+            Some(code)
+        );
+        assert_eq!(tls.connection().alpn_selected(), Some(&b"http/1.1"[..]));
+        assert!(
+            tls.connection()
+                .negotiated_group()
+                .unwrap()
+                .name()
+                .eq_ignore_ascii_case(group)
+        );
+        if server {
+            peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+        }
+        tls.write_all(b"ping\n").unwrap();
+        let mut buf = [0; 5];
+        tls.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"gnip\n");
+        tls.close().unwrap();
+        if server {
+            let mut line = String::new();
+            BufReader::new(peer.0.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "ping\n");
         }
     }
 }
@@ -348,7 +316,7 @@ const RSA: &[(&str, &str)] = &[
     ("pss384", "rsa_pss_pss_sha384"),
     ("pss512", "rsa_pss_pss_sha512"),
 ];
-const EC: &[(&str, &str)] = &[("p256", ""), ("p384", ""), ("ed", "")];
+const EC: &[(&str, &str)] = &[("p256", ""), ("p384", "")];
 
 macro_rules! suite {
     ($test:ident, $id:expr, $name:expr, $keys:expr) => {
@@ -368,9 +336,7 @@ macro_rules! suite {
             } else {
                 "p256"
             };
-            for case in [Case::Mutual, Case::Resume] {
-                scenario($id, $name, "secp256r1", kind, "", case);
-            }
+            scenario($id, $name, "secp256r1", kind, "", Case::Mutual);
             if v13 {
                 scenario($id, $name, "secp384r1", kind, "", Case::Retry);
             }
@@ -589,5 +555,203 @@ fn openssl_staples_for_the_whole_chain() {
                 );
             }
         }
+    }
+}
+
+/// Waits for the whole first record on `socket` without taking it, and returns
+/// the extension types of the ClientHello in it.
+fn offered_extensions(socket: &TcpStream) -> Vec<u16> {
+    let mut wire = vec![0; 16 * 1024];
+    let start = Instant::now();
+    let record = loop {
+        let n = socket.peek(&mut wire).unwrap();
+        if n >= 5 {
+            let len = 5 + usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+            if n >= len {
+                break &wire[..len];
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // Record and handshake headers, version, random.
+    let mut at = 5 + 4 + 2 + 32;
+    at += 1 + usize::from(record[at]);
+    at += 2 + usize::from(u16::from_be_bytes([record[at], record[at + 1]]));
+    at += 1 + usize::from(record[at]);
+    at += 2;
+    let mut types = Vec::new();
+    while at < record.len() {
+        types.push(u16::from_be_bytes([record[at], record[at + 1]]));
+        at += 4 + usize::from(u16::from_be_bytes([record[at + 2], record[at + 3]]));
+    }
+    types
+}
+
+/// Waits until a protected record has begun to arrive on `socket` behind the
+/// ClientHello, without taking anything.
+fn wait_for_early_data(socket: &TcpStream) {
+    const APPLICATION_DATA: u8 = 23;
+    let mut wire = vec![0; 16 * 1024];
+    let start = Instant::now();
+    loop {
+        let n = socket.peek(&mut wire).unwrap();
+        let mut rest = &wire[..n];
+        while let [kind, _, _, hi, lo, body @ ..] = rest {
+            if *kind == APPLICATION_DATA {
+                return;
+            }
+            let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+            rest = body.get(len..).unwrap_or(&[]);
+        }
+        assert!(start.elapsed() < Duration::from_secs(4), "no early data");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// An OpenSSL client that offers an external PSK, and one that resumes a
+/// session of another server and sends early data with it, both get a full
+/// handshake under the certificate, with and without a HelloRetryRequest. The
+/// early data is dropped, and what follows it arrives.
+#[test]
+fn openssl_clients_with_a_psk_get_a_full_handshake() {
+    use straumr_tls::tls::NamedGroup;
+    const PRE_SHARED_KEY: u16 = 41;
+    const EARLY_DATA: u16 = 42;
+    let (key, cert, pem, _) = support::identity("p384");
+    let scratch = straumr_test_support::Scratch::new("psk-peer");
+    let dir = scratch.path();
+    fs::write(dir.join("cert.pem"), cert.to_pem()).unwrap();
+    fs::write(dir.join("key.pem"), pem).unwrap();
+    // What the session allows, and well below what is skipped.
+    fs::write(dir.join("early.txt"), vec![b'e'; 12_000]).unwrap();
+
+    let client = |addr: std::net::SocketAddr, more: &[&str]| {
+        let mut cmd = straumr_test_support::require_peer("openssl");
+        cmd.current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .args(["s_client", "-connect", &addr.to_string()])
+            .args(["-tls1_3", "-groups", "X25519:secp384r1", "-quiet"])
+            .args(["-servername", "localhost", "-verify_hostname", "localhost"])
+            .args(["-CAfile", "cert.pem", "-verify_return_error"])
+            .args(more);
+        Peer(cmd.spawn().unwrap())
+    };
+    let first_line = |peer: &mut Peer| {
+        let mut line = String::new();
+        BufReader::new(peer.0.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        line
+    };
+
+    // A session of an OpenSSL server that allows early data.
+    {
+        let mut cmd = straumr_test_support::require_peer("openssl");
+        cmd.current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .args(["s_server", "-accept", "127.0.0.1:0", "-rev", "-tls1_3"])
+            .args(["-cert", "cert.pem", "-key", "key.pem"])
+            .args(["-max_early_data", "16384"]);
+        let mut issuer = Peer(cmd.spawn().unwrap());
+        let addr = accept_addr(&mut issuer);
+        let mut peer = client(addr, &["-sess_out", "session.pem"]);
+        peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+        assert_eq!(first_line(&mut peer), "ping\n");
+    }
+    assert!(dir.join("session.pem").exists(), "no session was issued");
+
+    let psk: &[&str] = &["-psk", "0123456789abcdef0123456789abcdef"];
+    let early: &[&str] = &["-sess_in", "session.pem", "-early_data", "early.txt"];
+    for (offer, sends_early) in [(psk, false), (early, true)] {
+        for retry in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = client(listener.local_addr().unwrap(), offer);
+            peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+            let socket = bound(listener.accept().unwrap().0);
+            let offered = offered_extensions(&socket);
+            assert_eq!(offered.last(), Some(&PRE_SHARED_KEY));
+            assert_eq!(offered.contains(&EARLY_DATA), sends_early);
+            if sends_early {
+                wait_for_early_data(&socket);
+            }
+
+            let mut builder = Config::builder()
+                .os_rng()
+                .versions(TLSv1_3, TLSv1_3)
+                .identity(vec![cert.to_der().to_vec()], key.clone());
+            if retry {
+                builder = builder.key_exchange_groups(&[NamedGroup::Secp384r1]);
+            }
+            let conn = Connection::server(&builder.build().unwrap()).unwrap();
+            let mut tls = TlsStream::new(socket, conn).unwrap();
+            assert_eq!(tls.connection().hello_retry_request_used(), retry);
+            let mut buf = [0; 5];
+            tls.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"gnip\n", "early {sends_early}, retry {retry}");
+            tls.write_all(b"ping\n").unwrap();
+            assert_eq!(first_line(&mut peer), "ping\n");
+            tls.close().unwrap();
+        }
+    }
+}
+
+/// Ed25519 is offered in neither direction, so an OpenSSL server that has no
+/// other certificate finds nothing to sign with, and an OpenSSL client has no
+/// certificate to send.
+#[test]
+fn openssl_ed25519_identities_find_no_scheme() {
+    use straumr_tls::tls::{AlertDescription, ClientAuth, Error};
+    let (key, cert, _, roots) = support::identity("p384");
+    let scratch = straumr_test_support::Scratch::new("ed25519-peer");
+    let dir = scratch.path();
+    fs::write(dir.join("trusted.pem"), cert.to_pem()).unwrap();
+    let made = straumr_test_support::require_peer("openssl")
+        .current_dir(dir)
+        .args(["req", "-x509", "-nodes", "-newkey", "ed25519"])
+        .args(["-subj", "/CN=localhost", "-keyout", "key.pem"])
+        .args(["-out", "cert.pem"])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    for (version, flag) in [(TLSv1_2, "-tls1_2"), (TLSv1_3, "-tls1_3")] {
+        let config = || Config::builder().os_rng().versions(version, version);
+        let peer = |args: &[&str]| {
+            let mut cmd = straumr_test_support::require_peer("openssl");
+            cmd.current_dir(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .args(args)
+                .args([flag, "-cert", "cert.pem", "-key", "key.pem"]);
+            Peer(cmd.spawn().unwrap())
+        };
+        let cause = |error: std::io::Error| {
+            let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
+            cause.unwrap_or_else(|| panic!("{error:?}")).clone()
+        };
+
+        let mut server = peer(&["s_server", "-accept", "127.0.0.1:0", "-rev"]);
+        let socket = bound(TcpStream::connect(accept_addr(&mut server)).unwrap());
+        let client = config().roots(roots.clone()).server_name("localhost");
+        let client = Connection::client(&client.build().unwrap()).unwrap();
+        assert_eq!(
+            cause(TlsStream::new(socket, client).expect_err("no common scheme")),
+            Error::AlertReceived(AlertDescription::HandshakeFailure)
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let _client = peer(&["s_client", "-connect", &address, "-CAfile", "trusted.pem"]);
+        let socket = bound(listener.accept().unwrap().0);
+        let server = config()
+            .identity(vec![cert.to_der().to_vec()], key.clone())
+            .client_auth(ClientAuth::new(roots.clone(), true));
+        let server = Connection::server(&server.build().unwrap()).unwrap();
+        assert_eq!(
+            cause(TlsStream::new(socket, server).expect_err("no certificate")),
+            Error::CertificateRequired
+        );
     }
 }

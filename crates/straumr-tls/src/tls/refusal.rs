@@ -3,7 +3,7 @@ use super::error::{AlertDescription, Error};
 use super::pki::{CertificateReason, Fault};
 use alloc::{boxed::Box, sync::Arc};
 
-/// The peer's certificate, or its raw public key, was refused.
+/// The peer's certificate was refused.
 ///
 /// `Display` says why, and `source()` gives what is behind that reason, if
 /// there is more to it.

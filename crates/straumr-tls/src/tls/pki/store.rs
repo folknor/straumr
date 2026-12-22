@@ -92,28 +92,6 @@ impl Distrust {
     }
 }
 
-/// Stable domain tags for the two kinds of ticket-bound distrust.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DistrustEntry<'a> {
-    Spki(&'a [u8; 32]),
-    Cert(&'a [u8; 32]),
-}
-
-impl<'a> DistrustEntry<'a> {
-    pub(crate) fn tag(self) -> u8 {
-        match self {
-            Self::Spki(_) => 0,
-            Self::Cert(_) => 1,
-        }
-    }
-
-    pub(crate) fn digest(self) -> &'a [u8; 32] {
-        match self {
-            Self::Spki(hash) | Self::Cert(hash) => hash,
-        }
-    }
-}
-
 impl RootCertStore {
     /// An empty store.
     pub fn new() -> Self {
@@ -271,13 +249,10 @@ impl RootCertStore {
         self.distrusted.cert_sha256.contains(&anchor.cert_sha256)
     }
 
-    /// Public keys first, then certificates, each sorted by hash.
-    pub(crate) fn distrust_identities(&self) -> impl Iterator<Item = DistrustEntry<'_>> {
-        self.distrusted
-            .spki_sha256
-            .iter()
-            .map(DistrustEntry::Spki)
-            .chain(self.distrusted.cert_sha256.iter().map(DistrustEntry::Cert))
+    /// Whether the store refuses anything, which it can do without trusting
+    /// anything.
+    pub(crate) fn distrusts_any(&self) -> bool {
+        !self.distrusted.is_empty()
     }
 
     /// Iterates over every trust anchor whose subject `Name` DER matches
@@ -293,19 +268,6 @@ impl RootCertStore {
             .into_iter()
             .flatten()
             .filter_map(|&index| self.anchors.get(index))
-    }
-
-    /// Identity material for each trust anchor, in insertion order: the
-    /// anchor's subject `Name` DER and its `SubjectPublicKeyInfo` DER.
-    ///
-    /// Used to derive a stable digest of "which roots does this store
-    /// trust" - e.g. to bind a session ticket to the exact client-auth
-    /// trust configuration of the listener that issued it, so a listener
-    /// with different roots cannot resume it.
-    pub(crate) fn anchor_identities(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.anchors
-            .iter()
-            .map(|a| (a.subject_der.as_slice(), a.spki_der.as_slice()))
     }
 }
 
@@ -323,19 +285,5 @@ mod tests {
             store.distrust_cert_sha256([1; 32]);
             store.distrust_spki_sha256([2; 32]);
         }
-    }
-
-    #[test]
-    fn ticket_distrust_encoding_is_stable_and_domain_separated() {
-        let mut store = RootCertStore::new();
-        store.distrust_cert_sha256([1; 32]);
-        store.distrust_spki_sha256([2; 32]);
-        store.distrust_spki_sha256([1; 32]);
-        store.distrust_cert_sha256([1; 32]);
-        let entries: Vec<_> = store
-            .distrust_identities()
-            .map(|entry| (entry.tag(), *entry.digest()))
-            .collect();
-        assert_eq!(entries, [(0, [1; 32]), (0, [2; 32]), (1, [1; 32])]);
     }
 }

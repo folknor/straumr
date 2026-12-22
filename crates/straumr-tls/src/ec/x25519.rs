@@ -10,7 +10,6 @@
 )]
 
 use crate::ct::ConstantTimeEq;
-use crate::ec::curve25519::field::Field;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
 use crate::rng::RngCore;
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};
@@ -152,7 +151,7 @@ fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
 /// `X25519(scalar, 9)` through the edwards25519 fixed-base comb instead of
 /// the Montgomery ladder: `u([k]P₉) = (1 + y)/(1 − y)` for `[k]B` on
 /// edwards25519, since the birational map between the curves sends the
-/// Ed25519 base point `B` to the `u = 9` point and is a group isomorphism.
+/// edwards25519 base point `B` to the `u = 9` point and is a group isomorphism.
 ///
 /// The comb consumes all 256 bits of the clamped scalar `k` as-is (no
 /// reduction), so the point is exactly `[k]B`; `[k]B = [k mod L]B` is never
@@ -166,8 +165,7 @@ fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
     k[31] &= 127;
     k[31] |= 64;
 
-    let f = Field::new();
-    let mut p = f.mul_base(&k);
+    let mut p = crate::ec::curve25519::point::mul_base(&k);
     let mut num = p.z.add(&p.y);
     let mut den = p.z.sub(&p.y);
     let out = num.mul(&den.invert()).to_bytes();
@@ -284,8 +282,8 @@ impl X25519PublicKey {
 /// in [`crate::x509::oid`].
 pub(crate) const X25519_OID: &[u64] = crate::x509::oid::ID_X25519;
 
-/// PKCS#8 v1 (RFC 8410) private-key serialization. Structurally identical to
-/// Ed25519's, with the `id-X25519` OID and the raw 32-byte scalar.
+/// PKCS#8 v1 (RFC 8410) private-key serialization: the `id-X25519` OID and the
+/// raw 32-byte scalar.
 impl X25519PrivateKey {
     /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn to_pkcs8_der(&self) -> alloc::vec::Vec<u8> {

@@ -11,7 +11,7 @@
 //!
 //! - the drivers count transport bytes ([`MAX_QUIET_BYTES`]): they are the
 //!   only layer that sees every byte, including records the engine discards
-//!   without producing a message (rejected early data, change_cipher_spec),
+//!   without producing a message (declined early data, change_cipher_spec),
 //!   and the only one that sees large messages as large;
 //! - the shared record core counts messages and empty records
 //!   ([`MAX_QUIET_MESSAGES`], [`MAX_EMPTY_RECORDS`]), which bounds a peer
@@ -25,20 +25,6 @@
 //! all of them.
 
 use crate::tls::codec::MAX_PLAINTEXT_FRAGMENT;
-
-/// RFC 8446 caps TLS 1.3 tickets at seven days. The TLS 1.2 server uses
-/// the same ceiling for its advertised lifetime.
-pub(crate) const TICKET_LIFETIME_MAX: u32 = 7 * 24 * 60 * 60;
-
-/// The lifetime both servers give the tickets they issue, and the age past
-/// which they refuse one, unless [`Config::ticket_lifetime`] says otherwise.
-///
-/// [`Config::ticket_lifetime`]: crate::tls::Config::ticket_lifetime
-pub(crate) const TICKET_LIFETIME_DEFAULT: u32 = 2 * 60 * 60;
-
-/// The TLS 1.2 client retains sessions for at most one day, independent
-/// of the lifetime advertised by the server.
-pub(crate) const SESSION_LIFETIME_MAX_12: u32 = 24 * 60 * 60;
 
 /// Received transport bytes a driver allows without any application data
 /// coming out of them. Tickets and key updates cost the peer little and give
@@ -113,29 +99,17 @@ pub(crate) const MAX_HANDSHAKE_REASSEMBLY: usize = 128 * 1024;
 /// unboundedly. The bound is checked after the pending bytes have been offered
 /// to the engine, never before: a single large read that decides the version
 /// on its own (a ServerHello followed by a big certificate chain, a ClientHello
-/// followed by 0-RTT data) retains nothing and is never cut off.
+/// followed by early data) retains nothing and is never cut off.
 pub(crate) const MAX_HS_PEEK: usize = 64 * 1024;
 
 /// Upper bound on a HelloRetryRequest `cookie` we are willing to echo in the
 /// retry ClientHello (RFC 8446 §4.2.2). The wire vector allows up to 2^16-1
-/// bytes, but the cookie has to fit *inside* CH2 alongside the key shares,
-/// the session ticket and - under ECH - a second, sealed copy of the whole
-/// hello. A pre-auth peer that sent a 64 KiB cookie would otherwise push the
+/// bytes, but the cookie has to fit *inside* CH2 alongside the key shares. A
+/// pre-auth peer that sent a 64 KiB cookie would otherwise push the
 /// encoder past the `u16` extensions-block length. Real stateless-HRR cookies
 /// are a transcript hash plus a little state (tens to a few hundred bytes);
 /// 8 KiB is ample and keeps CH2 well inside the wire limits.
 pub(crate) const MAX_HRR_COOKIE_LEN: usize = 8 * 1024;
-
-/// Upper bound on a session ticket, both the ones the clients keep for
-/// resumption and the ones the servers issue. The ticket is re-presented
-/// verbatim in a later ClientHello's `pre_shared_key` identity (or TLS 1.2
-/// `session_ticket` extension), whose extensions block is itself a `u16`
-/// vector, so an oversized ticket is a hello nobody could encode. RFC 8446
-/// puts no cap on the field; real tickets run from a few hundred bytes to a
-/// couple of KiB. Larger ones are not stored, and a server whose ticket
-/// would exceed this (a large client-certificate leaf recorded in it)
-/// issues none: a ticket no client can present is wasted work for both.
-pub(crate) const MAX_SESSION_TICKET_LEN: usize = 16 * 1024;
 
 /// Upper bound on the number of extensions accepted in a single handshake
 /// message. Real hellos carry well under 30 even with GREASE + ECH
@@ -144,76 +118,13 @@ pub(crate) const MAX_SESSION_TICKET_LEN: usize = 16 * 1024;
 /// otherwise force ~10^8 comparisons per ClientHello).
 pub(crate) const MAX_EXTENSIONS: usize = 64;
 
-/// Shortest external PSK secret [`ExternalPsk::new`] accepts, in bytes: RFC
-/// 9257 §6 asks for at least 128 bits of entropy, which fewer than 16 bytes
-/// cannot hold.
-///
-/// [`ExternalPsk::new`]: crate::tls::ExternalPsk::new
-pub(crate) const MIN_EXTERNAL_PSK_LEN: usize = 16;
-
-/// Longest external PSK secret [`ExternalPsk::new`] accepts, in bytes.
-///
-/// [`ExternalPsk::new`]: crate::tls::ExternalPsk::new
-pub(crate) const MAX_EXTERNAL_PSK_LEN: usize = 512;
-
-/// Longest external PSK identity (and importer context) accepted, in bytes.
-/// The wire field is `opaque identity<1..2^16-1>` (RFC 8446 §4.2.11); an
-/// identity is a label, not a payload, and every offered identity rides in
-/// the ClientHello.
-pub(crate) const MAX_EXTERNAL_PSK_IDENTITY_LEN: usize = 1024;
-
-/// Cap on the external PSKs one ClientHello offers. Each identity rides in
-/// the hello with a binder, and a server tries them in order.
-pub(crate) const MAX_OFFERED_EXTERNAL_PSKS: usize = 8;
-
-/// How many of the identities a ClientHello offers are looked at (RFC 8446
-/// §4.2.11 lets the server pick any one of them, so the rest are simply not
-/// candidates). Each candidate costs a ticket decryption - and, on a match,
-/// a binder computation over the whole ClientHello - before the client has
-/// proved anything, so the work an unauthenticated peer can demand per
-/// ClientHello is bounded here rather than by how many seven-byte
-/// identities fit into one.
-pub(crate) const MAX_PSK_IDENTITIES: usize = 16;
-
-/// Floor on the ciphertext-byte budget for the RFC 8446 §4.2.10 "skip
-/// rejected early data" window. A client whose 0-RTT offer we decline is
-/// already streaming records we cannot decrypt; we discard up to this many
-/// bytes of them before treating a `bad_record_mac` as fatal again. The
-/// budget is `max(config.max_early_data_size, this)` - a server that never
-/// advertises early data can still be handed a ticket from a peer that did.
-pub(crate) const MIN_SKIP_EARLY_DATA_BUDGET: usize = 16 * 1024;
-
-/// Slack added to the skip budget for record framing and AEAD expansion
-/// (5-byte header + content-type byte + 16-byte tag per record), so a client
-/// that exactly fills `max_early_data_size` plaintext bytes is not cut off
-/// mid-flight.
-pub(crate) const SKIP_EARLY_DATA_OVERHEAD: usize = 4 * 1024;
-
-/// RFC 8446 §8.2: maximum allowed deviation, in milliseconds, between the
-/// client's reported ticket age and the server-side expected age before
-/// 0-RTT is refused. Covers the round-trip time of the ClientHello plus the
-/// one-second granularity of the ticket's embedded creation timestamp.
-pub(crate) const MAX_TICKET_AGE_DEVIATION_MS: u64 = 10_000;
-
-/// How long a binder stays in the 0-RTT replay window. RFC 8446 §8.2 admits
-/// a ClientHello whose reported ticket age is within
-/// [`MAX_TICKET_AGE_DEVIATION_MS`] of the server's expected age; the
-/// reported age is fixed in the captured flight while the expected age
-/// grows with time, so a flight first accepted with its age a full
-/// deviation *ahead* of expectation stays acceptable until it is a full
-/// deviation *behind* - `2 × MAX_TICKET_AGE_DEVIATION_MS` after first sight.
-/// The extra second covers the one-second granularity of the ticket's
-/// creation timestamp. Past that, the freshness check alone rejects the
-/// replay and the entry is dead weight.
-pub(crate) const REPLAY_WINDOW_RETENTION_MS: u64 = 2 * MAX_TICKET_AGE_DEVIATION_MS + 1_000;
-
-/// Default replay-window capacity: live binders it holds before 0-RTT is
-/// refused for lack of room. Sized so that saturating it costs an attacker
-/// this many handshakes per [`REPLAY_WINDOW_RETENTION_MS`] (each one a full
-/// binder verification on the server) while keeping the worst-case footprint
-/// (one copy of each binder of at most 48 bytes, plus its expiry) around a
-/// megabyte.
-pub(crate) const REPLAY_WINDOW_DEFAULT_CAPACITY: usize = 16 * 1024;
+/// What a TLS 1.3 server skips of the early data it declined before a record
+/// that cannot be opened is fatal again (RFC 8446 §4.2.10), counted in whole
+/// records with their headers. Our own servers issue no tickets, so a client
+/// only does this with one it got elsewhere under the same name, typically
+/// good for 16384 bytes of data. Twice that has room for them even in the
+/// smallest records `record_size_limit` allows, 63 bytes with 22 around them.
+pub(crate) const REJECTED_EARLY_DATA_BUDGET: usize = 32 * 1024;
 
 /// Times an asynchronous driver loops over a transport that is always ready
 /// before it yields to the executor with a self-wake, so one busy
@@ -255,19 +166,8 @@ const _: () = assert!(MAX_BLOCKED_OUTPUT >= 2 * DRIVER_WRITE_CHUNK);
 // The version peek holds at most one ClientHello or ServerHello, which is a
 // single handshake message.
 const _: () = assert!(MAX_HS_PEEK <= MAX_HANDSHAKE_REASSEMBLY);
-// A stored ticket and an echoed cookie both fit in one ClientHello beside
-// each other.
-const _: () = assert!(MAX_SESSION_TICKET_LEN + MAX_HRR_COOKIE_LEN < u16::MAX as usize);
-// The TLS 1.2 client keeps sessions no longer than the TLS 1.3 ceiling.
-const _: () = assert!(SESSION_LIFETIME_MAX_12 <= TICKET_LIFETIME_MAX);
-// A default ticket outlives neither ceiling, so our own clients keep it.
-const _: () =
-    assert!(0 < TICKET_LIFETIME_DEFAULT && TICKET_LIFETIME_DEFAULT <= SESSION_LIFETIME_MAX_12);
-// The replay window outlives the freshness check it backs up.
-const _: () = assert!(REPLAY_WINDOW_RETENTION_MS > 2 * MAX_TICKET_AGE_DEVIATION_MS);
-const _: () = assert!(SKIP_EARLY_DATA_OVERHEAD < MIN_SKIP_EARLY_DATA_BUDGET);
-// Every offered external PSK identity fits in one ClientHello beside the
-// others.
-const _: () =
-    assert!(MAX_OFFERED_EXTERNAL_PSKS * (MAX_EXTERNAL_PSK_IDENTITY_LEN + 6) < u16::MAX as usize);
-const _: () = assert!(MIN_EXTERNAL_PSK_LEN <= MAX_EXTERNAL_PSK_LEN);
+// An echoed cookie fits in one ClientHello.
+const _: () = assert!(MAX_HRR_COOKIE_LEN < u16::MAX as usize);
+// 16384 bytes of early data in records of 63: 261 of them, each with a header,
+// the inner content type and a tag.
+const _: () = assert!(REJECTED_EARLY_DATA_BUDGET > 16384 + 16384_usize.div_ceil(63) * (5 + 1 + 16));

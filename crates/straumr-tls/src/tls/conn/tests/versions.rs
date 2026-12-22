@@ -389,16 +389,12 @@ fn tls12_legacy_fallback_when_server_omits_ems() {
 }
 
 #[test]
-fn tls12_no_ems_is_full_handshake_only() {
-    let ticket_key = [0x77u8; 32];
-
-    // Phase 1: both peers opt out of the EMS requirement; server
-    // also forces NO EMS so the fresh handshake stays legacy. The
+fn tls12_no_ems_carries_data_and_exports_nothing() {
+    // Both peers opt out of the EMS requirement; the server
+    // also forces NO EMS so the handshake stays legacy. The
     // client still offers EMS, but the server doesn't echo.
     let (server_config, cert_der) = rsa_server12();
-    let server_config = server_config
-        .configure(|opts| opts.ticket_key = Some(crate::tls::Secret32::new(ticket_key)))
-        .configure(|opts| opts.require_extended_master_secret = false);
+    let server_config = server_config.configure(|opts| opts.require_extended_master_secret = false);
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der.clone()).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(b"legacy-rt-1c", b"nonce", &[]);
@@ -414,7 +410,6 @@ fn tls12_no_ems_is_full_handshake_only() {
     server.test_force_no_ems = true;
     drive_pair(&mut client, &mut server);
     assert!(!client.ems_negotiated() && !server.ems_negotiated());
-    assert!(client.take_session().is_none());
     assert!(!client.is_handshaking() && !server.is_handshaking());
     let mut out = [0; 32];
     assert!(client.tls_exporter(b"test", None, &mut out).is_err());

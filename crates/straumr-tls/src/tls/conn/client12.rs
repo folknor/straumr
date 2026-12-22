@@ -1,4 +1,4 @@
-//! TLS 1.2 client state machine (RFC 5246 + RFC 5077) - ECDHE-AEAD.
+//! TLS 1.2 client state machine (RFC 5246) - ECDHE-AEAD.
 //!
 //! [`ClientConnection12`] drives a full 1-RTT TLS 1.2 client handshake using
 //! the AEAD-ECDHE suites only:
@@ -15,19 +15,11 @@
 //! would obscure both paths.
 //!
 //! Supports mTLS via [`crate::tls::ConfigBuilder::identity`] (sharing the same
-//! [`crate::tls::opts::EngineIdentity`] type as the TLS 1.3 client), RFC 5077 session
-//! tickets via [`ClientConfig12::with_session`], and RFC 7250 raw public
-//! keys in both directions (the `server_certificate_type` /
-//! `client_certificate_type` extensions, negotiated in the ServerHello; a
-//! `Certificate` then carries a bare `SubjectPublicKeyInfo` instead of a
-//! chain, and the server's key is authenticated against the keys of
-//! [`crate::tls::ConfigBuilder::add_expected_raw_public_key`]). The abbreviated resumed
-//! handshake (RFC 5077 §3.4) skips Certificate / SKE / SHDone on both sides.
-//! Session resumption via the legacy `session_id` cache is not implemented:
-//! only a `session_ticket` carries resumable state. When we present a ticket
-//! we also send a random `session_id` purely as the RFC 5077 §3.4 resumption
-//! signal - the server echoes it iff it accepted the ticket; without a ticket
-//! the `session_id` is empty and the server's echo is ignored.
+//! [`crate::tls::opts::EngineIdentity`] type as the TLS 1.3 client). Every
+//! handshake is a full one. The client offers no session and asks for no
+//! ticket, so a server that sends one all the same breaks the protocol (RFC
+//! 5077 §3.3: it has to be announced in the ServerHello, which RFC 5246
+//! §7.4.1.4 allows only in answer to a client that asked).
 //!
 //! # Record layer
 //!
@@ -35,12 +27,10 @@
 //! same [`super::records::RecordBuffers`] the TLS 1.3 core uses; the alert and
 //! close rules run in [`record12::drive`].
 
-use super::StoredSession12;
 use super::common::{CloseReason, Closed};
-use super::resume::client::{SessionScope, SessionVersion};
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
-use crate::tls::{CertType, CertificateError, CertificateReason, SupportedCipherSuite};
+use crate::tls::{CertificateError, CertificateReason, SupportedCipherSuite};
 
 use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
 use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
@@ -50,9 +40,7 @@ use crate::rng::RngCore;
 use crate::tls::codec::extension as ext;
 
 use crate::tls::codec::handshake12::{
-    CertificateRequest12, ClientKeyExchange, NewSessionTicket12, ServerHelloDone,
-    ServerKeyExchange, decode_raw_public_key_certificate, encode_raw_public_key_certificate,
-    signed_message,
+    CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, signed_message,
 };
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
@@ -70,10 +58,10 @@ use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, Ve
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
 use crate::tls::ReferenceName;
+#[cfg(test)]
+use crate::tls::RootCertStore;
 use crate::tls::crypto::{Transcript, verify_signature_tls12};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
-#[cfg(test)]
-use crate::tls::{CertTypePreference, RootCertStore};
 use crate::x509::AnyPublicKey;
 #[cfg(test)]
 use crate::x509::Time;
@@ -83,16 +71,11 @@ use alloc::vec::Vec;
 /// Configuration for a TLS 1.2 client connection.
 ///
 /// Parallels [`super::client::ClientConfig`], including mTLS
-/// ([`crate::tls::opts::EngineIdentity`], shared with the TLS 1.3 path) and RFC 5077
-/// session-ticket resumption ([`StoredSession12`]).
+/// ([`crate::tls::opts::EngineIdentity`], shared with the TLS 1.3 path).
 #[derive(Clone)]
 pub(crate) struct ClientConfig12 {
     pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
     pub(crate) groups: Vec<NamedGroup>,
-    /// RFC 5077: a previously stored session to attempt resuming via the
-    /// `session_ticket` extension. `None` advertises ticket support but
-    /// presents no ticket (fresh full handshake).
-    pub session: Option<StoredSession12>,
     /// RFC 7507: when `true`, prepend the `TLS_FALLBACK_SCSV` pseudo-suite
     /// (`0x5600`) to the offered cipher-suite list. Set this **only** when the
     /// caller is explicitly downgrading from a higher TLS version after a
@@ -128,7 +111,6 @@ impl ClientConfig12 {
         ClientConfig12 {
             common,
             groups: NamedGroup::TLS12.to_vec(),
-            session: None,
             send_fallback_scsv: false,
             accept_downgrade_sentinel: true,
 
@@ -145,14 +127,6 @@ impl ClientConfig12 {
             return list.clone();
         }
         ext::handshake_schemes(&self.common.signature_policy, true)
-    }
-
-    /// Primes the next handshake to attempt RFC 5077 session resumption
-    /// using `session`. If the server rejects the ticket (or its key has
-    /// rotated), the client transparently falls back to a fresh handshake.
-    pub fn with_session(mut self, session: StoredSession12) -> Self {
-        self.session = Some(session);
-        self
     }
 
     /// RFC 7507: enable/disable emitting `TLS_FALLBACK_SCSV` (`0x5600`).
@@ -205,18 +179,6 @@ pub(crate) const DOWNGRADE_SENTINEL_TLS11_OR_BELOW: [u8; 8] =
 /// RFC 7507 §4: the `TLS_FALLBACK_SCSV` pseudo-suite codepoint.
 pub(crate) const TLS_FALLBACK_SCSV: u16 = 0x5600;
 
-/// Drop an ineligible session before constructing the ClientHello.
-fn drop_unusable_session(config: &mut ClientConfig12, server_name: Option<&ReferenceName>) {
-    let now = config.common.clock.unix_seconds();
-    if config
-        .session
-        .as_ref()
-        .is_some_and(|s| !s.offerable(server_name, config.common.chain_status, now))
-    {
-        config.session = None;
-    }
-}
-
 /// Parses a peer's ECDHE public value as an **uncompressed** SEC1 point on
 /// `curve`. `BoxedEcPublicKey::from_sec1` also decodes the compressed
 /// forms (`0x02`/`0x03`), which the protocol does not allow: RFC 8422
@@ -243,8 +205,6 @@ fn key_matches_sig_kind(key: &AnyPublicKey, kind: SigKind) -> bool {
         // under the scheme the server chose, and the `rsa_pss_*` entries
         // honour the restriction while `rsa_pkcs1_*` refuse the key.
         (AnyPublicKey::Rsa(_) | AnyPublicKey::RsaPss(..), SigKind::Rsa) => true,
-        // RFC 8422 §2.2 / §5.3: an `ECDHE_ECDSA` suite is authenticated by
-        // "an ECDSA- or EdDSA-capable public key".
         (_, SigKind::Ecdsa) => key_fits_ecdhe_ecdsa(key),
         // Any other pairing fits no suite: reject explicitly so the
         // connection visibly fails rather than misinterpreting the leaf
@@ -285,19 +245,10 @@ enum State {
     /// still arrive before ServerHelloDone.
     WaitServerHelloDone,
     /// We've sent our ClientKeyExchange / ChangeCipherSpec / Finished;
-    /// expecting the server's [NewSessionTicket] / ChangeCipherSpec then
-    /// encrypted Finished.
+    /// expecting the server's ChangeCipherSpec then encrypted Finished.
     WaitServerFinished,
-    /// RFC 5077 resumption (RFC 5077 §3.4): after SH we're waiting for the
-    /// server's [NewSessionTicket] / ChangeCipherSpec / Finished.
-    WaitResumedServerFinished,
     Connected,
     Closed(Closed),
-}
-
-#[cfg(test)]
-fn system_now() -> Option<Time> {
-    crate::tls::connection::clock().map(Time::from_unix)
 }
 
 /// A TLS 1.2 client connection.
@@ -336,11 +287,11 @@ pub struct ClientConnection12 {
     offered_groups: Vec<NamedGroup>,
 
     /// The suite and randoms (set on SH), then the master secret derived
-    /// from the ECDHE premaster + randoms or recovered from a stored session.
+    /// from the ECDHE premaster + randoms.
     session: Session12,
 
-    /// What the server's `Certificate` carried: its chain, or one bare
-    /// `SubjectPublicKeyInfo`. Unjudged until `ServerKeyExchange`.
+    /// What the server's `Certificate` carried. Unjudged until
+    /// `ServerKeyExchange`.
     cert_chain: Option<crate::tls::CertChain>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under, for the negotiated-parameter report. `None` until
@@ -366,36 +317,13 @@ pub struct ClientConnection12 {
     /// `None` when the configured identity is not "suitable" for the
     /// request, in which case §7.4.6 has us send an empty `Certificate`.
     client_cert_scheme: Option<SignatureScheme>,
-    /// RFC 5077 resumption: the most recent ticket we received from the
-    /// server (set when a `NewSessionTicket` arrives during the handshake).
-    received_ticket: Option<SessionScope>,
-    /// RFC 5077 §3.3 permits exactly one `NewSessionTicket` per handshake.
-    /// Set when the first one is consumed; a repeat is `unexpected_message`.
-    /// Without this a peer could stream NSTs for as long as it liked - each
-    /// is appended to the (uncapped) transcript buffer, so the client's heap
-    /// would grow 1:1 with what the peer sent.
-    nst_received: bool,
-    /// RFC 5077: `true` when this handshake is being resumed (we presented
-    /// a non-empty `session_ticket` extension and the server accepted it -
-    /// detected by the server echoing our `session_id`, see
-    /// [`resume_session_id`](Self::resume_session_id)).
-    resumed: bool,
-    /// RFC 5077 §3.4: the `session_id` we sent alongside a `session_ticket`.
-    /// A server that accepts the ticket MUST echo it in `ServerHello`; a
-    /// server that runs a full handshake instead does not. This echo - not
-    /// the presence or absence of the SH `session_ticket` extension, which a
-    /// resuming server may also send to renew the ticket (§3.3) - is the
-    /// only signal that tells the two post-SH flights apart. `None` when no
-    /// ticket was offered (the CH `session_id` is then empty).
-    resume_session_id: Option<Vec<u8>>,
-
     /// RFC 7627 §3 - we always offer `extended_master_secret` in our
     /// ClientHello; this flag stays `true` for the connection lifetime
     /// once the CH is built.
     pub(crate) ems_offered: bool,
     /// RFC 7627 §3 - set when the server echoed `extended_master_secret`
     /// in its ServerHello. Drives the master-secret derivation choice
-    /// (EMS vs legacy) and the resumption-gating check.
+    /// (EMS vs legacy).
     pub(crate) ems_negotiated: bool,
     /// RFC 7627 §4 - snapshot of `Hash(CH ‖ SH ‖ ... ‖ CKE)` captured the
     /// instant the ClientKeyExchange is fed into the transcript. Used as
@@ -407,14 +335,8 @@ pub struct ClientConnection12 {
     /// and the `WaitCertificateStatus` transition is skipped.
     server_echoed_ocsp_staple: bool,
     /// RFC 6066 §8: the OCSP response DER carried in `CertificateStatus`,
-    /// unjudged until `ServerKeyExchange`. Never set for a raw public key.
+    /// unjudged until `ServerKeyExchange`.
     peer_ocsp_response: Option<Vec<u8>>,
-    /// RFC 7250: the certificate type the server's `Certificate` carries.
-    /// `X509` unless the ServerHello selected `RawPublicKey` from our offer.
-    pub(in crate::tls) negotiated_server_cert_type: CertType,
-    /// RFC 7250 §4.4: the certificate type our own `Certificate` must carry
-    /// under mTLS. `X509` unless the ServerHello selected `RawPublicKey`.
-    pub(in crate::tls) negotiated_client_cert_type: CertType,
 }
 
 // The master secret lives in `session`, which scrubs it on drop.
@@ -467,8 +389,6 @@ impl ClientConnection12 {
         suites: &[CipherSuite],
         groups: &[NamedGroup],
     ) -> Result<Self, Error> {
-        let mut config = config;
-        drop_unusable_session(&mut config, server_name.as_ref());
         let x25519 = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
         let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
         let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
@@ -480,20 +400,6 @@ impl ClientConnection12 {
             .copied()
             .filter(|s| lookup_tls12(*s).is_some())
             .collect();
-
-        // RFC 5077 §3.4: when presenting a ticket, also send a fresh random
-        // `session_id` so the server's echo (or lack of one) tells us whether
-        // it resumed. Unpredictable so a third party cannot pre-compute it;
-        // it carries no secret.
-        let resume_session_id = config
-            .session
-            .as_ref()
-            .map(|_| {
-                let mut sid = alloc::vec![0u8; 32];
-                rng.try_fill_bytes(&mut sid).map_err(Error::Entropy)?;
-                Ok::<_, Error>(sid)
-            })
-            .transpose()?;
 
         // The ClientHello always carries `extended_master_secret` (RFC 7627).
         let offers_ems = true;
@@ -524,23 +430,12 @@ impl ClientConnection12 {
             alpn_negotiated: None,
             cert_request_received: false,
             client_cert_scheme: None,
-            received_ticket: None,
-            nst_received: false,
-            resumed: false,
-            resume_session_id,
-            // We offer EMS (RFC 7627 §3) on every non-legacy ClientHello;
-            // the flag captures that on both the fresh and resumed paths so
-            // resumption-gating can compare it against the stored session's
-            // `ems_used`. A pure-legacy client (max < TLS 1.2) emits no EMS
-            // extension, so the flag must mirror that - the require-EMS
-            // checks key off it.
+            // We offer EMS (RFC 7627 §3) on every ClientHello.
             ems_offered: offers_ems,
             ems_negotiated: false,
             ems_session_hash: None,
             server_echoed_ocsp_staple: false,
             peer_ocsp_response: None,
-            negotiated_server_cert_type: CertType::X509,
-            negotiated_client_cert_type: CertType::X509,
         };
         let hello = conn.build_client_hello(&offered_suites, groups)?;
         // Update the transcript even though the hash isn't selected yet -
@@ -586,17 +481,6 @@ impl ClientConnection12 {
             .map(ext::parse_signature_algorithms)
             .transpose()?
             .unwrap_or_default();
-        let mut config = config;
-        drop_unusable_session(&mut config, server_name.as_ref());
-        // RFC 5077 §3.4: the sent hello resumes only if it carried BOTH a
-        // ticket and a non-empty `session_id` for the server to echo. A 1.3
-        // compat-mode `legacy_session_id` without a ticket never resumes.
-        let carried_ticket =
-            ext::find(&ch.extensions, ExtensionType::SESSION_TICKET).is_some_and(|t| {
-                !t.is_empty() && config.session.as_ref().is_some_and(|s| s.scope.ticket == t)
-            });
-        let resume_session_id =
-            (carried_ticket && !ch.session_id.is_empty()).then(|| ch.session_id.clone());
         // Keep the offered suites the (hybrid) ClientHello actually carried,
         // filtered to those this 1.2 engine recognises - so the server's pick
         // validates against the real advertisement.
@@ -649,17 +533,11 @@ impl ClientConnection12 {
             alpn_negotiated: None,
             cert_request_received: false,
             client_cert_scheme: None,
-            received_ticket: None,
-            nst_received: false,
-            resumed: false,
-            resume_session_id,
             ems_offered: true,
             ems_negotiated: false,
             ems_session_hash: None,
             server_echoed_ocsp_staple: false,
             peer_ocsp_response: None,
-            negotiated_server_cert_type: CertType::X509,
-            negotiated_client_cert_type: CertType::X509,
         };
         // Seed the transcript with the EXACT bytes the 1.3 engine sent (the
         // 1.2 server hashed these same bytes). The hash alg stays unpinned
@@ -670,8 +548,7 @@ impl ClientConnection12 {
 
     /// Builds the ClientHello with all the TLS-1.2-required extensions.
     /// Encodes this engine's ClientHello. Fallible rather than panicking:
-    /// the hello carries bytes from outside the engine (a stored session's
-    /// ticket, caller-configured lists), and one that would overflow a
+    /// the hello carries caller-configured lists, and one that would overflow a
     /// wire length prefix is refused with `HandshakeFailure`.
     fn build_client_hello(
         &self,
@@ -724,29 +601,6 @@ impl ClientConnection12 {
         // `status_request` in ServerHello and then sends a
         // `CertificateStatus` handshake message right after `Certificate`.
         extensions.push(ext::status_request_ocsp());
-        let ticket_bytes: &[u8] = self
-            .config
-            .session
-            .as_ref()
-            .map(|s| s.scope.ticket.as_slice())
-            .unwrap_or(&[]);
-        extensions.push(ext::session_ticket(ticket_bytes));
-        // RFC 7250 §3 server_certificate_type / client_certificate_type,
-        // emitted exactly when the TLS 1.3 engine emits them (the preference
-        // list names something other than X.509) so a version-spanning
-        // ClientHello and this engine's own agree on what was offered.
-        if self.offers_server_cert_type() {
-            extensions.push(ext::cert_type_list(
-                ExtensionType::SERVER_CERTIFICATE_TYPE,
-                &self.config.common.server_cert_type_preference,
-            ));
-        }
-        if self.offers_client_cert_type() {
-            extensions.push(ext::cert_type_list(
-                ExtensionType::CLIENT_CERTIFICATE_TYPE,
-                &self.config.common.client_cert_type_preference,
-            ));
-        }
 
         // RFC 7507 §4: caller opted into emitting `TLS_FALLBACK_SCSV`
         // (`0x5600`) to flag a deliberate downgrade. Prepend it to the wire
@@ -767,9 +621,8 @@ impl ClientConnection12 {
         ClientHello {
             legacy_version,
             random: self.client_random,
-            // RFC 5077 §3.4: non-empty only when a ticket is presented, so
-            // the server's echo signals resumption (see `resume_session_id`).
-            session_id: self.resume_session_id.clone().unwrap_or_default(),
+            // Empty: this client resumes nothing.
+            session_id: Vec::new(),
             cipher_suites: cipher_suites_wire,
             extensions,
         }
@@ -787,7 +640,7 @@ impl ClientConnection12 {
     }
 
     /// The ECDHE group of the key exchange, once `ServerKeyExchange` fixed
-    /// it (`None` for a resumed session, which performs no key exchange).
+    /// it.
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
         self.peer_share.as_ref().map(|(g, _)| *g)
     }
@@ -837,25 +690,6 @@ impl ClientConnection12 {
     #[cfg(test)]
     pub fn master_secret(&self) -> Option<&crate::tls::secret::MasterSecret> {
         self.session.master()
-    }
-
-    pub fn take_session(&mut self) -> Option<StoredSession12> {
-        if !self.is_handshake_complete() || !self.ems_negotiated {
-            return None;
-        }
-        let (hello, master) = self.session.keyed().ok()?;
-        Some(StoredSession12 {
-            scope: self.received_ticket.take()?,
-            master_secret: master.clone(),
-            cipher_suite: Some(hello.suite.id),
-            alpn: self.alpn_negotiated.clone(),
-            ems_used: self.ems_negotiated,
-        })
-    }
-
-    /// `true` if this handshake resumed a prior session via RFC 5077.
-    pub fn did_resume(&self) -> bool {
-        self.resumed
     }
 
     /// DER bytes of the OCSP response stapled by the peer (RFC 6066 §8), when
@@ -1058,10 +892,7 @@ impl Engine12 for ClientConnection12 {
             } else {
                 VersionRule::Negotiated
             },
-            awaiting_finished: matches!(
-                self.state,
-                State::WaitServerFinished | State::WaitResumedServerFinished
-            ),
+            awaiting_finished: self.state == State::WaitServerFinished,
             connected: self.state == State::Connected,
         }
     }
@@ -1117,93 +948,10 @@ impl ClientConnection12 {
             State::WaitCertificateStatus => self.on_certificate_status(msg_type, body, msg),
             State::WaitServerKeyExchange => self.on_server_key_exchange(msg_type, body, msg),
             State::WaitServerHelloDone => self.on_server_hello_done(msg_type, body, msg),
-            State::WaitServerFinished | State::WaitResumedServerFinished => {
-                self.on_server_finished(msg_type, body, msg)
-            }
+            State::WaitServerFinished => self.on_server_finished(msg_type, body, msg),
             State::Connected => Err(Error::UnexpectedMessage),
             State::Closed(_) => Err(Error::UnexpectedMessage),
         }
-    }
-
-    /// Whether the ClientHello carries `server_certificate_type` (RFC 7250
-    /// §3): only when the preference list names something other than X.509.
-    fn offers_server_cert_type(&self) -> bool {
-        !self
-            .config
-            .common
-            .server_cert_type_preference
-            .is_x509_only()
-    }
-
-    /// Whether the ClientHello carries `client_certificate_type`.
-    fn offers_client_cert_type(&self) -> bool {
-        !self
-            .config
-            .common
-            .client_cert_type_preference
-            .is_x509_only()
-    }
-
-    /// RFC 7250 §4.2: settles both certificate types from the ServerHello
-    /// extensions. A selection must answer an offer (RFC 5246 §7.4.1.4 -
-    /// `unsupported_extension` otherwise) and name a type we offered
-    /// (`illegal_parameter` otherwise). A server that stays silent on
-    /// `server_certificate_type` is using X.509 for its own identity; when
-    /// our offer did not include X.509 that cannot be honoured, so the
-    /// handshake fails closed (`handshake_failure`) rather than proceed to
-    /// a chain the caller never agreed to accept - a pinned raw key with
-    /// X.509 verification off would otherwise leave the peer
-    /// unauthenticated. A `resumed` server sends no certificate, so there its
-    /// silence selects nothing. Silence on `client_certificate_type` only concerns
-    /// our own identity: X.509 is assumed, as the RFC prescribes. A selection
-    /// there that no `CertificateRequest` follows is an answer the server
-    /// should have left out. rustls sends one, and it changes nothing, so it is
-    /// no reason to refuse.
-    fn negotiate_cert_types(
-        &mut self,
-        extensions: &[(ExtensionType, Vec<u8>)],
-        resumed: bool,
-    ) -> Result<(), Error> {
-        let sct = ext::find(extensions, ExtensionType::SERVER_CERTIFICATE_TYPE);
-        let cct = ext::find(extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE);
-        if !self.offers_server_cert_type() && sct.is_some() {
-            return Err(Error::UnsupportedExtension);
-        }
-        if !self.offers_client_cert_type() && cct.is_some() {
-            return Err(Error::UnsupportedExtension);
-        }
-        match sct {
-            Some(body) => {
-                self.negotiated_server_cert_type = ext::parse_cert_type_selection(
-                    body,
-                    &self.config.common.server_cert_type_preference,
-                )?;
-            }
-            None => {
-                if !resumed
-                    && self.offers_server_cert_type()
-                    && !self
-                        .config
-                        .common
-                        .server_cert_type_preference
-                        .as_slice()
-                        .contains(&CertType::X509)
-                {
-                    return Err(Error::NoCommonCertificateType);
-                }
-                self.negotiated_server_cert_type = CertType::X509;
-            }
-        }
-        match cct {
-            Some(body) => {
-                self.negotiated_client_cert_type = ext::parse_cert_type_selection(
-                    body,
-                    &self.config.common.client_cert_type_preference,
-                )?;
-            }
-            None => self.negotiated_client_cert_type = CertType::X509,
-        }
-        Ok(())
     }
 
     fn on_server_hello(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
@@ -1222,9 +970,9 @@ impl ClientConnection12 {
             return Err(Error::UnsupportedVersion);
         }
 
-        // Only extensions legal in a TLS 1.2 ServerHello. ALPN,
-        // certificate types, EMS and record limits are checked against
-        // the actual offer below, including after a version handoff.
+        // Only extensions legal in a TLS 1.2 ServerHello that this client
+        // offers. ALPN, EMS and record limits are checked against the actual
+        // offer below, including after a version handoff.
         for (ty, data) in &sh.extensions {
             match *ty {
                 ExtensionType::EC_POINT_FORMATS => {
@@ -1240,18 +988,11 @@ impl ClientConnection12 {
                         return Err(Error::Decode);
                     }
                 }
-                ExtensionType::SESSION_TICKET => {
-                    if !data.is_empty() {
-                        return Err(Error::Decode);
-                    }
-                }
                 ExtensionType::ALPN
                 | ExtensionType::EXTENDED_MASTER_SECRET
                 | ExtensionType::RENEGOTIATION_INFO
                 | ExtensionType::RECORD_SIZE_LIMIT
-                | ExtensionType::STATUS_REQUEST
-                | ExtensionType::CLIENT_CERTIFICATE_TYPE
-                | ExtensionType::SERVER_CERTIFICATE_TYPE => (),
+                | ExtensionType::STATUS_REQUEST => (),
                 _ => return Err(Error::UnsupportedExtension),
             }
         }
@@ -1323,25 +1064,6 @@ impl ClientConnection12 {
             ext::parse_status_request_sh_ack(sr_body)?;
             self.server_echoed_ocsp_staple = true;
         }
-        // RFC 5077 §3.4: a server that accepts our ticket MUST echo the
-        // `session_id` we sent alongside it; one that falls back to a full
-        // handshake does not. This is the only reliable discriminator: the SH
-        // `session_ticket` extension is absent both when the server resumes
-        // (without renewing) and when it simply does not do tickets, and
-        // present both when it issues a first ticket and when it renews one
-        // on resumption (§3.3). Comparing against what we generated (never
-        // against an empty id) keeps a server from claiming resumption we
-        // never offered.
-        let server_resumed = self
-            .resume_session_id
-            .as_deref()
-            .is_some_and(|sid| !sh.session_id.is_empty() && sh.session_id == sid);
-
-        // RFC 7250 §4.2: certificate-type selection. Settled on the resumed
-        // path too - a ServerHello that mishandles our offer is a protocol
-        // error whether or not a Certificate follows.
-        self.negotiate_cert_types(&sh.extensions, server_resumed)?;
-
         // RFC 7627 §5.1: server echoes `extended_master_secret` iff it
         // supports EMS. A server that echoes it MUST also have seen our
         // offer (which we always send) - if not, that's a server bug and
@@ -1377,55 +1099,7 @@ impl ClientConnection12 {
             server_random: sh.random,
         });
 
-        if server_resumed {
-            // The echo is only ever generated for a stored session, so this
-            // lookup cannot fail; treat a miss as a server-side protocol error
-            // rather than silently running a full handshake against a peer
-            // that will send Finished next.
-            let stored = self.config.session.clone().ok_or(Error::IllegalParameter)?;
-            // RFC 5246 §7.4.1.3 / RFC 5077 §3.4: a resumed session keeps the
-            // original cipher suite. A server that echoes our id under a
-            // different suite is resuming something else.
-            if stored.cipher_suite != Some(suite.id) {
-                return Err(Error::IllegalParameter);
-            }
-            // RFC 7627 §5.3: a session that used EMS MUST resume with EMS,
-            // and a session that did NOT use EMS MUST NOT resume with EMS.
-            // Cross-EMS resumption is forbidden - abort the handshake with
-            // `IllegalParameter` to keep an active downgrader from
-            // recombining a non-EMS handshake with an EMS-bound ticket.
-            if stored.ems_used != self.ems_negotiated {
-                return Err(Error::IllegalParameter);
-            }
-
-            // Resumed path: master_secret recovered from the ticket; derive a
-            // fresh key block from the new randoms and wait for the server's
-            // [NewSessionTicket] / CCS / Finished. We do NOT touch ECDHE - no
-            // SKE, no CKE.
-            let cr = self.client_random;
-            let sr = sh.random;
-            self.session.derive(stored.master_secret.clone())?;
-            self.resumed = true;
-
-            if let Some(kl) = self.config.common.key_log.as_ref() {
-                kl.log("CLIENT_RANDOM", &cr, stored.master_secret.bytes());
-            }
-
-            // Only the server (read) crypter is kept up-front; the client
-            // (write) crypter is re-derived in `on_server_finished` from the
-            // same master_secret + randoms once we send our CCS.
-            let (_client_crypter, server_crypter) = RecordCrypter12::derive_pair(
-                suite.hash,
-                suite.aead,
-                stored.master_secret.bytes(),
-                &sr,
-                &cr,
-            );
-            self.rec.stage_read(server_crypter.into());
-            self.state = State::WaitResumedServerFinished;
-        } else {
-            self.state = State::WaitCertificate;
-        }
+        self.state = State::WaitCertificate;
         Ok(())
     }
 
@@ -1436,20 +1110,11 @@ impl ClientConnection12 {
         // Kept unjudged. The chain, the staple that may follow and the
         // caller's verifier are judged together at `ServerKeyExchange`, whose
         // signature is the first use of the leaf key.
-        let missing = || CertificateError::new(CertificateReason::Missing);
-        let chain = if self.negotiated_server_cert_type == CertType::RawPublicKey {
-            // RFC 7250 §3: one bare `SubjectPublicKeyInfo` in place of the
-            // chain. A server that negotiated a raw key and then sent none
-            // has nothing to authenticate with.
-            let spki = decode_raw_public_key_certificate(body)?;
-            if spki.is_empty() {
-                return Err(missing().into());
-            }
-            alloc::vec![spki]
-        } else {
-            CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain()
-        };
-        self.cert_chain = Some(crate::tls::CertChain::new(chain).ok_or_else(missing)?);
+        let chain = CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain();
+        self.cert_chain = Some(
+            crate::tls::CertChain::new(chain)
+                .ok_or_else(|| CertificateError::new(CertificateReason::Missing))?,
+        );
         self.transcript.update(raw);
         // RFC 6066 §8: a server that echoed `status_request` may send a
         // `CertificateStatus` next.
@@ -1485,12 +1150,7 @@ impl ClientConnection12 {
             // status_request extension in the server hello message".
             return self.on_server_key_exchange(msg_type, body, raw);
         }
-        let ocsp = ext::parse_certificate_status(body)?;
-        // A raw public key (RFC 7250) has no issuer a staple could speak for,
-        // so the response is not retained.
-        if self.negotiated_server_cert_type != CertType::RawPublicKey {
-            self.peer_ocsp_response = Some(ocsp);
-        }
+        self.peer_ocsp_response = Some(ext::parse_certificate_status(body)?);
         self.transcript.update(raw);
         Ok(())
     }
@@ -1529,7 +1189,6 @@ impl ClientConnection12 {
             &self.config.common,
             self.server_name.as_ref(),
             &super::peer::ServerEvidence {
-                cert_type: self.negotiated_server_cert_type,
                 chain: self.cert_chain.as_ref().ok_or(Error::InappropriateState)?,
                 stapled: super::peer::Stapled {
                     ocsp: self.peer_ocsp_responses(),
@@ -1669,10 +1328,7 @@ impl ClientConnection12 {
         // Emit ChangeCipherSpec (plaintext, outside the transcript) and
         // protect everything after it, starting with our Finished.
         self.rec.change_write_key(client_crypter.into());
-        // Park the server crypter; we install it on the server's CCS. The
-        // server's NewSessionTicket (if any) arrives BEFORE its CCS as a
-        // plaintext handshake message, so we must not pre-install the
-        // inbound crypter or NST decoding would corrupt it.
+        // Park the server crypter; we install it on the server's CCS.
         self.rec.stage_read(server_crypter.into());
 
         // Compute and emit our Finished.
@@ -1699,7 +1355,7 @@ impl ClientConnection12 {
     /// §7.4.8: the scheme "MUST be one of those present in the
     /// supported_signature_algorithms field", and the key must be of a
     /// listed `certificate_types` entry - `rsa_sign` (1) for RSA,
-    /// `ecdsa_sign` (64) for ECDSA and, per RFC 8422 §3 / §5.5, EdDSA).
+    /// `ecdsa_sign` (64) for ECDSA).
     /// `Ok(None)` when our identity is not "suitable" (§7.4.6): an empty
     /// `Certificate` follows, and the server decides whether that is fatal.
     ///
@@ -1713,7 +1369,7 @@ impl ClientConnection12 {
         };
         let cert_type = match cc.key() {
             SigningKey::Rsa(_) => 1u8,
-            SigningKey::Ecdsa(_) | SigningKey::Ed25519(_) => 64u8,
+            SigningKey::Ecdsa(_) => 64u8,
             SigningKey::External { .. } => return Err(Error::UnsupportedKeyType),
         };
         if !cr.cert_types.contains(&cert_type) {
@@ -1727,40 +1383,28 @@ impl ClientConnection12 {
     /// mTLS: emit our `Certificate` (TLS 1.2 RFC 5246 §7.4.6). The chain is
     /// our configured one, or empty when no client cert is configured or
     /// the server's request does not admit it (the server then decides per
-    /// its `required` flag). Under a negotiated
-    /// `RawPublicKey` (RFC 7250 §4.4) the message carries the configured
-    /// bare SPKI instead - or nothing, when no SPKI is configured. Returns
-    /// whether a key was presented, i.e. whether a `CertificateVerify` must
-    /// follow the `ClientKeyExchange`.
+    /// its `required` flag). Returns whether a key was presented, i.e. whether
+    /// a `CertificateVerify` must follow the `ClientKeyExchange`.
     fn send_client_certificate(&mut self) -> bool {
-        let rpk = self.negotiated_client_cert_type == CertType::RawPublicKey;
         // Nothing to present unless the request admits our key (see
         // `suitable_client_cert_scheme`).
-        let client_cert = self.config.common.identity.as_deref().filter(|_| {
-            self.client_cert_scheme.is_some()
-                && self
-                    .config
-                    .common
-                    .client_cert_type_preference
-                    .as_slice()
-                    .contains(&self.negotiated_client_cert_type)
-        });
-        let (msg, presented) = if rpk {
-            let spki = client_cert.and(self.config.common.raw_public_key_spki.as_deref());
-            (encode_raw_public_key_certificate(spki), spki.is_some())
-        } else {
-            let mut msg = alloc::vec![hs_type::CERTIFICATE];
-            with_len_u24(&mut msg, |b| {
-                with_len_u24(b, |list| {
-                    if let Some(cc) = client_cert {
-                        for cert in cc.chain() {
-                            with_len_u24(list, |c| c.extend_from_slice(cert));
-                        }
+        let client_cert = self
+            .config
+            .common
+            .identity
+            .as_deref()
+            .filter(|_| self.client_cert_scheme.is_some());
+        let presented = client_cert.is_some();
+        let mut msg = alloc::vec![hs_type::CERTIFICATE];
+        with_len_u24(&mut msg, |b| {
+            with_len_u24(b, |list| {
+                if let Some(cc) = client_cert {
+                    for cert in cc.chain() {
+                        with_len_u24(list, |c| c.extend_from_slice(cert));
                     }
-                });
+                }
             });
-            (msg, client_cert.is_some())
-        };
+        });
         self.transcript.update(&msg);
         self.rec.emit_plain(ContentType::Handshake, &msg);
         presented
@@ -1777,9 +1421,8 @@ impl ClientConnection12 {
             .identity
             .as_deref()
             .ok_or(Error::InappropriateState)?;
-        // The signer takes the un-hashed transcript bytes; PSS / ECDSA
-        // impls each apply their own hash internally, and EdDSA signs them
-        // as they are (RFC 8422 §5.8 / §5.10: "with no hashing").
+        // The signer takes the un-hashed transcript bytes; the PSS and ECDSA
+        // impls each apply their own hash internally.
         let to_sign = self.transcript.buffered_bytes().to_vec();
         // Settled on the CertificateRequest; a `Certificate` was only
         // presented (and this called) when it is `Some`.
@@ -1802,36 +1445,6 @@ impl ClientConnection12 {
     }
 
     fn on_server_finished(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
-        // Legacy TLS 1.0/1.1: no NewSessionTicket, no resumption. Verify the
-        // server's `verify_data` over the legacy MD5||SHA1 transcript and
-        // complete the handshake.
-
-        // RFC 5077 §3.3: a `NewSessionTicket` may arrive between the client's
-        // Finished and the server's CCS. It's a plaintext handshake message,
-        // included in the transcript, that the server's Finished signs.
-        if msg_type == hs_type::NEW_SESSION_TICKET {
-            // RFC 5077 §3.3: exactly one per handshake. A second one is a
-            // protocol violation - and, since every NST lands in the
-            // transcript buffer, an unbounded-memory vector if accepted.
-            if self.nst_received {
-                return Err(Error::UnexpectedMessage);
-            }
-            self.nst_received = true;
-            let nst = NewSessionTicket12::decode(body)?;
-            let version = SessionVersion::Tls12 {
-                ems: self.ems_negotiated,
-            };
-            self.received_ticket = SessionScope::capture(
-                version,
-                self.server_name.as_ref(),
-                self.config.common.chain_status,
-                self.config.common.clock.as_ref(),
-                nst.ticket,
-                nst.lifetime,
-            );
-            self.transcript.update(raw);
-            return Ok(());
-        }
         if msg_type != hs_type::FINISHED {
             return Err(Error::UnexpectedMessage);
         }
@@ -1856,34 +1469,6 @@ impl ClientConnection12 {
         )?;
         // Append the server's Finished.
         self.transcript.update(raw);
-
-        // Resumed path: NOW we send our CCS + Finished. Per RFC 5077 §3.4 the
-        // client's final flight comes AFTER the server's Finished on a
-        // resumed handshake.
-        if self.state == State::WaitResumedServerFinished {
-            // Re-derive the client crypter from the same master_secret +
-            // randoms we computed in `on_server_hello`.
-            let (client_crypter, _server_crypter) = RecordCrypter12::derive_pair(
-                suite.hash,
-                suite.aead,
-                master.bytes(),
-                &hello.server_random,
-                &hello.client_random,
-            );
-            self.rec.change_write_key(client_crypter.into());
-
-            // Our Finished, signed over Hash(CH..server_Finished).
-            let th_cf = self.transcript.current_hash();
-            let verify_data = finished_verify_data(
-                suite.hash,
-                master.bytes(),
-                b"client finished",
-                th_cf.as_slice(),
-            );
-            let finished = build_finished(&verify_data);
-            self.transcript.update(&finished);
-            self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
-        }
 
         // No more ChangeCipherSpec allowed.
         self.rec.close_ccs_window();
@@ -2008,8 +1593,14 @@ mod tests {
         // EMS must have an empty body (RFC 7627 §5.1).
         let ems_body = ext::find(&ch.extensions, ExtensionType::EXTENDED_MASTER_SECRET).unwrap();
         assert!(ems_body.is_empty(), "EMS body must be empty");
-        // We must NOT send `supported_versions` from a TLS 1.2 client.
-        assert!(ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS).is_none());
+        // We must NOT send `supported_versions` from a TLS 1.2 client, and it
+        // asks for no ticket.
+        for ty in [
+            ExtensionType::SUPPORTED_VERSIONS,
+            ExtensionType::SESSION_TICKET,
+        ] {
+            assert!(ext::find(&ch.extensions, ty).is_none(), "{ty:?}");
+        }
 
         // The `renegotiation_info` body is exactly `[0x00]` (an empty inner
         // `renegotiated_connection` vector).
@@ -2258,114 +1849,6 @@ mod tests {
         ));
     }
 
-    /// RFC 7250 §3: `server_certificate_type` rides the ClientHello only
-    /// when the preference list names something other than X.509 - the
-    /// default configuration leaves the wire format untouched.
-    #[test]
-    fn client12_offers_server_certificate_type_only_when_configured() {
-        #[expect(
-            clippy::unwrap_in_result,
-            reason = "The fixture always produces an initial TLS record before checking its offer"
-        )]
-        fn offered(prefs: crate::tls::CertTypePreference) -> Option<Vec<u8>> {
-            let mut rng = HmacDrbg::<Sha256>::new(b"c12-rpk-offer", b"nonce", &[]);
-            let cfg = ClientConfig12::new(RootCertStore::new())
-                .configure(|opts| opts.server_cert_type_preference = prefs);
-            let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
-            let out = c.write_tls();
-            let rec = read_record(&out).unwrap().unwrap();
-            let mut cur = ReadCursor::new(rec.fragment);
-            assert_eq!(cur.u8().unwrap(), hs_type::CLIENT_HELLO);
-            let ch = ClientHello::decode(cur.vec_u24().unwrap()).unwrap();
-            ext::find(&ch.extensions, ExtensionType::SERVER_CERTIFICATE_TYPE).map(<[u8]>::to_vec)
-        }
-        assert_eq!(offered(CertTypePreference::new(&[CertType::X509])), None);
-        // CertificateTypeList: u8 length, then the types in our order.
-        assert_eq!(
-            offered(CertTypePreference::new(&[
-                CertType::RawPublicKey,
-                CertType::X509
-            ])),
-            Some(alloc::vec![2, 2, 0])
-        );
-    }
-
-    /// Drives a client that offered `prefs` for `server_certificate_type`
-    /// through a synthesised ServerHello carrying `reply` (if any) and
-    /// returns the outcome; on success the settled type is checked.
-    #[expect(
-        clippy::unwrap_in_result,
-        reason = "The fixture client must construct before testing its response to ServerHello"
-    )]
-    fn rpk_server_hello_outcome(
-        prefs: crate::tls::CertTypePreference,
-        reply: Option<u8>,
-    ) -> Result<(), Error> {
-        let mut rng = HmacDrbg::<Sha256>::new(b"c12-rpk-sh", b"nonce", &[]);
-        let cfg = ClientConfig12::new(RootCertStore::new())
-            .configure(|opts| opts.server_cert_type_preference = prefs)
-            .configure(|opts| opts.expected_raw_public_keys.push(alloc::vec![0x30, 0x00]));
-        let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
-        let _ = c.write_tls();
-        let mut exts = alloc::vec![
-            ext::renegotiation_info_empty(),
-            ext::extended_master_secret_empty(),
-        ];
-        if let Some(selected) = reply {
-            exts.push((
-                ExtensionType::SERVER_CERTIFICATE_TYPE,
-                alloc::vec![selected],
-            ));
-        }
-        c.read_tls(&synth_sh_record(
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-            exts,
-        ));
-        let outcome = c.process_new_packets();
-        if outcome.is_ok() {
-            assert_eq!(c.state, State::WaitCertificate);
-            assert_eq!(
-                c.negotiated_server_cert_type,
-                CertType::from_codepoint(reply.unwrap_or(0)).unwrap()
-            );
-        }
-        outcome
-    }
-
-    /// RFC 7250 §4.2 / RFC 5246 §7.4.1.4: a ServerHello
-    /// `server_certificate_type` must answer an offer and pick from it. A
-    /// server that ignores an offer without X.509 in it is refused - the
-    /// client never falls back to a chain it did not agree to accept -
-    /// while an offer that lists X.509 proceeds on that assumption.
-    #[test]
-    fn client12_polices_the_server_certificate_type_reply() {
-        use CertType::{RawPublicKey, X509};
-        // Answering the offer with a type drawn from it.
-        rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey, X509]), Some(2)).unwrap();
-        rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey, X509]), Some(0)).unwrap();
-        rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey]), Some(2)).unwrap();
-        // Silence means X.509 - acceptable only when it was offered.
-        rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey, X509]), None).unwrap();
-        assert!(matches!(
-            rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey]), None),
-            Err(Error::NoCommonCertificateType)
-        ));
-        // A type we did not offer.
-        assert!(matches!(
-            rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey]), Some(0)),
-            Err(Error::IllegalParameter)
-        ));
-        assert!(matches!(
-            rpk_server_hello_outcome(CertTypePreference::new(&[RawPublicKey, X509]), Some(1)),
-            Err(Error::IllegalParameter)
-        ));
-        // A reply we never solicited.
-        assert!(matches!(
-            rpk_server_hello_outcome(CertTypePreference::new(&[X509]), Some(0)),
-            Err(Error::UnsupportedExtension)
-        ));
-    }
-
     /// RFC 5246 §6.2.1: a zero-length plaintext Handshake fragment must be
     /// rejected, not silently absorbed into the reassembly buffer (an
     /// attacker could otherwise stream empty records for free).
@@ -2517,39 +2000,42 @@ mod tests {
         assert!(!c.is_handshake_complete());
     }
 
-    /// RFC 5077 §3.3: the NewSessionTicket arrives in plaintext before the
-    /// server's Finished, which is what authenticates it. `take_session`
-    /// used to hand the ticket out as soon as it was parsed, so an on-path
-    /// attacker could inject a NST into a handshake and have its ticket
-    /// cached even though the handshake never completed.
+    /// This client asks for no session ticket. A server may announce one only
+    /// to a client that did (RFC 5246 §7.4.1.4), and may send one only once
+    /// announced (RFC 5077 §3.3), so both are refused.
     #[test]
-    fn client12_take_session_waits_for_handshake_completion() {
+    fn client12_refuses_a_session_ticket() {
         use crate::tls::codec::write_record;
-        let mut rng = HmacDrbg::<Sha256>::new(b"c12-nst-unauth", b"nonce", &[]);
-        let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
-            host("example.com"),
-            &mut rng,
-        )
-        .unwrap();
-        let _ = c.write_tls();
+        let start = || {
+            let mut rng = HmacDrbg::<Sha256>::new(b"c12-nst", b"nonce", &[]);
+            let cfg = ClientConfig12::new(RootCertStore::new());
+            let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
+            let _ = c.write_tls();
+            c
+        };
+
+        let mut c = start();
+        c.read_tls(&synth_sh_record(
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            alloc::vec![
+                ext::renegotiation_info_empty(),
+                ext::extended_master_secret_empty(),
+                (ExtensionType::SESSION_TICKET, Vec::new()),
+            ],
+        ));
+        assert_eq!(c.process_new_packets(), Err(Error::UnsupportedExtension));
+
+        let mut c = start();
         c.state = State::WaitServerFinished;
         c.ems_negotiated = true;
         let suite = test_hello(&mut c);
         c.session.derive([0u8; 48].into()).unwrap();
         c.transcript.set_alg(suite.hash);
-
         // NewSessionTicket { lifetime_hint = 3600, ticket = 0xEE * 16 }.
-        let mut body = 3600u32.to_be_bytes().to_vec();
-        body.extend_from_slice(&16u16.to_be_bytes());
-        body.extend_from_slice(&[0xEE; 16]);
-        let mut msg = alloc::vec![
-            hs_type::NEW_SESSION_TICKET,
-            0,
-            0,
-            u8::try_from(body.len()).unwrap()
-        ];
-        msg.extend_from_slice(&body);
+        let mut msg = alloc::vec![hs_type::NEW_SESSION_TICKET, 0, 0, 22];
+        msg.extend_from_slice(&3600u32.to_be_bytes());
+        msg.extend_from_slice(&16u16.to_be_bytes());
+        msg.extend_from_slice(&[0xEE; 16]);
         let mut rec = Vec::new();
         write_record(
             &mut rec,
@@ -2559,18 +2045,7 @@ mod tests {
         )
         .unwrap();
         c.read_tls(&rec);
-        c.process_new_packets().unwrap();
-        assert!(!c.is_handshake_complete());
-        assert!(
-            c.take_session().is_none(),
-            "an unauthenticated ticket must not be handed out"
-        );
-
-        // Once the server's Finished has verified, the ticket is released.
-        c.state = State::Connected;
-        let s = c.take_session().expect("session after completion");
-        assert_eq!(s.scope.ticket, alloc::vec![0xEE; 16]);
-        assert_eq!(s.scope.lifetime_seconds, 3600);
+        assert_eq!(c.process_new_packets(), Err(Error::UnexpectedMessage));
     }
 
     /// The TLS 1.2 counterpart of the TLS 1.3 check: with a clock that has no
@@ -2584,9 +2059,6 @@ mod tests {
         impl crate::tls::Clock for Stopped {
             fn unix_seconds(&self) -> Option<u64> {
                 None
-            }
-            fn monotonic(&self) -> std::time::Instant {
-                std::time::Instant::now()
             }
         }
         let key = crate::test_util::rsa_test_key_a();
@@ -2632,285 +2104,11 @@ mod tests {
         assert_eq!(verify_with(None, false), Err(Error::NoVerificationTime));
     }
 
-    // ---- opt-in legacy (TLS 1.0/1.1) ServerHello hardening ---------------
-
-    /// RFC 5077 §3.4 - a stored session for the client unit tests below.
-    fn stored_session(suite: CipherSuite) -> StoredSession12 {
-        StoredSession12 {
-            scope: SessionScope {
-                ticket: alloc::vec![0xab; 40],
-                received_at: crate::tls::connection::clock().unwrap(),
-                server_name: host("example.com"),
-                chain_status: crate::tls::config::ChainStatus::Verified,
-                lifetime_seconds: 0,
-            },
-            master_secret: [0x42; 48].into(),
-            cipher_suite: SupportedCipherSuite::from_codepoint(suite.0),
-            alpn: None,
-            ems_used: true,
-        }
-    }
-
-    /// Parses the `session_id` out of the ClientHello record `out`.
-    fn client_hello_session_id(out: &[u8]) -> Vec<u8> {
-        let rec = read_record(out).unwrap().unwrap();
-        let mut cur = ReadCursor::new(rec.fragment);
-        assert_eq!(cur.u8().unwrap(), hs_type::CLIENT_HELLO);
-        ClientHello::decode(cur.vec_u24().unwrap())
-            .unwrap()
-            .session_id
-    }
-
-    /// A ServerHello record echoing `session_id` under `suite`, with the
-    /// extensions a resuming server sends (reneg info + EMS, no ticket).
-    fn synth_sh_record_with_id(suite: CipherSuite, session_id: Vec<u8>) -> Vec<u8> {
-        use crate::tls::codec::write_record;
-        let sh = crate::tls::codec::ServerHello {
-            random: [0x11u8; 32],
-            session_id,
-            cipher_suite: suite,
-            extensions: alloc::vec![
-                ext::renegotiation_info_empty(),
-                ext::extended_master_secret_empty(),
-            ],
-        };
-        let mut rec = Vec::new();
-        write_record(
-            &mut rec,
-            ContentType::Handshake,
-            ProtocolVersion::TLSv1_2,
-            &sh.encode(),
-        )
-        .unwrap();
-        rec
-    }
-
-    /// A cached session whose ticket is too large to re-present (the u16
-    /// NewSessionTicket field allows ~64 KiB) used to panic the next
-    /// ClientHello build in `with_len_u16`. It is now dropped like an
-    /// expired one: the hello goes out without it.
-    #[test]
-    fn client12_oversized_cached_ticket_is_not_offered() {
-        for len in [crate::tls::limits::MAX_SESSION_TICKET_LEN + 1, 65535] {
-            let mut rng = HmacDrbg::<Sha256>::new(b"c12-huge-ticket", b"nonce", &[]);
-            let mut s = stored_session(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-            s.scope.ticket = alloc::vec![0x41; len];
-            let cfg = ClientConfig12::new(RootCertStore::new()).with_session(s);
-            let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
-            assert!(client_hello_session_id(&c.write_tls()).is_empty());
-        }
-        // At the bound it is still usable.
-        let mut s = stored_session(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-        s.scope.ticket = alloc::vec![0x41; crate::tls::limits::MAX_SESSION_TICKET_LEN];
-        assert!(s.offerable(
-            host("example.com").as_ref(),
-            crate::tls::config::ChainStatus::Verified,
-            crate::tls::connection::clock()
-        ));
-        s.scope.ticket.push(0x41);
-        assert!(!s.offerable(
-            host("example.com").as_ref(),
-            crate::tls::config::ChainStatus::Verified,
-            crate::tls::connection::clock()
-        ));
-    }
-
-    /// A NewSessionTicket larger than the client will ever re-present is
-    /// not stored, so `take_session` never hands out a session that would
-    /// poison the next ClientHello.
-    #[test]
-    fn client12_oversized_new_session_ticket_is_not_stored() {
-        use crate::tls::codec::write_record;
-        let mut rng = HmacDrbg::<Sha256>::new(b"c12-nst-huge", b"nonce", &[]);
-        let mut c = ClientConnection12::new(
-            ClientConfig12::new(RootCertStore::new()),
-            host("example.com"),
-            &mut rng,
-        )
-        .unwrap();
-        let _ = c.write_tls();
-        c.state = State::WaitServerFinished;
-        c.ems_negotiated = true;
-        let suite = test_hello(&mut c);
-        c.session.derive([0u8; 48].into()).unwrap();
-        c.transcript.set_alg(suite.hash);
-
-        let ticket_len = 65535usize;
-        let mut body = 3600u32.to_be_bytes().to_vec();
-        body.extend_from_slice(&u16::try_from(ticket_len).unwrap().to_be_bytes());
-        body.extend_from_slice(&alloc::vec![0xEE; ticket_len]);
-        let n = body.len();
-        let mut msg = alloc::vec![
-            hs_type::NEW_SESSION_TICKET,
-            n.to_le_bytes()[2],
-            n.to_le_bytes()[1],
-            n.to_le_bytes()[0]
-        ];
-        msg.extend_from_slice(&body);
-        let mut rec = Vec::new();
-        for frag in msg.chunks(crate::tls::codec::MAX_PLAINTEXT_FRAGMENT) {
-            write_record(
-                &mut rec,
-                ContentType::Handshake,
-                ProtocolVersion::TLSv1_2,
-                frag,
-            )
-            .unwrap();
-        }
-        c.read_tls(&rec);
-        c.process_new_packets().unwrap();
-        c.state = State::Connected;
-        assert!(
-            c.take_session().is_none(),
-            "an oversized ticket must not be cached"
-        );
-    }
-
-    /// RFC 5077 §3.4: a ClientHello that presents a ticket also carries a
-    /// non-empty `session_id` for the server to echo on resumption; one
-    /// without a ticket carries none (there is no session-id cache to hit).
-    #[test]
-    fn client12_ticket_hello_carries_a_random_session_id() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"c12-sid", b"nonce", &[]);
-        let cfg = ClientConfig12::new(RootCertStore::new()).with_session(stored_session(
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        ));
-        let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
-        let sid = client_hello_session_id(&c.write_tls());
-        assert_eq!(sid.len(), 32, "ticket hello must carry a session_id");
-        assert!(sid.iter().any(|&b| b != 0), "session_id must be random");
-
-        let mut rng = HmacDrbg::<Sha256>::new(b"c12-nosid", b"nonce", &[]);
-        let cfg = ClientConfig12::new(RootCertStore::new());
-        let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
-        assert!(client_hello_session_id(&c.write_tls()).is_empty());
-    }
-
-    /// A stored session is scoped like a TLS 1.3 one: it is not offered to
-    /// another server name, under a config that verifies when the session
-    /// was minted without verification, or past its lifetime hint. The
-    /// hello then carries no ticket and no `session_id`.
-    #[test]
-    fn client12_session_scoping() {
-        let suite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
-        let issued = Time::from_unix(super::system_now().unwrap().to_unix() - 3600);
-        let offered = |session: StoredSession12, name: &str, now: Time| {
-            let mut rng = HmacDrbg::<Sha256>::new(b"c12-scope", b"nonce", &[]);
-            let cfg = ClientConfig12::new(RootCertStore::new())
-                .configure(|opts| opts.verification_time = Some(now))
-                .with_session(session);
-            let mut c = ClientConnection12::new(cfg, host(name), &mut rng).unwrap();
-            !client_hello_session_id(&c.write_tls()).is_empty()
-        };
-        let session = |verified: bool, lifetime: u32| {
-            let mut s = stored_session(suite);
-            s.scope.received_at = issued.to_unix();
-            s.scope.chain_status = if verified {
-                crate::tls::config::ChainStatus::Verified
-            } else {
-                crate::tls::config::ChainStatus::Unchecked
-            };
-            s.scope.lifetime_seconds = lifetime;
-            s
-        };
-        let hour_later = Time::utc(2030, 1, 1, 1, 0, 0);
-
-        assert!(offered(
-            session(true, 7200),
-            "example.com",
-            hour_later.clone()
-        ));
-        assert!(offered(
-            session(true, 7200),
-            "EXAMPLE.com",
-            hour_later.clone()
-        ));
-        // A zero hint still has the local one-day ceiling.
-        let no_hint = session(true, 0);
-        for time in [issued.to_unix() - 1, issued.to_unix() + 86400] {
-            assert!(!no_hint.offerable(
-                host("example.com").as_ref(),
-                crate::tls::config::ChainStatus::Verified,
-                Some(time)
-            ));
-        }
-        assert!(!no_hint.offerable(
-            host("example.com").as_ref(),
-            crate::tls::config::ChainStatus::Verified,
-            None
-        ));
-        assert!(offered(session(true, 0), "example.com", hour_later.clone()));
-        assert!(!offered(
-            session(true, 7200),
-            "other.example",
-            hour_later.clone()
-        ));
-        assert!(!offered(
-            session(false, 7200),
-            "example.com",
-            hour_later.clone()
-        ));
-        assert!(!offered(session(true, 1800), "example.com", hour_later));
-    }
-
-    /// RFC 5077 §3.4: only the echo of OUR `session_id` means "resumed". A
-    /// ServerHello that omits the `session_ticket` extension but does not
-    /// echo the id is a full handshake (e.g. a server without ticket
-    /// support), so the client must wait for `Certificate`, not `Finished`.
-    #[test]
-    fn client12_no_session_id_echo_means_full_handshake() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"c12-noecho", b"nonce", &[]);
-        let suite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
-        let cfg = ClientConfig12::new(RootCertStore::new()).with_session(stored_session(suite));
-        let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
-        let _ = c.write_tls();
-        c.read_tls(&synth_sh_record_with_id(suite, Vec::new()));
-        c.process_new_packets().unwrap();
-        assert!(!c.did_resume());
-        assert_eq!(c.state, State::WaitCertificate);
-    }
-
-    /// RFC 5246 §7.4.1.3 / RFC 5077 §3.4: a resumed session keeps its cipher
-    /// suite. A server that echoes our resumption `session_id` under another
-    /// (offered) suite is resuming something else - `illegal_parameter`.
-    #[test]
-    fn client12_rejects_resumption_echo_under_a_different_suite() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"c12-badsuite-echo", b"nonce", &[]);
-        let cfg = ClientConfig12::new(RootCertStore::new()).with_session(stored_session(
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        ));
-        let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
-        let sid = client_hello_session_id(&c.write_tls());
-        c.read_tls(&synth_sh_record_with_id(
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            sid,
-        ));
-        assert!(matches!(
-            c.process_new_packets(),
-            Err(Error::IllegalParameter)
-        ));
-    }
-
-    /// The echo of our id under the stored suite IS a resumption: the client
-    /// takes the abbreviated path and waits for the server's Finished.
-    #[test]
-    fn client12_session_id_echo_selects_the_resumed_path() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"c12-echo", b"nonce", &[]);
-        let suite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
-        let cfg = ClientConfig12::new(RootCertStore::new()).with_session(stored_session(suite));
-        let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
-        let sid = client_hello_session_id(&c.write_tls());
-        c.read_tls(&synth_sh_record_with_id(suite, sid));
-        c.process_new_packets().unwrap();
-        assert!(c.did_resume());
-        assert_eq!(c.state, State::WaitResumedServerFinished);
-    }
-
     /// RFC 6066 §8 lets a server that echoed `status_request` leave out the
     /// `CertificateStatus`. The caller's verifier then runs on the next
-    /// message: for a certificate, and still not for a raw key.
+    /// message.
     #[test]
-    fn client12_promised_staple_left_out_reaches_the_verifier_for_certificates_only() {
+    fn client12_promised_staple_left_out_reaches_the_verifier() {
         use crate::ec::BoxedEcdsaPrivateKey;
         use crate::tls::conn::{ServerConfig12, ServerConnection12};
         use crate::x509::{CertSigner, Certificate, DistinguishedName, Validity};
@@ -2925,7 +2123,6 @@ mod tests {
         }
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-staple-left-out", b"nonce", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-        let spki = AnyPublicKey::Ecdsa(key.public_key()).to_spki_der();
         let cert = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("loopback.example"),
@@ -2938,18 +2135,14 @@ mod tests {
             &["loopback.example"],
         )
         .unwrap();
-        for ty in [CertType::RawPublicKey, CertType::X509] {
+        for refuses in [false, true] {
             let chain = alloc::vec![cert.to_der().to_vec()];
-            let server_cfg = ServerConfig12::with_ecdsa(chain, key.clone()).configure(|opts| {
-                opts.raw_public_key_spki = Some(spki.clone());
-                opts.server_cert_type_preference = CertTypePreference::new(&[ty]);
-            });
+            let server_cfg = ServerConfig12::with_ecdsa(chain, key.clone());
             let client_cfg = ClientConfig12::new(RootCertStore::new()).configure(|opts| {
-                opts.server_cert_type_preference =
-                    CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
-                opts.expected_raw_public_keys.push(spki.clone());
                 opts.chain_status = crate::tls::config::ChainStatus::Unchecked;
-                opts.client_verifier = Some(Arc::new(Refuses));
+                if refuses {
+                    opts.client_verifier = Some(Arc::new(Refuses));
+                }
             });
             let mut client = ClientConnection12::new(client_cfg, loopback(), &mut rng).unwrap();
             let srng = HmacDrbg::<Sha256>::new(b"c12-staple-left-out-s", b"nonce", &[]);
@@ -2965,7 +2158,7 @@ mod tests {
             client.server_echoed_ocsp_staple = true;
             client.read_tls(&flight[hello..]);
             let outcome = client.process_new_packets();
-            if ty == CertType::RawPublicKey {
+            if !refuses {
                 outcome.unwrap();
                 assert_eq!(client.state, State::WaitServerFinished);
             } else {

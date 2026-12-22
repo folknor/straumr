@@ -780,16 +780,12 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
         extensions: Vec::new(),
     }
     .encode();
-    let (mut client, r) = run(b"fin-trail-bad", &nst);
+    let (client, r) = run(b"fin-trail-bad", &nst);
     assert!(
         matches!(r, Err(Error::UnexpectedMessage)),
         "a NewSessionTicket riding behind Finished spans the key change"
     );
     assert!(!client.is_handshaking());
-    assert!(
-        client.take_session().is_none(),
-        "the smuggled ticket must not have been consumed"
-    );
 }
 
 /// TLS-CORE-2 - TLS 1.2 twin (RFC 5246 §6.2.1: handshake messages

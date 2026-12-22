@@ -49,17 +49,28 @@ Use its `codepoint()` or `name()` for diagnostics. Signers, pending requests
 and `Connection::peer_signature_scheme` use
 `signature_registry::SignatureScheme`.
 
-Both certificate directions take a `tls::CertTypePreference`. Empty input
-defaults to X.509. The server follows client order among usable types. It
-names a type for the client's certificate only if it requests one. Having none in
-common with the client is fatal for the client's direction only with such a
-request, and for the server's own certificate only in a full handshake: a PSK
-handshake or a resumption has no certificates. A client accepts an answer about its
-own certificate that no request follows, since some servers send one.
-`negotiated_server_cert_type()` and `negotiated_client_cert_type()` report
-the selected format for each role, defaulting to X.509. Check
-`peer_certificates()` separately for the credentials presented, once the
-handshake has completed.
+Check `peer_certificates()` for the credentials presented, once the handshake has
+completed.
+
+## Every handshake authenticates
+
+There is no session resumption, no pre-shared key and no early data. A peer is
+authenticated by an X.509 certificate, never by a raw public key. No leaf may have
+an Ed25519 key, whichever verifier decides, and the built-in one takes no issuer
+with one. A CA-issued leaf installed as an exact pin is trusted
+as it is, whoever signed it. `SignatureScheme::ED25519` is only a name to report
+what a peer did. What a peer sends of these all the same is answered so:
+
+* A server checks the form of an offered PSK and passes it over for the
+  certificate. A client that offers it for PSK-only key exchange and sends no
+  key share gets `handshake_failure`. A TLS 1.2 `session_ticket` is ignored.
+* A server skips early data within 32 KiB, record headers included, and fails
+  the connection past that. After a HelloRetryRequest it ends with the first byte
+  of the second ClientHello.
+* A TLS 1.3 client asks for no tickets, checks one it gets and drops it. A
+  TLS 1.2 client refuses one, since a server may not send it unasked.
+* An extension for any of these in a message where it does not belong, or in
+  answer to nothing, is refused like every other.
 
 ## Extended Master Secret
 
@@ -72,13 +83,12 @@ retry. Certificate checks and the version range remain independent.
 Use `Connection::extended_master_secret()` after the handshake. A result
 of `Some(false)` means the master secret lacks the transcript binding
 provided by [RFC 7627](https://www.rfc-editor.org/rfc/rfc7627.html#section-5).
-Only full handshakes are allowed in that mode. Neither endpoint can use
-tickets or export keying material. Protocols relying on channel binding
-should keep the default. TLS 1.3 and incomplete handshakes return `None`.
+Neither endpoint can export keying material then. Protocols relying on
+channel binding should keep the default. TLS 1.3 and incomplete handshakes
+return `None`.
 
 The engines support initial secure renegotiation signalling for TLS 1.2.
-They decline renegotiation. Established server handover requires format
-v2 on both processes. Drain v1 connections before a rolling upgrade.
+They decline renegotiation.
 
 ## Limits
 
@@ -90,12 +100,6 @@ v2 on both processes. Drain v1 connections before a rolling upgrade.
 * The receiver permits 32 consecutive empty application records. A separate
   1,024-event budget covers empty records and selected control traffic
   between nonempty application records. These are local resource limits.
-* Ticket age uses the live clock even with an explicit certificate validation
-  time. Original authentication expires after one day for TLS 1.2 and seven
-  days for TLS 1.3 at the latest. Renewal preserves that time and the
-  original chain, OCSP staples and stapled CRL. The client rechecks the evidence before
-  offering a verified session. Client credentials disable client tickets.
-  A server requesting client authentication disables its ticket key.
 
 ## Conformance evidence
 
@@ -105,23 +109,23 @@ examples and the code responsible for each rule.
 
 | Requirement | Implementation | Regression examples |
 | --- | --- | --- |
-| [TLS 1.3 negotiation](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1), retry, PSK identity order and transcript | `conn/client.rs`, `conn/server.rs`, `codec/extension.rs` | `retry_keeps_unknown_extensions_and_psk_order`, `empty_retry_cookie_is_not_a_valid_change`, `psk_resumption_survives_hello_retry_request` |
+| [TLS 1.3 negotiation](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1), retry, PSK identity order and transcript | `conn/client.rs`, `conn/server.rs`, `codec/extension.rs` | `retry_keeps_unknown_extensions_and_psk_order`, `empty_retry_cookie_is_not_a_valid_change`, `rejects_hrr_nonempty_session_id_echo` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
 | TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes` |
 | [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/records.rs`, `conn/record12.rs`, `conn/record13.rs`, `connection/` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |
-| [TLS 1.2 state transitions](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4), downgrade protection and EMS | `conn/client12.rs`, `conn/server12.rs`, `crypto/prf.rs` | `tls12_client_rejects_handshake_fragment_spanning_ccs`, `tls12_server_writes_downgrade_sentinel`, `tls12_no_ems_is_full_handshake_only` |
+| [TLS 1.2 state transitions](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4), downgrade protection and EMS | `conn/client12.rs`, `conn/server12.rs`, `crypto/prf.rs` | `tls12_client_rejects_handshake_fragment_spanning_ccs`, `tls12_server_writes_downgrade_sentinel`, `tls12_no_ems_carries_data_and_exports_nothing` |
 | [ECC groups, signing keys and point formats](https://www.rfc-editor.org/rfc/rfc8422.html#section-5) | Both TLS 1.2 roles, `crypto/kex.rs` and `crypto/sign.rs` | `tls12_optional_ec_extensions_and_explicit_versions`, `tls12_group_policy_covers_exchange_and_signing_curve`, `shares_are_an_ordered_subset_of_supported_groups` |
 | One judgement of a server's chain, staples and verifier, at one clock reading, before anything relies on them | `conn/peer.rs`, both client engines, `connection/mod.rs` | `tls12_chain_staple_and_verifier_share_one_reading`, `tls12_server_is_judged_with_its_key_exchange`, `what_a_peer_presented_is_reported_only_after_completion` |
 | A verifier's own policy judges at that same reading, on the same evidence | `config.rs`, `pki/verify.rs`, `conn/peer.rs` | `a_verifier_with_a_policy_judges_as_the_handshake_does`, `a_verifier_with_a_policy_judges_clients_too`, `an_unreadable_stapled_crl_is_refused` |
 | [OCSP responses on any certificate](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.2.1), judged on the path that is accepted | `pki/search.rs`, `pki/revocation.rs`, `conn/client.rs` | `a_staple_on_an_issuer_is_judged_like_one_on_the_leaf`, `a_refused_staple_leaves_another_path`, `openssl_staples_for_the_whole_chain` |
-| [Certificate types](https://www.rfc-editor.org/rfc/rfc7250.html#section-4.2) are settled for certificates that are sent | `codec/extension.rs`, all four engines | `a_certificate_type_matters_only_for_a_certificate_that_is_sent`, `a_client_certificate_type_nobody_asked_for_is_harmless` |
 | A refusal has the alert its version asks for: [RFC 8446 section 4.4.3](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.3), [RFC 5246 section 7.4.6](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4.6). A verifier that could not check refuses nobody | `error.rs`, `refusal.rs`, `conn/peer.rs`, `crypto/sign.rs` | `a_peer_without_the_key_of_its_certificate_is_no_bad_certificate`, `a_missing_client_certificate_has_the_alert_of_its_version`, `a_verifier_that_cannot_check_is_told_from_one_that_refuses` |
-| Resumption and issuer continuity | `connection/resumption.rs`, `conn/peer.rs`, `conn/resume/`, both client engines and `pki/revocation.rs` | `pki_ticket_revalidates_original_chain`, `staples_on_issuers_are_judged_again_on_resumption`, `a_stapled_crl_is_judged_again_before_a_session_is_offered`, `client12_session_scoping`, `tls12_ticket_expiry_uses_live_time_with_pinned_cert_time`, `stapled_ocsp_good` |
+| Offered PSKs, early data and session tickets lead to a full handshake or a refusal | `codec/extension.rs`, `codec/handshake.rs`, `conn/server.rs`, `conn/record13.rs`, both client engines | `an_offered_psk_is_checked_and_passed_over`, `openssl_clients_with_a_psk_get_a_full_handshake`, `the_second_hello_ends_the_early_data`, `skip_early_data_budget_is_bounded`, `unasked_session_tickets_are_dropped`, `client12_refuses_a_session_ticket`, `client_hellos_ask_for_no_tickets` |
+| Ed25519 authenticates nobody | `signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |
 
 Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that
 supports X25519MLKEM768, the EMS switch and `s_server -status_all` (3.6). The local peers exchange data
 in both directions. The suite tests cross compatible group and signing
-choices, check client certificates and resumption per suite, and force a
-retry on each TLS 1.3 suite. The TLS 1.2 PKCS#1 SHA-512 case expects refusal
+choices, check client certificates per suite, and force a retry on each
+TLS 1.3 suite. The TLS 1.2 PKCS#1 SHA-512 case expects refusal
 by the default client signature policy and successful server signing.
 Run `brokkr test -p straumr-tls tokio_starttls` for the one-byte duplex test.

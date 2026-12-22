@@ -171,28 +171,27 @@ fn tls12_application_data_both_directions() {
 /// a `ServerKeyExchange` signed under a scheme the ClientHello did not
 /// offer (`rsa_pkcs1_sha512`; ML-DSA-65 and the RFC 8734 Brainpool code
 /// points, which the 1.2 list leaves out as TLS 1.2 does not define
-/// them) or one that does not fit the key (an ECDSA pair over an
-/// Ed25519 key; `ed25519` over a P-256 key) is refused with
-/// `illegal_parameter`, and a signature that does not verify with
+/// them; `ed25519`) or one that does not fit the key (RSA-PSS over an ECDSA
+/// key) is refused with `illegal_parameter`, and a signature that does not verify with
 /// `decrypt_error` - before any key exchange is done.
 #[test]
 fn tls12_client_polices_the_server_key_exchange_scheme() {
     use crate::tls::Error;
 
     let cases: [(bool, u16, bool, Error); 7] = [
-        // (server is Ed25519, scheme, tamper signature, expected)
+        // (server key is P-384 and not P-256, scheme, tamper signature, expected)
         // rsa_pkcs1_sha512: a TLS 1.2 pair, but not one we offer.
         (true, 0x0601, false, Error::IllegalParameter),
         (true, 0x0905, false, Error::IllegalParameter),
         (true, 0x081a, false, Error::IllegalParameter),
-        (true, 0x0403, false, Error::PeerMisbehaved),
-        (false, 0x0807, false, Error::PeerMisbehaved),
-        (true, 0x0807, true, Error::DecryptError),
+        (true, 0x0804, false, Error::PeerMisbehaved),
+        (false, 0x0807, false, Error::IllegalParameter),
+        (true, 0x0503, true, Error::DecryptError),
         (false, 0x0403, true, Error::DecryptError),
     ];
-    for (eddsa, scheme, tamper, expected) in cases {
-        let (server_config, server_cert_der) = if eddsa {
-            eddsa_server12()
+    for (p384, scheme, tamper, expected) in cases {
+        let (server_config, server_cert_der) = if p384 {
+            p384_server12()
         } else {
             ecdsa_server12()
         };
@@ -219,28 +218,26 @@ fn tls12_client_polices_the_server_key_exchange_scheme() {
 }
 
 /// A client identity the server's `CertificateRequest` does not admit -
-/// here an Ed25519 key while the server's policy permits no EdDSA, so
-/// its list carries neither `ed25519` nor `ed448` - is not "suitable"
+/// here a P-384 key, which this crate signs with SHA-384 only, while the server's
+/// policy names ECDSA with SHA-256 alone - is not "suitable"
 /// (RFC 5246 §7.4.6): the client sends an empty `Certificate`, which the
-/// server refuses with `certificate_required` when it requires one and
-/// accepts otherwise.
+/// server refuses as `CertificateRequired` when it requires one and accepts
+/// otherwise.
 #[test]
 fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
-    use crate::ec::Ed25519PrivateKey;
     use crate::signature_registry::SignaturePolicy;
     use crate::tls::Error;
     use crate::tls::opts::EngineIdentity;
 
-    let no_eddsa = || {
+    let sha256_only = || {
         SignaturePolicy::empty()
             .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
             .permit(crate::signature_registry::AlgorithmId::EcdsaP256Sha256)
             .permit(crate::signature_registry::AlgorithmId::PssRsaeSha256)
     };
-    let mut crng_seed = HmacDrbg::<Sha256>::new(b"unsuitable-client-key", b"nonce", &[]);
-    let client_key = Ed25519PrivateKey::generate(&mut crng_seed);
+    let client_key = crate::test_util::p384_key(b"unsuitable-client-key");
     let client_cert_der = Certificate::self_signed_general(
-        &CertSigner::Ed25519(&client_key),
+        &CertSigner::Ecdsa(&client_key),
         &DistinguishedName::common_name("unsuitable-client"),
         &Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -264,10 +261,10 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
             .configure(|opts| {
                 opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, required));
             })
-            .configure(|opts| opts.signature_policy = no_eddsa())
+            .configure(|opts| opts.signature_policy = sha256_only())
             .configure(|opts| opts.verification_time = Some(fixture_time()));
         let cc =
-            EngineIdentity::with_ed25519(alloc::vec![client_cert_der.clone()], client_key.clone());
+            EngineIdentity::with_ecdsa(alloc::vec![client_cert_der.clone()], client_key.clone());
         let client_cfg = client_config12(roots)
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
         let mut crng = HmacDrbg::<Sha256>::new(b"unsuitable-c", b"nonce", &[]);

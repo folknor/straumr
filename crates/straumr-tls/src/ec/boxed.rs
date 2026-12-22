@@ -600,7 +600,7 @@ impl BoxedEcdsaPrivateKey {
     }
 
     /// Parses an `EncryptedPrivateKeyInfo` DER (PBES2) and decrypts it back to a
-    /// PKCS#8 EC private key. Mirrors `BoxedRsaPrivateKey` / `Ed25519PrivateKey`.
+    /// PKCS#8 EC private key. Mirrors `BoxedRsaPrivateKey`.
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
         let inner =
             crate::der::pkcs8::pbes2::decrypt(der, password).map_err(|_| Error::Malformed)?;

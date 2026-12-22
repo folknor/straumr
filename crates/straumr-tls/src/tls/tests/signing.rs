@@ -25,23 +25,20 @@ fn tls12_group_policy_covers_exchange_and_signing_curve() {
     assert_eq!(client.negotiated_group(), Some(X25519));
 }
 
-/// Auto server with an **Ed25519** leaf serves a TLS 1.3 client and a
-/// 1.2-only client alike: RFC 8422 §2.2 puts EdDSA under the
-/// `ECDHE_ECDSA` suites, and the 1.2 engine signs the
-/// `ServerKeyExchange` with `ed25519` (0x0807).
+/// A version-spanning server with a P-384 leaf serves a TLS 1.3 client and a
+/// 1.2-only client alike, under the key's own scheme.
 #[test]
-fn auto_server_eddsa_serves_tls13_and_tls12() {
-    let mut rng = HmacDrbg::<Sha256>::new(b"tls-auto-eddsa", b"nonce", &[]);
-    let ed25519 = crate::ec::Ed25519PrivateKey::generate(&mut rng);
+fn auto_server_p384_serves_tls13_and_tls12() {
+    let key = crate::test_util::p384_key(b"tls-auto-p384");
     let cfgs = [(
         auto_server_cfg_with_key(
-            &CertSigner::Ed25519(&ed25519),
-            crate::tls::config::SigningKey::Ed25519(ed25519.clone()),
+            &CertSigner::Ecdsa(&key),
+            crate::tls::config::SigningKey::Ecdsa(key.clone()),
         ),
-        SignatureScheme::ED25519,
+        SignatureScheme::ECDSA_SECP384R1_SHA384,
     )];
     for (cfg, scheme) in &cfgs {
-        let mut c13 = Connection::client(&tls13_client_cfg(None)).unwrap();
+        let mut c13 = Connection::client(&tls13_client_cfg()).unwrap();
         let mut s13 = Connection::server(cfg).unwrap();
         drive_pair(&mut c13, &mut s13);
         assert!(c13.is_handshake_complete() && s13.is_handshake_complete());
@@ -142,7 +139,7 @@ fn server_external_signing_round_trips() {
 /// the server aborts the handshake (handshake_failure) rather than stalling.
 #[test]
 fn server_external_signing_rejects_disjoint_schemes() {
-    // The server has a valid P-256 scheme but the client only offers Ed25519.
+    // The server has a valid P-256 scheme but the client only offers P-384.
     const UNOFFERED: SignatureScheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
     let (_key, leaf) = ecdsa_p256_identity();
     let server_cfg = Config::builder()
@@ -161,7 +158,7 @@ fn server_external_signing_rejects_disjoint_schemes() {
         .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
         .signature_policy(
             crate::signature_registry::SignaturePolicy::empty()
-                .permit(crate::signature_registry::AlgorithmId::Ed25519),
+                .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384),
         )
         .verify_certificates(false)
         .server_name("ext.example")
@@ -259,22 +256,13 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
         }
     }
     let ec = LocalSigner::new(SigningKey::Ecdsa(ecdsa_p256_identity().0));
-    let ed = LocalSigner::new(SigningKey::Ed25519(
-        crate::ec::Ed25519PrivateKey::from_bytes([1; 32]),
-    ));
     let rsa = LocalSigner::new(SigningKey::Rsa(
         crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(
             &crate::test_util::rsa_test_key_a().to_pkcs1_der(),
         )
         .unwrap(),
     ));
-    for (signer, scheme) in [
-        (&ec, 0x0503),
-        (&ec, 0x0807),
-        (&ed, 0x0403),
-        (&rsa, 0x0401),
-        (&rsa, 0xffff),
-    ] {
+    for (signer, scheme) in [(&ec, 0x0503), (&ec, 0x0807), (&rsa, 0x0401), (&rsa, 0xffff)] {
         assert_eq!(
             signer
                 .start_sign(SignatureScheme(scheme), b"message", &Unavailable)

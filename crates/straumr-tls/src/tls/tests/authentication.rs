@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::refusal::expect::*;
 
 /// A `LocalSigner` around an RSA key advertises both RSA-PSS families,
 /// and the server engine narrows them to the one the leaf's SPKI form
@@ -138,5 +139,135 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
             Some(SignatureScheme(expected))
         );
         assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    }
+}
+
+/// A platform verifier needs a name to compare, compares it, and stands beside
+/// no other source of trust.
+#[test]
+fn platform_verifier_requires_a_name() {
+    for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+        let mut server = tls13_server_cfg();
+        server.edit(|c| c.min_version = version);
+        server.edit(|c| c.max_version = version);
+        let cfg = |ok| {
+            Config::builder()
+                .os_rng()
+                .versions(version, version)
+                .platform_verifier(Arc::new(TestPlatform(ok)))
+        };
+        assert!(matches!(
+            Connection::client(&cfg(true).build().unwrap()),
+            Err(Error::MissingServerName)
+        ));
+        assert!(matches!(
+            Connection::client(&cfg(true).server_name("").build().unwrap()),
+            Err(Error::MissingServerName)
+        ));
+        for (name, ok) in [
+            ("tls.example", true),
+            ("TLS.Example.", true),
+            ("other.example", true),
+            ("tls.example", false),
+        ] {
+            let mut client =
+                Connection::client(&cfg(ok).server_name(name).build().unwrap()).unwrap();
+            let mut peer = Connection::server(&server).unwrap();
+            if ok && matches!(name, "tls.example" | "TLS.Example.") {
+                drive_pair(&mut client, &mut peer);
+                assert_eq!(peer.peer_server_name(), Some("tls.example"));
+            } else {
+                let expected = if ok {
+                    refused(Reason::NameMismatch)
+                } else {
+                    by_alert(AlertDescription::BadCertificate)
+                };
+                assert_eq!(try_drive_pair(&mut client, &mut peer).err(), Some(expected));
+            }
+        }
+        // A conflicting trust input is refused at `build`, and again at
+        // construction for a configuration edited after `build`. A store that
+        // only distrusts is one too.
+        let mut distrusting = crate::tls::RootCertStore::new();
+        distrusting.distrust_spki_sha256([7; 32]);
+        assert_eq!(
+            cfg(true)
+                .server_name("tls.example")
+                .roots(distrusting.clone())
+                .build()
+                .err(),
+            Some(ConfigError::PlatformVerifierConflict)
+        );
+        let mut conflict = cfg(true).server_name("tls.example").build().unwrap();
+        conflict.edit(|c| c.roots = distrusting);
+        assert!(matches!(
+            Connection::client(&conflict),
+            Err(Error::Config(ConfigError::PlatformVerifierConflict))
+        ));
+    }
+}
+
+/// Under the hostname exemption a platform verifier decides without the name
+/// comparison. Choosing the verifier again brings the comparison back.
+#[test]
+fn platform_verifier_hostname_exemption() {
+    struct Exempt(Result<(), AlertDescription>);
+    impl crate::tls::CertificateVerifier for Exempt {
+        fn verify(
+            &self,
+            peer: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<(), crate::tls::VerifierError> {
+            assert!(peer.name_exempt && peer.peer_is_server);
+            assert_eq!(
+                peer.verification,
+                crate::tls::CertificateVerification::Unchecked
+            );
+            assert_eq!(
+                peer.server_name,
+                crate::tls::ReferenceName::parse("alias.example").as_ref()
+            );
+            Ok(self.0?)
+        }
+    }
+    for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+        let mut server = tls13_server_cfg();
+        server.edit(|c| c.min_version = version);
+        server.edit(|c| c.max_version = version);
+        let connect = |builder: crate::tls::ConfigBuilder| {
+            let config = builder.build().unwrap();
+            let mut client = Connection::client(&config).unwrap();
+            let mut peer = Connection::server(&server).unwrap();
+            let result = try_drive_pair(&mut client, &mut peer).err();
+            (
+                result,
+                peer.peer_server_name().map(alloc::string::String::from),
+            )
+        };
+        let exempt = |verdict| {
+            Config::builder()
+                .os_rng()
+                .versions(version, version)
+                .server_name("alias.example")
+                .platform_verifier(Arc::new(Exempt(verdict)))
+                .dangerously_accept_invalid_hostnames()
+        };
+        assert_eq!(
+            connect(exempt(Ok(()))),
+            (None, Some("alias.example".into()))
+        );
+        for alert in [
+            AlertDescription::BadCertificate,
+            AlertDescription::UnknownCa,
+        ] {
+            assert!(connect(exempt(Err(alert))).0.is_some());
+        }
+        assert_eq!(
+            why_err(
+                connect(exempt(Ok(())).platform_verifier(Arc::new(Exempt(Ok(())))))
+                    .0
+                    .unwrap()
+            ),
+            Fault::at(Reason::NameMismatch, 0)
+        );
     }
 }

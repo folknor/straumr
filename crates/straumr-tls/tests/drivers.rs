@@ -647,7 +647,6 @@ fn cpu_handshakes() {
                 assert_eq!(peer.negotiated_version(), Some(v));
                 assert_eq!(peer.negotiated_cipher_suite(), Some(suite));
                 assert_eq!(peer.negotiated_group(), Some(X25519));
-                assert!(!peer.resumed());
             }
         };
         run();
@@ -676,11 +675,10 @@ fn tokio_starttls_and_truncation() {
         tokio::time::timeout(Duration::from_secs(12), async {
             for version in [TLSv1_2, TLSv1_3] {
                 for clean in [false, true] {
-                    let (key, cert, _, roots) = support::identity("ed");
+                    let (key, cert, _, roots) = support::identity("p384");
                     let server = Config::builder()
                         .os_rng()
                         .identity(vec![cert.to_der().to_vec()], key)
-                        .ticket_key([42; 32])
                         .build()
                         .unwrap();
                     let client = Config::builder()
@@ -724,7 +722,6 @@ fn tokio_starttls_and_truncation() {
                     let mut data = Vec::new();
                     let read = tls.read_to_end(&mut data).await;
                     assert_eq!(data, vec![7; 16385]);
-                    assert!(tls.take_session().is_some());
                     if clean {
                         assert_eq!(read.unwrap(), 16385);
                         if version == TLSv1_3 {
@@ -772,7 +769,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
     runtime.block_on(async {
         for version in [TLSv1_2, TLSv1_3] {
             let (tx, rx) = mpsc::channel();
-            let (key, cert, _, roots) = support::identity("ed");
+            let (key, cert, _, roots) = support::identity("p384");
             let server = Config::builder()
                 .os_rng()
                 .identity(vec![cert.to_der().to_vec()], key)
@@ -822,7 +819,7 @@ fn tokio_protocol_error_sends_the_alert() {
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(12), async {
             for version in [TLSv1_2, TLSv1_3] {
-                let (key, cert, _, roots) = support::identity("ed");
+                let (key, cert, _, roots) = support::identity("p384");
                 let server = Config::builder()
                     .os_rng()
                     .identity(vec![cert.to_der().to_vec()], key)
@@ -946,7 +943,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(12), async {
                 for version in [TLSv1_2, TLSv1_3] {
-                    let (key, cert, _, roots) = support::identity("ed");
+                    let (key, cert, _, roots) = support::identity("p384");
                     let server = Config::builder()
                         .os_rng()
                         .identity(vec![cert.to_der().to_vec()], key)
@@ -1118,7 +1115,7 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
         .unwrap();
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let (key, cert, _, roots) = support::identity("ed");
+            let (key, cert, _, roots) = support::identity("p384");
             let server = Config::builder()
                 .os_rng()
                 .identity(vec![cert.to_der().to_vec()], key)

@@ -143,14 +143,3 @@ pub(super) fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
     }
     out
 }
-
-/// A completed handshake, then one application record each way.
-pub(super) fn drive_and_exchange(client: &mut Connection, server: &mut Connection) {
-    drive_pair(client, server);
-    client.send(b"ping").unwrap();
-    server.feed(&client.pop().unwrap()).unwrap();
-    assert_eq!(server.recv().unwrap(), b"ping");
-    server.send(b"pong").unwrap();
-    client.feed(&server.pop().unwrap()).unwrap();
-    assert_eq!(client.recv().unwrap(), b"pong");
-}

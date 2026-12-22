@@ -27,7 +27,7 @@
 //! adding an algorithm to `ALGORITHMS` does NOT auto-permit it; the caller
 //! has to add the id explicitly. The shipped default
 //! `SignaturePolicy::modern` permits the modern IANA-blessed set -
-//! RSA-PSS, RSA PKCS#1, ECDSA and Ed25519, with default floors of
+//! RSA-PSS, RSA PKCS#1 and ECDSA, with default floors of
 //! 2048 bits for RSA and 256 bits for the ECDSA group order. X.509 signature
 //! OIDs select the ECDSA hash independently of the curve. TLS 1.3
 //! `CertificateVerify` schemes bind a curve and hash together.
@@ -40,7 +40,8 @@
 //! only: 256 to 16384 bits) by [`SignaturePolicy::key_from_spki`], and then
 //! judged by the policy: RSA modulus within `min_rsa_bits` and
 //! [`SignaturePolicy::MAX_RSA_BITS`], ECDSA on a named curve whose group
-//! order meets `min_ec_bits`, Ed25519; nothing else.
+//! order meets `min_ec_bits`; nothing else. An Ed25519 key does not even
+//! parse: nothing here authenticates with it.
 
 mod ec;
 pub(crate) use ec::ecdsa_scheme;
@@ -175,7 +176,6 @@ registry! {
     ec::EcdsaP384Sha512 => "ecdsa-secp384r1-sha512",
     ec::EcdsaP521Sha256 => "ecdsa-secp521r1-sha256",
     ec::EcdsaP521Sha384 => "ecdsa-secp521r1-sha384",
-    ec::Ed25519 => "ed25519",
 }
 
 /// Looks up a registry entry by X.509 `AlgorithmIdentifier` OID arcs.
@@ -270,8 +270,8 @@ mod policy {
     }
 
     impl SignaturePolicy {
-        /// Allows RSA PKCS#1 with SHA-256 and SHA-384, RSA-PSS and ECDSA
-        /// with SHA-256/384/512, and Ed25519. X.509 chain signatures can
+        /// Allows RSA PKCS#1 with SHA-256 and SHA-384, and RSA-PSS and ECDSA
+        /// with SHA-256/384/512. X.509 chain signatures can
         /// also use RSA PKCS#1 with SHA-512. The default key floors are
         /// 2048 bits for RSA and 256 bits for the ECDSA group order.
         pub fn modern() -> Self {
@@ -291,7 +291,6 @@ mod policy {
                 &ec::EcdsaP256Sha256,
                 &ec::EcdsaP384Sha384,
                 &ec::EcdsaP521Sha512,
-                &ec::Ed25519,
             ];
             let mut policy = Self::empty();
             for algo in permitted {
@@ -371,8 +370,8 @@ mod policy {
         /// `min_rsa_bits` (and never below [`RsaPolicy::LEGACY`]'s floor,
         /// the smallest key any parser here reads) and at most
         /// [`MAX_RSA_BITS`](Self::MAX_RSA_BITS); an ECDSA key on a named
-        /// curve whose group order has at least `min_ec_bits` bits; an
-        /// Ed25519 key. Anything else - X25519, explicit curve parameters -
+        /// curve whose group order has at least `min_ec_bits` bits.
+        /// Anything else - X25519, explicit curve parameters -
         /// is [`Error::UnsupportedAlgorithm`].
         pub fn admit_key(&self, key: &AnyPublicKey) -> Result<(), Error> {
             let floor = u32::try_from(RsaPolicy::LEGACY.min_bits)
@@ -384,7 +383,6 @@ mod policy {
                         .is_ok_and(|bits| (floor..=Self::MAX_RSA_BITS).contains(&bits))
                 }
                 AnyPublicKey::Ecdsa(k) => k.curve().order_bits() >= self.min_ec_bits,
-                AnyPublicKey::Ed25519(_) => true,
                 _ => false,
             };
             if admitted {
@@ -488,7 +486,6 @@ mod tests {
         assert!(find_by_id(AlgorithmId::EcdsaP256Sha256).id() == AlgorithmId::EcdsaP256Sha256);
         assert!(find_by_id(AlgorithmId::EcdsaP384Sha384).id() == AlgorithmId::EcdsaP384Sha384);
         assert!(find_by_id(AlgorithmId::EcdsaP521Sha512).id() == AlgorithmId::EcdsaP521Sha512);
-        assert!(find_by_id(AlgorithmId::Ed25519).id() == AlgorithmId::Ed25519);
     }
 
     #[test]
@@ -521,7 +518,6 @@ mod tests {
             AlgorithmId::EcdsaP256Sha256,
             AlgorithmId::EcdsaP384Sha384,
             AlgorithmId::EcdsaP521Sha512,
-            AlgorithmId::Ed25519,
         ] {
             let algo = find_by_id(id);
             assert!(
@@ -536,13 +532,18 @@ mod tests {
         let modern = SignaturePolicy::modern();
         let a = SignaturePolicy::empty()
             .permit(AlgorithmId::Pkcs1Sha384)
-            .permit(AlgorithmId::Ed25519);
+            .permit(AlgorithmId::EcdsaP384Sha384);
         let b = SignaturePolicy::empty()
-            .permit(AlgorithmId::Ed25519)
+            .permit(AlgorithmId::EcdsaP384Sha384)
             .permit(AlgorithmId::Pkcs1Sha384)
-            .permit(AlgorithmId::Ed25519);
+            .permit(AlgorithmId::EcdsaP384Sha384);
         assert_eq!(a, b);
-        assert!(modern.clone().permit(AlgorithmId::Ed25519).is_modern());
+        assert!(
+            modern
+                .clone()
+                .permit(AlgorithmId::EcdsaP384Sha384)
+                .is_modern()
+        );
         assert!(!modern.clone().permit(AlgorithmId::Pkcs1Sha512).is_modern());
         assert!(!modern.clone().with_min_ec_bits(384).is_modern());
         assert!(!modern.clone().with_min_rsa_bits(4096).is_modern());
@@ -569,29 +570,36 @@ mod tests {
 
     #[test]
     fn empty_policy_permits_nothing_until_opt_in() {
-        let algo = find_by_id(AlgorithmId::Ed25519);
+        let algo = find_by_id(AlgorithmId::EcdsaP384Sha384);
         let policy = SignaturePolicy::empty();
         assert!(!policy.permits(Use::Handshake, algo, None));
-        let policy = policy.permit(AlgorithmId::Ed25519);
+        let policy = policy.permit(AlgorithmId::EcdsaP384Sha384);
         assert!(policy.permits(Use::Handshake, algo, None));
     }
 
     #[test]
     fn try_permit_rejects_unknown_id() {
-        let algo = find_by_id(AlgorithmId::Ed25519);
-        assert!("ed25519-typo".parse::<AlgorithmId>().is_err());
+        let algo = find_by_id(AlgorithmId::EcdsaP384Sha384);
+        assert!("ecdsa-secp384r1-typo".parse::<AlgorithmId>().is_err());
         assert!(matches!(
-            SignaturePolicy::empty().try_permit("ed25519-typo"),
+            SignaturePolicy::empty().try_permit("ecdsa-secp384r1-typo"),
             Err(Error::UnsupportedAlgorithm)
         ));
         assert!(matches!(
             SignaturePolicy::empty().try_permit(""),
             Err(Error::UnsupportedAlgorithm)
         ));
+        // No algorithm here is Ed25519.
+        assert!(matches!(
+            SignaturePolicy::empty().try_permit("ed25519"),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+        assert!(find_by_oid(crate::x509::oid::ID_ED25519).is_none());
+        assert!(find_by_tls_scheme(SignatureScheme::ED25519).is_none());
         let policy = SignaturePolicy::empty()
-            .try_permit("ed25519")
+            .try_permit("ecdsa-secp384r1-sha384")
             .unwrap()
-            .try_permit("ed25519")
+            .try_permit("ecdsa-secp384r1-sha384")
             .unwrap();
         assert!(policy.permits(Use::Handshake, algo, None));
     }
@@ -604,7 +612,7 @@ mod tests {
     /// documented one for each built-in signer.
     #[test]
     fn every_cert_signer_verifies_through_registry_and_policy() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::hash::Sha256;
         use crate::rng::HmacDrbg;
         use crate::rsa::BoxedRsaPrivateKey;
@@ -625,7 +633,6 @@ mod tests {
                 .into_iter()
                 .map(|c| BoxedEcdsaPrivateKey::try_generate(c, &mut rng).unwrap())
                 .collect();
-        let ed25519 = Ed25519PrivateKey::generate(&mut rng);
 
         // (signer, registry id the signature AlgorithmIdentifier must resolve
         // to under the subject key, permitted by modern()).
@@ -661,7 +668,6 @@ mod tests {
                 AlgorithmId::EcdsaSha512AnyCurve,
                 true
             ),
-            (CertSigner::Ed25519(&ed25519), AlgorithmId::Ed25519, true),
         ];
 
         for (signer, id, permitted) in &cases {
@@ -776,15 +782,22 @@ mod tests {
     /// PKCS#1 SHA-512 allowance needs an admitted `rsaEncryption` key.
     #[test]
     fn admit_key_refuses_other_key_types_and_sha512_needs_plain_rsa() {
-        use crate::rng::HmacDrbg;
         use crate::x509::PssRestriction;
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"admit-types", b"n", &[]);
         let policy = SignaturePolicy::modern();
         let x25519 = AnyPublicKey::X25519(crate::ec::X25519PublicKey::from_bytes([9; 32]));
         assert_eq!(policy.admit_key(&x25519), Err(Error::UnsupportedAlgorithm));
-        let ed =
-            AnyPublicKey::Ed25519(crate::ec::Ed25519PrivateKey::generate(&mut rng).public_key());
-        policy.admit_key(&ed).unwrap();
+        // An Ed25519 SubjectPublicKeyInfo names no key this crate has.
+        let ed25519 = crate::der::encode_sequence(
+            &[
+                crate::der::encode_sequence(&crate::der::oid_tlv(crate::x509::oid::ID_ED25519)),
+                crate::der::encode_bit_string(&[9; 32]),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            policy.key_from_spki(&ed25519).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
 
         let sha512 = find_by_id(AlgorithmId::Pkcs1Sha512);
         let k = rsa_key_of(2048);
@@ -800,6 +813,7 @@ mod tests {
             sha512,
             Some(&AnyPublicKey::Rsa(rsa_key_of(1024)))
         ));
-        assert!(!policy.permits(Use::Chain, sha512, Some(&ed)));
+        let ec = AnyPublicKey::Ecdsa(crate::test_util::p384_key(b"registry").public_key());
+        assert!(!policy.permits(Use::Chain, sha512, Some(&ec)));
     }
 }

@@ -5,9 +5,9 @@ fn malformed_alert_level_sends_decode_error_on_every_engine() {
     let malformed = [21, 3, 3, 0, 2, 7, 90];
     for mut peer in [
         Connection::client(&tls12_client_cfg()).unwrap(),
-        Connection::client(&tls13_client_cfg(None)).unwrap(),
+        Connection::client(&tls13_client_cfg()).unwrap(),
         Connection::server(&tls12_server_cfg()).unwrap(),
-        Connection::server(&tls13_server_cfg(false)).unwrap(),
+        Connection::server(&tls13_server_cfg()).unwrap(),
     ] {
         // Drain the ClientHello, if any.
         drop(peer.pop());
@@ -31,7 +31,7 @@ fn injected_close_notify_before_handshake_never_completes() {
 
     let clients = [
         ("client-1.2", tls12_client_cfg()),
-        ("client-1.3", tls13_client_cfg(None)),
+        ("client-1.3", tls13_client_cfg()),
         ("client-auto", auto_client_cfg()),
     ];
     for (name, cfg) in clients {
@@ -55,7 +55,7 @@ fn injected_close_notify_before_handshake_never_completes() {
 
     let servers = [
         ("server-1.2", tls12_server_cfg()),
-        ("server-1.3", tls13_server_cfg(false)),
+        ("server-1.3", tls13_server_cfg()),
     ];
     for (name, cfg) in servers {
         let mut s = Connection::server(&cfg).unwrap();

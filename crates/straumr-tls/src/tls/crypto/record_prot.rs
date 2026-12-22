@@ -54,14 +54,6 @@ impl RecordProtection {
     }
 }
 
-impl RecordProtection {
-    pub(crate) fn aead_seq(&self) -> Option<u64> {
-        match self {
-            RecordProtection::Aead(c) => Some(c.seq()),
-        }
-    }
-}
-
 impl From<RecordCrypter12> for RecordProtection {
     fn from(c: RecordCrypter12) -> Self {
         RecordProtection::Aead(Box::new(c))

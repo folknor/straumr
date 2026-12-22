@@ -5,7 +5,7 @@
 //! ```text
 //!              0
 //!              |
-//!   PSK ->  HKDF-Extract = Early Secret
+//!      0 ->  HKDF-Extract = Early Secret
 //!              |  +-> Derive-Secret(., "derived", "")
 //!              v
 //!  (EC)DHE -> HKDF-Extract = Handshake Secret
@@ -17,6 +17,9 @@
 //!                 +-> Derive-Secret(., "c ap traffic", CH..server Finished)
 //!                 +-> Derive-Secret(., "s ap traffic", CH..server Finished)
 //! ```
+//!
+//! There is no pre-shared key, so the Early Secret is the same for every
+//! connection of a hash.
 //!
 //! The negotiated cipher suite fixes the hash (SHA-256 or SHA-384), but that is
 //! not known until the `ServerHello` is processed. The primitives below are
@@ -44,7 +47,7 @@ const MAX_SECRET: usize = 80;
 /// Deliberately NOT `Copy`: the buffer is wiped on drop (the crate's
 /// volatile [`zeroize`](crate::zeroize) stores), so
 /// long-lived holders - `KeySchedule.secret`, the `Option<Secret>`
-/// traffic/exporter/resumption fields on the TLS 1.3
+/// traffic/exporter fields on the TLS 1.3
 /// engines - do not retain key material after teardown. (Like every
 /// drop-wipe, this scrubs the final resting place; intermediate moves can
 /// still leave transient stack copies behind.)
@@ -75,7 +78,7 @@ impl Secret {
 
 /// The hash function fixed by the negotiated cipher suite.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum HashAlg {
+pub(crate) enum HashAlg {
     /// SHA-256 (for `TLS_AES_128_GCM_SHA256`).
     Sha256,
     /// SHA-384 (for `TLS_AES_256_GCM_SHA384`).
@@ -102,7 +105,7 @@ pub(super) use with_suite_hash;
 
 impl HashAlg {
     /// The SHA-2 registry identity of this suite hash.
-    pub fn id(self) -> HashId {
+    pub(crate) fn id(self) -> HashId {
         with_suite_hash!(self, |D| D::ID)
     }
 
@@ -202,19 +205,12 @@ pub(crate) struct KeySchedule {
 }
 
 impl KeySchedule {
-    /// Starts the schedule at the Early Secret with no PSK
-    /// (`HKDF-Extract(0, 0)`).
+    /// Starts the schedule at the Early Secret, `HKDF-Extract(0, 0)`: with no
+    /// PSK, RFC 8446 §7.1 has a string of `Hash.length` zeros in its place.
     pub(crate) fn new(alg: HashAlg) -> Self {
         let zeros = crate::Zeroizing::new([0u8; MAX_SECRET]);
         let n = alg.output_len();
         let early = extract(alg, &[], &zeros[..n]);
-        KeySchedule { alg, secret: early }
-    }
-
-    /// Starts the schedule with a pre-shared key (`HKDF-Extract(0, psk)`).
-    /// Used by both PSK-only and PSK-with-ECDHE resumption flows.
-    pub(crate) fn with_psk(alg: HashAlg, psk: &[u8]) -> Self {
-        let early = extract(alg, &[], psk);
         KeySchedule { alg, secret: early }
     }
 
@@ -224,41 +220,10 @@ impl KeySchedule {
         self.secret.clone()
     }
 
-    /// `binder_key = Derive-Secret(Early Secret, label, "")` (RFC 8446
-    /// §4.2.11.2). `label` is `"res binder"` for resumption PSKs and
-    /// `"ext binder"` for external PSKs.
-    pub(crate) fn binder_key(&self, label: &[u8]) -> Secret {
-        let empty_hash = self.alg.hash(&[]);
-        derive_secret(
-            self.alg,
-            self.secret.as_slice(),
-            label,
-            empty_hash.as_slice(),
-        )
-    }
-
-    /// `client_early_traffic_secret` from `Hash(ClientHello)` - used by
-    /// 0-RTT writes before ServerHello arrives.
-    pub(crate) fn client_early_traffic_secret(&self, transcript: &[u8]) -> Secret {
-        derive_secret(self.alg, self.secret.as_slice(), b"c e traffic", transcript)
-    }
-
     /// Advances Early → Handshake Secret with the (EC)DHE shared secret.
     pub(crate) fn enter_handshake(&mut self, ecdhe: &[u8]) {
         let derived = self.derive_for_next();
         self.secret = extract(self.alg, derived.as_slice(), ecdhe);
-    }
-
-    /// Advances Early → Handshake Secret for PSK-only key exchange
-    /// (`psk_ke`): RFC 8446 §7.1, "if a given secret is not available, then
-    /// the 0-value consisting of a string of Hash.length bytes set to zeros
-    /// is used" - here the (EC)DHE input. The PSK in the Early Secret is
-    /// then the only secret the traffic keys depend on, which is why this
-    /// mode has no forward secrecy.
-    pub(crate) fn enter_handshake_psk_only(&mut self) {
-        let zeros = crate::Zeroizing::new([0u8; MAX_SECRET]);
-        let n = self.alg.output_len();
-        self.enter_handshake(&zeros[..n]);
     }
 
     /// Advances Handshake → Master Secret (extract with a zero IKM).
@@ -326,36 +291,6 @@ impl KeySchedule {
     pub(crate) fn exporter_master_secret(&self, transcript: &[u8]) -> Secret {
         derive_secret(self.alg, self.secret.as_slice(), b"exp master", transcript)
     }
-
-    /// `resumption_master_secret` from `Hash(CH..client Finished)` - the
-    /// seed for future-session PSKs (RFC 8446 §7.1). The actual PSK is
-    /// `HKDF-Expand-Label(rms, "resumption", ticket_nonce, Hash.length)`.
-    pub(crate) fn resumption_master_secret(&self, transcript: &[u8]) -> Secret {
-        derive_secret(self.alg, self.secret.as_slice(), b"res master", transcript)
-    }
-}
-
-/// Derives a PSK from a `resumption_master_secret` and a per-ticket nonce.
-pub(crate) fn psk_from_resumption(alg: HashAlg, rms: &Secret, ticket_nonce: &[u8], out: &mut [u8]) {
-    expand_label_dyn(alg, rms.as_slice(), b"resumption", ticket_nonce, out);
-}
-
-/// RFC 8446 §4.2.11.2. On retry the prefix includes message_hash and HRR.
-/// The label separates resumption, external and imported PSKs.
-pub(crate) fn psk_binder(
-    hash: HashAlg,
-    psk: &[u8],
-    label: &[u8],
-    prefix: &[u8],
-    truncated: &[u8],
-) -> Secret {
-    let key = KeySchedule::with_psk(hash, psk).binder_key(label);
-    with_suite_hash!(hash, |D| {
-        let mut transcript = D::new();
-        transcript.update(prefix);
-        transcript.update(truncated);
-        finished_verify_data(hash, &key, transcript.finalize().as_ref())
-    })
 }
 
 /// RFC 8446 §7.5 TLS-Exporter: derives application-layer keying material
@@ -559,51 +494,6 @@ mod tests {
             ks.secret.as_slice(),
             &from_hex::<32>("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")[..]
         );
-    }
-
-    /// PSK / resumption plumbing self-consistency: with a fixed PSK and
-    /// transcript, the derived `binder_key`, `client_early_traffic_secret`,
-    /// `resumption_master_secret`, and `psk_from_resumption` are all
-    /// deterministic and distinct.
-    #[test]
-    fn psk_resumption_plumbing_self_consistent() {
-        let alg = HashAlg::Sha256;
-        let psk = [0x42u8; 32];
-        let transcript_ch = [0xa1u8; 32];
-        let transcript_ch_cf = [0xb2u8; 32];
-
-        let mut ks = KeySchedule::with_psk(alg, &psk);
-
-        // Binder keys differ for resumption vs external PSKs.
-        let res_bk = ks.binder_key(b"res binder");
-        let ext_bk = ks.binder_key(b"ext binder");
-        assert_ne!(res_bk.as_slice(), ext_bk.as_slice());
-
-        // `finished_key` derives a different secret again.
-        let bfk = finished_key(alg, &res_bk);
-        assert_ne!(bfk.as_slice(), res_bk.as_slice());
-
-        // client_early_traffic_secret over Hash(CH).
-        let cets = ks.client_early_traffic_secret(&transcript_ch);
-        assert_ne!(cets.as_slice(), res_bk.as_slice());
-
-        // Advance through the normal handshake (ECDHE = zeros for the test).
-        ks.enter_handshake(&[0u8; 32]);
-        ks.enter_master();
-
-        // resumption_master_secret over Hash(CH..client Finished).
-        let rms = ks.resumption_master_secret(&transcript_ch_cf);
-
-        // Derive a per-ticket PSK from RMS with a known nonce.
-        let mut psk_out = [0u8; 32];
-        psk_from_resumption(alg, &rms, &[1, 2, 3, 4], &mut psk_out);
-        // Same nonce -> same PSK; different nonce -> different PSK.
-        let mut psk_out2 = [0u8; 32];
-        psk_from_resumption(alg, &rms, &[1, 2, 3, 4], &mut psk_out2);
-        assert_eq!(psk_out, psk_out2);
-        let mut psk_other = [0u8; 32];
-        psk_from_resumption(alg, &rms, &[1, 2, 3, 5], &mut psk_other);
-        assert_ne!(psk_out, psk_other);
     }
 
     /// RFC 8446 §7.5: the exporter's `out` and `label` are caller-supplied.

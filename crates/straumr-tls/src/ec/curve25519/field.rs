@@ -1,7 +1,4 @@
-//! The edwards25519 base field GF(2²⁵⁵−19) and curve constants.
-//!
-//! This is the field backend of Ed25519 ([`crate::ec::ed25519`]) and
-//! X25519.
+//! The field GF(2²⁵⁵−19) of X25519 ([`crate::ec::x25519`]).
 //!
 //! Field elements use the classic unsaturated **5×51-bit limb**
 //! representation (as in curve25519-donna / dalek's `FieldElement51`): an
@@ -27,10 +24,9 @@
 
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
-use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
+use crate::ct::{Choice, ConstantTimeEq};
 
-/// The saturated 4×u64 integer type used for order-`L` scalars and for
-/// byte-level canonicity checks (`< p`, `< L`) on wire encodings.
+/// The saturated 4×u64 integer the inversion works on.
 pub(crate) type ScalarInt = Uint<4>;
 
 /// `p` prepared for constant-time safegcd inversion ([`Fe::invert`]).
@@ -60,46 +56,17 @@ const TWO_P: [u64; 5] = [
     0xffffffffffffe,
 ];
 
-/// `4·p` spread as five per-limb constants, the bias of
-/// [`Fe::sub_lazy_wide`].
-const FOUR_P: [u64; 5] = [
-    0x1fffffffffffb4,
-    0x1ffffffffffffc,
-    0x1ffffffffffffc,
-    0x1ffffffffffffc,
-    0x1ffffffffffffc,
-];
-
 /// A field element of GF(2²⁵⁵−19) in unsaturated 5×51-bit limb form.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Fe(pub(crate) [u64; 5]);
 
-/// `p = 2²⁵⁵ − 19` as a saturated integer (for canonicity checks).
+/// `p = 2²⁵⁵ − 19` as a saturated integer.
 pub(crate) const P_INT: ScalarInt = ScalarInt::from_limbs([
     0xffffffffffffffed,
     0xffffffffffffffff,
     0xffffffffffffffff,
     0x7fffffffffffffff,
 ]);
-
-/// The group order `L = 2²⁵² + 27742317777372353535851937790883648493`.
-pub(crate) const L_INT: ScalarInt = ScalarInt::from_limbs([
-    0x5812631a5cf5d3ed,
-    0x14def9dea2f79cd6,
-    0x0000000000000000,
-    0x1000000000000000,
-]);
-
-/// The standard base point `B`, as its 32-byte RFC 8032 encoding (`y = 4/5`,
-/// with an even `x`).
-// The library takes `B` from `point::BASE_AFFINE`; the encoding only
-// cross-checks it in tests.
-#[cfg(test)]
-pub(crate) const BASE_ENC: [u8; 32] = {
-    let mut b = [0x66u8; 32];
-    b[0] = 0x58;
-    b
-};
 
 #[inline(always)]
 fn m(a: u64, b: u64) -> u128 {
@@ -135,32 +102,16 @@ impl Fe {
     pub(crate) const ZERO: Fe = Fe([0; 5]);
     /// The multiplicative identity `1`.
     pub(crate) const ONE: Fe = Fe([1, 0, 0, 0, 0]);
-    /// The curve constant `d = −121665/121666 mod p`. Verified by
-    /// `tests::curve_constants_recompute`.
-    pub(crate) const D: Fe = Fe([
-        0x34dca135978a3,
-        0x1a8283b156ebd,
-        0x5e7a26001c029,
-        0x739c663a03cbb,
-        0x52036cee2b6ff,
-    ]);
-    /// `2·d mod p` (for the HWCD addition formula). Verified by
-    /// `tests::curve_constants_recompute`.
+    /// `2·d mod p` for the curve constant `d = −121665/121666`, which the
+    /// comb's tables hold multiplied in. Verified by
+    /// `tests::d2_and_p_recompute`.
+    #[cfg(test)]
     pub(crate) const D2: Fe = Fe([
         0x69b9426b2f159,
         0x35050762add7a,
         0x3cf44c0038052,
         0x6738cc7407977,
         0x2406d9dc56dff,
-    ]);
-    /// `√−1 = 2^((p−1)/4) mod p` (for point decompression / sqrt_ratio).
-    /// Verified by `tests::curve_constants_recompute`.
-    pub(crate) const SQRT_M1: Fe = Fe([
-        0x61b274a0ea0b0,
-        0x0d5a5fc8f189d,
-        0x7ef5e9cbd0c60,
-        0x78595a6804c9e,
-        0x2b8324804fc1d,
     ]);
 
     /// A small integer as a field element.
@@ -193,10 +144,9 @@ impl Fe {
 
     /// Parses a 32-byte little-endian encoding. The top bit (bit 255) is
     /// ignored, so the value is `< 2^255`; it is **not** required to be a
-    /// canonical residue `< p` (the lazy representation is closed over
-    /// non-canonical inputs, and [`Self::to_bytes`] canonicalizes on the way
-    /// out). Callers that must reject non-canonical encodings check the raw
-    /// bytes against [`P_INT`] first.
+    /// canonical residue `< p`: the lazy representation is closed over
+    /// non-canonical inputs, which RFC 7748 accepts, and [`Self::to_bytes`]
+    /// canonicalizes on the way out.
     pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Fe {
         #[inline(always)]
         fn load8(b: &[u8]) -> u64 {
@@ -314,24 +264,6 @@ impl Fe {
         ])
     }
 
-    /// `self − rhs` **without** the carry pass, with a `4·p` bias (limb 0
-    /// `2^53 − 76`, the others `2^53 − 4`) for a subtrahend that is itself a
-    /// lazy sum or difference: `rhs` limbs must be `≤ 2^53 − 76` and `self`
-    /// limbs `< 2^53`; the result's limbs are `< 2^54`. Same consumer
-    /// contract as [`Self::add_lazy`].
-    #[inline(always)]
-    pub(crate) fn sub_lazy_wide(&self, rhs: &Fe) -> Fe {
-        let a = &self.0;
-        let b = &rhs.0;
-        Fe([
-            (a[0] + FOUR_P[0]) - b[0],
-            (a[1] + FOUR_P[1]) - b[1],
-            (a[2] + FOUR_P[2]) - b[2],
-            (a[3] + FOUR_P[3]) - b[3],
-            (a[4] + FOUR_P[4]) - b[4],
-        ])
-    }
-
     /// `−self`, reduced.
     #[inline]
     pub(crate) fn neg(&self) -> Fe {
@@ -410,7 +342,7 @@ impl Fe {
     }
 
     /// `self^(2^k)`: `k` back-to-back squarings.
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn sqn(&self, k: u32) -> Fe {
         let mut r = self.sq();
         for _ in 1..k {
@@ -419,9 +351,10 @@ impl Fe {
         r
     }
 
-    /// The shared prefix of the two public-exponent chains: returns
+    /// The prefix of [`Self::invert_fermat`]: returns
     /// `(self^(2^250 − 1), self^11)` (the classic curve25519-donna /
     /// Bernstein addition chain).
+    #[cfg(test)]
     fn pow22501(&self) -> (Fe, Fe) {
         let z2 = self.sq(); // 2
         let z9 = z2.sqn(2).mul(self); // 9
@@ -494,33 +427,6 @@ impl Fe {
         Fe(out)
     }
 
-    /// `self^((p−5)/8) = self^(2^252 − 3)`, the candidate-root exponent used
-    /// by `sqrt_ratio_i`. Same fixed addition chain discipline as
-    /// [`Self::invert`].
-    pub(crate) fn pow_p58(&self) -> Fe {
-        let (z2_250_0, _) = self.pow22501();
-        z2_250_0.sqn(2).mul(self) // 2^252 − 3
-    }
-
-    /// Constant-time equality (compares canonical encodings).
-    #[inline]
-    pub(crate) fn ct_eq_fe(&self, other: &Fe) -> Choice {
-        self.to_bytes().ct_eq(&other.to_bytes())
-    }
-
-    /// Constant-time zero test (on the canonical residue).
-    #[inline]
-    pub(crate) fn is_zero(&self) -> Choice {
-        self.to_bytes().ct_eq(&[0u8; 32])
-    }
-
-    /// Whether the canonical residue is odd (its least-significant bit) -
-    /// the "sign" bit in encodings. Constant-time.
-    #[inline]
-    pub(crate) fn is_negative(&self) -> Choice {
-        Choice::from(self.to_bytes()[0] & 1)
-    }
-
     /// `a` when `mask` is all-ones, `b` when it is zero. `mask` must come
     /// from [`mask_from_bit`] / [`eq_mask`] (already behind the barrier);
     /// this applies it limbwise with no further barrier.
@@ -549,23 +455,11 @@ impl Fe {
     }
 }
 
-impl ConditionallySelectable for Fe {
-    #[inline]
-    fn conditional_select(a: &Fe, b: &Fe, choice: Choice) -> Fe {
-        Fe::select(a, b, mask_from_bit(choice.unwrap_u8() as u64))
-    }
-
-    #[inline]
-    #[cfg(test)]
-    fn conditional_swap(a: &mut Fe, b: &mut Fe, choice: Choice) {
-        Fe::cswap(a, b, mask_from_bit(choice.unwrap_u8() as u64));
-    }
-}
-
+/// Compares the canonical encodings.
 impl ConstantTimeEq for Fe {
     #[inline]
     fn ct_eq(&self, other: &Fe) -> Choice {
-        self.ct_eq_fe(other)
+        self.to_bytes().ct_eq(&other.to_bytes())
     }
 }
 
@@ -575,130 +469,6 @@ impl crate::zeroize::Zeroize for Fe {
     #[inline]
     fn zeroize(&mut self) {
         self.0.zeroize();
-    }
-}
-
-/// The edwards25519 field context: curve constants (compile-time literals,
-/// verified by an always-on test) plus the order-`L` integers for the scalar
-/// side. Constructing it is trivial - no field ops are performed.
-pub(crate) struct Field {
-    /// `1`.
-    pub(crate) one: Fe,
-    /// The curve constant `d`.
-    pub(crate) d: Fe,
-    /// `√−1 mod p` (for point decompression).
-    pub(crate) sqrtm1: Fe,
-    /// The prime `p`, as a saturated integer for encoding canonicity checks.
-    pub(crate) p: ScalarInt,
-    /// The group order `L`.
-    pub(crate) l: ScalarInt,
-}
-
-impl Field {
-    pub(crate) fn new() -> Self {
-        Field {
-            one: Fe::ONE,
-            d: Fe::D,
-            sqrtm1: Fe::SQRT_M1,
-            p: P_INT,
-            l: L_INT,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn mul(&self, a: Fe, b: Fe) -> Fe {
-        a.mul(&b)
-    }
-    #[inline]
-    pub(crate) fn sq(&self, a: Fe) -> Fe {
-        a.sq()
-    }
-    #[inline]
-    pub(crate) fn add(&self, a: Fe, b: Fe) -> Fe {
-        a.add(&b)
-    }
-    #[inline]
-    pub(crate) fn sub(&self, a: Fe, b: Fe) -> Fe {
-        a.sub(&b)
-    }
-    #[inline]
-    pub(crate) fn neg(&self, a: Fe) -> Fe {
-        a.neg()
-    }
-    #[inline]
-    pub(crate) fn inv(&self, a: Fe) -> Fe {
-        a.invert()
-    }
-
-    /// Tests (constant-time) whether the canonical residue of the element is
-    /// odd (its least-significant bit). Used as the "sign" bit in encodings.
-    #[inline]
-    pub(crate) fn is_negative(&self, a: Fe) -> Choice {
-        a.is_negative()
-    }
-
-    /// Constant-time equality of two field elements (as residues).
-    #[inline]
-    pub(crate) fn ct_eq(&self, a: Fe, b: Fe) -> Choice {
-        a.ct_eq_fe(&b)
-    }
-
-    /// Conditionally negates `a` (in place semantics by return) when `c` is set.
-    #[inline]
-    pub(crate) fn conditional_negate(&self, a: Fe, c: Choice) -> Fe {
-        Fe::conditional_select(&a.neg(), &a, c)
-    }
-
-    /// The named RFC 9496 §3.1.3 "square root of `u/v`" routine.
-    ///
-    /// Computes a candidate `r = (u/v)^((p+3)/8)` (as `u·v³·(u·v⁷)^((p−5)/8)`)
-    /// and corrects it by `√−1` when needed. Returns `(was_square, r)` exactly
-    /// per the RFC:
-    ///
-    /// - if `v` is nonzero and `u/v` is square, `was_square` is true and
-    ///   `r = +√(u/v)` (the non-negative root);
-    /// - if `v` is nonzero and `u/v` is not square, `was_square` is false and
-    ///   `r = +√(i·u/v)` with `i = √−1` (the non-negative root);
-    /// - if `u = 0`, `was_square` is true and `r = 0`;
-    /// - if `v = 0` (and `u ≠ 0`), `was_square` is false and `r = 0`.
-    ///
-    /// The returned `r` is always non-negative (even least-significant bit).
-    /// Ed25519 point decompression calls it and re-imposes its own sign bit
-    /// afterwards, so the normalization is harmless there.
-    pub(crate) fn sqrt_ratio_i(&self, u: Fe, v: Fe) -> (Choice, Fe) {
-        // candidate r = u·v³·(u·v⁷)^((p−5)/8)
-        let v3 = self.mul(self.sq(v), v);
-        let v7 = self.mul(self.sq(v3), v);
-        let pw = self.mul(u, v7).pow_p58();
-        let r = self.mul(self.mul(u, v3), pw);
-
-        // check = v·r²; compare against ±u and ±i·u.
-        let check = self.mul(v, self.sq(r));
-        let neg_u = self.neg(u);
-        let i_u = self.mul(self.sqrtm1, u);
-        let neg_i_u = self.neg(i_u);
-
-        let correct_sign = self.ct_eq(check, u);
-        let flipped_sign = self.ct_eq(check, neg_u);
-        let flipped_sign_i = self.ct_eq(check, neg_i_u);
-
-        // r·√−1 is used in the non-square (or i-flipped) branch.
-        let r_prime = self.mul(self.sqrtm1, r);
-        let use_r_prime = flipped_sign | flipped_sign_i;
-        let r = Fe::conditional_select(&r_prime, &r, use_r_prime);
-
-        // Normalize to the non-negative root.
-        let r = self.abs(r);
-
-        let was_square = correct_sign | flipped_sign;
-        (was_square, r)
-    }
-
-    /// The non-negative representative `|a|`: negates `a` iff its canonical
-    /// residue is odd. Constant-time. (RFC 9496 `CT_ABS`.)
-    #[inline]
-    pub(crate) fn abs(&self, a: Fe) -> Fe {
-        self.conditional_negate(a, self.is_negative(a))
     }
 }
 
@@ -789,11 +559,9 @@ mod tests {
     }
 
     #[test]
-    fn curve_constants_recompute() {
-        // d = −121665/121666 mod p, d2 = 2d, sqrtm1 = 2^((p−1)/4) - recompute
-        // all three with the new arithmetic itself plus the independent
-        // Montgomery oracle, so the compile-time literals are verified, not
-        // trusted.
+    fn d2_and_p_recompute() {
+        // Recomputed with the independent Montgomery oracle, so the
+        // compile-time literals are verified, not trusted.
         let o = Oracle::new();
         let n121665 = ScalarInt::from_u64(121665);
         let n121666 = ScalarInt::from_u64(121666);
@@ -803,33 +571,12 @@ mod tests {
             &ScalarInt::ZERO,
             &o.fp.mont_mul(&o.fp.to_mont(&n121665), &inv121666),
         );
-        assert_eq!(o.out(&d), Fe::D.to_bytes(), "D literal mismatch");
         let d2 = o.fp.add_mod(&d, &d);
         assert_eq!(o.out(&d2), Fe::D2.to_bytes(), "D2 literal mismatch");
-        // sqrtm1² == −1, and sqrtm1 matches 2^((p−1)/4).
-        let p_minus_1_div_4 = P_INT.wrapping_sub(&ScalarInt::ONE).shr1().shr1();
-        let s = o.pow(&o.fp.to_mont(&ScalarInt::from_u64(2)), &p_minus_1_div_4);
-        assert_eq!(
-            o.out(&s),
-            Fe::SQRT_M1.to_bytes(),
-            "SQRT_M1 literal mismatch"
-        );
-        let neg1 = Fe::ONE.neg();
-        assert!(
-            bool::from(Fe::SQRT_M1.sq().ct_eq_fe(&neg1)),
-            "sqrtm1² != −1"
-        );
-        // The saturated integer constants match their defining values.
         assert_eq!(
             P_INT,
             crate::bignum::Uint::<4>::from_be_hex_const(
                 "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"
-            )
-        );
-        assert_eq!(
-            L_INT,
-            crate::bignum::Uint::<4>::from_be_hex_const(
-                "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"
             )
         );
     }
@@ -881,16 +628,6 @@ mod tests {
                     "mul_small({k}) mismatch"
                 );
             }
-            let p_58 = P_INT
-                .wrapping_sub(&ScalarInt::from_u64(5))
-                .shr1()
-                .shr1()
-                .shr1();
-            assert_eq!(
-                a.pow_p58().to_bytes(),
-                o.out(&o.pow(&am, &p_58)),
-                "pow_p58 (addition chain) != generic pow"
-            );
             // Round-trip canonicalization.
             assert_eq!(fe(&a.to_bytes()).to_bytes(), a.to_bytes());
 
@@ -942,8 +679,7 @@ mod tests {
     ///   single-max, random below `2^54`), plus every reduced edge value
     ///   (0, 1, p − 1, p, p + 1, 2p − 1, 2^255 − 1);
     /// - `add_lazy` / `sub_lazy` on reduced operands at the reduced-output
-    ///   bound `2^51 + 2^13`, and `sub_lazy_wide` with a lazy-sum
-    ///   subtrahend, each result then fed through `mul` (their only
+    ///   bound `2^51 + 2^13`, each result then fed through `mul` (their only
     ///   consumer) and checked;
     /// - every output's limbs against the `< 2^51 + 2^13` invariant.
     #[test]
@@ -1014,8 +750,6 @@ mod tests {
             // Mix of random reduced elements and ones pushed to the bound.
             *slot = Fe(r).sq().0;
         }
-        let probe = Fe(rand_below(51));
-        let vprobe = oracle_value(&o, &probe.0);
         for a in &red {
             let (fa, va) = (Fe(*a), oracle_value(&o, a));
             for b in &red {
@@ -1032,59 +766,6 @@ mod tests {
                     sum.mul(&diff).to_bytes(),
                     o.out(&o.fp.mont_mul(&vsum, &vdiff)),
                     "mul of lazy operands"
-                );
-                // A lazy sum (or 2p-biased difference) as the subtrahend of
-                // the wide subtraction, minuend another lazy sum.
-                for sub in [sum, diff] {
-                    let w = sum.sub_lazy_wide(&sub);
-                    assert!(w.0.iter().all(|&l| l < 1 << 54));
-                    let vw = o.fp.sub_mod(&vsum, &oracle_value(&o, &sub.0));
-                    assert_eq!(oracle_value(&o, &w.0), vw, "sub_lazy_wide");
-                    assert_eq!(
-                        w.mul(&probe).to_bytes(),
-                        o.out(&o.fp.mont_mul(&vw, &vprobe)),
-                        "mul of a wide difference"
-                    );
-                    assert_eq!(w.sq().to_bytes(), o.out(&o.fp.mont_sqr(&vw)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn sqrt_ratio_i_semantics() {
-        // Spot-check the four RFC 9496 cases plus random squares/non-squares
-        // against first principles (v·r² ∈ {u, i·u}).
-        let f = Field::new();
-        let mut rng = HmacDrbg::<Sha256>::new(b"fe51-sqrt-ratio", b"nonce", &[]);
-
-        // u = 0 → (true, 0).
-        let (ok, r) = f.sqrt_ratio_i(Fe::ZERO, Fe::from_u64(3));
-        assert!(bool::from(ok));
-        assert!(bool::from(r.is_zero()));
-        // v = 0, u ≠ 0 → (false, 0).
-        let (ok, r) = f.sqrt_ratio_i(Fe::from_u64(3), Fe::ZERO);
-        assert!(!bool::from(ok));
-        assert!(bool::from(r.is_zero()));
-
-        for _ in 0..32 {
-            let mut ub = [0u8; 32];
-            let mut vb = [0u8; 32];
-            rng.fill_bytes(&mut ub);
-            rng.fill_bytes(&mut vb);
-            let u = fe(&ub);
-            let v = fe(&vb);
-            let (was_square, r) = f.sqrt_ratio_i(u, v);
-            // r is the non-negative root.
-            assert!(!bool::from(r.is_negative()));
-            let vr2 = f.mul(v, r.sq());
-            if bool::from(was_square) {
-                assert!(bool::from(f.ct_eq(vr2, u)), "v·r² != u for square case");
-            } else {
-                let iu = f.mul(f.sqrtm1, u);
-                assert!(
-                    bool::from(f.ct_eq(vr2, iu)),
-                    "v·r² != i·u for non-square case"
                 );
             }
         }

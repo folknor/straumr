@@ -41,7 +41,7 @@ use straumr_tls::{
     ec::BoxedEcdsaPrivateKey,
     rng::{CryptoRng, OsRng, RngCore},
     rsa::BoxedRsaPrivateKey,
-    tls::{self, Config, ConfigBuilder, Connection, ProtocolVersion, Secret32, SigningKey},
+    tls::{self, Config, ConfigBuilder, Connection, ProtocolVersion, SigningKey},
     x509::{AnyPrivateKey, Certificate, Pkcs8ReadOptions, Time, Validity},
 };
 
@@ -151,7 +151,6 @@ impl Identity {
         let key = match key {
             AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
             AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
-            AnyPrivateKey::Ed25519(key) => SigningKey::Ed25519(key),
             _ => return Err(invalid("the private key cannot sign")),
         };
         let identity = tls::Identity::new(chain, key);
@@ -274,19 +273,10 @@ impl Acceptor {
 
     /// Swap the certificate. Handshakes that start later use it. Connections
     /// and handshakes under way keep the old one. Whatever was stapled to the
-    /// old certificate goes with it, and tickets issued under it stop working.
-    /// On error nothing changes.
+    /// old certificate goes with it. On error nothing changes.
     pub fn set_identity(&self, identity: Identity) -> io::Result<()> {
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let mut config = slot.to_builder().replace_identity(identity.0);
-        if slot.has_ticket_key() {
-            let mut key = Secret32::zeroed();
-            slot.entropy_source()
-                .ok_or_else(|| io::Error::other("missing TLS entropy source"))?
-                .try_fill(key.as_mut_bytes())
-                .map_err(io::Error::other)?;
-            config = config.ticket_key(key);
-        }
+        let config = slot.to_builder().replace_identity(identity.0);
         *slot = prepare(config)?;
         Ok(())
     }
@@ -341,68 +331,22 @@ fn prepare(builder: ConfigBuilder) -> io::Result<Arc<Config>> {
     let builder = config
         .to_builder()
         .alpn(crate::exchange::listener_alpn(config.alpn_protocols())?);
-    // The streams never read early data. Accepting it would lose requests.
-    let config = builder.max_early_data(0).build().map_err(invalid)?;
+    let config = builder.build().map_err(invalid)?;
     Connection::server(&config).map_err(invalid)?;
     Ok(Arc::new(config))
 }
 
 #[cfg(test)]
-mod entropy_tests {
+mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use straumr_tls::{
-        hash::Sha256,
-        rng::{HmacDrbg, RngError},
-    };
-
-    /// Fails on demand, and counts the ticket-key-sized draws it served.
-    struct TicketEntropy(AtomicBool, AtomicUsize);
-    impl tls::EntropySource for TicketEntropy {
-        fn fill(&self, _: &mut [u8]) {
-            panic!("ticket rotation called the infallible entropy API");
-        }
-
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
-            if self.0.load(Ordering::Relaxed) {
-                return Err(RngError::Unavailable);
-            }
-            if dest.len() == 32 {
-                self.1.fetch_add(1, Ordering::Relaxed);
-            }
-            dest.fill(0x9a);
-            Ok(())
-        }
-    }
 
     #[test]
-    fn identity_rotation_uses_configured_ticket_entropy_and_is_atomic() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"ticket rotation fixture", b"nonce", &[]);
-        let identity =
-            Identity::self_signed_with_sources(&["localhost"], &tls::SystemClock, &mut rng)
-                .unwrap();
-        let entropy = Arc::new(TicketEntropy(AtomicBool::new(false), AtomicUsize::new(0)));
-        let source = Arc::clone(&entropy);
-        let config = Config::builder()
-            .rng(source)
-            .ticket_key([0x33; 32])
-            .build()
-            .unwrap();
-        let acceptor = Acceptor::with_config(&config, identity.clone()).unwrap();
-        let before = entropy.1.load(Ordering::Relaxed);
-        acceptor.set_identity(identity.clone()).unwrap();
-        let saved = acceptor.0.read().unwrap().clone();
-        // The new ticket key came from the configured source, once.
-        assert_eq!(entropy.1.load(Ordering::Relaxed), before + 1);
-        assert!(saved.has_ticket_key());
-        entropy.0.store(true, Ordering::Relaxed);
-        let error = acceptor.set_identity(identity).unwrap_err();
-        assert!(
-            error
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<RngError>())
-                .is_some()
-        );
-        assert!(Arc::ptr_eq(&saved, &acceptor.0.read().unwrap()));
+    fn a_refused_identity_leaves_the_old_one() {
+        let identity = Identity::self_signed(&["localhost"]).unwrap();
+        let acceptor = Acceptor::new(identity.clone()).unwrap();
+        let before = Arc::clone(&acceptor.0.read().unwrap());
+        let bare = Identity(tls::Identity::new(Vec::new(), identity.0.key));
+        acceptor.set_identity(bare).unwrap_err();
+        assert!(Arc::ptr_eq(&before, &acceptor.0.read().unwrap()));
     }
 }

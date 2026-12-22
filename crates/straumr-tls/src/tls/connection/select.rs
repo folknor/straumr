@@ -102,7 +102,7 @@ impl ServerSelector {
 impl SessionEngine for ServerSelector {
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
         // Resolve first, bound what is retained afterwards: one `feed`
-        // carrying a complete ClientHello followed by a large 0-RTT flight
+        // carrying a complete ClientHello followed by a lot of early data
         // is legitimate and resolves on the spot (the peeker copies no more
         // than the ClientHello itself), so the bound must only apply to
         // bytes still held for a later replay.
@@ -319,12 +319,6 @@ impl SessionEngine for ClientSelector {
             negotiated.version = None;
         }
         negotiated
-    }
-    fn write_early_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.live_mut().write_early_data(data)
-    }
-    fn take_session(&mut self) -> Option<super::super::conn::ResumptionSessionKind> {
-        self.live_mut().take_session()
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         self.live().pending_signature()

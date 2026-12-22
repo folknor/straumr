@@ -17,20 +17,22 @@ use super::super::crypto::{
     next_traffic_secret,
 };
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::records::RecordBuffers;
 use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
+
+/// The five bytes in front of every record.
+const RECORD_HEADER_LEN: usize = 5;
+
 /// A decoded inbound message handed to the state machine.
 pub(crate) enum Incoming {
     /// A complete handshake message, including its 4-byte header.
     Handshake(Vec<u8>),
-    /// Application data arrived and is buffered for the reader (or, under
-    /// accepted 0-RTT, quarantined as early data). The read epoch already
-    /// decided it was allowed; see [`ReadEpoch`].
+    /// Application data arrived and is buffered for the reader. The read
+    /// epoch already decided it was allowed; see [`ReadEpoch`].
     ApplicationData,
     /// An alert from the peer.
     Alert(Alert),
@@ -41,9 +43,8 @@ pub(crate) enum Incoming {
 /// Every receive rule of TLS 1.3 is a function of this one state: the RFC
 /// 8446 §5 middlebox `change_cipher_spec` window, whether decrypted
 /// application plaintext may reach the application (only once the peer is
-/// authenticated), whether it is replayable 0-RTT to quarantine, the RFC 8446
-/// §4.2.10 budget for skipping rejected early data, and the RFC 8449 limit we
-/// enforce on inbound records. The engines move it forward with the
+/// authenticated), the RFC 8446 §4.2.10 budget for skipping early data, and
+/// the RFC 8449 limit we enforce on inbound records. The engines move it forward with the
 /// `ConnectionCore` transitions as the handshake selects keys and limits.
 enum ReadEpoch {
     /// A server before the first ClientHello: plaintext, and a
@@ -51,22 +52,12 @@ enum ReadEpoch {
     /// unexpected record (RFC 8446 §5).
     AwaitingHello,
     /// Plaintext after a hello was sent or received. `skip` is armed by a
-    /// server that answered a 0-RTT ClientHello with HelloRetryRequest or
-    /// declined its early data: those records are discarded within the
-    /// budget (RFC 8446 §4.2.10), and the budget carries into the handshake
-    /// epoch without being replenished.
+    /// server whose client offered early data, which is always declined: its
+    /// records are discarded within the budget (RFC 8446 §4.2.10). After a
+    /// HelloRetryRequest the window ends with the first byte of the second
+    /// ClientHello, which the client sends when its early data is out.
+    /// Otherwise what is left of the budget goes on into the handshake epoch.
     Plaintext { skip: Option<usize> },
-    /// The server accepted 0-RTT: records open under
-    /// `client_early_traffic_secret`, their plaintext is quarantined from
-    /// the 1-RTT stream and debited from `remaining` (`max_early_data_size`).
-    /// `inbound_limit` belongs to the ticket. `EndOfEarlyData` installs
-    /// both the staged client handshake key and its new limit from `next`.
-    EarlyData {
-        crypter: RecordCrypter,
-        remaining: u32,
-        inbound_limit: Option<crate::tls::RecordSizeLimit>,
-        next: Option<Box<(RecordCrypter, Option<crate::tls::RecordSizeLimit>)>>,
-    },
     /// The peer's handshake traffic key. Application data is refused: the
     /// peer is not authenticated. `peer_finished` is set once its Finished
     /// was verified, after which no `change_cipher_spec` may arrive.
@@ -100,9 +91,7 @@ impl ReadEpoch {
                 *largest = (*largest).max(len);
                 *inbound_limit
             }
-            Self::EarlyData { inbound_limit, .. } | Self::Application { inbound_limit, .. } => {
-                *inbound_limit
-            }
+            Self::Application { inbound_limit, .. } => *inbound_limit,
             Self::AwaitingHello | Self::Plaintext { .. } => return Err(Error::InappropriateState),
         };
         if limit.is_some_and(|limit| !limit.accepts_inbound(ProtocolVersion::TLSv1_3, len)) {
@@ -114,18 +103,18 @@ impl ReadEpoch {
     fn crypter(&self) -> Option<&RecordCrypter> {
         match self {
             ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. } => None,
-            ReadEpoch::EarlyData { crypter, .. }
-            | ReadEpoch::Handshake { crypter, .. }
-            | ReadEpoch::Application { crypter, .. } => Some(crypter),
+            ReadEpoch::Handshake { crypter, .. } | ReadEpoch::Application { crypter, .. } => {
+                Some(crypter)
+            }
         }
     }
 
     fn crypter_mut(&mut self) -> Option<&mut RecordCrypter> {
         match self {
             ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. } => None,
-            ReadEpoch::EarlyData { crypter, .. }
-            | ReadEpoch::Handshake { crypter, .. }
-            | ReadEpoch::Application { crypter, .. } => Some(crypter),
+            ReadEpoch::Handshake { crypter, .. } | ReadEpoch::Application { crypter, .. } => {
+                Some(crypter)
+            }
         }
     }
 
@@ -136,7 +125,6 @@ impl ReadEpoch {
         matches!(
             self,
             ReadEpoch::Plaintext { .. }
-                | ReadEpoch::EarlyData { .. }
                 | ReadEpoch::Handshake {
                     peer_finished: false,
                     ..
@@ -196,24 +184,6 @@ impl TrafficSecrets {
         }
     }
 
-    /// The secrets and counters an exported session carried
-    /// (`crate::tls::handover`).
-    pub(crate) fn resumed(
-        suite: SuiteParams,
-        read: Secret,
-        write: Secret,
-        received: u32,
-        sent: u32,
-        consecutive: u32,
-    ) -> Self {
-        TrafficSecrets {
-            received,
-            sent,
-            consecutive,
-            ..Self::new(suite, read, write)
-        }
-    }
-
     pub(crate) fn read_secret(&self) -> &Secret {
         &self.read
     }
@@ -229,20 +199,11 @@ impl TrafficSecrets {
     pub(crate) fn sent(&self) -> u32 {
         self.sent
     }
-
-    pub(crate) fn consecutive(&self) -> u32 {
-        self.consecutive
-    }
 }
 
 /// The shared record-layer / transcript / buffering core.
 pub(crate) struct ConnectionCore {
     pub(super) io: RecordBuffers,
-    /// Decrypted 0-RTT early data awaiting the application, kept strictly
-    /// separate from `app_in`: early data is replayable by an active
-    /// attacker (RFC 8446 §8 / appendix E.5), so applications must be able
-    /// to quarantine it. Filled only in [`ReadEpoch::EarlyData`].
-    early_in: Vec<u8>,
     read: ReadEpoch,
     write: Option<RecordCrypter>,
     /// The application traffic secrets, once the read side reached the
@@ -282,7 +243,6 @@ impl ConnectionCore {
     fn with_read(read: ReadEpoch) -> Self {
         ConnectionCore {
             io: RecordBuffers::default(),
-            early_in: Vec::new(),
             read,
             write: None,
             traffic: None,
@@ -313,30 +273,7 @@ impl ConnectionCore {
         self.write.as_ref().map(RecordCrypter::seq)
     }
 
-    /// Whether the record layer is at a clean boundary for an established-
-    /// state export (`crate::tls::handover`): the application epoch with
-    /// both directions keyed, nothing half-read, half-written or
-    /// undelivered, neither side closed, and no deferred obligation (a
-    /// `KeyUpdate` reply, a latched write error).
-    pub(crate) fn is_quiescent(&self) -> bool {
-        matches!(self.read, ReadEpoch::Application { .. })
-            && self.write.is_some()
-            && self.io.is_drained()
-            && self.early_in.is_empty()
-            && !self.sent_close_notify
-            && !self.received_close_notify
-            && self.traffic.as_ref().is_some_and(|t| !t.reply_pending)
-            && self.write_error.is_none()
-    }
-
-    /// `(read_seq, write_seq)`: the next record's sequence number under each
-    /// installed key, or `None` while either direction is unkeyed.
-    pub(crate) fn record_seqs(&self) -> Option<(u64, u64)> {
-        Some((self.read.crypter()?.seq(), self.write.as_ref()?.seq()))
-    }
-
-    /// The current handshake's RFC 8449 limits (peer, local). While
-    /// reading 0-RTT the local limit belongs to the staged handshake key.
+    /// The current handshake's RFC 8449 limits (peer, local).
     pub(crate) fn record_size_limits(
         &self,
     ) -> (
@@ -344,7 +281,6 @@ impl ConnectionCore {
         Option<crate::tls::RecordSizeLimit>,
     ) {
         let inbound = match &self.read {
-            ReadEpoch::EarlyData { next, .. } => next.as_ref().and_then(|key| key.1),
             ReadEpoch::Handshake { inbound_limit, .. }
             | ReadEpoch::Application { inbound_limit, .. } => *inbound_limit,
             _ => None,
@@ -358,51 +294,30 @@ impl ConnectionCore {
     }
 
     /// The server received a ClientHello: from now on the RFC 8446 §5
-    /// middlebox window is open. A second hello (after HelloRetryRequest)
-    /// changes nothing.
+    /// middlebox window is open. A second hello (after HelloRetryRequest) also
+    /// ends the skipping of early data that the first one armed.
     pub(crate) fn hello_received(&mut self) {
-        if matches!(self.read, ReadEpoch::AwaitingHello) {
+        if matches!(
+            self.read,
+            ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. }
+        ) {
             self.read = ReadEpoch::Plaintext { skip: None };
         }
     }
 
     /// Arms the RFC 8446 §4.2.10 "skip rejected early data" mode with a
-    /// ciphertext-byte budget: records that fail to deprotect are discarded
-    /// instead of killing the connection until either one deprotects
-    /// (the client's real flight under the handshake key) or the budget runs
-    /// out. Without this a server that declines a 0-RTT offer would hard-fail
-    /// every intended 1-RTT fallback.
+    /// byte budget: records that cannot be opened are discarded instead of
+    /// killing the connection until either the client's real flight arrives or
+    /// the budget runs out. Without this every client that offers early data
+    /// would fail hard instead of falling back to 1-RTT.
     pub(crate) fn skip_rejected_early_data(&mut self, budget: usize) {
         if let Some(skip) = self.read.skip_mut() {
             *skip = Some(budget);
         }
     }
 
-    /// The server accepted 0-RTT: the peer's records now open under the
-    /// early traffic key, and at most `max_early_data_size` bytes of
-    /// plaintext may arrive under it (RFC 8446 §4.2.10).
-    pub(crate) fn accept_early_data(
-        &mut self,
-        crypter: RecordCrypter,
-        max_early_data_size: u32,
-        inbound_limit: Option<crate::tls::RecordSizeLimit>,
-    ) -> Result<(), Error> {
-        self.require_handshake_boundary()?;
-        if !matches!(self.read, ReadEpoch::Plaintext { .. }) {
-            return Err(Error::InappropriateState);
-        }
-        self.read = ReadEpoch::EarlyData {
-            crypter,
-            remaining: max_early_data_size,
-            inbound_limit,
-            next: None,
-        };
-        Ok(())
-    }
-
-    /// Installs the peer's handshake traffic key. Under accepted 0-RTT it
-    /// waits for `EndOfEarlyData` ([`Self::end_early_data`]); otherwise it
-    /// opens the next record, carrying any skip budget over.
+    /// Installs the peer's handshake traffic key, which opens the next record,
+    /// carrying any skip budget over.
     ///
     /// RFC 8446 §5.1: handshake messages MUST NOT span a key change, and an
     /// implementation that receives a key change with an unfinished (or
@@ -414,12 +329,6 @@ impl ConnectionCore {
         inbound_limit: Option<crate::tls::RecordSizeLimit>,
     ) -> Result<(), Error> {
         match &mut self.read {
-            ReadEpoch::EarlyData {
-                next: next @ None, ..
-            } => {
-                *next = Some(Box::new((crypter, inbound_limit)));
-                Ok(())
-            }
             ReadEpoch::Plaintext { skip } => {
                 let skip = *skip;
                 self.require_handshake_boundary()?;
@@ -454,38 +363,6 @@ impl ConnectionCore {
             return Err(Error::RecordOverflow);
         }
         *inbound_limit = Some(limit);
-        Ok(())
-    }
-
-    /// Whether the peer's records open under the 0-RTT key, so the next
-    /// handshake message must be `EndOfEarlyData`.
-    pub(crate) fn in_early_data(&self) -> bool {
-        matches!(self.read, ReadEpoch::EarlyData { .. })
-    }
-
-    /// `EndOfEarlyData` arrived (the caller checked its type and empty body):
-    /// the 0-RTT window closes and the staged handshake key opens the
-    /// client's next record.
-    pub(crate) fn end_early_data(&mut self) -> Result<(), Error> {
-        if !matches!(self.read, ReadEpoch::EarlyData { next: Some(_), .. }) {
-            return Err(Error::UnexpectedMessage);
-        }
-        self.require_handshake_boundary()?;
-        let ReadEpoch::EarlyData {
-            next: Some(crypter),
-            ..
-        } = core::mem::replace(&mut self.read, ReadEpoch::Plaintext { skip: None })
-        else {
-            unreachable!("checked above");
-        };
-        let (crypter, inbound_limit) = *crypter;
-        self.read = ReadEpoch::Handshake {
-            crypter,
-            largest: 0,
-            inbound_limit,
-            skip: None,
-            peer_finished: false,
-        };
         Ok(())
     }
 
@@ -612,18 +489,7 @@ impl ConnectionCore {
         self.write = Some(crypter);
     }
 
-    /// Drops the outbound record-protection keys, returning the write side
-    /// to plaintext. Used by the client on HelloRetryRequest after a 0-RTT
-    /// offer: the early-traffic write key installed at CH1 time must not
-    /// protect CH2 (RFC 8446 §4.1.4 - CH2 is a plaintext handshake record),
-    /// and no further early data may be sent (§4.2.10).
-    pub(crate) fn clear_write(&mut self) {
-        self.write = None;
-    }
-
-    /// Drains any received application plaintext. Never includes 0-RTT
-    /// early data - that is quarantined in its own buffer (see
-    /// [`Self::take_early_data`]).
+    /// Drains any received application plaintext.
     #[cfg(test)]
     pub(crate) fn take_received(&mut self) -> Vec<u8> {
         self.io.take_received()
@@ -635,13 +501,6 @@ impl ConnectionCore {
         self.io.take_received_into(out)
     }
 
-    /// Drains any received (accepted) 0-RTT early-data plaintext. The bytes
-    /// were protected under `client_early_traffic_secret` and are replayable
-    /// by an active attacker; callers must treat them accordingly.
-    pub(crate) fn take_early_data(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.early_in)
-    }
-
     /// Updates the transcript with a handshake message and frames it for
     /// sending (encrypted if write keys are installed, else as plaintext).
     /// A message longer than one record's plaintext cap - a certificate
@@ -650,10 +509,9 @@ impl ConnectionCore {
     ///
     /// Once the transcript is sealed (see `Transcript::seal`, called at the
     /// `Connected` transition) the update is a no-op: post-handshake messages
-    /// - `KeyUpdate`, `NewSessionTicket` - are not part of any transcript
-    ///   hash this code computes, and appending them would let a peer grow our
-    ///   heap without bound, five bytes per `KeyUpdate`, for the life of the
-    ///   connection.
+    /// (`KeyUpdate`) are not part of any transcript hash this code computes,
+    /// and appending them would let a peer grow our heap without bound, five
+    /// bytes per `KeyUpdate`, for the life of the connection.
     pub(crate) fn emit_handshake(&mut self, message: &[u8]) {
         self.transcript.update(message);
         self.emit_record(ContentType::Handshake, message);
@@ -669,18 +527,6 @@ impl ConnectionCore {
     /// unprotected.
     pub(crate) fn emit_ccs(&mut self) {
         self.emit_plaintext_record(ContentType::ChangeCipherSpec, &[1]);
-    }
-
-    /// Sends 0-RTT application data under the early write key. Data longer
-    /// than one record's plaintext cap spans several records.
-    pub(crate) fn send_early_data(
-        &mut self,
-        data: &[u8],
-        ticket_limit: Option<crate::tls::RecordSizeLimit>,
-    ) {
-        for fragment in fragments(data, Self::protected_cap(ticket_limit)) {
-            self.emit_one_record(ContentType::ApplicationData, fragment);
-        }
     }
 
     /// Sends application data under the application write key, one record
@@ -844,12 +690,8 @@ impl ConnectionCore {
     /// above the protocol maximum is clamped. The parser rejects limits
     /// below 64, so the cap is never zero.
     fn outbound_fragment_cap(&self) -> usize {
-        Self::protected_cap(self.peer_record_size_limit.filter(|_| self.write.is_some()))
-    }
-
-    fn protected_cap(limit: Option<crate::tls::RecordSizeLimit>) -> usize {
-        match limit {
-            Some(limit) => limit.send_cap(ProtocolVersion::TLSv1_3),
+        match self.peer_record_size_limit {
+            Some(limit) if self.write.is_some() => limit.send_cap(ProtocolVersion::TLSv1_3),
             _ => MAX_PLAINTEXT_FRAGMENT,
         }
     }
@@ -903,9 +745,8 @@ impl ConnectionCore {
 
     /// True once [`Self::send_close_notify`] has queued our `close_notify`.
     /// RFC 8446 §6.1: "the sender MUST NOT send any more data" afterwards -
-    /// application data, early data, a `KeyUpdate` and the rest of a
-    /// handshake flight are all refused once this is set. Only the write
-    /// side is closed; reading continues until the peer's own
+    /// application data, a `KeyUpdate` and the rest of a handshake flight are
+    /// all refused once this is set. Only the write side is closed; reading continues until the peer's own
     /// `close_notify` (half-close).
     pub(crate) fn sent_close_notify(&self) -> bool {
         self.sent_close_notify
@@ -1041,9 +882,10 @@ impl ConnectionCore {
         }
     }
 
-    /// Spends `len` bytes of the rejected-early-data skip budget on a
-    /// record that could not be opened, or fails with `exhausted` once the
-    /// budget cannot cover it. `Ok(false)` when no skip window is open.
+    /// Spends a record of `len` fragment bytes that could not be opened, with
+    /// its header, from the budget for skipping early data, or fails with
+    /// `exhausted` once that cannot cover it. `Ok(false)` when no skip window is
+    /// open.
     fn skip_record(&mut self, len: usize, exhausted: Error) -> Result<bool, Error> {
         let Some(skip) = self.read.skip_mut() else {
             return Ok(false);
@@ -1051,7 +893,7 @@ impl ConnectionCore {
         let Some(budget) = *skip else {
             return Ok(false);
         };
-        match budget.checked_sub(len) {
+        match budget.checked_sub(RECORD_HEADER_LEN + len) {
             Some(rest) => {
                 *skip = Some(rest);
                 Ok(true)
@@ -1084,6 +926,14 @@ impl ConnectionCore {
                 return Ok(None);
             }
             ContentType::ApplicationData if keyed => {
+                // Early data comes under the suite of the session it resumes,
+                // and a tag there can be shorter than any of ours (CCM_8). Too
+                // short to open is as good as not opened while skipping.
+                if fragment.len() < AEAD_TAG_LEN
+                    && self.skip_record(fragment.len(), Error::BadRecordMac)?
+                {
+                    return Ok(None);
+                }
                 let opened = self
                     .read
                     .crypter_mut()
@@ -1129,10 +979,9 @@ impl ConnectionCore {
                 // the skip window is armed the server answered a 0-RTT
                 // ClientHello with a HelloRetryRequest and the client's
                 // early-data records were already in flight (RFC 8446
-                // §4.2.10 / §4.1.4). They can never be deprotected - no
-                // early-traffic key was ever installed - so discard them
-                // against the same byte budget the post-CH2 skip uses;
-                // exhausting it is a real protocol violation.
+                // §4.2.10 / §4.1.4). They can never be deprotected, so
+                // discard them against the budget; exhausting it is a real
+                // protocol violation.
                 if !self.skip_record(fragment.len(), Error::UnexpectedMessage)? {
                     return Err(Error::UnexpectedMessage);
                 }
@@ -1152,6 +1001,12 @@ impl ConnectionCore {
                 // `dispatch_inner` (§5.4): `unexpected_message`.
                 if fragment.is_empty() {
                     return Err(Error::UnexpectedMessage);
+                }
+                // The second ClientHello has begun, and the early data ended
+                // with it. A record of another kind inside it interrupts a
+                // handshake message (RFC 8446 §5.1).
+                if let Some(skip) = self.read.skip_mut() {
+                    *skip = None;
                 }
                 self.append_handshake_bytes(fragment)?;
             }
@@ -1194,25 +1049,11 @@ impl ConnectionCore {
                 Ok(None)
             }
             ContentType::ApplicationData => {
-                let pending = self.io.app_in.len() + self.early_in.len();
                 match &mut self.read {
-                    // RFC 8446 §4.2.10: accepted 0-RTT is bounded by
-                    // `max_early_data_size`, debited before the bytes are
-                    // quarantined; going past it is `unexpected_message`.
-                    ReadEpoch::EarlyData { remaining, .. } => {
-                        self.io.budget.account(pending, content.len())?;
-                        let consumed = u32::try_from(content.len())
-                            .ok()
-                            .filter(|n| *n <= *remaining)
-                            .ok_or(Error::UnexpectedMessage)?;
-                        *remaining -= consumed;
-                        // Replayable 0-RTT bytes: quarantine away from
-                        // `app_in` so `take_received` never mixes them with
-                        // 1-RTT data.
-                        self.early_in.extend_from_slice(content);
-                    }
                     ReadEpoch::Application { .. } => {
-                        self.io.budget.account(pending, content.len())?;
+                        self.io
+                            .budget
+                            .account(self.io.app_in.len(), content.len())?;
                         self.io.app_in.extend_from_slice(content);
                     }
                     // The handshake has not completed: the peer is not
@@ -1477,12 +1318,15 @@ mod tests {
         c.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key() - 1);
         core.set_write(c);
 
-        core.send_early_data(b"last one through", None);
+        core.emit_record(ContentType::ApplicationData, b"last one through");
         assert!(core.check_write_error().is_ok());
         let queued = core.write_tls().len();
         assert!(queued > 0, "the first record must reach the wire");
 
-        core.send_early_data(b"this one cannot be protected", None);
+        core.emit_record(
+            ContentType::ApplicationData,
+            b"this one cannot be protected",
+        );
         assert!(
             matches!(core.check_write_error(), Err(Error::TooManyRecords)),
             "a dropped record must surface, not be swallowed"
@@ -1561,6 +1405,7 @@ mod tests {
 
     /// The skip budget is finite: past it a `bad_record_mac` is fatal again,
     /// so an attacker cannot make us burn unbounded work discarding records.
+    /// A record costs its header too, so empty ones do not go on forever.
     #[test]
     fn skip_early_data_budget_is_bounded() {
         let mut core = ConnectionCore::new_server();
@@ -1579,6 +1424,54 @@ mod tests {
         }
         core.read_tls(&wire);
         assert!(matches!(core.next_message(), Err(Error::BadRecordMac)));
+
+        // Shorter than a tag too: a suite of another server can have an
+        // eight-byte one.
+        for (keyed, len) in [(false, 0u8), (true, 0), (true, 10), (true, 17)] {
+            let mut record = alloc::vec![23, 3, 3, 0, len];
+            record.resize(RECORD_HEADER_LEN + usize::from(len), 0);
+            let mut core = ConnectionCore::new_server();
+            core.hello_received();
+            core.skip_rejected_early_data(3 * record.len());
+            if keyed {
+                core.install_handshake_read(crypter(&Secret::new(&[0x11u8; 32])), None)
+                    .unwrap();
+            }
+            for _ in 0..3 {
+                core.read_tls(&record);
+                assert!(matches!(core.next_message(), Ok(None)), "{keyed}");
+            }
+            core.read_tls(&record);
+            assert!(core.next_message().is_err(), "{keyed}");
+        }
+    }
+
+    /// After a HelloRetryRequest the client's early data ends where its second
+    /// ClientHello begins, not where that is complete.
+    #[test]
+    fn the_second_hello_ends_the_early_data() {
+        let early = [23, 3, 3, 0, 4, 1, 2, 3, 4];
+        for whole in [false, true] {
+            let mut core = ConnectionCore::new_server();
+            core.hello_received();
+            core.skip_rejected_early_data(1024);
+            core.read_tls(&early);
+            assert!(matches!(core.next_message(), Ok(None)));
+            let hello = [22, 3, 3, 0, 5, 1, 0, 0, 1, 7];
+            if whole {
+                core.read_tls(&hello);
+                assert!(matches!(
+                    core.next_message(),
+                    Ok(Some(Incoming::Handshake(_)))
+                ));
+            } else {
+                core.read_tls(&[22, 3, 3, 0, 2, 1, 0]);
+                assert!(matches!(core.next_message(), Ok(None)));
+            }
+            assert!(!core.skipping_early_data());
+            core.read_tls(&early);
+            assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+        }
     }
 
     /// Application plaintext must not be buffered before the handshake
@@ -1600,31 +1493,6 @@ mod tests {
             core.take_received().is_empty(),
             "plaintext must not be readable before the handshake completes"
         );
-    }
-
-    /// RFC 8446 §4.2.10: accepted 0-RTT plaintext is debited from
-    /// `max_early_data_size` before it is quarantined, so the record that
-    /// overshoots is refused and never reaches the early-data buffer.
-    #[test]
-    fn early_data_budget_is_debited_before_quarantine() {
-        let secret = Secret::new(&[0x66u8; 32]);
-        let mut peer = crypter(&secret);
-        let mut core = ConnectionCore::new_server();
-        core.hello_received();
-        core.accept_early_data(crypter(&secret), 10, None).unwrap();
-        core.read_tls(
-            &peer
-                .encrypt(ContentType::ApplicationData, b"0123456")
-                .unwrap(),
-        );
-        assert!(matches!(
-            core.next_message(),
-            Ok(Some(Incoming::ApplicationData))
-        ));
-        core.read_tls(&peer.encrypt(ContentType::ApplicationData, b"7890").unwrap());
-        assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
-        assert_eq!(core.take_early_data(), b"0123456");
-        assert!(core.take_received().is_empty());
     }
 
     /// RFC 8446 §5: no `change_cipher_spec` after the peer's verified

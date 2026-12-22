@@ -82,7 +82,7 @@ fn peer(
         "https://localhost:{}",
         listener.local_addr().unwrap().port()
     );
-    let (key, cert, _, roots) = support::identity("ed");
+    let (key, cert, _, roots) = support::identity("p384");
     let der = cert.to_der().to_vec();
     let config = Config::builder()
         .os_rng()

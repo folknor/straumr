@@ -316,7 +316,7 @@ impl Certificate {
     /// certificate's `signatureAlgorithm` - OID and parameters, see
     /// [`signature_algorithm`](Self::signature_algorithm) - through
     /// [`crate::signature_registry`] (RSA PKCS#1 v1.5 and PSS, ECDSA on every
-    /// supported curve, Ed25519).
+    /// supported curve).
     ///
     /// As mandated by RFC 5280 §4.1.1.2, this first confirms the outer
     /// `signatureAlgorithm` is byte-identical to the inner
@@ -348,7 +348,7 @@ impl Certificate {
     /// policy's whitelist, and the issuer key must pass
     /// [`SignaturePolicy::admit_key`](crate::signature_registry::SignaturePolicy::admit_key)
     /// (under [`SignaturePolicy::modern`](crate::signature_registry::SignaturePolicy::modern):
-    /// RSA of 2048 to 8192 bits, EC of at least 256-bit order, Ed25519).
+    /// RSA of 2048 to 8192 bits, EC of at least 256-bit order).
     /// A refused algorithm or key is [`Error::Verification`].
     ///
     /// This is how a non-TLS caller (e.g. an `openssl_x509_verify`
@@ -1351,12 +1351,12 @@ mod tests {
 
     #[test]
     fn subject_public_key_matches_distinguishes_keys() {
-        use crate::ec::Ed25519PrivateKey;
+        use crate::test_util::p384_key;
         use crate::x509::{AnyPublicKey, CertSigner};
-        let key_a = Ed25519PrivateKey::from_bytes([0x11; 32]);
-        let key_b = Ed25519PrivateKey::from_bytes([0x22; 32]);
+        let key_a = p384_key(b"match-a");
+        let key_b = p384_key(b"match-b");
         let cert = Certificate::self_signed_general(
-            &CertSigner::Ed25519(&key_a),
+            &CertSigner::Ecdsa(&key_a),
             &DistinguishedName::common_name("match.example"),
             &validity(),
             1,
@@ -1365,12 +1365,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            cert.subject_public_key_matches(&AnyPublicKey::Ed25519(key_a.public_key()))
+            cert.subject_public_key_matches(&AnyPublicKey::Ecdsa(key_a.public_key()))
                 .unwrap()
         );
         assert!(
             !cert
-                .subject_public_key_matches(&AnyPublicKey::Ed25519(key_b.public_key()))
+                .subject_public_key_matches(&AnyPublicKey::Ecdsa(key_b.public_key()))
                 .unwrap()
         );
     }
@@ -1968,27 +1968,27 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     }
 
     /// `self_signed_with_sans` now accepts any signing [`AnyPrivateKey`], not
-    /// just RSA: an Ed25519 key issues a SAN certificate, while a key-agreement
+    /// just RSA: an ECDSA key issues a SAN certificate, while a key-agreement
     /// key (X25519) is rejected as it cannot sign.
     #[test]
     fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
-        use crate::ec::{Ed25519PrivateKey, X25519PrivateKey};
+        use crate::ec::X25519PrivateKey;
         use crate::hash::Sha256;
         use crate::rng::HmacDrbg;
         let mut rng = HmacDrbg::<Sha256>::new(b"cert-sans-nonrsa", b"nonce", &[]);
 
-        let ed = AnyPrivateKey::Ed25519(Ed25519PrivateKey::generate(&mut rng));
+        let ec = AnyPrivateKey::Ecdsa(crate::test_util::p384_key(b"sans"));
         let cert = Certificate::self_signed_with_sans(
-            &ed,
+            &ec,
             &DistinguishedName::common_name("cn"),
             &validity(),
             1,
             false,
-            &["ed.example"],
+            &["ec.example"],
         )
         .unwrap();
         cert.check_well_formed().unwrap();
-        assert_eq!(cert.subject_alt_names().unwrap(), ["ed.example"]);
+        assert_eq!(cert.subject_alt_names().unwrap(), ["ec.example"]);
 
         let x = AnyPrivateKey::X25519(X25519PrivateKey::try_generate(&mut rng).unwrap());
         assert!(matches!(x.cert_signer(), Err(Error::UnsupportedAlgorithm)));
@@ -3442,7 +3442,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // A policy that does not whitelist the algorithm still refuses it,
         // whatever the key size.
         let narrow = SignaturePolicy::empty()
-            .permit(crate::signature_registry::AlgorithmId::Ed25519)
+            .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384)
             .with_min_rsa_bits(512);
         assert_eq!(
             cert.verify_signature_with_policy(&key, &narrow),

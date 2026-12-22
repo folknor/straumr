@@ -1,6 +1,6 @@
 //! Peer authentication for every engine: what makes a peer's certificate
-//! chain, raw public key or client chain trusted, and the caller's
-//! verifier hook. The record layer and handshake drivers call these checks.
+//! chain trusted, and the caller's verifier hook. The record layer and
+//! handshake drivers call these checks.
 //!
 //! Both client engines collect a server's evidence unjudged and hand it to
 //! [`judge_server`] with the message that proves possession of the leaf key,
@@ -10,7 +10,7 @@ use crate::signature_registry::SignaturePolicy;
 use crate::tls::config::{ChainStatus, NameCheck};
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
 use crate::tls::pki::{CertificateReason, CrlStore, Fault, RootCertStore, decode_peer};
-use crate::tls::{CertType, Error, VerifierError, VerifierUnavailable};
+use crate::tls::{Error, VerifierError, VerifierUnavailable};
 use crate::x509::{AnyPublicKey, Time};
 use alloc::vec::Vec;
 
@@ -52,8 +52,8 @@ impl core::fmt::Debug for Stapled<'_> {
 
 /// Validates a server's chain for [`ChainPurpose::Server`] with the OCSP
 /// responses stapled to it and matches its leaf against `name` unless `check`
-/// exempts it, all at `time`: the one sequence live handshakes, resumption and
-/// a verifier's own policy share. Returns the leaf key.
+/// exempts it, all at `time`: the one sequence live handshakes and a
+/// verifier's own policy share. Returns the leaf key.
 ///
 /// Every response on a certificate of the path has to vouch for it, on an
 /// intermediate as on the leaf: both `revoked` and `unknown` are refused, and
@@ -101,9 +101,6 @@ pub(crate) fn verify_server(
 
 /// What a server identified itself with in a handshake, unjudged.
 pub(super) struct ServerEvidence<'a> {
-    /// The negotiated format of `chain`.
-    pub(super) cert_type: CertType,
-    /// The certificates, or one bare `SubjectPublicKeyInfo`.
     pub(super) chain: &'a crate::tls::CertChain,
     pub(super) stapled: Stapled<'a>,
 }
@@ -111,10 +108,10 @@ pub(super) struct ServerEvidence<'a> {
 /// The one judgement of a server in a live handshake, for both versions, and
 /// the only source of the key its handshake signature is checked under.
 ///
-/// A raw public key is trusted by its pin alone. A certificate chain, its
-/// staple and the caller's verifier are all judged at one reading of the
-/// clock, so there is a moment at which everything held. `admit` refuses a
-/// key the negotiated parameters cannot use, before the verifier is asked.
+/// The certificate chain, its staple and the caller's verifier are all judged
+/// at one reading of the clock, so there is a moment at which everything held.
+/// `admit` refuses a key the negotiated parameters cannot use, before the
+/// verifier is asked.
 pub(super) fn judge_server(
     common: &crate::tls::opts::EngineCommon,
     name: Option<&crate::tls::ReferenceName>,
@@ -123,14 +120,6 @@ pub(super) fn judge_server(
 ) -> Result<AnyPublicKey, Error> {
     let policy = &common.signature_policy;
     let chain = evidence.chain;
-    if evidence.cert_type == CertType::RawPublicKey {
-        // No chain, so no name, staple or CRL applies, and the certificate
-        // verifier has no say.
-        let key = peer_key(chain.leaf(), policy)?;
-        check_raw_key(&common.expected_raw_public_keys, chain.leaf())?;
-        admit(&key)?;
-        return Ok(key);
-    }
     let now = crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock);
     let key = if common.chain_status == ChainStatus::Verified {
         let trust = Trust {
@@ -227,15 +216,9 @@ fn leaf_key(
     leaf.into_certificate()
         .check_well_formed()
         .map_err(|error| at_leaf(CertificateReason::of_fields(error)))?;
-    peer_key(spki, policy)
-}
-
-/// The subject key of a bare `SubjectPublicKeyInfo` (an X.509 leaf's, or an
-/// RFC 7250 raw key), admitted by `policy`.
-pub(crate) fn peer_key(spki: &[u8], policy: &SignaturePolicy) -> Result<AnyPublicKey, Error> {
     policy
         .key_from_spki(spki)
-        .map_err(|error| Fault::at(CertificateReason::of_key(error), 0).into())
+        .map_err(|error| at_leaf(CertificateReason::of_key(error)))
 }
 
 /// What a (D)TLS 1.3 client takes from a `CertificateRequest` (RFC 8446
@@ -279,31 +262,6 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
     Ok(CertificateRequest13 {
         signature_algorithms: sig_algs.ok_or(Error::MissingExtension)?,
     })
-}
-
-/// The RFC 7250 trust decision for a peer's raw public key, for both roles
-/// and versions: `spki` is the bare `SubjectPublicKeyInfo` DER the peer put in
-/// its `Certificate`, `pins` the keys configured for that role. A raw key has
-/// no chain, so the pins are all there is to trust it by, and without one it
-/// is refused. Nothing said about certificates changes that: turning their
-/// verification off, or installing a verifier for them, does not vouch for a
-/// key.
-///
-/// Every pin is compared, in constant time (lengths are public), so the
-/// position of a match does not leak.
-pub(super) fn check_raw_key(pins: &[Vec<u8>], spki: &[u8]) -> Result<(), Error> {
-    use crate::ct::ConstantTimeEq;
-    let mut matched = crate::ct::Choice::from(0u8);
-    for pin in pins {
-        if pin.len() == spki.len() {
-            matched |= pin.as_slice().ct_eq(spki);
-        }
-    }
-    if matched.declassify() {
-        Ok(())
-    } else {
-        Err(Fault::at(CertificateReason::KeyNotPinned, 0).into())
-    }
 }
 
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)

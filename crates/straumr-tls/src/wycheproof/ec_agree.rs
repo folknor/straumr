@@ -1,19 +1,12 @@
 //! Key agreement - ECDH on the Weierstrass curves (SPKI and raw SEC1 peer
-//! keys), X25519 (raw and SPKI / PKCS#8 encoded) - plus Ed25519
-//! verification and the `ec_prime_order_curves` parameter check.
-//!
-//! The Wycheproof EdDSA groups carry only the public key, so the signing
-//! path is not pinned here (the crate's own RFC 8032 unit tests do that).
+//! keys), X25519 (raw and SPKI / PKCS#8 encoded) - plus the
+//! `ec_prime_order_curves` parameter check.
 
 use super::common::{
-    Expected, Fields, Outcome, TestFile, check, check_at_every_level, check_eq, load, outcome_of,
-    run_at_every_level, run_with,
+    Expected, Fields, Outcome, TestFile, check, check_eq, load, run_at_every_level, run_with,
 };
 use crate::bignum::BoxedUint;
-use crate::ec::{
-    BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId, Ed25519PublicKey, Ed25519Signature,
-    X25519PrivateKey,
-};
+use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId, X25519PrivateKey};
 use crate::x509::AnyPublicKey;
 use std::prelude::rust_2021::*;
 
@@ -273,39 +266,4 @@ fn x25519_asn() {
                 .ok()
         })
     });
-}
-
-// ---------------------------------------------------------------------------
-// EdDSA
-// ---------------------------------------------------------------------------
-
-/// Under `x509`, the group's `publicKeyDer` must parse to the same raw key.
-fn spki_matches(group: &Fields, raw: &[u8], want: fn(&AnyPublicKey) -> Option<Vec<u8>>) -> bool {
-    AnyPublicKey::from_spki_der(&group.hex("publicKeyDer"))
-        .ok()
-        .and_then(|k| want(&k))
-        .is_some_and(|k| k == raw)
-}
-
-#[test]
-fn ed25519() {
-    let ran = check_at_every_level("ed25519", |group, case| {
-        let raw: [u8; 32] = group.hex_array("publicKey.pk").expect("32-byte key");
-        if !spki_matches(group, &raw, |k| match k {
-            AnyPublicKey::Ed25519(k) => Some(k.to_bytes().to_vec()),
-            _ => None,
-        }) {
-            return Outcome::Wrong("publicKeyDer");
-        }
-        // A signature of the wrong length has no `Ed25519Signature` encoding.
-        let Some(sig) = case.hex_array::<64>("sig") else {
-            return Outcome::Rejected;
-        };
-        let pk = Ed25519PublicKey::from_bytes(raw);
-        outcome_of(&pk.verify(&case.hex("msg"), &Ed25519Signature::from_bytes(sig)))
-    });
-    #[cfg(target_arch = "x86_64")]
-    ran.expect("icelake", "edwards::double_scalar_mult_vartime");
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = ran;
 }

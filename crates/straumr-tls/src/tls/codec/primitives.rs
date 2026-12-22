@@ -125,7 +125,8 @@ impl SignatureScheme {
     pub const ECDSA_SECP384R1_SHA384: Self = Self(0x0503);
     /// ecdsa_secp521r1_sha512.
     pub const ECDSA_SECP521R1_SHA512: Self = Self(0x0603);
-    /// ed25519 (PureEdDSA).
+    /// ed25519 (PureEdDSA). Only a name, to say what a peer offered or used:
+    /// no engine signs with it or accepts it.
     pub const ED25519: Self = Self(0x0807);
     /// rsa_pss_rsae_sha256.
     pub const RSA_PSS_RSAE_SHA256: Self = Self(0x0804);
@@ -204,80 +205,6 @@ impl SignatureScheme {
     }
 }
 
-/// Certificate types implemented by the TLS engines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u8)]
-pub enum CertType {
-    /// A DER-encoded X.509 certificate chain.
-    #[default]
-    X509 = 0,
-    /// A bare DER-encoded SubjectPublicKeyInfo.
-    RawPublicKey = 2,
-}
-
-impl CertType {
-    /// The TLS certificate type code point.
-    pub const fn codepoint(self) -> u8 {
-        self as u8
-    }
-
-    /// Recognizes certificate types supported locally.
-    pub const fn from_codepoint(codepoint: u8) -> Option<Self> {
-        match codepoint {
-            0 => Some(Self::X509),
-            2 => Some(Self::RawPublicKey),
-            _ => None,
-        }
-    }
-}
-
-/// An ordered, nonempty list of supported certificate types.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertTypePreference(alloc::vec::Vec<CertType>);
-
-impl CertTypePreference {
-    /// Keeps the first occurrence of each type, defaulting to X.509 for an empty slice.
-    pub fn new(types: &[CertType]) -> Self {
-        if types.is_empty() {
-            Self::default()
-        } else {
-            // Keep first occurrence order. This also bounds the wire list
-            // to the number of supported types, even for repeated inputs.
-            let mut ordered = alloc::vec::Vec::new();
-            for &ty in types {
-                if !ordered.contains(&ty) {
-                    ordered.push(ty);
-                }
-            }
-            Self(ordered)
-        }
-    }
-
-    /// The certificate types in preference order.
-    pub fn as_slice(&self) -> &[CertType] {
-        &self.0
-    }
-
-    pub(crate) fn select(&self, offered: &[u8], raw_available: bool) -> Option<CertType> {
-        offered
-            .iter()
-            .copied()
-            .filter_map(CertType::from_codepoint)
-            .find(|ty| (*ty != CertType::RawPublicKey || raw_available) && self.0.contains(ty))
-    }
-
-    /// Whether this preference permits only X.509 certificates.
-    pub fn is_x509_only(&self) -> bool {
-        self.0.iter().all(|ty| *ty == CertType::X509)
-    }
-}
-
-impl Default for CertTypePreference {
-    fn default() -> Self {
-        Self(alloc::vec![CertType::X509])
-    }
-}
-
 u16_id!(
     /// A handshake extension type.
     ExtensionType {
@@ -320,12 +247,11 @@ u16_id!(
         /// session_hash)` (RFC 7627 §4) - closing the Triple Handshake
         /// attack class.
         EXTENDED_MASTER_SECRET = 0x0017,
-        /// session_ticket (RFC 5077). Empty body in CH advertises ticket
-        /// support; empty body in SH signals the server will issue one (and
-        /// the NewSessionTicket follows in its plaintext flight); a non-empty
-        /// body in CH carries the ticket the client wants to resume.
+        /// session_ticket (RFC 5077). A TLS 1.2 client asks for a ticket with
+        /// it or resumes one. Known so that it is recognized out of place.
         SESSION_TICKET = 0x0023,
-        /// pre_shared_key (RFC 8446 §4.2.11).
+        /// pre_shared_key (RFC 8446 §4.2.11). Checked where a client offers
+        /// one, and never selected.
         PRE_SHARED_KEY = 0x0029,
         /// early_data (RFC 8446 §4.2.10). Empty body in CH/EE; carries a
         /// `uint32 max_early_data_size` in NewSessionTicket.
@@ -338,17 +264,10 @@ u16_id!(
         /// psk_key_exchange_modes (RFC 8446 §4.2.9). Body: a `u8`-length list
         /// of mode bytes (0 = psk_ke, 1 = psk_dhe_ke).
         PSK_KEY_EXCHANGE_MODES = 0x002d,
-        /// client_certificate_type (RFC 7250 §3). Negotiates the type of
-        /// certificate the client will send for mTLS. In ClientHello, a
-        /// `u8`-length list of certificate-type IDs the client supports;
-        /// in EncryptedExtensions, the server echoes the single byte it
-        /// picked. Values: `0 = X509` (the default), `2 = RawPublicKey`.
+        /// client_certificate_type (RFC 7250 §3). Known so that it is
+        /// recognized out of place: every certificate here is X.509.
         CLIENT_CERTIFICATE_TYPE = 0x0013,
-        /// server_certificate_type (RFC 7250 §3). Same wire shape as
-        /// `client_certificate_type`, but negotiates the type of certificate
-        /// the SERVER will send (the common case for raw public keys, e.g.
-        /// IoT devices presenting a bare SPKI to clients pre-provisioned
-        /// with the device's key).
+        /// server_certificate_type (RFC 7250 §3), as `CLIENT_CERTIFICATE_TYPE`.
         SERVER_CERTIFICATE_TYPE = 0x0014,
         /// key_share.
         KEY_SHARE = 0x0033,
@@ -381,72 +300,6 @@ u16_id!(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn certificate_selection_filters_unknown_and_unusable_types_in_peer_order() {
-        use super::super::extension::{parse_cert_type_list, parse_cert_type_selection};
-        use CertType::{RawPublicKey, X509};
-        let prefs = CertTypePreference::new(&[X509, RawPublicKey, X509]);
-        assert_eq!(prefs.as_slice(), &[X509, RawPublicKey]);
-        let offered = parse_cert_type_list(&[4, 255, 2, 1, 0]).unwrap();
-        assert_eq!(offered, &[255, 2, 1, 0]);
-        assert_eq!(prefs.select(offered, true), Some(RawPublicKey));
-        assert_eq!(prefs.select(offered, false), Some(X509));
-        assert_eq!(prefs.select(&offered[..1], true), None);
-        let raw_only = CertTypePreference::new(&[RawPublicKey]);
-        assert_eq!(
-            super::super::extension::select_cert_type(None, &raw_only, true, true),
-            Err(crate::tls::Error::NoCommonCertificateType)
-        );
-        // Without a certificate to send no type has to fit, but the offer has
-        // to be one.
-        use super::super::extension::select_client_cert_type as client_type;
-        for (body, unsent) in [
-            (Some(&[1, 2][..]), Ok((X509, false))),
-            (Some(&[1, 0]), Ok((X509, false))),
-            (None, Ok((X509, false))),
-            (Some(&[0]), Err(crate::tls::Error::IllegalParameter)),
-            (Some(&[2, 2]), Err(crate::tls::Error::Decode)),
-            (Some(&[1, 2, 0]), Err(crate::tls::Error::Decode)),
-        ] {
-            assert_eq!(client_type(body, &raw_only, true, false), unsent);
-        }
-        assert_eq!(
-            client_type(Some(&[1, 2]), &raw_only, true, true),
-            Ok((RawPublicKey, true))
-        );
-        assert_eq!(
-            client_type(Some(&[1, 0]), &raw_only, true, true),
-            Err(crate::tls::Error::NoCommonCertificateType)
-        );
-        assert_eq!(
-            parse_cert_type_selection(&[0], &raw_only),
-            Err(crate::tls::Error::IllegalParameter)
-        );
-        assert_eq!(CertTypePreference::default().select(&[2], true), None);
-        assert_eq!(
-            parse_cert_type_selection(&[1], &prefs),
-            Err(crate::tls::Error::IllegalParameter)
-        );
-        assert_eq!(
-            parse_cert_type_selection(&[2, 0], &prefs),
-            Err(crate::tls::Error::Decode)
-        );
-    }
-
-    #[test]
-    fn certificate_preferences_default_to_x509() {
-        let defaults = CertTypePreference::new(&[]);
-        assert_eq!(defaults.as_slice(), &[CertType::X509]);
-        assert!(defaults.is_x509_only());
-
-        let mixed = CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
-        assert!(!mixed.is_x509_only());
-        for &ty in mixed.as_slice() {
-            assert_eq!(CertType::from_codepoint(ty.codepoint()), Some(ty));
-        }
-        assert_eq!(CertType::from_codepoint(1), None);
-    }
 
     #[test]
     fn tls12_groups_exclude_the_tls13_hybrid() {

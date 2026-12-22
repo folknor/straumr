@@ -64,9 +64,7 @@ pub(crate) struct Records12 {
     write: Option<RecordProtection>,
     /// The peer's protection, once its `ChangeCipherSpec` is in.
     read: Option<RecordProtection>,
-    /// The peer's key, derived and waiting for its `ChangeCipherSpec`. A
-    /// plaintext `NewSessionTicket` may come first, so it is not installed
-    /// early.
+    /// The peer's key, derived and waiting for its `ChangeCipherSpec`.
     pending_read: Option<RecordProtection>,
     /// Our key, derived and waiting for our `ChangeCipherSpec`.
     pending_write: Option<RecordProtection>,
@@ -150,35 +148,9 @@ impl Records12 {
         self.check_write_error()
     }
 
-    /// Both directions keyed from an exported session (`crate::tls::handover`).
-    pub(super) fn resume_established(&mut self, read: RecordProtection, write: RecordProtection) {
-        self.read = Some(read);
-        self.write = Some(write);
-        self.ccs_window_open = false;
-        self.ccs_received = true;
-    }
-
     /// The handshake is over: a further `ChangeCipherSpec` is a violation.
     pub(super) fn close_ccs_window(&mut self) {
         self.ccs_window_open = false;
-    }
-
-    /// `(read_seq, write_seq)` for an export, at a clean record boundary
-    /// only: nothing buffered either way, no key waiting for a CCS, neither
-    /// side closed.
-    pub(super) fn quiescent_seqs(&self) -> Option<(u64, u64)> {
-        if !self.io.is_drained()
-            || self.pending_read.is_some()
-            || self.pending_write.is_some()
-            || self.write_error.is_some()
-            || self.sent_close_notify
-        {
-            return None;
-        }
-        Some((
-            self.read.as_ref()?.aead_seq()?,
-            self.write.as_ref()?.aead_seq()?,
-        ))
     }
 
     /// Frames `payload` unprotected, in records of at most 2^14 bytes.
@@ -541,7 +513,7 @@ mod tests {
     fn close_notify_at_write_cap_latches_error() {
         let mut write =
             RecordCrypter12::new(AeadKey::Aes128(crate::Zeroizing::new([0; 16])), &[0; 4]);
-        write.set_seq(AeadAlg::Aes128Gcm.max_tls_write_records_per_key());
+        write.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key());
         let mut records = Records12::new();
         records.write = Some(write.into());
 

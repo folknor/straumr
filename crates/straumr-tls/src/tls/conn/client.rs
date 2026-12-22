@@ -10,11 +10,9 @@
 use super::common::{CloseReason, Closed};
 use super::common::{Engine13, drive13};
 use super::record13::{ConnectionCore, TrafficSecrets};
-use super::resume::client::{SessionScope, SessionVersion};
-use super::{PskOutcome, StoredSession};
 use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
 use crate::ec::{BoxedEcdhPrivateKey, CurveId};
-use crate::tls::{CertType, SupportedCipherSuite};
+use crate::tls::SupportedCipherSuite;
 
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey};
 use crate::rng::RngCore;
@@ -22,24 +20,22 @@ use crate::tls::ReferenceName;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
-    NewSessionTicket as NstWire, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
-    read_handshake, with_len_u16, with_len_u24,
+    Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake,
+    validate_new_session_ticket, with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::{
-    HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
-    finished_verify_data, kex, lookup_suite, psk_binder, psk_from_resumption, tls_exporter,
-    verify_signature,
+    KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
+    finished_verify_data, kex, lookup_suite, tls_exporter, verify_signature,
 };
-use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode, modes_wire};
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
 #[cfg(test)]
-use crate::tls::{CertTypePreference, RootCertStore};
+use crate::tls::{RootCertStore, crypto::HashAlg};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::zeroize::Zeroizing;
 
-use crate::tls::limits::{MAX_HRR_COOKIE_LEN, MAX_OFFERED_EXTERNAL_PSKS, MAX_SESSION_TICKET_LEN};
+use crate::tls::limits::MAX_HRR_COOKIE_LEN;
 
 /// Configuration for a TLS client.
 ///
@@ -48,31 +44,16 @@ use crate::tls::limits::{MAX_HRR_COOKIE_LEN, MAX_OFFERED_EXTERNAL_PSKS, MAX_SESS
 #[derive(Clone)]
 pub(crate) struct ClientConfig {
     pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
-    /// A previously stored session for PSK resumption (RFC 8446 §2.2 / §4.2.11).
-    /// When set, the ClientHello carries `pre_shared_key` and
-    /// `psk_key_exchange_modes`; on acceptance the handshake uses the resumed
-    /// PSK combined with ECDHE (`psk_dhe_ke`).
-    pub session: Option<StoredSession>,
     /// When `true`, the ClientHello additionally offers TLS 1.2 (the 1.2
     /// ECDHE-AEAD suites, `supported_versions = [1.3, 1.2]`, plus
     /// `ec_point_formats` / `extended_master_secret`) so a 1.2-only server can
     /// negotiate; on a 1.2 ServerHello the engine signals a downgrade rather
-    /// than erroring (unless 0-RTT was offered, RFC 8446 §4.2.10). Set by the
-    /// version-spanning client front-end; `false` keeps a pure-1.3
-    /// ClientHello (pinned 1.3). A TLS 1.3 PSK offer rides alongside.
+    /// than erroring. Set by the version-spanning client front-end; `false`
+    /// keeps a pure-1.3 ClientHello (pinned 1.3).
     pub offer_tls12: bool,
     /// Exercise future-version ClientHello values outside local policy.
     #[cfg(test)]
     pub test_wire_record_limit: Option<u16>,
-    /// A stored TLS 1.2 session. When [`Self::offer_tls12`] is set, the
-    /// ClientHello presents its RFC 5077 ticket in `session_ticket` together
-    /// with a fresh random `legacy_session_id`, so a 1.2 server can resume it
-    /// (§3.4) and the downgraded engine recognises the echo. A 1.3 server
-    /// ignores both. Dropped when [`super::StoredSession12`]'s scoping rules
-    /// refuse it (other server name, weaker verification, expired), when the
-    /// ticket cannot fit a ClientHello.
-    pub tls12_session: Option<super::StoredSession12>,
-
     /// Groups the first ClientHello carries a `key_share` for (a subset of
     /// the offered groups). Empty (the default) means every offered group
     /// when [`Self::groups`] is set, and [`DEFAULT_SHARE_GROUPS`] when it
@@ -85,15 +66,6 @@ pub(crate) struct ClientConfig {
     /// rejected at construction with [`crate::tls::ConfigError::NoUsableGroups`]. See
     /// [`crate::tls::Config::key_exchange_groups`].
     pub groups: Vec<NamedGroup>,
-
-    /// The PSK key-exchange modes advertised in `psk_key_exchange_modes`
-    /// (RFC 8446 §4.2.9) and accepted from the ServerHello; `psk_dhe_ke`
-    /// alone by default. Empty offers no PSK at all. See
-    /// [`crate::tls::Config::psk_modes`].
-    pub psk_modes: Vec<PskKeyExchangeMode>,
-    /// Externally provisioned PSKs to offer after the resumption ticket, if
-    /// any (RFC 8446 §4.2.11). See [`crate::tls::Config::external_psks`].
-    pub external_psks: Vec<ExternalPsk>,
 }
 
 impl ClientConfig {
@@ -107,48 +79,12 @@ impl ClientConfig {
     pub(crate) fn from_common(common: Arc<crate::tls::opts::EngineCommon>) -> Self {
         ClientConfig {
             common,
-            session: None,
             offer_tls12: false,
             #[cfg(test)]
             test_wire_record_limit: None,
-            tls12_session: None,
-
             key_share_groups: Vec::new(),
             groups: Vec::new(),
-
-            psk_modes: alloc::vec![PskKeyExchangeMode::PskDheKe],
-            external_psks: Vec::new(),
         }
-    }
-
-    /// Primes the next handshake to attempt PSK session resumption against
-    /// `session`. The session's cipher-suite hash fixes which suites can be
-    /// offered (only suites matching that hash will be sent).
-    pub fn with_session(mut self, session: StoredSession) -> Self {
-        self.session = Some(session);
-        self
-    }
-}
-
-/// The write key lives in the core. The handshake keys already hold
-/// the secret needed to replace it on rejection or after EndOfEarlyData.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EarlyData {
-    None,
-    Offered {
-        remaining: u32,
-        suite: CipherSuite,
-        limit: Option<crate::tls::RecordSizeLimit>,
-    },
-    Withdrawn,
-    Rejected,
-    Accepted,
-    Ended,
-}
-
-impl EarlyData {
-    fn active(self) -> bool {
-        matches!(self, Self::Offered { .. })
     }
 }
 
@@ -297,45 +233,15 @@ pub struct ClientConnection {
     /// `status_request` extension of each certificate, by position in
     /// `cert_chain`. Unjudged until `CertificateVerify`.
     peer_ocsp_responses: Vec<Option<Vec<u8>>>,
-    /// RFC 7250 §4.2: the server's selected cert type (echoed in EE).
-    /// Defaults to `X509 = 0`; flipped to `RAW_PUBLIC_KEY = 2` only when
-    /// the server's EncryptedExtensions actually carries
-    /// `server_certificate_type` with that value.
-    negotiated_server_cert_type: CertType,
-    /// RFC 7250 §4.2: the server's selected mTLS cert type (the type the
-    /// CLIENT must send if `CertificateRequest` arrives). Defaults to
-    /// `X509 = 0`.
-    negotiated_client_cert_type: CertType,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under, for the negotiated-parameter report. `None` until
     /// then.
     peer_signature_scheme: Option<SignatureScheme>,
 
-    /// Most recent `NewSessionTicket` from the peer (RFC 8446 §4.6.1). Real
-    /// servers (Cloudflare, Google, ...) commonly send one immediately after
-    /// `Finished`; we accept and stash it. Used by future PSK resumption.
-    last_ticket: Option<ReceivedSessionTicket>,
-
     /// The ALPN protocol the server picked from our advertised list, if any.
     /// Populated from the server's `EncryptedExtensions`.
     alpn_negotiated: Option<Vec<u8>>,
 
-    /// The PSKs offered in the ClientHello, in identity order: the
-    /// resumption ticket of `config.session` first (when one is offered),
-    /// then the external PSKs. The server's `selected_identity` indexes
-    /// this list; the key schedule is seeded from the selected entry.
-    psk_offered: Vec<OfferedPsk>,
-    psk: PskOutcome,
-    /// Unix seconds used for the offer and its obfuscated ticket age.
-    handshake_start: Option<u64>,
-    /// The most recent session built from a NewSessionTicket - ready to be
-    /// moved out via [`Self::take_session`].
-    stored_session: Option<StoredSession>,
-    /// `resumption_master_secret`, computed at our Finished. Future
-    /// NewSessionTicket messages derive their PSK from this.
-    rms: Option<Secret>,
-
-    early: EarlyData,
     /// mTLS: set when the server sent a `CertificateRequest` between EE and
     /// its `Certificate`. Drives client-cert emission after server Finished.
     cert_request_received: bool,
@@ -348,10 +254,6 @@ pub struct ClientConnection {
     /// ServerHello triggers a downgrade (see `downgrade_to_tls12`) rather than
     /// `UnsupportedVersion`.
     offer_tls12: bool,
-    /// The `legacy_session_id` our ClientHello carries: empty, except when a
-    /// TLS 1.2 ticket is offered (RFC 5077 §3.4) - then 32 random bytes the
-    /// ServerHello / HRR must echo (RFC 8446 §4.1.3) and the same in CH2.
-    legacy_session_id: Vec<u8>,
     /// Set in `on_server_hello` when the server selected TLS 1.2 and we had
     /// offered it: the version-spanning client front-end then hands the
     /// already-sent ClientHello to a TLS 1.2 engine. No alert is emitted and no
@@ -361,87 +263,6 @@ pub struct ClientConnection {
     /// included), retained so a 1.2 downgrade can seed the TLS 1.2 engine's
     /// transcript with them without re-encoding.
     sent_client_hello: Vec<u8>,
-}
-
-/// One PSK offered in the ClientHello, retained so the client can verify
-/// the server's selection and seed the key schedule when it is accepted.
-struct OfferedPsk {
-    /// The identity on the wire: the session ticket, or the external PSK's
-    /// identity.
-    identity: Vec<u8>,
-    /// The PSK bytes (derived from a prior session's
-    /// `resumption_master_secret`, or provisioned out of band), wiped when
-    /// the connection drops.
-    psk: Zeroizing<Vec<u8>>,
-    /// The hash function the PSK goes with: the original session's cipher
-    /// suite's, or the one the external PSK was provisioned for.
-    hash: HashAlg,
-    kind: PskKind,
-}
-
-#[derive(Clone, Copy)]
-enum PskKind {
-    Resumption,
-    External(crate::tls::psk::ExternalLabel),
-}
-
-impl PskKind {
-    fn binder_label(self) -> &'static [u8] {
-        match self {
-            Self::Resumption => b"res binder",
-            Self::External(label) => label.bytes(),
-        }
-    }
-}
-
-/// A `NewSessionTicket` received from the server, exposed for inspection and
-/// (eventually) PSK-based resumption.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct ReceivedSessionTicket {
-    /// Lifetime hint in seconds (RFC 8446 §4.6.1 caps at 7 days = 604800).
-    pub lifetime_seconds: u32,
-    /// Randomizer added to the obfuscated ticket age.
-    pub age_add: u32,
-    /// Per-ticket nonce used by `HKDF-Expand-Label(rms, "resumption", nonce)`
-    /// to derive the PSK.
-    #[cfg(test)]
-    pub nonce: Vec<u8>,
-    /// Opaque ticket bytes - re-presented unchanged on resume.
-    pub ticket: Vec<u8>,
-    /// `max_early_data_size` from the `early_data` extension, when present.
-    /// Cap on bytes the client may send under the 0-RTT key on a resumed
-    /// connection.
-    pub max_early_data_size: Option<core::num::NonZeroU32>,
-}
-
-impl ReceivedSessionTicket {
-    fn from_wire(nst: NstWire) -> Result<Self, Error> {
-        // RFC 8446 §4.6.1 caps the lifetime at 7 days.
-        if nst.ticket_lifetime > SessionVersion::Tls13.max_age() {
-            return Err(Error::Decode);
-        }
-        // Look up an optional early_data extension (type 0x002a).
-        let mut max_early_data_size = None;
-        for (ty, body) in &nst.extensions {
-            ext::check_request(*ty, ext::ServerMessage::NewSessionTicket)?;
-            if *ty == ExtensionType::EARLY_DATA {
-                if body.len() != 4 {
-                    return Err(Error::Decode);
-                }
-                let v = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-                max_early_data_size = core::num::NonZeroU32::new(v);
-            }
-        }
-        Ok(ReceivedSessionTicket {
-            lifetime_seconds: nst.ticket_lifetime,
-            age_add: nst.ticket_age_add,
-            #[cfg(test)]
-            nonce: nst.ticket_nonce,
-            ticket: nst.ticket,
-            max_early_data_size,
-        })
-    }
 }
 
 // Engine-level accessors; `Connection` answers these for callers itself.
@@ -487,60 +308,10 @@ impl ClientConnection {
         self.peer_stapled_crl.as_deref()
     }
 
-    /// The most recent `NewSessionTicket` received from the server, if any.
-    /// Real-world servers (Cloudflare, Google, ...) commonly send one or more
-    /// post-handshake; the most recent is retained.
-    pub fn last_session_ticket(&self) -> Option<&ReceivedSessionTicket> {
-        self.last_ticket.as_ref()
-    }
-
-    /// Moves out the latest [`StoredSession`] suitable for PSK resumption on
-    /// the next connection to the same server. Returns `None` if no ticket
-    /// was received from the peer (or has already been taken).
-    ///
-    /// Combine with [`ClientConfig::with_session`] to drive resumption:
-    /// store the value in your session cache, then pass it back at the start
-    /// of the next handshake.
-    pub fn take_session(&mut self) -> Option<StoredSession> {
-        self.stored_session.take()
-    }
-
-    /// Whether the server accepted our resumption offer in the
-    /// just-completed handshake. Always `false` for a fresh connection;
-    /// `true` only when `ClientConfig::with_session` was used and the server
-    /// selected that PSK - an external PSK resumes nothing (see
-    /// [`external_psk_identity`](Self::external_psk_identity)).
-    pub fn psk_accepted(&self) -> bool {
-        self.psk.resumed()
-    }
-
-    /// The key-exchange mode of the PSK the server selected (RFC 8446
-    /// §4.2.9); `None` when it selected none.
-    pub fn psk_key_exchange_mode(&self) -> Option<PskKeyExchangeMode> {
-        self.psk.mode()
-    }
-
-    /// The identity of the external PSK the server selected, if any.
-    pub fn external_psk_identity(&self) -> Option<&[u8]> {
-        self.psk.identity()
-    }
-
-    /// Whether the server accepted our 0-RTT offer (`early_data` extension
-    /// in EncryptedExtensions). Always `false` before the handshake.
-    pub fn early_data_accepted(&self) -> bool {
-        matches!(self.early, EarlyData::Accepted | EarlyData::Ended)
-    }
-
     /// The key-exchange group of the server's `key_share`, once the
     /// ServerHello has been processed.
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
         self.negotiated_group
-    }
-
-    /// Whether this client offered 0-RTT data in its first ClientHello
-    /// (RFC 8446 §4.2.10), accepted or not.
-    pub fn early_data_offered(&self) -> bool {
-        self.early != EarlyData::None
     }
 
     /// `true` once a HelloRetryRequest has been processed (RFC 8446 §4.1.4).
@@ -558,18 +329,6 @@ impl ClientConnection {
     /// automatic pre-limit rekeys alike).
     pub fn sent_key_updates(&self) -> u32 {
         self.core.traffic().map_or(0, TrafficSecrets::sent)
-    }
-
-    /// RFC 7250: the negotiated `server_certificate_type` (`0` = X.509, the
-    /// default; `2` = RawPublicKey).
-    pub fn negotiated_server_cert_type(&self) -> CertType {
-        self.negotiated_server_cert_type
-    }
-
-    /// RFC 7250: the negotiated `client_certificate_type` for the client's
-    /// own mTLS identity (`0` = X.509, the default; `2` = RawPublicKey).
-    pub fn negotiated_client_cert_type(&self) -> CertType {
-        self.negotiated_client_cert_type
     }
 
     /// RFC 8449: `true` when the server echoed `record_size_limit`, so both
@@ -660,11 +419,6 @@ impl ClientConnection {
     /// The negotiated suite, once the ServerHello is in.
     fn suite(&self) -> Option<SuiteParams> {
         self.hs.as_ref().map(|h| h.suite)
-    }
-
-    /// The ServerHello's keys, for a handler that runs after it.
-    fn handshake_keys(&mut self) -> Result<&mut HandshakeKeys, Error> {
-        self.hs.as_mut().ok_or(Error::InappropriateState)
     }
 }
 
@@ -760,63 +514,6 @@ impl ClientConnection {
         let offer_tls12 = config.offer_tls12;
         let mut random: Random = [0u8; 32];
         rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
-        // Use the same instant for both offers and the obfuscated PSK age.
-        let mut config = config;
-        let now = config.common.clock.unix_seconds();
-        if config
-            .session
-            .as_ref()
-            .is_some_and(|s| !s.offerable(server_name.as_ref(), config.common.chain_status, now))
-        {
-            config.session = None;
-        }
-
-        // RFC 8446 §4.2.9: a PSK is only usable in an advertised mode. With
-        // none allowed there is nothing to offer.
-        if config.psk_modes.is_empty() {
-            config.session = None;
-            config.external_psks.clear();
-        }
-
-        // RFC 5077 §3.4: a TLS 1.2 ticket rides only on a hello that offers
-        // 1.2, and goes with a fresh random `session_id` whose echo tells the
-        // downgraded engine the server resumed.
-        if !offer_tls12
-            || config.tls12_session.as_ref().is_some_and(|s| {
-                !s.offerable(server_name.as_ref(), config.common.chain_status, now)
-            })
-        {
-            config.tls12_session = None;
-        }
-        let legacy_session_id = if config.tls12_session.is_some() {
-            let mut sid = alloc::vec![0u8; 32];
-            rng.try_fill_bytes(&mut sid).map_err(Error::Entropy)?;
-            sid
-        } else {
-            Vec::new()
-        };
-
-        // If resuming, restrict the TLS 1.3 cipher-suite offer to suites whose
-        // hash matches the session's. The PSK binder and handshake key
-        // schedule are tied to that hash. TLS 1.2 suites (no 1.3 hash) stay:
-        // a version-spanning hello still lets a 1.2-only server negotiate.
-        let session_hash = config
-            .session
-            .as_ref()
-            .and_then(StoredSession::hash)
-            .filter(|hash| suites.iter().any(|s| suite_hash(*s) == Some(*hash)));
-        if session_hash.is_none() {
-            config.session = None;
-        }
-        let effective_suites: Vec<CipherSuite> = match session_hash {
-            Some(h) => suites
-                .iter()
-                .copied()
-                .filter(|s| suite_hash(*s).is_none_or(|sh| sh == h))
-                .collect(),
-            None => suites.to_vec(),
-        };
-
         let mut conn = ClientConnection {
             core: ConnectionCore::new_client(),
             signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
@@ -832,7 +529,7 @@ impl ClientConnection {
             mlkem_seeds,
             key_shares: Vec::new(),
             client_random: random,
-            offered_suites: effective_suites.clone(),
+            offered_suites: suites.to_vec(),
             offered_groups: groups.to_vec(),
             ch1_share_groups: groups
                 .iter()
@@ -849,112 +546,23 @@ impl ClientConnection {
             cert_chain: None,
             peer_stapled_crl: None,
             peer_ocsp_responses: Vec::new(),
-            negotiated_server_cert_type: CertType::X509, // X.509 default per RFC 7250.
-            negotiated_client_cert_type: CertType::X509,
             peer_signature_scheme: None,
-            last_ticket: None,
             alpn_negotiated: None,
-            psk_offered: Vec::new(),
-            psk: PskOutcome::None,
-            handshake_start: now,
-            stored_session: None,
-            rms: None,
-            early: EarlyData::None,
             cert_request_received: false,
             cr_signature_algorithms: Vec::new(),
             offer_tls12,
-            legacy_session_id,
             downgrade_to_tls12: false,
             sent_client_hello: Vec::new(),
         };
-        // Remember the offered PSKs so we can seed the schedule when the
-        // server selects one in SH: the session first (identity 0, the one
-        // any early data is keyed under), then the external PSKs whose hash
-        // goes with a suite of this offer (RFC 8446 §4.2.11: the server can
-        // only select a PSK together with a suite of its hash).
-        if let (Some(session), Some(hash)) = (conn.config.session.as_ref(), session_hash) {
-            conn.psk_offered.push(OfferedPsk {
-                identity: session.scope.ticket.clone(),
-                psk: session.psk.clone(),
-                hash,
-                kind: PskKind::Resumption,
-            });
-        }
-        for psk in conn
-            .config
-            .external_psks
-            .iter()
-            .filter(|p| {
-                effective_suites
-                    .iter()
-                    .any(|s| suite_hash(*s) == Some(p.hash()))
-            })
-            .take(MAX_OFFERED_EXTERNAL_PSKS)
-        {
-            conn.psk_offered.push(OfferedPsk {
-                identity: psk.identity().to_vec(),
-                psk: psk.secret().clone(),
-                hash: psk.hash(),
-                kind: PskKind::External(psk.label),
-            });
-        }
-        if let Some(session) = conn.config.session.as_ref() {
-            // 0-RTT is keyed under the suite that issued the ticket, so it
-            // can only be offered when that suite is still in our offer.
-            if let Some(max) = session.max_early_data_size
-                && let Some(id) = session.cipher_suite
-                && effective_suites.contains(&id.params().suite)
-            {
-                conn.early = EarlyData::Offered {
-                    remaining: max.get(),
-                    suite: id.params().suite,
-                    limit: session.early_record_limit,
-                };
-            }
-        }
         conn.prepare_key_shares(groups, share_groups);
         let (hello, offered) =
-            conn.build_client_hello(random, &effective_suites, groups, share_groups, &[], None)?;
+            conn.build_client_hello(random, suites, groups, share_groups, &[])?;
         conn.offered_extensions = offered;
-
-        // Pre-set the transcript alg so the CH update settles the
-        // ClientEarlyTrafficSecret derivation below at the right hash.
-        if conn.early.active()
-            && let Some(hash) = session_hash
-        {
-            conn.core.transcript.set_alg(hash);
-        }
         // Retain the exact emitted ClientHello bytes so a TLS 1.2 downgrade can
         // seed the 1.2 engine's transcript with them (the 1.2 server hashed
         // these same bytes).
         conn.sent_client_hello = hello.clone();
         conn.core.emit_handshake(&hello);
-
-        // 0-RTT: install the client-early-traffic write key so the caller
-        // can stream early data right after this constructor returns. The
-        // secret is derived from `EarlySecret = HKDF-Extract(0, PSK)` and
-        // `Hash(ClientHello)`. The cipher suite is the one we offered (a
-        // single hash-matched suite is in effective_suites when the session
-        // is set).
-        if let EarlyData::Offered { suite, .. } = conn.early {
-            let suite = lookup_suite(suite).ok_or(Error::HandshakeFailure)?;
-            let psk_state = conn
-                .psk_offered
-                .first()
-                .filter(|p| matches!(p.kind, PskKind::Resumption))
-                .ok_or(Error::InappropriateState)?;
-            let ks = KeySchedule::with_psk(psk_state.hash, &psk_state.psk);
-            let th = conn.core.transcript.current_hash();
-            let cets = ks.client_early_traffic_secret(th.as_slice());
-            if let Some(kl) = conn.config.common.key_log.as_ref() {
-                kl.log(
-                    "CLIENT_EARLY_TRAFFIC_SECRET",
-                    &conn.client_random,
-                    cets.as_slice(),
-                );
-            }
-            conn.core.set_write(suite.crypter(&cets));
-        }
         Ok(conn)
     }
 
@@ -963,20 +571,7 @@ impl ClientConnection {
     /// specific group); if empty, all `groups` get one. `extra_extensions`
     /// (typically the HRR-supplied `cookie`) are appended verbatim.
     ///
-    /// When `self.psk_offered` is non-empty (a resumption ticket and/or
-    /// external PSKs), also adds a `pre_shared_key` extension whose binders
-    /// are computed over the truncated ClientHello and patched in place. The
-    /// returned bytes are ready to emit to the wire and to feed to the
-    /// transcript. With them come the types of the extensions they carry.
-    ///
-    /// `hrr_transcript` is `None` for the first ClientHello and `Some(bytes)`
-    /// when building the retry ClientHello after a HelloRetryRequest, where
-    /// `bytes` is the running transcript at that point -
-    /// `message_hash(Hash(CH1)) ‖ HRR` (RFC 8446 §4.4.1). It changes two
-    /// things (§4.1.4): the `early_data` extension is omitted (0-RTT is not
-    /// permitted after an HRR, §4.2.10), and the PSK binder is computed
-    /// over `Transcript-Hash(bytes ‖ truncated CH2)` instead of
-    /// `Transcript-Hash(truncated CH1)` (§4.2.11.2).
+    /// With the bytes come the types of the extensions they carry.
     fn build_client_hello(
         &self,
         random: Random,
@@ -984,7 +579,6 @@ impl ClientConnection {
         groups: &[NamedGroup],
         share_only: &[NamedGroup],
         extra_extensions: &[crate::tls::codec::RawExtension],
-        hrr_transcript: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Vec<ExtensionType>), Error> {
         let offer_tls12 = self.offer_tls12;
         // The caller prepares key shares before building the hello.
@@ -1026,16 +620,6 @@ impl ClientConnection {
             extensions.push(ext::ec_point_formats());
             extensions.push(ext::extended_master_secret_empty());
             extensions.push(ext::renegotiation_info_empty());
-            // RFC 5077 §3.1: present a stored 1.2 ticket, or an empty
-            // `session_ticket` asking a 1.2 server to issue one, so a 1.2
-            // fallback can resume through `ClientConnection12`. A 1.3 server
-            // ignores the extension.
-            extensions.push(ext::session_ticket(
-                self.config
-                    .tls12_session
-                    .as_ref()
-                    .map_or(&[][..], |s| s.scope.ticket.as_slice()),
-            ));
         }
         // RFC 6066 §3: SNI carries a host name only. Omit it when there is no
         // server name or the name is an IP literal (still verified against
@@ -1068,129 +652,26 @@ impl ClientConnection {
         if self.config.common.request_stapled_crl {
             extensions.push(ext::stapled_crl_request());
         }
-        // RFC 7250 §3 server_certificate_type / client_certificate_type.
-        // Default-X.509 clients omit both extensions: emit them only when
-        // the preference list contains anything other than just X.509 (a
-        // non-7250-aware server otherwise has to ignore the extension, but
-        // we'd rather minimize wire-format surface for the default flow).
-        if !self
-            .config
-            .common
-            .server_cert_type_preference
-            .is_x509_only()
-        {
-            extensions.push(ext::cert_type_list(
-                crate::tls::codec::ExtensionType::SERVER_CERTIFICATE_TYPE,
-                &self.config.common.server_cert_type_preference,
-            ));
-        }
-        if !self
-            .config
-            .common
-            .client_cert_type_preference
-            .is_x509_only()
-        {
-            extensions.push(ext::cert_type_list(
-                crate::tls::codec::ExtensionType::CLIENT_CERTIFICATE_TYPE,
-                &self.config.common.client_cert_type_preference,
-            ));
-        }
         extensions.extend_from_slice(extra_extensions);
-
-        // RFC 8446 §4.2.9: `psk_key_exchange_modes` names the modes this
-        // client can use PSKs in - for the tickets it is about to be issued,
-        // not only for a PSK it is offering now. It goes out on every
-        // ClientHello: a server "SHOULD NOT send NewSessionTicket with
-        // tickets that are not compatible with the advertised modes", and
-        // BoringSSL reads no advertisement as no compatible mode and issues
-        // no ticket at all, so a fresh handshake that left it out could
-        // never be resumed against such a server. `psk_dhe_ke` alone by
-        // default; `psk_ke` only when the configuration opted into giving
-        // up forward secrecy. No modes at all means no PSK use whatsoever
-        // (the constructor then offers none either).
-        let modes = modes_wire(&self.config.psk_modes);
-        if !modes.is_empty() {
-            extensions.push(ext::psk_key_exchange_modes(&modes));
-        }
-
-        // PSKs: optional early_data, then pre_shared_key (which must be
-        // LAST per RFC 8446 §4.2.11). The binders are patched after we know
-        // the truncated CH bytes.
-        let mut binders_len = 0;
-        if !self.psk_offered.is_empty() {
-            // RFC 8446 §4.1.4 / §4.2.10: `early_data` MUST NOT appear in
-            // the retry ClientHello - 0-RTT is over once an HRR arrives.
-            // And only when 0-RTT is actually offered (`early_data_offered`:
-            // the ticket allows early data AND its suite is in this offer).
-            // Announcing `early_data` without it made an accepting server
-            // return `early_data` in EncryptedExtensions, which this client
-            // then rejected as illegal_parameter - aborting a resumption the
-            // server had done nothing wrong in.
-            if hrr_transcript.is_none() && self.early.active() {
-                extensions.push(ext::early_data_empty());
-            }
-            // §4.2.11: `obfuscated_ticket_age` is the ticket's age for a
-            // resumption PSK and "SHOULD" be 0 for an external one.
-            let identities: Vec<(Vec<u8>, u32, usize)> = self
-                .psk_offered
-                .iter()
-                .map(|p| {
-                    let age = match (p.kind, self.config.session.as_ref()) {
-                        (PskKind::Resumption, Some(session)) => {
-                            self.compute_obfuscated_age(session)
-                        }
-                        _ => 0,
-                    };
-                    (p.identity.clone(), age, p.hash.output_len())
-                })
-                .collect();
-            let (ext_with_zeros, len) = ext::client_pre_shared_key_placeholder(&identities)?;
-            extensions.push(ext_with_zeros);
-            binders_len = len;
-        }
-
         let offered = extensions.iter().map(|(ty, _)| *ty).collect();
-        // `try_encode` rather than `encode`: the extension list can carry
-        // peer-influenced bytes - an HRR `cookie` echoed verbatim and a
-        // server-issued session ticket - so an overlong hello must surface as
-        // an error instead of tripping the encoder's length assertion.
-        let mut bytes = ClientHello {
+        // `try_encode` rather than `encode`: the extension list can carry the
+        // `cookie` of a HelloRetryRequest, echoed verbatim, so an overlong
+        // hello must surface as an error instead of tripping the encoder's
+        // length assertion.
+        let bytes = ClientHello {
             // RFC 8446 §4.1.2: TLS 1.3 keeps `legacy_version = 0x0303` and
             // signals the real version via `supported_versions`.
             legacy_version: 0x0303,
             random,
-            session_id: self.legacy_session_id.clone(),
+            // Empty: nothing resumes, and the rest of the middlebox
+            // compatibility mode (RFC 8446 §D.4) is not offered.
+            session_id: Vec::new(),
             cipher_suites: suites.to_vec(),
             extensions,
         }
         .try_encode()?;
 
-        // Patch the binders: HMAC(finished_key, Transcript-Hash(
-        // [message_hash(CH1) ‖ HRR ‖] truncated_CH)) - the bracketed prefix
-        // only on the post-HRR retry (RFC 8446 §4.2.11.2).
-        if binders_len > 0 {
-            let truncated_len = bytes.len().saturating_sub(binders_len);
-            patch_psk_binders(
-                &mut bytes,
-                truncated_len,
-                &self.psk_offered,
-                hrr_transcript.unwrap_or(&[]),
-            );
-        }
         Ok((bytes, offered))
-    }
-
-    /// Computes the obfuscated ticket age (RFC 8446 §4.2.11.1): elapsed
-    /// milliseconds since the ticket was issued, plus `ticket_age_add`,
-    /// modulo 2^32.
-    fn compute_obfuscated_age(&self, session: &StoredSession) -> u32 {
-        let elapsed_ms = self.handshake_start.map_or(0, |now| {
-            now.saturating_sub(session.scope.received_at)
-                .saturating_mul(1000)
-        });
-        let elapsed_ms_u32 = u32::try_from(elapsed_ms & u64::from(u32::MAX))
-            .expect("ticket age is reduced modulo 2^32");
-        elapsed_ms_u32.wrapping_add(session.age_add)
     }
 
     /// Feeds received TLS bytes.
@@ -1302,31 +783,6 @@ impl ClientConnection {
         self.core.transcript.buffered_len()
     }
 
-    /// Sends `data` as 0-RTT (early) application data under
-    /// `client_early_traffic_secret`. Valid only between
-    /// `ClientConnection::new`/`new_with_offer` and the arrival of
-    /// `ServerHello`, and only when the active session enabled early data
-    /// (`StoredSession::max_early_data_size.is_some()`).
-    ///
-    /// **Replay risk**: the server-side anti-replay window is best-effort.
-    /// Application protocols that send 0-RTT data should treat it as
-    /// idempotent (e.g. GET requests without side effects).
-    pub fn write_early_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        let EarlyData::Offered {
-            limit, remaining, ..
-        } = &mut self.early
-        else {
-            return Err(Error::InappropriateState);
-        };
-        if self.state != State::WaitServerHello || self.core.sent_close_notify() {
-            return Err(Error::InappropriateState);
-        }
-        let count = u32::try_from(data.len()).map_err(|_| Error::EarlyDataLimit)?;
-        *remaining = remaining.checked_sub(count).ok_or(Error::EarlyDataLimit)?;
-        self.core.send_early_data(data, *limit);
-        Ok(())
-    }
-
     /// Removes and returns any received application plaintext.
     #[cfg(test)]
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
@@ -1397,8 +853,9 @@ impl ClientConnection {
 
     /// Handles post-handshake messages (RFC 8446 §4.6).
     ///
-    /// * `NewSessionTicket` (type 4) is parsed and the most recent one is
-    ///   stashed in [`Self::last_ticket`] for later inspection / resumption.
+    /// * `NewSessionTicket` (type 4) is checked and dropped. This client asks
+    ///   for none, but some servers send them all the same, and nothing here
+    ///   resumes a session.
     /// * `KeyUpdate` (type 24) rolls the read key forward and, if requested,
     ///   the write key plus an outgoing reply (`update_not_requested`).
     /// * Anything else fails with `unexpected_message`.
@@ -1406,44 +863,7 @@ impl ClientConnection {
         match msg_type {
             hs_type::NEW_SESSION_TICKET => {
                 self.core.io.budget.control()?;
-                let nst = NstWire::decode(body)?;
-                let received = ReceivedSessionTicket::from_wire(nst.clone())?;
-                self.last_ticket = Some(received.clone());
-                // Keep the wire metadata visible even for discarded tickets.
-                let Some(scope) = SessionScope::capture(
-                    SessionVersion::Tls13,
-                    self.server_name.as_ref(),
-                    self.config.common.chain_status,
-                    self.config.common.clock.as_ref(),
-                    received.ticket,
-                    received.lifetime_seconds,
-                ) else {
-                    if nst.ticket.len() > MAX_SESSION_TICKET_LEN {
-                        straumr_diagnostics::report!(
-                            straumr_diagnostics::Event::TlsOversizedTicket
-                        );
-                    }
-                    return Ok(());
-                };
-
-                // Derive the PSK and build a StoredSession ready for the next
-                // connection. Requires `resumption_master_secret` (set when our
-                // Finished completed) and the negotiated suite hash.
-                if let (Some(rms), Some(suite)) = (self.rms.as_ref(), self.suite()) {
-                    let hash_len = suite.hash.output_len();
-                    let mut psk = Zeroizing::new(alloc::vec![0u8; hash_len]);
-                    psk_from_resumption(suite.hash, rms, &nst.ticket_nonce, &mut psk);
-                    self.stored_session = Some(StoredSession {
-                        scope,
-                        psk,
-                        age_add: received.age_add,
-                        max_early_data_size: received.max_early_data_size,
-                        early_record_limit: self.core.record_size_limits().0,
-                        negotiated_alpn: self.alpn_negotiated.clone(),
-                        cipher_suite: Some(suite.id),
-                    });
-                }
-                Ok(())
+                validate_new_session_ticket(body)
             }
             hs_type::KEY_UPDATE => self.core.receive_key_update(body),
             _ => Err(Error::UnexpectedMessage),
@@ -1500,7 +920,7 @@ impl ClientConnection {
         // server - flag a downgrade and return WITHOUT touching the transcript
         // or emitting anything, so the version-spanning front-end can hand our
         // already-sent ClientHello to a TLS 1.2 engine. Without `offer_tls12`
-        // (pinned 1.3 / resumption) a non-1.3 selection is unacceptable.
+        // (pinned 1.3) a non-1.3 selection is unacceptable.
         let selected_tls13 = match ext::find(
             &sh.extensions,
             crate::tls::codec::ExtensionType::SUPPORTED_VERSIONS,
@@ -1524,10 +944,7 @@ impl ClientConnection {
             if self.hrr.is_some() {
                 return Err(Error::IllegalParameter);
             }
-            // RFC 8446 §4.2.10: "A client that attempts to send 0-RTT data
-            // MUST fail a connection if it receives a ServerHello with TLS
-            // 1.2 or older."
-            if self.offer_tls12 && !self.early.active() {
+            if self.offer_tls12 {
                 self.downgrade_to_tls12 = true;
                 return Ok(());
             }
@@ -1537,11 +954,10 @@ impl ClientConnection {
         self.check_responses(&sh.extensions, ext::ServerMessage::ServerHello)?;
 
         // RFC 8446 §4.1.3: the ServerHello MUST echo `legacy_session_id` from
-        // the ClientHello verbatim. This client offers an empty one unless it
-        // presents a TLS 1.2 ticket (RFC 5077 §3.4); any other echo means the
-        // server did not faithfully reflect what we offered - abort with
-        // illegal_parameter (also applied on the HRR path below).
-        if sh.session_id != self.legacy_session_id {
+        // the ClientHello verbatim. This client offers an empty one; any other
+        // echo means the server did not faithfully reflect what we offered -
+        // abort with illegal_parameter (also applied on the HRR path below).
+        if !sh.session_id.is_empty() {
             return Err(Error::IllegalParameter);
         }
 
@@ -1574,120 +990,51 @@ impl ClientConnection {
         // Switch the transcript to the negotiated hash.
         self.core.transcript.set_alg(suite.hash);
 
-        // PSK acceptance (RFC 8446 §4.2.11): `pre_shared_key` in the SH
-        // names one of the identities we offered; "clients MUST verify that
-        // the server's selected_identity is within the range supplied by
-        // the client, that the server selected a cipher suite indicating a
-        // Hash associated with the PSK". The key schedule is then seeded
-        // from that PSK instead of all-zeros.
-        let selected_psk: Option<&OfferedPsk> =
-            match ext::find(&sh.extensions, ExtensionType::PRE_SHARED_KEY) {
-                Some(psk_body) => {
-                    let idx = usize::from(ext::parse_server_pre_shared_key(psk_body)?);
-                    let offered = self.psk_offered.get(idx).ok_or(Error::IllegalParameter)?;
-                    if suite.hash != offered.hash {
-                        return Err(Error::IllegalParameter);
-                    }
-                    Some(offered)
-                }
-                None => None,
-            };
-        // The key-exchange mode (§4.2.9) follows from the `key_share`: with
-        // one, the (EC)DHE secret is mixed in (`psk_dhe_ke`, or a full
-        // handshake when no PSK was selected); without one, the PSK is the
-        // only secret (`psk_ke`). "Servers MUST NOT select a key exchange
-        // mode that is not listed by the client": a ServerHello without a
-        // key_share is accepted only when the PSK it selects was offered
-        // for `psk_ke`, and one with a key_share only when the selected PSK
-        // was offered for `psk_dhe_ke` (`illegal_parameter` otherwise). A
-        // ServerHello with neither a PSK nor a key_share has done no key
-        // exchange at all (§9.2: `missing_extension`).
-        let ks_ext = ext::find(&sh.extensions, crate::tls::codec::ExtensionType::KEY_SHARE);
-        let mode = match (selected_psk.is_some(), ks_ext.is_some()) {
-            (true, false) => Some(PskKeyExchangeMode::PskKe),
-            (true, true) => Some(PskKeyExchangeMode::PskDheKe),
-            (false, true) => None,
-            (false, false) => return Err(Error::MissingExtension),
-        };
-        if let Some(m) = mode
-            && !self.config.psk_modes.contains(&m)
-        {
+        // The server's key share is the only key exchange there is: without
+        // one, RFC 8446 §9.2 calls for `missing_extension`.
+        let retry_group = self.hrr.and_then(|h| h.group);
+        let ks_ext =
+            ext::find(&sh.extensions, ExtensionType::KEY_SHARE).ok_or(Error::MissingExtension)?;
+        let (group, server_pub) = ext::parse_server_key_share(ks_ext)?;
+        // RFC 8446 §4.1.3: the server's key_share group MUST be one the client
+        // offered (and for which we therefore hold a private key). Reject any
+        // other group with illegal_parameter (mirrors the HRR path's check).
+        if !self.offered_groups.contains(&group) {
             return Err(Error::IllegalParameter);
         }
-        // RFC 8446 §4.1.4: when this ServerHello follows a HelloRetryRequest
-        // that selected a group, the server MUST send a key_share for that
-        // exact group. Pin it - a mismatch is a protocol violation (the
-        // server forcing us to a different group than the one it just
-        // demanded), and so is doing without one after asking for it.
-        if self.hrr.and_then(|h| h.group).is_some() && ks_ext.is_none() {
-            return Err(Error::IllegalParameter);
-        }
-
-        // ECDHE from the server's key share (`psk_dhe_ke` / full handshake).
-        let shared: Option<Secret> = match ks_ext {
-            Some(ks_ext) => {
-                let (group, server_pub) = ext::parse_server_key_share(ks_ext)?;
-                // RFC 8446 §4.1.3: the server's key_share group MUST be one
-                // the client offered (and for which we therefore hold a
-                // private key). Reject any other group with
-                // illegal_parameter (mirrors the HRR path's check).
-                if !self.offered_groups.contains(&group) {
+        match retry_group {
+            Some(hrr_group) => {
+                if group != hrr_group {
                     return Err(Error::IllegalParameter);
                 }
-                match self.hrr.and_then(|h| h.group) {
-                    Some(hrr_group) => {
-                        if group != hrr_group {
-                            return Err(Error::IllegalParameter);
-                        }
-                    }
-                    // RFC 8446 §4.2.8: without a HelloRetryRequest "the
-                    // server selects one of the KeyShareEntry values the
-                    // client offered" - a group merely listed in
-                    // `supported_groups` without a share is not one of
-                    // them. A server wanting such a group must ask for it
-                    // through an HRR; answering with it directly is
-                    // `illegal_parameter`. The same holds after a
-                    // cookie-only HRR, since CH2 repeats CH1's shares
-                    // unchanged (§4.1.2).
-                    None => {
-                        if !self.ch1_share_groups.contains(&group) {
-                            return Err(Error::IllegalParameter);
-                        }
-                    }
-                }
-                let shared = self.key_agreement(group, &server_pub)?;
-                self.negotiated_group = Some(group);
-                Some(shared)
             }
-            None => None,
-        };
-        // The key exchange is complete (or, under `psk_ke`, not used): drop
+            // RFC 8446 §4.2.8: without a HelloRetryRequest "the server selects
+            // one of the KeyShareEntry values the client offered" - a group
+            // merely listed in `supported_groups` without a share is not one
+            // of them. A server wanting such a group must ask for it through
+            // an HRR; answering with it directly is `illegal_parameter`. The
+            // same holds after a cookie-only HRR, since CH2 repeats CH1's
+            // shares unchanged (§4.1.2).
+            None => {
+                if !self.ch1_share_groups.contains(&group) {
+                    return Err(Error::IllegalParameter);
+                }
+            }
+        }
+        let shared = self.key_agreement(group, &server_pub)?;
+        self.negotiated_group = Some(group);
+        // The key exchange is complete: drop
         // every ephemeral key-exchange secret - the (EC)DHE and ML-KEM
         // private keys (zeroized on drop) and the seeds
         // they were derived from. No later message needs them, and keeping
         // them for the connection's lifetime only widens the window in
         // which a memory disclosure could recover the handshake secret.
-        // (Field by field: `selected_psk` still borrows `psk_offered`.)
         self.ec_eph = None;
         self.mlkem = None;
         crate::Zeroize::zeroize(&mut self.mlkem_seeds[..]);
 
-        let mut ks = match selected_psk {
-            Some(offered) => {
-                self.psk = PskOutcome::selected(
-                    mode.ok_or(Error::IllegalParameter)?,
-                    matches!(offered.kind, PskKind::External(_)).then(|| offered.identity.clone()),
-                );
-                KeySchedule::with_psk(suite.hash, &offered.psk)
-            }
-            None => KeySchedule::new(suite.hash),
-        };
-        // RFC 8446 §7.1: without an (EC)DHE secret the handshake secret is
-        // extracted from a string of Hash.length zeros.
-        match shared.as_ref() {
-            Some(shared) => ks.enter_handshake(shared.as_slice()),
-            None => ks.enter_handshake_psk_only(),
-        }
+        let mut ks = KeySchedule::new(suite.hash);
+        ks.enter_handshake(shared.as_slice());
 
         self.core.transcript.update(raw);
         let th = self.core.transcript.current_hash();
@@ -1707,14 +1054,10 @@ impl ClientConnection {
             );
         }
 
-        {
-            self.core
-                .install_handshake_read(suite.crypter(&shts), None)?;
-            if !self.early.active() {
-                self.core.set_write(suite.crypter(&chts));
-            }
-            self.core.emit_ccs(); // middlebox compatibility
-        }
+        self.core
+            .install_handshake_read(suite.crypter(&shts), None)?;
+        self.core.set_write(suite.crypter(&chts));
+        self.core.emit_ccs(); // middlebox compatibility
 
         self.hs = Some(HandshakeKeys {
             suite,
@@ -1756,7 +1099,7 @@ impl ClientConnection {
         // means the server did not faithfully reflect what we offered -
         // abort with illegal_parameter (mirrors the §4.1.3 check on the
         // real-ServerHello path).
-        if hrr.session_id != self.legacy_session_id {
+        if !hrr.session_id.is_empty() {
             return Err(Error::IllegalParameter);
         }
 
@@ -1822,35 +1165,12 @@ impl ClientConnection {
         // Pin the negotiated hash so the transcript helpers below can
         // run (HRR is the first message after CH1 where we know it).
         self.core.transcript.set_alg(suite.hash);
-        // RFC 8446 §4.1.4 lets the retry ClientHello drop "any PSKs which
-        // are incompatible with the server's indicated cipher suite"; do
-        // so, since the server could not select them anyway (§4.2.11) and
-        // the identity indices it echoes then refer to this shorter list.
-        self.psk_offered.retain(|p| p.hash == suite.hash);
-
         // RFC 8446 §4.4.1: replace ClientHello1 with its synthetic message_hash.
         self.core.transcript.replace_with_message_hash();
         self.core.transcript.update(raw);
 
-        // RFC 8446 §4.2.10: "A client MUST NOT include the early_data
-        // extension in its followup ClientHello" and early data is not
-        // permitted after an HRR. Tear the 0-RTT offer down before CH2 is
-        // built: the early-traffic write key installed at CH1 time would
-        // otherwise protect CH2 (which must be a plaintext handshake
-        // record), `write_early_data` must start refusing, and the
-        // handshake keys must install at ServerHello like a non-0-RTT
-        // handshake (no EndOfEarlyData is ever sent, §4.5). Any early-data
-        // records already on the wire are skipped by the server.
-        if self.early.active() {
-            self.early = EarlyData::Withdrawn;
-            self.core.clear_write();
-        }
-
         // Build CH2: same client_random, same offered_suites/groups, narrow
         // the key_share list to the selected group, echo the cookie verbatim.
-        // The PSK binder (if any) is bound to the HRR-inclusive transcript
-        // (§4.2.11.2) - `build_client_hello` reads the running transcript
-        // `message_hash(Hash(CH1)) ‖ HRR` through `hrr_transcript`.
         // RFC 8446 §4.1.2: the only `key_share` change CH2 may make is
         // replacing the list with a single share for the HRR-selected group.
         // A cookie-only HRR (no `key_share`) therefore repeats CH1's shares
@@ -1874,7 +1194,6 @@ impl ClientConnection {
             &self.offered_groups.clone(),
             &share_only,
             &extras,
-            Some(self.core.transcript.buffered_bytes()),
         )?;
         self.core.emit_handshake(&ch2_wire);
         self.offered_extensions = offered;
@@ -2038,7 +1357,6 @@ impl ClientConnection {
         c.expect_empty()?;
         let extensions = crate::tls::codec::parse_extensions(block)?;
         self.check_responses(&extensions, ext::ServerMessage::EncryptedExtensions)?;
-        let mut early_data_in_ee = false;
         for (ty, ext_body) in &extensions {
             match *ty {
                 // RFC 6066 §3: the acknowledgement is empty.
@@ -2080,123 +1398,14 @@ impl ClientConnection {
                             .ok_or(Error::UnsupportedExtension)?,
                     )?;
                 }
-                ExtensionType::EARLY_DATA => {
-                    // In EE, early_data is empty and signals acceptance of
-                    // the client's 0-RTT offer.
-                    if !ext_body.is_empty() {
-                        return Err(Error::Decode);
-                    }
-                    let EarlyData::Offered { suite, .. } = self.early else {
-                        return Err(Error::IllegalParameter);
-                    };
-                    // RFC 8446 §4.2.10: early data is only meaningful under
-                    // the PSK it was offered with. A server that did not
-                    // select our `pre_shared_key` in ServerHello but still
-                    // claims to accept early data is misbehaving - the
-                    // client MUST abort with `illegal_parameter`. Accepting
-                    // would mark 0-RTT as "accepted" on a full handshake and
-                    // emit EndOfEarlyData under keys the server never had.
-                    // Early data is keyed under the FIRST offered identity,
-                    // the resumption ticket; a server that selected an
-                    // external PSK instead cannot have read it either.
-                    if !self.psk.resumed() {
-                        return Err(Error::IllegalParameter);
-                    }
-                    // RFC 8446 §4.6.1: our 0-RTT records were protected
-                    // under the stored session's cipher suite. A server
-                    // that accepts them while negotiating a different
-                    // (even hash-compatible) suite cannot have read them.
-                    if self.suite().map(|s| s.suite) != Some(suite) {
-                        return Err(Error::IllegalParameter);
-                    }
-                    early_data_in_ee = true;
-                }
-                ExtensionType::SERVER_CERTIFICATE_TYPE => {
-                    // RFC 7250 §4.2 server reply: a single byte picking the
-                    // cert type for the server's leaf. Must be in our offer.
-                    self.negotiated_server_cert_type = ext::parse_cert_type_selection(
-                        ext_body,
-                        &self.config.common.server_cert_type_preference,
-                    )?;
-                }
-                ExtensionType::CLIENT_CERTIFICATE_TYPE => {
-                    // RFC 7250 §4.2 server reply for the mTLS leaf. Must be
-                    // in our offer. A server that then asks for no certificate
-                    // should have left it out, but some answer all the same
-                    // (GnuTLS in TLS 1.3, rustls whenever X.509 is offered).
-                    // It selects a form for something never sent, so it does
-                    // no harm and is no reason to refuse them.
-                    self.negotiated_client_cert_type = ext::parse_cert_type_selection(
-                        ext_body,
-                        &self.config.common.client_cert_type_preference,
-                    )?;
-                }
                 // `check_responses` lets no other through.
                 _ => return Err(Error::IllegalParameter),
             }
         }
-        // RFC 8446 §4.2.10: nor may the server take early data and select
-        // another protocol than the one of the session, in which the data was
-        // written. Known only now: the two extensions come in any order.
-        if early_data_in_ee
-            && self
-                .config
-                .session
-                .as_ref()
-                .is_none_or(|s| s.negotiated_alpn != self.alpn_negotiated)
-        {
-            return Err(Error::IllegalParameter);
-        }
-        // RFC 7250 §4.2: a server that omits `server_certificate_type` from
-        // EncryptedExtensions has selected X.509 (the absence *is* the
-        // X.509 selection; `negotiated_server_cert_type` still holds its
-        // X.509 default). If we offered only RawPublicKey the server is
-        // about to authenticate with a certificate type we never offered
-        // - fail closed rather than try to read its leaf as X.509. Mirrors
-        // the TLS 1.2 client. (An explicit selection outside our offer was
-        // already `illegal_parameter` in the walk above.) Under a PSK the server
-        // sends no certificate, so its silence selects nothing.
-        if self.psk.mode().is_none()
-            && self.negotiated_server_cert_type == CertType::X509
-            && !self
-                .config
-                .common
-                .server_cert_type_preference
-                .as_slice()
-                .contains(&CertType::X509)
-        {
-            return Err(Error::NoCommonCertificateType);
-        }
 
         self.core.transcript.update(raw);
 
-        // 0-RTT key transition (RFC 8446 §4.6.1) is split between here and
-        // on_finished:
-        //   - If REJECTED: install the client-handshake write key now and
-        //     discard the queued early data (the server will skip it).
-        //   - If ACCEPTED: keep the early write key until AFTER we verify
-        //     the server's Finished (because the server's Finished MAC is
-        //     over CH..SH..EE, which does NOT include EOED yet). Then emit
-        //     EOED under the early key and install the handshake write key.
-        if self.early.active() {
-            if early_data_in_ee {
-                self.early = EarlyData::Accepted;
-            } else {
-                let hs = self.handshake_keys()?;
-                let write = hs.suite.crypter(&hs.client_secret);
-                self.core.set_write(write);
-                self.early = EarlyData::Rejected;
-            }
-        }
-
-        // Under PSK resumption (RFC 8446 §4.6.1) the server skips
-        // Certificate / CertificateVerify and the client jumps straight to
-        // expecting Finished.
-        self.state = if self.psk.mode().is_some() {
-            State::WaitFinished
-        } else {
-            State::WaitCertificate
-        };
+        self.state = State::WaitCertificate;
         Ok(())
     }
 
@@ -2231,7 +1440,6 @@ impl ClientConnection {
         if entries.len() == 0 {
             return Err(Error::Decode);
         }
-        let raw_key = self.negotiated_server_cert_type == CertType::RawPublicKey;
         // Staples are kept as they came, with the certificate they came with:
         // only `judge_server` knows whether and against what they are judged.
         let mut stapled_crl: Option<Vec<u8>> = None;
@@ -2241,9 +1449,6 @@ impl ClientConnection {
             let mut ocsp = None;
             for (ty, data) in extensions {
                 match *ty {
-                    // Staples speak of certificates. Beside a raw public key
-                    // they would be evidence nobody looks at.
-                    _ if raw_key => return Err(Error::IllegalParameter),
                     // RFC 8446 §4.4.2.1 allows an OCSP response on every
                     // certificate.
                     ExtensionType::STATUS_REQUEST => {
@@ -2256,14 +1461,6 @@ impl ClientConnection {
                 }
             }
             stapled_ocsp.push(ocsp);
-        }
-        // RFC 8446 §4.4.2: a raw public key is the only entry, a bare
-        // `SubjectPublicKeyInfo` in place of a certificate.
-        if raw_key && entries.len() != 1 {
-            return Err(crate::tls::CertificateError::new(
-                crate::tls::CertificateReason::Malformed(None),
-            )
-            .into());
         }
         self.peer_stapled_crl = stapled_crl;
         self.peer_ocsp_responses = stapled_ocsp;
@@ -2307,7 +1504,6 @@ impl ClientConnection {
             &self.config.common,
             self.server_name.as_ref(),
             &super::peer::ServerEvidence {
-                cert_type: self.negotiated_server_cert_type,
                 chain,
                 stapled: super::peer::Stapled {
                     ocsp: &self.peer_ocsp_responses,
@@ -2342,8 +1538,7 @@ impl ClientConnection {
         let suite = hs.suite;
         let shts = &hs.server_secret;
 
-        // Verify the server Finished over Hash(CH..CertificateVerify) - or,
-        // under PSK, Hash(CH..EE).
+        // Verify the server Finished over Hash(CH..CertificateVerify).
         // RFC 8446 §4.4.4: an incorrect Finished MUST terminate the
         // connection with `decrypt_error`.
         let th = self.core.transcript.current_hash();
@@ -2355,9 +1550,7 @@ impl ClientConnection {
         self.core.peer_finished()?;
 
         // Derive the application traffic secrets over Hash(CH..server
-        // Finished). This must happen BEFORE we emit EOED (which would
-        // otherwise enter the transcript) so the secret matches the server's
-        // computation. Borrow ks just long enough to compute, then drop so
+        // Finished). Borrow ks just long enough to compute, then drop so
         // we can call other &mut self methods below.
         let (cats, sats, ems) = {
             let ks = &mut hs.ks;
@@ -2382,13 +1575,6 @@ impl ClientConnection {
             kl.log("EXPORTER_SECRET", &self.client_random, ems.as_slice());
         }
         self.exporter_secret = Some(ems);
-
-        if self.early == EarlyData::Accepted {
-            self.core
-                .emit_handshake(&[hs_type::END_OF_EARLY_DATA, 0, 0, 0]);
-            self.core.set_write(suite.crypter(&hs.client_secret));
-            self.early = EarlyData::Ended;
-        }
 
         // mTLS: if the server sent CertificateRequest, emit Certificate +
         // CertificateVerify before our Finished. An empty Certificate is
@@ -2431,30 +1617,20 @@ impl ClientConnection {
     }
 
     /// The client flight tail shared by the inline and external-signing paths:
-    /// emits the client `Finished`, derives the resumption master secret, and
-    /// installs the 1-RTT application keys.
+    /// emits the client `Finished` and installs the 1-RTT application keys.
     fn finish_client_flight(
         &mut self,
         suite: SuiteParams,
         cats: Secret,
         sats: Secret,
     ) -> Result<(), Error> {
-        // Our Finished, over the handshake context up to (and including, for
-        // 0-RTT) EndOfEarlyData - i.e. the current transcript hash here.
-        let hs = self.hs.as_mut().ok_or(Error::InappropriateState)?;
+        let hs = self.hs.as_ref().ok_or(Error::InappropriateState)?;
         let chts = &hs.client_secret;
         let th_for_cfin = self.core.transcript.current_hash();
         let verify_data = finished_verify_data(suite.hash, chts, th_for_cfin.as_slice());
         let finished = build_finished(verify_data.as_slice());
         self.core.emit_handshake(&finished);
 
-        // Derive resumption_master_secret over Hash(CH..client Finished). The
-        // PSK for a future ticket is `HKDF-Expand-Label(rms, "resumption",
-        // nonce)`; we stash RMS now so that any NewSessionTicket that arrives
-        // post-handshake can derive its PSK from this final transcript.
-        let th_rms = self.core.transcript.current_hash();
-        let rms = hs.ks.resumption_master_secret(th_rms.as_slice());
-        self.rms = Some(rms);
         // The flight - CertificateVerify, Finished - must be queued before
         // the handshake may count as complete.
         self.core.check_write_error()?;
@@ -2468,10 +1644,9 @@ impl ClientConnection {
             inbound_limit,
             TrafficSecrets::new(suite, sats, cats),
         )?;
-        // No further transcript hash is needed (RMS was just derived), so
-        // stop buffering handshake bytes: post-handshake `KeyUpdate` /
-        // `NewSessionTicket` traffic must not grow the heap for the life of
-        // the connection.
+        // No further transcript hash is needed, so stop buffering handshake
+        // bytes: post-handshake `KeyUpdate` traffic must not grow the heap for
+        // the life of the connection.
         self.core.transcript.seal();
         self.state = State::Connected;
         Ok(())
@@ -2514,17 +1689,6 @@ impl ClientConnection {
     /// `signature_algorithms` (RFC 8446 §4.4.3). `None` when no client cert
     /// is configured or the key can sign under none of the offered schemes.
     fn client_cert_scheme(&self) -> Option<SignatureScheme> {
-        if !self
-            .config
-            .common
-            .client_cert_type_preference
-            .as_slice()
-            .contains(&self.negotiated_client_cert_type)
-            || (self.negotiated_client_cert_type == CertType::RawPublicKey
-                && self.config.common.raw_public_key_spki.is_none())
-        {
-            return None;
-        }
         self.config
             .common
             .identity
@@ -2536,23 +1700,12 @@ impl ClientConnection {
     /// chain when `present` is false (no client cert configured, or none
     /// signable under a scheme the server offered).
     fn send_client_certificate(&mut self, present: bool) {
-        // RFC 7250 §4.4: when RawPublicKey was negotiated for the client
-        // direction, the CertificateEntry list collapses to a single entry
-        // whose body is the SPKI DER (no X.509 cert, no per-entry extensions).
-        let rpk = self.negotiated_client_cert_type == CertType::RawPublicKey;
         let mut msg = alloc::vec![hs_type::CERTIFICATE];
         with_len_u24(&mut msg, |b| {
             b.push(0); // certificate_request_context: empty
             with_len_u24(b, |list| {
                 if !present {
                     // Empty CertificateEntry list: "no certificate".
-                } else if rpk {
-                    // Emit the configured SPKI; if RPK was negotiated without
-                    // one configured, send an empty list (= "no certificate").
-                    if let Some(spki) = self.config.common.raw_public_key_spki.as_ref() {
-                        with_len_u24(list, |c| c.extend_from_slice(spki));
-                        with_len_u16(list, |_| {});
-                    }
                 } else if let Some(cc) = self.config.common.identity.as_deref() {
                     for cert in cc.chain() {
                         with_len_u24(list, |c| c.extend_from_slice(cert));
@@ -2601,8 +1754,6 @@ impl ClientConnection {
     }
 }
 
-/// Returns the hash function fixed by a cipher suite, if we recognize the
-/// suite identifier.
 impl Engine13 for ClientConnection {
     fn core(&mut self) -> &mut ConnectionCore {
         &mut self.core
@@ -2626,57 +1777,6 @@ impl Engine13 for ClientConnection {
     fn handed_off(&self) -> bool {
         self.downgrade_to_tls12
     }
-}
-
-fn suite_hash(s: CipherSuite) -> Option<HashAlg> {
-    lookup_suite(s).map(|p| p.hash)
-}
-
-/// Patches the PSK binders into the ClientHello bytes built by
-/// [`ClientConnection::build_client_hello`].
-///
-/// `ch[..truncated_len]` is the truncated CH (everything before the
-/// `pre_shared_key` binders field). The remaining `ch[truncated_len..]` is
-/// the binders field laid out as `u16 outer_len ‖ (u8 inner_len ‖
-/// binder_bytes)*`, one entry per offered PSK in order, where each
-/// `binder_bytes` is currently `hash_len` zeros. The function computes
-/// `binder = HMAC(finished_key(binder_key(label)),
-/// Transcript-Hash(transcript_prefix ‖ truncated_CH))` for each PSK - the
-/// label is `"res binder"` for a resumption PSK and `"ext binder"` or
-/// `"imp binder"` for an external one (RFC 8446 §4.2.11.2, RFC 9258
-/// §5.2), so no kind of binder can stand in for another - and overwrites
-/// the zeros in place. Every binder is computed over the same truncated
-/// hello, only the key differs.
-///
-/// `transcript_prefix` is empty for the first ClientHello. For the retry
-/// ClientHello after a HelloRetryRequest it is the running transcript
-/// `message_hash(Hash(CH1)) ‖ HRR` (RFC 8446 §4.4.1), because §4.2.11.2
-/// defines the CH2 binder over `Transcript-Hash(ClientHello1,
-/// HelloRetryRequest, Truncate(ClientHello2))`.
-fn patch_psk_binders(
-    ch: &mut [u8],
-    truncated_len: usize,
-    psks: &[OfferedPsk],
-    transcript_prefix: &[u8],
-) {
-    // Past the `u16 outer_len` of the binders field.
-    let mut pos = truncated_len + 2;
-    for p in psks {
-        let hash = p.hash;
-        let hash_len = hash.output_len();
-        let binder = psk_binder(
-            hash,
-            &p.psk,
-            p.kind.binder_label(),
-            transcript_prefix,
-            &ch[..truncated_len],
-        );
-        // Past this binder's `u8 inner_len`.
-        pos += 1;
-        ch[pos..pos + hash_len].copy_from_slice(binder.as_slice());
-        pos += hash_len;
-    }
-    debug_assert_eq!(pos, ch.len());
 }
 
 fn is_hello_retry_request(random: &Random) -> bool {
@@ -2750,27 +1850,30 @@ mod tests {
         assert_eq!(share_groups, DEFAULT_SHARE_GROUPS);
     }
 
-    /// RFC 8446 §4.2.9: `psk_key_exchange_modes` is advertised on a fresh
-    /// ClientHello too (no session offered), naming `psk_dhe_ke`. Without it
-    /// BoringSSL issues no NewSessionTicket, so nothing could ever be
-    /// resumed against it - found by the interop matrix.
+    /// Neither hello asks for tickets or offers a PSK, and the one for both
+    /// versions leaves out the `session_ticket` of TLS 1.2 as well.
     #[test]
-    fn fresh_client_hello_advertises_psk_key_exchange_modes() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"p8-client-modes", b"nonce", &[]);
-        let config = ClientConfig::new(RootCertStore::new());
-        assert!(config.session.is_none());
-        let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
-        let out = client.write_tls();
-        let rec = read_record(&out).unwrap().unwrap();
-        let mut c = ReadCursor::new(rec.fragment);
-        assert_eq!(c.u8().unwrap(), hs_type::CLIENT_HELLO);
-        let ch = ClientHello::decode(c.vec_u24().unwrap()).unwrap();
-        let modes = ext::find(&ch.extensions, ExtensionType::PSK_KEY_EXCHANGE_MODES)
-            .expect("psk_key_exchange_modes on a fresh ClientHello");
-        assert_eq!(ext::parse_psk_key_exchange_modes(modes).unwrap(), [1]);
-        // No PSK is offered, so no `pre_shared_key` (§4.2.11 pairs the two
-        // only in that direction).
-        assert!(ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY).is_none());
+    fn client_hellos_ask_for_no_tickets() {
+        for offer_tls12 in [false, true] {
+            let mut config = ClientConfig::new(RootCertStore::new());
+            config.offer_tls12 = offer_tls12;
+            let mut rng = HmacDrbg::<Sha256>::new(b"ch-no-tickets", b"nonce", &[]);
+            let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
+            let out = client.write_tls();
+            let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
+            let ch = ClientHello::decode(&msg[4..]).unwrap();
+            assert!(ch.session_id.is_empty());
+            for ty in [
+                ExtensionType::PSK_KEY_EXCHANGE_MODES,
+                ExtensionType::PRE_SHARED_KEY,
+                ExtensionType::EARLY_DATA,
+                ExtensionType::SESSION_TICKET,
+                ExtensionType::SERVER_CERTIFICATE_TYPE,
+                ExtensionType::CLIENT_CERTIFICATE_TYPE,
+            ] {
+                assert!(ext::find(&ch.extensions, ty).is_none(), "{ty:?}");
+            }
+        }
     }
 
     #[test]
@@ -2892,185 +1995,6 @@ mod tests {
             .unwrap();
     }
 
-    /// RFC 7250 §4.2: an EncryptedExtensions without
-    /// `server_certificate_type` selects X.509. A client that offered only
-    /// RawPublicKey must fail closed (`handshake_failure`); one that also
-    /// offered X.509 falls back to it; an explicit RawPublicKey selection
-    /// is accepted either way.
-    #[test]
-    fn client_offering_only_raw_public_key_rejects_ee_without_selection() {
-        // Empty EE: extensions_len = 0.
-        let empty_ee = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS, 0x00, 0x00, 0x02, 0x00, 0x00];
-        // EE selecting RawPublicKey: server_certificate_type(0x0014), len 1, 2.
-        let rpk_ee = alloc::vec![
-            hs_type::ENCRYPTED_EXTENSIONS,
-            0x00,
-            0x00,
-            0x07,
-            0x00,
-            0x05,
-            0x00,
-            0x14,
-            0x00,
-            0x01,
-            CertType::RawPublicKey.codepoint(),
-        ];
-
-        let mut rng = HmacDrbg::<Sha256>::new(b"ee-rpk-only", b"nonce", &[]);
-        let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
-            opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
-        });
-        let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
-        assert!(matches!(
-            client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee),
-            Err(Error::NoCommonCertificateType)
-        ));
-
-        let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
-            opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
-        });
-        let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
-        client
-            .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &rpk_ee)
-            .unwrap();
-        assert_eq!(client.negotiated_server_cert_type, CertType::RawPublicKey);
-
-        // A selected PSK authenticates the server, and no certificate of any
-        // type follows.
-        let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
-            opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
-        });
-        let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
-        client.psk = PskOutcome::selected(PskKeyExchangeMode::PskDheKe, Some(b"id".to_vec()));
-        client
-            .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee)
-            .unwrap();
-        assert!(client.state == State::WaitFinished);
-
-        // Offered [RawPublicKey, X509]: silence means X.509, which we offered.
-        let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
-            opts.server_cert_type_preference =
-                CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
-        });
-        let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
-        client
-            .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee)
-            .unwrap();
-        assert_eq!(client.negotiated_server_cert_type, CertType::X509);
-    }
-
-    /// TLS-CORE-6 - RFC 8446 §4.2.10: a server MUST NOT accept early data
-    /// unless it also selected the PSK the client offered it under. The
-    /// client used to take `early_data` in EncryptedExtensions at face
-    /// value after a ServerHello with no `pre_shared_key`, flipping
-    /// `early_data_accepted` on a full handshake.
-    #[test]
-    fn client_rejects_early_data_in_ee_without_psk_acceptance() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"ee-ed-nopsk", b"nonce", &[]);
-        let session = StoredSession {
-            scope: SessionScope {
-                server_name: host("h"),
-                ticket: alloc::vec![0x41; 16],
-                lifetime_seconds: 7200,
-                received_at: crate::tls::connection::clock().unwrap(),
-                chain_status: crate::tls::config::ChainStatus::Verified,
-            },
-            psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
-            age_add: 0,
-            max_early_data_size: core::num::NonZeroU32::new(1024),
-            early_record_limit: None,
-            negotiated_alpn: None,
-            cipher_suite: Some(crate::tls::SupportedCipherSuite::Aes128GcmSha256),
-        };
-        let config = ClientConfig::new(RootCertStore::new()).with_session(session);
-        let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
-        assert!(
-            client.early_data_offered(),
-            "the session must trigger a 0-RTT offer"
-        );
-        // No ServerHello was processed: the PSK was not selected.
-        assert!(client.psk.mode().is_none());
-
-        // EE = extensions_len(2) || early_data(type 0x002a, empty body).
-        let mut exts = alloc::vec::Vec::new();
-        exts.extend_from_slice(&ExtensionType::EARLY_DATA.0.to_be_bytes());
-        exts.extend_from_slice(&0u16.to_be_bytes());
-        let mut body = alloc::vec::Vec::new();
-        body.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
-        body.extend_from_slice(&exts);
-        let mut raw = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS, 0x00];
-        raw.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
-        raw.extend_from_slice(&body);
-
-        let err = client
-            .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &raw)
-            .unwrap_err();
-        assert!(matches!(err, Error::IllegalParameter));
-        assert!(!client.early_data_accepted());
-    }
-
-    /// RFC 8446 §4.2.10: the `early_data` extension is a promise of 0-RTT.
-    /// It used to be emitted whenever the ticket allowed early data, even
-    /// when the client had decided not to offer it (`early_data_offered`
-    /// false: the session's suite is unknown or not in this offer) - an
-    /// accepting server then echoed `early_data` in EE and the client
-    /// aborted its own resumption with illegal_parameter.
-    #[test]
-    fn early_data_extension_only_when_early_data_is_offered() {
-        let hello = |suite: u16, restrict: Option<alloc::vec::Vec<SupportedCipherSuite>>| {
-            let session = StoredSession {
-                scope: SessionScope {
-                    server_name: host("h"),
-                    ticket: alloc::vec![0x41; 16],
-                    lifetime_seconds: 7200,
-                    received_at: crate::tls::connection::clock().unwrap(),
-                    chain_status: crate::tls::config::ChainStatus::Verified,
-                },
-                psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
-                age_add: 0,
-                max_early_data_size: core::num::NonZeroU32::new(1024),
-                early_record_limit: None,
-                negotiated_alpn: None,
-                cipher_suite: SupportedCipherSuite::from_codepoint(suite),
-            };
-            let mut config = ClientConfig::new(RootCertStore::new()).with_session(session);
-            config.options().cipher_suites = restrict;
-            let mut rng = HmacDrbg::<Sha256>::new(b"ed-ext-offer", b"nonce", &[]);
-            let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
-            let out = client.write_tls();
-            let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
-            let ch = ClientHello::decode(&msg[4..]).unwrap();
-            (client.early_data_offered(), ch)
-        };
-        let has = |ch: &ClientHello, ty: ExtensionType| ext::find(&ch.extensions, ty).is_some();
-
-        // Control: a ticket for an offered suite offers 0-RTT.
-        let (offered, ch) = hello(CipherSuite::AES_128_GCM_SHA256.0, None);
-        assert!(offered);
-        assert!(has(&ch, ExtensionType::EARLY_DATA));
-        assert!(has(&ch, ExtensionType::PRE_SHARED_KEY));
-
-        // Unknown session suite, or one this offer excludes: PSK only.
-        for (suite, restrict) in [
-            (0, None),
-            (
-                CipherSuite::CHACHA20_POLY1305_SHA256.0,
-                Some(alloc::vec![SupportedCipherSuite::Aes128GcmSha256]),
-            ),
-        ] {
-            let (offered, ch) = hello(suite, restrict);
-            assert!(!offered, "suite {suite:#06x}");
-            assert!(
-                has(&ch, ExtensionType::PRE_SHARED_KEY),
-                "suite {suite:#06x}"
-            );
-            assert!(
-                !has(&ch, ExtensionType::EARLY_DATA),
-                "suite {suite:#06x}: early_data without a 0-RTT offer"
-            );
-        }
-    }
-
     /// A client whose clock has no reading and with no configured
     /// `verification_time` used to validate the server chain with no
     /// reference time at all - every notBefore / notAfter check skipped. It
@@ -3101,9 +2025,6 @@ mod tests {
         impl crate::tls::Clock for Stopped {
             fn unix_seconds(&self) -> Option<u64> {
                 None
-            }
-            fn monotonic(&self) -> std::time::Instant {
-                std::time::Instant::now()
             }
         }
         let verify_with = |time: Option<crate::x509::Time>, clock: bool| {
@@ -3220,8 +2141,8 @@ mod tests {
 
     /// A stapled CRL counts on an X.509 leaf whose client asked for one.
     /// Unasked it is `unsupported_extension` wherever it is (RFC 8446 §4.2),
-    /// and asked for but on another entry or beside a raw public key it is
-    /// refused rather than overlooked. Verification does not come into it.
+    /// and asked for but on another entry it is refused rather than
+    /// overlooked. Verification does not come into it.
     #[test]
     fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
         // Two entries, or one, with the CRL on the one numbered `at`.
@@ -3232,59 +2153,25 @@ mod tests {
                 .collect();
             certificate_body(&entries)
         };
-        for (asked, cert_type, entries, at, expected) in [
-            (true, CertType::X509, 2, None, Ok(None)),
-            (true, CertType::X509, 2, Some(0), Ok(Some(&[0xaa][..]))),
-            (
-                true,
-                CertType::X509,
-                2,
-                Some(1),
-                Err(Error::IllegalParameter),
-            ),
-            (true, CertType::RawPublicKey, 1, None, Ok(None)),
-            (
-                true,
-                CertType::RawPublicKey,
-                1,
-                Some(0),
-                Err(Error::IllegalParameter),
-            ),
-            (false, CertType::X509, 2, None, Ok(None)),
-            (
-                false,
-                CertType::X509,
-                2,
-                Some(0),
-                Err(Error::UnsupportedExtension),
-            ),
-            (
-                false,
-                CertType::X509,
-                2,
-                Some(1),
-                Err(Error::UnsupportedExtension),
-            ),
-            (
-                false,
-                CertType::RawPublicKey,
-                1,
-                Some(0),
-                Err(Error::UnsupportedExtension),
-            ),
+        for (asked, at, expected) in [
+            (true, None, Ok(None)),
+            (true, Some(0), Ok(Some(&[0xaa][..]))),
+            (true, Some(1), Err(Error::IllegalParameter)),
+            (false, None, Ok(None)),
+            (false, Some(0), Err(Error::UnsupportedExtension)),
+            (false, Some(1), Err(Error::UnsupportedExtension)),
         ] {
             let mut rng = HmacDrbg::<Sha256>::new(b"crl-placement", b"nonce", &[]);
             let config = ClientConfig::new(RootCertStore::new())
                 .configure(|opts| opts.request_stapled_crl = asked);
             let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
             client.state = State::WaitCertificate;
-            client.negotiated_server_cert_type = cert_type;
-            let body = certificate(entries, at);
+            let body = certificate(2, at);
             let result = client.on_certificate(hs_type::CERTIFICATE, &body, &body);
             assert_eq!(
                 result.map(|()| client.peer_stapled_crl()),
                 expected,
-                "{asked} {cert_type:?} {at:?}"
+                "{asked} {at:?}"
             );
         }
     }
@@ -3320,13 +2207,11 @@ mod tests {
     /// Every extension of every entry in a server's `Certificate` is judged:
     /// one we did not send is `unsupported_extension`, one that has no place
     /// there `illegal_parameter` (RFC 8446 §4.2). An OCSP response may be on
-    /// any certificate, but not beside a raw public key, and its framing is
-    /// read wherever it is.
+    /// any certificate, and its framing is read wherever it is.
     #[test]
     fn every_extension_of_a_server_certificate_is_judged() {
-        use CertType::{RawPublicKey, X509};
         type Entry<'a> = Extensions<'a>;
-        type Case<'a> = (CertType, &'a [Entry<'a>], Result<&'a [Option<u8>], Error>);
+        type Case<'a> = (&'a [Entry<'a>], Result<&'a [Option<u8>], Error>);
         const PLAIN: Entry<'_> = &[];
         const OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[1, 0, 0, 1, 0xaa])];
         const OTHER_OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[1, 0, 0, 1, 0xbb])];
@@ -3342,36 +2227,29 @@ mod tests {
         let unsupported = || Err(Error::UnsupportedExtension);
         let illegal = || Err(Error::IllegalParameter);
         let cases: &[Case<'_>] = &[
-            (X509, &[], Err(Error::Decode)),
-            (RawPublicKey, &[], Err(Error::Decode)),
-            (X509, &[PLAIN, PLAIN], Ok(&[None, None])),
-            (X509, &[OCSP, OTHER_OCSP], Ok(&[Some(0xaa), Some(0xbb)])),
-            (X509, &[PLAIN, OTHER_OCSP], Ok(&[None, Some(0xbb)])),
-            (X509, &[CUT_OCSP], Err(Error::Decode)),
-            (X509, &[PLAIN, CUT_OCSP], Err(Error::Decode)),
-            (X509, &[PLAIN, EMPTY_OCSP], Err(Error::Decode)),
-            (X509, &[NO_OCSP], illegal()),
-            (X509, &[PLAIN, NO_OCSP], illegal()),
-            (X509, &[SCT], unsupported()),
-            (X509, &[OCSP, SCT], unsupported()),
-            (X509, &[UNKNOWN], unsupported()),
-            (X509, &[PLAIN, UNKNOWN], unsupported()),
-            (X509, &[ALPN], unsupported()),
-            (X509, &[COOKIE], unsupported()),
-            (X509, &[KEY_SHARE], illegal()),
-            (X509, &[PLAIN, VERSIONS], illegal()),
-            (RawPublicKey, &[PLAIN], Ok(&[None])),
-            (RawPublicKey, &[OCSP], illegal()),
-            (RawPublicKey, &[CUT_OCSP], illegal()),
-            (RawPublicKey, &[KEY_SHARE], illegal()),
-            (RawPublicKey, &[SCT], unsupported()),
+            (&[], Err(Error::Decode)),
+            (&[PLAIN, PLAIN], Ok(&[None, None])),
+            (&[OCSP, OTHER_OCSP], Ok(&[Some(0xaa), Some(0xbb)])),
+            (&[PLAIN, OTHER_OCSP], Ok(&[None, Some(0xbb)])),
+            (&[CUT_OCSP], Err(Error::Decode)),
+            (&[PLAIN, CUT_OCSP], Err(Error::Decode)),
+            (&[PLAIN, EMPTY_OCSP], Err(Error::Decode)),
+            (&[NO_OCSP], illegal()),
+            (&[PLAIN, NO_OCSP], illegal()),
+            (&[SCT], unsupported()),
+            (&[OCSP, SCT], unsupported()),
+            (&[UNKNOWN], unsupported()),
+            (&[PLAIN, UNKNOWN], unsupported()),
+            (&[ALPN], unsupported()),
+            (&[COOKIE], unsupported()),
+            (&[KEY_SHARE], illegal()),
+            (&[PLAIN, VERSIONS], illegal()),
         ];
-        for (index, (cert_type, entries, expected)) in cases.iter().enumerate() {
+        for (index, (entries, expected)) in cases.iter().enumerate() {
             let mut rng = HmacDrbg::<Sha256>::new(b"certificate-extensions", b"nonce", &[]);
             let config = ClientConfig::new(RootCertStore::new());
             let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
             client.state = State::WaitCertificate;
-            client.negotiated_server_cert_type = *cert_type;
             let body = certificate_body(entries);
             let result = client.on_certificate(hs_type::CERTIFICATE, &body, &body);
             assert_eq!(
@@ -3401,7 +2279,7 @@ mod tests {
         let ticket = |extensions: &[(ExtensionType, &[u8])]| {
             let mut body = alloc::vec![0, 0, 0, 60, 0, 0, 0, 0, 1, 7, 0, 1, 9];
             body.extend_from_slice(&extension_block(extensions));
-            ReceivedSessionTicket::from_wire(NstWire::decode(&body)?).map(|t| t.max_early_data_size)
+            validate_new_session_ticket(&body)
         };
         // Go's server asks for a staple and for timestamps like this.
         for (ty, body) in [
@@ -3414,9 +2292,13 @@ mod tests {
             assert_eq!(requested(&[(ty, body)]), Ok(()), "{ty:?}");
         }
         let early = (ExtensionType::EARLY_DATA, &[0, 0, 1, 0][..]);
-        assert_eq!(ticket(&[early]), Ok(core::num::NonZeroU32::new(256)));
+        assert_eq!(ticket(&[early]), Ok(()));
+        assert_eq!(
+            ticket(&[(ExtensionType::EARLY_DATA, &[0, 1, 0])]),
+            Err(Error::Decode)
+        );
         for ty in [GREASE, ExtensionType::STAPLED_CRL] {
-            assert_eq!(ticket(&[(ty, &[])]), Ok(None), "{ty:?}");
+            assert_eq!(ticket(&[(ty, &[])]), Ok(()), "{ty:?}");
         }
         for ty in [
             ExtensionType::KEY_SHARE,
@@ -3466,10 +2348,12 @@ mod tests {
             raw.extend_from_slice(&body);
             raw
         };
-        let client_with_ed25519 = |tag: &[u8]| {
+        // P-384, so that a request for P-256 alone does not fit it.
+        let client_with_p384 = |tag: &[u8]| {
             let mut rng = HmacDrbg::<Sha256>::new(tag, b"nonce", &[]);
-            let key = crate::ec::Ed25519PrivateKey::generate(&mut rng);
-            let cc = EngineIdentity::with_ed25519(alloc::vec![alloc::vec![0x30, 0x00]], key);
+            let key =
+                crate::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
+            let cc = EngineIdentity::with_ecdsa(alloc::vec![alloc::vec![0x30, 0x00]], key);
             let config = ClientConfig::new(RootCertStore::new())
                 .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
             let mut c = ClientConnection::new(config, host("h"), &mut rng).unwrap();
@@ -3478,18 +2362,21 @@ mod tests {
         };
 
         // The key's scheme is offered: it is what we will sign with.
-        let mut client = client_with_ed25519(b"cr-offered");
+        let mut client = client_with_p384(b"cr-offered");
         let raw = cr(Some(&[
             SignatureScheme::ECDSA_SECP256R1_SHA256.0,
-            SignatureScheme::ED25519.0,
+            SignatureScheme::ECDSA_SECP384R1_SHA384.0,
         ]));
         client
             .on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw)
             .unwrap();
-        assert_eq!(client.client_cert_scheme(), Some(SignatureScheme::ED25519));
+        assert_eq!(
+            client.client_cert_scheme(),
+            Some(SignatureScheme::ECDSA_SECP384R1_SHA384)
+        );
 
         // Not offered: no usable scheme, so the Certificate will be empty.
-        let mut client = client_with_ed25519(b"cr-unoffered");
+        let mut client = client_with_p384(b"cr-unoffered");
         let raw = cr(Some(&[SignatureScheme::ECDSA_SECP256R1_SHA256.0]));
         client
             .on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw)
@@ -3523,7 +2410,7 @@ mod tests {
         );
 
         // No signature_algorithms at all: missing_extension.
-        let mut client = client_with_ed25519(b"cr-missing");
+        let mut client = client_with_p384(b"cr-missing");
         let raw = cr(None);
         assert!(matches!(
             client.on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw),
@@ -3579,6 +2466,24 @@ mod tests {
             Err(Error::UnsupportedExtension)
         ));
 
+        // A server that selects a PSK nobody offered.
+        let sh = ServerHello {
+            random: [0x11; 32],
+            session_id: Vec::new(),
+            cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+            extensions: alloc::vec![
+                (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+                (ExtensionType::PRE_SHARED_KEY, alloc::vec![0, 0]),
+            ],
+        };
+        let raw = sh.encode();
+        let mut client = fresh(b"unsol-psk");
+        let _ = client.write_tls();
+        assert_eq!(
+            client.on_server_hello(hs_type::SERVER_HELLO, &raw[4..], &raw),
+            Err(Error::UnsupportedExtension)
+        );
+
         // HelloRetryRequest carrying `pre_shared_key` (ServerHello-only).
         let hrr = ServerHello {
             random: HRR_RANDOM,
@@ -3587,7 +2492,7 @@ mod tests {
             extensions: alloc::vec![
                 (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
                 ext::hrr_key_share(NamedGroup::SECP384R1),
-                ext::server_pre_shared_key(0),
+                (ExtensionType::PRE_SHARED_KEY, alloc::vec![0, 0]),
             ],
         };
         let raw = hrr.encode();
@@ -3602,6 +2507,9 @@ mod tests {
             alloc::vec![(0x0039, alloc::vec![0u8; 4])],
             alloc::vec![(0x0001u16, alloc::vec![0x01u8])], // max_fragment_length
             alloc::vec![(ExtensionType::ALPN.0, ext::alpn_protocols(&[b"h2"]).1)],
+            alloc::vec![(ExtensionType::EARLY_DATA.0, Vec::new())],
+            alloc::vec![(ExtensionType::SERVER_CERTIFICATE_TYPE.0, alloc::vec![2])],
+            alloc::vec![(ExtensionType::CLIENT_CERTIFICATE_TYPE.0, alloc::vec![0])],
         ] {
             let mut client = fresh(b"unsol-ee");
             let _ = client.write_tls();
@@ -3719,108 +2627,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// RFC 5077 §3.1: a hello that offers TLS 1.2 carries an empty
-    /// `session_ticket` so a 1.2 server issues a ticket; a pure-1.3 hello
-    /// has no use for the extension and omits it.
-    #[test]
-    fn version_spanning_hello_requests_a_session_ticket() {
-        for offer_tls12 in [false, true] {
-            let mut cfg = ClientConfig::new(RootCertStore::new());
-            cfg.offer_tls12 = offer_tls12;
-            let mut rng = HmacDrbg::<Sha256>::new(b"ch-ticket", b"nonce", &[]);
-            let mut client = ClientConnection::new(cfg, host("example.com"), &mut rng).unwrap();
-            let out = client.write_tls();
-            let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
-            let ch = ClientHello::decode(&msg[4..]).unwrap();
-            let ticket = ext::find(&ch.extensions, ExtensionType::SESSION_TICKET);
-            if offer_tls12 {
-                assert_eq!(ticket, Some(&[][..]));
-            } else {
-                assert!(ticket.is_none());
-            }
-        }
-    }
-
-    /// A stored TLS 1.2 session for `name`, minted with verification on.
-    fn session12(ticket: Vec<u8>, name: &str) -> super::super::StoredSession12 {
-        super::super::StoredSession12 {
-            scope: SessionScope {
-                ticket,
-                received_at: crate::tls::connection::clock().unwrap(),
-                server_name: host(name),
-                chain_status: crate::tls::config::ChainStatus::Verified,
-                lifetime_seconds: 0,
-            },
-            master_secret: [0x42; 48].into(),
-            cipher_suite: Some(crate::tls::SupportedCipherSuite::EcdheRsaAes128GcmSha256),
-            alpn: None,
-            ems_used: true,
-        }
-    }
-
-    /// RFC 5077 §3.4: a stored 1.2 ticket rides in `session_ticket` with a
-    /// fresh 32-byte `legacy_session_id` - only on a hello that offers 1.2,
-    /// and only when it fits. The ServerHello must echo that id exactly
-    /// (RFC 8446 §4.1.3).
-    #[test]
-    fn tls12_ticket_offer_and_session_id_echo() {
-        use crate::tls::codec::{CipherSuite, ServerHello};
-
-        let hello = |offer_tls12: bool, ticket: Vec<u8>| {
-            let mut cfg = ClientConfig::new(RootCertStore::new());
-            cfg.offer_tls12 = offer_tls12;
-            cfg.tls12_session = Some(session12(ticket, "example.com"));
-            let mut rng = HmacDrbg::<Sha256>::new(b"ch-ticket12", b"nonce", &[]);
-            let mut client = ClientConnection::new(cfg, host("example.com"), &mut rng).unwrap();
-            let out = client.write_tls();
-            let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
-            (client, ClientHello::decode(&msg[4..]).unwrap())
-        };
-        let (mut client, ch) = hello(true, alloc::vec![0xAB; 100]);
-        assert_eq!(
-            ext::find(&ch.extensions, ExtensionType::SESSION_TICKET),
-            Some(&[0xAB; 100][..])
-        );
-        assert_eq!(ch.session_id.len(), 32);
-
-        // Pure-1.3 hello, or a ticket too large to carry: no offer, empty id.
-        for (offer_tls12, len) in [(false, 100), (true, MAX_SESSION_TICKET_LEN + 1)] {
-            let (_, ch) = hello(offer_tls12, alloc::vec![0xAB; len]);
-            assert!(
-                ext::find(&ch.extensions, ExtensionType::SESSION_TICKET)
-                    .is_none_or(<[u8]>::is_empty)
-            );
-            assert!(ch.session_id.is_empty());
-        }
-
-        // A session scoped to another server name is not offered either.
-        let mut cfg = ClientConfig::new(RootCertStore::new());
-        cfg.offer_tls12 = true;
-        cfg.tls12_session = Some(session12(alloc::vec![0xAB; 100], "other.example"));
-        let mut rng = HmacDrbg::<Sha256>::new(b"ch-ticket12-name", b"nonce", &[]);
-        let mut other = ClientConnection::new(cfg, host("example.com"), &mut rng).unwrap();
-        let out = other.write_tls();
-        let ch = ClientHello::decode(&read_record(&out).unwrap().unwrap().fragment[4..]).unwrap();
-        assert!(ch.session_id.is_empty());
-        assert_eq!(
-            ext::find(&ch.extensions, ExtensionType::SESSION_TICKET),
-            Some(&[][..])
-        );
-
-        // A 1.3 ServerHello that does not echo our id is refused.
-        let sh = ServerHello {
-            random: [0x11; 32],
-            session_id: Vec::new(),
-            cipher_suite: CipherSuite::AES_128_GCM_SHA256,
-            extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04])],
-        };
-        let raw = sh.encode();
-        assert!(matches!(
-            client.on_server_hello(hs_type::SERVER_HELLO, &raw[4..], &raw),
-            Err(Error::IllegalParameter)
-        ));
     }
 
     /// A client parked in `AwaitingCertVerifySignature` (external mTLS
@@ -3981,103 +2787,38 @@ mod tests {
             .expect("a normal-sized cookie is processable");
     }
 
-    /// A `NewSessionTicket` carrying a ticket too large to fit any
-    /// ClientHello must not be turned into a resumable session: offering
-    /// it back would overflow the `pre_shared_key` encoder.
+    /// Some servers send tickets to a client that asked for none (wolfSSL
+    /// does). They are checked and dropped, whatever their size and however
+    /// long they claim to last, and count as traffic without data.
     #[test]
-    fn client_does_not_store_oversized_session_ticket() {
-        fn nst(ticket_len: usize) -> Vec<u8> {
-            let mut body = Vec::new();
-            body.extend_from_slice(&3600u32.to_be_bytes()); // ticket_lifetime
-            body.extend_from_slice(&0u32.to_be_bytes()); // ticket_age_add
-            body.push(8); // nonce<0..255>
-            body.extend_from_slice(&[0u8; 8]);
-            body.extend_from_slice(&u16::try_from(ticket_len).unwrap().to_be_bytes());
-            body.extend(core::iter::repeat_n(0x5Au8, ticket_len));
-            body.extend_from_slice(&[0, 0]); // no extensions
-            let mut msg = alloc::vec![hs_type::NEW_SESSION_TICKET];
-            let l = body.len();
-            msg.extend_from_slice(&[l.to_le_bytes()[2], l.to_le_bytes()[1], l.to_le_bytes()[0]]);
-            msg.extend_from_slice(&body);
-            msg
-        }
-
-        let mut rng = HmacDrbg::<Sha256>::new(b"nst-big-ticket", b"nonce", &[]);
+    fn unasked_session_tickets_are_dropped() {
+        let ticket = |len: usize, lifetime: u32| {
+            crate::tls::codec::NewSessionTicket {
+                ticket_lifetime: lifetime,
+                ticket_age_add: 7,
+                ticket_nonce: alloc::vec![0; 8],
+                ticket: alloc::vec![0x5a; len],
+                extensions: Vec::new(),
+            }
+            .encode()
+        };
+        let mut rng = HmacDrbg::<Sha256>::new(b"nst-unasked", b"nonce", &[]);
         let mut client =
             ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
                 .unwrap();
         let _ = client.write_tls();
-        // Park the engine where post-handshake messages are processed and
-        // give it what a completed handshake would have left behind.
         client.state = State::Connected;
-        client.hs = Some(HandshakeKeys {
-            suite: lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap(),
-            ks: KeySchedule::new(HashAlg::Sha256),
-            client_secret: Secret::new(&[0x44; 32]),
-            server_secret: Secret::new(&[0x55; 32]),
-        });
-        client.rms = Some(Secret::new(&[0x11u8; 32]));
-
-        client
-            .handle_handshake_for_test(&nst(MAX_SESSION_TICKET_LEN + 1))
-            .unwrap();
-        assert!(
-            client.take_session().is_none(),
-            "an unofferable ticket must not become a resumable session"
+        for (len, lifetime) in [(1, 0), (64, 3600), (60_000, u32::MAX)] {
+            client
+                .handle_handshake_for_test(&ticket(len, lifetime))
+                .unwrap();
+        }
+        assert_eq!(
+            client.handle_handshake_for_test(&ticket(0, 3600)),
+            Err(Error::Decode)
         );
-        // Control: a normal-sized ticket still resumes.
-        client.handle_handshake_for_test(&nst(64)).unwrap();
-        assert!(client.take_session().is_some());
-    }
-
-    /// RFC 8446 §4.6.1 / §2.2: a stored session is scoped to the server
-    /// that issued it and to its lifetime. Since a resumed handshake
-    /// carries no certificate, offering the PSK to another name - or long
-    /// after it expired - must not happen.
-    #[test]
-    fn client_only_offers_a_session_to_its_own_server_within_its_lifetime() {
-        fn session(name: &str, age_secs: u64) -> StoredSession {
-            let now = crate::tls::connection::clock().unwrap();
-            StoredSession {
-                scope: SessionScope {
-                    server_name: host(name),
-                    ticket: alloc::vec![0x41; 16],
-                    lifetime_seconds: 3600,
-                    received_at: now.saturating_sub(age_secs),
-                    chain_status: crate::tls::config::ChainStatus::Verified,
-                },
-                psk: crate::zeroize::Zeroizing::new(alloc::vec![0x5a; 32]),
-                age_add: 0,
-                max_early_data_size: None,
-                early_record_limit: None,
-                negotiated_alpn: None,
-                cipher_suite: Some(crate::tls::SupportedCipherSuite::Aes128GcmSha256),
-            }
-        }
-        fn offers_psk(session: StoredSession, connect_to: &str) -> bool {
-            let mut rng = HmacDrbg::<Sha256>::new(b"psk-scope", connect_to.as_bytes(), &[]);
-            let config = ClientConfig::new(RootCertStore::new()).with_session(session);
-            let client = ClientConnection::new(config, host(connect_to), &mut rng).unwrap();
-            !client.psk_offered.is_empty()
-        }
-
-        // Control: same name, fresh ticket.
-        assert!(offers_psk(session("h.example", 10), "h.example"));
-        // Host names are ASCII-case-insensitive.
-        assert!(offers_psk(session("H.Example", 10), "h.example"));
-        // Different server: never offer it.
-        assert!(!offers_psk(session("other.example", 10), "h.example"));
-        // Past `received_at + lifetime_seconds`.
-        assert!(!offers_psk(session("h.example", 7200), "h.example"));
-        // Too large to ever fit a ClientHello.
-        let mut huge = session("h.example", 10);
-        huge.scope.ticket = alloc::vec![0x41; MAX_SESSION_TICKET_LEN + 1];
-        assert!(!offers_psk(huge, "h.example"));
-        // Minted without certificate verification: a verifying connection
-        // must not inherit that weaker context (a resumed handshake presents
-        // no certificate at all).
-        let mut unverified = session("h.example", 10);
-        unverified.scope.chain_status = crate::tls::config::ChainStatus::Unchecked;
-        assert!(!offers_psk(unverified, "h.example"));
+        let flood = (0..=crate::tls::limits::MAX_QUIET_MESSAGES)
+            .find_map(|_| client.handle_handshake_for_test(&ticket(64, 3600)).err());
+        assert_eq!(flood, Some(Error::PeerFlood));
     }
 }

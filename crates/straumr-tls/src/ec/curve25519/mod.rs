@@ -1,8 +1,5 @@
-//! Shared curve25519 backend: GF(2²⁵⁵−19) field, edwards25519 points, and
-//! order-`L` scalar arithmetic.
-//!
-//! This `pub(crate)` backend is the arithmetic behind [`crate::ec::ed25519`]
-//! (RFC 8032 signing and verification) and [`crate::ec::x25519`].
+//! The arithmetic behind [`crate::ec::x25519`]: the GF(2²⁵⁵−19) field, and the
+//! edwards25519 fixed-base comb that computes its public keys.
 
 pub(crate) mod base_table;
 pub(crate) mod field;
@@ -10,4 +7,3 @@ pub(crate) mod field;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod ifma;
 pub(crate) mod point;
-pub(crate) mod scalar;

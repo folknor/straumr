@@ -92,13 +92,12 @@ fn client_rejects_unencodable_alpn() {
     }
 }
 
-/// The negotiated-parameter accessors on a plain TLS 1.3 handshake, and
-/// the client's `psk_key_exchange_modes` advertisement earning a ticket.
+/// The negotiated-parameter accessors on a plain TLS 1.3 handshake.
 #[test]
 fn negotiated_parameters_of_a_fresh_handshake() {
     use crate::tls::NamedGroup;
-    let client_cfg = tls13_client_cfg(None);
-    let server_cfg = tls13_server_cfg(true);
+    let client_cfg = tls13_client_cfg();
+    let server_cfg = tls13_server_cfg();
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();
     drive_pair(&mut client, &mut server);
@@ -107,17 +106,10 @@ fn negotiated_parameters_of_a_fresh_handshake() {
         // The client shares X25519MLKEM768 and the server prefers it.
         assert_eq!(c.negotiated_group(), Some(NamedGroup::X25519MlKem768));
         assert!(!c.hello_retry_request_used());
-        assert!(!c.resumed());
-        assert!(!c.early_data_offered());
-        assert!(!c.early_data_accepted());
-        assert_eq!(c.negotiated_server_cert_type(), crate::tls::CertType::X509);
-        assert_eq!(c.negotiated_client_cert_type(), crate::tls::CertType::X509);
         assert!(!c.record_size_limit_negotiated());
         assert_eq!((c.sent_key_updates(), c.peer_key_updates()), (0, 0));
     }
     assert!(client.peer_ocsp_response(0).is_none());
-    // A session was issued (the ticket rides on drive_pair's extra round).
-    assert!(client.take_session().is_some());
 }
 
 /// `ConfigBuilder::key_exchange_groups` on the client narrows both the
@@ -165,7 +157,7 @@ fn key_exchange_groups_restricts_the_client_offer() {
     );
     // The server selects in its own order (X25519 over the client's
     // first share), and both agree.
-    let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
     server.feed(&ch1).unwrap();
     drive_pair(&mut client, &mut server);
     assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519));
@@ -189,11 +181,11 @@ fn server_key_exchange_groups_selects_and_retries() {
     // The default client shares X25519MLKEM768, X25519 and P-256; a
     // server preferring P-256 takes it although the client listed it
     // last among its shares.
-    let mut server_cfg = tls13_server_cfg(false);
+    let mut server_cfg = tls13_server_cfg();
     server_cfg.edit(|c| {
         c.key_exchange_groups = Some(alloc::vec![NamedGroup::Secp256r1, NamedGroup::X25519]);
     });
-    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();
     drive_pair(&mut client, &mut server);
     assert_eq!(client.negotiated_group(), Some(NamedGroup::Secp256r1));
@@ -209,7 +201,7 @@ fn server_key_exchange_groups_selects_and_retries() {
         .key_shares(&[NamedGroup::X25519])
         .build()
         .unwrap();
-    let mut server_cfg = tls13_server_cfg(false);
+    let mut server_cfg = tls13_server_cfg();
     server_cfg.edit(|c| c.key_exchange_groups = Some(alloc::vec![NamedGroup::Secp256r1]));
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();
@@ -247,7 +239,7 @@ fn default_offer_advertises_all_groups_but_shares_three() {
     use crate::tls::NamedGroup;
     use crate::tls::codec::extension as ext;
     use crate::tls::codec::{ClientHello, ExtensionType};
-    let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     drop(client.drive());
     let ch1 = client.pop().unwrap();
     let hello = ClientHello::decode(&ch1[9..]).expect("ClientHello");
@@ -268,18 +260,18 @@ fn default_offer_advertises_all_groups_but_shares_three() {
     // server's preference knobs.
     {
         let g = NamedGroup::Secp384r1;
-        let mut server_cfg = tls13_server_cfg(false);
+        let mut server_cfg = tls13_server_cfg();
         server_cfg.edit(|c| c.key_exchange_groups = Some(alloc::vec![g]));
-        let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+        let mut client = Connection::client(&tls13_client_cfg()).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         drive_pair(&mut client, &mut server);
         assert!(client.hello_retry_request_used());
         assert_eq!(client.negotiated_group(), Some(g));
         assert_eq!(server.negotiated_group(), Some(g));
 
-        let mut server_cfg = tls13_server_cfg(false);
+        let mut server_cfg = tls13_server_cfg();
         server_cfg.edit(|c| c.preferred_key_exchange_group = Some(g));
-        let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+        let mut client = Connection::client(&tls13_client_cfg()).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         drive_pair(&mut client, &mut server);
         assert!(client.hello_retry_request_used());
@@ -299,7 +291,7 @@ fn default_offer_advertises_all_groups_but_shares_three() {
             .build()
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+        let mut server = Connection::server(&tls13_server_cfg()).unwrap();
         drive_pair(&mut client, &mut server);
         assert!(!client.hello_retry_request_used());
         assert_eq!(client.negotiated_group(), Some(g));
@@ -521,7 +513,7 @@ fn all_four_engines_share_configured_inputs_until_edited() {
 fn selected_server_preserves_the_engine_config_error() {
     for (cfg, expected) in [
         (tls12_client_cfg(), ConfigError::MissingIdentity),
-        (tls13_client_cfg(None), ConfigError::NoUsableGroups),
+        (tls13_client_cfg(), ConfigError::NoUsableGroups),
     ] {
         let mut server = select::ServerSelector::new(select::PendingServer {
             tls12: Err(ConfigError::MissingIdentity.into()),

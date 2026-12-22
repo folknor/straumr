@@ -5,8 +5,8 @@ use super::*;
 /// and different material for a different label.
 #[test]
 fn tls_exporter_agrees_across_peers() {
-    let server_cfg = tls13_server_cfg(false);
-    let client_cfg = tls13_client_cfg(None);
+    let server_cfg = tls13_server_cfg();
+    let client_cfg = tls13_client_cfg();
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();
     drive_pair(&mut client, &mut server);

@@ -94,7 +94,7 @@ pub mod oid {
     /// `ecdsa-with-SHA512` (1.2.840.10045.4.3.4).
     pub const ECDSA_WITH_SHA512: &[u64] = &[1, 2, 840, 10045, 4, 3, 4];
     /// `id-Ed25519` (1.3.101.112) - both the key and signature algorithm
-    /// (RFC 8410).
+    /// (RFC 8410). A name only: no key or signature on it is accepted here.
     pub const ID_ED25519: &[u64] = &[1, 3, 101, 112];
     /// `id-X25519` (1.3.101.110) - X25519 key-agreement key (RFC 8410).
     pub const ID_X25519: &[u64] = &[1, 3, 101, 110];

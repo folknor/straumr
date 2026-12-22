@@ -8,23 +8,15 @@ pub(crate) mod peer;
 mod record12;
 mod record13;
 mod records;
-mod resume;
 mod server;
 mod server12;
 
 pub(crate) use client::ClientConfig;
-// `Connection::ech_accepted` reads the client
-// engine's ECH outcome from outside this module.
-#[allow(unused_imports)]
-pub(crate) use client::{
-    ClientConnection, DEFAULT_SHARE_GROUPS, ReceivedSessionTicket, select_offered_groups,
-};
+pub(crate) use client::ClientConnection;
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
-pub(crate) use resume::client::{ResumptionSessionKind, StoredSession, StoredSession12};
 // The buffer hand-over behind `Connection::pop_into` and `recv_into`.
 pub(crate) use records::drain_into;
-pub use server::ReplayWindow;
 pub(crate) use server::ServerConfig;
 pub(crate) use server::ServerConnection;
 pub(crate) use server12::ServerConfig12;
@@ -32,48 +24,6 @@ pub(crate) use server12::ServerConnection12;
 
 use crate::tls::codec::CipherSuite;
 use alloc::vec::Vec;
-
-use crate::tls::psk::PskKeyExchangeMode;
-
-/// The selected identity and exchange mode always travel together.
-#[derive(Clone)]
-pub(crate) enum PskOutcome {
-    None,
-    Resumed {
-        mode: PskKeyExchangeMode,
-    },
-    External {
-        identity: Vec<u8>,
-        mode: PskKeyExchangeMode,
-    },
-}
-
-impl PskOutcome {
-    pub(crate) fn selected(mode: PskKeyExchangeMode, identity: Option<Vec<u8>>) -> Self {
-        match identity {
-            Some(identity) => Self::External { identity, mode },
-            None => Self::Resumed { mode },
-        }
-    }
-
-    pub(crate) fn mode(&self) -> Option<PskKeyExchangeMode> {
-        match self {
-            Self::None => None,
-            Self::Resumed { mode } | Self::External { mode, .. } => Some(*mode),
-        }
-    }
-
-    pub(crate) fn identity(&self) -> Option<&[u8]> {
-        match self {
-            Self::External { identity, .. } => Some(identity),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn resumed(&self) -> bool {
-        matches!(self, Self::Resumed { .. })
-    }
-}
 
 /// Applies an optional client cipher-suite restriction to an engine's
 /// `supported` set (in that engine's preference order).

@@ -6,8 +6,7 @@
 //! [`recv`](Connection::recv). The facade drives them through one
 //! interface (`engine`); a version-spanning connection starts on a version
 //! selector (`select`) that hands over the engine the peer's hello decides
-//! on. `translate` turns a [`Config`] into the engines' configurations, and
-//! `resumption` owns the evidence a resumed session is checked against.
+//! on. `translate` turns a [`Config`] into the engines' configurations.
 
 use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
@@ -24,7 +23,6 @@ use super::version::ProtocolVersion;
 use alloc::sync::Arc;
 
 mod engine;
-pub(crate) mod resumption;
 mod select;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
@@ -32,8 +30,6 @@ mod tests;
 pub(crate) mod translate;
 
 use engine::SessionEngine;
-pub use resumption::ResumptionSession;
-use resumption::{Capture, Evidence};
 
 /// Type-erased RNG the public [`Connection`] hands to its engines: the
 /// caller-supplied [`EntropySource`](super::config::EntropySource), wrapped so
@@ -111,11 +107,6 @@ pub struct SignatureRequest {
     pub message: Vec<u8>,
 }
 
-#[cfg(test)]
-pub(super) fn clock() -> Option<u64> {
-    super::Clock::unix_seconds(&super::SystemClock)
-}
-
 /// A unified TLS connection (client or server, any supported
 /// version).
 ///
@@ -136,7 +127,6 @@ pub struct Connection {
     lifecycle: Lifecycle,
     /// Whether anything has been received yet.
     heard: bool,
-    capture: Option<Capture>,
     /// A verifier may wait on disk or network inside `feed`.
     blocks: bool,
 }
@@ -169,15 +159,6 @@ impl Connection {
         if config.server_auth.requires_name() && config.server_name.is_none() {
             return Err(Error::MissingServerName);
         }
-        if config.expected_raw_public_keys.is_empty()
-            && config
-                .server_cert_type_preference
-                .as_slice()
-                .contains(&super::CertType::RawPublicKey)
-        {
-            return Err(ConfigError::MissingRawPublicKeyPin.into());
-        }
-        let prepared = resumption::prepare_client(config);
         let blocks = translate::common(config)
             .client_verifier
             .as_ref()
@@ -189,40 +170,27 @@ impl Connection {
             // ServerHello. Start a 1.3 client emitting a hybrid ClientHello;
             // it downgrades to a 1.2 engine if the server selects 1.2.
             Versions::Both => {
-                let t13 = translate::build_tls13_client(config, &prepared)?;
-                let downgrade = translate::Downgrade::new(config, &prepared);
+                let t13 = translate::build_tls13_client(config)?;
+                let downgrade = translate::Downgrade::new(config);
                 Box::new(select::ClientSelector::new(t13, downgrade))
             }
-            Versions::Tls13 => Box::new(translate::build_tls13_client(config, &prepared)?),
-            Versions::Tls12 => Box::new(translate::build_tls12_client(config, &prepared)?),
+            Versions::Tls13 => Box::new(translate::build_tls13_client(config)?),
+            Versions::Tls12 => Box::new(translate::build_tls12_client(config)?),
         };
-        Ok(Self::assemble(
-            engine,
-            config,
-            prepared.capture,
-            blocks,
-            false,
-        ))
+        Ok(Self::assemble(engine, config, blocks))
     }
 
     /// The one place a `Connection` is built: every constructor picks its
     /// engine and hands it here, so the signer, entropy and state flags are
     /// set by a single rule.
-    fn assemble(
-        engine: Box<dyn SessionEngine>,
-        config: &Config,
-        capture: Option<Capture>,
-        blocks: bool,
-        heard: bool,
-    ) -> Self {
+    fn assemble(engine: Box<dyn SessionEngine>, config: &Config, blocks: bool) -> Self {
         Connection {
             engine,
             signer: config.signer.clone(),
             signer_entropy: config.rng.clone(),
             active_sign: None,
             lifecycle: Lifecycle::Open,
-            heard,
-            capture,
+            heard: false,
             blocks,
         }
     }
@@ -236,14 +204,10 @@ impl Connection {
     }
 
     /// Build a server connection for the versions with usable groups and suites.
-    /// Requires `config.identity.is_some()` - except for a server pinned to
-    /// TLS 1.3 that serves [external PSKs](Config::external_psks) only (RFC
-    /// 8446 §2.2: a PSK handshake sends no certificate).
+    /// Requires `config.identity.is_some()`.
     pub fn server(config: &Config) -> Result<Self, Error> {
         let plan = config.plan()?;
-        if config.identity.is_none()
-            && (config.external_psks.is_empty() || config.min_version != ProtocolVersion::TLSv1_3)
-        {
+        if config.identity.is_none() {
             return Err(ConfigError::MissingIdentity.into());
         }
         // The server serves the versions its suite list leaves usable (see
@@ -262,7 +226,7 @@ impl Connection {
             Versions::Tls13 => Box::new(translate::build_tls13_server(config)?),
             Versions::Tls12 => Box::new(translate::build_tls12_server(config)?),
         };
-        Ok(Self::assemble(engine, config, None, false, false))
+        Ok(Self::assemble(engine, config, false))
     }
 
     /// Drive the handshake forward, transparently brokering the identity
@@ -520,19 +484,6 @@ impl Connection {
         Ok(self.engine.write_into(out))
     }
 
-    /// Accepted 0-RTT early-data plaintext out (server side).
-    ///
-    /// Early data is **replayable by an active attacker** (RFC 8446 §8), so
-    /// it is quarantined away from [`recv`](Connection::recv) - `recv` only
-    /// ever returns data protected by the completed handshake. Drain the
-    /// replayable bytes explicitly here and only act on them when doing so
-    /// is idempotent. Returns an empty vector on client engines, on engines
-    /// without 0-RTT support, when the server did not accept early data, or
-    /// once the buffer has been drained.
-    pub fn take_early_data(&mut self) -> Result<Vec<u8>, Error> {
-        Ok(self.engine.take_early_data())
-    }
-
     /// Exports keying material bound to this connection (RFC 8446 §7.5 for
     /// TLS 1.3, RFC 5705 for TLS 1.2). `label` and `context` namespace
     /// the output; `out` is filled with `out.len()` bytes derived from the
@@ -542,112 +493,6 @@ impl Connection {
     /// called too early.
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.engine.exporter(label, context, out)
-    }
-
-    /// Client 0-RTT: queue application `data` to be sent under the
-    /// early-traffic key before `ServerHello` arrives. Valid only on a TLS 1.3
-    /// client whose [`super::ConfigBuilder::resumption_session`] enabled 0-RTT
-    /// (the stored session carried a non-zero `max_early_data_size`); any other
-    /// engine returns [`Error::InappropriateState`]. See the 0-RTT replay
-    /// caveat in the crate docs - early data is replayable.
-    /// A write exceeding the remaining ticket allowance returns
-    /// [`Error::EarlyDataLimit`] without queuing any bytes or spending credit.
-    pub fn write_early_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.lifecycle != Lifecycle::Open {
-            return Err(Error::InappropriateState);
-        }
-        self.engine.write_early_data(data)
-    }
-
-    /// Client only: move out a [`ResumptionSession`] derived from a
-    /// `NewSessionTicket` the server sent, for resumption on a later
-    /// connection (feed it back via
-    /// [`super::ConfigBuilder::resumption_session`]). Returns `None` on a
-    /// server engine, or when the server issued no resumable ticket.
-    pub fn take_session(&mut self) -> Option<ResumptionSession> {
-        let kind = self.engine.take_session()?;
-        let capture = self.capture.as_ref()?;
-        let evidence = if self.resumed() {
-            capture.offered.clone()?
-        } else {
-            let peer = self.established();
-            Arc::new(Evidence {
-                issued: capture.issued,
-                verified: capture.verified,
-                chain: self.peer_certificates().cloned(),
-                ocsp: peer
-                    .as_ref()
-                    .map_or_else(Vec::new, |p| p.peer_ocsp_responses.to_vec()),
-                crl: peer.and_then(|p| p.peer_stapled_crl).map(<[u8]>::to_vec),
-            })
-        };
-        Some(ResumptionSession(kind, evidence))
-    }
-
-    /// Snapshot an established TLS server connection so another process can
-    /// carry it on - live handover during a binary upgrade. Pass
-    /// [`ExportedState::as_bytes`](super::ExportedState::as_bytes) (plus the
-    /// socket itself) to the new process, which rebuilds the connection with
-    /// [`import_established`](Self::import_established). See
-    /// [`ExportedState`](super::ExportedState) for what is carried, and treat
-    /// the blob as the connection's keys.
-    ///
-    /// Succeeds only on a TLS 1.2 or 1.3 **server** whose handshake has
-    /// completed and which is *quiescent*:
-    ///
-    /// * every byte fed has been processed as whole records (no partial
-    ///   record or handshake message buffered);
-    /// * everything queued has been taken with [`pop`](Self::pop), and all
-    ///   received plaintext with [`recv`](Self::recv);
-    /// * no `KeyUpdate` reply, NewSessionTicket, or external
-    ///   signature is pending;
-    /// * `close_notify` has been neither sent nor received.
-    ///
-    /// Otherwise [`Error::InappropriateState`]; flush, drain and retry. A
-    /// client or aborted connection is also ineligible.
-    ///
-    /// Exporting does not alter this connection. Once the importer has taken
-    /// over, stop using it - and never let both sides write: two writers
-    /// would reuse a sequence number, and with it an AEAD nonce.
-    pub fn export_established(&self) -> Result<super::ExportedState, Error> {
-        if self.lifecycle != Lifecycle::Open || self.active_sign.is_some() {
-            return Err(Error::InappropriateState);
-        }
-        Ok(self.engine.export_established()?.encode())
-    }
-
-    /// Rebuild an established server connection from the state another
-    /// process produced with [`export_established`](Self::export_established).
-    /// It resumes at the exporter's next record in each direction.
-    ///
-    /// `config` must be a server configuration equivalent to the exporter's.
-    /// It supplies the entropy source and the key log. The versions and
-    /// suites it allows are not checked against the imported session.
-    ///
-    /// Returns [`Error::UnsupportedExportFormat`] for an unknown format
-    /// version and [`Error::Decode`] for a truncated or inconsistent blob.
-    /// Nothing is imported on error. Close the connection.
-    pub fn import_established(state: &[u8], config: &Config) -> Result<Self, Error> {
-        config.plan()?;
-        let st = super::handover::Established::decode(state)?;
-        let engine: Box<dyn SessionEngine> = match st.version {
-            ProtocolVersion::TLSv1_3 => {
-                Box::new(super::conn::ServerConnection::import_established(
-                    translate::server13(config)?,
-                    config_rng(config)?,
-                    &st,
-                )?)
-            }
-            ProtocolVersion::TLSv1_2 => {
-                Box::new(super::conn::ServerConnection12::import_established(
-                    translate::server12(config)?,
-                    config_rng(config)?,
-                    &st,
-                )?)
-            }
-            _ => return Err(Error::Decode),
-        };
-        Ok(Self::assemble(engine, config, None, false, true))
     }
 
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /
@@ -758,26 +603,21 @@ impl Connection {
         self.engine.peer_server_name()
     }
 
-    /// The peer's certificate chain (leaf first, DER), or its one raw public
-    /// key. A resumed client reports the chain of the session it resumed.
+    /// The peer's certificate chain (leaf first, DER).
     ///
-    /// `None` when the peer presented neither, and until the handshake has
+    /// `None` when the peer presented none, and until the handshake has
     /// [completed](Self::is_handshake_complete): a chain that is still to be
     /// judged, or that failed, is not reported. To see a certificate chain
     /// during the handshake, install a
     /// [`CertificateVerifier`](super::CertificateVerifier). Completion does
     /// not mean trust where the configuration turned verification off.
     pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
-        if let Some(e) = self.resumed_evidence() {
-            return e.chain.as_ref();
-        }
         self.established()?.peer_certificates
     }
 
     /// The key-exchange group the handshake used: the group of the
     /// ServerHello `key_share` on (D)TLS 1.3, the `ServerKeyExchange` curve
-    /// on (D)TLS 1.2. `None` until the handshake has fixed it and on a
-    /// resumed TLS 1.2 session (no key exchange).
+    /// on (D)TLS 1.2. `None` until the handshake has fixed it.
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
         self.engine
             .negotiated()
@@ -785,14 +625,12 @@ impl Connection {
             .and_then(NamedGroup::from_wire)
     }
 
-    /// The IANA `SignatureScheme` code point (RFC 8446 §4.2.3; RFC 8422
-    /// §5.1.3 for `ed25519` / `ed448` on 1.2) the peer's handshake signature
-    /// was verified under: the server's `CertificateVerify` on a (D)TLS 1.3
-    /// client, its `ServerKeyExchange` on a (D)TLS 1.2 client, the client's
-    /// `CertificateVerify` on a server that requested and received client
-    /// authentication. `None` before that signature was verified, on a
-    /// resumed session (no signature), and on a server the client did not
-    /// authenticate to.
+    /// The IANA `SignatureScheme` code point (RFC 8446 §4.2.3) the peer's
+    /// handshake signature was verified under: the server's `CertificateVerify`
+    /// on a TLS 1.3 client, its `ServerKeyExchange` on a TLS 1.2 client, the
+    /// client's `CertificateVerify` on a server that requested and received
+    /// client authentication. `None` before that signature was verified, and on
+    /// a server the client did not authenticate to.
     pub fn peer_signature_scheme(&self) -> Option<SignatureScheme> {
         self.engine.negotiated().peer_signature_scheme
     }
@@ -801,44 +639,6 @@ impl Connection {
     /// (received, on a client; sent, on a server) - RFC 8446 §4.1.4.
     pub fn hello_retry_request_used(&self) -> bool {
         self.engine.negotiated().hello_retry_request
-    }
-
-    /// The key-exchange mode of the TLS 1.3 PSK this handshake used (RFC
-    /// 8446 §4.2.9) - a resumption ticket or an external PSK - or `None`
-    /// when it used no PSK (a full handshake, or TLS 1.2).
-    pub fn psk_key_exchange_mode(&self) -> Option<super::psk::PskKeyExchangeMode> {
-        self.engine.negotiated().psk_mode
-    }
-
-    /// The identity of the [external PSK](Config::external_psks) this TLS
-    /// 1.3 handshake was authenticated by, or `None` when it selected none
-    /// (a certificate handshake, or a resumption).
-    pub fn external_psk_identity(&self) -> Option<&[u8]> {
-        self.engine.negotiated().external_psk_identity
-    }
-
-    /// `true` when the handshake resumed an earlier session: a (D)TLS 1.3
-    /// PSK (RFC 8446 §2.2) or a (D)TLS 1.2 session ticket (RFC 5077). A
-    /// handshake under an external PSK resumes nothing (see
-    /// [`external_psk_identity`](Self::external_psk_identity)).
-    pub fn resumed(&self) -> bool {
-        self.engine.negotiated().resumed
-    }
-
-    /// TLS 1.3 0-RTT: `true` when the server accepted the early data this
-    /// client offered, or (on a server) when this server accepted the
-    /// client's - RFC 8446 §4.2.10. Early data the server rejected was
-    /// never delivered; the client must resend it after the handshake.
-    pub fn early_data_accepted(&self) -> bool {
-        self.engine.negotiated().early_data_accepted
-    }
-
-    /// TLS 1.3 0-RTT: `true` when early data was offered on this
-    /// connection - by this client, or by the peer of this server - whether
-    /// or not it was then accepted (see
-    /// [`early_data_accepted`](Self::early_data_accepted)).
-    pub fn early_data_offered(&self) -> bool {
-        self.engine.negotiated().early_data_offered
     }
 
     /// TLS 1.3 post-handshake rekey (RFC 8446 §4.6.3): sends
@@ -874,32 +674,17 @@ impl Connection {
         self.engine.negotiated().extended_master_secret
     }
 
-    /// RFC 7250 server certificate format, defaulting to X.509 before selection.
-    pub fn negotiated_server_cert_type(&self) -> super::CertType {
-        self.engine.negotiated().server_cert_type
-    }
-
-    /// RFC 7250 client certificate format, defaulting to X.509 before selection.
-    /// A format does not imply the client presented a certificate, or that the
-    /// server asked for one.
-    pub fn negotiated_client_cert_type(&self) -> super::CertType {
-        self.engine.negotiated().client_cert_type
-    }
-
     /// Client: the DER `OCSPResponse` the server stapled (RFC 6066 §8 / RFC
     /// 6960) on the certificate at `index` of
     /// [`peer_certificates`](Self::peer_certificates), when it did. Index 0 is
     /// the leaf, and TLS 1.2 has no place for others. Unverified in platform
     /// and dangerous modes, and on a certificate the path did not need.
-    /// A resumed client reports the staples of the session it resumed. `None`
-    /// until the handshake has completed.
+    /// `None` until the handshake has completed.
     pub fn peer_ocsp_response(&self, index: usize) -> Option<&[u8]> {
-        let responses = if let Some(e) = self.resumed_evidence() {
-            &e.ocsp
-        } else {
-            self.established()?.peer_ocsp_responses
-        };
-        responses.get(index)?.as_deref()
+        self.established()?
+            .peer_ocsp_responses
+            .get(index)?
+            .as_deref()
     }
 
     /// RFC 8449: `true` when both sides sent `record_size_limit`, so the
@@ -914,13 +699,5 @@ impl Connection {
     fn established(&self) -> Option<engine::Negotiated<'_>> {
         self.is_handshake_complete()
             .then(|| self.engine.negotiated())
-    }
-
-    fn resumed_evidence(&self) -> Option<&Evidence> {
-        if self.is_handshake_complete() && self.resumed() {
-            self.capture.as_ref()?.offered.as_deref()
-        } else {
-            None
-        }
     }
 }

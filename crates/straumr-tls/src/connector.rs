@@ -64,8 +64,8 @@ impl TlsConnector {
         )
     }
 
-    /// Set to false only for legacy peers. Disables tickets and exporters
-    /// if the TLS 1.2 handshake completes without EMS.
+    /// Set to false only for legacy peers. Disables exporters if the TLS 1.2
+    /// handshake completes without EMS.
     pub fn require_extended_master_secret(mut self, required: bool) -> Self {
         self.allow_legacy_ems = !required;
         self.base = Arc::default();

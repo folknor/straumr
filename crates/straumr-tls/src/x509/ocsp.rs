@@ -1403,7 +1403,7 @@ impl OcspRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::Ed25519PrivateKey;
+    use crate::ec::BoxedEcdsaPrivateKey;
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::x509::{
         CertSigner, Certificate, DistinguishedName, Extension, KeyPurpose, Time, Validity,
@@ -1427,10 +1427,8 @@ mod tests {
         )
     }
 
-    fn ed25519() -> Ed25519PrivateKey {
-        // Deterministic test key.
-        let seed = [7u8; 32];
-        Ed25519PrivateKey::from_bytes(seed)
+    fn responder() -> BoxedEcdsaPrivateKey {
+        crate::test_util::p384_key(b"ocsp-responder")
     }
 
     /// Build a self-signed issuer + a leaf certificate it signed. The pair
@@ -1702,8 +1700,8 @@ mod tests {
 
         // Issue a delegated responder cert. It's signed by the issuer and
         // carries id-kp-OCSPSigning EKU + the id-pkix-ocsp-nocheck marker.
-        let responder_key = ed25519();
-        let responder_pub = AnyPublicKey::Ed25519(responder_key.public_key());
+        let responder_key = responder();
+        let responder_pub = AnyPublicKey::Ecdsa(responder_key.public_key());
         let responder_dn = DistinguishedName::common_name("OCSP delegated responder");
         let mut responder_extensions = vec![extension::basic_constraints(false, None)];
         responder_extensions.push(Extension {
@@ -1732,7 +1730,7 @@ mod tests {
         let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
-            .sign(&CertSigner::Ed25519(&responder_key))
+            .sign(&CertSigner::Ecdsa(&responder_key))
             .unwrap();
 
         // Extract the embedded cert.
@@ -1768,8 +1766,8 @@ mod tests {
         responder_validity: &Validity,
     ) -> OcspResponse {
         let issuer_signer = CertSigner::Rsa(issuer_key);
-        let responder_key = ed25519();
-        let responder_pub = AnyPublicKey::Ed25519(responder_key.public_key());
+        let responder_key = responder();
+        let responder_pub = AnyPublicKey::Ecdsa(responder_key.public_key());
         let responder_dn = DistinguishedName::common_name("OCSP delegated responder");
         let responder_extensions = vec![
             extension::basic_constraints(false, None),
@@ -1793,7 +1791,7 @@ mod tests {
         OcspResponseBuilder::good(leaf, issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
-            .sign(&CertSigner::Ed25519(&responder_key))
+            .sign(&CertSigner::Ecdsa(&responder_key))
             .unwrap()
     }
 
@@ -1872,8 +1870,8 @@ mod tests {
     fn check_for_cert_rejects_ca_true_delegated_responder() {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let issuer_signer = CertSigner::Rsa(&issuer_key);
-        let responder_key = ed25519();
-        let responder_pub = AnyPublicKey::Ed25519(responder_key.public_key());
+        let responder_key = responder();
+        let responder_pub = AnyPublicKey::Ecdsa(responder_key.public_key());
         let responder_dn = DistinguishedName::common_name("OCSP CA responder");
         // CA:TRUE - the only difference from the accepted-responder shape - plus
         // the load-bearing id-kp-OCSPSigning EKU.
@@ -1902,7 +1900,7 @@ mod tests {
         let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
-            .sign(&CertSigner::Ed25519(&responder_key))
+            .sign(&CertSigner::Ecdsa(&responder_key))
             .unwrap();
 
         let now = Time::utc(2026, 6, 1, 0, 0, 0);
@@ -1936,8 +1934,8 @@ mod tests {
     fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let issuer_signer = CertSigner::Rsa(&issuer_key);
-        let responder_key = ed25519();
-        let responder_pub = AnyPublicKey::Ed25519(responder_key.public_key());
+        let responder_key = responder();
+        let responder_pub = AnyPublicKey::Ecdsa(responder_key.public_key());
         let responder_dn = DistinguishedName::common_name("OCSP critical-ext responder");
         // Same accepted-responder shape as `delegated_good_response`, plus one
         // unknown critical extension (a made-up private-arc OID).
@@ -1971,7 +1969,7 @@ mod tests {
         let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
-            .sign(&CertSigner::Ed25519(&responder_key))
+            .sign(&CertSigner::Ecdsa(&responder_key))
             .unwrap();
 
         let now = Time::utc(2026, 6, 1, 0, 0, 0);
@@ -2012,7 +2010,7 @@ mod tests {
         let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
-            .sign(&CertSigner::Ed25519(&responder_key))
+            .sign(&CertSigner::Ecdsa(&responder_key))
             .unwrap();
         assert_eq!(
             resp.check_for_cert(&leaf, &issuer, &now).unwrap(),

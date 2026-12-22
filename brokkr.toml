@@ -243,7 +243,7 @@ message = "use crate::ct::barrier::{opaque, mask_from_bit}"
 [[textlint]]
 name = "tls-limits-owner"
 pattern = '^(?:pub(?:\([a-z]+\))? )?const (?:MAX|MIN)_'
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection.rs", "crates/straumr-tls/src/tls/psk.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/tls/codec/handshake.rs", "crates/straumr-tls/src/tls/codec/handshake12.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/tls/codec/handshake.rs", "crates/straumr-tls/src/tls/codec/handshake12.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
 message = "declare peer-facing bounds in crates/straumr-tls/src/tls/limits.rs"
 
 # The record-size limits are derived from the 2^14 plaintext fragment cap in

@@ -1,0 +1,390 @@
+# Plan: post-quantum TLS, and the way off 256-bit curves
+
+Written 2026-12-22 against `9682b60`. A plan to be queued, not a description of
+the code. It was argued over three rounds with a second agent, and both sides
+agree on the mechanism. Nothing in it has been built, run or measured, except
+where a survey is cited.
+
+- Background and sources: `notes/post-quantum.md`.
+- Survey of 127 external peers and our own services: `research/tls-report.md`
+  (gitignored, on `bygg`). "The survey" below.
+- Code to port and test vectors: `research/purecrypto` (MIT) and
+  `research/rscrypto` (Apache-2.0), both gitignored.
+
+The code is changing quickly. Statements about today's code were read, not
+tested. Check them before relying on them.
+
+## Why
+
+In December 2026 the NSA urged everyone to move to post-quantum cryptography
+quickly. Mozilla says it understands there has been a substantial classical
+advance against at least one widely deployed public-key system. Nobody has
+publicly named which. We plan as if standalone 256-bit elliptic curves (P-256,
+X25519, Ed25519) are the ones in doubt.
+
+If that is right, recorded traffic is not the only concern: forged
+authentication becomes possible too, without a quantum computer.
+
+## The position
+
+**Support only what we should support. Where the other end is not ours, permit
+what real peers need, and say plainly what that does not guarantee.**
+
+| | PRIVATE | PUBLIC client | PUBLIC SERVER |
+|---|---|---|---|
+| For | Both TLS endpoints are ours | Web, APIs and mail | Listeners others connect to; the `straumr-server` default |
+| Versions | TLS 1.3 | 1.3 and 1.2 | 1.3 and 1.2 |
+| Key exchange, in order | X25519MLKEM768 only; SecP384r1MLKEM1024 by explicit choice later | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
+| First key shares | The hybrid | X25519MLKEM768 and P-384 | n/a |
+| Peer authentication | P-384 now; then P-384 or ML-DSA; then ML-DSA only | RSA from 2048 bits, P-256, P-384; ML-DSA once we have it | Certificate we present: P-384 when we generate it |
+| P-256 CA keys | Refused | Accepted until the default flips, see "The March deadline" | n/a |
+| Skipping certificate checks | Not available | Explicit, dangerous, per account | n/a |
+
+**What each one promises**
+
+- **PRIVATE** guarantees a post-quantum hybrid key exchange, and no
+  authentication by a 256-bit curve.
+- **PUBLIC client** *prefers* the hybrid, then P-384. It does not exclude
+  256-bit key exchange, and a server can defeat the preference. A TLS 1.2 server
+  that prefers P-256 gets it, even if it also supports P-384.
+- **PUBLIC SERVER** controls the choice, so it can enforce its order. A client
+  that supports only P-256 key exchange is refused. That is deliberate.
+
+**Rules that hold everywhere**
+
+- Callers can narrow a profile, never widen it. One exception, already decided:
+  `require_extended_master_secret(false)` for an old TLS 1.2 server. It is never
+  available in PRIVATE.
+- No automatic retry with weaker settings.
+- Every choice we advertise must have a permitted way to complete. A combination
+  that cannot be expressed on the wire is an error when the configuration is
+  built.
+- Every connection authenticates afresh. There is no session resumption.
+- The application can always see which group was negotiated.
+
+### Decisions that may look odd
+
+- **Why P-256 stays in PUBLIC.** The survey found almost nobody who needs P-256
+  key exchange. But one list covers key exchange and certificate curves in
+  TLS 1.2, and the same list serves TLS 1.3. Leaving P-256 out breaks TLS 1.2
+  servers with only a P-256 certificate (`directory.peppol.eu`), the HTTP/2
+  baseline over TLS 1.2 (RFC 9113 section 9.2.2), and mail servers nobody has
+  surveyed. We must permit standalone X25519 or P-256 for GitHub anyway. The
+  cost is real, as shown above, so measure it (W1).
+- **Why no resumption.** Nothing outside `straumr-tls` uses it, server tickets
+  are off by default, and HTTP reuse comes from pooling. In TLS 1.3 it saves no
+  round trip without 0-RTT. The project notes record 1,500 to 1,750 full
+  handshakes per second on the Sandy Bridge Xeon, and call that not a cost to
+  worry about. Without resumption there is no inherited authentication to
+  reason about. Known casualty: FTPS servers that demand session reuse. No
+  project of ours needs FTPS; `straumr-sftp` is SSH.
+- **Why web and mail share one profile.** No surveyed mail provider needs more
+  than PUBLIC. If a real server does, that is a new decision with evidence.
+- **Why Extended Master Secret stays switchable.** It was settled earlier, and
+  tickets in several projects point to the switch for old mail servers. Most of
+  the attack it prevents needs resumption, which goes away. The sparring partner
+  would remove the switch; keeping it is my call, following the earlier decision.
+
+## Work items, in order
+
+W1 and W2 are independent of each other. W3 comes before W4, so that W4 covers
+less. W5 needs W4. W6 and W7 can be built earlier, but join the profiles after W4.
+
+### W1. Better key exchange by default
+
+Do:
+
+- Order the TLS 1.3 groups X25519MLKEM768, P-384, X25519, P-256. For TLS 1.2:
+  P-384, X25519, P-256.
+- Send first key shares for X25519MLKEM768 and P-384 only.
+- Stop deriving the default shares from the position in the group list
+  (`DEFAULT_SHARE_GROUPS` does today).
+- Server: find the best group both sides support, using the whole order. Ask for
+  a retry only when that group was not shared. Today the server picks among the
+  shares it was sent, and the single preferred-group setting can force a retry
+  to a *worse* group.
+- Leave P-256 out of the default server's groups.
+- Expose the negotiated group, and whether a retry happened, through
+  `straumr-server`, `straumr-http` and the ureq connector. The engine knows the
+  group already; the drivers drop it.
+
+Watch out:
+
+- "P-256 is never shared" applies to the first ClientHello only. If a server's
+  retry asks for P-256, the client must send it.
+
+Done when:
+
+- Tests pin the exact groups and shares on the wire, for both versions.
+- Server tests cover: best group shared, best group supported but not shared, and
+  nothing in common.
+- The proposed ClientHello has been run against the surveyed peers, with and
+  without P-256 listed, recording group, retry, cipher suite and signature.
+  GitHub's path through a retry is the one nobody has tested.
+- P-384 cost per connection is measured on Sandy Bridge. The client will now
+  compute a P-384 share for every connection, even when the hybrid wins.
+
+### W2. A rule for who may issue certificates
+
+**Calendar-bound: it must be in and exercised well before 2027-03-15.**
+Ticket straumr#4.
+
+Do:
+
+- Give certificate path validation its own rule for issuer keys, separate from
+  leaf keys. It belongs to certificate policy, usable without TLS. This is the
+  permanent mechanism, not a flag threaded through the engines.
+- Setting: refuse P-256 issuers. Off by default for now.
+- Judge every issuing anchor and intermediate, whichever store it came from:
+  bundled, system or added by hand. Adding a root by hand does not make it
+  private.
+- A private authority with a P-256 key must be marked as private explicitly. That
+  mark never overrides PRIVATE, or a caller's ban on 256-bit authentication.
+
+Watch out:
+
+- Judge during path search, so that a refused path does not hide a good one.
+  Neither scan every certificate the server sent, nor stop at the first valid
+  path.
+- A root counts even when the server did not send it.
+- The search remembers signature results. Whether a path is *permitted* depends on
+  its anchor, so do not store that in the same memo.
+- An exact end-entity pin is not an issuer.
+- **Pins are not exclusive.** A pin added to a store with ordinary roots adds a
+  path; it does not restrict the server to it. To reach a host that has not moved
+  after the deadline, use a separate store. The platform verifiers cannot take
+  such a pin today.
+- Windows and macOS: judge the path the system chose, after its verdict. Windows
+  can return several connected chains, so keep their roles straight. A refusal is
+  final; do not fall back to our own verifier.
+- **Keep P-521 verification.** The bundled "e-Szigno TLS Root CA 2023" uses it,
+  and roots we cannot load are skipped silently.
+
+Done when tests show:
+
+- P-256 root refused; P-256 intermediate refused; P-256 leaf under a P-384 CA
+  accepted.
+- A second, permitted path is found when the first is refused.
+- A root omitted by the server is still judged.
+- An explicitly private authority is accepted, but not in PRIVATE.
+- The refusal has its own error, distinct from a bad signature or unknown issuer.
+
+### W3. Delete what nobody uses
+
+Delete from `straumr-tls`:
+
+- all session resumption, both versions and both roles: tickets, ticket keys,
+  stored sessions, session evidence, PSK modes, and the ticket-key rotation in
+  `straumr-server`;
+- 0-RTT, both sending and accepting;
+- external pre-shared keys;
+- raw public keys (RFC 7250);
+- export and import of live connections between processes;
+- Ed25519 as a TLS authentication algorithm: certificates, local keys and
+  handshake signatures.
+
+Keep:
+
+- the shared Edwards arithmetic, which X25519 uses for its public keys;
+- `TlsStream::into_parts`, which `straumr-proxy` uses to move a connection between
+  drivers;
+- TLS exporters, KeyUpdate, and TLS 1.3 compatibility session IDs;
+- the key schedule's step without a PSK, which every full handshake needs;
+- CBC suite *names*, for diagnosing old servers;
+- client certificates. No project note shows a use, but private connections may
+  want them.
+
+Watch out. Deleting a feature does not remove the need to refuse it properly:
+
+- A server must still ignore offered PSKs, and check that the extensions around
+  them are well-formed.
+- A server must still discard early data a client sends unasked, within a bound,
+  including when it asks for a retry.
+- A client must still ignore session tickets it did not ask for.
+- Both ClientHello builders should stop advertising tickets and PSK modes.
+
+Done when:
+
+- Full handshakes work against peers that send tickets, offer PSKs, and attempt
+  early data.
+- Tests that covered Ed25519 now use permitted algorithms, and one test per role
+  proves Ed25519 is refused.
+- The surveyed peers have been tried again, since the ClientHello changed.
+- `HANDSHAKE.md` and the READMEs match. Tickets in other projects that mention
+  tickets or `take_session` are corrected.
+
+**State: done, but for the surveyed peers, which are tried again with W1**, once the
+ClientHello has its final groups. Everything under "Delete" is gone from the code,
+the tests and the documents.
+
+Settled with the sparring partner:
+
+- A server checks an offered `pre_shared_key` in full and never selects one:
+  binders of 32 to 255 bytes, a length out of range is `decode_error`, unequal
+  counts `illegal_parameter`. It still compares the identities across a retry. A
+  hello for `psk_ke` alone, without a key share, is `handshake_failure`.
+- Declined early data is skipped within 32 KiB, headers included. After a retry the
+  window ends with the first byte of the second ClientHello.
+- A TLS 1.3 client checks the form of an unasked ticket and drops it. A TLS 1.2
+  client refuses one, since the server has to announce it and may not unasked.
+- The code points of raw keys, PSKs and tickets stay known, so that one out of
+  place is still refused.
+- An identity without a certificate fails at `build` with `IdentityChainEmpty`. The
+  public `Identity::cert_chain` stays an `Option` until W4.
+- An Ed25519 leaf key is `DisallowedKey`. An Ed25519 issuer is reported as
+  `RejectedIssuerCandidate(DisallowedKey)` at its own position, since its key fails
+  before any signature is looked at. An issuer inside a path that Windows or macOS
+  chose is not judged here: that is for W2 and W4. Nor is who signed a CA-issued
+  leaf that is installed as an exact pin.
+- While early data is skipped, a record too short for a tag of ours is skipped too:
+  it can come under a suite with an eight-byte tag.
+- For a client with a session id the compatibility `change_cipher_spec` follows the
+  HelloRetryRequest, if there is one, and not the ServerHello (RFC 8446 section D.4).
+
+### W4. One policy, three profiles
+
+Replace the scattered settings (signature policy, group list, share list,
+preferred group, version bounds, suites) with one policy per role that starts
+from PRIVATE, PUBLIC or PUBLIC SERVER and can only be narrowed. It is checked
+into a plan when the configuration is built, and the engines follow the plan.
+
+Do:
+
+- Allow algorithms explicitly, by use. No bit-size floors except for RSA.
+- Judge the real key, algorithm, use and version together. Derive the lists on
+  the wire from that.
+- Include the uses that are easy to forget: which of *our* identities may sign, as
+  client and as server; external signers; OCSP responders, which are neither leaf
+  nor always CA; CRL signers.
+- Narrowings needed: no standalone 256-bit key exchange; hybrid only; TLS 1.3
+  only; no 256-bit authentication.
+- Take the certificate rule from W2 as it is.
+- Trust is a separate choice from algorithms: normal verification, explicit
+  authorities or an exact leaf, or dangerous unchecked. Unchecked still enforces
+  algorithms and the handshake signature, never reports the peer as verified, and
+  for an origin stays separate from its HTTPS proxy.
+- `straumr-server::Acceptor::new` uses PUBLIC SERVER and gets a clearly named
+  PRIVATE counterpart. Generated identities become P-384.
+- Errors name the cause when we know it. When a server just sends
+  `handshake_failure`, say that, and include what we offered. Do not guess.
+
+Watch out:
+
+- **One wire value, different meanings.** `ecdsa_secp256r1_sha256` means P-256 in
+  TLS 1.3, but any permitted curve with SHA-256 in TLS 1.2. Removing that value
+  to ban P-256 would break P-384 servers there, and would not ban P-256.
+- In TLS 1.2 the group list also limits certificate curves. Without P-256 in the
+  list, P-256 leaves cannot be used in TLS 1.2.
+- HTTP/2 over TLS 1.2 formally needs P-256 key exchange. A client narrowed to no
+  standalone 256-bit exchange must require TLS 1.3, drop `h2` from its offer, or
+  be refused. A server that one day offers `h2` should select it only on TLS 1.3.
+- TLS 1.2 RSA PKCS#1 SHA-256 handshake signatures must stay in PUBLIC. A surveyed
+  peer selected them.
+
+Done when:
+
+- Every profile has a test of its exact offer, and of each refusal: P-256, X25519
+  and Ed25519, as leaf, issuer, handshake signature and key exchange, in each
+  version where they apply.
+- Each impossible narrowing fails when the configuration is built.
+- No setting outside the policy can change a cryptographic decision, apart from
+  the Extended Master Secret switch.
+
+### W5. Use PRIVATE on our own connections
+
+Only where both *TLS endpoints* are ours. Owning the application is not enough:
+the survey found P-256 certificates on Tailscale Serve, TLS 1.2-only IIS, and
+Caddy sites that refuse P-384.
+
+Done when each such connection is listed with the software at each end, and
+reports a hybrid key exchange and a permitted certificate on both sides.
+
+### W6. ML-DSA
+
+Do:
+
+- Port ML-DSA-44, -65 and -87 from purecrypto, with `NOTICE` updated. Then keys
+  (PKCS#8, SPKI), X.509, `CertificateVerify` in both directions, client
+  certificates, external signers, generated identities and private issuing.
+- TLS 1.3 only. It must stay refused in TLS 1.2.
+- PRIVATE gains two modes: P-384 *or* ML-DSA, for the transition, and ML-DSA only.
+  Supporting ML-DSA does not prove that a connection used it.
+
+Done when:
+
+- NIST ACVP, Wycheproof and RFC 9881 vectors pass, negative cases included.
+  `research/rscrypto` has all three; check the terms of each set first.
+- Results match an independent implementation.
+- It interoperates with OpenSSL both ways, with and without client certificates.
+- In the x509-limbo suite, the three plain ML-DSA cases validate. The other three
+  (bad signature, key encipherment, key agreement) are refused *for the right
+  reason*, not as unsupported.
+- Decoders are fuzzed, and signing is checked for constant time.
+- It runs on Sandy Bridge, and on a CPU with AVX2 but no AES-NI. One of our
+  servers is such a machine.
+
+There are no public ML-DSA authorities yet, and Mozilla favours Merkle Tree
+Certificates for the web. This is for private connections first.
+
+### W7. ML-KEM-1024 and SecP384r1MLKEM1024
+
+Port both from purecrypto. Same standard of evidence as W6. Adding it must not
+change any profile's offer by itself: whether PRIVATE should require it is a
+separate decision. Strict CNSA 2.0 may want ML-KEM-1024 alone; read
+`draft-becker-cnsa2-tls-profile` before deciding.
+
+## The March deadline
+
+Chrome and Firefox both stop trusting P-256 roots and intermediates in public
+chains on **2027-03-15**. P-256 leaves are unaffected.
+
+We flip a default in a commit instead of building in a date, so that no program
+changes behaviour without a deployment. The price: a program built before the
+flip keeps the old rule until it is rebuilt.
+
+1. As soon as W2 lands: run the strict setting against the surveyed peers. On
+   2026-12-22, 15 of them still had a P-256 intermediate, including GitHub,
+   Anthropic and OpenAI. The list is in straumr#4.
+2. By early March: repeat, prepare the change, and list every program that must be
+   rebuilt.
+3. On or after March 15: flip the default if the hosts we need have moved. Record
+   any that have not.
+
+This does not wait for W3 to W7.
+
+## Measurements to run alongside
+
+- For peers with only TLS 1.2: which cipher suites do they accept? We support AEAD
+  suites only. A server with nothing but CBC will not connect, and we do not know
+  whether Peppol, Orchid or mail.ru are such servers.
+- 20 to 30 small or self-hosted IMAP and SMTP servers: versions, groups, suites,
+  certificate keys, Extended Master Secret.
+- How often PUBLIC ends up on X25519 or P-256. That is the evidence for removing
+  them one day.
+
+## Testing against OpenSSL
+
+Post-quantum tests need OpenSSL 3.5 or newer.
+
+| Where | Version |
+|---|---|
+| Linux, locally on `bygg` | 3.6.5 when checked |
+| Windows CI | 4.1.0 as reported, from Git for Windows; changes with the image |
+| macOS CI | Installs OpenSSL 4; was 3.5.10 from Homebrew |
+| Linux CI | Compiles only |
+
+Check the version of the binary actually called. macOS also has LibreSSL as
+`/usr/bin/openssl`. If OpenSSL is missing or too old in CI, the test must fail,
+not skip.
+
+## Decisions left for the owner
+
+None of these blocks W1, W2 or W3.
+
+1. When should PRIVATE require ML-DSA, with P-384 no longer accepted?
+2. Should PRIVATE move to the P-384 hybrid once W7 is done?
+3. When does PUBLIC drop standalone 256-bit key exchange? A published attack would
+   settle it.
+4. Should mail delivery between servers (opportunistic STARTTLS) ever accept less
+   than PUBLIC? Refusing can mean falling back to plaintext, which is worse. Only
+   matters if a project delivers mail directly.

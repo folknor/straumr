@@ -133,49 +133,6 @@ impl ClientKeyExchange {
     }
 }
 
-/// Encodes a TLS 1.2 `Certificate` handshake message carrying a raw public
-/// key (RFC 7250 §3). When `RawPublicKey` is the negotiated certificate type
-/// the X.509 `certificate_list` is replaced by a single vector:
-///
-/// ```text
-/// struct {
-///     select (certificate_type) {
-///         case RawPublicKey:
-///             opaque ASN.1_subjectPublicKeyInfo<1..2^24-1>;
-///         case X.509:
-///             ASN.1Cert certificate_list<0..2^24-1>;
-///     };
-/// } Certificate;
-/// ```
-///
-/// `None` encodes a zero-length vector - the "no certificate" a client sends
-/// when it has no raw key to present (the raw-key counterpart of an empty
-/// `certificate_list`, as OpenSSL emits and accepts it).
-pub(crate) fn encode_raw_public_key_certificate(spki: Option<&[u8]>) -> Vec<u8> {
-    let mut out = Vec::new();
-    put_u8(&mut out, hs_type::CERTIFICATE);
-    with_len_u24(&mut out, |b| {
-        with_len_u24(b, |k| {
-            if let Some(spki) = spki {
-                k.extend_from_slice(spki);
-            }
-        });
-    });
-    out
-}
-
-/// Decodes the body of a TLS 1.2 `Certificate` message received while
-/// `RawPublicKey` is the negotiated certificate type (RFC 7250 §3; see
-/// [`encode_raw_public_key_certificate`]): the bare `SubjectPublicKeyInfo`
-/// DER, or an empty vector for a peer that presented no key. Trailing bytes
-/// are a decode error - the message is exactly one u24-length vector.
-pub(crate) fn decode_raw_public_key_certificate(body: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut c = ReadCursor::new(body);
-    let spki = c.vec_u24()?.to_vec();
-    c.expect_empty()?;
-    Ok(spki)
-}
-
 /// `CertificateRequest` for TLS 1.2 (RFC 5246 §7.4.4). This wire format is
 /// distinct from TLS 1.3's `CertificateRequest` (RFC 8446 §4.3.2), which
 /// carries extensions instead.
@@ -278,46 +235,6 @@ impl ServerHelloDone {
     }
 }
 
-/// `NewSessionTicket` for TLS 1.2 (RFC 5077 §3.3). The wire format is much
-/// simpler than the TLS 1.3 message of the same name - just a 32-bit lifetime
-/// hint followed by the opaque ticket bytes.
-///
-/// Wire form:
-/// ```text
-/// struct {
-///     uint32 ticket_lifetime_hint;
-///     opaque ticket<0..2^16-1>;
-/// }
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NewSessionTicket12 {
-    pub(crate) lifetime: u32,
-    pub(crate) ticket: Vec<u8>,
-}
-
-impl NewSessionTicket12 {
-    /// Encodes the full handshake message (type + u24 length + body).
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u8(&mut out, hs_type::NEW_SESSION_TICKET);
-        with_len_u24(&mut out, |b| {
-            b.extend_from_slice(&self.lifetime.to_be_bytes());
-            with_len_u16(b, |t| t.extend_from_slice(&self.ticket));
-        });
-        out
-    }
-
-    /// Decodes a `NewSessionTicket12` from a handshake-message body.
-    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        let lifetime = c.take(4)?;
-        let lifetime = u32::from_be_bytes([lifetime[0], lifetime[1], lifetime[2], lifetime[3]]);
-        let ticket = c.vec_u16()?.to_vec();
-        c.expect_empty()?;
-        Ok(NewSessionTicket12 { lifetime, ticket })
-    }
-}
-
 /// `HelloRequest` (RFC 5246 §7.4.1.1). Empty body. Our server never sends it.
 /// The encoder lets tests play a server that does.
 #[cfg(test)]
@@ -410,7 +327,7 @@ mod tests {
         let cr = CertificateRequest12 {
             cert_types: alloc::vec![1u8, 64u8], // rsa_sign, ecdsa_sign
             sig_schemes: alloc::vec![
-                SignatureScheme::ED25519,
+                SignatureScheme::ECDSA_SECP384R1_SHA384,
                 SignatureScheme::ECDSA_SECP256R1_SHA256,
                 SignatureScheme::RSA_PSS_RSAE_SHA256,
             ],
@@ -480,40 +397,6 @@ mod tests {
     fn hello_request_encode() {
         let bytes = HelloRequest.encode();
         assert_eq!(bytes, alloc::vec![hs_type::HELLO_REQUEST, 0, 0, 0]);
-    }
-
-    #[test]
-    fn new_session_ticket_12_roundtrip() {
-        let nst = NewSessionTicket12 {
-            lifetime: 7200,
-            ticket: alloc::vec![0xab; 64],
-        };
-        let bytes = nst.encode();
-        let body = parse_one(&bytes, hs_type::NEW_SESSION_TICKET);
-        assert_eq!(NewSessionTicket12::decode(&body).unwrap(), nst);
-    }
-
-    #[test]
-    fn new_session_ticket_12_empty_ticket() {
-        // RFC 5077 §3.3: ticket length is `0..2^16-1`; the server MAY send an
-        // empty ticket (clients treat it as "no resumption was issued").
-        let nst = NewSessionTicket12 {
-            lifetime: 0,
-            ticket: Vec::new(),
-        };
-        let bytes = nst.encode();
-        let body = parse_one(&bytes, hs_type::NEW_SESSION_TICKET);
-        assert_eq!(NewSessionTicket12::decode(&body).unwrap(), nst);
-    }
-
-    #[test]
-    fn new_session_ticket_12_truncated() {
-        // Body claims a 4-byte lifetime but only 3 bytes.
-        let body = [0u8, 0, 0];
-        assert!(matches!(
-            NewSessionTicket12::decode(&body),
-            Err(Error::Decode)
-        ));
     }
 
     #[test]

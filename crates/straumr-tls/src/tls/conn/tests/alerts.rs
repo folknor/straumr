@@ -6,7 +6,7 @@ use super::*;
 /// that point means truncation); after processing it flips to true.
 #[test]
 fn close_notify_sets_received_flag() {
-    let (server_config, cert_der) = ed25519_server();
+    let (server_config, cert_der) = p384_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(b"loopback-cn-client", b"nonce", &[]);
