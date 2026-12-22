@@ -118,7 +118,7 @@ pub(crate) fn write_record(
 /// out. A message longer than `cap` (a certificate chain past 2¹⁴ bytes)
 /// spans several records; the receiver reassembles them (RFC 5246 §6.2.1 /
 /// RFC 8446 §5.1).
-pub(crate) fn fragments(payload: &[u8], cap: usize) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn fragments(payload: &[u8], cap: usize) -> impl ExactSizeIterator<Item = &[u8]> {
     let cap = cap.max(1);
     let count = payload.len().div_ceil(cap).max(1);
     (0..count).map(move |i| &payload[i * cap..payload.len().min((i + 1) * cap)])

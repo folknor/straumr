@@ -95,17 +95,7 @@ pub(super) fn drive13<E: Engine13>(engine: &mut E) -> Result<(), Error> {
             // The read epoch admitted it; it is buffered for the reader.
             Ok(Some(Incoming::ApplicationData)) => continue,
             Ok(Some(Incoming::Alert(alert))) => alert,
-            // A latched write-side failure (see
-            // `ConnectionCore::check_write_error`) means a record we
-            // believed we sent is not on the wire; surface it rather than
-            // reporting a clean drain.
-            Ok(None) => {
-                if let Err(e) = engine.core().discharge_key_update_reply() {
-                    fail13(engine, &e);
-                    return Err(e);
-                }
-                return engine.core().check_write_error();
-            }
+            Ok(None) => break,
             Err(e) => {
                 fail13(engine, &e);
                 return Err(e);
@@ -118,7 +108,7 @@ pub(super) fn drive13<E: Engine13>(engine: &mut E) -> Result<(), Error> {
                 if engine.core().sent_close_notify() {
                     engine.close(CloseReason::Graceful);
                 }
-                return Ok(());
+                break;
             }
             Err(error) => {
                 engine.close(match error {
@@ -129,4 +119,12 @@ pub(super) fn drive13<E: Engine13>(engine: &mut E) -> Result<(), Error> {
             }
         }
     }
+    // The peer closing its write side ends this drain too. An update
+    // requested just before it gets the same answer whether the records
+    // arrived together or separately.
+    if let Err(error) = engine.core().discharge_key_update_reply() {
+        fail13(engine, &error);
+        return Err(error);
+    }
+    engine.core().check_write_error()
 }

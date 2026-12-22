@@ -190,6 +190,22 @@ fn a_signer_that_fails_ends_the_handshake_as_itself() {
     }
 }
 
+#[test]
+fn sealed_output_before_signing_already_names_the_suite() {
+    let (mut server, mut client) = suspended(manual(), true);
+    let request = server.signature_request().unwrap();
+    let suite = server
+        .negotiated_cipher_suite()
+        .expect("ServerHello queued");
+    client.feed(&server.pop().unwrap()).unwrap();
+    assert_eq!(client.negotiated_cipher_suite(), Some(suite));
+    assert!(server.handshake_info().is_none());
+    let signature = key().sign::<Sha384>(&request.message).unwrap();
+    server.provide_signature(signature.to_der()).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert_eq!(server.handshake_info().unwrap().cipher_suite, suite);
+}
+
 /// `drive` cannot sign, says so, and leaves everything as it is until the caller has.
 #[test]
 fn a_manual_signature_can_be_given_after_drive_has_asked() {

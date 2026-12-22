@@ -306,13 +306,10 @@ pub(crate) struct KeyUpdate {
 }
 
 impl KeyUpdate {
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u8(&mut out, hs_type::KEY_UPDATE);
-        with_len_u24(&mut out, |b| {
-            put_u8(b, if self.request_update { 1 } else { 0 });
-        });
-        out
+    pub(crate) const ENCODED_LEN: usize = 5;
+
+    pub(crate) fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        [hs_type::KEY_UPDATE, 0, 0, 1, u8::from(self.request_update)]
     }
 
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {

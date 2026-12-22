@@ -487,10 +487,8 @@ pub(crate) fn try_server_name(host: &str) -> Result<RawExtension, Error> {
 /// other types are currently defined). Non-UTF-8 host names are rejected
 /// per the implicit ASCII restriction.
 ///
-/// Returns `Ok(None)` only for the (RFC-forbidden) empty list case; any
-/// structural malformation returns `Err(Error::Decode)`. A non-host_name
-/// entry is skipped - RFC 6066 §3 says implementations SHOULD silently
-/// ignore unknown name_type values, so we keep the first host_name we find.
+/// An empty list is a decode error. Unknown name types are skipped.
+/// Returns `Ok(None)` when the list contains only unknown types.
 pub(crate) fn parse_server_name(body: &[u8]) -> Result<Option<alloc::string::String>, Error> {
     let mut outer = ReadCursor::new(body);
     let list = outer.vec_u16()?;

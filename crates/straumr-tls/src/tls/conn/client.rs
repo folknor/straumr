@@ -662,8 +662,11 @@ impl ClientConnection {
     }
 
     /// Queues a `close_notify`.
-    pub fn send_close_notify(&mut self) {
-        self.core.send_close_notify();
+    pub fn send_close_notify(&mut self) -> Result<(), Error> {
+        if let Err(error) = self.core.send_close_notify() {
+            self.close(CloseReason::Failed);
+            return Err(error);
+        }
         // The rest of a flight that waits for a signature could not follow it.
         self.pending_flight = None;
         if !self.is_handshake_complete() {
@@ -672,6 +675,7 @@ impl ClientConnection {
         if self.core.received_close_notify() {
             self.close(CloseReason::Graceful);
         }
+        Ok(())
     }
 
     /// Queues a fatal alert with `description` and closes the connection
@@ -2555,7 +2559,7 @@ mod tests {
         let (mut client, mut server) = waiting();
         // As much as is kept for a reader. It must not hold up what follows.
         client.core.io.app_in = vec![0; crate::tls::limits::MAX_PENDING_PLAINTEXT];
-        client.send_close_notify();
+        client.send_close_notify().unwrap();
         let mut wire = client.write_tls();
         let mut handshake = Direction::new(Secret::new(&CLIENT_HANDSHAKE));
         let goodbye = (ContentType::Alert, vec![1, 0]);

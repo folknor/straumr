@@ -11,6 +11,13 @@ pub(crate) enum RecordProtection {
 }
 
 impl RecordProtection {
+    /// Record header and the extra bytes of the negotiated protection.
+    pub(crate) fn overhead(&self) -> usize {
+        match self {
+            Self::Aead(c) => 5 + c.expansion(),
+        }
+    }
+
     pub(crate) fn check_application_capacity(&self, count: usize) -> Result<(), Error> {
         match self {
             Self::Aead(c) => c.check_application_capacity(count),

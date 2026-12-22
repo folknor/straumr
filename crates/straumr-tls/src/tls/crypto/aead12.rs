@@ -189,6 +189,11 @@ impl RecordCrypter12 {
         }
     }
 
+    /// Bytes added to the plaintext inside each TLSCiphertext fragment.
+    pub(crate) fn expansion(&self) -> usize {
+        self.explicit_len() + AeadTag::LEN
+    }
+
     /// Builds the 12-byte AEAD nonce for the record numbered `seq` (the
     /// 64-bit TLS sequence number).
     ///
@@ -427,7 +432,7 @@ impl RecordCrypter12 {
             content_type,
             u16::try_from(payload.len()).map_err(|_| Error::RecordOverflow)?,
         );
-        let fragment_len = self.explicit_len() + payload.len() + AeadTag::LEN;
+        let fragment_len = self.expansion() + payload.len();
         let wire_len = u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?;
         out.reserve(5 + fragment_len);
         out.push(content_type.as_u8());

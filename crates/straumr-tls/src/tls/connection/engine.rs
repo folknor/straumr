@@ -3,8 +3,8 @@
 //! version selectors that stand in for one until the peer's hello decides.
 //!
 //! Each version's own rules live in its impl, once: TLS 1.2 maps an empty
-//! exporter context to "no context" and reports a failed close_notify
-//! write; only TLS 1.3 has external signing and key updates.
+//! exporter context to "no context". Only TLS 1.3 has external signing
+//! and key updates.
 //! The facade keeps what is not the engine's: lifecycle and
 //! the signing broker.
 
@@ -125,8 +125,7 @@ impl SessionEngine for ClientConnection {
         ClientConnection::wants_write(self)
     }
     fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify();
-        Ok(())
+        self.send_close_notify()
     }
     fn abort(&mut self, description: AlertDescription) {
         ClientConnection::abort(self, description);
@@ -192,8 +191,7 @@ impl SessionEngine for ServerConnection<ConfigRng> {
         ServerConnection::wants_write(self)
     }
     fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify();
-        Ok(())
+        self.send_close_notify()
     }
     fn abort(&mut self, description: AlertDescription) {
         ServerConnection::abort(self, description);

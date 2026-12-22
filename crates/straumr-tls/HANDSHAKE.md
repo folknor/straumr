@@ -266,6 +266,10 @@ They decline renegotiation.
 
 * Drain `Connection::pop` and `recv` regularly. A failed `feed` is terminal.
   A prefix may already have been accepted. Never retry the same bytes.
+* Once output is queued, `Connection::send` refuses a write that would take
+  the queue past 4 MiB, counting framing and key updates. On
+  `Error::OutputBufferFull`, drain the queue and retry the whole write.
+  An empty queue can take a single larger write.
 * The version selector retains up to 64 KiB while undecided. Handshake
   reassembly is bounded at 128 KiB and a chain at 64 certificates within
   that byte budget. At most 4 MiB of plaintext may await collection.

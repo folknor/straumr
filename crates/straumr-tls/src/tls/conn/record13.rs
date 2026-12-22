@@ -202,6 +202,42 @@ impl TrafficSecrets {
         }
     }
 
+    /// Indices of the application fragments that need a KeyUpdate first.
+    /// Use the same schedule to size the write and to emit it. A reply
+    /// starts a fresh key immediately, otherwise the current one runs to
+    /// the soft limit. The last permitted key runs to its hard limit.
+    fn updates_for_write(
+        &self,
+        seq: u64,
+        records: usize,
+    ) -> Result<impl ExactSizeIterator<Item = usize> + use<>, Error> {
+        let first = if self.reply_pending {
+            0
+        } else {
+            KEY_UPDATE_SOFT_LIMIT.saturating_sub(seq)
+        };
+        let available = MAX_SENT_KEY_UPDATES - self.sent;
+        // Anything beyond usize::MAX lies outside this write.
+        let index = |n| usize::try_from(n).unwrap_or(usize::MAX);
+        let updates = (index(first)..records)
+            .step_by(index(KEY_UPDATE_SOFT_LIMIT))
+            .take(index(available));
+
+        // The current key must carry at least one record, even for
+        // an immediate update. Every intermediate key has room for
+        // the soft limit and the update itself. Check the final run
+        // before committing any prefix of the caller's data.
+        let cap = self.suite.aead.max_tls_write_records_per_key();
+        let fits = match updates.clone().next_back() {
+            Some(last) => seq < cap && (records - last) as u64 <= cap,
+            None => records as u64 <= cap.saturating_sub(seq),
+        };
+        if !fits {
+            return Err(Error::TooManyRecords);
+        }
+        Ok(updates)
+    }
+
     /// Whether an answer is owed that does not wait for application data.
     fn reply_is_due(&self) -> bool {
         self.write_installed && self.reply_pending && !self.answered
@@ -235,11 +271,8 @@ pub(crate) struct ConnectionCore {
     /// plaintext fragment we may send them. `None` means "unbounded" (default
     /// TLS 1.3 cap of 2¹⁴).
     peer_record_size_limit: Option<crate::tls::RecordSizeLimit>,
-    /// Sticky write-side failure. `emit_record` cannot return a `Result`
-    /// (`send_alert` / `send_close_notify` / `emit_handshake` are infallible
-    /// by construction), so a record we failed to protect - in practice
-    /// `TooManyRecords` once the per-key sequence cap is hit - latches here
-    /// and the engines surface it instead of silently transmitting nothing.
+    /// The first failed record write. A flight may emit several records
+    /// before its caller checks the result. No later success can fill a gap.
     write_error: Option<Error>,
 }
 
@@ -575,26 +608,38 @@ impl ConnectionCore {
     }
 
     /// Sends application data under the application write key, one record
-    /// per fragment of the peer's limit (or the protocol's 2¹⁴). Before each
-    /// record the `KeyUpdate` this side owes, or the automatic one the
-    /// per-key budget calls for, goes out first, so one large write never
-    /// overshoots the rekey point. `InappropriateState` once our
-    /// `close_notify` is queued (RFC 8446 §6.1) or before the application
-    /// keys exist; `Err(TooManyRecords)` if a record could not be protected
-    /// - the bytes were NOT transmitted.
+    /// per fragment of the peer's limit (or the protocol's 2¹⁴). Check
+    /// both the record budget and the output queue for the whole write,
+    /// including all required key updates, before emitting its first byte.
     pub(crate) fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        let open = |traffic: &TrafficSecrets| traffic.write_installed;
-        if self.sent_close_notify || !self.traffic.as_ref().is_some_and(open) {
+        let traffic = self.traffic.as_ref().ok_or(Error::InappropriateState)?;
+        if self.sent_close_notify || !traffic.write_installed {
             return Err(Error::InappropriateState);
         }
         self.check_write_error()?;
-        for fragment in fragments(data, self.outbound_fragment_cap()) {
-            self.before_application_record()?;
+        let chunks = fragments(data, self.outbound_fragment_cap());
+        let seq = self.write_seq().ok_or(Error::InappropriateState)?;
+        let mut updates = traffic.updates_for_write(seq, chunks.len())?.peekable();
+        const OVERHEAD: usize = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
+        let wire_bytes = data
+            .len()
+            .saturating_add(chunks.len().saturating_mul(OVERHEAD))
+            .saturating_add(
+                updates
+                    .len()
+                    .saturating_mul(OVERHEAD + KeyUpdate::ENCODED_LEN),
+            );
+        self.io.check_output(wire_bytes)?;
+        for (index, fragment) in chunks.enumerate() {
+            if updates.next_if_eq(&index).is_some() {
+                self.emit_key_update(false)?;
+            }
             self.emit_one_record(ContentType::ApplicationData, fragment);
             self.check_write_error()?;
-            if let Some(traffic) = self.traffic.as_mut() {
-                traffic.answered = false;
-            }
+        }
+        if let Some(traffic) = self.traffic.as_mut() {
+            traffic.answered = false;
+            traffic.reply_pending = false;
         }
         Ok(())
     }
@@ -606,28 +651,6 @@ impl ConnectionCore {
     #[cfg(test)]
     pub(crate) fn emit_unfragmented_application_data_for_test(&mut self, data: &[u8]) {
         self.emit_one_record(ContentType::ApplicationData, data);
-    }
-
-    /// The `KeyUpdate` that must precede the next application record: the
-    /// reply owed to the peer's request (it rotates the write key, so the
-    /// soft-limit check is moot), or the automatic one once the per-key
-    /// record budget is nearly spent. With no update left, the last key is
-    /// used up to its own limit.
-    fn before_application_record(&mut self) -> Result<(), Error> {
-        let Some(traffic) = &self.traffic else {
-            return Ok(());
-        };
-        if traffic.reply_pending {
-            return self.reply_to_key_update();
-        }
-        if traffic.sent < MAX_SENT_KEY_UPDATES
-            && self
-                .write_seq()
-                .is_some_and(|seq| seq >= KEY_UPDATE_SOFT_LIMIT)
-        {
-            self.emit_key_update(false)?;
-        }
-        Ok(())
     }
 
     /// Answers, with one `KeyUpdate`, every request of the drain that just
@@ -819,8 +842,12 @@ impl ConnectionCore {
 
     /// Queues a `close_notify` (graceful shutdown, warning level). Any
     /// `KeyUpdate` reply still owed is dropped with the write side.
-    pub(crate) fn send_close_notify(&mut self) {
+    pub(crate) fn send_close_notify(&mut self) -> Result<(), Error> {
+        self.check_write_error()?;
         if !self.sent_close_notify {
+            let body = Alert::warning(AlertDescription::CloseNotify).encode();
+            self.emit_record(ContentType::Alert, &body);
+            self.check_write_error()?;
             self.sent_close_notify = true;
             if !self.delivers() {
                 // It would only be in the way of the peer's answer.
@@ -829,9 +856,8 @@ impl ConnectionCore {
             if let Some(traffic) = self.traffic.as_mut() {
                 traffic.reply_pending = false;
             }
-            let body = Alert::warning(AlertDescription::CloseNotify).encode();
-            self.emit_record(ContentType::Alert, &body);
         }
+        Ok(())
     }
 
     /// True once [`Self::send_close_notify`] has queued our `close_notify`.
@@ -1432,7 +1458,8 @@ mod tests {
         );
         // The latch is sticky: a close_notify after the cap is equally lost,
         // and the caller must keep seeing the error.
-        core.send_close_notify();
+        assert_eq!(core.send_close_notify(), Err(Error::TooManyRecords));
+        assert!(!core.sent_close_notify());
         assert!(matches!(
             core.check_write_error(),
             Err(Error::TooManyRecords)
@@ -1611,12 +1638,81 @@ mod tests {
         let secret = Secret::new(&[0x99u8; 32]);
         let mut core = application_core(&secret);
         core.traffic.as_mut().unwrap().reply_pending = true;
-        core.send_close_notify();
+        core.send_close_notify().unwrap();
         let queued = core.write_tls();
         core.discharge_key_update_reply().unwrap();
         assert!(core.write_tls().is_empty());
         assert!(!queued.is_empty());
         assert_eq!(core.traffic().unwrap().sent(), 0);
+    }
+
+    #[test]
+    fn sealed_output_plans_multiple_updates_and_the_final_key() {
+        let mut core = application_core(&Secret::new(&[16; 32]));
+        let traffic = core.traffic.as_mut().unwrap();
+        let interval = usize::try_from(KEY_UPDATE_SOFT_LIMIT).unwrap();
+        let hard = usize::try_from(traffic.suite.aead.max_tls_write_records_per_key()).unwrap();
+        let seq = KEY_UPDATE_SOFT_LIMIT - 1;
+        traffic.sent = MAX_SENT_KEY_UPDATES - 2;
+        let count = 1 + interval + hard;
+        let updates = traffic.updates_for_write(seq, count).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert!(updates.eq([1, 1 + interval]));
+        assert!(matches!(
+            traffic.updates_for_write(seq, count + 1),
+            Err(Error::TooManyRecords)
+        ));
+        traffic.reply_pending = true;
+        let updates = traffic.updates_for_write(seq, count - 1).unwrap();
+        assert!(updates.eq([0, interval]));
+        assert!(matches!(
+            traffic.updates_for_write(seq, count),
+            Err(Error::TooManyRecords)
+        ));
+    }
+
+    #[test]
+    fn sealed_output_includes_a_key_update_even_between_fragments() {
+        use crate::tls::limits::MAX_PENDING_OUTPUT;
+        for reply in [false, true] {
+            let mut core = application_core(&Secret::new(&[17; 32]));
+            core.set_peer_record_size_limit(crate::tls::RecordSizeLimit::new(64).unwrap());
+            core.traffic.as_mut().unwrap().reply_pending = reply;
+            let seq = if reply { 0 } else { KEY_UPDATE_SOFT_LIMIT - 1 };
+            core.set_write_seq_for_test(seq);
+            // Two records of 63 and 1 bytes, plus one five-byte KeyUpdate.
+            let pending = MAX_PENDING_OUTPUT - (64 + 5 + 3 * 22);
+            core.io.outbuf.resize(pending, 0);
+            assert_eq!(
+                core.send_application_data(&[0; 65]),
+                Err(Error::OutputBufferFull)
+            );
+            assert_eq!(core.pending_output(), pending);
+            assert_eq!(core.write_seq(), Some(seq));
+            assert_eq!(core.traffic().unwrap().sent(), 0);
+            core.send_application_data(&[0; 64]).unwrap();
+            assert_eq!(core.pending_output(), MAX_PENDING_OUTPUT);
+            assert_eq!(core.traffic().unwrap().sent(), 1);
+            assert_eq!(core.write_seq(), Some(if reply { 2 } else { 1 }));
+        }
+    }
+
+    #[test]
+    fn sealed_output_at_the_last_key_refuses_a_whole_write() {
+        let mut core = application_core(&Secret::new(&[18; 32]));
+        core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES;
+        let seq = AeadAlg::Aes128Gcm.max_tls_write_records_per_key() - 1;
+        core.set_write_seq_for_test(seq);
+        let data = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
+        assert_eq!(
+            core.send_application_data(&data),
+            Err(Error::TooManyRecords)
+        );
+        assert_eq!(core.pending_output(), 0);
+        assert_eq!(core.write_seq(), Some(seq));
+        core.send_close_notify().unwrap();
+        core.check_write_error().unwrap();
+        assert!(!core.write_tls().is_empty());
     }
 
     /// RFC 9846 §4.7.3: a sender has 2^48-1 updates. With none left it cannot

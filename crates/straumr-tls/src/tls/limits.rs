@@ -41,13 +41,12 @@ pub(crate) const MAX_QUIET_MESSAGES: u16 = 1024;
 /// the connection.
 pub(crate) const MAX_EMPTY_RECORDS: u8 = 32;
 
-/// Decrypted application bytes the record core buffers for a reader that
-/// does not collect them; past this, receiving fails with
-/// `PlaintextBufferFull` until the reader catches up.
+/// Decrypted application bytes the record core buffers for a reader.
+/// Exceeding this causes a terminal `PlaintextBufferFull` on feed.
 pub(crate) const MAX_PENDING_PLAINTEXT: usize = 4 * 1024 * 1024;
 
-/// Sealed output `Connection::send` lets wait for a caller that never pops;
-/// past this, sending fails with `OutputBufferFull` until the caller drains.
+/// Limit on sealed bytes when `Connection::send` adds to a nonempty
+/// queue. Draining the queue allows a single larger write.
 pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 
 /// Flood guard on post-handshake `KeyUpdate` messages (RFC 8446 §4.6.3),

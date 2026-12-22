@@ -2,7 +2,8 @@
 use crate::tls::{
     Error,
     limits::{
-        MAX_EMPTY_RECORDS, MAX_HANDSHAKE_REASSEMBLY, MAX_PENDING_PLAINTEXT, MAX_QUIET_MESSAGES,
+        MAX_EMPTY_RECORDS, MAX_HANDSHAKE_REASSEMBLY, MAX_PENDING_OUTPUT, MAX_PENDING_PLAINTEXT,
+        MAX_QUIET_MESSAGES,
     },
 };
 use alloc::vec::Vec;
@@ -119,6 +120,18 @@ impl RecordBuffers {
 
     pub(super) fn pending_output(&self) -> usize {
         self.outbuf.len()
+    }
+
+    /// An empty queue takes one write of any size so draining always
+    /// makes a retry possible. Otherwise count the entire wire image
+    /// before sealing anything or advancing a sequence number.
+    pub(super) fn check_output(&self, wire_bytes: usize) -> Result<(), Error> {
+        if !self.outbuf.is_empty()
+            && self.outbuf.len().saturating_add(wire_bytes) > MAX_PENDING_OUTPUT
+        {
+            return Err(Error::OutputBufferFull);
+        }
+        Ok(())
     }
 
     #[cfg(test)]

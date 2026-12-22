@@ -381,10 +381,10 @@ pub enum Error {
     UnsupportedSignatureScheme(u16),
     /// TLS 1.2 peer did not negotiate RFC 7627.
     ExtendedMasterSecretRequired,
-    /// More than 4 MiB of plaintext is waiting for the application.
+    /// The next record would take buffered plaintext past 4 MiB.
     PlaintextBufferFull,
-    /// More than 4 MiB of sealed output is waiting to be popped; nothing was
-    /// queued, and the connection stays usable once the caller drains it.
+    /// The write would take a nonempty output queue past 4 MiB. Nothing
+    /// was queued and the connection stays usable once the caller drains it.
     OutputBufferFull,
     /// The first byte received cannot begin a TLS record: the peer speaks
     /// another protocol, such as plain HTTP. Maps to `unexpected_message`.

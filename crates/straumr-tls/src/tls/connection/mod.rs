@@ -505,16 +505,13 @@ impl Connection {
     /// App bytes into the engine (post-handshake).
     ///
     /// The sealed records wait in the engine until [`pop`](Self::pop) drains
-    /// them. When `app` would take a non-empty queue past 4 MiB, nothing is
-    /// queued and [`Error::OutputBufferFull`] is returned;
-    /// the connection stays usable, so pop and send again.
+    /// them. When the records (including framing and any key updates)
+    /// would take a non-empty queue past 4 MiB, nothing is
+    /// queued and [`Error::OutputBufferFull`] is returned. Drain the queue
+    /// and send again. An empty queue can take one larger write.
     pub fn send(&mut self, app: &[u8]) -> Result<(), Error> {
         if self.lifecycle != Lifecycle::Open {
             return Err(Error::InappropriateState);
-        }
-        let pending = self.pending_output();
-        if pending > 0 && pending.saturating_add(app.len()) > super::limits::MAX_PENDING_OUTPUT {
-            return Err(Error::OutputBufferFull);
         }
         self.engine.send(app)
     }
@@ -554,8 +551,9 @@ impl Connection {
     /// the output; `out` is filled with `out.len()` bytes derived from the
     /// connection's master/exporter secret. An empty `context` means no
     /// context on TLS 1.2, matching TLS 1.3, which always carries one.
-    /// Available once the handshake has completed; an error is returned if
-    /// called too early.
+    /// Returns an error before handshake completion. TLS 1.3 requires a
+    /// label of 1 to 249 bytes and allows up to 255 times the suite's
+    /// hash length in output bytes.
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.engine.exporter(label, context, out)
     }
@@ -667,7 +665,7 @@ impl Connection {
 
     /// Server-side: the SNI host_name the client offered in the ClientHello
     /// `server_name` extension (RFC 6066 §3). `None` for client engines,
-    /// or when the peer omitted the extension. Available once the ClientHello has been processed.
+    /// or when the peer offered no host name. Available once the ClientHello has been processed.
     pub fn peer_server_name(&self) -> Option<&str> {
         self.engine.peer_server_name()
     }

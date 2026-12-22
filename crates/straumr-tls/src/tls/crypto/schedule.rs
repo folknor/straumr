@@ -40,6 +40,8 @@ use alloc::vec::Vec;
 /// SHA-384 (48-byte) value.
 const MAX_SECRET: usize = 80;
 
+const LABEL_PREFIX: &[u8] = b"tls13 ";
+
 /// A short byte string held inline: a key-schedule secret, a transcript hash,
 /// or a (possibly hybrid) (EC)DHE shared secret (≤ 80 bytes). Avoids heap
 /// allocation.
@@ -149,20 +151,16 @@ impl HashAlg {
 /// } HkdfLabel;
 /// ```
 fn expand_label<D: Digest>(secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
-    // RFC 8446 §7.1: HkdfLabel.length is a u16. Every in-tree caller of
-    // `expand_label{,_dyn}` allocates `out` into a buffer bounded by a hash
-    // output (≤ 48 bytes) or a fixed array (≤ MAX_SECRET = 64 bytes), so
-    // this conversion is structurally infallible. Use a checked conversion
-    // so a future caller wiring a longer keystream gets a loud panic at the
-    // boundary rather than a silent on-wire length truncation that would
-    // produce an HKDF stream disagreeing with the peer's (tag-mismatch
-    // failure modes that are very hard to debug).
+    // RFC 8446 §7.1 gives HkdfLabel.length two bytes. The exporter
+    // checks the caller's buffer length before reaching this point.
+    // All other uses have fixed key, IV or digest lengths.
     let label_length = u16::try_from(out.len())
         .expect("HKDF output length must fit in u16 (RFC 8446 §7.1 HkdfLabel.length)");
-    let mut info = Vec::with_capacity(4 + 6 + label.len() + context.len());
+    let prefixed_len = LABEL_PREFIX.len() + label.len();
+    let mut info = Vec::with_capacity(4 + prefixed_len + context.len());
     info.extend_from_slice(&label_length.to_be_bytes());
-    info.push(u8::try_from(6 + label.len()).expect("prefixed TLS label length fits in one byte"));
-    info.extend_from_slice(b"tls13 ");
+    info.push(u8::try_from(prefixed_len).expect("prefixed TLS label length fits in one byte"));
+    info.extend_from_slice(LABEL_PREFIX);
     info.extend_from_slice(label);
     info.push(u8::try_from(context.len()).expect("TLS label context fits in one byte"));
     info.extend_from_slice(context);
@@ -313,7 +311,7 @@ impl KeySchedule {
 /// * `out.len()` must fit HKDF-Expand's `255 * HashLen` ceiling and
 ///   `HkdfLabel.length`'s `u16` (the underlying `hkdf_expand` panics past
 ///   the first; `expand_label` past the second);
-/// * `label.len()` must leave room for the `"tls13 "` prefix inside
+/// * A nonempty label must leave room for the `"tls13 "` prefix inside
 ///   `HkdfLabel.label`'s `u8` length - a longer label used to be truncated
 ///   silently by an `as u8` cast, producing a keystream that disagrees with
 ///   the peer's for no visible reason.
@@ -330,9 +328,8 @@ pub(crate) fn tls_exporter(
     if out.len() > 255 * alg.output_len() || out.len() > u16::MAX as usize {
         return Err(Error::IllegalParameter);
     }
-    // `HkdfLabel.label` is `opaque label<7..255>` and always carries the
-    // 6-byte protocol prefix.
-    if label.len() > 255 - 6 {
+    // RFC 8446 §7.1 counts the protocol prefix in opaque label<7..255>.
+    if !(7..=255).contains(&(LABEL_PREFIX.len() + label.len())) {
         return Err(Error::IllegalParameter);
     }
     let empty_hash = alg.hash(&[]);
@@ -530,9 +527,14 @@ mod tests {
         ));
         assert!(too_long.iter().all(|b| *b == 0), "nothing may be written");
 
-        // Longest legal label (249 = 255 - len("tls13 ")) still works; one
-        // byte more is refused rather than truncated.
+        // The six-byte prefix leaves room for 1 to 249 caller bytes.
         let mut out = [0u8; 32];
+        assert_eq!(
+            tls_exporter(alg, &ems, b"", b"ctx", &mut out),
+            Err(Error::IllegalParameter)
+        );
+        assert_eq!(out, [0; 32]);
+        assert!(tls_exporter(alg, &ems, b"x", b"", &mut out).is_ok());
         assert!(tls_exporter(alg, &ems, &alloc::vec![b'x'; 249], b"", &mut out).is_ok());
         assert!(matches!(
             tls_exporter(alg, &ems, &alloc::vec![b'x'; 250], b"", &mut out),

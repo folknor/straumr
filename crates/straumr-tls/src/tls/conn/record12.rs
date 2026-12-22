@@ -214,12 +214,14 @@ impl Records12 {
             .map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
                 l.send_cap(crate::tls::ProtocolVersion::TLSv1_2)
             });
-        let count = data.len().div_ceil(cap).max(1);
-        self.write
-            .as_ref()
-            .ok_or(Error::InappropriateState)?
-            .check_application_capacity(count)?;
-        for chunk in fragments(data, cap) {
+        let chunks = fragments(data, cap);
+        let write = self.write.as_ref().ok_or(Error::InappropriateState)?;
+        self.io.check_output(
+            data.len()
+                .saturating_add(chunks.len().saturating_mul(write.overhead())),
+        )?;
+        write.check_application_capacity(chunks.len())?;
+        for chunk in chunks {
             self.emit_encrypted(ContentType::ApplicationData, chunk)?;
         }
         Ok(())

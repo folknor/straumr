@@ -20,7 +20,7 @@ fn send_without_pop_is_bounded() {
         assert!(accepted <= 2 * crate::tls::limits::MAX_PENDING_OUTPUT);
     }
     let queued = client.pending_output();
-    assert!(queued <= crate::tls::limits::MAX_PENDING_OUTPUT + 4096);
+    assert!(queued <= crate::tls::limits::MAX_PENDING_OUTPUT);
     assert_eq!(client.send(&chunk), Err(Error::OutputBufferFull));
     assert_eq!(client.pending_output(), queued);
     let wire = client.pop().unwrap();
@@ -35,6 +35,93 @@ fn send_without_pop_is_bounded() {
         read += server.recv().unwrap().len();
     }
     assert_eq!(read, accepted);
+}
+
+#[test]
+fn sealed_output_counts_every_fragment_and_empty_record() {
+    use crate::tls::limits::MAX_PENDING_OUTPUT;
+    use SupportedCipherSuite::*;
+
+    for (suite, overhead) in [
+        (Aes128GcmSha256, 22),
+        (EcdheEcdsaAes128GcmSha256, 29),
+        (EcdheEcdsaChaCha20Poly1305Sha256, 21),
+    ] {
+        let config = ClientConfig::builder(ClientPolicy::public().cipher_suites(&[suite]))
+            .server_name("tls.example")
+            .verify_certificates(false)
+            .build()
+            .unwrap();
+        let mut client = Connection::client(&config).unwrap();
+        let mut server = Connection::server(&auto_server_cfg());
+        drive_pair(&mut client, &mut server);
+        // 256 full records less the space for their framing and the first
+        // one-byte record. The final fragment is still nonempty.
+        let len = MAX_PENDING_OUTPUT - 257 * overhead - 1;
+        let data = alloc::vec![42; len + 1];
+        client.send(b"x").unwrap();
+        assert_eq!(
+            client.send(&data),
+            Err(Error::OutputBufferFull),
+            "{suite:?}"
+        );
+        assert_eq!(client.pending_output(), overhead + 1);
+        client.send(&data[..len]).unwrap();
+        assert_eq!(client.pending_output(), MAX_PENDING_OUTPUT);
+        assert_eq!(client.send(&[]), Err(Error::OutputBufferFull));
+        server.feed(&client.pop().unwrap()).unwrap();
+        client.send(b"y").unwrap();
+        server.feed(&client.pop().unwrap()).unwrap();
+        let received = server.recv().unwrap();
+        assert_eq!(received.len(), len + 2);
+        assert_eq!((received[0], received[len + 1]), (b'x', b'y'));
+        assert!(received[1..=len].iter().all(|&byte| byte == 42));
+    }
+}
+
+#[test]
+fn sealed_output_reports_a_close_that_could_not_be_queued() {
+    use crate::tls::conn::ServerConnection;
+    use crate::tls::connection::{ConfigRng, SessionEngine, translate::ServerEngine};
+
+    let config = tls13_server_cfg();
+    let ServerEngine::Tls13(engine) = &config.engines.engine else {
+        panic!("expected TLS 1.3");
+    };
+    let mut server = ServerConnection::new(Arc::clone(engine), ConfigRng::new(&config.engines.rng));
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
+    server.feed(&client.pop().unwrap()).unwrap();
+    client.feed(&server.write_tls()).unwrap();
+    server.feed(&client.pop().unwrap()).unwrap();
+    assert!(server.is_handshake_complete());
+    server.set_write_seq_for_test(u64::MAX);
+    for _ in 0..2 {
+        assert_eq!(server.close_notify(), Err(Error::TooManyRecords));
+        assert!(server.write_tls().is_empty());
+    }
+}
+
+#[test]
+fn sealed_output_answers_an_update_before_a_peer_half_close() {
+    for coalesced in [true, false] {
+        let mut client = Connection::client(&tls13_client_cfg()).unwrap();
+        let mut server = Connection::server(&tls13_server_cfg());
+        drive_pair(&mut client, &mut server);
+        client.request_key_update().unwrap();
+        if !coalesced {
+            server.feed(&client.pop().unwrap()).unwrap();
+        }
+        client.close().unwrap();
+        server.feed(&client.pop().unwrap()).unwrap();
+        assert!(server.received_close_notify());
+        assert_eq!(server.sent_key_updates(), 1);
+        server.send(b"reply").unwrap();
+        server.close().unwrap();
+        client.feed(&server.pop().unwrap()).unwrap();
+        assert_eq!(client.peer_key_updates(), 1);
+        assert_eq!(client.recv().unwrap(), b"reply");
+        assert!(client.received_close_notify());
+    }
 }
 
 #[test]

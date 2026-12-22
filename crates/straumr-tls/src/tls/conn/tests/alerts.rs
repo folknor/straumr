@@ -27,7 +27,7 @@ fn close_notify_sets_received_flag() {
     assert!(!server.received_close_notify());
 
     // Server initiates a graceful shutdown.
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     let s = server.write_tls();
     assert!(!s.is_empty());
     client.read_tls(&s);
@@ -36,7 +36,7 @@ fn close_notify_sets_received_flag() {
     assert!(!server.received_close_notify());
 
     // Client responds in kind.
-    client.send_close_notify();
+    client.send_close_notify().unwrap();
     let c = client.write_tls();
     server.read_tls(&c);
     server.process_new_packets().unwrap();
@@ -231,7 +231,7 @@ fn data_after_close_notify_is_ignored() {
     // a KeyUpdate, all in one flight. `send_application_data` itself
     // refuses after close_notify (RFC 8446 §6.1), so the illegal record
     // is forced out through the raw test hook.
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     server.emit_unfragmented_application_data_for_test(b"after close");
     assert_eq!(server.request_key_update(), Err(Error::InappropriateState));
     server.emit_key_update_for_test().unwrap();
@@ -259,7 +259,7 @@ fn data_after_close_notify_is_ignored() {
     let (server_config, cert_der) = rsa_server();
     let (mut client, mut server) =
         connected_pair_with_identity(server_config, cert_der, b"after-close-s");
-    client.send_close_notify();
+    client.send_close_notify().unwrap();
     client.emit_unfragmented_application_data_for_test(b"after close");
     client.read_tls(&[]);
     server.read_tls(&client.write_tls());
@@ -280,7 +280,7 @@ fn send_after_own_close_notify_is_refused() {
     let (server_config, cert_der) = rsa_server();
     let (mut client, mut server) =
         connected_pair_with_identity(server_config, cert_der, b"close-then-send");
-    client.send_close_notify();
+    client.send_close_notify().unwrap();
     assert!(matches!(
         client.send_application_data(b"too late"),
         Err(Error::InappropriateState)
@@ -304,7 +304,7 @@ fn send_after_own_close_notify_is_refused() {
     server.read_tls(&flight);
     server.process_new_packets().unwrap();
     assert!(server.received_close_notify());
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     assert!(matches!(
         server.send_application_data(b"too late"),
         Err(Error::InappropriateState)
@@ -312,7 +312,7 @@ fn send_after_own_close_notify_is_refused() {
     assert_eq!(server.request_key_update(), Err(Error::InappropriateState));
     // Idempotent: a second close_notify queues nothing further.
     let _ = server.write_tls();
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     assert!(server.write_tls().is_empty());
 }
 

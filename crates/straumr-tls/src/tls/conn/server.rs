@@ -304,11 +304,10 @@ mod retry_tests {
 }
 
 /// What checking the client's Finished needs, derived together at the end
-/// of our flight: the suite, the client handshake and application traffic
+/// of our flight: the client handshake and application traffic
 /// secrets, and our application traffic secret (whose key our Finished already
 /// installed for writing).
 struct ClientFinishKeys {
-    suite: SuiteParams,
     handshake_secret: Secret,
     application_secret: Secret,
     server_application_secret: Secret,
@@ -323,8 +322,6 @@ struct PendingServerFlight {
     scheme: SignatureScheme,
     /// The signature input (TLS 1.3 CertificateVerify content) the caller signs.
     content: Vec<u8>,
-    /// The negotiated cipher suite (for `send_finished` / key install).
-    suite: SuiteParams,
     /// Server handshake-traffic secret (for `send_finished`).
     shts: Secret,
     /// Client handshake-traffic secret (retained for `client_hs_secret`).
@@ -343,6 +340,7 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     rng: R,
     state: State,
 
+    /// Fixed by the first ServerHello, including a HelloRetryRequest.
     suite: Option<SuiteParams>,
     /// What checking the client's Finished needs, set together once our
     /// flight is out and consumed by that check.
@@ -699,13 +697,17 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     }
 
     /// Queues a `close_notify`.
-    pub fn send_close_notify(&mut self) {
-        self.core.send_close_notify();
+    pub fn send_close_notify(&mut self) -> Result<(), Error> {
+        if let Err(error) = self.core.send_close_notify() {
+            self.close(CloseReason::Failed);
+            return Err(error);
+        }
         // The rest of a flight that waits for a signature could not follow it.
         self.pending_flight = None;
         if self.core.received_close_notify() {
             self.close(CloseReason::Graceful);
         }
+        Ok(())
     }
 
     /// Queues a fatal alert with `description` and closes the connection
@@ -1104,6 +1106,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         let mut ks = KeySchedule::new(suite.hash);
         ks.enter_handshake(shared.as_slice());
         self.core.emit_handshake(&server_hello);
+        self.suite = Some(suite);
 
         let th = self.core.transcript.current_hash();
         let chts = ks.client_handshake_traffic_secret(th.as_slice());
@@ -1157,7 +1160,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             self.pending_flight = Some(PendingServerFlight {
                 scheme,
                 content,
-                suite,
                 shts,
                 chts,
                 ks,
@@ -1173,7 +1175,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             Some(&mut self.rng),
         )?;
         self.emit_certificate_verify(scheme, &sig);
-        self.finish_server_flight(suite, shts, chts, ks, ch.random)
+        self.finish_server_flight(shts, chts, ks, ch.random)
     }
 
     /// RFC 8446 §4.2.10: a client that offers early data is already sending it,
@@ -1212,12 +1214,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     )]
     fn finish_server_flight(
         &mut self,
-        suite: SuiteParams,
         shts: Secret,
         chts: Secret,
         mut ks: KeySchedule,
         ch_random: [u8; 32],
     ) -> Result<(), Error> {
+        let suite = self.suite.ok_or(Error::InappropriateState)?;
         self.send_finished(suite, &shts);
         // CertificateVerify and Finished must be queued before the flight
         // counts as sent.
@@ -1238,9 +1240,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
 
         self.core.set_write(suite.crypter(&sats));
 
-        self.suite = Some(suite);
         self.client_finish = Some(ClientFinishKeys {
-            suite,
             handshake_secret: chts,
             application_secret: cats,
             server_application_secret: sats,
@@ -1281,7 +1281,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         let identity = &self.config.identity;
         identity.check_own_signature(pf.scheme, &pf.content, signature)?;
         self.emit_certificate_verify(pf.scheme, signature);
-        self.finish_server_flight(pf.suite, pf.shts, pf.chts, pf.ks, pf.ch_random)
+        self.finish_server_flight(pf.shts, pf.chts, pf.ks, pf.ch_random)
     }
 
     /// If the flight is suspended awaiting an external signature, returns the
@@ -1485,7 +1485,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // Taken, not borrowed: nothing after this message needs them, and a
         // failure here ends the connection.
         let keys = self.client_finish.take().ok_or(Error::InappropriateState)?;
-        let suite = keys.suite;
+        let suite = self.suite.ok_or(Error::InappropriateState)?;
 
         // RFC 8446 §4.4.4: an incorrect Finished MUST terminate the
         // connection with `decrypt_error`.
