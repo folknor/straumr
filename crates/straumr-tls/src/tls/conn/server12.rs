@@ -61,8 +61,9 @@ use crate::tls::crypto::prf::{
 
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 
-use crate::tls::crypto::verify_signature_tls12;
-use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
+use crate::signature_registry::Use;
+use crate::tls::crypto::verify_signature;
+use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion, Versions};
 use crate::x509::AnyPublicKey;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -801,7 +802,9 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             self.config.common.record_size_limit,
             self.peer_offered_record_size_limit,
         ) {
-            extensions.push(ext::record_size_limit(limit.bytes()));
+            extensions.push(ext::record_size_limit(
+                limit.announced(ProtocolVersion::TLSv1_2),
+            ));
         }
         // RFC 6066 §8: echo an empty `status_request` in SH only when the
         // client offered it AND we have a staple to emit, since the echo
@@ -850,19 +853,18 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     }
 
     /// RFC 5246 §7.4.4: emit a `CertificateRequest` listing the cert types
-    /// (rsa_sign + ecdsa_sign), our `signature_algorithms` (the registry's
-    /// TLS 1.2 schemes filtered by the configured policy - see
-    /// `tls12_certificate_request_schemes`), and an empty CA list (we
-    /// accept any chain that validates against the configured `roots`).
+    /// (rsa_sign + ecdsa_sign), the signatures the policy permits, and an empty CA
+    /// list (we accept any chain that validates against the configured `roots`).
     ///
-    /// Schemes with no
-    /// TLS 1.2 definition (RFC 8734 Brainpool, ML-DSA) are left out, and
-    /// `on_client_cert_verify` holds the client to the list sent here.
+    /// The version has one list for the client's own signature and for those on its
+    /// certificates. This is the one for its own, which `on_client_cert_verify`
+    /// holds it to: listing what the policy permits on certificates alone, as
+    /// RSA PKCS#1 with SHA-512 by default, would invite a signature that is
+    /// then refused. The chain is judged by the policy, whatever is listed.
     fn send_certificate_request(&mut self) {
         let cert_types = alloc::vec![1u8, 64u8]; // rsa_sign, ecdsa_sign
-        let sig_schemes = crate::tls::crypto::sign::tls12_certificate_request_schemes(
-            &self.config.common.signature_policy,
-        );
+        let policy = &self.config.common.signature_policy;
+        let sig_schemes = policy.schemes(Versions::Tls12, Use::Handshake);
         self.cert_request_schemes = sig_schemes.clone();
         let cr = CertificateRequest12 {
             cert_types,
@@ -951,7 +953,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         // The signed bytes are exactly the transcript buffer at this point
         // (CH..CKE inclusive). The registry verifier hashes internally.
         let message = self.transcript.buffered_bytes().to_vec();
-        verify_signature_tls12(
+        verify_signature(
+            ProtocolVersion::TLSv1_2,
             scheme,
             leaf_key,
             &message,

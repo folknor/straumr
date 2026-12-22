@@ -174,21 +174,6 @@ impl SignatureScheme {
             Self::RSA_PSS_PSS_SHA256 | Self::RSA_PSS_PSS_SHA384 | Self::RSA_PSS_PSS_SHA512
         )
     }
-
-    /// Whether this scheme is one of the RFC 8734 Brainpool code points,
-    /// which are defined for TLS 1.3 only: RFC 8734 §2 says they "MUST NOT be
-    /// used in TLS 1.2" (whose `signature_algorithms` are (hash, signature)
-    /// pairs with no Brainpool assignment), so the TLS 1.2 engines refuse to
-    /// negotiate under them.
-    #[cfg(test)]
-    pub(crate) fn is_brainpool_tls13(self) -> bool {
-        matches!(
-            self,
-            Self::ECDSA_BRAINPOOLP256R1TLS13_SHA256
-                | Self::ECDSA_BRAINPOOLP384R1TLS13_SHA384
-                | Self::ECDSA_BRAINPOOLP512R1TLS13_SHA512
-        )
-    }
 }
 
 u16_id!(

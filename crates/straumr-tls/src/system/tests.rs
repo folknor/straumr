@@ -784,6 +784,28 @@ fn system_staples_veto_a_revoked_path() {
         ),
         None
     );
+    // Without a nextUpdate it counts for a day, since a hold can be lifted.
+    let endless = |from: Time| {
+        crate::x509::OcspResponseBuilder::revoked(
+            &leaf,
+            &pki.middle,
+            from.clone(),
+            None,
+            from,
+            None,
+        )
+        .unwrap()
+        .sign(&CertSigner::Ecdsa(&pki.issuer))
+        .unwrap()
+        .to_der()
+        .to_vec()
+    };
+    let long_ago = Time::utc(2026, 1, 1, 0, 0, 0);
+    assert_eq!(
+        revoked(sent, &[Some(endless(now.clone()))], &path),
+        Some((0, 0))
+    );
+    assert_eq!(revoked(sent, &[Some(endless(long_ago))], &path), None);
     // By somebody else, or unreadable.
     let forged = Some(response(&now, &pki.middle, &pki.root, &pki.issuer, false));
     assert_eq!(revoked(sent, &[None, forged], &path), None);

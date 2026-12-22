@@ -685,7 +685,7 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
         peer.read_exact(&mut got).unwrap();
         assert!(got.ends_with(b"\x07abc"), "{version:?}");
         let updates = u64::from(version == TLSv1_3);
-        assert_eq!(u64::from(peer.connection().peer_key_updates()), updates);
+        assert_eq!(peer.connection().peer_key_updates(), updates);
         peer.close().unwrap();
         assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0);
         assert!(peer.connection().received_close_notify());

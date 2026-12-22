@@ -86,38 +86,157 @@ fn a_peer_without_the_key_of_its_certificate_is_no_bad_certificate() {
     }
 }
 
-/// TLS 1.2 and TLS 1.3 give one scheme number to two algorithms: ECDSA with any
-/// curve and with P-256. A policy that permits only the second refuses the
-/// signature in TLS 1.2, and says which one it would have to permit. The leaf is
-/// pinned, so no signature in a chain comes before that.
+/// The outcomes of `v` with this policy in either role, each time against a peer
+/// with a P-256 key. The leaves are pinned, so no signature in a chain comes first.
+fn under(policy: &SignaturePolicy, v: ProtocolVersion) -> [(Verdict, Verdict); 2] {
+    let ends = Ends::new();
+    let as_client = connect(
+        verifying_client(v, v, roots_of(&ends.server.0)).signature_policy(policy.clone()),
+        ends.server(v),
+    );
+    let as_server = connect(
+        ends.identified(v),
+        ends.server(v)
+            .client_auth(ClientAuth::new(roots_of(&ends.client.0), true))
+            .verification_time(now())
+            .signature_policy(policy.clone()),
+    );
+    [as_client, as_server]
+}
+
+/// TLS 1.2 and TLS 1.3 give one scheme number to two things: ECDSA with SHA-256 and
+/// any curve, and with P-256. Whichever of the two a policy permits, a P-256 key
+/// may sign in both versions, since that is what either says.
+#[test]
+fn a_policy_means_the_same_in_both_versions() {
+    for id in [
+        AlgorithmId::EcdsaP256Sha256,
+        AlgorithmId::EcdsaSha256AnyCurve,
+    ] {
+        for v in VERSIONS {
+            let policy = SignaturePolicy::empty().permit(id);
+            let fine = (Ok(()), Ok(()));
+            assert_eq!(under(&policy, v), [fine.clone(), fine], "{id} {v:?}");
+        }
+    }
+}
+
+/// The wire has no words in TLS 1.2 for SHA-256 with P-384 alone. A peer that takes
+/// the offer with another curve is refused, and the error names what would have to
+/// be permitted.
 #[test]
 fn a_signature_outside_the_policy_names_the_algorithm() {
-    let ends = Ends::new();
-    let policy = || SignaturePolicy::empty().permit(AlgorithmId::EcdsaP256Sha256);
     let refused = || {
         Err(Error::DisallowedSignature {
             scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
-            algorithm: AlgorithmId::EcdsaSha256AnyCurve,
+            algorithm: AlgorithmId::EcdsaP256Sha256,
         })
     };
-    for v in VERSIONS {
-        let as_client = connect(
-            verifying_client(v, v, roots_of(&ends.server.0)).signature_policy(policy()),
-            ends.server(v),
-        );
-        let as_server = connect(
-            ends.identified(v),
-            ends.server(v)
-                .client_auth(ClientAuth::new(roots_of(&ends.client.0), true))
-                .verification_time(now())
-                .signature_policy(policy()),
-        );
-        if v == ProtocolVersion::TLSv1_3 {
-            assert_eq!(as_client, (Ok(()), Ok(())));
-            assert_eq!(as_server, (Ok(()), Ok(())));
-        } else {
-            assert_eq!(as_client, (refused(), hears(51)));
-            assert_eq!(as_server, (hears(51), refused()));
+    let policy = SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha256);
+    assert_eq!(
+        under(&policy, ProtocolVersion::TLSv1_2),
+        [(refused(), hears(51)), (hears(51), refused())]
+    );
+}
+
+/// A list of signature schemes cannot be empty (RFC 8446 section 4.2.3). Where the
+/// policy leaves a version none, that version is off for whoever would have to send
+/// the list. A server that asks for no certificate has none to send.
+#[test]
+fn a_version_without_permitted_signatures_is_off() {
+    use crate::tls::{ConfigError, Versions};
+    let ends = Ends::new();
+    let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
+    let none = || Err(ConfigError::NoUsableSignatureSchemes);
+    for (permitted, lowest, highest, expected) in [
+        (None, v12, v13, none()),
+        // Only in certificates, and SHA-1 not even there.
+        (Some(AlgorithmId::PssShake128), v12, v13, none()),
+        (Some(AlgorithmId::Pkcs1Sha1), v12, v13, none()),
+        // TLS 1.3 has neither for handshakes.
+        (
+            Some(AlgorithmId::Pkcs1Sha256),
+            v12,
+            v13,
+            Ok(Versions::Tls12),
+        ),
+        (
+            Some(AlgorithmId::EcdsaP384Sha256),
+            v12,
+            v13,
+            Ok(Versions::Tls12),
+        ),
+        (Some(AlgorithmId::Pkcs1Sha256), v13, v13, none()),
+        (
+            Some(AlgorithmId::PssRsaeSha256),
+            v12,
+            v13,
+            Ok(Versions::Both),
+        ),
+    ] {
+        let mut policy = SignaturePolicy::empty();
+        if let Some(id) = permitted {
+            policy = policy.permit(id);
+        }
+        let client = verifying_client(lowest, highest, ends.ca.roots())
+            .signature_policy(policy.clone())
+            .build()
+            .unwrap();
+        assert_eq!(client.client_versions(), expected, "{permitted:?}");
+        let made = Connection::client(&client).map(|_| ());
+        assert_eq!(made, expected.clone().map(|_| ()).map_err(Error::from));
+
+        let server = server_builder(
+            lowest,
+            highest,
+            vec![ends.server.0.clone()],
+            ends.server.1.clone(),
+        )
+        .signature_policy(policy);
+        let quiet = server.build().unwrap();
+        assert_eq!(quiet.server_versions(), quiet.versions(), "{permitted:?}");
+        let asking = quiet
+            .to_builder()
+            .client_auth(ClientAuth::new(ends.ca.roots(), false))
+            .build()
+            .unwrap();
+        assert_eq!(asking.server_versions(), expected, "{permitted:?}");
+    }
+}
+
+/// TLS 1.2 has no inner content type to count in a record size limit (RFC 8449
+/// section 4), so it has one less at most. A hello for both versions keeps it.
+#[test]
+fn a_record_size_limit_is_announced_as_its_version_has_it() {
+    use crate::tls::codec::{ClientHello, ExtensionType, ServerHello, extension as ext};
+    let ends = Ends::new();
+    let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
+    // A record header and a handshake header are before the message.
+    let limit = |extensions: &[(ExtensionType, Vec<u8>)]| {
+        let body = ext::find(extensions, ExtensionType::RECORD_SIZE_LIMIT).unwrap();
+        u16::from_be_bytes(body.try_into().unwrap())
+    };
+    for (lowest, highest, most) in [(v12, v12, 16384), (v12, v13, 16385), (v13, v13, 16385)] {
+        for (set, expected) in [(16385, most), (16384, 16384), (64, 64)] {
+            let set = crate::tls::RecordSizeLimit::new(set).unwrap();
+            let config = unverifying_client(lowest, highest)
+                .record_size_limit(set)
+                .build()
+                .unwrap();
+            let mut client = Connection::client(&config).unwrap();
+            let hello = client.pop().unwrap();
+            let sent = ClientHello::decode(&hello[9..]).unwrap();
+            assert_eq!(limit(&sent.extensions), expected);
+
+            let server = ends.server(v12).record_size_limit(set).build().unwrap();
+            let mut server = Connection::server(&server).unwrap();
+            if lowest == v12 {
+                server.feed(&hello).unwrap();
+                let flight = server.pop().unwrap();
+                let end = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
+                let answer = ServerHello::decode(&flight[9..end]).unwrap();
+                assert_eq!(limit(&answer.extensions), set.bytes().min(16384));
+            }
         }
     }
 }

@@ -57,10 +57,12 @@ use crate::tls::crypto::prf::{
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
+use crate::signature_registry::Use;
 use crate::tls::ReferenceName;
 #[cfg(test)]
 use crate::tls::RootCertStore;
-use crate::tls::crypto::{Transcript, verify_signature_tls12};
+use crate::tls::Versions;
+use crate::tls::crypto::{Transcript, verify_signature};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use crate::x509::AnyPublicKey;
 #[cfg(test)]
@@ -93,7 +95,7 @@ pub(crate) struct ClientConfig12 {
     /// downgrade past the 1.3 attempt.
     pub accept_downgrade_sentinel: bool,
     /// Test-only: the `signature_algorithms` the ClientHello carries in
-    /// place of `offered_signature_schemes_tls12()`, to model a peer whose
+    /// place of what the policy permits, to model a peer whose
     /// 1.2 offer differs from ours (Mbed TLS lists no RSA-PSS scheme).
     #[cfg(test)]
     pub(crate) test_signature_algorithms: Option<Vec<SignatureScheme>>,
@@ -126,7 +128,9 @@ impl ClientConfig12 {
         if let Some(list) = &self.test_signature_algorithms {
             return list.clone();
         }
-        ext::handshake_schemes(&self.common.signature_policy, true)
+        self.common
+            .signature_policy
+            .schemes(Versions::Tls12, Use::Handshake)
     }
 
     /// RFC 7507: enable/disable emitting `TLS_FALLBACK_SCSV` (`0x5600`).
@@ -329,6 +333,8 @@ pub struct ClientConnection12 {
     /// instant the ClientKeyExchange is fed into the transcript. Used as
     /// the `session_hash` input to `extended_master_secret`.
     ems_session_hash: Option<Vec<u8>>,
+    /// Whether our ClientHello asked for an OCSP response.
+    offered_ocsp: bool,
     /// RFC 6066 §8: server echoed an empty `status_request` in SH. We then
     /// allow a `CertificateStatus` handshake message (type 22) right after
     /// `Certificate`. If the SH echo is absent the server is not stapling,
@@ -404,6 +410,7 @@ impl ClientConnection12 {
         // The ClientHello always carries `extended_master_secret` (RFC 7627).
         let offers_ems = true;
         let offered_sig_schemes = config.tls12_signature_schemes();
+        let offered_ocsp = config.common.requests_ocsp();
         let mut conn = ClientConnection12 {
             signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
                 config.common.identity.as_deref(),
@@ -426,6 +433,7 @@ impl ClientConnection12 {
             cert_chain: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
+            offered_ocsp,
             peer_share: None,
             alpn_negotiated: None,
             cert_request_received: false,
@@ -481,6 +489,7 @@ impl ClientConnection12 {
             .map(ext::parse_signature_algorithms)
             .transpose()?
             .unwrap_or_default();
+        let offered_ocsp = ext::find(&ch.extensions, ExtensionType::STATUS_REQUEST).is_some();
         // Keep the offered suites the (hybrid) ClientHello actually carried,
         // filtered to those this 1.2 engine recognises - so the server's pick
         // validates against the real advertisement.
@@ -531,6 +540,7 @@ impl ClientConnection12 {
             cert_chain: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
+            offered_ocsp,
             peer_share: None,
             alpn_negotiated: None,
             cert_request_received: false,
@@ -565,13 +575,12 @@ impl ClientConnection12 {
         let mut extensions: Vec<(crate::tls::codec::ExtensionType, Vec<u8>)> = Vec::new();
         extensions.push(ext::supported_groups_list(groups));
         if !pure_legacy {
-            // The TLS 1.2 list: no RFC 8734 Brainpool code points, no
-            // ML-DSA; the RFC 5246 PKCS#1 v1.5 pairs after RSA-PSS.
             extensions.push(ext::signature_algorithms_list(
                 &self.config.tls12_signature_schemes(),
             ));
             extensions.push(ext::certificate_schemes(
                 &self.config.common.signature_policy,
+                Versions::Tls12,
             ));
         }
         // RFC 4492 §5.1.2: TLS 1.0+ ECDHE peers REQUIRE ec_point_formats.
@@ -597,12 +606,16 @@ impl ClientConnection12 {
             extensions.push(ext::try_alpn_protocols(&protos)?);
         }
         if let Some(limit) = self.config.common.record_size_limit {
-            extensions.push(ext::record_size_limit(limit.bytes()));
+            extensions.push(ext::record_size_limit(
+                limit.announced(ProtocolVersion::TLSv1_2),
+            ));
         }
         // RFC 6066 §8: advertise OCSP stapling. The server echoes an empty
         // `status_request` in ServerHello and then sends a
         // `CertificateStatus` handshake message right after `Certificate`.
-        extensions.push(ext::status_request_ocsp());
+        if self.offered_ocsp {
+            extensions.push(ext::status_request_ocsp());
+        }
 
         // RFC 7507 §4: caller opted into emitting `TLS_FALLBACK_SCSV`
         // (`0x5600`) to flag a deliberate downgrade. Prepend it to the wire
@@ -990,6 +1003,9 @@ impl ClientConnection12 {
                         return Err(Error::Decode);
                     }
                 }
+                ExtensionType::STATUS_REQUEST if !self.offered_ocsp => {
+                    return Err(Error::UnsupportedExtension);
+                }
                 ExtensionType::ALPN
                 | ExtensionType::EXTENDED_MASTER_SECRET
                 | ExtensionType::RENEGOTIATION_INFO
@@ -1176,10 +1192,7 @@ impl ClientConnection12 {
         }
         // RFC 5246 §7.4.3: the signature's (hash, signature) pair "MUST be
         // one of those present in the signature_algorithms extension" of our
-        // ClientHello - `signature_algorithms_tls12()`, or the TLS 1.3 list
-        // of an adopted version-spanning ClientHello, whose extra entries
-        // (Brainpool-TLS-1.3, ML-DSA) have no TLS 1.2 meaning and are
-        // refused by the verifier below. A server signing under a
+        // ClientHello, which may have been one for both versions. A server signing under a
         // scheme it was not offered is choosing our verifier for us:
         // `illegal_parameter`.
         if !self.offered_sig_schemes.contains(&ske.scheme) {
@@ -1223,7 +1236,8 @@ impl ClientConnection12 {
             ske.group,
             &ske.point,
         );
-        verify_signature_tls12(
+        verify_signature(
+            ProtocolVersion::TLSv1_2,
             ske.scheme,
             &leaf_key,
             &msg,

@@ -144,6 +144,7 @@ impl ClientKeyExchange {
 ///     SignatureAndHashAlgorithm supported_signature_algorithms<2..2^16-2>;
 ///     DistinguishedName certificate_authorities<0..2^16-1>;
 /// }
+/// opaque DistinguishedName<1..2^16-1>;
 /// ```
 ///
 /// Each `DistinguishedName` is a u16-length-prefixed opaque DER blob.
@@ -183,11 +184,10 @@ impl CertificateRequest12 {
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut c = ReadCursor::new(body);
         let cert_types = c.vec_u8()?.to_vec();
-
         let sig_bytes = c.vec_u16()?;
-        // RFC 5246 §7.4.4 requires this list to be a multiple of 2 bytes (one
-        // SignatureAndHashAlgorithm per entry).
-        if sig_bytes.len() % 2 != 0 {
+        // RFC 5246 §7.4.4, with erratum 2865: at least one of each, and two bytes
+        // for every SignatureAndHashAlgorithm.
+        if cert_types.is_empty() || sig_bytes.is_empty() || sig_bytes.len() % 2 != 0 {
             return Err(Error::Decode);
         }
         let mut sig_cur = ReadCursor::new(sig_bytes);
@@ -200,7 +200,11 @@ impl CertificateRequest12 {
         let mut ca_cur = ReadCursor::new(ca_bytes);
         let mut cas = Vec::new();
         while !ca_cur.is_empty() {
-            cas.push(ca_cur.vec_u16()?.to_vec());
+            let ca = ca_cur.vec_u16()?;
+            if ca.is_empty() {
+                return Err(Error::Decode);
+            }
+            cas.push(ca.to_vec());
         }
 
         c.expect_empty()?;
@@ -359,6 +363,29 @@ mod tests {
             CertificateRequest12::decode(&body),
             Err(Error::Decode)
         ));
+    }
+
+    /// Only the list of authorities may be empty.
+    #[test]
+    fn certificate_request_12_has_no_empty_vectors() {
+        let whole = CertificateRequest12 {
+            cert_types: alloc::vec![1],
+            sig_schemes: alloc::vec![SignatureScheme::ECDSA_SECP256R1_SHA256],
+            cas: alloc::vec![alloc::vec![0x30, 0]],
+        };
+        for (change, fine) in [
+            ((|_| ()) as fn(&mut CertificateRequest12), true),
+            (|cr| cr.cas.clear(), true),
+            (|cr| cr.cert_types.clear(), false),
+            (|cr| cr.sig_schemes.clear(), false),
+            (|cr| cr.cas.push(Vec::new()), false),
+        ] {
+            let mut cr = whole.clone();
+            change(&mut cr);
+            let body = parse_one(&cr.encode(), hs_type::CERTIFICATE_REQUEST);
+            let expected = if fine { Ok(cr) } else { Err(Error::Decode) };
+            assert_eq!(CertificateRequest12::decode(&body), expected);
+        }
     }
 
     #[test]

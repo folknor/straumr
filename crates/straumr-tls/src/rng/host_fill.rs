@@ -31,6 +31,8 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
+use super::Unwritten;
+
 /// Largest request handed to the host in one call. Equals the per-call cap
 /// of `crypto.getRandomValues`, so glue need not chunk on its side.
 pub(super) const MAX_CHUNK: usize = 65536;
@@ -62,11 +64,10 @@ pub(super) fn poison(chunk: &mut [u8]) {
 }
 
 /// Verifies, after the host call, that `chunk` (previously [`poison`]ed) was
-/// actually written. Returns a description of the failure for the panic
-/// message. Not a randomness test.
-pub(super) fn check(chunk: &[u8]) -> Result<(), &'static str> {
+/// actually written. Not a randomness test.
+pub(super) fn check(chunk: &[u8]) -> Result<(), Unwritten> {
     if chunk.iter().enumerate().all(|(i, &b)| b == sentinel(i)) {
-        return Err("wrote nothing: the entropy buffer still holds the pre-call sentinel pattern");
+        return Err(Unwritten::Unchanged);
     }
     if chunk.len() >= TAIL_WINDOW {
         let start = chunk.len() - TAIL_WINDOW;
@@ -75,17 +76,14 @@ pub(super) fn check(chunk: &[u8]) -> Result<(), &'static str> {
             .enumerate()
             .all(|(i, &b)| b == sentinel(start + i))
         {
-            return Err(
-                "wrote only a prefix of the request: its final bytes still hold the pre-call \
-                 sentinel pattern",
-            );
+            return Err(Unwritten::UnchangedTail);
         }
         // A host that zeroes the buffer instead of filling it is the other
         // common failure. Only check where a genuine all-zero draw is
         // impossible in practice (2^-128 at 16 bytes); shorter draws would
         // false-positive.
         if chunk.iter().all(|&b| b == 0) {
-            return Err("returned all-zero bytes");
+            return Err(Unwritten::AllZero);
         }
     }
     Ok(())
@@ -97,7 +95,7 @@ pub(super) enum FillError {
     /// The host reported this nonzero status.
     Host(i32),
     /// The host reported success but did not write the bytes (see [`check`]).
-    Unwritten(&'static str),
+    Unwritten(Unwritten),
 }
 
 /// Fills `dest` through `host`, which returns the import's status (`0` for
@@ -121,13 +119,11 @@ pub(super) fn try_fill_chunked(
 
 /// A host that always reports success, for the write checks.
 #[cfg(test)]
-fn fill_chunked(dest: &mut [u8], mut host: impl FnMut(&mut [u8])) {
-    if let Err(what) = try_fill_chunked(dest, |chunk| {
+fn fill_chunked(dest: &mut [u8], mut host: impl FnMut(&mut [u8])) -> Result<(), FillError> {
+    try_fill_chunked(dest, |chunk| {
         host(chunk);
         0
-    }) {
-        panic!("straumr_tls.random_get host import {what:?}");
-    }
+    })
 }
 
 fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8]) -> i32) -> Result<(), FillError> {
@@ -193,7 +189,8 @@ mod tests {
             host.requests.push(chunk.len());
             let n = chunk.len();
             host.write_prefix(chunk, n);
-        });
+        })
+        .unwrap();
         assert_eq!(host.requests, [MAX_CHUNK, MAX_CHUNK, 100]);
         // No chunk still carries the sentinel; in particular the tail of
         // every chunk was written.
@@ -218,7 +215,8 @@ mod tests {
                 assert_eq!(chunk.len(), TAIL_WINDOW, "len {len}");
                 let n = chunk.len();
                 host.write_prefix(chunk, n);
-            });
+            })
+            .unwrap();
             assert_eq!(calls, 1, "len {len}");
             let mut want = vec![0u8; len];
             expect.write_prefix(&mut want, len);
@@ -243,7 +241,8 @@ mod tests {
                 }
                 let n = chunk.len();
                 host.write_prefix(&mut chunk[len..], n - len);
-            });
+            })
+            .unwrap();
             assert!(holds_sentinel(&dest), "len {len}");
         }
     }
@@ -258,7 +257,8 @@ mod tests {
             host.requests.push(chunk.len());
             let n = chunk.len();
             host.write_prefix(chunk, n);
-        });
+        })
+        .unwrap();
         assert_eq!(host.requests, [MAX_CHUNK, TAIL_WINDOW]);
         assert!(!holds_sentinel(&dest[MAX_CHUNK..]));
     }
@@ -267,55 +267,55 @@ mod tests {
     /// 65536-byte request and then stops used to pass a whole-buffer
     /// "did anything change?" check, leaving the tail as the sentinel.
     #[test]
-    #[should_panic(expected = "wrote nothing")]
     fn host_that_stops_after_first_chunk_is_rejected() {
         let mut dest = vec![0u8; MAX_CHUNK + 100];
         let mut host = MockHost::new();
         let mut served = 0usize;
-        fill_chunked(&mut dest, |chunk| {
+        let result = fill_chunked(&mut dest, |chunk| {
             if served == 0 {
                 let n = chunk.len();
                 host.write_prefix(chunk, n);
             }
             served += chunk.len();
         });
+        assert_eq!(result, Err(FillError::Unwritten(Unwritten::Unchanged)));
     }
 
     /// A host that writes only part of each request (an off-by-one in the
     /// glue's chunk loop, say) is caught by the tail-window check.
     #[test]
-    #[should_panic(expected = "wrote only a prefix")]
     fn host_that_writes_a_partial_chunk_is_rejected() {
         let mut dest = vec![0u8; 4096];
         let mut host = MockHost::new();
-        fill_chunked(&mut dest, |chunk| {
+        let result = fill_chunked(&mut dest, |chunk| {
             let n = chunk.len() / 2;
             host.write_prefix(chunk, n);
         });
+        assert_eq!(result, Err(FillError::Unwritten(Unwritten::UnchangedTail)));
     }
 
     #[test]
-    #[should_panic(expected = "wrote nothing")]
     fn host_that_writes_nothing_is_rejected() {
         let mut dest = [0u8; 32];
-        fill_chunked(&mut dest, |_| {});
+        let result = fill_chunked(&mut dest, |_| {});
+        assert_eq!(result, Err(FillError::Unwritten(Unwritten::Unchanged)));
     }
 
     #[test]
-    #[should_panic(expected = "returned all-zero bytes")]
     fn host_that_zeroes_is_rejected() {
         let mut dest = [0u8; 32];
-        fill_chunked(&mut dest, |chunk| chunk.fill(0));
+        let result = fill_chunked(&mut dest, |chunk| chunk.fill(0));
+        assert_eq!(result, Err(FillError::Unwritten(Unwritten::AllZero)));
     }
 
     /// A short request is padded to the full window before the host call, so
     /// a host that zeroes the buffer is caught there too: an honest 16-byte
     /// draw is all-zero with probability 2^-128.
     #[test]
-    #[should_panic(expected = "returned all-zero bytes")]
     fn short_all_zero_draw_is_rejected() {
         let mut dest = [0u8; 8];
-        fill_chunked(&mut dest, |chunk| chunk.fill(0));
+        let result = fill_chunked(&mut dest, |chunk| chunk.fill(0));
+        assert_eq!(result, Err(FillError::Unwritten(Unwritten::AllZero)));
     }
 
     /// A nonzero status is reported as the host's error, at the first
@@ -347,16 +347,16 @@ mod tests {
     fn check_reports_each_failure_class() {
         let mut buf = [0u8; 64];
         poison(&mut buf);
-        assert!(check(&buf).unwrap_err().starts_with("wrote nothing"));
+        assert_eq!(check(&buf), Err(Unwritten::Unchanged));
 
         let mut host = MockHost::new();
         host.write_prefix(&mut buf, 40);
-        assert!(check(&buf).unwrap_err().starts_with("wrote only a prefix"));
+        assert_eq!(check(&buf), Err(Unwritten::UnchangedTail));
 
         host.write_prefix(&mut buf, 64);
         assert_eq!(check(&buf), Ok(()));
 
         buf.fill(0);
-        assert_eq!(check(&buf), Err("returned all-zero bytes"));
+        assert_eq!(check(&buf), Err(Unwritten::AllZero));
     }
 }

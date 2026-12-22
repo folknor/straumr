@@ -5,15 +5,15 @@
 //! 1. **OID-keyed** entries (`EcdsaSha{256,384,512}AnyCurve`) - used for
 //!    X.509 chain dispatch. The X.509 OID `ecdsa-with-SHA-N` does NOT pin
 //!    the curve; the curve is the issuer key's. These entries accept any
-//!    supported curve at verify time. They have no TLS scheme.
+//!    supported curve at verify time. The ECDSA schemes of TLS 1.2 name a hash
+//!    alone too, and stand for these.
 //! 2. **Strict curve/hash pair** entries (`EcdsaP{256,384,521}Sha{256,384,
-//!    512}`) - used for TLS 1.3 `CertificateVerify` dispatch (one TLS scheme
-//!    code point per pair) and for fine-grained policy whitelisting. The
-//!    modern default permits exactly the matched pairs over
-//!    P-256/P-384/P-521; the cross-hash pair entries (which carry no TLS
-//!    scheme) require explicit opt-in. X.509 chain signatures go through the
-//!    OID-keyed entries above, so a chain signature verifies over any
-//!    supported curve with the OID's hash, provided the key passes the
+//!    512}`) - what a policy is made of, and used for TLS 1.3
+//!    `CertificateVerify` dispatch, where the matched pairs have a scheme each.
+//!    A policy judges a signature of an OID-keyed entry as the pair that the
+//!    signing key makes of it, and permitting such an entry permits its three
+//!    pairs. The modern default does so for all three hashes, so in chains and
+//!    in TLS 1.2 it accepts every pair, provided the key passes the
 //!    policy's key admission (`SignaturePolicy::admit_key`: a named curve
 //!    whose group order meets `min_ec_bits`).
 //!
@@ -68,7 +68,6 @@ macro_rules! any_curve_ecdsa_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
-            fn tls_schemes(&self) -> &'static [SignatureScheme] { &[] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 verify_ecdsa_key::<$digest>(ecdsa_key(key, None)?, message, signature)
             }
@@ -98,15 +97,13 @@ any_curve_ecdsa_entry!(
 
 // --- TLS / strict-pair ECDSA entries ---
 //
-// Each entry pins both the curve and the hash. The TLS-allocated scheme
-// codes (RFC 8446 §4.2.3) match the matched-curve / matched-hash pairs;
-// cross-hash pairs have no TLS scheme but exist as registry entries so
-// the policy can decide pair-by-pair (the modern default permits only the
-// matched-pair set).
+// Each entry pins both the curve and the hash. The scheme codes of TLS 1.3
+// (RFC 8446 §4.2.3) are those of the matched pairs. The others exist so
+// that the policy can decide pair by pair.
 macro_rules! strict_ecdsa_entry {
     (
         $(#[$m:meta])*
-        $name:ident, $curve:expr, $digest:ty, $tls_schemes:expr
+        $name:ident, $curve:expr, $digest:ty
     ) => {
         $(#[$m])*
         pub(crate) struct $name;
@@ -114,7 +111,6 @@ macro_rules! strict_ecdsa_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[] }
-            fn tls_schemes(&self) -> &'static [SignatureScheme] { const SCHEMES: &[SignatureScheme] = $tls_schemes; SCHEMES }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 verify_ecdsa_key::<$digest>(ecdsa_key(key, Some($curve))?, message, signature)
             }
@@ -126,67 +122,57 @@ strict_ecdsa_entry!(
     /// `ecdsa_secp256r1_sha256` - P-256 + SHA-256. TLS scheme `0x0403`.
     EcdsaP256Sha256,
     CurveId::P256,
-    Sha256,
-    &[ecdsa_scheme(CurveId::P256)]
+    Sha256
 );
 strict_ecdsa_entry!(
     /// `ecdsa_secp384r1_sha384` - P-384 + SHA-384. TLS scheme `0x0503`.
     EcdsaP384Sha384,
     CurveId::P384,
-    Sha384,
-    &[ecdsa_scheme(CurveId::P384)]
+    Sha384
 );
 strict_ecdsa_entry!(
     /// `ecdsa_secp521r1_sha512` - P-521 + SHA-512. TLS scheme `0x0603`.
     EcdsaP521Sha512,
     CurveId::P521,
-    Sha512,
-    &[ecdsa_scheme(CurveId::P521)]
+    Sha512
 );
 
-// Cross-hash pairs - no TLS scheme; opt-in via policy.
+// Cross-hash pairs, without a TLS 1.3 scheme.
 strict_ecdsa_entry!(
-    /// P-256 with SHA-384. No IANA TLS scheme; registered for policy
-    /// whitelisting only.
+    /// P-256 with SHA-384.
     EcdsaP256Sha384,
     CurveId::P256,
-    Sha384,
-    &[]
+    Sha384
 );
 strict_ecdsa_entry!(
-    /// P-256 with SHA-512. Policy-only.
+    /// P-256 with SHA-512.
     EcdsaP256Sha512,
     CurveId::P256,
-    Sha512,
-    &[]
+    Sha512
 );
 strict_ecdsa_entry!(
-    /// P-384 with SHA-256. Policy-only.
+    /// P-384 with SHA-256.
     EcdsaP384Sha256,
     CurveId::P384,
-    Sha256,
-    &[]
+    Sha256
 );
 strict_ecdsa_entry!(
-    /// P-384 with SHA-512. Policy-only.
+    /// P-384 with SHA-512.
     EcdsaP384Sha512,
     CurveId::P384,
-    Sha512,
-    &[]
+    Sha512
 );
 strict_ecdsa_entry!(
-    /// P-521 with SHA-256. Policy-only.
+    /// P-521 with SHA-256.
     EcdsaP521Sha256,
     CurveId::P521,
-    Sha256,
-    &[]
+    Sha256
 );
 strict_ecdsa_entry!(
-    /// P-521 with SHA-384. Policy-only.
+    /// P-521 with SHA-384.
     EcdsaP521Sha384,
     CurveId::P521,
-    Sha384,
-    &[]
+    Sha384
 );
 
 #[cfg(test)]
@@ -194,7 +180,7 @@ mod tests {
     use super::*;
     use crate::ec::BoxedEcdsaPrivateKey;
     use crate::rng::HmacDrbg;
-    use crate::signature_registry::{SignaturePolicy, find_by_id, find_by_oid, find_by_tls_scheme};
+    use crate::signature_registry::{SignaturePolicy, find_by_id, find_by_oid};
 
     #[test]
     fn ecdsa_p256_sha256_verify_via_registry() {
@@ -214,18 +200,13 @@ mod tests {
             Err(Error::Ec(crate::ec::Error::Malformed))
         );
 
-        // X.509 OID resolves to the any-curve entry; TLS scheme to the strict pair.
+        // The X.509 OID resolves to the any-curve entry.
         let by_oid = find_by_oid(oid::ECDSA_WITH_SHA256).unwrap();
         assert_eq!(
             by_oid.id(),
             crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve
         );
         by_oid.verify(&pk, b"hi", &sig).unwrap();
-        let by_scheme = find_by_tls_scheme(SignatureScheme::ECDSA_SECP256R1_SHA256).unwrap();
-        assert_eq!(
-            by_scheme.id(),
-            crate::signature_registry::AlgorithmId::EcdsaP256Sha256
-        );
     }
 
     /// Regression: `SignaturePolicy::modern()` floored RSA at 2048 bits but
@@ -245,14 +226,14 @@ mod tests {
                     .public_key(),
             );
             assert!(
-                modern.permits(crate::signature_registry::Use::Handshake, algo, Some(&key)),
+                modern.permits(crate::signature_registry::Use::Handshake, algo, &key),
                 "{curve:?}"
             );
             assert!(
                 modern.clone().with_min_ec_bits(160).permits(
                     crate::signature_registry::Use::Handshake,
                     algo,
-                    Some(&key)
+                    &key
                 ),
                 "{curve:?}"
             );
@@ -260,20 +241,20 @@ mod tests {
                 !modern.clone().with_min_ec_bits(600).permits(
                     crate::signature_registry::Use::Handshake,
                     algo,
-                    Some(&key)
+                    &key
                 ),
                 "{curve:?}"
             );
             assert!(modern.clone().with_min_ec_bits(curve.order_bits()).permits(
                 crate::signature_registry::Use::Handshake,
                 algo,
-                Some(&key)
+                &key
             ));
             assert!(
                 !modern
                     .clone()
                     .with_min_ec_bits(curve.order_bits() + 1)
-                    .permits(crate::signature_registry::Use::Handshake, algo, Some(&key))
+                    .permits(crate::signature_registry::Use::Handshake, algo, &key)
             );
         }
         // The EC floor never touches non-EC keys.
@@ -281,7 +262,7 @@ mod tests {
         assert!(modern.clone().with_min_ec_bits(4096).permits(
             crate::signature_registry::Use::Handshake,
             find_by_id(crate::signature_registry::AlgorithmId::PssRsaeSha256),
-            Some(&rsa)
+            &rsa
         ));
     }
 

@@ -22,9 +22,12 @@ struct Pipe {
     flushes: VecDeque<ErrorKind>,
     /// Every flush takes two calls. Whether one has begun.
     slow: Option<bool>,
-    /// What a read says when there is nothing.
+    /// What a read says when there is nothing, unless the peer has ended.
     silence: ErrorKind,
+    ended: bool,
     reads: usize,
+    /// The most that one read gives.
+    piece: usize,
     /// What the flushes say after a close.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     lost: Vec<ErrorKind>,
@@ -51,9 +54,12 @@ impl Read for Pipe {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.reads += 1;
         if self.inbox.is_empty() {
+            if self.ended {
+                return Ok(0);
+            }
             return Err(self.silence.into());
         }
-        let n = out.len().min(self.inbox.len());
+        let n = out.len().min(self.inbox.len()).min(self.piece);
         out[..n].copy_from_slice(&self.inbox[..n]);
         self.inbox.drain(..n);
         Ok(n)
@@ -119,7 +125,9 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
         flushes: VecDeque::new(),
         slow: None,
         silence: ErrorKind::WouldBlock,
+        ended: false,
         reads: 0,
+        piece: usize::MAX,
         #[cfg(any(feature = "tokio", feature = "futures-io"))]
         lost: Vec::new(),
         #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -224,10 +232,132 @@ fn what_is_decrypted_comes_before_whatever_is_wrong_with_the_output() {
             assert_eq!(stream.read(&mut byte).unwrap(), 1);
             assert_eq!(byte[0], *expected);
         }
+        // The transport could wait, and the peer for what it did not get.
         let reads = stream.get_ref().reads;
         assert_eq!(kind(stream.read(&mut byte)), full);
         assert_eq!(kind(stream.read(&mut byte)), full);
         assert_eq!(stream.get_ref().reads, reads);
+    }
+}
+
+/// What the peer does after its last data.
+type Ending = fn(&mut Pipe);
+/// The end of the stream, or an error of this kind and whether TLS made it.
+type Verdict = Result<(), (ErrorKind, bool)>;
+
+/// How the peer can end, and what a read says to that if the output had failed
+/// before with a broken pipe.
+fn endings() -> Vec<(Ending, Verdict)> {
+    vec![
+        // Nothing more is there. Without the failure it could still come.
+        (|_| (), Err((ErrorKind::BrokenPipe, false))),
+        (
+            |pipe| pipe.silence = ErrorKind::TimedOut,
+            Err((ErrorKind::BrokenPipe, false)),
+        ),
+        // What ended the connection was heard of with the write first.
+        (
+            |pipe| pipe.silence = ErrorKind::ConnectionReset,
+            Err((ErrorKind::BrokenPipe, false)),
+        ),
+        (
+            |pipe| pipe.ended = true,
+            Err((ErrorKind::BrokenPipe, false)),
+        ),
+        // Why it did.
+        (
+            |pipe| {
+                let refused = crate::tls::AlertDescription::CertificateRequired;
+                pipe.peer.abort_with_alert(refused).unwrap();
+                pipe.collect();
+            },
+            Err((ErrorKind::InvalidData, true)),
+        ),
+        // A whole answer, with its end.
+        (
+            |pipe| {
+                pipe.peer.close().unwrap();
+                pipe.collect();
+            },
+            Ok(()),
+        ),
+    ]
+}
+
+/// The peer answered, or said what was wrong, and closed. The write that ran into
+/// that must not hide it from whoever can look without waiting.
+#[test]
+fn what_the_peer_said_before_it_closed_is_read_after_a_failed_write() {
+    for version in [TLS12, TLS13] {
+        for (end, expected) in endings() {
+            let mut stream = open(version);
+            stream.get_mut().say(b"answer");
+            end(stream.get_mut());
+            stream.get_mut().room = 0;
+            stream.get_mut().full = ErrorKind::BrokenPipe;
+            assert_eq!(stream.write(b"upload").unwrap(), 6);
+            assert_eq!(kind(stream.write(b"more")), ErrorKind::BrokenPipe);
+            let mut out = [0; 8];
+            assert_eq!(kind(stream.read(&mut out)), ErrorKind::BrokenPipe);
+            assert_eq!(stream.read_past_output(&mut out).unwrap(), 6);
+            assert_eq!(&out[..6], b"answer");
+            for _ in 0..2 {
+                let last = stream.read_past_output(&mut out);
+                match expected {
+                    Ok(()) => assert_eq!(last.unwrap(), 0),
+                    Err((kind, tls)) => {
+                        let error = last.unwrap_err();
+                        assert_eq!((error.kind(), Error::of(&error).is_some()), (kind, tls));
+                    }
+                }
+            }
+            assert_eq!(kind(stream.write(b"more")), ErrorKind::BrokenPipe);
+        }
+    }
+}
+
+/// A goodbye that could not be delivered is no reason to doubt what the peer says
+/// about itself.
+#[test]
+fn an_undelivered_goodbye_does_not_explain_an_end_of_the_peer() {
+    let mut stream = open(TLS13);
+    stream.get_mut().room = 0;
+    assert_eq!(kind(stream.close()), ErrorKind::WouldBlock);
+    stream.get_mut().full = ErrorKind::BrokenPipe;
+    assert_eq!(kind(stream.close()), ErrorKind::BrokenPipe);
+    assert_eq!(kind(stream.read(&mut [0])), ErrorKind::WouldBlock);
+    stream.get_mut().ended = true;
+    let error = stream.read(&mut [0]).unwrap_err();
+    assert_eq!(Error::of(&error), Some(&Error::Truncated));
+}
+
+/// The data in front of a failure is there whether or not both arrived at once.
+#[test]
+fn data_comes_before_a_failure_that_arrived_with_it() {
+    for version in [TLS12, TLS13] {
+        for together in [true, false] {
+            let mut stream = open(version);
+            stream.get_mut().say(b"abc");
+            let mut byte = [0];
+            if !together {
+                assert_eq!(stream.read(&mut byte).unwrap(), 1);
+            }
+            // A record that no key can open.
+            let bad = [&[23, 3, 3, 0, 32][..], &[0; 32]].concat();
+            stream.get_mut().inbox.extend(bad);
+            // Our alert about it is nothing the peer here expects.
+            stream.get_mut().room = 0;
+            for expected in &b"abc"[usize::from(!together)..] {
+                assert_eq!(stream.read(&mut byte).unwrap(), 1);
+                assert_eq!(byte[0], *expected);
+                // Writes are over as soon as it is known.
+                assert_eq!(stream.output.is_set(), together);
+            }
+            for _ in 0..2 {
+                let error = stream.read(&mut byte).unwrap_err();
+                assert_eq!(Error::of(&error), Some(&Error::BadRecordMac));
+            }
+        }
     }
 }
 
@@ -351,9 +481,17 @@ fn the_answer_to_a_goodbye_waits_behind_what_was_written() {
     assert_eq!(stream.get_mut().peer.recv().unwrap(), b"late");
 }
 
+/// Has the peer ask for new keys again and again, with data in between that keeps
+/// every other limit away.
+fn ask(pipe: &mut Pipe) {
+    pipe.peer.request_key_update().unwrap();
+    pipe.peer.send(b"!").unwrap();
+    pipe.collect();
+}
+
 /// Two peers that write until neither has room.
 #[test]
-fn input_can_be_read_past_blocked_output_up_to_a_bound() {
+fn input_can_be_read_past_blocked_output() {
     let mut stream = open(TLS13);
     stream.get_mut().room = 100;
     assert_eq!(stream.write(&[7; 1000]).unwrap(), 1000);
@@ -365,55 +503,20 @@ fn input_can_be_read_past_blocked_output_up_to_a_bound() {
         kind(stream.read_past_output(&mut out)),
         ErrorKind::WouldBlock
     );
-    // Each of these obliges us to answer, and the data between them keeps
-    // every other limit away.
-    let mut answers = 0;
-    loop {
-        let peer = &mut stream.get_mut().peer;
-        peer.request_key_update().unwrap();
-        peer.send(b"!").unwrap();
-        stream.get_mut().collect();
-        match stream.read_past_output(&mut out) {
-            Ok(n) => assert_eq!(n, 1),
-            Err(error) => break assert_eq!(error.kind(), ErrorKind::WouldBlock),
-        }
-        answers += 1;
-        assert!(answers < 10_000, "the answers pile up");
+    // There is one answer to all of these, so what is owed stays as it is.
+    let owed = stream.backlog();
+    for _ in 0..1000 {
+        ask(stream.get_mut());
+        assert_eq!(stream.read_past_output(&mut out).unwrap(), 1);
     }
-    assert!(stream.backlog() <= MAX_BLOCKED_OUTPUT + (1 << 10));
-    let mut failed = open(TLS13);
-    failed.wire.buf = vec![0; MAX_BLOCKED_OUTPUT + 1];
-    failed.get_mut().room = 0;
-    failed.get_mut().full = ErrorKind::BrokenPipe;
-    assert_eq!(kind(failed.flush()), ErrorKind::BrokenPipe);
-    assert_eq!(
-        kind(failed.read_past_output(&mut out)),
-        ErrorKind::BrokenPipe
-    );
-    // It goes on as soon as there is less.
-    stream.get_mut().room = stream.backlog() - MAX_BLOCKED_OUTPUT;
-    assert_eq!(kind(stream.flush()), ErrorKind::WouldBlock);
-    assert_eq!(stream.read_past_output(&mut out).unwrap(), 1);
-}
-
-/// The transport always leaves a byte of the last answer, so the queue is
-/// never quite empty.
-#[test]
-fn ciphertext_that_was_sent_is_let_go_of() {
-    let mut stream = open(TLS13);
-    stream.get_mut().room = 0;
-    assert_eq!(stream.write(b"x").unwrap(), 1);
-    for _ in 0..50 {
-        let peer = &mut stream.get_mut().peer;
-        peer.request_key_update().unwrap();
-        peer.send(b"!").unwrap();
-        stream.get_mut().collect();
-        assert_eq!(stream.read_past_output(&mut [0]).unwrap(), 1);
-        stream.get_mut().room = stream.backlog() - 1;
-        assert_eq!(kind(stream.flush()), ErrorKind::WouldBlock);
-        assert_eq!(stream.backlog(), 1);
-        assert!(stream.wire.buf.len() < 100, "{}", stream.wire.buf.len());
-    }
+    assert!(stream.backlog() < owed + 64, "the answers pile up");
+    stream.get_mut().room = usize::MAX;
+    stream.flush().unwrap();
+    // The peer goes on, and data has the newest key.
+    assert_eq!(stream.write(b"on").unwrap(), 2);
+    let peer = &mut stream.get_mut().peer;
+    assert_eq!(peer.recv().unwrap().len(), 1002);
+    assert!(peer.peer_key_updates() <= 2);
 }
 
 /// TLS 1.3 leaves our side open, and the end of theirs stays the end.
@@ -711,23 +814,62 @@ mod sides {
     }
 
     #[test]
-    fn a_reader_stops_when_too_much_waits_for_room() {
+    fn a_reader_goes_on_while_nothing_is_taken() {
         let (tasks, mut s) = (Tasks::new(), open(TLS13));
         room(&mut s, 0);
-        for _ in 0..10_000 {
-            let peer = &mut s.get_mut().peer;
-            peer.request_key_update().unwrap();
-            peer.send(b"!").unwrap();
-            s.get_mut().collect();
-            if tasks.read(&mut s).is_pending() {
-                assert!(s.backlog() <= MAX_BLOCKED_OUTPUT + (1 << 10));
-                let over = s.backlog() - MAX_BLOCKED_OUTPUT;
-                room(&mut s, over);
-                assert!(tasks.woken().0);
-                assert!(tasks.read(&mut s).is_ready());
-                return;
+        for _ in 0..1000 {
+            ask(s.get_mut());
+            assert!(tasks.read(&mut s).is_ready());
+        }
+        assert!(s.backlog() < 64, "the answers pile up");
+    }
+
+    /// A reader that waits hears of the failure from the writer, then takes what
+    /// is there, and never waits again.
+    #[test]
+    fn a_reader_takes_what_is_ready_after_a_failed_write() {
+        for (end, expected) in endings() {
+            let (tasks, mut s) = (Tasks::new(), open(TLS13));
+            assert!(tasks.read(&mut s).is_pending());
+            s.get_mut().say(b"answer");
+            end(s.get_mut());
+            s.get_mut().full = ErrorKind::BrokenPipe;
+            room(&mut s, 0);
+            tasks.woken();
+            assert!(tasks.write(&mut s, b"x").is_ready());
+            assert!(tasks.woken().0);
+            assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+            for _ in 0..2 {
+                let Poll::Ready(last) = tasks.read(&mut s) else {
+                    panic!("it waits")
+                };
+                match expected {
+                    Ok(()) => last.unwrap(),
+                    Err((kind, tls)) => {
+                        let error = last.unwrap_err();
+                        assert_eq!((error.kind(), Error::of(&error).is_some()), (kind, tls));
+                    }
+                }
             }
         }
-        panic!("the answers pile up");
+    }
+
+    /// The budget for reads is spent on the last piece of a record. What it
+    /// completes is handed out, and nobody is told to come again for it.
+    #[test]
+    fn an_answer_does_not_wait_for_the_next_poll() {
+        let budget = crate::tls::limits::ASYNC_POLL_BUDGET;
+        for over in [0, 1] {
+            let (tasks, mut s) = (Tasks::new(), open(TLS13));
+            // A header, the content type and a tag are around the data.
+            s.get_mut().say(&vec![7; budget + over - 22]);
+            assert_eq!(s.get_ref().inbox.len(), budget + over);
+            s.get_mut().piece = 1;
+            assert_eq!(tasks.read(&mut s).is_ready(), over == 0);
+            assert_eq!(tasks.woken().0, over == 1);
+            if over == 1 {
+                assert!(tasks.read(&mut s).is_ready());
+            }
+        }
     }
 }

@@ -111,6 +111,14 @@ impl EngineCommon {
         }
     }
 
+    /// Whether a client asks for OCSP responses. It has to refuse the server over one
+    /// it asked for that does not satisfy it (RFC 6066 §8), so not if the built-in
+    /// check could judge none: a certificate trusted as itself has no issuer that
+    /// could sign one. A server that staples it unasked breaks the protocol.
+    pub(crate) fn requests_ocsp(&self) -> bool {
+        self.chain_status == ChainStatus::Unchecked || self.roots.has_issuer()
+    }
+
     /// What the client engines have established about a server's X.509 chain
     /// once their own checks passed.
     pub(crate) fn server_verification(&self) -> CertificateVerification {

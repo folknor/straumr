@@ -24,8 +24,12 @@ one tries once and leaves the rest to the next call.
 A write that returns a count has handed that many bytes to the session,
 even when pushing their records to the transport then failed: the peer may
 have them. That failure is kept and reported, with its cause, by every later
-write, flush, close and shutdown, and by reads once they have returned what was
-already decrypted, unless the peer had said goodbye by then. A transport that
+write, flush, close and shutdown, and by reads once there is nothing left for them
+to return, unless the peer had said goodbye by then. An asynchronous read, and
+`TlsStream::read_past_output`, take what the transport has ready before they report
+it, so an early answer or an alert is not lost with the write that ran into the
+closed connection. A blocking `read` does not look, since it could wait for a peer
+that waits for the lost output. A transport that
 only has no room (`WouldBlock`) has not failed: the next call sends the rest.
 
 ## Negotiation
@@ -49,6 +53,16 @@ same everywhere.
 Use its `codepoint()` or `name()` for diagnostics. Signers, pending requests
 and `Connection::peer_signature_scheme` use
 `signature_registry::SignatureScheme`.
+
+`ConfigBuilder::signature_policy` decides which signatures of the peer count, and
+the schemes offered follow from it. A scheme can mean different things: in TLS 1.2
+`0x0403` is ECDSA with SHA-256 and any curve, in TLS 1.3 with P-256. A policy knows
+curves and hashes in pairs, and the entries for any curve stand for three pairs
+each. So a policy can permit less than the wire can say in TLS 1.2, and a peer
+that signs with another curve is then refused with `Error::DisallowedSignature`,
+which names the pair. A version for which the policy leaves nothing is off for
+clients and for servers that ask for a certificate. Without any left the
+connection cannot be made: `ConfigError::NoUsableSignatureSchemes`.
 
 Check `peer_certificates()` for the credentials presented, once the handshake has
 completed.
@@ -101,6 +115,15 @@ what a peer did. What a peer sends of these all the same is answered so:
 * An extension for any of these in a message where it does not belong, or in
   answer to nothing, is refused like every other.
 
+## Key updates
+
+`request_key_update` changes this side's key at once and asks a TLS 1.3 peer to do
+the same. A second request may not follow before an update of the peer
+([RFC 9846 section 4.7.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3)),
+so until then the call changes this side's key alone. Both roles answer a request
+at once, and further ones, if they sent no application data since, right before
+the next data they send. So there is no telling when a silent peer follows.
+
 ## Extended Master Secret
 
 Both roles require EMS by default in TLS 1.2. A missing extension gives
@@ -128,7 +151,11 @@ They decline renegotiation.
   that byte budget. At most 4 MiB of plaintext may await collection.
 * The receiver permits 32 consecutive empty application records. A separate
   1,024-event budget covers empty records and selected control traffic
-  between nonempty application records. These are local resource limits.
+  between nonempty application records. 64 key updates in a row are accepted, not
+  counting one that may answer a request of ours. These are local resource limits.
+* What a peer sends obliges this side to at most one key update for each
+  application record it sends itself, so output that the peer does not take
+  stays as it is while input is read.
 
 ## Conformance evidence
 
@@ -142,13 +169,16 @@ examples and the code responsible for each rule.
 | [The group and its key share](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.8): what each role prefers, what a client shares and when a server asks | `groups.rs`, `conn/client.rs`, `conn/server.rs`, `connection/translate.rs` | `default_hellos_have_exactly_these_groups_and_shares`, `the_best_common_group_wins_shared_or_not`, `default_server_refuses_clients_without_a_common_group`, `cookie_only_hrr_keeps_ch1_key_shares`, `a_retry_never_repeats_an_x25519_key`, `rejects_server_hello_key_share_for_a_group_without_a_client_share` |
 | Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
+| [Key updates](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3): who is silent answers once, one request at a time, and the limit of a sender | `conn/record13.rs` | `a_silent_endpoint_answers_once_and_again_before_its_data`, `a_request_waits_for_the_one_before_it`, `there_is_a_last_key_update` |
+| What a [signature scheme](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.3) stands for in each version, in offers and checks alike, and no empty lists | `../signature_registry/`, `config.rs`, `crypto/sign.rs`, `codec/handshake12.rs` | `a_tls_scheme_has_one_meaning_for_a_version_and_use`, `a_policy_means_the_same_in_both_versions`, `a_version_without_permitted_signatures_is_off`, `certificate_request_12_has_no_empty_vectors` |
+| [Record size limits](https://www.rfc-editor.org/rfc/rfc8449.html#section-4) as the version has them | `config.rs`, both TLS 1.2 engines | `a_record_size_limit_is_announced_as_its_version_has_it` |
 | TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes` |
 | [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/records.rs`, `conn/record12.rs`, `conn/record13.rs`, `connection/` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |
 | [TLS 1.2 state transitions](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4), downgrade protection and EMS | `conn/client12.rs`, `conn/server12.rs`, `crypto/prf.rs` | `tls12_client_rejects_handshake_fragment_spanning_ccs`, `tls12_server_writes_downgrade_sentinel`, `tls12_no_ems_carries_data_and_exports_nothing` |
 | [ECC groups, signing keys and point formats](https://www.rfc-editor.org/rfc/rfc8422.html#section-5) | Both TLS 1.2 roles, `crypto/kex.rs` and `crypto/sign.rs` | `tls12_optional_ec_extensions_and_explicit_versions`, `tls12_group_policy_covers_exchange_and_signing_curve`, `shares_are_an_ordered_subset_of_supported_groups` |
 | One judgement of a server's chain, staples and verifier, at one clock reading, before anything relies on them | `conn/peer.rs`, both client engines, `connection/mod.rs` | `tls12_chain_staple_and_verifier_share_one_reading`, `tls12_server_is_judged_with_its_key_exchange`, `what_a_peer_presented_is_reported_only_after_completion` |
 | A verifier's own policy judges at that same reading, on the same evidence | `config.rs`, `pki/verify.rs`, `conn/peer.rs` | `a_verifier_with_a_policy_judges_as_the_handshake_does`, `a_verifier_with_a_policy_judges_clients_too`, `an_unreadable_stapled_crl_is_refused` |
-| [OCSP responses on any certificate](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.2.1), judged on the path that is accepted | `pki/search.rs`, `pki/revocation.rs`, `conn/client.rs` | `a_staple_on_an_issuer_is_judged_like_one_on_the_leaf`, `a_refused_staple_leaves_another_path`, `openssl_staples_for_the_whole_chain` |
+| [OCSP responses on any certificate](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.2.1), judged on the path that is accepted | `pki/search.rs`, `pki/revocation.rs`, `conn/client.rs` | `a_staple_on_an_issuer_is_judged_like_one_on_the_leaf`, `a_refused_staple_leaves_another_path`, `a_response_is_judged_by_whoever_it_names`, `a_client_with_nothing_but_pins_asks_for_no_responses`, `openssl_staples_for_the_whole_chain` |
 | A refusal has the alert its version asks for: [RFC 8446 section 4.4.3](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.3), [RFC 5246 section 7.4.6](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4.6). A verifier that could not check refuses nobody | `error.rs`, `refusal.rs`, `conn/peer.rs`, `crypto/sign.rs` | `a_peer_without_the_key_of_its_certificate_is_no_bad_certificate`, `a_missing_client_certificate_has_the_alert_of_its_version`, `a_verifier_that_cannot_check_is_told_from_one_that_refuses` |
 | The keys of issuers follow the `IssuerPolicy`, on every path and for both roles, and a refused path hides no other | `pki/issuers.rs`, `pki/search.rs`, `conn/peer.rs`, `connection/translate.rs`, `../system/path.rs` | `every_issuer_is_judged_and_the_leaf_is_not`, `a_private_authority_is_exempt_only_as_the_named_anchor`, `refused_issuers_cost_the_others_nothing`, `a_handshake_applies_the_issuer_policy`, `system_judges_the_issuers_of_the_path` |
 | Offered PSKs, early data and session tickets lead to a full handshake or a refusal | `codec/extension.rs`, `codec/handshake.rs`, `conn/server.rs`, `conn/record13.rs`, both client engines | `an_offered_psk_is_checked_and_passed_over`, `openssl_clients_with_a_psk_get_a_full_handshake`, `the_second_hello_ends_the_early_data`, `skip_early_data_budget_is_bounded`, `unasked_session_tickets_are_dropped`, `client12_refuses_a_session_ticket`, `client_hellos_ask_for_no_tickets` |

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use crate::ec::BoxedEcdsaPrivateKey;
 use crate::rsa::BoxedRsaPrivateKey;
-use crate::signature_registry::SignaturePolicy;
+use crate::signature_registry::{SignaturePolicy, Use};
 
 use super::groups::NamedGroup;
 use super::keylog::KeyLog;
@@ -861,6 +861,32 @@ impl Config {
             .clone()
     }
 
+    /// The versions a client offers: those in which the policy permits the server
+    /// some signature. With none for a version its hello could only be
+    /// malformed (RFC 8446 §4.2.3), or lead to a version that has to fail.
+    pub(crate) fn client_versions(&self) -> Result<Versions, ConfigError> {
+        let versions = self.versions()?;
+        let signs = |version| {
+            let policy = &self.signature_policy;
+            !policy.schemes(version, Use::Handshake).is_empty()
+        };
+        Versions::from_flags(
+            versions != Versions::Tls13 && signs(Versions::Tls12),
+            versions != Versions::Tls12 && signs(Versions::Tls13),
+        )
+        .ok_or(ConfigError::NoUsableSignatureSchemes)
+    }
+
+    /// The versions a server speaks. The policy is for signatures of clients, so it
+    /// has no say if they are not asked for a certificate.
+    pub(crate) fn server_versions(&self) -> Result<Versions, ConfigError> {
+        if self.client_auth.is_some() {
+            self.client_versions()
+        } else {
+            self.versions()
+        }
+    }
+
     /// The groups a client offers.
     pub(crate) fn client_groups(&self) -> Vec<NamedGroup> {
         super::groups::resolve(self.key_exchange_groups.as_deref(), &NamedGroup::CLIENT)
@@ -974,6 +1000,14 @@ pub(crate) enum Versions {
 }
 
 impl Versions {
+    pub(crate) fn each(self) -> &'static [ProtocolVersion] {
+        match self {
+            Self::Tls12 => &[ProtocolVersion::TLSv1_2],
+            Self::Tls13 => &[ProtocolVersion::TLSv1_3],
+            Self::Both => &[ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2],
+        }
+    }
+
     fn from_flags(tls12: bool, tls13: bool) -> Option<Self> {
         match (tls12, tls13) {
             (true, true) => Some(Versions::Both),
@@ -1026,6 +1060,10 @@ pub enum ConfigError {
     KeyShareNotOffered,
     /// [`Config::key_exchange_groups`] leaves no usable group for the enabled versions.
     NoUsableGroups,
+    /// The signature policy permits the peer no handshake signature in any version
+    /// that is left. Only a client finds that out, and a server that asks for
+    /// certificates, when a connection is made.
+    NoUsableSignatureSchemes,
     /// The configured protocol range includes TLS 1.2, which cannot
     /// suspend the handshake for external signing.
     ExternalSigningRequiresTls13,
@@ -1090,6 +1128,9 @@ impl core::fmt::Display for ConfigError {
             ConfigError::InvertedVersions => "min_version is above max_version",
             ConfigError::KeyShareNotOffered => "a key share is for a group that is not offered",
             ConfigError::NoUsableGroups => "no usable key-exchange group",
+            ConfigError::NoUsableSignatureSchemes => {
+                "the signature policy permits no handshake signature in a usable TLS version"
+            }
             ConfigError::ExternalSigningRequiresTls13 => {
                 "external signing requires a minimum version of TLS 1.3"
             }
@@ -1915,7 +1956,8 @@ mod tests {
 }
 
 /// RFC 8449 protected plaintext limit from 64 through 16,385 bytes.
-/// TLS 1.3 includes the inner content type.
+/// TLS 1.3 includes the inner content type. A connection that is for TLS 1.2 alone
+/// announces 16,384 at most.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordSizeLimit(u16);
 impl RecordSizeLimit {
@@ -1928,6 +1970,15 @@ impl RecordSizeLimit {
     }
     pub fn bytes(self) -> u16 {
         self.0
+    }
+
+    /// What to tell the peer in a message of `version` alone. TLS 1.2 has no inner
+    /// content type to count, and more than its records hold may not be named
+    /// (RFC 8449 §4). A hello for both versions names what TLS 1.3 allows.
+    pub(crate) fn announced(self, version: ProtocolVersion) -> u16 {
+        let inner = u16::from(version == ProtocolVersion::TLSv1_3);
+        self.0
+            .min(super::codec::extension::RECORD_SIZE_LIMIT_MAX - 1 + inner)
     }
 
     pub(crate) fn send_cap(self, version: ProtocolVersion) -> usize {
@@ -1955,6 +2006,8 @@ fn configured_limits() {
         assert!(min.accepts_inbound(version, 64));
         assert!(!min.accepts_inbound(version, 65));
         let max = RecordSizeLimit::new(16385).unwrap();
+        assert_eq!(usize::from(max.announced(version)), max_len);
+        assert_eq!(min.announced(version), 64);
         assert_eq!(max.send_cap(version), 16384);
         assert!(max.accepts_inbound(version, max_len));
         assert!(!max.accepts_inbound(version, max_len + 1));

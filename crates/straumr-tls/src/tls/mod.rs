@@ -27,6 +27,7 @@ mod signer;
 mod version;
 
 pub use crate::ident::{DnsName, ReferenceName};
+pub(crate) use config::Versions;
 pub use config::{
     CertificateVerification, CertificateVerifier, ClientAuth, Clock, Config, ConfigBuilder,
     ConfigError, EntropySource, Identity, PeerCertificates, RecordSizeLimit, SigningKey,

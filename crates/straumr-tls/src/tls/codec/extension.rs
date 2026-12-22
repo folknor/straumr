@@ -9,7 +9,7 @@ use super::{
     with_len_u8, with_len_u16, with_len_u24,
 };
 use crate::signature_registry::Use;
-use crate::tls::{Error, ProtocolVersion};
+use crate::tls::{Error, ProtocolVersion, Versions};
 use alloc::vec::Vec;
 
 /// The TLS 1.3 messages in which a server sends extensions.
@@ -152,41 +152,24 @@ pub(crate) fn parse_supported_groups(body: &[u8]) -> Result<Vec<NamedGroup>, Err
     Ok(out)
 }
 
-/// TLS 1.3 CertificateVerify excludes PKCS#1. A combined ClientHello
-/// also offers the TLS 1.2 handshake signatures (RFC 8446 §4.2.3).
-pub(crate) fn handshake_schemes(
-    policy: &crate::signature_registry::SignaturePolicy,
-    tls12: bool,
-) -> Vec<SignatureScheme> {
-    let mut schemes = if tls12 {
-        offered_signature_schemes_tls12()
-    } else {
-        offered_signature_schemes()
-    };
-    schemes.retain(|s| policy.advertises(*s, Use::Handshake));
-    schemes
-}
-
+/// `signature_algorithms_cert`: what `policy` takes from whoever signed the peer's
+/// certificates, in any of `versions`.
 pub(crate) fn certificate_schemes(
     policy: &crate::signature_registry::SignaturePolicy,
+    versions: Versions,
 ) -> RawExtension {
-    let mut schemes = offered_signature_schemes_tls12();
-    schemes.push(SignatureScheme::RSA_PKCS1_SHA512);
-    schemes.retain(|s| policy.advertises(*s, Use::Chain));
+    let schemes = policy.schemes(versions, Use::Chain);
     (
         ExtensionType::SIGNATURE_ALGORITHMS_CERT,
         signature_algorithms_list(&schemes).1,
     )
 }
 
+/// The TLS 1.3 handshake schemes of the default policy.
 #[cfg(test)]
 pub(crate) fn signature_algorithms() -> RawExtension {
-    signature_algorithms_list(&offered_signature_schemes())
-}
-
-#[cfg(test)]
-pub(crate) fn signature_algorithms_tls12() -> RawExtension {
-    signature_algorithms_list(&offered_signature_schemes_tls12())
+    let policy = crate::signature_registry::SignaturePolicy::modern();
+    signature_algorithms_list(&policy.schemes(Versions::Tls13, Use::Handshake))
 }
 
 /// `signature_algorithms` listing `schemes`, in order.
@@ -198,44 +181,6 @@ pub(crate) fn signature_algorithms_list(schemes: &[SignatureScheme]) -> RawExten
         }
     });
     (ExtensionType::SIGNATURE_ALGORITHMS, body)
-}
-
-/// The `SignatureScheme`s [`signature_algorithms_tls12`] advertises: the
-/// TLS 1.3 offer minus what TLS 1.2 does not define
-/// (`is_tls12_signature_scheme`) - the RFC 8734 Brainpool code points,
-/// which are TLS 1.3 only and MUST NOT be used in TLS 1.2, and ML-DSA,
-/// which no specification gives a TLS 1.2 meaning - plus, after RSA-PSS,
-/// the RFC 5246 §7.4.1.4.1 `(sha256, rsa)` / `(sha384, rsa)` PKCS#1 v1.5
-/// pairs, which RFC 8446 forbids only in TLS 1.3 handshake signatures:
-/// a 1.2 server whose RSA identity signs nothing else (Mbed TLS's) could
-/// otherwise not authenticate to us at all. `(sha512, rsa)` is left out, as
-/// `SignaturePolicy::modern()` does not admit it.
-pub(crate) fn offered_signature_schemes_tls12() -> Vec<SignatureScheme> {
-    let mut out: Vec<SignatureScheme> = offered_signature_schemes()
-        .into_iter()
-        .filter(|s| crate::tls::crypto::sign::is_tls12_signature_scheme(*s))
-        .collect();
-    out.push(SignatureScheme::RSA_PKCS1_SHA256);
-    out.push(SignatureScheme::RSA_PKCS1_SHA384);
-    out
-}
-
-/// The `SignatureScheme`s [`signature_algorithms`] advertises, in wire
-/// order. Peers may only sign a `CertificateVerify` with one of these
-/// (RFC 8446 §4.4.3), so the receiving side checks against this list.
-pub(crate) fn offered_signature_schemes() -> Vec<SignatureScheme> {
-    // Both PSS families support all three digests. PSS SPKIs may pin one.
-    alloc::vec![
-        SignatureScheme::ECDSA_SECP256R1_SHA256,
-        SignatureScheme::ECDSA_SECP384R1_SHA384,
-        SignatureScheme::ECDSA_SECP521R1_SHA512,
-        SignatureScheme::RSA_PSS_RSAE_SHA256,
-        SignatureScheme::RSA_PSS_RSAE_SHA384,
-        SignatureScheme::RSA_PSS_RSAE_SHA512,
-        SignatureScheme::RSA_PSS_PSS_SHA256,
-        SignatureScheme::RSA_PSS_PSS_SHA384,
-        SignatureScheme::RSA_PSS_PSS_SHA512,
-    ]
 }
 
 /// `application_layer_protocol_negotiation` (RFC 7301): a list of

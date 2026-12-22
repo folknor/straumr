@@ -50,20 +50,12 @@ pub(crate) const MAX_PENDING_PLAINTEXT: usize = 4 * 1024 * 1024;
 /// past this, sending fails with `OutputBufferFull` until the caller drains.
 pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 
-/// Output that may wait for the peer to take it while a driver still reads.
-/// Past this it stops, since what it reads can oblige it to answer, and the
-/// answers to a peer that takes nothing would pile up. The read that crosses
-/// it is the last one.
-pub(crate) const MAX_BLOCKED_OUTPUT: usize = 64 * 1024;
-
 /// Flood guard on post-handshake `KeyUpdate` messages (RFC 8446 §4.6.3),
 /// shared by both TLS 1.3 engines.
 ///
 /// Each inbound `KeyUpdate` costs two HKDF-Expand-Label pairs plus an AEAD
-/// key schedule, and each `update_requested` makes us emit our own reply -
-/// a five-byte handshake message in a ~27-byte record - with no natural
-/// backpressure if the peer never reads. A peer streaming them back to back
-/// would otherwise grow our queued output without any ceiling.
+/// key schedule. They cost no output: we answer at most once for each
+/// application record we send.
 ///
 /// The rule is a bound on the *run* of back-to-back updates, not a lifetime
 /// count: a `KeyUpdate` that was the only record deprotected under the read
@@ -78,6 +70,10 @@ pub(crate) const MAX_BLOCKED_OUTPUT: usize = 64 * 1024;
 /// *because* the key is nearing its per-key record cap always has traffic
 /// under it.)
 pub(crate) const MAX_CONSECUTIVE_KEY_UPDATES: u32 = 64;
+
+/// The updates one side may send in the life of a connection (RFC 9846
+/// §4.7.3). Only the sender keeps to it.
+pub(crate) const MAX_SENT_KEY_UPDATES: u64 = (1 << 48) - 1;
 
 /// Maximum bytes the handshake-message reassembly buffer is allowed to hold
 /// at once. The TLS record layer caps a single record's plaintext at
@@ -126,7 +122,7 @@ pub(crate) const MAX_EXTENSIONS: usize = 64;
 /// smallest records `record_size_limit` allows, 63 bytes with 22 around them.
 pub(crate) const REJECTED_EARLY_DATA_BUDGET: usize = 32 * 1024;
 
-/// Times an asynchronous driver loops over a transport that is always ready
+/// Times an asynchronous driver reads from a transport that is always ready
 /// before it yields to the executor with a self-wake, so one busy
 /// connection cannot keep timers and other tasks from running.
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -161,8 +157,6 @@ const _: () = assert!(MAX_QUIET_BYTES < MAX_QUIET_MESSAGES as usize * MAX_PLAINT
 // A run of key updates is cut off before the general message count.
 const _: () = assert!(MAX_CONSECUTIVE_KEY_UPDATES < MAX_QUIET_MESSAGES as u32);
 const _: () = assert!((MAX_EMPTY_RECORDS as u16) < MAX_QUIET_MESSAGES);
-// The one record a writer may leave behind does not stop the reader.
-const _: () = assert!(MAX_BLOCKED_OUTPUT >= 2 * DRIVER_WRITE_CHUNK);
 // The version peek holds at most one ClientHello or ServerHello, which is a
 // single handshake message.
 const _: () = assert!(MAX_HS_PEEK <= MAX_HANDSHAKE_REASSEMBLY);

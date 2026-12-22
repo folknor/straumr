@@ -28,7 +28,7 @@ pub(crate) use schedule::{
     tls_exporter, verify_finished,
 };
 #[allow(unused_imports)]
-pub(crate) use sign::{certificate_verify_content, verify_signature, verify_signature_tls12};
+pub(crate) use sign::{certificate_verify_content, verify_signature};
 pub use suite::SupportedCipherSuite;
 #[allow(unused_imports)]
 pub(crate) use suite::{

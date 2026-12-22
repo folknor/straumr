@@ -37,7 +37,7 @@
 //!
 //! ResponderID ::= CHOICE {
 //!     byName  [1] EXPLICIT Name,
-//!     byKey   [2] EXPLICIT KeyHash }                    -- SHA-1 of issuer SPKI bits
+//!     byKey   [2] EXPLICIT KeyHash }                    -- SHA-1 of the signer's key bits
 //!
 //! SingleResponse ::= SEQUENCE {
 //!     certID                       CertID,
@@ -202,6 +202,31 @@ pub struct VerifiedStaple {
     pub signer: OcspSigner,
 }
 
+/// Whom a response names as its signer. The name says where to look and proves
+/// nothing.
+enum ResponderId<'a> {
+    /// The whole `Name` element.
+    Name(&'a [u8]),
+    /// SHA-1 of the `subjectPublicKey` bits, as the certificate has them.
+    Key(&'a [u8]),
+}
+
+impl ResponderId<'_> {
+    fn names(&self, subject: &[u8], key_bits: &[u8]) -> bool {
+        match self {
+            Self::Name(name) => *name == subject,
+            Self::Key(hash) => *hash == sha1(key_bits),
+        }
+    }
+}
+
+/// A certificate that came with a response.
+#[derive(Clone, Copy)]
+pub(crate) struct Embedded<'a> {
+    pub(crate) index: usize,
+    pub(crate) der: &'a [u8],
+}
+
 /// The split of a `BasicOCSPResponse` into the bits we hash, the algorithm
 /// identifier we route through, and the signature value.
 struct BasicParts<'a> {
@@ -228,6 +253,9 @@ pub enum OcspCheckError {
     Unsuccessful(OcspResponseStatus),
     SignaturePolicy,
     InvalidSignature,
+    /// The response names a signer that is neither the issuer nor among the
+    /// certificates it came with.
+    ResponderId,
     ResponderIssuer,
     ResponderKeyUsage,
     ResponderCa,
@@ -259,6 +287,9 @@ impl core::fmt::Display for OcspCheckError {
             }
             Self::SignaturePolicy => f.write_str("OCSP signature outside policy"),
             Self::InvalidSignature => f.write_str("invalid OCSP response signature"),
+            Self::ResponderId => {
+                f.write_str("nobody known has the name the OCSP response gives its signer")
+            }
             Self::ResponderIssuer => f.write_str("wrong OCSP responder issuer"),
             Self::ResponderKeyUsage => f.write_str("invalid OCSP responder key usage"),
             Self::ResponderCa => f.write_str("OCSP responder has CA authority"),
@@ -502,6 +533,27 @@ impl OcspResponse {
             .map_err(|_| OcspCheckError::InvalidSignature)
     }
 
+    /// Whom the response says signed it.
+    fn responder_id(&self) -> Result<ResponderId<'_>, Error> {
+        let p = self.basic_parts()?;
+        let mut outer = Reader::new(p.tbs);
+        let mut td = outer.read_sequence()?;
+        if td.peek_tag() == Some(tag::context(0)) {
+            let _ = td.read_tlv(tag::context(0))?; // version
+        }
+        let (choice, value) = td.read_any()?;
+        let mut value = Reader::new(value);
+        let id = if choice == tag::context(1) {
+            ResponderId::Name(value.read_element()?)
+        } else if choice == tag::context(2) {
+            ResponderId::Key(value.read_octet_string()?)
+        } else {
+            return Err(Error::Malformed);
+        };
+        value.finish()?;
+        Ok(id)
+    }
+
     /// `producedAt` - when the responder generated the response.
     pub fn produced_at(&self) -> Result<Time, Error> {
         let p = self.basic_parts()?;
@@ -516,27 +568,68 @@ impl OcspResponse {
         read_generalized_time(&mut td)
     }
 
-    /// The first delegated responder certificate in `BasicOCSPResponse.certs`,
-    /// if any. The leaf is the only candidate we consult - RFC 6960
-    /// permits a chain but in practice the responder cert is one entry,
-    /// signed by the issuer.
+    /// The first certificate that came with the response and that it names as its
+    /// signer. Nothing about it is checked here, not even that it signed: see
+    /// [`VerifiedStaple::signer`] for that.
     pub fn delegated_responder_cert(&self) -> Result<Option<Certificate>, Error> {
-        self.responder_der()?
-            .map(|der| Certificate::from_der(der.to_vec()))
+        let id = self.responder_id()?;
+        self.named(&id)?
+            .first()
+            .map(|cert| Certificate::from_der(cert.der.to_vec()))
             .transpose()
     }
 
-    pub(crate) fn responder_der(&self) -> Result<Option<&[u8]>, Error> {
-        let p = self.basic_parts()?;
-        let Some(inner) = p.certs_inner else {
-            return Ok(None);
+    /// The certificates in `BasicOCSPResponse.certs` that `id` names. More than one
+    /// can: a renewed one keeps its name, or its key. They come in any order, with
+    /// others among them, and one that cannot be read names nobody.
+    fn named(&self, id: &ResponderId<'_>) -> Result<Vec<Embedded<'_>>, Error> {
+        let mut found = Vec::new();
+        let Some(certs) = self.basic_parts()?.certs_inner else {
+            return Ok(found);
         };
-        let mut r = Reader::new(inner);
-        let mut list = r.read_sequence()?;
-        if list.is_empty() {
-            return Ok(None);
+        let mut outer = Reader::new(certs);
+        let mut list = outer.read_sequence()?;
+        let mut index = 0;
+        while !list.is_empty() {
+            let der = list.read_element()?;
+            if let Ok(cert) = Certificate::from_der(der.to_vec())
+                && let (Ok(subject), Ok(bits)) =
+                    (cert.subject_der(), cert.subject_public_key_bits())
+                && id.names(subject, bits)
+            {
+                found.push(Embedded { index, der });
+            }
+            index += 1;
         }
-        Ok(Some(list.read_element()?))
+        Ok(found)
+    }
+
+    /// Who may have signed the response by what it says itself (RFC 6960
+    /// §4.2.2.3): the issuer, as `None`, and then whoever it brought along. Each
+    /// of `issuer_names` is a name of the issuer. The key that the hash of a
+    /// `byKey` is compared with is the one in `issuer_spki_der`, as it is spelled
+    /// there.
+    pub(crate) fn signers(
+        &self,
+        issuer_names: &[&[u8]],
+        issuer_spki_der: &[u8],
+    ) -> Result<Vec<Option<Embedded<'_>>>, OcspCheckError> {
+        match self.response_status()? {
+            OcspResponseStatus::Successful => {}
+            status => return Err(OcspCheckError::Unsuccessful(status)),
+        }
+        let id = self.responder_id()?;
+        let bits = spki_key_bits(issuer_spki_der)?;
+        let issuer = issuer_names.iter().any(|name| id.names(name, bits));
+        let signers: Vec<_> = issuer
+            .then_some(None)
+            .into_iter()
+            .chain(self.named(&id)?.into_iter().map(Some))
+            .collect();
+        if signers.is_empty() {
+            return Err(OcspCheckError::ResponderId);
+        }
+        Ok(signers)
     }
 
     /// Iterates the `responses` SEQUENCE OF SingleResponse.
@@ -959,10 +1052,12 @@ pub struct OcspResponseBuilder {
     next_update: Option<Time>,
     produced_at: Option<Time>,
     hash_alg_oid: &'static [u64],
-    /// The issuer's own `Name` TLV, for a responder named by it.
-    responder_name_tlv: Vec<u8>,
+    /// The issuer's own `Name` TLV, for a response signed by it.
+    issuer_subject_tlv: Vec<u8>,
     responder_id_by_key: bool,
-    delegated_responder_cert: Option<Vec<u8>>,
+    /// The certificate that is named as the signer in place of the issuer.
+    responder: Option<Vec<u8>>,
+    certs: Vec<Vec<u8>>,
     nonce: Option<Vec<u8>>,
 }
 
@@ -1016,9 +1111,10 @@ impl OcspResponseBuilder {
             next_update,
             produced_at: None,
             hash_alg_oid: oid::ID_SHA1,
-            responder_name_tlv: issuer.subject_der()?.to_vec(),
+            issuer_subject_tlv: issuer.subject_der()?.to_vec(),
             responder_id_by_key: true,
-            delegated_responder_cert: None,
+            responder: None,
+            certs: Vec::new(),
             nonce: None,
         })
     }
@@ -1036,8 +1132,9 @@ impl OcspResponseBuilder {
         self
     }
 
-    /// Uses `byName` (the issuer's Name DER) as the ResponderID instead of
-    /// the default `byKey` (SHA-1 of the issuer SPKI bits).
+    /// Names the signer by its subject (`byName`) in the ResponderID, instead of
+    /// the default `byKey` (SHA-1 of its key bits). The signer is the issuer, or
+    /// the responder of [`delegated_responder_cert`](Self::delegated_responder_cert).
     pub fn responder_id_by_name(mut self) -> Self {
         self.responder_id_by_key = false;
         self
@@ -1045,11 +1142,20 @@ impl OcspResponseBuilder {
 
     /// Embeds `responder_cert_der` as `BasicOCSPResponse.certs[0]`. The signer
     /// passed to [`sign`](Self::sign) is then interpreted as the delegated
-    /// responder's key (not the issuer's): the client validates the
+    /// responder's key (not the issuer's), and the ResponderID names that
+    /// certificate: the client validates the
     /// responder cert against the issuer and verifies the OCSP signature with
-    /// the responder cert's public key.
+    /// the responder cert's public key. One that cannot be read fails at sign time.
     pub fn delegated_responder_cert(mut self, responder_cert_der: Vec<u8>) -> Self {
-        self.delegated_responder_cert = Some(responder_cert_der);
+        self.certs.insert(0, responder_cert_der.clone());
+        self.responder = Some(responder_cert_der);
+        self
+    }
+
+    /// Embeds something that the ResponderID does not speak of, before all else.
+    #[cfg(test)]
+    pub(crate) fn embed(mut self, der: Vec<u8>) -> Self {
+        self.certs.insert(0, der);
         self
     }
 
@@ -1075,7 +1181,7 @@ impl OcspResponseBuilder {
         Ok(PreparedOcsp {
             tbs,
             algid,
-            certs: self.delegated_responder_cert,
+            certs: self.certs,
         }
         .finish(&signature))
     }
@@ -1093,7 +1199,7 @@ impl OcspResponseBuilder {
         Ok(PreparedOcsp {
             tbs,
             algid: sig_alg.algorithm_identifier(),
-            certs: self.delegated_responder_cert,
+            certs: self.certs,
         })
     }
 
@@ -1152,14 +1258,21 @@ impl OcspResponseBuilder {
         let responses = encode_sequence(&single_response);
 
         // ResponderID.
+        let responder = self
+            .responder
+            .as_ref()
+            .map(|der| Certificate::from_der(der.clone()))
+            .transpose()?;
+        let (name, key_bits) = match &responder {
+            Some(cert) => (cert.subject_der()?, cert.subject_public_key_bits()?),
+            None => (&self.issuer_subject_tlv[..], &self.issuer_key_bits[..]),
+        };
         let responder_id = if self.responder_id_by_key {
             // byKey [2] EXPLICIT KeyHash - KeyHash ::= OCTET STRING (SHA-1).
-            let kh = sha1(&self.issuer_key_bits).to_vec();
-            encode_context(2, &encode_octet_string(&kh))
+            encode_context(2, &encode_octet_string(&sha1(key_bits)))
         } else {
-            // byName [1] EXPLICIT Name - the stored value is already the full
-            // Name TLV.
-            encode_context(1, &self.responder_name_tlv)
+            // byName [1] EXPLICIT Name - the full Name TLV.
+            encode_context(1, name)
         };
 
         // ResponseData (omit version, accept the default v1).
@@ -1197,7 +1310,7 @@ impl OcspResponseBuilder {
 pub struct PreparedOcsp {
     tbs: Vec<u8>,
     algid: Vec<u8>,
-    certs: Option<Vec<u8>>,
+    certs: Vec<Vec<u8>>,
 }
 
 impl PreparedOcsp {
@@ -1217,9 +1330,9 @@ impl PreparedOcsp {
         bocsp.extend_from_slice(&self.tbs);
         bocsp.extend_from_slice(&self.algid);
         bocsp.extend_from_slice(&encode_bit_string(signature));
-        if let Some(cert_der) = &self.certs {
+        if !self.certs.is_empty() {
             // certs [0] EXPLICIT SEQUENCE OF Certificate.
-            let certs_seq = encode_sequence(cert_der);
+            let certs_seq = encode_sequence(&self.certs.concat());
             bocsp.extend_from_slice(&encode_context(0, &certs_seq));
         }
         let basic = encode_sequence(&bocsp);
@@ -1684,9 +1797,6 @@ mod tests {
             .sign(&signer)
             .unwrap();
 
-        // Verification still works regardless of the responderID encoding -
-        // the signature covers tbsResponseData byte-for-byte, and we don't
-        // try to derive the responder key from the responderID.
         resp.verify_signature_with(&signer.public_key()).unwrap();
         // And the row matches the same way.
         let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
@@ -1804,7 +1914,7 @@ mod tests {
         let key = rsa_b();
         let good = || OcspResponseBuilder::good(&leaf, &issuer, now.clone(), None).unwrap();
         let direct = good()
-            .delegated_responder_cert(vec![0x30, 0])
+            .embed(vec![0x30, 0])
             .sign(&CertSigner::Rsa(&ca))
             .unwrap();
         let policy = SignaturePolicy::modern();
@@ -2150,10 +2260,17 @@ mod tests {
             let own = encode_context(1, by.subject_der().unwrap());
             assert!(tbs.windows(own.len()).any(|bytes| bytes == own));
             let response = response.sign(&signer).unwrap();
+            // The name the certificate uses is one of its issuer too.
             for issuer in [&issuer, &renamed] {
+                let known = by.subject_der() == issuer.subject_der()
+                    || by.subject_der() == leaf.issuer_der();
                 assert_eq!(
                     response.check_for_cert(&leaf, issuer, &from),
-                    Ok(OcspCertStatus::Good)
+                    if known {
+                        Ok(OcspCertStatus::Good)
+                    } else {
+                        Err(OcspCheckError::ResponderId)
+                    }
                 );
             }
         }
@@ -2192,7 +2309,8 @@ mod tests {
                 .to_vec()
         };
         let respond = |rows: &[Vec<u8>]| {
-            let mut data = encode_context(2, &encode_octet_string(&[7; 20]));
+            let named = sha1(issuer.subject_public_key_bits().unwrap());
+            let mut data = encode_context(2, &encode_octet_string(&named));
             data.extend_from_slice(&from.to_generalized_time().unwrap());
             data.extend_from_slice(&encode_sequence(&rows.concat()));
             let tbs = encode_sequence(&data);
@@ -2201,7 +2319,7 @@ mod tests {
             PreparedOcsp {
                 tbs,
                 algid: signer.algorithm_identifier(),
-                certs: None,
+                certs: Vec::new(),
             }
             .finish(&signature)
         };

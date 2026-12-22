@@ -127,6 +127,9 @@ impl Latch {
             None => Ok(()),
         }
     }
+    pub(super) fn failure(&self) -> Option<&Failure> {
+        self.0.as_ref()
+    }
     pub(super) fn into_failure(self) -> Option<Failure> {
         self.0
     }

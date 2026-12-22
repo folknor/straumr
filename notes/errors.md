@@ -21,25 +21,7 @@ Paths are relative to the crate's `src/` unless they name the crate.
 Behaviour, or a promise in the documentation, that is wrong whatever shape the
 error types get.
 
-### Left out of the merge
-
-Smaller points of the two reports that had no entry, and eight found while the
-design was made (ERR-59 to ERR-66), and what the landings came across.
-
-**ERR-110 - An entropy error can carry somebody else's text.** `RngError::HostUnwritten`
-in straumr-tls's `rng/mod.rs` holds a `&'static str` and is public, so an `EntropySource`
-of the application can put anything in it, a setting it keeps in a static for one. Both
-formatters print it, and `tls::Error::Entropy` and `VerifierUnavailable` pass it on. The
-crate's own three texts, in `rng/host_fill.rs`, are harmless. Move: an enum of the three.
-
-**ERR-130 - TLS reads nothing more once a write has failed.** `TlsStream::readable`
-in straumr-tls's `stream.rs`, for both drivers, gives the output's failure instead of
-asking the transport. So what the peer sent before it closed stays unread: an early
-answer to an upload, which straumr-http looks for after a failed write and finds only
-without TLS, and the alert that refuses a client certificate over TLS 1.3, if our
-request runs into a closed socket. `pump` in straumr-http's `session.rs` prefers that
-alert already. Move: after a failed output let a read take what is ready, without
-waiting, before it reports the failure. By reading.
+Nothing is open here.
 
 ---
 

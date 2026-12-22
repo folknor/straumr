@@ -49,12 +49,34 @@ pub enum RngError {
     ReseedRequired,
     /// Rejection sampling exhausted its retry limit.
     RetryLimitExceeded,
-    /// The WebAssembly host reported success but left bytes unwritten.
-    HostUnwritten(&'static str),
+    /// The WebAssembly host reported success but did not fill the buffer.
+    HostUnwritten(Unwritten),
     /// The OS returned zero bytes or a count larger than the requested buffer.
     InvalidReadCount,
     /// Windows `ProcessPrng` reported failure.
     ProcessPrngFailed,
+}
+
+/// What gave away that the host had not filled a buffer: see
+/// [`RngError::HostUnwritten`]. These are observations, and text of nobody else's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unwritten {
+    /// The buffer was as it had been before the call.
+    Unchanged,
+    /// The end of the buffer was as it had been before the call.
+    UnchangedTail,
+    /// Every byte was zero.
+    AllZero,
+}
+
+impl core::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Unchanged => "it is as it was before the call",
+            Self::UnchangedTail => "its end is as it was before the call",
+            Self::AllZero => "it holds only zeros",
+        })
+    }
 }
 
 impl core::fmt::Display for RngError {
@@ -64,7 +86,9 @@ impl core::fmt::Display for RngError {
             Self::Unavailable => f.write_str("entropy source unavailable"),
             Self::ReseedRequired => f.write_str("random generator requires reseeding"),
             Self::RetryLimitExceeded => f.write_str("random sampling retry limit exceeded"),
-            Self::HostUnwritten(kind) => write!(f, "host entropy buffer left unwritten ({kind})"),
+            Self::HostUnwritten(sign) => {
+                write!(f, "the host did not fill the entropy buffer: {sign}")
+            }
             Self::InvalidReadCount => f.write_str("OS entropy returned an invalid byte count"),
             Self::ProcessPrngFailed => f.write_str("Windows ProcessPrng failed"),
         }

@@ -20,57 +20,6 @@ fn ecdsa_server_certificates_all_nist_curves() {
     }
 }
 
-/// RFC 8734 §2: the Brainpool signature schemes are TLS 1.3 only, so
-/// neither list offers them; the 1.2 list is the 1.3 one's 1.2-defined
-/// subset plus the PKCS#1 v1.5 pairs.
-#[test]
-fn server12_refuses_keys_without_a_tls12_signature_scheme() {
-    use crate::tls::codec::SignatureScheme;
-    use crate::tls::codec::extension as ext;
-    let tls12 = ext::parse_signature_algorithms(&ext::signature_algorithms_tls12().1).unwrap();
-    let tls13 = ext::parse_signature_algorithms(&ext::signature_algorithms().1).unwrap();
-    assert!(!tls12.iter().any(|s| s.is_brainpool_tls13()));
-    assert!(!tls13.iter().any(|s| s.is_brainpool_tls13()));
-    // The 1.2 list is the 1.3 one's 1.2-defined subset, plus the RFC
-    // 5246 PKCS#1 v1.5 pairs a 1.2 server may sign with (and which the
-    // 1.3 list must not carry: RFC 8446 §4.4.3).
-    assert!(tls12.iter().all(|s| tls13.contains(s) != s.is_rsa_pkcs1()));
-    assert!(tls12.contains(&SignatureScheme::RSA_PKCS1_SHA256));
-    assert!(!tls13.iter().any(|s| s.is_rsa_pkcs1()));
-    // Both RSA-PSS families are offered with all three digests, on both
-    // versions (RFC 8446 §4.2.3 defines them for TLS 1.2 as well), and
-    // every offered scheme is one the registry can verify under the
-    // default policy - an offer the receiver would then refuse is
-    // pointless, and a permitted scheme left out of the offer turns a
-    // peer away for no reason.
-    for scheme in [
-        SignatureScheme::RSA_PSS_RSAE_SHA256,
-        SignatureScheme::RSA_PSS_RSAE_SHA384,
-        SignatureScheme::RSA_PSS_RSAE_SHA512,
-        SignatureScheme::RSA_PSS_PSS_SHA256,
-        SignatureScheme::RSA_PSS_PSS_SHA384,
-        SignatureScheme::RSA_PSS_PSS_SHA512,
-    ] {
-        assert!(
-            tls12.contains(&scheme),
-            "{scheme:?} missing from the 1.2 offer"
-        );
-        assert!(
-            tls13.contains(&scheme),
-            "{scheme:?} missing from the 1.3 offer"
-        );
-    }
-    let policy = crate::signature_registry::SignaturePolicy::modern();
-    for scheme in &tls13 {
-        let algo = crate::signature_registry::find_by_tls_scheme(*scheme)
-            .unwrap_or_else(|| panic!("{scheme:?} offered but unknown to the registry"));
-        assert!(
-            policy.permits(crate::signature_registry::Use::Handshake, algo, None),
-            "{scheme:?} offered but not permitted by SignaturePolicy::modern()"
-        );
-    }
-}
-
 /// An ECDSA identity at both ends of TLS 1.2: the server lands on an
 /// `ECDHE_ECDSA` suite and signs its `ServerKeyExchange` under the key's own
 /// scheme, and the client its `CertificateVerify` likewise.

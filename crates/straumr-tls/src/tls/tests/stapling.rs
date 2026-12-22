@@ -140,14 +140,21 @@ fn unreliable(check: OcspCheckError, position: usize, entry: usize) -> Error {
 /// of a verifier with a policy of its own too.
 fn verdict(roots: &RootCertStore, server: &Config) -> Result<(), Error> {
     let (built_in, _) = connect(client(roots), server);
+    assert_eq!(judged(roots, server), built_in);
+    built_in
+}
+
+/// The verdict of a verifier with a policy of its own, on a client that verifies
+/// nothing itself. Such a client always asks for responses, so this one judges all
+/// that the server has.
+fn judged(roots: &RootCertStore, server: &Config) -> Result<(), Error> {
     let delegate = Delegate::new(CertificatePolicy::new(roots.clone()));
     let unchecked = unverifying_client(V13, V13)
         .verification_time(now())
         .certificate_verifier(Arc::<Delegate>::clone(&delegate));
     let (result, _) = connect(unchecked, server);
-    assert_eq!(result, built_in);
-    assert_eq!(delegate.verdict(), Some(built_in.clone()));
-    built_in
+    assert_eq!(delegate.verdict(), Some(result.clone()));
+    result
 }
 
 /// A response on an intermediate of the path is held to what one on the leaf
@@ -204,12 +211,12 @@ fn a_staple_on_an_issuer_is_judged_like_one_on_the_leaf() {
         (
             "of the leaf",
             good.clone(),
-            invalid(OcspCheckError::InvalidSignature),
+            invalid(OcspCheckError::ResponderId),
         ),
         (
             "by itself",
             middle.says(&middle.cert, Says::Good),
-            invalid(OcspCheckError::InvalidSignature),
+            invalid(OcspCheckError::ResponderId),
         ),
     ] {
         let server = server(chain.clone(), &key, vec![good.clone(), staple]);
@@ -364,9 +371,57 @@ fn staples_belong_to_certificates_of_the_path() {
     }
 }
 
-/// A leaf trusted as itself has no issuer that could sign a response. One that
-/// comes with it still has to satisfy (RFC 6066 section 8), so it takes a path
-/// through the CA. What the CA says there is not lost to the pin.
+/// A leaf trusted as itself has no issuer that could sign a response, so a client
+/// whose trust is only of that kind does not ask for one. Nor does it for a
+/// certificate that is its own issuer: who has its key could vouch for it for ever.
+#[test]
+fn a_client_with_nothing_but_pins_asks_for_no_responses() {
+    let ca = Ca::root("staple pins ca");
+    let (leaf, key) = ca.leaf(3);
+    let der = leaf.to_der().to_vec();
+    let own_key = ecdsa_key(b"staple pins own");
+    let own = self_signed(&CertSigner::Ecdsa(&own_key), &validity());
+    let pins = roots_of(&der);
+    let mut both = pins.clone();
+    both.add_der(ca.der()).unwrap();
+    let staple = ca.says(&leaf, Says::Good).unwrap();
+    for v in [ProtocolVersion::TLSv1_2, V13] {
+        for (name, chain, key, roots, asks) in [
+            ("pin", &der, key.clone(), pins.clone(), false),
+            (
+                "self-signed",
+                &own,
+                SigningKey::Ecdsa(own_key.clone()),
+                roots_of(&own),
+                false,
+            ),
+            ("ca", &der, key.clone(), roots_of(&ca.der()), true),
+            ("both", &der, key.clone(), both.clone(), true),
+        ] {
+            // The client of both versions hands its hello on to the TLS 1.2 engine.
+            for highest in [V13, v] {
+                let server = server_builder(v, v, vec![chain.clone()], key.clone())
+                    .stapled_ocsp_response(staple.clone())
+                    .build()
+                    .unwrap();
+                let client = verifying_client(ProtocolVersion::TLSv1_2, highest, roots.clone());
+                let (result, end) = connect(client, &server);
+                assert_eq!(result, Ok(()), "{name} {v:?}");
+                let got = asks.then_some(&staple[..]);
+                assert_eq!(end.peer_ocsp_response(0), got, "{name} {v:?}");
+            }
+        }
+    }
+    // A server that sends one all the same.
+    let unasked = server(vec![der], &key, vec![Some(staple)]);
+    assert_eq!(
+        connect(client(&pins), &unasked).0,
+        Err(Error::UnsupportedExtension)
+    );
+}
+
+/// One that was asked for still has to satisfy (RFC 6066 section 8), so it takes a
+/// path through the CA. What the CA says there is not lost to the pin.
 #[test]
 fn a_staple_on_a_pinned_leaf_needs_its_ca() {
     let ca = Ca::root("staple pin ca");
@@ -400,11 +455,11 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
         (
             Some(by_itself),
             nobody(),
-            Err(unreliable(OcspCheckError::InvalidSignature, 0, 0)),
+            Err(unreliable(OcspCheckError::ResponderId, 0, 0)),
         ),
     ] {
         let server = server(vec![der.clone()], &key, vec![staple]);
-        assert_eq!(verdict(&pin, &server), pinned);
+        assert_eq!(judged(&pin, &server), pinned);
         assert_eq!(verdict(&both, &server), through_ca);
     }
 
@@ -425,8 +480,150 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
     ] {
         let staples = vec![middle.says(&leaf, says)];
         let server = server(vec![der.clone(), middle.der()], &key, staples);
-        assert_eq!(verdict(&pin, &server), nobody());
+        assert_eq!(judged(&pin, &server), nobody());
         assert_eq!(verdict(&both, &server), through_ca);
+    }
+}
+
+/// A responder certificate of `ca`.
+fn responder(ca: &Ca, name: &str, key: &BoxedEcdsaPrivateKey, serial: u64) -> Certificate {
+    Certificate::issue_with_extensions(
+        &CertSigner::Ecdsa(&ca.key),
+        &ca.name,
+        &DistinguishedName::common_name(name),
+        &CertSigner::Ecdsa(key).public_key(),
+        &validity(),
+        serial,
+        &[
+            extension::basic_constraints(false, None),
+            extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]),
+        ],
+    )
+    .unwrap()
+}
+
+/// The response names its signer (RFC 6960 section 4.2.2.3), by its name or by its
+/// key. It is looked for wherever it stands, and where several answer to the name,
+/// as a renewed responder and its predecessor do, one that holds is enough.
+#[test]
+fn a_response_is_judged_by_whoever_it_names() {
+    let ca = Ca::root("staple named ca");
+    let (leaf, key) = ca.leaf(3);
+    let (old_key, new_key) = (ecdsa_key(b"responder old"), ecdsa_key(b"responder new"));
+    let old = responder(&ca, "responder", &old_key, 10);
+    let new = responder(&ca, "responder", &new_key, 11);
+    // The same key again. Lists revoke the one below.
+    let again = responder(&ca, "responder", &new_key, 12);
+    let other = responder(&ca, "somebody", &old_key, 13);
+    let der = |cert: &Certificate| cert.to_der().to_vec();
+    let mut crls = crate::tls::CrlStore::new();
+    let mut list = crate::x509::CrlBuilder::new(&ca.name, now(), None);
+    list.revoke(&[11], now(), None);
+    crls.add(list.sign(&CertSigner::Ecdsa(&ca.key)).unwrap())
+        .unwrap();
+    let roots = roots_of(&ca.der());
+    let refused = |check| Err(unreliable(check, 0, 0));
+    let revoked = || {
+        let reason = OcspRefusal::Responder(Reason::Revoked.into());
+        Err(stapled(Reason::OcspResponse(reason), 0, 0))
+    };
+    let good = || OcspResponseBuilder::good(&leaf, &ca.cert, now(), None).unwrap();
+    for (what, builder, signer, unlisted, listed) in [
+        (
+            "by key",
+            good().delegated_responder_cert(der(&new)),
+            &new_key,
+            Ok(()),
+            revoked(),
+        ),
+        (
+            "by name, the predecessor first",
+            good()
+                .delegated_responder_cert(der(&new))
+                .responder_id_by_name()
+                .embed(der(&old))
+                .embed(der(&other))
+                .embed(vec![0x30, 0]),
+            &new_key,
+            Ok(()),
+            revoked(),
+        ),
+        (
+            "one of two is revoked",
+            good()
+                .delegated_responder_cert(der(&again))
+                .embed(der(&new)),
+            &new_key,
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "signed by somebody else",
+            good().delegated_responder_cert(der(&new)),
+            &old_key,
+            refused(OcspCheckError::InvalidSignature),
+            refused(OcspCheckError::InvalidSignature),
+        ),
+        (
+            "embedded and not named",
+            good().embed(der(&new)),
+            &new_key,
+            refused(OcspCheckError::InvalidSignature),
+            refused(OcspCheckError::InvalidSignature),
+        ),
+    ] {
+        let response = builder.sign(&CertSigner::Ecdsa(signer)).unwrap();
+        assert_eq!(
+            response.check_for_cert(&leaf, &ca.cert, &now()).is_ok(),
+            unlisted.is_ok(),
+            "{what}"
+        );
+        let staple = Some(response.to_der().to_vec());
+        let server = server(vec![der(&leaf)], &key, vec![staple]);
+        assert_eq!(verdict(&roots, &server), unlisted, "{what}");
+        let with_lists = client(&roots).crls(crls.clone());
+        assert_eq!(connect(with_lists, &server).0, listed, "{what}");
+    }
+
+    // Named by neither, whoever signed it.
+    let stranger = Ca::root("staple named stranger");
+    let named = OcspResponseBuilder::good(&leaf, &stranger.cert, now(), None).unwrap();
+    for builder in [named.clone(), named.responder_id_by_name()] {
+        let response = builder.sign(&CertSigner::Ecdsa(&ca.key)).unwrap();
+        let staple = Some(response.to_der().to_vec());
+        let server = server(vec![der(&leaf)], &key, vec![staple]);
+        assert_eq!(
+            verdict(&roots, &server),
+            refused(OcspCheckError::ResponderId)
+        );
+    }
+}
+
+/// A response without nextUpdate counts for a day, the last second included. That
+/// goes for a revocation too, which can be lifted, and refuses for its age.
+#[test]
+fn a_response_without_an_end_counts_for_a_day() {
+    let ca = Ca::root("staple endless ca");
+    let (leaf, key) = ca.leaf(3);
+    let roots = roots_of(&ca.der());
+    let from = Time::utc(2030, 6, 1, 0, 0, 0);
+    let aged = || Err(unreliable(OcspCheckError::MaxAgeExceeded, 0, 0));
+    let day = Time::utc(2030, 6, 2, 0, 0, 0);
+    let later = Time::utc(2030, 6, 2, 0, 0, 1);
+    let good = OcspResponseBuilder::good(&leaf, &ca.cert, from.clone(), None);
+    let revoked =
+        OcspResponseBuilder::revoked(&leaf, &ca.cert, from.clone(), None, from.clone(), None);
+    for (response, fresh) in [
+        (good, Ok(())),
+        (revoked, Err(stapled(Reason::Revoked, 0, 0))),
+    ] {
+        let signed = response.unwrap().sign(&CertSigner::Ecdsa(&ca.key)).unwrap();
+        let staples = vec![Some(signed.to_der().to_vec())];
+        let server = server(vec![leaf.to_der().to_vec()], &key, staples);
+        for (time, expected) in [(&from, &fresh), (&day, &fresh), (&later, &aged())] {
+            let client = client(&roots).verification_time(time.clone());
+            assert_eq!(connect(client, &server).0, *expected, "{time:?}");
+        }
     }
 }
 
@@ -500,7 +697,7 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
             (vec![by], Ok(())),
             (
                 vec![other],
-                Err(unreliable(OcspCheckError::NoMatchingResponse, 0, 0)),
+                Err(unreliable(OcspCheckError::ResponderId, 0, 0)),
             ),
             (vec![by, other], Ok(())),
             (vec![other, by], Ok(())),
@@ -512,12 +709,18 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
         }
     }
 
-    // Three certificates and the response, and lists for all the rest.
+    // Three certificates and the response, and lists for all the rest. By name the
+    // response is about both spellings, and its signature is checked once.
     let clean = crate::x509::CrlBuilder::new(&root.name, now(), None)
         .sign(&CertSigner::Ecdsa(&root.key))
         .unwrap();
     let chain = vec![der, short.der(), plain.der()];
-    let server = server(chain, &key, vec![plain.says(&leaf, Says::Good)]);
+    let by_name = OcspResponseBuilder::good(&leaf, &plain.cert, now(), None)
+        .unwrap()
+        .responder_id_by_name()
+        .sign(&CertSigner::Ecdsa(&plain.key))
+        .unwrap();
+    let server = server(chain, &key, vec![Some(by_name.to_der().to_vec())]);
     let allowance = crate::x509::limits::VERIFY_LIMITS.signatures;
     for (lists, expected) in [
         (allowance - 4, Ok(())),

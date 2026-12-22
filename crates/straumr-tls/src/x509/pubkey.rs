@@ -25,18 +25,6 @@ impl HashId {
         }
     }
 
-    /// The id of the `rsa-pss-pss-*` entry of [`crate::signature_registry`]
-    /// that verifies PSS signatures over this digest (MGF1 with the same
-    /// digest by default; under `verify_with_params` the MGF1 digest and
-    /// the salt length are the signature's).
-    pub fn registry_id(self) -> crate::signature_registry::AlgorithmId {
-        match self {
-            HashId::Sha256 => crate::signature_registry::AlgorithmId::PssPssSha256,
-            HashId::Sha384 => crate::signature_registry::AlgorithmId::PssPssSha384,
-            HashId::Sha512 => crate::signature_registry::AlgorithmId::PssPssSha512,
-        }
-    }
-
     fn from_oid(arcs: &[u64]) -> Option<Self> {
         if arcs == oid::ID_SHA256 {
             Some(HashId::Sha256)
@@ -476,7 +464,9 @@ impl AnyPublicKey {
     ///
     /// `id-RSASSA-PSS` is resolved from the identifier's
     /// `RSASSA-PSS-params` (RFC 4055 §3.1), never from the OID alone: the
-    /// `rsa-pss-pss-<digest>` entry for the *signature's* digest, provided
+    /// entry for the *signature's* digest, `rsa-pss-pss-<digest>` under an
+    /// [`RsaPss`](Self::RsaPss) key and `rsa-pss-rsae-<digest>` under an
+    /// [`Rsa`](Self::Rsa) one as in TLS, provided
     /// the trailer field is 1 (the only one RFC 4055 allows), and - for a
     /// restricted [`RsaPss`](Self::RsaPss) key - provided the parameters
     /// are compatible with the key's ([`PssRestriction::permits_params`]).
@@ -502,12 +492,19 @@ impl AnyPublicKey {
                 // RFC 4055 §3.1: trailerField MUST be 1.
                 return None;
             }
-            if let AnyPublicKey::RsaPss(_, restriction) = self
-                && !restriction.permits_params(p)
-            {
-                return None;
-            }
-            return Some(find_by_id(p.hash.registry_id()));
+            use crate::signature_registry::AlgorithmId as Id;
+            let id = match (self, p.hash) {
+                (AnyPublicKey::RsaPss(_, restriction), _) if !restriction.permits_params(p) => {
+                    return None;
+                }
+                (AnyPublicKey::Rsa(_), HashId::Sha256) => Id::PssRsaeSha256,
+                (AnyPublicKey::Rsa(_), HashId::Sha384) => Id::PssRsaeSha384,
+                (AnyPublicKey::Rsa(_), HashId::Sha512) => Id::PssRsaeSha512,
+                (_, HashId::Sha256) => Id::PssPssSha256,
+                (_, HashId::Sha384) => Id::PssPssSha384,
+                (_, HashId::Sha512) => Id::PssPssSha512,
+            };
+            return Some(find_by_id(id));
         }
         if let AnyPublicKey::RsaPss(_, restriction) = self {
             // RFC 4055 §1.2: the key MUST only be used with RSASSA-PSS. The
@@ -821,7 +818,7 @@ mod tests {
     }
 
     /// RFC 4055 at the `AnyPublicKey` level: an `id-RSASSA-PSS` signature
-    /// dispatches to the `rsa-pss-pss-*` entry for the digest *its
+    /// dispatches to the entry for the form of the key and the digest *its
     /// parameters* name, a PSS-restricted key refuses every PKCS#1 v1.5 OID
     /// and any PSS parameters incompatible with its restriction (§3.3:
     /// digest equal, salt at least the key's), an identifier without
@@ -892,17 +889,17 @@ mod tests {
             (
                 &plain,
                 &alg256,
-                Some(crate::signature_registry::AlgorithmId::PssPssSha256),
+                Some(crate::signature_registry::AlgorithmId::PssRsaeSha256),
             ),
             (
                 &plain,
                 &alg384,
-                Some(crate::signature_registry::AlgorithmId::PssPssSha384),
+                Some(crate::signature_registry::AlgorithmId::PssRsaeSha384),
             ),
             (
                 &plain,
                 &alg256_salt20,
-                Some(crate::signature_registry::AlgorithmId::PssPssSha256),
+                Some(crate::signature_registry::AlgorithmId::PssRsaeSha256),
             ),
             // No parameters = SHA-1 defaults: nothing implements them.
             (&unrestricted, &bare, None),
@@ -998,11 +995,13 @@ mod tests {
         let pss256_mgf384 = PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest)
             .sign(&sk, b"hi", &mut rng)
             .unwrap();
-        for k in [&plain, &unrestricted, &odd] {
-            assert_eq!(
-                k.signature_algorithm(&odd_alg).unwrap().id(),
-                crate::signature_registry::AlgorithmId::PssPssSha256
-            );
+        use crate::signature_registry::AlgorithmId as Id;
+        for (k, id) in [
+            (&plain, Id::PssRsaeSha256),
+            (&unrestricted, Id::PssPssSha256),
+            (&odd, Id::PssPssSha256),
+        ] {
+            assert_eq!(k.signature_algorithm(&odd_alg).unwrap().id(), id);
             k.verify(&odd_alg, b"hi", &pss256_mgf384).unwrap();
             assert!(k.verify(&odd_alg, b"hi", &pss256).is_err());
             assert!(k.verify(&odd_alg, b"other", &pss256_mgf384).is_err());

@@ -1,7 +1,8 @@
+use crate::signature_registry::Use;
 use crate::tls::codec::{CertificateFormat, CertificateList};
 use crate::tls::conn::records;
 use crate::tls::{
-    Error,
+    Error, Versions,
     codec::{SignatureScheme, extension as ext},
 };
 use alloc::vec;
@@ -71,9 +72,11 @@ fn receive_limits_and_progress() {
 #[test]
 fn signature_lists_have_distinct_scopes() {
     let policy = crate::signature_registry::SignaturePolicy::modern();
-    let v13 = ext::handshake_schemes(&policy, false);
-    let both = ext::handshake_schemes(&policy, true);
-    let chain = ext::parse_signature_algorithms(&ext::certificate_schemes(&policy).1).unwrap();
+    let v13 = policy.schemes(Versions::Tls13, Use::Handshake);
+    let both = policy.schemes(Versions::Both, Use::Handshake);
+    assert_eq!(policy.schemes(Versions::Tls12, Use::Handshake), both);
+    let chain = ext::certificate_schemes(&policy, Versions::Tls13).1;
+    let chain = ext::parse_signature_algorithms(&chain).unwrap();
     for scheme in [
         SignatureScheme::RSA_PKCS1_SHA256,
         SignatureScheme::RSA_PKCS1_SHA384,

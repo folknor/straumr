@@ -16,6 +16,7 @@ use crate::tls::SupportedCipherSuite;
 
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey};
 use crate::rng::RngCore;
+use crate::signature_registry::Use;
 use crate::tls::ReferenceName;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
@@ -28,7 +29,7 @@ use crate::tls::crypto::{
     finished_verify_data, kex, lookup_suite, tls_exporter, verify_signature,
 };
 use crate::tls::groups;
-use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
+use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey, Versions};
 #[cfg(test)]
 use crate::tls::{RootCertStore, crypto::HashAlg};
 use alloc::sync::Arc;
@@ -286,14 +287,14 @@ impl ClientConnection {
     }
 
     /// Number of post-handshake `KeyUpdate` messages received from the server.
-    pub fn peer_key_updates(&self) -> u32 {
+    pub fn peer_key_updates(&self) -> u64 {
         self.core.traffic().map_or(0, TrafficSecrets::received)
     }
 
     /// Number of `KeyUpdate` messages this client has sent (explicit
     /// [`request_key_update`](Self::request_key_update) calls and the
     /// automatic pre-limit rekeys alike).
-    pub fn sent_key_updates(&self) -> u32 {
+    pub fn sent_key_updates(&self) -> u64 {
         self.core.traffic().map_or(0, TrafficSecrets::sent)
     }
 
@@ -532,6 +533,12 @@ impl ClientConnection {
         extra_extensions: &[crate::tls::codec::RawExtension],
     ) -> Result<(Vec<u8>, Vec<ExtensionType>), Error> {
         let offer_tls12 = self.offer_tls12;
+        let versions = if offer_tls12 {
+            Versions::Both
+        } else {
+            Versions::Tls13
+        };
+        let policy = &self.config.common.signature_policy;
         // The caller prepares key shares before building the hello.
         let mut key_shares = Vec::new();
         for &g in share_groups {
@@ -545,11 +552,8 @@ impl ClientConnection {
         }
         let mut extensions = alloc::vec![
             ext::supported_groups_list(groups),
-            ext::signature_algorithms_list(&ext::handshake_schemes(
-                &self.config.common.signature_policy,
-                offer_tls12
-            )),
-            ext::certificate_schemes(&self.config.common.signature_policy),
+            ext::signature_algorithms_list(&policy.schemes(versions, Use::Handshake)),
+            ext::certificate_schemes(policy, versions),
             if offer_tls12 {
                 // Offer both 1.3 and 1.2 so a 1.2-only server can negotiate.
                 ext::client_supported_versions_with_tls12()
@@ -591,11 +595,13 @@ impl ClientConnection {
             let bytes = self.config.test_wire_record_limit.unwrap_or(bytes);
             extensions.push(ext::record_size_limit(bytes));
         }
-        // RFC 6066 §8: opt into OCSP stapling. We advertise unconditionally;
-        // the server stapes only if it has a response provisioned, and on
+        // RFC 6066 §8: opt into OCSP stapling. The server staples only if it has a
+        // response provisioned, and on
         // TLS 1.3 the staple rides in the leaf `CertificateEntry`'s per-cert
         // `status_request` extension (RFC 8446 §4.4.2.1).
-        extensions.push(ext::status_request_ocsp());
+        if self.config.common.requests_ocsp() {
+            extensions.push(ext::status_request_ocsp());
+        }
         // Not a registered extension, so only sent when asked for.
         if self.config.common.request_stapled_crl {
             extensions.push(ext::stapled_crl_request());
@@ -818,9 +824,8 @@ impl ClientConnection {
         }
     }
 
-    /// Requests a key update from the peer. The write side rolls forward
-    /// immediately; the read side rolls forward when the peer replies with
-    /// its own `KeyUpdate(not_requested)`.
+    /// Rolls the write side forward immediately, and requests a key update from
+    /// the peer unless an earlier request is unanswered.
     ///
     /// Returns `Err(InappropriateState)` if called before the handshake
     /// completes.
@@ -829,6 +834,11 @@ impl ClientConnection {
             return Err(Error::InappropriateState);
         }
         self.core.request_key_update()
+    }
+
+    #[cfg(test)]
+    pub(super) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
+        self.core.emit_key_update_for_test()
     }
 
     fn on_server_hello(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
@@ -1428,7 +1438,11 @@ impl ClientConnection {
         // verify that the signature algorithm was one offered in
         // `signature_algorithms`." A scheme we never advertised is a
         // protocol violation - reject it before any verification work.
-        if !ext::handshake_schemes(&self.config.common.signature_policy, false).contains(&scheme) {
+        let policy = &self.config.common.signature_policy;
+        if !policy
+            .schemes(Versions::Tls13, Use::Handshake)
+            .contains(&scheme)
+        {
             return Err(Error::IllegalParameter);
         }
 
@@ -1451,6 +1465,7 @@ impl ClientConnection {
         let th = self.core.transcript.current_hash();
         let content = certificate_verify_content(true, th.as_slice());
         verify_signature(
+            ProtocolVersion::TLSv1_3,
             scheme,
             &leaf_key,
             &content,
@@ -2189,7 +2204,9 @@ mod tests {
         ];
         for (index, (entries, expected)) in cases.iter().enumerate() {
             let mut rng = HmacDrbg::<Sha256>::new(b"certificate-extensions", b"nonce", &[]);
-            let config = ClientConfig::new(RootCertStore::new());
+            // Without a CA to trust it would not ask for OCSP responses.
+            let config = ClientConfig::new(RootCertStore::new())
+                .configure(|opts| opts.chain_status = crate::tls::config::ChainStatus::Unchecked);
             let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
             client.state = State::WaitCertificate;
             let body = certificate_body(entries);

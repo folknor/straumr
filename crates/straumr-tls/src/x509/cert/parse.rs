@@ -1627,7 +1627,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// is the one its `RSASSA-PSS-params` name. A CA certified as plain
     /// `rsaEncryption` issuing with PSS-SHA-384 / SHA-512 verifies (this
     /// used to be verified as SHA-256 and fail), the dispatch entry is the
-    /// one for the signature's digest, the PSS forms of the issuer key apply
+    /// one for the signature's digest and the form of the key, the PSS forms of the issuer key apply
     /// their restriction to the same parameters, and two-phase issuance
     /// writes the identical identifier.
     #[test]
@@ -1649,17 +1649,17 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         for (hash, id, alg_id) in [
             (
                 crate::hash::HashId::Sha256,
-                crate::signature_registry::AlgorithmId::PssPssSha256,
+                crate::signature_registry::AlgorithmId::PssRsaeSha256,
                 SignatureAlgId::RsaPssSha256,
             ),
             (
                 crate::hash::HashId::Sha384,
-                crate::signature_registry::AlgorithmId::PssPssSha384,
+                crate::signature_registry::AlgorithmId::PssRsaeSha384,
                 SignatureAlgId::RsaPssSha384,
             ),
             (
                 crate::hash::HashId::Sha512,
-                crate::signature_registry::AlgorithmId::PssPssSha512,
+                crate::signature_registry::AlgorithmId::PssRsaeSha512,
                 SignatureAlgId::RsaPssSha512,
             ),
         ] {
@@ -1684,7 +1684,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             leaf.verify_signature_with(&ca_rsa).unwrap();
             let algo = ca_rsa.signature_algorithm(&alg).unwrap();
             assert_eq!(algo.id(), id);
-            assert!(policy.permits(crate::signature_registry::Use::Chain, algo, Some(&ca_rsa)));
+            assert!(policy.permits(crate::signature_registry::Use::Chain, algo, &ca_rsa));
             // The PSS forms of the issuer key: unrestricted and pinned to
             // the signature's parameter set accept, pinned elsewhere refuses.
             leaf.verify_signature_with(&AnyPublicKey::RsaPss(
@@ -1909,14 +1909,15 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             &pss_key,
             AnyPublicKey::RsaPss(_, r) if *r == PssRestriction::for_hash(crate::hash::HashId::Sha384)
         ));
-        for (cert, key) in [(&rsae, &rsae_key), (&pss, &pss_key)] {
+        use crate::signature_registry::AlgorithmId as Id;
+        for (cert, key, id) in [
+            (&rsae, &rsae_key, Id::PssRsaeSha384),
+            (&pss, &pss_key, Id::PssPssSha384),
+        ] {
             assert_eq!(cert.signature_algorithm().unwrap(), want);
             cert.check_signature_algid_consistent().unwrap();
             cert.verify_signature_with(key).unwrap();
-            assert_eq!(
-                key.signature_algorithm(&want).unwrap().id(),
-                crate::signature_registry::AlgorithmId::PssPssSha384
-            );
+            assert_eq!(key.signature_algorithm(&want).unwrap().id(), id);
             let mut der = cert.to_der().to_vec();
             let i = der.len() / 2;
             der[i] ^= 0x01;

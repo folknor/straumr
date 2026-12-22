@@ -76,6 +76,8 @@ pub struct RootCertStore {
     /// Indices into `anchors` by subject `Name` DER, in insertion order.
     by_subject: Arc<BTreeMap<Vec<u8>, Vec<usize>>>,
     distrusted: Arc<Distrust>,
+    /// Whether any anchor may issue certificates.
+    has_issuer: bool,
 }
 
 /// The distrust list of a [`RootCertStore`]: SHA-256 hashes of refused
@@ -152,7 +154,7 @@ impl RootCertStore {
             .entry(subject_der.clone())
             .or_default()
             .push(self.anchors.len());
-        Arc::make_mut(&mut self.anchors).push(TrustAnchor {
+        let anchor = TrustAnchor {
             subject_der,
             key: IssuerKey::new(key),
             spki_der,
@@ -160,8 +162,16 @@ impl RootCertStore {
             constraints,
             key_usage,
             policy_limits,
-        });
+        };
+        self.has_issuer |= anchor.issues();
+        Arc::make_mut(&mut self.anchors).push(anchor);
         Ok(())
+    }
+
+    /// Whether anybody here may issue certificates. All others are trusted as
+    /// themselves.
+    pub(crate) fn has_issuer(&self) -> bool {
+        self.has_issuer
     }
 
     /// The number of trust anchors held.

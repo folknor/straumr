@@ -255,11 +255,20 @@ impl Work {
 pub(super) struct SignatureWork {
     remaining: usize,
     crls: Vec<(CrlId, Fingerprint, bool)>,
-    /// Whether a delegated responder signed the response of a chain entry, by
-    /// the key it was authenticated under. The entry fixes the response and
+    /// Whether one of those the response of a chain entry may be signed by did sign
+    /// it: the issuer (`None`) or a certificate in the response, by its position
+    /// there. The issuer goes by its key. The entry fixes the response and
     /// the certificate it came with, and that one the name of its issuer. Time
-    /// and policy are fixed for the search.
-    staples: Vec<(usize, Fingerprint, Result<bool, CertificateReason>)>,
+    /// and policy are fixed for the search. Who comes into question is not part
+    /// of it, since that depends on how the issuer's key is spelled.
+    staples: Vec<StapleVerdict>,
+}
+
+struct StapleVerdict {
+    entry: usize,
+    signer: Option<usize>,
+    issuer: Fingerprint,
+    verdict: Result<(), CertificateReason>,
 }
 
 impl SignatureWork {
@@ -287,27 +296,33 @@ impl SignatureWork {
         Ok(ok)
     }
 
-    /// `authenticate` once for each response and issuer key. It is handed
+    /// `authenticate` once for each response, signer and issuer key. It is handed
     /// what to call before each signature check. Running out of signatures is
     /// no verdict on the response.
     pub fn authenticate_staple(
         &mut self,
         entry: usize,
-        digest: Fingerprint,
+        signer: Option<usize>,
+        issuer: Fingerprint,
         authenticate: impl FnOnce(
             &mut dyn FnMut() -> Result<(), CertificateReason>,
-        ) -> Result<bool, CertificateReason>,
-    ) -> Result<bool, CertificateReason> {
-        if let Some((_, _, verdict)) = self
+        ) -> Result<(), CertificateReason>,
+    ) -> Result<(), CertificateReason> {
+        if let Some(known) = self
             .staples
             .iter()
-            .find(|(i, k, _)| *i == entry && *k == digest)
+            .find(|k| k.entry == entry && k.signer == signer && k.issuer == issuer)
         {
-            return verdict.clone();
+            return known.verdict.clone();
         }
         let verdict = authenticate(&mut || self.charge());
         if !matches!(verdict, Err(CertificateReason::Limit(_))) {
-            self.staples.push((entry, digest, verdict.clone()));
+            self.staples.push(StapleVerdict {
+                entry,
+                signer,
+                issuer,
+                verdict: verdict.clone(),
+            });
         }
         verdict
     }

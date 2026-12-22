@@ -20,9 +20,9 @@ use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
 
 use super::records::RecordBuffers;
-use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
+use crate::tls::limits::{MAX_CONSECUTIVE_KEY_UPDATES, MAX_SENT_KEY_UPDATES};
 
 /// The five bytes in front of every record.
 const RECORD_HEADER_LEN: usize = 5;
@@ -155,20 +155,24 @@ pub(crate) struct TrafficSecrets {
     /// under the key an update retires.
     consecutive: u32,
     /// `KeyUpdate`s received from / sent to the peer.
-    received: u32,
-    sent: u32,
-    /// RFC 8446 §4.6.3: the peer sent `KeyUpdate(update_requested)` and we
+    received: u64,
+    sent: u64,
+    /// RFC 9846 §4.7.3: the peer sent `KeyUpdate(update_requested)` and we
     /// owe it a `KeyUpdate` of our own "prior to sending [our] next
-    /// Application Data record". The obligation is discharged once -
-    /// however many requests arrived - at the end of the processing drain
-    /// or before the next application record. Replying per request let a
-    /// peer interleaving `[empty application_data, KeyUpdate(update_requested)]`
-    /// (which keeps resetting the flood guard) make us rotate our write key
-    /// and queue one outbound record per inbound request, growing the output
-    /// buffer without bound while it never reads. Cleared, and never set
-    /// again, once our `close_notify` is queued: a closed write side sends
-    /// nothing more.
+    /// Application Data record", one however many requests arrived. It goes out
+    /// at the end of the processing drain, or, if we have answered already since
+    /// our last application record, only right before the next one. So whoever
+    /// is silent answers once. With an answer for each request a peer could make
+    /// us queue output without bound while it never reads, and our updates,
+    /// with nothing between them, would look like a flood to it. Cleared, and
+    /// never set again, once our `close_notify` is queued: a closed write side
+    /// sends nothing more.
     reply_pending: bool,
+    /// We sent an update that answers since our last application record.
+    answered: bool,
+    /// We asked the peer for an update and have received none since. We may not
+    /// ask again before (RFC 9846 §4.7.3).
+    asked: bool,
 }
 
 impl TrafficSecrets {
@@ -181,7 +185,14 @@ impl TrafficSecrets {
             received: 0,
             sent: 0,
             reply_pending: false,
+            answered: false,
+            asked: false,
         }
+    }
+
+    /// Whether an answer is owed that does not wait for application data.
+    fn reply_is_due(&self) -> bool {
+        self.reply_pending && !self.answered
     }
 
     pub(crate) fn read_secret(&self) -> &Secret {
@@ -192,11 +203,11 @@ impl TrafficSecrets {
         &self.write
     }
 
-    pub(crate) fn received(&self) -> u32 {
+    pub(crate) fn received(&self) -> u64 {
         self.received
     }
 
-    pub(crate) fn sent(&self) -> u32 {
+    pub(crate) fn sent(&self) -> u64 {
         self.sent
     }
 }
@@ -546,6 +557,9 @@ impl ConnectionCore {
             self.before_application_record()?;
             self.emit_one_record(ContentType::ApplicationData, fragment);
             self.check_write_error()?;
+            if let Some(traffic) = self.traffic.as_mut() {
+                traffic.answered = false;
+            }
         }
         Ok(())
     }
@@ -564,11 +578,8 @@ impl ConnectionCore {
     /// soft-limit check is moot), or the automatic one once the per-key
     /// record budget is nearly spent.
     fn before_application_record(&mut self) -> Result<(), Error> {
-        let Some(traffic) = self.traffic.as_mut() else {
-            return Ok(());
-        };
-        if core::mem::take(&mut traffic.reply_pending) {
-            return self.emit_key_update(false);
+        if self.traffic.as_ref().is_some_and(|t| t.reply_pending) {
+            return self.reply_to_key_update();
         }
         if self
             .write_seq()
@@ -580,34 +591,53 @@ impl ConnectionCore {
     }
 
     /// Answers, with one `KeyUpdate`, every request of the drain that just
-    /// ended.
+    /// ended, unless we have answered since our last application record: then
+    /// the next one is preceded by the answer.
     pub(super) fn discharge_key_update_reply(&mut self) -> Result<(), Error> {
-        let owed = self
+        if self
             .traffic
-            .as_mut()
-            .is_some_and(|traffic| core::mem::take(&mut traffic.reply_pending));
-        if owed {
-            self.emit_key_update(false)
+            .as_ref()
+            .is_some_and(TrafficSecrets::reply_is_due)
+        {
+            self.reply_to_key_update()
         } else {
             Ok(())
         }
     }
 
-    /// Sends `KeyUpdate(update_requested)`: our write key rolls forward now,
-    /// the peer's when it answers. `InappropriateState` before the
-    /// application keys exist or once our `close_notify` is queued.
-    pub(crate) fn request_key_update(&mut self) -> Result<(), Error> {
-        if self.sent_close_notify || self.traffic.is_none() {
-            return Err(Error::InappropriateState);
+    /// The update that is owed. A sender that has no more of them ignores that
+    /// it was asked (RFC 9846 §4.7.3).
+    fn reply_to_key_update(&mut self) -> Result<(), Error> {
+        if let Some(traffic) = self.traffic.as_mut()
+            && traffic.sent >= MAX_SENT_KEY_UPDATES
+        {
+            traffic.reply_pending = false;
+            return Ok(());
         }
-        self.emit_key_update(true)
+        self.emit_key_update(false)
     }
 
-    /// Test hook: a `KeyUpdate` with none of the sender-side checks, to
-    /// exercise the peer's handling of one it must ignore.
+    /// Rolls our write key forward now, and asks the peer for the same unless an
+    /// earlier request is still unanswered. `InappropriateState` before the
+    /// application keys exist or once our `close_notify` is queued.
+    pub(crate) fn request_key_update(&mut self) -> Result<(), Error> {
+        if self.sent_close_notify {
+            return Err(Error::InappropriateState);
+        }
+        let traffic = self.traffic.as_ref().ok_or(Error::InappropriateState)?;
+        self.emit_key_update(!traffic.asked)
+    }
+
+    /// Test hook: a `KeyUpdate(update_requested)` with none of the sender-side
+    /// checks, for a peer that asks again and again, or after its goodbye.
     #[cfg(test)]
     pub(crate) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
         self.emit_key_update(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_eager_key_update_for_test(&mut self) {
+        self.emit_key_update(false).unwrap();
     }
 
     /// Emits a `KeyUpdate` under the *current* write key, then steps the
@@ -615,8 +645,9 @@ impl ConnectionCore {
     /// SHALL send all its traffic using the next generation of keys"). The
     /// new key is installed only once the message is queued.
     fn emit_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
-        if self.traffic.is_none() {
-            return Err(Error::InappropriateState);
+        let traffic = self.traffic.as_ref().ok_or(Error::InappropriateState)?;
+        if traffic.sent >= MAX_SENT_KEY_UPDATES {
+            return Err(Error::TooManyRecords);
         }
         self.check_write_error()?;
         let ku = KeyUpdate {
@@ -628,7 +659,14 @@ impl ConnectionCore {
         let next = next_traffic_secret(traffic.suite.hash, &traffic.write);
         self.write = Some(traffic.suite.crypter(&next));
         traffic.write = next;
-        traffic.sent = traffic.sent.saturating_add(1);
+        traffic.sent += 1;
+        if request_peer_update {
+            traffic.asked = true;
+        } else {
+            // Whatever it was sent for, it answers.
+            traffic.reply_pending = false;
+            traffic.answered = true;
+        }
         Ok(())
     }
 
@@ -642,7 +680,8 @@ impl ConnectionCore {
     /// reads can stream them back to back. A `KeyUpdate` that was the only
     /// record under the key it retires extends the run; any other traffic
     /// under that key resets it. Past the limit the connection is failed as
-    /// `PeerFlood`.
+    /// `PeerFlood`. One update that may be the answer to a request of ours is
+    /// not counted. Nothing tells whether it is.
     pub(crate) fn receive_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
         let ku = KeyUpdate::decode(body)?;
         if ku.request_update {
@@ -653,7 +692,10 @@ impl ConnectionCore {
         if under_retired_key > 1 {
             traffic.consecutive = 0;
         }
-        traffic.consecutive = traffic.consecutive.saturating_add(1);
+        let answer = core::mem::take(&mut traffic.asked) && !ku.request_update;
+        if !answer {
+            traffic.consecutive = traffic.consecutive.saturating_add(1);
+        }
         if traffic.consecutive > MAX_CONSECUTIVE_KEY_UPDATES {
             return Err(Error::PeerFlood);
         }
@@ -669,7 +711,7 @@ impl ConnectionCore {
         *read = crypter;
         let traffic = self.traffic.as_mut().ok_or(Error::IllegalParameter)?;
         traffic.read = next;
-        // Owe the peer our own KeyUpdate (not_requested - RFC 8446 §4.6.3
+        // Owe the peer our own KeyUpdate (not_requested - RFC 9846 §4.7.3
         // permits only one round of request). A half-closed sender has no
         // next application record: accept the peer's new read epoch
         // without reopening the write side.
@@ -1523,6 +1565,26 @@ mod tests {
         assert!(core.write_tls().is_empty());
         assert!(!queued.is_empty());
         assert_eq!(core.traffic().unwrap().sent(), 0);
+    }
+
+    /// RFC 9846 §4.7.3: a sender has 2^48-1 updates. With none left it cannot
+    /// rekey, and passes over a request, but goes on sending.
+    #[test]
+    fn there_is_a_last_key_update() {
+        let secret = Secret::new(&[0x9au8; 32]);
+        let mut core = application_core(&secret);
+        core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES - 1;
+        core.request_key_update().unwrap();
+        assert_eq!(core.request_key_update(), Err(Error::TooManyRecords));
+        assert_eq!(core.traffic().unwrap().sent(), MAX_SENT_KEY_UPDATES);
+        core.write_tls();
+        for _ in 0..2 {
+            core.traffic.as_mut().unwrap().reply_pending = true;
+            core.discharge_key_update_reply().unwrap();
+            assert!(core.write_tls().is_empty());
+            core.send_application_data(b"x").unwrap();
+            assert!(!core.write_tls().is_empty());
+        }
     }
 
     /// RFC 8446 §5.1: a plaintext record longer than 2^14 bytes is a

@@ -12,9 +12,7 @@ use crate::ec::CurveId;
 use crate::hash::{HashId, Sha256, Sha384, Sha512};
 use crate::rng::RngCore;
 use crate::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, Pkcs1Digest, PssSalt, PssSpec};
-use crate::signature_registry::{
-    SignatureAlgorithm, SignaturePolicy, find_by_id, find_by_tls_scheme,
-};
+use crate::signature_registry::{SignaturePolicy, Use, find_by_id, find_by_tls_scheme, operation};
 use crate::tls::Error;
 use crate::tls::codec::SignatureScheme;
 use crate::tls::{ProtocolVersion, SigningKey};
@@ -262,18 +260,14 @@ impl SigningKey {
                     .collect()
             }
             Self::Ecdsa(key) => alloc::vec![crate::signature_registry::ecdsa_scheme(key.curve())],
-            Self::External { schemes } => {
-                let supported = crate::tls::codec::extension::offered_signature_schemes();
-                schemes
-                    .iter()
-                    .copied()
-                    .filter(|&s| {
-                        supported.contains(&s)
-                            && !s.is_rsa_pkcs1()
-                            && leaf.is_none_or(|form| leaf_permits_scheme(form, s))
-                    })
-                    .collect()
-            }
+            Self::External { schemes } => schemes
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    find_by_tls_scheme(version, Use::Handshake, s).is_some()
+                        && leaf.is_none_or(|form| leaf_permits_scheme(form, s))
+                })
+                .collect(),
         }
     }
 
@@ -320,30 +314,6 @@ impl SigningKey {
     }
 }
 
-/// The `supported_signature_algorithms` a TLS 1.2 server lists in its
-/// `CertificateRequest` (RFC 5246 §7.4.4): every TLS scheme of every
-/// registry algorithm `policy` permits, in registry order, keeping only the
-/// schemes TLS 1.2 defines ([`is_tls12_signature_scheme`]). The client's
-/// `CertificateVerify` scheme is then checked against this list
-/// (§7.4.8).
-///
-/// Only the whitelist is consulted: key sizes can only be judged against a
-/// concrete key, which happens when the chain is verified.
-pub(crate) fn tls12_certificate_request_schemes(policy: &SignaturePolicy) -> Vec<SignatureScheme> {
-    let mut out: Vec<SignatureScheme> = Vec::new();
-    for algo in crate::signature_registry::ALGORITHMS {
-        if !policy.permits(crate::signature_registry::Use::Handshake, *algo, None) {
-            continue;
-        }
-        for &s in algo.tls_schemes() {
-            if is_tls12_signature_scheme(s) && !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
-    out
-}
-
 /// Signs `content` with a client identity's in-process `key` under `scheme`,
 /// for the client `CertificateVerify` of every engine: the context-bound
 /// transcript hash of (D)TLS 1.3 (RFC 8446 §4.4.3), the raw handshake
@@ -368,114 +338,41 @@ pub(crate) fn sign_client_certificate_verify(
     key.sign(version, scheme, content, rng.as_mut())
 }
 
-/// Verifies a TLS 1.3 handshake signature of `message` under `key`, dispatching
-/// through [`crate::signature_registry`] on `scheme`.
+/// Verifies a handshake signature of `message` under `key`: a `CertificateVerify`, or
+/// the signature of a TLS 1.2 `ServerKeyExchange`. What `scheme` stands for in
+/// `version` is for [`find_by_tls_scheme`] to say, as for the offer.
 ///
-/// `policy` gates the scheme: a scheme not on its whitelist (even one in the
-/// registry) is rejected with [`Error::DisallowedSignature`].
-///
-/// Returns [`Error::PeerMisbehaved`] if the scheme is unsupported by the
-/// registry or does not match the key type - including the RFC 8446 §4.2.3
-/// SPKI-form rule: `rsa_pss_rsae_*` only under a key certified as
-/// `rsaEncryption`, `rsa_pss_pss_*` only under one certified as
-/// `id-RSASSA-PSS` - [`Error::Decode`] if the signature wire format is
-/// malformed, and [`Error::DecryptError`] if the signature is otherwise
-/// invalid (§4.4.3).
+/// * [`Error::PeerMisbehaved`] (`illegal_parameter`): the version does not define the
+///   scheme, nothing here verifies it, or it does not fit the key. That includes
+///   the form of an RSA key: `rsa_pss_rsae_*` is only for one certified as
+///   `rsaEncryption`, `rsa_pss_pss_*` for one certified as `id-RSASSA-PSS`.
+/// * [`Error::DisallowedSignature`]: `policy` permits this algorithm not at all, or
+///   not with this key. It names what would have to be permitted.
+/// * [`Error::Decode`]: the signature is malformed.
+/// * [`Error::DecryptError`]: it is not the signature (RFC 5246 §7.2.2, RFC 8446
+///   §4.4.3).
 pub(crate) fn verify_signature(
+    version: ProtocolVersion,
     scheme: SignatureScheme,
     key: &AnyPublicKey,
     message: &[u8],
     signature: &[u8],
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
-    let algo = find_by_tls_scheme(scheme).ok_or(Error::PeerMisbehaved)?;
-    verify_with(algo, scheme, key, message, signature, policy)
-}
-
-/// Whether `scheme` is defined as a TLS 1.2 handshake signature, i.e. may
-/// appear in a `ServerKeyExchange` or a `CertificateVerify` of that version:
-///
-/// * the RFC 5246 §7.4.1.4.1 `SignatureAndHashAlgorithm` pairs over RSA
-///   PKCS#1 v1.5 (signature 1) and ECDSA (signature 3) with SHA-1 through
-///   SHA-512 (hash 2..=6) - which of them is *accepted* is the
-///   [`SignaturePolicy`]'s call;
-/// * the six RSASSA-PSS schemes, which RFC 8446 §4.2.3 defines for TLS 1.2
-///   as well;
-/// * `ed25519` (0x0807) and `ed448` (0x0808): RFC 8422 §5.1.3 writes them as
-///   the pairs (8, 7) and (8, 8), hash 8 being "Intrinsic".
-///
-/// Everything else is closed: the RFC 8734 Brainpool code points ("MUST NOT
-/// be used in TLS 1.2", §2), ML-DSA (draft-ietf-tls-mldsa: TLS 1.3 only; a
-/// peer that uses one in a TLS 1.2 `ServerKeyExchange` or
-/// `CertificateVerify` is answered with `illegal_parameter`), and any code
-/// point this crate does not know.
-pub(crate) fn is_tls12_signature_scheme(scheme: SignatureScheme) -> bool {
-    let [hash, signature] = scheme.0.to_be_bytes();
-    match hash {
-        2..=6 => matches!(signature, 1 | 3),
-        8 => matches!(signature, 0x04..=0x0b),
-        _ => false,
+    let algorithm = find_by_tls_scheme(version, Use::Handshake, scheme)
+        .and_then(|algo| operation(Use::Handshake, algo.id(), key))
+        .ok_or(Error::PeerMisbehaved)?;
+    if policy.check(Use::Handshake, algorithm, key).is_err() {
+        return Err(Error::DisallowedSignature { scheme, algorithm });
     }
-}
-
-/// The registry entry a TLS 1.2 handshake signature under `scheme` is
-/// verified with, or `None` for a scheme that version does not define or the
-/// registry cannot verify.
-///
-/// RFC 5246 §7.4.1.4.1: the two-byte scheme is a `SignatureAndHashAlgorithm`
-/// pair, and for ECDSA the pair names a hash only - `(sha256, ecdsa)` is
-/// valid under a P-384 key, which is what wolfSSL signs its
-/// `ServerKeyExchange` with. TLS 1.3 gave the same code points curve-pinned
-/// meanings (RFC 8446 §4.2.3, which also says a TLS 1.3 implementation
-/// negotiating 1.2 "MUST behave in accordance with the requirements of
-/// [RFC5246]"), so the ECDSA schemes go to the OID-keyed any-curve entries.
-/// The RSA schemes mean the same thing in both versions. EdDSA has no registry
-/// entry here, so its schemes verify nothing.
-fn tls12_registry_entry(scheme: SignatureScheme) -> Option<&'static dyn SignatureAlgorithm> {
-    if !is_tls12_signature_scheme(scheme) {
-        return None;
+    match find_by_id(algorithm).verify(key, message, signature) {
+        Ok(()) => Ok(()),
+        Err(X509Error::UnsupportedAlgorithm) => Err(Error::PeerMisbehaved),
+        Err(X509Error::Malformed | X509Error::Ec(crate::ec::Error::Malformed)) => {
+            Err(Error::Decode)
+        }
+        Err(_) => Err(Error::DecryptError),
     }
-    match scheme {
-        SignatureScheme::ECDSA_SECP256R1_SHA256 => Some(find_by_id(
-            crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve,
-        )),
-        SignatureScheme::ECDSA_SECP384R1_SHA384 => Some(find_by_id(
-            crate::signature_registry::AlgorithmId::EcdsaSha384AnyCurve,
-        )),
-        SignatureScheme::ECDSA_SECP521R1_SHA512 => Some(find_by_id(
-            crate::signature_registry::AlgorithmId::EcdsaSha512AnyCurve,
-        )),
-        // `(sha512, rsa)`: RFC 8446 left the TLS 1.3 registry entry without a
-        // code point, but the RFC 5246 pair is valid in 1.2 (the policy
-        // decides whether it is accepted).
-        SignatureScheme::RSA_PKCS1_SHA512 => Some(find_by_id(
-            crate::signature_registry::AlgorithmId::Pkcs1Sha512,
-        )),
-        _ => find_by_tls_scheme(scheme),
-    }
-}
-
-/// [`verify_signature`] under TLS 1.2 rules: `scheme` must be one that
-/// version defines ([`is_tls12_signature_scheme`]; anything else -
-/// Brainpool-TLS-1.3, ML-DSA, unknown - is [`Error::PeerMisbehaved`], i.e.
-/// `illegal_parameter`), and the ECDSA schemes are hash/signature pairs valid
-/// under any curve the policy's floor admits (see [`tls12_registry_entry`]).
-///
-/// A scheme this crate does not verify, EdDSA included, or one that does not
-/// fit the key is [`Error::PeerMisbehaved`]; a signature that does not
-/// verify is [`Error::DecryptError`] (RFC 5246 §7.2.2 `decrypt_error`:
-/// "unable to correctly verify a signature"); a malformed one (bad DER for
-/// ECDSA) is [`Error::Decode`]; a scheme or key the
-/// policy refuses is [`Error::DisallowedSignature`].
-pub(crate) fn verify_signature_tls12(
-    scheme: SignatureScheme,
-    key: &AnyPublicKey,
-    message: &[u8],
-    signature: &[u8],
-    policy: &SignaturePolicy,
-) -> Result<(), Error> {
-    let algo = tls12_registry_entry(scheme).ok_or(Error::PeerMisbehaved)?;
-    verify_with(algo, scheme, key, message, signature, policy)
 }
 
 /// Whether a leaf key of this type can authenticate a TLS 1.2
@@ -485,51 +382,15 @@ pub(crate) fn key_fits_ecdhe_ecdsa(key: &AnyPublicKey) -> bool {
     matches!(key, AnyPublicKey::Ecdsa(_))
 }
 
-fn verify_with(
-    algo: &'static dyn SignatureAlgorithm,
-    scheme: SignatureScheme,
-    key: &AnyPublicKey,
-    message: &[u8],
-    signature: &[u8],
-    policy: &SignaturePolicy,
-) -> Result<(), Error> {
-    // The `rsa-pss-pss-*` registry entries accept both RSA SPKI forms (the
-    // X.509 path needs the `rsaEncryption` one), so the TLS rule is applied
-    // here, where the parsed key is at hand.
-    let form_ok = if scheme.is_rsa_pss_rsae() {
-        matches!(key, AnyPublicKey::Rsa(_))
-    } else if scheme.is_rsa_pss_pss() {
-        matches!(key, AnyPublicKey::RsaPss(..))
-    } else {
-        true
-    };
-    if !form_ok {
-        return Err(Error::PeerMisbehaved);
-    }
-    if !policy.permits(crate::signature_registry::Use::Handshake, algo, Some(key)) {
-        return Err(Error::DisallowedSignature {
-            scheme,
-            algorithm: algo.id(),
-        });
-    }
-    match algo.verify(key, message, signature) {
-        Ok(()) => Ok(()),
-        // `UnsupportedAlgorithm` here means the SPKI's key type doesn't match
-        // the scheme (e.g. an RSA key against `ecdsa_secp256r1_sha256`).
-        Err(X509Error::UnsupportedAlgorithm) => Err(Error::PeerMisbehaved),
-        Err(X509Error::Malformed | X509Error::Ec(crate::ec::Error::Malformed)) => {
-            Err(Error::Decode)
-        }
-        Err(_) => Err(Error::DecryptError),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hash::{Digest, Sha256};
     use crate::test_util::from_hex_vec;
     use crate::x509::Certificate;
+
+    const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
+    const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
     /// Every in-process `SigningKey` type round-trips through
     /// `SigningKey::sign` -> `verify_signature`: the scheme the
@@ -562,7 +423,8 @@ mod tests {
             let key = AnyPublicKey::Ecdsa(p384.public_key());
             let policy = SignaturePolicy::modern();
             assert!(
-                verify_signature_tls12(
+                verify_signature(
+                    TLS12,
                     SignatureScheme::ECDSA_SECP256R1_SHA256,
                     &key,
                     msg,
@@ -573,6 +435,7 @@ mod tests {
             );
             assert!(matches!(
                 verify_signature(
+                    TLS13,
                     SignatureScheme::ECDSA_SECP256R1_SHA256,
                     &key,
                     msg,
@@ -585,7 +448,8 @@ mod tests {
             // does not verify as (sha256, ecdsa).
             let sig384 = p384.sign::<Sha384>(msg).unwrap().to_der();
             assert!(
-                verify_signature_tls12(
+                verify_signature(
+                    TLS12,
                     SignatureScheme::ECDSA_SECP256R1_SHA256,
                     &key,
                     msg,
@@ -653,18 +517,19 @@ mod tests {
             let scheme = key.schemes(version, Some(form))[0];
             assert_eq!(scheme, *want_scheme, "scheme for {want_scheme:?}");
             let sig = key.sign(version, scheme, &content, Some(&mut rng)).unwrap();
-            let algo = find_by_tls_scheme(scheme).expect("scheme in registry");
+            let algo =
+                find_by_tls_scheme(version, Use::Handshake, scheme).expect("scheme in registry");
             assert!(
-                policy.permits(crate::signature_registry::Use::Handshake, algo, Some(pk)),
+                policy.permits(Use::Handshake, algo, pk),
                 "modern() must permit {}",
                 algo.id()
             );
-            verify_signature(scheme, pk, &content, &sig, &policy)
+            verify_signature(TLS13, scheme, pk, &content, &sig, &policy)
                 .unwrap_or_else(|e| panic!("{}: {e:?}", algo.id()));
             // Wrong content: a bad signature, never a decode/misbehaviour error.
             let other = certificate_verify_content(false, &[0x5a; 32]);
             assert!(matches!(
-                verify_signature(scheme, pk, &other, &sig, &policy),
+                verify_signature(TLS13, scheme, pk, &other, &sig, &policy),
                 Err(Error::DecryptError)
             ));
             // Every other case's key must be rejected as a key/scheme
@@ -678,7 +543,7 @@ mod tests {
                 );
                 if other_scheme != want_scheme && !(unrestricted_pss && scheme.is_rsa_pss_pss()) {
                     assert!(
-                        verify_signature(scheme, other_pk, &content, &sig, &policy).is_err(),
+                        verify_signature(TLS13, scheme, other_pk, &content, &sig, &policy).is_err(),
                         "{} accepted a signature under a {other_scheme:?} key",
                         algo.id()
                     );
@@ -734,42 +599,30 @@ mod tests {
             ));
             assert!(rsae.is_rsa_pss_rsae() && !rsae.is_rsa_pss_pss());
             assert!(pss.is_rsa_pss_pss() && !pss.is_rsa_pss_rsae());
-            for s in [rsae, pss] {
-                let algo = find_by_tls_scheme(s).unwrap();
+            for (s, key, other) in [(rsae, &rsae_key, &pss_any), (pss, &pss_any, &rsae_key)] {
+                let algo = find_by_tls_scheme(TLS13, Use::Handshake, s).unwrap();
+                assert!(policy.permits(Use::Handshake, algo, key), "{}", algo.id());
                 assert!(
-                    policy.permits(
-                        crate::signature_registry::Use::Handshake,
-                        algo,
-                        Some(&rsae_key)
-                    ),
-                    "{}",
-                    algo.id()
-                );
-                assert!(
-                    policy.permits(
-                        crate::signature_registry::Use::Handshake,
-                        algo,
-                        Some(&pss_any)
-                    ),
+                    !policy.permits(Use::Handshake, algo, other),
                     "{}",
                     algo.id()
                 );
             }
             // One PSS signature serves both code points; the key form decides.
             let sig = sign_rsa_pss(&rsa, rsae, &content, &mut rng).unwrap();
-            verify_signature(rsae, &rsae_key, &content, &sig, &policy).unwrap();
-            verify_signature(pss, &pss_any, &content, &sig, &policy).unwrap();
-            verify_signature(pss, &pss_for(hash), &content, &sig, &policy).unwrap();
+            verify_signature(TLS13, rsae, &rsae_key, &content, &sig, &policy).unwrap();
+            verify_signature(TLS13, pss, &pss_any, &content, &sig, &policy).unwrap();
+            verify_signature(TLS13, pss, &pss_for(hash), &content, &sig, &policy).unwrap();
             assert!(matches!(
-                verify_signature(rsae, &pss_any, &content, &sig, &policy),
+                verify_signature(TLS13, rsae, &pss_any, &content, &sig, &policy),
                 Err(Error::PeerMisbehaved)
             ));
             assert!(matches!(
-                verify_signature(rsae, &pss_for(hash), &content, &sig, &policy),
+                verify_signature(TLS13, rsae, &pss_for(hash), &content, &sig, &policy),
                 Err(Error::PeerMisbehaved)
             ));
             assert!(matches!(
-                verify_signature(pss, &rsae_key, &content, &sig, &policy),
+                verify_signature(TLS13, pss, &rsae_key, &content, &sig, &policy),
                 Err(Error::PeerMisbehaved)
             ));
             // A PSS key restricted to another digest refuses the scheme.
@@ -779,7 +632,7 @@ mod tests {
                 HashId::Sha256
             };
             assert!(matches!(
-                verify_signature(pss, &pss_for(other), &content, &sig, &policy),
+                verify_signature(TLS13, pss, &pss_for(other), &content, &sig, &policy),
                 Err(Error::PeerMisbehaved)
             ));
             let key = SigningKey::Rsa(rsa.clone());
@@ -807,8 +660,8 @@ mod tests {
                 ),
                 Err(Error::InappropriateState)
             );
-            verify_signature(pss, &pss_any, &content, &d1, &policy).unwrap();
-            verify_signature(rsae, &rsae_key, &content, &d1, &policy).unwrap();
+            verify_signature(TLS13, pss, &pss_any, &content, &d1, &policy).unwrap();
+            verify_signature(TLS13, rsae, &rsae_key, &content, &d1, &policy).unwrap();
         }
         assert_eq!(rsa_pss_digest(SignatureScheme::ED25519), None);
         assert!(matches!(
@@ -1069,19 +922,20 @@ mod tests {
         // RFC 8448 uses an RSA-1024 server key; the modern default policy
         // floors RSA at 2048. Loosen for this single legacy fixture.
         let policy = SignaturePolicy::modern().with_min_rsa_bits(1024);
-        verify_signature(scheme, &key, &content, sig, &policy).unwrap();
+        verify_signature(TLS13, scheme, &key, &content, sig, &policy).unwrap();
 
         // A tampered transcript must not verify.
         let mut bad = content.clone();
         *bad.last_mut().unwrap() ^= 0x01;
         assert!(matches!(
-            verify_signature(scheme, &key, &bad, sig, &policy),
+            verify_signature(TLS13, scheme, &key, &bad, sig, &policy),
             Err(Error::DecryptError)
         ));
 
         // Wrong scheme for an RSA key (ECDSA) is a misbehavior, not a bad sig.
         assert!(matches!(
             verify_signature(
+                TLS13,
                 SignatureScheme::ECDSA_SECP256R1_SHA256,
                 &key,
                 &content,
@@ -1090,75 +944,6 @@ mod tests {
             ),
             Err(Error::PeerMisbehaved)
         ));
-    }
-
-    /// The TLS 1.2 scheme set (`is_tls12_signature_scheme`): the RFC
-    /// 5246 §7.4.1.4.1 RSA / ECDSA pairs, the RFC 8446 §4.2.3 RSA-PSS
-    /// schemes, and RFC 8422 §5.1.3's `ed25519` / `ed448` - and nothing
-    /// else: no RFC 8734 Brainpool (TLS 1.3 only), no ML-DSA (unspecified
-    /// for 1.2), no DSA, no unknown code point.
-    #[test]
-    fn tls12_scheme_set_is_closed() {
-        for s in [
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_SECP256R1_SHA256,
-            SignatureScheme::ECDSA_SECP384R1_SHA384,
-            SignatureScheme::ECDSA_SECP521R1_SHA512,
-            SignatureScheme::RSA_PSS_RSAE_SHA256,
-            SignatureScheme::RSA_PSS_RSAE_SHA384,
-            SignatureScheme::RSA_PSS_RSAE_SHA512,
-            SignatureScheme::RSA_PSS_PSS_SHA256,
-            SignatureScheme::RSA_PSS_PSS_SHA384,
-            SignatureScheme::RSA_PSS_PSS_SHA512,
-            SignatureScheme::ED25519,
-            SignatureScheme(0x0808),
-            // (sha1, rsa), (sha1, ecdsa), (sha224, ecdsa): defined, if not
-            // acceptable to the default policy.
-            SignatureScheme(0x0201),
-            SignatureScheme(0x0203),
-            SignatureScheme(0x0303),
-        ] {
-            assert!(is_tls12_signature_scheme(s), "{s:?}");
-        }
-        for s in [
-            SignatureScheme::ECDSA_BRAINPOOLP256R1TLS13_SHA256,
-            SignatureScheme::ECDSA_BRAINPOOLP384R1TLS13_SHA384,
-            SignatureScheme::ECDSA_BRAINPOOLP512R1TLS13_SHA512,
-            SignatureScheme::MLDSA44,
-            SignatureScheme::MLDSA65,
-            SignatureScheme::MLDSA87,
-            // dsa_sha256, (none, anonymous), (sha256, unassigned), hash 8
-            // with a signature outside 4..=11, reserved / private use.
-            SignatureScheme(0x0402),
-            SignatureScheme(0x0000),
-            SignatureScheme(0x0404),
-            SignatureScheme(0x0803),
-            SignatureScheme(0x080c),
-            SignatureScheme(0xfe00),
-            SignatureScheme(0xffff),
-        ] {
-            assert!(!is_tls12_signature_scheme(s), "{s:?}");
-        }
-        // What the 1.2 ClientHello offers is exactly the 1.3 offer's
-        // TLS-1.2-defined subset, followed by the RFC 5246 PKCS#1 v1.5 pairs the default policy admits.
-        let tls12 = crate::tls::codec::extension::parse_signature_algorithms(
-            &crate::tls::codec::extension::signature_algorithms_tls12().1,
-        )
-        .unwrap();
-        let tls13 = crate::tls::codec::extension::offered_signature_schemes();
-        let mut expected: Vec<SignatureScheme> = tls13
-            .iter()
-            .copied()
-            .filter(|s| is_tls12_signature_scheme(*s))
-            .collect();
-        expected.push(SignatureScheme::RSA_PKCS1_SHA256);
-        expected.push(SignatureScheme::RSA_PKCS1_SHA384);
-        assert_eq!(tls12, expected);
-        for eddsa in [SignatureScheme::ED25519, SignatureScheme(0x0808)] {
-            assert!(!tls12.contains(&eddsa) && !tls13.contains(&eddsa));
-        }
     }
 
     /// The TLS 1.2 RSA scheme choice (RFC 5246 §7.4.1.4.1, RFC 8446
@@ -1263,7 +1048,7 @@ mod tests {
             SignatureScheme::RSA_PSS_RSAE_SHA256,
         ] {
             let sig = sign_rsa_tls12(&rsa, scheme, msg, &mut rng).unwrap();
-            verify_signature_tls12(scheme, &key, msg, &sig, &policy).unwrap();
+            verify_signature(TLS12, scheme, &key, msg, &sig, &policy).unwrap();
             let det = sign_client_certificate_verify(
                 &SigningKey::Rsa(rsa.clone()),
                 scheme,
@@ -1272,7 +1057,7 @@ mod tests {
                 crate::tls::ProtocolVersion::TLSv1_2,
             )
             .unwrap();
-            verify_signature_tls12(scheme, &key, msg, &det, &policy).unwrap();
+            verify_signature(TLS12, scheme, &key, msg, &det, &policy).unwrap();
             if scheme.is_rsa_pkcs1() {
                 assert_eq!(det, sig);
             }
@@ -1281,7 +1066,14 @@ mod tests {
         // policy refuses it; one that admits it accepts the signature.
         let sig = sign_rsa_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA512, msg, &mut rng).unwrap();
         assert!(matches!(
-            verify_signature_tls12(SignatureScheme::RSA_PKCS1_SHA512, &key, msg, &sig, &policy),
+            verify_signature(
+                TLS12,
+                SignatureScheme::RSA_PKCS1_SHA512,
+                &key,
+                msg,
+                &sig,
+                &policy
+            ),
             Err(Error::DisallowedSignature {
                 algorithm: crate::signature_registry::AlgorithmId::Pkcs1Sha512,
                 ..
@@ -1289,13 +1081,21 @@ mod tests {
         ));
         let with512 =
             SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha512);
-        verify_signature_tls12(SignatureScheme::RSA_PKCS1_SHA512, &key, msg, &sig, &with512)
-            .unwrap();
+        verify_signature(
+            TLS12,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            &key,
+            msg,
+            &sig,
+            &with512,
+        )
+        .unwrap();
         // A PKCS#1 v1.5 signature presented under the PSS code point (and
         // the reverse) does not verify.
         let pkcs1 = sign_rsa_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA256, msg, &mut rng).unwrap();
         assert!(
-            verify_signature_tls12(
+            verify_signature(
+                TLS12,
                 SignatureScheme::RSA_PSS_RSAE_SHA256,
                 &key,
                 msg,
@@ -1323,13 +1123,11 @@ mod tests {
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
         let rsa = AnyPublicKey::Rsa(rsa.public_key());
 
-        for (what, verify) in [
-            (
-                "1.2",
-                verify_signature_tls12 as fn(_, &_, &_, &_, &_) -> Result<(), Error>,
-            ),
-            ("1.3", verify_signature),
-        ] {
+        for (what, version) in [("1.2", TLS12), ("1.3", TLS13)] {
+            let verify =
+                |scheme, key: &AnyPublicKey, message: &[u8], signature: &[u8], policy: &_| {
+                    verify_signature(version, scheme, key, message, signature, policy)
+                };
             verify(good, &key, msg, &sig, &policy).unwrap();
             for (scheme, key) in [
                 (good, &rsa),

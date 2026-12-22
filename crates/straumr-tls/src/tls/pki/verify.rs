@@ -2089,12 +2089,15 @@ mod tests {
         .map(|path| path.leaf_key)
         .unwrap();
         assert!(matches!(leaf_pub, AnyPublicKey::Ecdsa(_)));
-        // Gated as `rsa-pss-pss-sha384` / `-sha512`: a policy with only the
-        // SHA-256 entry refuses the chain.
+        // Gated as `rsa-pss-rsae-sha384` / `-sha512`, for the form of the CAs'
+        // keys: a policy with only the SHA-256 entry refuses the chain, and so
+        // does one for keys certified for PSS.
         let sha256_only = SignaturePolicy::empty()
             .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
             .permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256)
-            .permit(crate::signature_registry::AlgorithmId::PssPssSha256);
+            .permit(crate::signature_registry::AlgorithmId::PssRsaeSha256)
+            .permit(crate::signature_registry::AlgorithmId::PssPssSha384)
+            .permit(crate::signature_registry::AlgorithmId::PssPssSha512);
         assert_eq!(
             why(Verifier::new(
                 &store,
@@ -2107,8 +2110,8 @@ mod tests {
             Fault::at(Reason::DisallowedAlgorithm, 1)
         );
         let with_both = sha256_only
-            .permit(crate::signature_registry::AlgorithmId::PssPssSha384)
-            .permit(crate::signature_registry::AlgorithmId::PssPssSha512);
+            .permit(crate::signature_registry::AlgorithmId::PssRsaeSha384)
+            .permit(crate::signature_registry::AlgorithmId::PssRsaeSha512);
         Verifier::new(
             &store,
             &CrlStore::new(),

@@ -21,14 +21,12 @@ use super::store::RootCertStore;
 use crate::x509::{
     AnyPublicKey, KeyPurpose, KeyUsage, VerifiedStaple,
     cert::{CaRole, CertFields, ParsedCert},
-    ocsp::OcspCheckError,
+    limits::VERIFY_LIMITS,
+    ocsp::{Embedded, OcspCheckError},
 };
 
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::{
-    Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspResponseStatus, OcspSigner,
-    Time,
-};
+use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspSigner, Time};
 use alloc::boxed::Box;
 
 impl OcspResponse {
@@ -50,13 +48,12 @@ impl OcspResponse {
     /// signature verification, freshness check, and `(leaf, issuer)`
     /// match into a single call returning the asserted `CertStatus`.
     ///
-    /// - Signature verification: tries the issuer key directly first; if
-    ///   that fails and a delegated responder certificate is embedded in
-    ///   `BasicOCSPResponse.certs[0]`, verifies that responder cert against
-    ///   the issuer, checks it carries the `id-kp-OCSPSigning` EKU
-    ///   (RFC 6960 §4.2.2.2) and that the responder
-    ///   cert is still inside its own validity period, then uses the responder
-    ///   key to verify the OCSP signature.
+    /// - Signature verification: under the key of whoever the response names as
+    ///   its signer (RFC 6960 §4.2.2.3). That is the issuer, or a delegated
+    ///   responder whose certificate came with the response. Such a certificate
+    ///   is verified against the issuer, and has to carry the
+    ///   `id-kp-OCSPSigning` EKU (RFC 6960 §4.2.2.2) and be inside its own
+    ///   validity period.
     /// - Freshness: requires `thisUpdate <= now` and (when present)
     ///   `now < nextUpdate`.
     /// - Match: every `SingleResponse` about the certificate counts. A current
@@ -107,55 +104,61 @@ impl OcspResponse {
         // lowered RSA floor that verifies the chain also reads its issuer
         // here.
         let issuer_key = opts.policy.key_from_spki(issuer_spki_der)?;
-        let responder = self.authenticate(issuer_name_der, &issuer_key, opts, || {
-            Ok::<_, OcspCheckError>(())
-        })?;
-        // The issuer's name as the certificate has it. A platform can pair two
-        // certificates whose names are equal and encoded differently.
-        let status = self.checked_status(
-            &leaf.serial_number()?,
-            leaf.issuer_der()?,
-            issuer_spki_der,
-            opts,
-        )?;
-        let signer = match responder {
-            None => OcspSigner::Issuer,
-            Some(cert) => OcspSigner::Delegated(cert.into_certificate()),
+        // The issuer's name as the certificate has it, for the `CertID` and beside
+        // the other for the signer. A platform can pair two certificates whose
+        // names are equal and encoded differently.
+        let issuer_name = leaf.issuer_der()?;
+        let mut left = VERIFY_LIMITS.signatures;
+        let mut charge = || {
+            left = left
+                .checked_sub(1)
+                .ok_or(OcspCheckError::InvalidSignature)?;
+            Ok(())
         };
+        let mut signer = Err(OcspCheckError::ResponderId);
+        for candidate in self.signers(&[issuer_name_der, issuer_name], issuer_spki_der)? {
+            signer = self
+                .authenticate(candidate, issuer_name_der, &issuer_key, opts, &mut charge)
+                .map(|cert| match cert {
+                    None => OcspSigner::Issuer,
+                    Some(cert) => OcspSigner::Delegated(cert.into_certificate()),
+                });
+            if signer.is_ok() {
+                break;
+            }
+        }
+        let signer = signer?;
+        let status =
+            self.checked_status(&leaf.serial_number()?, issuer_name, issuer_spki_der, opts)?;
         Ok(VerifiedStaple { status, signer })
     }
 
-    /// Who signed the response: the issuer itself (`None`), or a responder it
-    /// certified for that. Both the `BasicOCSPResponse` signature and the
+    /// Whether `signer`, one of [`signers`](Self::signers), signed the response: the
+    /// issuer itself (`None`), or a responder it certified for that, whose
+    /// certificate is returned. Both the `BasicOCSPResponse` signature and the
     /// responder certificate's are gated by the policy. `charge` is asked
     /// before each signature check, and what it says ends the matter.
     ///
     /// What the relying party thinks of the responder beyond that, its
     /// distrust and its revocation, is still to be asked.
-    fn authenticate<E: From<OcspCheckError>>(
+    fn authenticate<'r, E: From<OcspCheckError>>(
         &self,
+        signer: Option<Embedded<'r>>,
         issuer_name_der: &[u8],
         issuer_key: &AnyPublicKey,
         opts: &OcspCheckOptions<'_>,
         mut charge: impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<CertFields<'_>>, E> {
+    ) -> Result<Option<CertFields<'r>>, E> {
         let policy = opts.policy;
-        charge()?;
-        match self.response_status().map_err(OcspCheckError::from)? {
-            OcspResponseStatus::Successful => {}
-            status => return Err(OcspCheckError::Unsuccessful(status).into()),
-        }
-        let Err(direct) = self.verify_signature_with_policy(issuer_key, policy) else {
+        let Some(embedded) = signer else {
+            charge()?;
+            self.verify_signature_with_policy(issuer_key, policy)?;
             return Ok(None);
         };
-        let der = self
-            .responder_der()
-            .map_err(OcspCheckError::from)?
-            .ok_or(direct)?;
         let ParsedCert {
             fields: responder,
             key: responder_key,
-        } = Certificate::decode_checked(der).map_err(OcspCheckError::from)?;
+        } = Certificate::decode_checked(embedded.der).map_err(OcspCheckError::from)?;
         check_responder(&responder, issuer_name_der, opts.now)?;
         // The responder cert chains back to the issuer (single hop - RFC 6960
         // §4.2.2.2 requires the delegation come from the same CA that issued
@@ -240,6 +243,12 @@ fn check_responder(
     Ok(())
 }
 
+/// How long after its thisUpdate a response counts that names no nextUpdate, in
+/// seconds. It says that newer information is always to be had (RFC 6960 §4.2.2.1),
+/// so whoever staples an old one keeps something back. Firefox allows the same day.
+/// A revocation ages like the rest, since a hold can be lifted.
+pub(crate) const STAPLE_MAX_AGE: u64 = 24 * 60 * 60;
+
 /// A response as the peer sent it, for one certificate.
 pub(super) struct Staple {
     /// Position in the peer's chain of the entry that carried it. It names the
@@ -289,6 +298,9 @@ pub(super) struct Rules<'a> {
 ///   undetermined and the staple refused. A revoked or undetermined
 ///   responder makes the staple unusable, not `cert` revoked.
 ///
+/// The response names its signer, and several certificates can answer to that. One
+/// that passes all of this is enough.
+///
 /// Every signature check debits the allowance of the search. Running out of it
 /// is told as such: it says nothing about the response.
 pub(super) fn check_staple(
@@ -310,20 +322,21 @@ pub(super) fn check_staple(
         .time
         .instant()
         .ok_or_else(|| check(OcspCheckError::InvalidTime))?;
-    let opts = OcspCheckOptions::new(rules.policy, now);
-    let delegated = work.authenticate_staple(staple.entry, issuer.key.digest(), |charge| {
-        response
-            .authenticate(issuer.name, issuer.key.key(), &opts, charge)
-            .map(|responder| responder.is_some())
-    })?;
-    if delegated {
+    let opts = OcspCheckOptions::new(rules.policy, now).with_max_age(STAPLE_MAX_AGE);
+    let judge = |signer: Option<Embedded<'_>>, work: &mut super::search::SignatureWork| {
+        let candidate = signer.map(|cert| cert.index);
+        work.authenticate_staple(staple.entry, candidate, issuer.key.digest(), |charge| {
+            response
+                .authenticate(signer, issuer.name, issuer.key.key(), &opts, charge)
+                .map(|_| ())
+        })?;
+        let Some(embedded) = signer else {
+            return Ok(());
+        };
         let refused = |reason| Refused(OcspRefusal::Responder(Box::new(reason)));
-        // The bytes just authenticated, whether now or on an earlier path.
-        let der = response
-            .responder_der()
+        let responder = Certificate::decode_checked(embedded.der)
             .map_err(unreadable)?
-            .ok_or_else(|| unreadable(crate::x509::Error::Malformed))?;
-        let responder = Certificate::decode_checked(der).map_err(unreadable)?.fields;
+            .fields;
         rules
             .roots
             .check_distrust(responder.der, responder.spki)
@@ -337,7 +350,22 @@ pub(super) fn check_staple(
                 }
             })?;
         }
+        Ok(())
+    };
+    let mut verdict = Err(check(OcspCheckError::ResponderId));
+    for signer in response.signers(&[issuer.name], issuer.spki)? {
+        match judge(signer, work) {
+            Ok(()) => {
+                verdict = Ok(());
+                break;
+            }
+            Err(limit @ CertificateReason::Limit(_)) => return Err(limit),
+            // Of a responder that did sign, what is wrong with it says most.
+            Err(_) if matches!(verdict, Err(Refused(OcspRefusal::Responder(_)))) => {}
+            Err(reason) => verdict = Err(reason),
+        }
     }
+    verdict?;
     match response.checked_status(&cert.serial, cert.issuer, issuer.spki, &opts)? {
         OcspCertStatus::Good => Ok(()),
         OcspCertStatus::Revoked { .. } => Err(CertificateReason::Revoked),
@@ -558,8 +586,8 @@ mod ocsp_tests {
     /// PKI-1: a leaf issued by a stored root is sent as `[leaf, bogus]` with
     /// a `good` staple signed by `bogus` and a `CertID` over `bogus`. The
     /// chain verifies (the leaf anchors directly; `bogus` is discarded), and
-    /// the staple must be evaluated against the ROOT - under which `bogus`'s
-    /// signature does not verify - not against `chain[1]`.
+    /// the staple must be evaluated against the ROOT, which it does not name as
+    /// its signer, not against `chain[1]`.
     #[test]
     fn staple_from_unvalidated_chain_1_is_rejected() {
         let p = pki();
@@ -581,7 +609,7 @@ mod ocsp_tests {
         assert_eq!(
             why(r),
             why_err(stapled(
-                Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::InvalidSignature)),
+                Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::ResponderId)),
                 0,
                 0
             ))
@@ -658,7 +686,7 @@ mod ocsp_tests {
         assert_eq!(
             why(r),
             why_err(stapled(
-                Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::InvalidSignature)),
+                Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::ResponderId)),
                 0,
                 0
             ))
@@ -691,22 +719,26 @@ mod ocsp_tests {
             ],
         )
         .unwrap();
-        let staple = |signer: &CertSigner<'_>| {
-            OcspResponseBuilder::good(
+        let staple = |by_responder: bool, signer: &CertSigner<'_>| {
+            let builder = OcspResponseBuilder::good(
                 &p.leaf,
                 &p.root,
                 Time::utc(2026, 4, 1, 0, 0, 0),
                 Some(Time::utc(2026, 6, 1, 0, 0, 0)),
             )
-            .unwrap()
-            .delegated_responder_cert(der(&responder))
+            .unwrap();
+            if by_responder {
+                builder.delegated_responder_cert(der(&responder))
+            } else {
+                builder.embed(der(&responder))
+            }
             .sign(signer)
             .unwrap()
             .to_der()
             .to_vec()
         };
-        let delegated = staple(&CertSigner::Ecdsa(&responder_key));
-        let direct = staple(&CertSigner::Rsa(&p.root_key));
+        let delegated = staple(true, &CertSigner::Ecdsa(&responder_key));
+        let direct = staple(false, &CertSigner::Rsa(&p.root_key));
         let chain = vec![der(&p.leaf)];
         let run = |store: &RootCertStore, ocsp: &[u8]| {
             check_stapled_ocsp(store, &chain, ocsp, &policy, &now())
@@ -740,12 +772,12 @@ mod ocsp_tests {
     }
 
     /// The search and the responses it judges share one allowance: a direct
-    /// response costs one signature and a delegated one three, on top of the
+    /// response costs one signature and a delegated one two, on top of the
     /// leaf's own. The CRLs a responder is checked against are paid for already.
     /// Running out says nothing about the response.
     #[test]
     fn a_staple_spends_the_allowance_of_the_search() {
-        use crate::x509::{CrlBuilder, limits::VERIFY_LIMITS};
+        use crate::x509::CrlBuilder;
         let p = pki();
         let policy = SignaturePolicy::modern();
         let root = CertSigner::Rsa(&p.root_key);
@@ -774,12 +806,11 @@ mod ocsp_tests {
             .unwrap();
         let clean = CrlBuilder::new(&name, now(), None).sign(&root).unwrap();
         let limit = Err(refused(Reason::Limit(PathLimit::Signatures)));
-        for (staple, cost) in [(&direct, 1), (&delegated, 3)] {
+        for (staple, cost) in [(&direct, 1), (&delegated, 2)] {
             let fits = VERIFY_LIMITS.signatures - 1 - cost;
             for (count, expected) in [
                 (fits, Ok(())),
                 (fits + 1, limit.clone()),
-                (fits + cost.min(2), limit.clone()),
                 // Nothing left for any of it.
                 (fits + cost, limit.clone()),
             ] {
@@ -795,11 +826,10 @@ mod ocsp_tests {
         }
     }
 
-    /// A response without a status takes one check from the allowance, as it is
-    /// judged where one with a signature is. Without that check left it is the
-    /// allowance that ends the search.
+    /// A response without a status has no signature to check, so it is told as what
+    /// it is even with nothing left of the allowance.
     #[test]
-    fn a_response_without_a_status_is_charged_too() {
+    fn a_response_without_a_status_costs_nothing() {
         let p = pki();
         let clean = crate::x509::CrlBuilder::new(
             &DistinguishedName::common_name("Stapling Root"),
@@ -811,8 +841,8 @@ mod ocsp_tests {
         let try_later = [0x30, 3, 0x0a, 1, 3];
         let unsuccessful = OcspCheckError::Unsuccessful(crate::x509::OcspResponseStatus::TryLater);
         let refusal = stapled(Reason::OcspResponse(OcspRefusal::Check(unsuccessful)), 0, 0);
-        // One more is for the leaf.
-        let fits = crate::x509::limits::VERIFY_LIMITS.signatures - 2;
+        // One is for the leaf.
+        let fits = VERIFY_LIMITS.signatures - 1;
         for (count, expected) in [
             (fits, refusal),
             (fits + 1, refused(Reason::Limit(PathLimit::Signatures))),

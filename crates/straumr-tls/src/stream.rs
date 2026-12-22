@@ -1,4 +1,4 @@
-use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, MAX_BLOCKED_OUTPUT};
+use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK};
 use crate::tls::{Connection, Error, Step};
 use alloc::vec::Vec;
 use core::fmt;
@@ -37,8 +37,12 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// taken nothing.
 ///
 /// After any other error of the transport no more can be written. All later
-/// writes report the same failure, and so do reads once the data that was already
-/// decrypted has been handed out. A transport that says
+/// writes report the same failure, and so do reads once there is nothing left to
+/// hand out. An asynchronous read, and
+/// [`read_past_output`](Self::read_past_output), look first at what the transport
+/// has at once: the peer may have answered, or said why it closed, before it did.
+/// A blocking read hands out only what was already decrypted, since the transport
+/// could wait, and the peer for what it will never get. A transport that says
 /// [`TimedOut`](ErrorKind::TimedOut) to a write is over as well, and this is
 /// then [`ConnectionAborted`](ErrorKind::ConnectionAborted) with the original
 /// as its source. A [`BrokenPipe`](ErrorKind::BrokenPipe) after a close, and an
@@ -49,8 +53,8 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// the transport said. It sends what is owed before it waits for input, so a
 /// blocking read can give `WouldBlock` for want of room as well: see
 /// [`output_owed`](Self::output_owed). A read that failed otherwise fails the
-/// same way from then on. Unless TLS itself failed, writes still work after
-/// that.
+/// same way from then on, after the data that was decrypted before. Unless TLS
+/// itself failed, writes still work after that.
 ///
 /// A constructor that fails leaves no stream to go on with. It gives the
 /// transport's own error as it was, a timeout included.
@@ -192,17 +196,32 @@ impl<S> TlsStream<S> {
         }
     }
 
-    /// What the transport's read returned, or that it can be made again.
+    /// What the transport's read returned, or that it can be made again. Where the
+    /// output was lost before, that is why there is no more, and is said.
     fn heard(&mut self, result: io::Result<usize>) -> io::Result<usize> {
-        result.map_err(|error| match error.kind() {
-            ErrorKind::WouldBlock | ErrorKind::TimedOut => unmistaken(error),
-            _ => self.fail_input(error),
+        let again = matches!(&result, Err(e)
+            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
+        if let (Ok(0) | Err(_), Some(lost)) = (&result, self.lost_output()) {
+            let lost = lost.clone();
+            let said = lost.error();
+            if !again {
+                self.input.set(lost);
+            }
+            return Err(said);
+        }
+        result.map_err(|error| {
+            if again {
+                unmistaken(error)
+            } else {
+                self.fail_input(error)
+            }
         })
     }
 
-    /// Whether there is plaintext to hand out.
+    /// Whether there is plaintext to hand out. What the engine had authenticated
+    /// before the input failed comes before that failure, so where one read of the
+    /// transport ends and the next begins makes no difference.
     fn fill(&mut self) -> io::Result<bool> {
-        self.input.check()?;
         if self.offset == self.plain.len() {
             // The spent buffer goes back to the engine for the next records.
             self.plain.clear();
@@ -210,11 +229,20 @@ impl<S> TlsStream<S> {
             if let Err(error) = self.conn.recv_into(&mut self.plain) {
                 return Err(self.fail(ErrorKind::InvalidData, error));
             }
-            if !self.plain.is_empty() {
+            if self.plain.is_empty() {
+                self.input.check()?;
+            } else {
                 self.quiet = 0;
             }
         }
         Ok(self.offset < self.plain.len())
+    }
+    /// The error of receiving, unless it left plaintext to hand out first.
+    fn received(&mut self, result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(error) if !matches!(self.fill(), Ok(true)) => Err(error),
+            _ => Ok(()),
+        }
     }
     /// Count received bytes against the quiet limit.
     fn hear(&mut self, n: usize) -> io::Result<()> {
@@ -285,7 +313,9 @@ impl<S> TlsStream<S> {
         }
         Ok(())
     }
-    /// Ciphertext the transport has not taken yet.
+    /// Ciphertext the transport has not taken yet. What the peer sends makes it no
+    /// longer than by one answer to a key update, whatever it asks for and however
+    /// little it takes.
     fn backlog(&self) -> usize {
         self.wire.pending().len() + self.conn.pending_output()
     }
@@ -312,14 +342,14 @@ impl<S> TlsStream<S> {
         }
         Ok(())
     }
-    /// Whether the transport may be asked for more input. Once output has
-    /// failed it may not: the peer could wait for what it will never get. A
-    /// goodbye that cannot be delivered takes nothing from the peer.
-    fn readable(&self) -> io::Result<()> {
+    /// Why the peer may wait for what it will never get, so that nobody may wait
+    /// for the peer. A goodbye that cannot be delivered takes nothing from it.
+    fn lost_output(&self) -> Option<&Failure> {
         if self.goodbye == Goodbye::Said {
-            return Ok(());
+            None
+        } else {
+            self.output.failure()
         }
-        self.output.check()
     }
     fn ask_goodbye(&mut self) {
         if self.goodbye == Goodbye::Unsaid {
@@ -491,8 +521,9 @@ impl<S: Read + Write> TlsStream<S> {
     /// A transport that waits for input would do so while the peer waits for
     /// the rest of a record. One that sends something of its own before it
     /// reads, like another blocking `TlsStream`, is no better off than before.
-    /// With more than 64 KiB owed this reads no further and gives
-    /// [`WouldBlock`](ErrorKind::WouldBlock).
+    ///
+    /// It also gets what the peer sent before it closed, once the output has
+    /// [failed](TlsStream#errors-and-going-on-after-one).
     pub fn read_past_output(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.read_plain(out, false)
     }
@@ -526,11 +557,12 @@ impl<S: Read + Write> TlsStream<S> {
                     sent?;
                 }
             }
-            self.readable()?;
-            if !send_first && self.output_owed() && self.backlog() > MAX_BLOCKED_OUTPUT {
-                return Err(ErrorKind::WouldBlock.into());
+            // The transport may wait.
+            if send_first && let Some(lost) = self.lost_output() {
+                return Err(lost.error());
             }
-            self.receive()?;
+            let received = self.receive();
+            self.received(received)?;
             // Answers the engine owes (a key update, an alert) go out now.
             if send_first {
                 sent = Some(self.push_owed());

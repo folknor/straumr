@@ -113,7 +113,7 @@ fn tls13_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig,
     let offer = cfg.client_groups();
     cc.shares = groups::wire(&groups::first_shares(&offer, cfg.key_shares.as_deref())?);
     cc.groups = groups::wire(&offer);
-    cc.offer_tls12 = cfg.versions()? == Versions::Both;
+    cc.offer_tls12 = cfg.client_versions()? == Versions::Both;
     Ok(cc)
 }
 
@@ -268,6 +268,6 @@ fn tls12_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig1
     sc.groups = groups::wire12(&cfg.server_groups());
     sc.cipher_suites = server_suites(cfg, ProtocolVersion::TLSv1_2);
     // The sentinel describes the original offer, before projecting onto 1.2.
-    sc.supports_tls13 = cfg.versions()? != Versions::Tls12;
+    sc.supports_tls13 = cfg.server_versions()? != Versions::Tls12;
     Ok(sc)
 }

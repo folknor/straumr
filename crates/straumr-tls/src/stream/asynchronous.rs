@@ -357,7 +357,14 @@ impl<S> TlsStream<S> {
 
     fn receive_async<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut storage = [0; DRIVER_READ_CHUNK];
-        let result = ready!(read_some::<S, W>(&mut self.io, cx, &mut storage));
+        let result = match read_some::<S, W>(&mut self.io, cx, &mut storage) {
+            // Nothing is waited for once the output is lost.
+            Poll::Pending => match self.lost_output() {
+                Some(lost) => return Poll::Ready(Err(lost.error())),
+                None => return Poll::Pending,
+            },
+            Poll::Ready(result) => result,
+        };
         let n = self.heard(result)?;
         let usable = !self.output.is_set();
         let result = self.feed(&storage[..n]);
@@ -382,7 +389,8 @@ impl<S> TlsStream<S> {
         cx: &mut Context<'_>,
         put: impl FnOnce(&[u8]) -> usize,
     ) -> Poll<io::Result<()>> {
-        for _ in 0..crate::tls::limits::ASYNC_POLL_BUDGET {
+        let mut reads = 0;
+        loop {
             // Make progress in both directions even when both peers have
             // filled the underlying transport's write buffers. A failure is
             // kept, and comes after what is already decrypted.
@@ -407,15 +415,16 @@ impl<S> TlsStream<S> {
             if self.reached_end() {
                 continue;
             }
-            self.readable()?;
-            if blocked && self.backlog() > MAX_BLOCKED_OUTPUT {
+            // A peer that is always ready must not keep timers from running. Only
+            // here, where there is no answer yet.
+            if reads == crate::tls::limits::ASYNC_POLL_BUDGET {
+                cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            ready!(self.receive_async::<W>(cx))?;
+            reads += 1;
+            let received = ready!(self.receive_async::<W>(cx));
+            self.received(received)?;
         }
-        // A peer that is always ready must not keep timers from running.
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 
     /// Once the engine has accepted the bytes, the count is returned:

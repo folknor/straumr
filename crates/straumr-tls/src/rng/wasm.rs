@@ -83,7 +83,7 @@ mod backend {
         })
         .map_err(|error| match error {
             FillError::Host(status) => super::super::RngError::Os(status),
-            FillError::Unwritten(kind) => super::super::RngError::HostUnwritten(kind),
+            FillError::Unwritten(sign) => super::super::RngError::HostUnwritten(sign),
         })
     }
 }

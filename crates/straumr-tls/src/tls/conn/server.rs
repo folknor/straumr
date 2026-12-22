@@ -25,6 +25,7 @@ use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
 use crate::rng::RngCore;
 #[cfg(test)]
 use crate::rsa::BoxedRsaPrivateKey;
+use crate::signature_registry::Use;
 use crate::tls::SupportedCipherSuite;
 #[cfg(test)]
 use crate::tls::codec::CipherSuite;
@@ -37,7 +38,7 @@ use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
     finished_verify_data, kex, tls_exporter,
 };
-use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
+use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey, Versions};
 use alloc::vec::Vec;
 
 use std::sync::Arc;
@@ -504,12 +505,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     }
 
     /// Number of post-handshake `KeyUpdate` messages received from the client.
-    pub fn peer_key_updates(&self) -> u32 {
+    pub fn peer_key_updates(&self) -> u64 {
         self.core.traffic().map_or(0, TrafficSecrets::received)
     }
 
     /// Number of `KeyUpdate` messages this server has sent.
-    pub fn sent_key_updates(&self) -> u32 {
+    pub fn sent_key_updates(&self) -> u64 {
         self.core.traffic().map_or(0, TrafficSecrets::sent)
     }
 
@@ -765,6 +766,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     #[cfg(test)]
     pub(super) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
         self.core.emit_key_update_for_test()
+    }
+
+    /// An update as one that answers every request sends it.
+    #[cfg(test)]
+    pub(super) fn emit_eager_key_update_for_test(&mut self) {
+        self.core.emit_eager_key_update_for_test();
     }
 
     /// Requests a key update from the peer; symmetric to
@@ -1429,8 +1436,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             with_len_u16(b, |exts| {
                 let policy = &self.config.common.signature_policy;
                 for (ty, body) in [
-                    ext::signature_algorithms_list(&ext::handshake_schemes(policy, false)),
-                    ext::certificate_schemes(policy),
+                    ext::signature_algorithms_list(
+                        &policy.schemes(Versions::Tls13, Use::Handshake),
+                    ),
+                    ext::certificate_schemes(policy, Versions::Tls13),
                 ] {
                     crate::tls::codec::put_u16(exts, ty.0);
                     crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
@@ -1512,10 +1521,13 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         }
         // RFC 8446 §4.4.3: "If the CertificateVerify message is sent by a
         // client, the signature algorithm MUST be one offered in the server's
-        // CertificateRequest message". Our CertificateRequest carries exactly
-        // `signature_algorithms()`; a scheme outside it is a protocol
+        // CertificateRequest message". A scheme outside that list is a protocol
         // violation even if the signature registry could verify it.
-        if !ext::handshake_schemes(&self.config.common.signature_policy, false).contains(&scheme) {
+        let policy = &self.config.common.signature_policy;
+        if !policy
+            .schemes(Versions::Tls13, Use::Handshake)
+            .contains(&scheme)
+        {
             return Err(Error::IllegalParameter);
         }
 
@@ -1529,6 +1541,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             .as_ref()
             .ok_or(Error::InappropriateState)?;
         crate::tls::crypto::verify_signature(
+            ProtocolVersion::TLSv1_3,
             scheme,
             leaf_key,
             &content,

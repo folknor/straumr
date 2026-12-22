@@ -2,9 +2,9 @@
 //!
 //! Zero-sized types - four PKCS#1 v1.5 (SHA-1 legacy + SHA-256/384/512),
 //! three RSA-PSS-RSAE (the TLS `rsa_pss_rsae_*` schemes, `rsaEncryption`
-//! SPKI only), three RSA-PSS-PSS (X.509 `id-RSASSA-PSS` signatures,
-//! dispatched by their `RSASSA-PSS-params`, and the TLS `rsa_pss_pss_*`
-//! schemes) entries, one per SHA-2 digest, and two RSA-PSS-SHAKE (RFC 8702
+//! SPKI only), three RSA-PSS-PSS (the TLS `rsa_pss_pss_*` schemes) entries,
+//! both of which also verify X.509 `id-RSASSA-PSS` signatures, dispatched by
+//! their `RSASSA-PSS-params` and the form of the key, one per SHA-2 digest, and two RSA-PSS-SHAKE (RFC 8702
 //! `id-RSASSA-PSS-SHAKE128` / `-SHAKE256`, X.509 only) entries - each
 //! implementing [`SignatureAlgorithm`].
 //! Each `verify` takes the already-parsed key (the SPKI is walked once, by
@@ -19,7 +19,6 @@ use super::SignatureAlgorithm;
 use crate::hash::{HashId, IdentifiedDigest};
 use crate::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
 use crate::rsa::{BoxedRsaPublicKey, Mgf1Scheme, PssSalt, PssShake, PssSpec, ShakeScheme};
-use crate::tls::codec::SignatureScheme;
 use crate::x509::{AnyPublicKey, Error, PssParams, PssRestriction, SignatureParams, oid};
 
 /// Which RSA key forms an entry accepts, and how it checks an
@@ -123,14 +122,13 @@ fn verify_pss<D: IdentifiedDigest, M: IdentifiedDigest>(
 }
 
 macro_rules! rsa_pkcs1_entry {
-    ($(#[$m:meta])* $name:ident, $oid:expr, $tls:expr, $digest:ty) => {
+    ($(#[$m:meta])* $name:ident, $oid:expr, $digest:ty) => {
         $(#[$m])*
         pub(crate) struct $name;
 
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
-            fn tls_schemes(&self) -> &'static [SignatureScheme] { $tls }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 let key = rsa_key(key, KeyUse::Pkcs1)?;
                 key.verify_pkcs1v15::<$digest>(message, signature).map_err(Error::Rsa)
@@ -144,7 +142,7 @@ macro_rules! rsa_pkcs1_entry {
 /// salt under `verify_with_params`; `$rsae` restricts the entry to
 /// `rsaEncryption` SPKIs.
 macro_rules! rsa_pss_entry {
-    ($(#[$m:meta])* $name:ident, $tls:expr, $digest:ty, $rsae:expr) => {
+    ($(#[$m:meta])* $name:ident, $digest:ty, $rsae:expr) => {
         $(#[$m])*
         pub(crate) struct $name;
 
@@ -152,7 +150,6 @@ macro_rules! rsa_pss_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[] }
-            fn tls_schemes(&self) -> &'static [SignatureScheme] { $tls }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 verify_pss::<$digest, $digest>(key, $rsae, PssSalt::Digest, message, signature)
             }
@@ -191,7 +188,6 @@ rsa_pkcs1_entry!(
     /// **not** on the default whitelist.
     Pkcs1Sha1,
     oid::SHA1_WITH_RSA,
-    &[],
     Sha1
 );
 rsa_pkcs1_entry!(
@@ -199,7 +195,6 @@ rsa_pkcs1_entry!(
     /// X.509 OID `1.2.840.113549.1.1.11`; TLS scheme `0x0401`.
     Pkcs1Sha256,
     oid::SHA256_WITH_RSA,
-    &[SignatureScheme::RSA_PKCS1_SHA256],
     Sha256
 );
 rsa_pkcs1_entry!(
@@ -207,23 +202,22 @@ rsa_pkcs1_entry!(
     /// X.509 OID `1.2.840.113549.1.1.12`; TLS scheme `0x0501`.
     Pkcs1Sha384,
     oid::SHA384_WITH_RSA,
-    &[SignatureScheme::RSA_PKCS1_SHA384],
     Sha384
 );
 rsa_pkcs1_entry!(
     /// `rsa_pkcs1_sha512` - RSASSA-PKCS1-v1_5 with SHA-512.
-    /// X.509 OID `1.2.840.113549.1.1.13`; only advertised for certificate
-    /// signatures, with TLS 1.2 verification available by explicit opt-in.
+    /// X.509 OID `1.2.840.113549.1.1.13`; TLS scheme `0x0601`. The default
+    /// policy has it for certificate signatures only.
     Pkcs1Sha512,
     oid::SHA512_WITH_RSA,
-    &[],
     Sha512
 );
 
-// The PSS-RSAE entries are reached exclusively through their TLS 1.3
-// signature-scheme code points (RFC 8446 §4.2.3). They deliberately
-// advertise NO X.509 OIDs: in X.509, RSA-PSS signatures are identified by
-// `id-RSASSA-PSS` (the `PssPss*` entries below), while the PKCS#1
+// The PSS-RSAE entries are PSS signatures by a key certified as
+// `rsaEncryption`: the TLS schemes `rsa_pss_rsae_*` (RFC 8446 §4.2.3), and
+// X.509 signatures of `id-RSASSA-PSS`, which
+// `AnyPublicKey::signature_algorithm` routes by the key. They deliberately
+// carry NO X.509 OIDs: that one names no digest, while the PKCS#1
 // `sha*WithRSAEncryption` OIDs identify PKCS#1 v1.5 signatures and belong
 // to the `Pkcs1Sha*` entries above. Listing the PKCS#1 OIDs here too (as an
 // earlier revision did) made `find_by_oid` correct only by slice ordering.
@@ -234,21 +228,18 @@ rsa_pss_entry!(
     /// `rsa_pss_rsae_sha256` - RSASSA-PSS (MGF1 = SHA-256, salt = 32) on an
     /// `rsaEncryption` SPKI key. TLS scheme `0x0804`; no X.509 OID.
     PssRsaeSha256,
-    &[SignatureScheme::RSA_PSS_RSAE_SHA256],
     Sha256,
     true
 );
 rsa_pss_entry!(
     /// `rsa_pss_rsae_sha384`. TLS scheme `0x0805`; no X.509 OID.
     PssRsaeSha384,
-    &[SignatureScheme::RSA_PSS_RSAE_SHA384],
     Sha384,
     true
 );
 rsa_pss_entry!(
     /// `rsa_pss_rsae_sha512`. TLS scheme `0x0806`; no X.509 OID.
     PssRsaeSha512,
-    &[SignatureScheme::RSA_PSS_RSAE_SHA512],
     Sha512,
     true
 );
@@ -260,26 +251,23 @@ rsa_pss_entry!(
 // salt length live inside the `RSASSA-PSS-params` of the signature's
 // AlgorithmIdentifier (RFC 4055 §3.1) - so no entry carries the OID:
 // `AnyPublicKey::signature_algorithm` resolves the params to the entry for
-// their message digest and passes them to `verify_with_params`, which
+// their message digest and the form of the key and passes them to `verify_with_params`, which
 // verifies with the signature's MGF1 digest (any SHA-2, equal to the
-// message digest or not) and salt length. The signing key may be certified
-// as `rsaEncryption` or, PSS-restricted, as `id-RSASSA-PSS`; a key whose
+// message digest or not) and salt length. A key whose
 // own RSASSA-PSS-params restrict it to another digest or MGF1 digest, or to
 // a longer salt, is refused by `rsa_key` rather than mis-verified (RFC 4055
 // §3.3).
 //
 // In TLS they are the `rsa_pss_pss_*` schemes (RFC 8446 §4.2.3; salt =
 // digest length). The RFC ties those code points to an `id-RSASSA-PSS`
-// SPKI; the entries accept both forms because the X.509 path needs the
-// `rsaEncryption` one, and `tls::crypto::sign::verify_signature` enforces
-// the SPKI form per scheme.
+// SPKI. The arithmetic is the same for the other form, so the entries take it
+// too, and `signature_registry::operation` is what tells the two apart.
 rsa_pss_entry!(
     /// RSA-PSS with SHA-256 (MGF1-SHA-256) under `id-RSASSA-PSS`: X.509
     /// signatures whose parameters name SHA-256, reached through
     /// `AnyPublicKey::signature_algorithm` (no OID of its own), and the
     /// TLS scheme `rsa_pss_pss_sha256` (`0x0809`).
     PssPssSha256,
-    &[SignatureScheme::RSA_PSS_PSS_SHA256],
     Sha256,
     false
 );
@@ -288,7 +276,6 @@ rsa_pss_entry!(
     /// signatures whose parameters name SHA-384, and the TLS scheme
     /// `rsa_pss_pss_sha384` (`0x080A`).
     PssPssSha384,
-    &[SignatureScheme::RSA_PSS_PSS_SHA384],
     Sha384,
     false
 );
@@ -297,7 +284,6 @@ rsa_pss_entry!(
     /// signatures whose parameters name SHA-512, and the TLS scheme
     /// `rsa_pss_pss_sha512` (`0x080B`).
     PssPssSha512,
-    &[SignatureScheme::RSA_PSS_PSS_SHA512],
     Sha512,
     false
 );
@@ -315,7 +301,6 @@ macro_rules! rsa_pss_shake_entry {
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
-            fn tls_schemes(&self) -> &'static [SignatureScheme] { &[] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 let key = rsa_key(key, KeyUse::PssShake)?;
                 PssSpec::<ShakeScheme<$xof>>::new(PssSalt::Digest).verify(key, message, signature).map_err(Error::Rsa)
@@ -349,47 +334,9 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signature_registry::{find_by_id, find_by_oid, find_by_tls_scheme};
+    use crate::signature_registry::{find_by_id, find_by_oid};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::{AnyPublicKey, SignatureAlgorithmIdentifier};
-
-    #[test]
-    fn ids_and_oids_resolve() {
-        for (id, scheme) in [
-            (
-                crate::signature_registry::AlgorithmId::Pkcs1Sha256,
-                0x0401u16,
-            ),
-            (crate::signature_registry::AlgorithmId::Pkcs1Sha384, 0x0501),
-            (
-                crate::signature_registry::AlgorithmId::PssRsaeSha256,
-                0x0804,
-            ),
-            (
-                crate::signature_registry::AlgorithmId::PssRsaeSha384,
-                0x0805,
-            ),
-            (
-                crate::signature_registry::AlgorithmId::PssRsaeSha512,
-                0x0806,
-            ),
-            (crate::signature_registry::AlgorithmId::PssPssSha256, 0x0809),
-            (crate::signature_registry::AlgorithmId::PssPssSha384, 0x080A),
-            (crate::signature_registry::AlgorithmId::PssPssSha512, 0x080B),
-        ] {
-            let by_id = find_by_id(id);
-            assert_eq!(by_id.id(), id);
-            let by_scheme =
-                find_by_tls_scheme(SignatureScheme(scheme)).unwrap_or_else(|| panic!("{id}"));
-            assert_eq!(by_scheme.id(), id);
-        }
-        // RSA-PKCS1-SHA512 has an X.509 OID but no handshake dispatch.
-        assert!(
-            find_by_id(crate::signature_registry::AlgorithmId::Pkcs1Sha512).id()
-                == crate::signature_registry::AlgorithmId::Pkcs1Sha512
-        );
-        assert!(find_by_oid(oid::SHA512_WITH_RSA).is_some());
-    }
 
     #[test]
     fn pkcs1_oids_resolve_to_pkcs1_entries_only() {
@@ -455,16 +402,12 @@ mod tests {
         let algo = find_by_id(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
         algo.verify(&spki, b"hi", &sig).unwrap();
         assert!(algo.verify(&spki, b"other", &sig).is_err());
-        // No TLS scheme.
-        assert!(algo.tls_schemes().is_empty());
     }
 
     /// RFC 8446 §4.2.3 defines the `rsa_pss_rsae_*` schemes for a key
     /// certified as `rsaEncryption`: the RSAE entries refuse an
     /// `id-RSASSA-PSS` SPKI (restricted or not), and the key-size hook
-    /// agrees. The `rsa-pss-pss-*` entries keep accepting both forms - the
-    /// X.509 path needs the `rsaEncryption` one - and the TLS layer
-    /// enforces the form per scheme.
+    /// agrees. The `rsa-pss-pss-*` entries verify under both forms.
     #[test]
     fn pss_rsae_entries_require_rsa_encryption_spki() {
         let key = rsa_test_key_a();
@@ -524,7 +467,6 @@ mod tests {
         ] {
             let algo = find_by_id(id);
             assert_eq!(find_by_oid(o).unwrap_or_else(|| panic!("{id}")).id(), id);
-            assert!(algo.tls_schemes().is_empty());
             for spki in [&rsae_spki, &unrestricted] {
                 algo.verify(spki, b"hi", sig).unwrap();
                 assert!(algo.verify(spki, b"other", sig).is_err());
@@ -582,8 +524,7 @@ mod tests {
     fn pss_pss_sha256_verify_accepts_rsa_encryption_spki() {
         // An `id-RSASSA-PSS` *signature* may be made under a key certified
         // as plain `rsaEncryption` (RFC 4055 §3.1 only constrains the
-        // parameters when the key is `id-RSASSA-PSS`), so the X.509 PSS
-        // entries accept both SPKI forms.
+        // parameters when the key is `id-RSASSA-PSS`).
         let key = rsa_test_key_a();
         let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-pss", b"n", &[]);
@@ -939,8 +880,6 @@ mod tests {
         let a384 = find_by_id(crate::signature_registry::AlgorithmId::PssPssSha384);
         let a512 = find_by_id(crate::signature_registry::AlgorithmId::PssPssSha512);
         assert!(a384.x509_oids().is_empty() && a512.x509_oids().is_empty());
-        assert_eq!(a384.tls_schemes(), &[SignatureScheme::RSA_PSS_PSS_SHA384]);
-        assert_eq!(a512.tls_schemes(), &[SignatureScheme::RSA_PSS_PSS_SHA512]);
 
         let r384 = pss_spki(Some(pss_params(oid::ID_SHA384, oid::ID_SHA384, 48)));
         let r512 = pss_spki(Some(pss_params(oid::ID_SHA512, oid::ID_SHA512, 64)));

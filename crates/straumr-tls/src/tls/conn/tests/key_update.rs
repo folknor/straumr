@@ -68,7 +68,7 @@ fn key_update_requests_in_one_drain_get_one_reply() {
             if interleave_empty_records {
                 client.emit_unfragmented_application_data_for_test(b"");
             }
-            client.request_key_update().unwrap();
+            client.emit_key_update_for_test().unwrap();
         }
         let c = client.write_tls();
         server.read_tls(&c);
@@ -171,7 +171,7 @@ fn key_update_flood_is_rate_limited() {
 
     let mut err = None;
     for _ in 0..200 {
-        client.request_key_update().unwrap();
+        client.emit_key_update_for_test().unwrap();
         let c = client.write_tls();
         server.read_tls(&c);
         if let Err(e) = server.process_new_packets() {
@@ -203,7 +203,7 @@ fn key_update_flood_is_rate_limited_on_the_client_too() {
         connected_pair_with_identity(server_config, cert_der, b"ku-flood-c");
 
     for i in 0..MAX_CONSECUTIVE_KEY_UPDATES {
-        server.request_key_update().unwrap();
+        server.emit_key_update_for_test().unwrap();
         client.read_tls(&server.write_tls());
         client
             .process_new_packets()
@@ -212,7 +212,7 @@ fn key_update_flood_is_rate_limited_on_the_client_too() {
         server.read_tls(&client.write_tls());
         server.process_new_packets().unwrap();
     }
-    server.request_key_update().unwrap();
+    server.emit_key_update_for_test().unwrap();
     client.read_tls(&server.write_tls());
     assert!(
         matches!(client.process_new_packets(), Err(Error::PeerFlood)),
@@ -275,11 +275,11 @@ fn key_update_run_is_reset_by_traffic() {
     let (mut client, mut server) =
         connected_pair_with_identity(server_config, cert_der, b"ku-reset");
 
-    // A run of exactly the cap: every update (and every reply) is the
-    // only record under the key it retires, on both sides.
+    // A run of exactly the cap: every update is the only record under the key
+    // it retires.
     fn burst(client: &mut ClientConnection, server: &mut ServerConnection<HmacDrbg<Sha256>>) {
         for _ in 0..MAX_CONSECUTIVE_KEY_UPDATES {
-            client.request_key_update().unwrap();
+            client.emit_key_update_for_test().unwrap();
             server.read_tls(&client.write_tls());
             server.process_new_packets().unwrap();
             client.read_tls(&server.write_tls());
@@ -299,12 +299,88 @@ fn key_update_run_is_reset_by_traffic() {
     assert_eq!(client.take_received_plaintext(), b"breather");
     burst(&mut client, &mut server);
     // Without a breather the next one tips the run over the cap.
-    client.request_key_update().unwrap();
+    client.emit_key_update_for_test().unwrap();
     server.read_tls(&client.write_tls());
     assert!(matches!(
         server.process_new_packets(),
         Err(Error::PeerFlood)
     ));
+}
+
+/// RFC 9846 section 4.7.3: whoever is silent answers once, however often it is
+/// asked and however promptly its answers are collected, and then again before it
+/// sends data.
+#[test]
+fn a_silent_endpoint_answers_once_and_again_before_its_data() {
+    let (mut client, mut server) = connected_pair(b"ku-silent");
+    for round in 0..200 {
+        client.send_application_data(b"x").unwrap();
+        client.emit_key_update_for_test().unwrap();
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        let answer = server.write_tls();
+        let expected = usize::from(round == 0);
+        assert_eq!(record_count(&answer), expected, "{round}");
+        client.read_tls(&answer);
+        client.process_new_packets().unwrap();
+    }
+    server.send_application_data(b"one").unwrap();
+    server.send_application_data(b"two").unwrap();
+    let data = server.write_tls();
+    assert_eq!(record_count(&data), 3, "the answer and the data");
+    client.read_tls(&data);
+    client.process_new_packets().unwrap();
+    assert_eq!(client.take_received_plaintext(), b"onetwo");
+    // Data was sent, so the next request is answered at once.
+    client.emit_key_update_for_test().unwrap();
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    assert_eq!(record_count(&server.write_tls()), 1);
+}
+
+/// RFC 9846 section 4.7.3: no second request before an update of the peer. Our own
+/// key goes on all the same. So a stream in one direction can rekey for ever,
+/// also with a peer that answers each request, whose answers have nothing
+/// between them.
+#[test]
+fn a_request_waits_for_the_one_before_it() {
+    use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
+    let rounds = MAX_CONSECUTIVE_KEY_UPDATES * 3;
+    let (mut client, mut server) = connected_pair(b"ku-asked");
+    for _ in 0..rounds {
+        client.send_application_data(b"tick").unwrap();
+        client.request_key_update().unwrap();
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        assert_eq!(server.take_received_plaintext(), b"tick");
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+    }
+    assert_eq!(client.sent_key_updates(), u64::from(rounds));
+    assert_eq!(server.sent_key_updates(), 1);
+
+    // An answer to each.
+    let (mut client, mut server) = connected_pair(b"ku-eager");
+    for _ in 0..rounds {
+        client.request_key_update().unwrap();
+        server.emit_eager_key_update_for_test();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+    }
+    // Without a request in between they are a flood.
+    let mut run = 0;
+    let error = loop {
+        server.emit_eager_key_update_for_test();
+        client.read_tls(&server.write_tls());
+        match client.process_new_packets() {
+            Ok(()) => run += 1,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(
+        (run, error),
+        (MAX_CONSECUTIVE_KEY_UPDATES, Error::PeerFlood)
+    );
 }
 
 /// MEDIUM 4 - the write side used to drop records silently once the

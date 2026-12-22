@@ -46,7 +46,10 @@ does this automatically and returns `UnexpectedEof` with `tls::Error::Truncated`
 `transport_error(&e)` what the connection under it said, where that is not the
 error itself. A failure is repeated with its cause: one of TLS by every later
 operation, one of the transport by those of its direction, and one of the output
-by reads too, once they have returned what was already decrypted.
+by reads too. A read first returns what was decrypted before the failure. An
+asynchronous read, and `read_past_output`, also take what a transport whose output
+failed still has: often the peer answered, or sent the alert that says why, before
+it closed.
 Call `close()` explicitly
 before dropping the stream to send the alert.
 
@@ -235,13 +238,18 @@ names it, a usable CRL must decide: signed by the issuer under the policy,
 current, with a CRL number, from an issuer whose key usage allows CRL
 signing. If none is usable the path fails. An OCSP response has to vouch for
 the certificate it is stapled on: signed by its issuer or a responder the
-issuer authorized, current, and `good`. That holds for the leaf and, in TLS 1.3,
+issuer authorized, whichever the response names as its signer, current, and
+`good`. One without a `nextUpdate` counts for a day. That holds for the leaf and, in TLS 1.3,
 for every intermediate of the path. A path with a response that does not is
 passed over, like one a CRL revokes a certificate of, and the server is refused
 if no other holds. A response counts only on a path that is complete but for it,
 so one on a certificate of no such path decides nothing.
-Pinning a CA-issued leaf leaves nobody to judge its response by: a server that
-staples one is then refused, unless the store also trusts the CA. A stapled CRL
+Pinning a CA-issued leaf leaves nobody to judge its response by. A client whose
+store holds nobody who may issue certificates therefore asks for no responses. With
+others beside the pin it asks, and a response on the pinned leaf then refuses the
+server unless the store also trusts its CA. So keep pins in a store of their own.
+A verifier of yours that judges by a store of pins has the same trouble on a client
+with verification off, which always asks. A stapled CRL
 must be one `CrlStore::add_der` takes, even when the
 leaf is pinned or another CRL is usable: malformed, or with a critical
 extension the crate does not know, a delta indicator or an issuing distribution

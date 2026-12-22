@@ -33,8 +33,8 @@ pub(super) struct Negotiated<'a> {
     pub(super) peer_certificates: Option<&'a crate::tls::CertChain>,
     pub(super) peer_signature_scheme: Option<SignatureScheme>,
     pub(super) hello_retry_request: bool,
-    pub(super) peer_key_updates: u32,
-    pub(super) sent_key_updates: u32,
+    pub(super) peer_key_updates: u64,
+    pub(super) sent_key_updates: u64,
     /// TLS 1.2 only, and only once the handshake completed.
     pub(super) extended_master_secret: Option<bool>,
     /// By position in `peer_certificates`.

@@ -172,9 +172,10 @@ enum Lifecycle {
 }
 
 impl Connection {
-    /// Build a client connection for the configured versions and groups.
+    /// Build a client connection for the versions with usable groups, suites and
+    /// signatures.
     pub fn client(config: &Config) -> Result<Self, Error> {
-        let versions = config.versions()?;
+        let versions = config.client_versions()?;
         if config.server_auth.requires_name() && config.server_name.is_none() {
             return Err(Error::MissingServerName);
         }
@@ -224,7 +225,7 @@ impl Connection {
     /// Build a server connection for the versions with usable groups and suites.
     /// Requires `config.identity.is_some()`.
     pub fn server(config: &Config) -> Result<Self, Error> {
-        let versions = config.versions()?;
+        let versions = config.server_versions()?;
         if config.identity.is_none() {
             return Err(ConfigError::MissingIdentity.into());
         }
@@ -671,12 +672,19 @@ impl Connection {
         self.engine.negotiated().hello_retry_request
     }
 
-    /// TLS 1.3 post-handshake rekey (RFC 8446 §4.6.3): sends
-    /// `KeyUpdate(update_requested)`, rolls this side's write key forward
-    /// at once, and asks the peer to do the same; the peer's answering
-    /// `KeyUpdate` rolls the read key. Errors with
-    /// [`Error::InappropriateState`] before the handshake completes, on a
-    /// TLS 1.2 connection or after closure.
+    /// TLS 1.3 post-handshake rekey (RFC 9846 §4.7.3): rolls this side's write key
+    /// forward at once and asks the peer to do the same. If it has not
+    /// followed an earlier request yet, it may not be asked again, and only this
+    /// side's key changes.
+    ///
+    /// Nothing says when the peer follows. It has to before it sends its next
+    /// application data, and one that sends none, like the peers of this crate,
+    /// may answer once and then not again. Do not wait for it. With no
+    /// application data in between, 65 updates in a row can look like a flood
+    /// to the peer.
+    ///
+    /// Errors with [`Error::InappropriateState`] before the handshake completes,
+    /// on a TLS 1.2 connection or after closure.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
         if self.lifecycle != Lifecycle::Open {
             return Err(Error::InappropriateState);
@@ -684,9 +692,9 @@ impl Connection {
         self.engine.request_key_update()
     }
 
-    /// Number of (D)TLS 1.3 `KeyUpdate` messages received from the peer so
+    /// Number of TLS 1.3 `KeyUpdate` messages received from the peer so
     /// far.
-    pub fn peer_key_updates(&self) -> u32 {
+    pub fn peer_key_updates(&self) -> u64 {
         self.engine.negotiated().peer_key_updates
     }
 
@@ -694,7 +702,7 @@ impl Connection {
     /// explicit [`request_key_update`](Self::request_key_update) calls,
     /// replies to the peer's `update_requested`, and the engine's automatic
     /// pre-limit rekeys alike.
-    pub fn sent_key_updates(&self) -> u32 {
+    pub fn sent_key_updates(&self) -> u64 {
         self.engine.negotiated().sent_key_updates
     }
 
