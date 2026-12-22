@@ -23,6 +23,12 @@ pub const MAX_HANDLE: usize = 256;
 // Recycle a few large DATA buffers to avoid an allocation per read reply.
 const SPARE_DATA: usize = 4;
 
+/// The bytes of a message's length prefix.
+const PREFIX: usize = 4;
+
+/// How much of what is not SFTP an error quotes.
+const QUOTED_TEXT: usize = 120;
+
 impl Attrs {
     fn encode(&self, out: &mut RequestBody<'_>) -> Result<()> {
         let mut flags = 0;
@@ -494,10 +500,16 @@ impl Message {
 }
 
 /// Cuts the byte stream from a server into messages, however it arrives.
+///
+/// A body that arrives in one piece is decoded where it lies. All that is
+/// kept between calls is the start of one unfinished message, so there is no
+/// consumed prefix whose removal would move the bytes after it.
 #[derive(Debug, Default)]
 pub struct Decoder {
-    buffer: Vec<u8>,
-    start: usize,
+    /// The length prefix of the message being read, or as much of it as has
+    /// arrived, then the part of its body that came without the rest.
+    partial: Vec<u8>,
+    failed: bool,
     /// Spent `DATA` buffers, filled again by the next replies.
     spare: Vec<Vec<u8>>,
 }
@@ -511,46 +523,75 @@ impl Decoder {
         }
     }
 
-    /// Add bytes received.
-    pub fn feed(&mut self, bytes: &[u8]) {
-        if self.start > 0 {
-            self.buffer.drain(..self.start);
-            self.start = 0;
+    /// The next message, taken off the front of the bytes received. `None`
+    /// means that all of `input` is used and the next message needs more.
+    ///
+    /// A bad length is reported as soon as the prefix is in. An error is
+    /// final, since a peer that broke the protocol once is not to be believed
+    /// about where its next message starts: what is left of `input` means
+    /// nothing, and every later call fails with [`Error::Disconnected`].
+    pub fn next_message(&mut self, input: &mut &[u8]) -> Result<Option<Message>> {
+        if self.failed {
+            return Err(Error::Disconnected);
         }
-        self.buffer.extend_from_slice(bytes);
+        let result = self.take_message(input);
+        self.failed = result.is_err();
+        result
     }
 
-    /// The next complete message, or `None` until more bytes are fed.
-    ///
-    /// A bad length is reported as soon as the prefix is in.
-    pub fn next_message(&mut self) -> Result<Option<Message>> {
-        let pending = &self.buffer[self.start..];
-        let Some((prefix, rest)) = pending.split_first_chunk::<4>() else {
+    fn take_message(&mut self, input: &mut &[u8]) -> Result<Option<Message>> {
+        if !self.fill(PREFIX, input) {
             return Ok(None);
-        };
-        let length = u32::from_be_bytes(*prefix) as usize;
-        if length == 0 || length > MAX_PACKET {
-            // A login script that prints text ends up here: its first four
-            // characters are read as a length.
-            if prefix
-                .iter()
-                .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-            {
-                let text = &pending[..pending.len().min(120)];
-                return Err(protocol(format!(
-                    "the server sent text instead of SFTP: {}",
-                    sanitize_line(text)
-                )));
-            }
-            return Err(protocol(format!("bad message length {length}")));
         }
-        let Some(packet) = rest.get(..length) else {
+        let Some((prefix, _)) = self.partial.split_first_chunk() else {
             return Ok(None);
         };
-        let message = Message::decode_reusing(packet, &mut self.spare)?;
-        self.start += 4 + length;
+        let length = message_length(*prefix, input)?;
+        let message = if self.partial.len() == PREFIX
+            && let Some((body, rest)) = input.split_at_checked(length)
+        {
+            *input = rest;
+            Message::decode_reusing(body, &mut self.spare)?
+        } else {
+            if !self.fill(PREFIX + length, input) {
+                return Ok(None);
+            }
+            Message::decode_reusing(&self.partial[PREFIX..], &mut self.spare)?
+        };
+        self.partial.clear();
         Ok(Some(message))
     }
+
+    /// Move bytes over from `input` until `partial` holds at least `target`.
+    /// False if they ran out first.
+    fn fill(&mut self, target: usize, input: &mut &[u8]) -> bool {
+        let missing = target.saturating_sub(self.partial.len());
+        let (taken, rest) = input.split_at(missing.min(input.len()));
+        self.partial.extend_from_slice(taken);
+        *input = rest;
+        taken.len() == missing
+    }
+}
+
+/// The length a prefix announces. `rest` is what followed it, for the error.
+fn message_length(prefix: [u8; PREFIX], rest: &[u8]) -> Result<usize> {
+    let length = u32::from_be_bytes(prefix) as usize;
+    if (1..=MAX_PACKET).contains(&length) {
+        return Ok(length);
+    }
+    // A login script that prints text ends up here: its first four characters
+    // are read as a length.
+    if prefix
+        .iter()
+        .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+    {
+        let text = [&prefix, &rest[..rest.len().min(QUOTED_TEXT - PREFIX)]].concat();
+        return Err(protocol(format!(
+            "the server sent text instead of SFTP: {}",
+            sanitize_line(&text)
+        )));
+    }
+    Err(protocol(format!("bad message length {length}")))
 }
 
 struct Reader<'a>(&'a [u8]);

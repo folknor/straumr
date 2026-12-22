@@ -1,16 +1,16 @@
 -- sftp-decode: a fixed number of bytes of SFTP DATA replies through the
--- client's decoder (PERF-008: Decoder::feed moves the unconsumed bytes to
--- the front of its buffer on a feed after a drain).
+-- client's decoder.
 --
 -- --arm decoder feeds straumr_sftp::proto::Decoder a stream the instrument
 -- builds: --packet sets the DATA payload sizes, --feed the bytes per feed,
--- --offset where packet boundaries fall against feed boundaries. aligned
--- ends packets on feed boundaries, so no feed moves bytes; straddle keeps
--- feed boundaries inside packets, so each feed after a completed message
--- moves the partial one behind it. The pair isolates the move. The child
--- reports what the layout makes the feeds do (planned_appends,
--- planned_zero_survivor_drains, planned_compactions,
--- planned_surviving_bytes_moved).
+-- --offset where packet boundaries fall against feed boundaries. A body that
+-- arrives in one feed is decoded where it lies; one cut by a feed boundary is
+-- joined in the decoder's buffer first. aligned ends packets on feed
+-- boundaries, straddle keeps feed boundaries inside packets. Aligning changes
+-- packet sizes to fit the feeds, so the pair compares layouts and does not isolate the
+-- copy. The child reports how many bodies of each kind the layout makes, and
+-- their bytes (planned_bodies_in_place, planned_bytes_in_place,
+-- planned_bodies_joined, planned_bytes_joined).
 --
 -- --arm session downloads the same amount through Sftp::from_io from a
 -- server thread in the child, serving from memory: the decoder inside the
@@ -59,9 +59,22 @@ function bench(params)
     local r = binary_with(result.options(), "sftp-decode", args):ok()
     local required = { "window_ms", "bytes" }
     if params.arm == "decoder" then
-        required = { "window_ms", "bytes", "messages", "feeds", "planned_compactions" }
+        required = {
+            "window_ms", "bytes", "messages", "feeds",
+            "planned_bodies_in_place", "planned_bytes_in_place",
+            "planned_bodies_joined", "planned_bytes_joined",
+        }
     end
     local child = result.parse(r, required)
     if child.bytes == 0 then fail("the child decoded nothing") end
+    if params.arm == "decoder" then
+        if child.planned_bodies_in_place + child.planned_bodies_joined ~= child.messages then
+            fail("the plan does not count every message once")
+        end
+        -- Every byte belongs to a body, bar four of length before each.
+        if child.planned_bytes_in_place + child.planned_bytes_joined ~= child.bytes - 4 * child.messages then
+            fail("the plan does not count every byte once")
+        end
+    end
     record.child = child
 end

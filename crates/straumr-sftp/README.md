@@ -117,6 +117,7 @@ runs on is the application's decision.
 | Blocking received queue | At most 1 MiB plus one 64 KiB read, less one byte |
 | Driver read/write batch | 64 KiB for both drivers |
 | Process stderr | Last 16 KiB retained, read in 4 KiB batches |
+| Undecoded input buffered by the session | At most one message: 256 KiB and its four-byte length |
 | Reusable reply buffers | Up to four data buffers of at most 256 KiB capacity each |
 | Transfer defaults and ceiling | 32 KiB chunks and 64 requests by default. Transfer windows are capped at half the ordinary slots. Negotiated server limits and packet framing can reduce chunks. |
 | Directory listing | One million entries by default and a fixed 256 MiB estimated memory limit |

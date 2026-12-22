@@ -1,4 +1,4 @@
-//! The SFTP decoder and idle sessions (PERF-008, PERF-009).
+//! The SFTP decoder and idle sessions.
 //!
 //! `sftp-decode --arm decoder` feeds `straumr_sftp::proto::Decoder` a
 //! stream of DATA replies built here; `--arm session` downloads a file

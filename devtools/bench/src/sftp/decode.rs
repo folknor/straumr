@@ -9,16 +9,16 @@
 //! contiguous slice of it and every cycle meets the decoder in the same
 //! state.
 //!
-//! What a feed costs depends on where the packet boundaries fall. On entry
-//! `feed` drops the prefix the last drain consumed: with nothing after it
-//! that moves no bytes; with a partial packet after it, the partial packet's
-//! bytes are moved to the front. A feed after a drain that completed nothing
-//! only appends. `--offset aligned` ends packets on feed boundaries, so no
-//! feed moves bytes; `--offset straddle` keeps every boundary inside a
-//! packet (bar one per cycle, where the cycle ends), so every feed that
-//! follows a completed message moves the partial one after it. The
-//! instrument works out from the layout how many feeds of each kind the run
-//! makes and how many bytes they move (`planned_*`).
+//! What a message costs depends on where the feed boundaries fall. A body that
+//! lies within one feed is decoded where it is; one that a boundary cuts is
+//! first joined in the decoder's own buffer, which copies it once more.
+//! `--offset aligned` ends packets on feed boundaries, so only a packet longer
+//! than a feed is joined; `--offset straddle` keeps every boundary inside a
+//! packet (bar one per cycle, where the cycle ends). Aligning changes packet
+//! sizes to fit the feeds, so the pair compares two layouts and does not isolate the
+//! copy. The instrument works out from the layout how many bodies of each kind
+//! the run has and how long they are (`planned_*`); it does not see which way
+//! the decoder took.
 
 use std::time::Duration;
 
@@ -26,10 +26,12 @@ use straumr_sftp::proto::{Decoder, MAX_PACKET, Message, Reply, kinds};
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 
+/// The length prefix.
+const PREFIX: usize = 4;
 /// Length prefix, kind, request id and the data's own length.
 const HEADER: usize = 13;
 /// The largest packet with its length prefix.
-const MAX_TOTAL: usize = MAX_PACKET + 4;
+const MAX_TOTAL: usize = MAX_PACKET + PREFIX;
 /// The largest DATA payload a packet holds.
 const MAX_PAYLOAD: usize = MAX_TOTAL - HEADER;
 /// About how long one cycle is, so a mix repeats its sizes many times over
@@ -62,9 +64,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut messages = 0u64;
     let mut payload = 0u64;
     for _ in 0..cycles {
-        for slice in stream.chunks(feed) {
-            decoder.feed(slice);
-            while let Some(message) = decoder.next_message().map_err(|e| e.to_string())? {
+        for mut slice in stream.chunks(feed) {
+            while let Some(message) = decoder
+                .next_message(&mut slice)
+                .map_err(|e| e.to_string())?
+            {
                 match message {
                     Message::Reply {
                         reply: Reply::Data(data),
@@ -99,12 +103,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("cycle_bytes", cycle);
     report.put("cycle_packets", totals.len());
     report.put("cycles", cycles);
-    // The first feed of the run meets an empty decoder, where every later
-    // cycle's first feed follows the cycle before it.
-    report.put("planned_appends", plan.appends * cycles + 1);
-    report.put("planned_zero_survivor_drains", plan.zero * cycles - 1);
-    report.put("planned_compactions", plan.moving * cycles);
-    report.put("planned_surviving_bytes_moved", plan.moved * cycles);
+    report.put("planned_bodies_in_place", plan.in_place * cycles);
+    report.put("planned_bytes_in_place", plan.bytes_in_place * cycles);
+    report.put("planned_bodies_joined", plan.joined * cycles);
+    report.put("planned_bytes_joined", plan.bytes_joined * cycles);
     report.put("gib_per_s", format!("{:.3}", gib_per_s(fed, window)));
     phases.finish(report);
     Ok(())
@@ -118,11 +120,20 @@ fn payloads(name: &str) -> Result<Vec<usize>, Failure> {
         "chunk" => vec![32 * 1024],
         "large" => vec![128 * 1024],
         "max" => vec![MAX_PAYLOAD],
-        "mix" => vec![64, 1024, 32 * 1024, MAX_PAYLOAD, 4096, 128 * 1024, 300, 64 * 1024],
+        "mix" => vec![
+            64,
+            1024,
+            32 * 1024,
+            MAX_PAYLOAD,
+            4096,
+            128 * 1024,
+            300,
+            64 * 1024,
+        ],
         _ => {
-            let size: usize = name
-                .parse()
-                .map_err(|_| format!("--packet {name:?}: expected small, chunk, large, max, mix or a size"))?;
+            let size: usize = name.parse().map_err(|_| {
+                format!("--packet {name:?}: expected small, chunk, large, max, mix or a size")
+            })?;
             if size > MAX_PAYLOAD {
                 return Err(format!(
                     "--packet {size}: a DATA payload fits at most {MAX_PAYLOAD} bytes"
@@ -147,7 +158,11 @@ fn layout(feed: usize, payloads: &[usize], straddle: bool) -> Result<Vec<usize>,
         if straddle {
             let mut total = natural;
             if (pos + total).is_multiple_of(feed) {
-                total = if total < MAX_TOTAL { total + 1 } else { total - 1 };
+                total = if total < MAX_TOTAL {
+                    total + 1
+                } else {
+                    total - 1
+                };
             }
             totals.push(total);
             pos += total;
@@ -213,54 +228,42 @@ fn build(totals: &[usize]) -> Result<Vec<u8>, Failure> {
         stream.extend_from_slice(&length.to_be_bytes());
         stream.push(kinds::DATA);
         stream.extend_from_slice(&u32::try_from(id).map_err(|e| e.to_string())?.to_be_bytes());
-        stream.extend_from_slice(&u32::try_from(payload).map_err(|e| e.to_string())?.to_be_bytes());
+        stream.extend_from_slice(
+            &u32::try_from(payload)
+                .map_err(|e| e.to_string())?
+                .to_be_bytes(),
+        );
         stream.extend((0..payload).map(|i| i.wrapping_mul(31).wrapping_add(id).to_le_bytes()[0]));
     }
     Ok(stream)
 }
 
-/// What the feeds of one cycle do on entry, the cycle preceded by another.
+/// How the bodies of one cycle meet the feeds. The four bytes of length before
+/// each are not counted.
 #[derive(Default)]
 struct Plan {
-    /// The last drain completed nothing: the feed only appends.
-    appends: u64,
-    /// It completed messages and left nothing: a drain that moves nothing.
-    zero: u64,
-    /// It completed messages and left a partial one, whose bytes move.
-    moving: u64,
-    /// The bytes those feeds move.
-    moved: u64,
+    /// Bodies that lie within one feed.
+    in_place: u64,
+    bytes_in_place: u64,
+    /// Bodies cut by at least one feed boundary.
+    joined: u64,
+    bytes_joined: u64,
 }
 
 fn plan(totals: &[usize], feed: usize) -> Plan {
     let mut plan = Plan::default();
-    let cycle: usize = totals.iter().sum();
-    // Where each packet ends; the cycle before ends on a packet at zero.
-    let mut ends = Vec::with_capacity(totals.len() + 1);
-    ends.push(0);
-    let mut pos = 0;
+    let mut start = 0;
     for total in totals {
-        pos += total;
-        ends.push(pos);
-    }
-    let mut next = 0;
-    // The feed entering at `entry` sees what the drain after the bytes up to
-    // `entry` completed: the packets ending after the last entry, up to it.
-    for k in 0..cycle / feed {
-        let entry = k * feed;
-        let mut last = None;
-        while next < ends.len() && ends[next] <= entry {
-            last = Some(ends[next]);
-            next += 1;
+        let (body, end) = (start + PREFIX, start + total);
+        let length = (end - body) as u64;
+        if body / feed == (end - 1) / feed {
+            plan.in_place += 1;
+            plan.bytes_in_place += length;
+        } else {
+            plan.joined += 1;
+            plan.bytes_joined += length;
         }
-        match last {
-            None => plan.appends += 1,
-            Some(end) if end == entry => plan.zero += 1,
-            Some(end) => {
-                plan.moving += 1;
-                plan.moved += (entry - end) as u64;
-            }
-        }
+        start = end;
     }
     plan
 }

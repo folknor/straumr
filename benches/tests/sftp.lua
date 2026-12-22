@@ -20,8 +20,9 @@ local function has(argv, name)
 end
 
 local DECODER_BLOCK = "setup_ms=1.000\nwindow_ms=50000.000\nteardown_ms=1.000\n"
-    .. "arm=decoder\nfeed=65536\nbytes=2748779069440\nmessages=80000000\nfeeds=41943040\n"
-    .. "planned_compactions=4000000\n"
+    .. "arm=decoder\nfeed=65536\nbytes=1000000\nmessages=100\nfeeds=16\n"
+    .. "planned_bodies_in_place=60\nplanned_bytes_in_place=600000\n"
+    .. "planned_bodies_joined=40\nplanned_bytes_joined=399600\n"
 
 test("the decoder arm defaults to straddled 32 KiB replies in 64 KiB feeds", function()
     local r = run {
@@ -38,7 +39,7 @@ test("the decoder arm defaults to straddled 32 KiB replies in 64 KiB feeds", fun
     assert(flag(argv, "--offset") == "straddle")
     assert(flag(argv, "--bytes") == "2748779069440", flag(argv, "--bytes"))
     assert(r.calls[1].measured == true)
-    assert(r.record.child.planned_compactions == 4000000)
+    assert(r.record.child.planned_bodies_joined == 40)
     assert(r.record.child.window_ms == 50000)
 end)
 
@@ -86,7 +87,20 @@ test("a result block without the plan fails the decoder arm", function()
         calls = { { stderr = "setup_ms=1\nwindow_ms=5\nteardown_ms=1\nbytes=10\nmessages=1\nfeeds=1\n" } },
     }
     assert(r.outcome == "failed", r.outcome)
-    assert(string.find(r.reason, "planned_compactions"), r.reason)
+    assert(string.find(r.reason, "planned_"), r.reason)
+end)
+
+test("a plan that misses a message or a byte fails the decoder arm", function()
+    for from, to in pairs({
+        ["planned_bodies_joined=40"] = "planned_bodies_joined=39",
+        ["planned_bytes_joined=399600"] = "planned_bytes_joined=399599",
+    }) do
+        local block, found = string.gsub(DECODER_BLOCK, from, to)
+        assert(found == 1, from)
+        local r = run { bench = "sftp-decode", params = {}, calls = { { stderr = block } } }
+        assert(r.outcome == "failed", r.outcome)
+        assert(string.find(r.reason, "the plan does not count"), r.reason)
+    end
 end)
 
 local IDLE_BLOCK = "setup_ms=10\nwindow_ms=60000\nteardown_ms=10\ncase=idle\nsessions=16\n"

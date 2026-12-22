@@ -73,9 +73,15 @@ fn data_packet(id: u32, payload: &[u8]) -> Vec<u8> {
     packet
 }
 
-fn one(decoder: &mut Decoder, packet: &[u8], len: usize, recycle: bool) {
-    decoder.feed(packet);
-    let message = decoder.next_message().unwrap();
+/// Decode a packet that arrives in two parts, cut at `cut`.
+fn one(decoder: &mut Decoder, packet: &[u8], cut: usize, payload: &[u8], recycle: bool) {
+    let (mut first, mut rest) = packet.split_at(cut);
+    let mut message = decoder.next_message(&mut first).unwrap();
+    if !rest.is_empty() {
+        assert!(message.is_none());
+        message = decoder.next_message(&mut rest).unwrap();
+    }
+    assert!(first.is_empty() && rest.is_empty());
     let Some(Message::Reply {
         reply: Reply::Data(data),
         ..
@@ -83,7 +89,7 @@ fn one(decoder: &mut Decoder, packet: &[u8], len: usize, recycle: bool) {
     else {
         panic!("not a DATA reply: {message:?}");
     };
-    assert!(data.len() == len, "short DATA");
+    assert!(data == payload, "the wrong DATA");
     if recycle {
         decoder.recycle(data);
     }
@@ -91,20 +97,51 @@ fn one(decoder: &mut Decoder, packet: &[u8], len: usize, recycle: bool) {
 
 #[test]
 fn test_recycled_data_replies_allocate_nothing() {
-    let payload = vec![9u8; 64 * 1024];
-    let packet = data_packet(7, &payload);
+    // The largest comes first, so the buffers it leaves fit the others.
+    let payloads = [64 * 1024, 32 * 1024, 100, 64 * 1024].map(|length| {
+        (0..length)
+            .map(|at: usize| (at * 31 + length).to_le_bytes()[0])
+            .collect::<Vec<u8>>()
+    });
+    let packets = payloads
+        .each_ref()
+        .map(|payload| (data_packet(7, payload), payload));
+    // Whole, cut after the length prefix, and cut inside the body.
+    let cuts = |packet: &[u8]| [packet.len(), 4, 5, packet.len() / 2];
     let mut decoder = Decoder::default();
-    for _ in 0..4 {
-        one(&mut decoder, &packet, payload.len(), true);
-    }
+    let mut round = |recycle| {
+        for (packet, payload) in &packets {
+            for cut in cuts(packet) {
+                one(&mut decoder, packet, cut, payload, recycle);
+            }
+        }
+    };
+    round(true);
     let n = allocations(|| {
-        for _ in 0..1000 {
-            one(&mut decoder, &packet, payload.len(), true);
+        for _ in 0..100 {
+            round(true);
         }
     });
-    assert_eq!(n, 0, "1,000 recycled DATA replies allocated {n} times");
+    assert_eq!(n, 0, "1,600 recycled DATA replies allocated {n} times");
     // The counter is live: a reply nobody hands back costs a new buffer.
-    let n = allocations(|| one(&mut decoder, &packet, payload.len(), false));
-    let n = n + allocations(|| one(&mut decoder, &packet, payload.len(), false));
+    let n = allocations(|| round(false));
     assert!(n > 0);
+}
+
+/// The decoder needs room of its own only for a body that arrives in parts.
+#[test]
+fn a_body_in_one_piece_is_not_joined_first() {
+    let large = vec![9; 64 * 1024];
+    let packet = data_packet(7, &large);
+    // Allocations for the large reply, the first to need more than the room a
+    // small one leaves. The buffer it is decoded into is there already.
+    let cut_at = |cut| {
+        let mut decoder = Decoder::default();
+        one(&mut decoder, &data_packet(1, b"small"), 5, b"small", false);
+        decoder.recycle(Vec::with_capacity(large.len()));
+        allocations(|| one(&mut decoder, &packet, cut, &large, true))
+    };
+    assert_eq!(cut_at(packet.len()), 0, "whole");
+    assert_eq!(cut_at(4), 0, "the length prefix on its own");
+    assert!(cut_at(5) > 0, "a cut body has to be joined");
 }

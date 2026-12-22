@@ -1,4 +1,4 @@
-# -- sftp: the decoder and idle sessions (PERF-008, PERF-009)
+# -- sftp: the decoder and idle sessions
 #
 # sftp-decode is ranked on the measured child's wall over a fixed number of
 # bytes. sftp-idle is an idle bench (brokkr.d/benches.toml): its window is a
@@ -12,9 +12,12 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP reply decoding: the Decoder on a built stream, or a whole in-process download"
-version = 1
+version = 2
 date = 2026-12-21
-changelog = [{ version = 1, date = 2026-12-21, note = "First version" }]
+changelog = [
+    { version = 1, date = 2026-12-21, note = "First version" },
+    { version = 2, date = 2026-12-21, note = "The decoder takes the feed itself and joins only cut bodies: planned_bodies_* and planned_bytes_* replace the compaction plan" },
+]
 params.arm = { choices = ["decoder", "session"], default = "decoder", help = "decoder: feed the Decoder a built stream; session: download through Sftp::from_io" }
 params.feed = { integer = "u32", min = 64, max = 1048576, help = "decoder arm: bytes per feed (default 65536, the driver's read)" }
 params.packet = { choices = ["small", "chunk", "large", "max", "mix"], help = "decoder arm: DATA payloads of 1 KiB, 32 KiB, 128 KiB, the most a packet holds, or a mix (default chunk)" }

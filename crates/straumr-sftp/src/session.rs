@@ -475,9 +475,8 @@ impl Session {
         result
     }
 
-    fn receive_inner(&mut self, bytes: &[u8]) -> Result<()> {
-        self.decoder.feed(bytes);
-        while let Some(message) = self.decoder.next_message()? {
+    fn receive_inner(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while let Some(message) = self.decoder.next_message(&mut bytes)? {
             self.completed += 1;
             match message {
                 Message::Version {

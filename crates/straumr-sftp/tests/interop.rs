@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 use std::io::{self, Read};
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use straumr_sftp::{
     Attrs, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp, Times,
     UploadCheckpoint, UploadOptions,
 };
-use straumr_sftp::{Mode, OpenOptions, PathPair, SymlinkTarget};
+use straumr_sftp::{Mode, OpenOptions, Owner, PathPair, SymlinkTarget};
 
 fn connect() -> Sftp {
     Sftp::from_command(sftp_server(), quick()).unwrap()
@@ -139,6 +139,18 @@ fn metadata_and_names() {
         Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000))
     );
     assert!(attrs.is_file());
+    assert_eq!(attrs.times, times.times);
+    // Look past the server too: fields swapped both in the request and in the
+    // reply would agree with each other. The owners show a swap only where
+    // these device files have a group whose number is not the owner's.
+    let seen = fs::metadata(dir.path("file")).unwrap();
+    assert_eq!((seen.atime(), seen.mtime()), (1_000_000_000, 1_100_000_000));
+    for path in ["/dev/tty", "/dev/null"] {
+        let seen = fs::metadata(path).unwrap();
+        let owner = sftp.stat(common::remote(path)).unwrap().owner;
+        let (uid, gid) = (seen.uid(), seen.gid());
+        assert_eq!(owner, Some(Owner { uid, gid }), "{path}");
+    }
 
     sftp.symlink(&SymlinkTarget::new("file").unwrap(), &dir.remote("link"))
         .unwrap();

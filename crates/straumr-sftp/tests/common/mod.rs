@@ -17,7 +17,7 @@ use straumr_sftp::{Result, SessionOptions, Sftp};
 use straumr_sftp::proto::kinds as kind;
 
 /// A field list being built.
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct Fields(pub Vec<u8>);
 
 impl Fields {
