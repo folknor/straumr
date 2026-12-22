@@ -1,4 +1,4 @@
--- http-send: PERF-006, the HTTP client's per-request work on its send
+-- http-send: the HTTP client's per-request work on its send
 -- path. The instrument (straumr-bench http-send) sends --requests
 -- sequential requests, each built from one prebuilt shape, over one
 -- established session to a loopback peer it runs as a process of its own,

@@ -1,4 +1,4 @@
-//! The HTTP client's send path and idle connections (PERF-006, PERF-007).
+//! The HTTP client's send path and idle connections.
 //!
 //! Both workloads drive `straumr_http::BlockingClient` against a loopback
 //! peer that runs in a process of its own (`http-peer`, this binary started
@@ -59,10 +59,12 @@ enum Wire {
 impl Wire {
     /// `--protocol h1|h2`, h1 when absent.
     fn parse(args: &mut Args) -> Result<Self, Failure> {
-        Ok(match choice_or(args, "protocol", &["h1", "h2"], "h1")?.as_str() {
-            "h2" => Self::H2,
-            _ => Self::H1,
-        })
+        Ok(
+            match choice_or(args, "protocol", &["h1", "h2"], "h1")?.as_str() {
+                "h2" => Self::H2,
+                _ => Self::H1,
+            },
+        )
     }
 
     fn name(self) -> &'static str {
@@ -81,7 +83,12 @@ impl Wire {
 }
 
 /// One of `choices`, or `default` when the flag is absent.
-fn choice_or(args: &mut Args, name: &str, choices: &[&str], default: &str) -> Result<String, Failure> {
+fn choice_or(
+    args: &mut Args,
+    name: &str,
+    choices: &[&str],
+    default: &str,
+) -> Result<String, Failure> {
     let value = args.optional(name).unwrap_or_else(|| default.to_owned());
     if choices.contains(&value.as_str()) {
         Ok(value)

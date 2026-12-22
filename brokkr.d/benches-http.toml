@@ -1,4 +1,4 @@
-# -- http: the client's send path and idle connections (PERF-006, PERF-007)
+# -- http: the client's send path and idle connections
 #
 # Both drive straumr_http::BlockingClient against a loopback peer the
 # instrument starts as a process of its own, so every count they report is

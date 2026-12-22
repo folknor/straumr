@@ -1,16 +1,16 @@
 //! `http-send --protocol h1|h2 --headers N --body none|sized|expect
 //! --requests N`: a fixed number of sequential requests, each built from
-//! one prebuilt shape, over one established session to the loopback peer
-//! (PERF-006). The window holds the requests alone: it opens once the
+//! one prebuilt shape, over one established session to the loopback peer.
+//! The window holds the requests alone: it opens once the
 //! session is up and warm, and closes after the last response body has
 //! been read to its end.
 //!
-//! The finding's two costs are on every request of the matching arm:
-//! HTTP/2's `Engine::begin` collects the request's fields into a fresh
+//! Each arm does its protocol's work on every request. HTTP/2's
+//! `Engine::begin` collects the request's fields into a fresh
 //! `Vec<HeaderField>` (and formats `content-length` into a `String` when
-//! there is a body), and HTTP/1.1's `begin` rebuilds the head through the
-//! `straumr_http_core::Request` builder, one call and one field push per
-//! header. `--headers` sets how many fields the shape carries beyond the
+//! there is a body), and HPACK encodes them. HTTP/1.1's `begin` rebuilds
+//! the head through the `straumr_http_core::Request` builder, one call and
+//! one field push per header. `--headers` sets how many fields the shape carries beyond the
 //! client's own, so each cost's growth with field count shows; `--body
 //! sized` sends a 256-byte body with `content-length`, and `--body expect`
 //! the same with `expect: 100-continue`, which the peer answers.
@@ -75,7 +75,10 @@ impl Shape {
         let mut template = Request::get(&url).map_err(|e| format!("{url}: {e}"))?;
         for i in 0..fields {
             template = template
-                .header(&format!("x-bench-field-{i:02}"), format!("value-{i:02}-0123456789abcdef"))
+                .header(
+                    &format!("x-bench-field-{i:02}"),
+                    format!("value-{i:02}-0123456789abcdef"),
+                )
                 .map_err(|e| format!("header {i}: {e}"))?;
         }
         Ok(Self {
@@ -90,7 +93,8 @@ impl Shape {
             BodyKind::None => Method::GET,
             BodyKind::Sized | BodyKind::Expect => Method::POST,
         };
-        let mut request = Request::new(method, &self.url).map_err(|e| format!("{}: {e}", self.url))?;
+        let mut request =
+            Request::new(method, &self.url).map_err(|e| format!("{}: {e}", self.url))?;
         request.headers = self.headers.clone();
         if self.body != BodyKind::None {
             request.body = Body::bytes(&PAYLOAD[..]);
@@ -120,7 +124,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let peer = Peer::start(wire, body == BodyKind::Expect)?;
     let shape = Shape::new(peer.url("/"), fields, body)?;
     let dialed = Arc::new(AtomicU64::new(0));
-    let client = BlockingClient::try_new(config(wire, &dialed)).map_err(|e| format!("client: {e}"))?;
+    let client =
+        BlockingClient::try_new(config(wire, &dialed)).map_err(|e| format!("client: {e}"))?;
     let mut sink = [0; 64];
     for _ in 0..WARMUP {
         exchange(&client, &shape, wire, &mut sink)?;
@@ -140,14 +145,21 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("protocol", wire.name());
     report.put("headers", fields);
     report.put("body", body.name());
-    let body_bytes = if body == BodyKind::None { 0 } else { PAYLOAD.len() };
+    let body_bytes = if body == BodyKind::None {
+        0
+    } else {
+        PAYLOAD.len()
+    };
     report.put("body_bytes", body_bytes);
     report.put("response_bytes", ANSWER.len());
     report.put("requests", requests);
     report.put("warmup_requests", WARMUP);
     report.put("connections_dialed", dialed_setup + dialed_window);
     report.put("window_dials", dialed_window);
-    report.put("us_per_request", format!("{:.3}", window.as_secs_f64() * 1e6 / requests as f64));
+    report.put(
+        "us_per_request",
+        format!("{:.3}", window.as_secs_f64() * 1e6 / requests as f64),
+    );
     Ok(())
 }
 

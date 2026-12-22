@@ -124,6 +124,12 @@ impl Engine for H1Engine {
         } else {
             path
         };
+        // The builder checks each field and keeps the lines, which are then
+        // copied to the output. Repeated in place on an x86-64 desktop, the
+        // build took about 0.4 us with 8 fields and 1 us with 32, in loopback
+        // requests of 15 and 17 us. Part of that is checks any writer needs.
+        // Saving the rest takes a second, borrowed input to the core's writer
+        // that can undo a partly written head; it was not judged worth that.
         let mut head = h1::Request::new(r.method.clone(), target).header("host", host.as_str());
         if let Some(proxy) = &self.forward {
             head = head.close();
