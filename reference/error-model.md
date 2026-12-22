@@ -40,8 +40,8 @@ knows both. Most faults this model was made for were in such conversions.
    has the same code of the operating system, which says all that there was.
 8. **A stream says "go on" in one way**, see below.
 9. **An error type that can grow is `#[non_exhaustive]`, and every public one is `Send`
-   and `Sync`**, one with a parameter if that is. `X25519Error` of straumr-tls still lacks the
-   attribute. `Dispatch`, `HeadReadError` and `VerifierError` are closed on purpose:
+   and `Sync`**, one with a parameter if that is. `Dispatch`, `HeadReadError` and
+   `VerifierError` are closed on purpose:
    whoever matches them has to deal with every case. So are the steps a caller drives,
    such as `straumr_proxy::Step`. Settings and other enums that are no errors are not
    bound by this.

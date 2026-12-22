@@ -818,6 +818,16 @@ mod tests {
              96d5724e4c70a825f872c9ea60d2edf5",
         );
         let sk = BoxedEcdsaPrivateKey::from_bytes(CurveId::P384, &d).unwrap();
+        assert_eq!(
+            sk.public_key().to_sec1(),
+            from_hex(
+                "04\
+                 ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64\
+                 def8f0ea9055866064a254515480bc13\
+                 8015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1\
+                 288b231c3ae0d4fe7344fd2533264720"
+            )
+        );
         let sig = sk.sign::<Sha384>(b"sample").unwrap();
         assert_eq!(
             sig.r.to_be_bytes(48),

@@ -20,6 +20,7 @@ use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 /// says implementations MAY check for this and abort; RFC 8446 §7.4.2 makes
 /// it a MUST, aborting the handshake with `illegal_parameter`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum X25519Error {
     /// The shared secret is the canonical zero point (peer sent a small-order
     /// or otherwise degenerate public key).

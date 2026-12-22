@@ -114,19 +114,6 @@ impl CurveId {
         self.params().n.len() / 2
     }
 
-    /// The bit length of the group order - the quantity
-    /// [`SignaturePolicy::min_ec_bits`](crate::signature_registry::SignaturePolicy::min_ec_bits)
-    /// floors (OpenSSL's `EC_GROUP_order_bits`). Static rather than computed
-    /// so a policy check never builds a curve; a test cross-checks every
-    /// value against the real parameters.
-    pub const fn order_bits(self) -> u32 {
-        match self {
-            Self::P256 => P256Params::N_BITS as u32,
-            Self::P384 => P384Params::N_BITS as u32,
-            Self::P521 => P521Params::N_BITS as u32,
-        }
-    }
-
     /// Every supported curve, in declaration order.
     pub const ALL: &'static [CurveId] = &[CurveId::P256, CurveId::P384, CurveId::P521];
 
@@ -154,7 +141,7 @@ impl CurveId {
 /// (decoding its hex parameters at compile time) and the `static`
 /// [`Engine`] built from it.
 macro_rules! curve_params {
-    ($(#[$meta:meta])* $name:ident, $engine:ident, $id:expr, $limbs:literal) => {
+    ($(#[$meta:meta])* $name:ident, $engine:ident, $id:expr, $limbs:literal $(, $base:ident)?) => {
         $(#[$meta])*
         #[derive(Clone, Copy)]
         pub(crate) struct $name;
@@ -166,6 +153,15 @@ macro_rules! curve_params {
             const GX: Uint<$limbs> = Uint::from_be_hex_const($id.params().gx);
             const GY: Uint<$limbs> = Uint::from_be_hex_const($id.params().gy);
             const N: Uint<$limbs> = Uint::from_be_hex_const($id.params().n);
+
+            $(
+                fn mul_generator(
+                    engine: &Engine<Self, $limbs>,
+                    scalar: &Uint<$limbs>,
+                ) -> super::weierstrass::Point<$limbs> {
+                    engine.$base(scalar)
+                }
+            )?
         }
         $(#[$meta])*
         pub(super) static $engine: Engine<$name, $limbs> = Engine::new();
@@ -178,7 +174,7 @@ macro_rules! curve_params {
 
 // Each limb count covers both the field modulus and the group order.
 curve_params!(P256Params, P256_ENGINE, CurveId::P256, 4);
-curve_params!(P384Params, P384_ENGINE, CurveId::P384, 6);
+curve_params!(P384Params, P384_ENGINE, CurveId::P384, 6, mul_base);
 curve_params!(P521Params, P521_ENGINE, CurveId::P521, 9);
 
 /// One selection per key operation. The body is monomorphized with the
@@ -259,16 +255,14 @@ mod tests {
         }
     }
 
-    /// The static `order_bits` table agrees with the real group order of
-    /// every curve.
     #[test]
     fn order_bits_match_params() {
-        for &curve in CurveId::ALL {
-            assert_eq!(
-                curve.order_bits() as usize,
-                curve.oracle().order().bit_len(),
-                "{curve:?}"
-            );
+        for (id, bits) in [
+            (CurveId::P256, P256Params::N_BITS),
+            (CurveId::P384, P384Params::N_BITS),
+            (CurveId::P521, P521Params::N_BITS),
+        ] {
+            assert_eq!(bits, hex(id.params().n).bit_len(), "{id:?}");
         }
     }
 

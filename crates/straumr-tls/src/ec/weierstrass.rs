@@ -8,8 +8,8 @@
 //! Only the differential tests need a type-erased view of a point.
 //!
 //! Point addition uses the Renes-Costello-Batina **complete** formulas
-//! (Algorithms 4 and 6), correct for all inputs including the identity and equal points,
-//! so the constant-time ladder has one fixed operation sequence.
+//! (Algorithms 4, 5 and 6), correct for all inputs including the identity
+//! and equal points. The ladder and fixed-base comb each have a fixed schedule.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -23,6 +23,8 @@ use crate::bignum::BoxedUint;
 use crate::bignum::{Limb, MontModulus, Uint};
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::Zeroize;
+
+mod p384;
 
 /// Limbs of the widest field (P-521: 521 bits → 9 × 64).
 pub(crate) const MAX_LIMBS: usize = 9;
@@ -85,6 +87,15 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     const P_BITS: usize = bit_len(&Self::P);
     /// Bit length of `n`.
     const N_BITS: usize = bit_len(&Self::N);
+
+    /// Constant-time base multiplication over the full scalar width.
+    /// Curves without a precomputed table use the general ladder.
+    fn mul_generator(engine: &Engine<Self, L>, scalar: &Uint<L>) -> Point<L>
+    where
+        Self: Sized,
+    {
+        engine.scalar_mul(scalar, &engine.generator())
+    }
 }
 
 /// `−n⁻¹ mod 2⁶⁴` for odd `n` (Newton: each step doubles the correct bits).
@@ -538,29 +549,37 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
 
     /// RCB Algorithm 4: complete addition for `a = −3`.
     pub(crate) fn point_add(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
+        self.add_complete(p, &q.x, &q.y, Some(&q.z))
+    }
+
+    /// RCB Algorithms 4 and 5 differ only in the products involving Z2.
+    /// The caller fixes the shape at compile time. An affine operand
+    /// already in Montgomery form omits Z2 (implicitly one).
+    #[inline(always)]
+    fn add_complete(
+        &self,
+        p: &Point<L>,
+        x: &Uint<L>,
+        y: &Uint<L>,
+        z: Option<&Uint<L>>,
+    ) -> Point<L> {
         let b = &self.b_mont;
         let m = |x: &Uint<L>, y: &Uint<L>| self.mul(x, y);
         let add = |x: &Uint<L>, y: &Uint<L>| self.add(x, y);
         let sub = |x: &Uint<L>, y: &Uint<L>| self.sub(x, y);
 
-        let t0 = m(&p.x, &q.x);
-        let t1 = m(&p.y, &q.y);
-        let t2 = m(&p.z, &q.z);
-        let t3 = add(&p.x, &p.y);
-        let t4 = add(&q.x, &q.y);
-        let t3 = m(&t3, &t4);
-        let t4 = add(&t0, &t1);
-        let t3 = sub(&t3, &t4);
-        let t4 = add(&p.y, &p.z);
-        let x3 = add(&q.y, &q.z);
-        let t4 = m(&t4, &x3);
-        let x3 = add(&t1, &t2);
-        let t4 = sub(&t4, &x3);
-        let x3 = add(&p.x, &p.z);
-        let y3 = add(&q.x, &q.z);
-        let x3 = m(&x3, &y3);
-        let y3 = add(&t0, &t2);
-        let y3 = sub(&x3, &y3);
+        let t0 = m(&p.x, x);
+        let t1 = m(&p.y, y);
+        let t3 = sub(&m(&add(&p.x, &p.y), &add(x, y)), &add(&t0, &t1));
+        // Z1 Z2, Y1 Z2 + Z1 Y2, X1 Z2 + Z1 X2.
+        let (t2, t4, y3) = if let Some(z) = z {
+            let t2 = m(&p.z, z);
+            let t4 = sub(&m(&add(&p.y, &p.z), &add(y, z)), &add(&t1, &t2));
+            let y3 = sub(&m(&add(&p.x, &p.z), &add(x, z)), &add(&t0, &t2));
+            (t2, t4, y3)
+        } else {
+            (p.z, add(&p.y, &m(&p.z, y)), add(&p.x, &m(&p.z, x)))
+        };
         let z3 = m(b, &t2);
         let x3 = sub(&y3, &z3);
         let z3 = add(&x3, &x3);
@@ -745,7 +764,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// `scalar · G`.
     #[inline]
     pub(crate) fn mul_generator(&self, scalar: &Uint<L>) -> Point<L> {
-        self.scalar_mul(scalar, &self.generator())
+        C::mul_generator(self, scalar)
     }
 
     /// The odd multiples `[1]P, [3]P, ..., [15]P` for a width-5 wNAF ladder.
@@ -778,8 +797,9 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// Only for **public** inputs - signature verification and public-key
     /// recovery, where the scalars, the point and the result are all known
     /// to (or computable by) an observer, so timing reveals nothing.
-    /// Signing, key derivation and ECDH keep the constant-time
-    /// [`Self::scalar_mul`]. Both scalars must be `< n`.
+    /// Signing and public-key derivation use [`Self::mul_generator`].
+    /// ECDH uses [`Self::scalar_mul`] for the peer point. Both scalars
+    /// passed to this verification routine must be `< n`.
     pub(crate) fn mul_double_vartime(&self, u1: &Uint<L>, u2: &Uint<L>, q: &Point<L>) -> Point<L> {
         let (naf1, len1) = wnaf5(u1);
         let (naf2, len2) = wnaf5(u2);
@@ -1193,7 +1213,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    fn splitmix64(state: &mut u64) -> u64 {
+    pub(super) fn splitmix64(state: &mut u64) -> u64 {
         *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = *state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
