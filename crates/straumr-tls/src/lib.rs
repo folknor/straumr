@@ -23,6 +23,7 @@ pub mod ec;
 pub mod hash;
 mod ident;
 pub mod kdf;
+pub mod mldsa;
 pub mod mlkem;
 pub mod rng;
 pub mod rsa;

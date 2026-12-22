@@ -10,6 +10,7 @@ rust-version.workspace = true
 # so the licence names both.
 license = "(MIT OR Apache-2.0) AND MPL-2.0"
 repository.workspace = true
+exclude = ["/testdata/mldsa"]
 
 [features]
 default = ["webpki-roots", "public-suffix"]
