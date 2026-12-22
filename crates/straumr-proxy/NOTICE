@@ -20,4 +20,5 @@ convert_addr and localHostOrDomainIs, adapted in src/pac/script.rs; the
 per-evaluation budget idea of
 rama-pac/src/env/budget.rs, rewritten for one Boa thread. tests/pac.rs ports cases
 from rama-pac/tests/suites/hostile.rs and env.rs, and tests/support/representative.pac
-is rama-pac/tests/fixtures/representative.pac unchanged.
+is rama-pac/tests/fixtures/representative.pac unchanged. tests/ is in the
+repository and not in the published package.

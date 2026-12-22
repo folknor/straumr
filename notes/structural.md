@@ -20,86 +20,68 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ---
 
+## Release
+
+## STR-845 - One function of straumr-tls has an ancestor under Apache-2.0 alone
+
+For the owner to decide before the first release. `compress512` in `straumr-tls/src/hash/sha_hw.rs`,
+SHA-512 on AArch64, comes through purecrypto (MIT) and RustCrypto's `sha2` (MIT or Apache-2.0) from
+Mbed TLS, whose file was under Apache-2.0 alone at that time. That one credits Simon Tatham, who
+wrote it for PuTTY under the MIT licence. purecrypto names RustCrypto and that names Mbed TLS, but
+neither has the whole chain or says that Mbed TLS had it under Apache-2.0 alone. `NOTICE` and the source
+now do. The manifest says `(MIT OR Apache-2.0) AND MPL-2.0`, which offers MIT for this function
+as well, as RustCrypto does. Ways: leave it so, add `AND Apache-2.0`, or have the function written anew
+from Arm's documentation by somebody who has not read these, and run it on an Arm machine.
+
 ## TLS
 
-## STR-780 - A factory's manual external key fails in the handshake
+## STR-820 - A stream that cannot sign hangs up without its alert
 
-`TlsPolicy::custom` of straumr-http, and the stream drivers of straumr-tls, take a
-`ClientConfig` whose identity has a `SigningKey::External` without a `HandshakeSigner`. If the
-server asks for a certificate nobody is there to answer `signature_request`, and the handshake
-ends with `InappropriateState`, which says nothing of the setting. `TlsPolicy::client` could
-refuse it before the dial, as `Acceptor` does, and has to tell it from an identity with a
-signer, which the drivers do serve. From reading.
+If a signer fails, or what it signed is wrong, `Connection::drive` fails and queues
+`internal_error`. `shake_hands` in `straumr-tls/src/stream.rs` and both handshakes in
+`stream/asynchronous.rs` return that error at once, so the peer only sees the connection close.
+The same goes for a `Readiness::wait` that fails. Move: send what is queued as after a failed
+`feed`, keeping the first error. Not for `Error::ManualSignatureRequired`: nothing failed there,
+and what is queued can be the certificate of a client that will not go on. From reading.
 
-## STR-781 - The ureq connector finds a bad configuration after the TCP connection
+## Channels, locks and wakes
 
-`TlsConnector::connect` builds its configuration once ureq has connected, so a policy or a trust
-that cannot be used reaches the server's port first. `reference/error-model.md` wants a setting
-that is needed whatever the peer says to fail before the dial. `TlsConnector::agent` puts the
-connectors together and could have one of ours before TCP. Where the caller chains them, only a
-fallible constructor would help. From reading.
+## STR-795 - Require the event-listener that wakes outside its lock, once there is one
 
-## STR-782 - A server for both versions does not say that the client sent an alert
+`event-listener`, under async-channel and async-lock, calls `wake()` with the `std::sync::Mutex`
+of its list locked (`with_inner` around `notify` in its `intrusive.rs`, 5.4.2), and `register`
+drops a replaced waker there. An executor that polls right inside `wake` locks up even if the
+poll gets its message, since dropping the listener takes that lock. A waker that panics there
+also leaves the count of notified listeners wrong. Tasks of a caller wait on such an event in: straumr-http, for the head of a response
+(`session.rs`), the gate of a dial (`client/pool.rs`), the configured roots (`tls.rs`) and a DNS
+permit (`socket.rs`); straumr-server, for a synchronous handler under `App::call` and for
+`Reply::into_reader` (`web/sync.rs`), and for the `Body` of a request that was moved to another
+executor (`web/body.rs`, `web/blocking.rs`); straumr-proxy, for logins and shared lookups (`logins.rs`,
+`work.rs`). Tokio's scheduler and `block_on` never poll inside `wake`, so it takes another
+executor, such as one inside an entered Tokio runtime. Locks and channels of our own are not
+worth it for that. It is reported there (smol-rs/event-listener issue 168), with a fix in pull
+request 172 that was not merged in December 2026. Once a release has it: check that it finishes
+its list before any wake, also where a listener that is dropped passes its notification on, and
+require that version in the manifests of straumr-http, straumr-server and straumr-proxy, for
+`Cargo.lock` binds nobody else. From reading.
 
-If the first record from a client is an alert, `ClientHelloPeeker::decode` calls it an
-`UnexpectedMessage`. A server for one version reports the same record as `AlertReceived`, and
-`Error::peer_alert` then knows the code. `ServerSelector` in
-`straumr-tls/src/tls/connection/select.rs` could read a plaintext alert before it looks for a
-hello. From a review, not run.
+## STR-840 - A stale waker that panics takes the wake of the other half with it
 
-## STR-783 - The worker of an asynchronous handshake wakes under its lock
+`Wakers::fire` in `straumr-ws/src/tokio.rs` and `Both` in `straumr-tls/src/stream/asynchronous.rs`
+turn one wake of the transport into two, one after the other. If the first panics the second never
+comes, and the transport owes no other. The first can be that of a receive that was given up,
+on another executor than the sender that waits. Move: call both whatever the first does, then
+let its panic go on. Only a broken executor has such a waker. From a review, not run.
 
-`Worker::run` in `straumr-tls/src/stream/reactorless.rs` calls `waker.wake()` while it holds the
-lock of the slot that the task looks into. An executor that polls the task right inside `wake`
-locks up: the poll wants the same lock. `run_timers` in that file takes the waker out first and
-says why. Move: the same here. Older than servers whose verifier blocks, which use it now as
-well. From a review, not run.
+## STR-800 - The wake for the async-io reactor on Windows can go one day
 
-## STR-784 - A verifier that panics leaves an asynchronous handshake waiting for ever
-
-The job that `Worker::run` was given runs before anything is put into the slot. If it panics,
-as a blocking `CertificateVerifier` of the caller's can, the thread ends, the slot stays empty and
-nobody wakes the task. Move: the slot can hold a failure, which unwinding puts there. Whether the
-caller gets an error or the panic goes on is open. From a review, not run.
-
-## STR-760 - The signature of an external signer goes out unchecked
-
-`provide_signature` of both TLS 1.3 engines in `straumr-tls/src/tls/conn` puts the bytes it is
-given into the `CertificateVerify`. A signer with another key than the leaf's, or one with a
-fault, is found out by the peer only, and a faulty RSA signature on the wire can give the
-key away. `HandshakeSigner::public_key_spki` is optional, so nothing else catches it. Move:
-verify it under the leaf key with `verify_signature` and fail locally. That also ends a panic: a
-signature of 65536 bytes or more runs into the assertion of `with_len_u16`, in release builds
-too. From a review, not run.
-
-## STR-761 - Nobody looks at the algorithms of our own chain
-
-An identity can have a chain that is signed with SHA-1, or a leaf whose key usage has no
-`digitalSignature`. RFC 8446 section 4.4.2.2 wants neither from a server without explicit
-support of the peer. Only a TLS 1.2 client compares its chain with what the server listed.
-Move: refuse such a chain when the identity is made. From a review, not run.
-
-## STR-750 - X25519Error of straumr-tls is exhaustive
-
-`X25519Error` in `straumr-tls/src/ec/x25519.rs` has no `#[non_exhaustive]`, as
-`reference/error-model.md` wants it of an error type that can grow and says that it lacks. In
-the same directory the documentation of `CurveId::order_bits` in `curves.rs` links to
-`SignaturePolicy::min_ec_bits`, which is gone. Left open because `ec/` belonged to another
-item. Move: add the attribute, take both out of the texts, and remove `order_bits` if
-nobody uses it.
-
-## STR-710 - P-384 has no precomputed table for its base point, and most clients pay for it
-
-A client that offers TLS 1.3 with the default groups shares a P-384 key in its first hello,
-even if the server then takes the hybrid or TLS 1.2.
-`mul_generator` in `straumr-tls/src/ec/weierstrass.rs` is the general constant-time
-multiplication, which builds its table of 16 points anew each time, while P-256 has a precomputed table (`ec/p256_gtable.rs`) and
-X25519 one of its own. On a Ryzen 9 9950X3D2 that share takes about 220 of the 240 us of a
-first ClientHello (`brokkr bench tls-key-exchange`); it is probably several times as much on
-Sandy Bridge, where nobody has measured it. A server that settles on P-384 pays it as well,
-and so does every P-384 signature. Move: a fixed-base table for P-384, read by a masked scan
-of whole rows as the one for P-256 is, which saves all the doublings. P-521 could share the
-code. The general multiplication of the peer's point stays as it is.
+`crates/straumr-http/src/socket/reactor.rs` follows every pending wait with a timer,
+because `polling` 3.12.0 can miss that a socket is waited for (smol-rs/polling issue
+271, with a fix in pull request 272 that was not merged in December 2026). Once a
+release has the fix: require that version in the manifest of straumr-http, for
+`Cargo.lock` binds nobody else, then remove `Rearm`. `AsyncIoStream` and
+`tests/reactor.rs` can stay. An update of async-io or polling before that needs a look
+at whether a new timer still notifies the reactor.
 
 ## Proxy
 

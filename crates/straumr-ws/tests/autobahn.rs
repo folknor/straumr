@@ -8,8 +8,8 @@
 //! the frames it must write back. Every case runs fed whole, one byte at a
 //! time, and in 7-byte pieces; all three runs must agree exactly.
 //!
-//! The full Autobahn suite runs in CI from v0.7.0 (see
-//! `dev/ROADMAP.md`); these cases are its behaviour written down as data.
+//! They are its behaviour written down as data. The suite itself is run by hand, see
+//! `docs/test-environment.md`.
 
 mod common;
 

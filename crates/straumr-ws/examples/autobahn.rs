@@ -1,5 +1,6 @@
 //! The peer that the Autobahn TestSuite's cases test, in either role and with
-//! either driver. `autobahn/run.py` is the other side.
+//! either driver. `autobahn/run.py`, in the
+//! repository, is the other side.
 //!
 //! ```sh
 //! autobahn server blocking 9001     # echoes; then: run.py CASES server 127.0.0.1 9001

@@ -11,7 +11,7 @@
 //! * **Windows**: `ProcessPrng` from `bcryptprimitives.dll`.
 //! * **Linux** uses `getrandom(2)` on supported architectures. An
 //!   unsupported architecture or an `ENOSYS` result falls back to the
-//!   per-thread `/dev/urandom` file descriptor. Other syscall errors are
+//!   process-wide `/dev/urandom` file descriptor. Other syscall errors are
 //!   returned by [`RngCore::try_fill_bytes`].
 //! * **Other Unix** (FreeBSD, OpenBSD, NetBSD, etc.): `/dev/urandom`.
 

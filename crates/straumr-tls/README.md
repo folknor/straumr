@@ -28,8 +28,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Use `RootCertStore::add_der` or `add_pem` for a private CA. For a server,
 make a `tls::Identity` of a leaf-first DER chain and a `tls::SigningKey`, hand it to
-`ServerConfig::builder` with a policy and call `Connection::server`. See
-`tests/support/mod.rs` for self-signing.
+`ServerConfig::builder` with a policy and call `Connection::server`.
+`x509::Certificate::loopback_server` makes a self-signed pair for tests, see
+[Local identities and signing](#local-identities-and-signing).
 
 A policy says which versions, key exchanges, suites and signatures are permitted.
 `ClientPolicy::public()` and `ServerPolicy::public()` are for peers of others.
@@ -49,11 +50,11 @@ For virtual hosting, call `tls::ClientHelloPeeker::default()` once per
 connection. Pass the entire growing buffer to `feed` until it returns
 `Some(info)`, then feed the original bytes to the selected server connection.
 A client that sends an alert in place of its hello is `Error::AlertReceived` there too,
-and gets no answer.
+and gets no answer. Only a `user_canceled` at warning level is passed over.
 Use `tls::RecordSizeLimit::new(bytes)` to validate a limit before passing it to
 the configuration builder.
 
-The parser accepts PKCS#8 through `x509::AnyPrivateKey`.
+`x509::AnyPrivateKey` reads RSA, ECDSA and X25519 keys in PKCS#8.
 
 `Connection::drive` reports whether to feed or drain the wire buffers.
 After the handshake, call `send` and `recv` for plaintext. Drain `pop`
@@ -95,28 +96,39 @@ on a TLS port, either role fails at once with `Error::NotTls`.
 
 Enable the `ureq` feature and put `TlsConnector` last in the connector chain.
 `ConnectProxyConnector` comes first so that a proxy from the agent's
-configuration is used. Leave it out if you never want one.
+configuration is used, which by default is that of the environment. It knows HTTP and
+HTTPS proxies alone: with a SOCKS proxy this chain goes to the server directly or fails. If
+you never want a proxy, leave it out and set `.proxy(None)` on the configuration of the
+agent as well.
 
-```rust,ignore
-use straumr_tls::{TlsConnector, tls};
+```rust
+use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, ConfigError, RootCertStore}};
 use ureq::{Agent, unversioned::{
     resolver::DefaultResolver,
     transport::{ConnectProxyConnector, Connector, TcpConnector},
 }};
 
-let agent = Agent::with_parts(
-    Agent::config_builder().build(),
-    ().chain(ConnectProxyConnector::default())
-        .chain(TcpConnector::default())
-        .chain(TlsConnector::default()),
-    DefaultResolver::default(),
-);
+fn agent() -> Result<Agent, ConfigError> {
+    let config = ClientConfig::builder(ClientPolicy::public())
+        .roots(RootCertStore::mozilla())
+        .build()?;
+    Ok(Agent::with_parts(
+        Agent::config_builder().build(),
+        ().chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default())
+            .chain(TlsConnector::new(&config)?),
+        DefaultResolver::default(),
+    ))
+}
 ```
 
-`TlsConnector::with_roots(store)` supplies the entire trust store instead of
-the bundled Mozilla roots. `dangerously_accept_invalid_certificates()`, also on
-the core builder, is for unauthenticated testing and exposes the connection to
-interception. `dangerously_accept_invalid_hostnames()`, on both as well, accepts
+The `ClientConfig` has every setting, so one that cannot be used is known before
+there is an agent. It trusts nobody that it was not given. The connector takes the
+server's name from each URL and speaks HTTP/1.1 alone. It refuses a configuration
+with a client identity, which any server along a redirect could ask for.
+`dangerously_accept_invalid_certificates()` on the builder
+is for unauthenticated testing and exposes the connection to
+interception. `dangerously_accept_invalid_hostnames()` accepts
 a certificate issued for another name and still checks everything else, see
 below. The integration uses the public unversioned interface of ureq 3.6
 and turns ureq's default features off. Enable the ones you need, such as `json`
@@ -129,26 +141,25 @@ are used is described in [HANDSHAKE.md](HANDSHAKE.md#key-exchange).
 
 A TLS failure arrives as `ureq::Error::Io`, and a timeout of ureq as its own:
 
-```rust,ignore
-fn tls_error(error: &ureq::Error) -> Option<&tls::Error> {
-    match error {
-        ureq::Error::Io(io) => tls::Error::of(io),
-        _ => None,
+```rust
+use straumr_tls::tls::{CertificateReason as Reason, Error};
+
+fn explain(error: &ureq::Error) -> &'static str {
+    let ureq::Error::Io(io) = error else {
+        return "not about TLS";
+    };
+    match Error::of(io) {
+        Some(Error::Certificate(refusal)) => match refusal.reason() {
+            Reason::NameMismatch => "issued for another name",
+            Reason::Expired => "expired or not yet valid",
+            Reason::SelfSigned => "self-signed and not trusted",
+            Reason::UnknownIssuer => "issued by an unknown CA",
+            _ => "refused for another reason",
+        },
+        Some(Error::NotTls) => "the server does not speak TLS",
+        _ => "not about the certificate",
     }
 }
-
-use tls::CertificateReason as Reason;
-match tls_error(&error) {
-    Some(tls::Error::Certificate(refusal)) => match refusal.reason() {
-        Reason::NameMismatch => "issued for another name",
-        Reason::Expired => "expired or not yet valid",
-        Reason::SelfSigned => "self-signed and not trusted",
-        Reason::UnknownIssuer => "issued by an unknown CA",
-        _ => "refused for another reason",
-    },
-    Some(tls::Error::NotTls) => "the server does not speak TLS",
-    _ => "not about the certificate",
-};
 ```
 
 ## What a refusal says
@@ -174,8 +185,8 @@ the policy refuses, says nothing about the certificate either:
 
 Each error describes its own layer, and the cause is only in `source()`. This
 prints them all, down to why an intermediate or a stapled response was turned
-down. The errors of this crate quote neither the peer nor a setting. What a
-verifier of yours hands to `VerifierError::unavailable` is printed as it is:
+down. The errors of this crate quote neither the peer nor a setting. What code of
+yours hands to `VerifierError::unavailable` or `SignerFailure::new` is printed as it is:
 
 ```rust
 fn chain(error: &dyn std::error::Error) -> String {
@@ -191,7 +202,7 @@ fn chain(error: &dyn std::error::Error) -> String {
 
 Some old TLS 1.2 servers lack Extended Master Secret and are refused with
 `Error::ExtendedMasterSecretRequired`. For such a server only, use
-`TlsConnector::default().require_extended_master_secret(false)`. This gives up
+`require_extended_master_secret(false)` on the builder of its configuration. This gives up
 exporters. See [HANDSHAKE.md](HANDSHAKE.md).
 
 The vendored implementation includes shared internal code from a larger
@@ -200,8 +211,9 @@ algorithms and transports outside this TLS profile. See NOTICE for provenance.
 
 ## Certificate trust
 
-The default ureq connector uses only the bundled Mozilla roots. Without
-`webpki-roots`, supply a trust source explicitly. To extend a single source,
+A configuration trusts nobody until it is given `roots`, `system_trust` or a
+`platform_verifier`. A `certificate_verifier` can only refuse more.
+`RootCertStore::mozilla()` has the bundled Mozilla roots of the `webpki-roots` feature. To extend a single source,
 start with `RootCertStore::mozilla()` or `RootCertStore::native()?` and call
 `add_pem` once per private certificate. The native loader reads the first
 installed CA bundle and the hashed certificate directories, and skips
@@ -240,7 +252,8 @@ package, so the licence stays `(MIT OR Apache-2.0) AND MPL-2.0`.
 The first DER certificate is the leaf. The rest form an unordered issuer
 pool. Issuer names must match the subject DER exactly. Multi-valued RDNs
 must use DER set ordering. Up to 64 certificates, 128 KiB each and 512 KiB
-total, can supply a path of at most ten certificates below the anchor.
+total, can supply a path of at most ten certificates below the anchor. In a handshake
+the whole message with them has to fit into 128 KiB.
 Search shares a budget of 64 signatures including CRLs and OCSP responses, 512
 candidate expansions, 32 complete paths and 100,000 name comparisons. Exhaustion
 fails validation. The default policy requires RSA keys of at least 2048 bits
@@ -284,10 +297,10 @@ server's `build` refuses a CRL that clients could not read. Many public CAs
 publish only CRLs with an issuing distribution point, which are among those.
 
 Chrome and Firefox stop accepting certificate authorities with P-256 keys in
-public chains on 2027-03-15. `tls::IssuerPolicy` is that rule. It is off by
+public chains on 2027-03-15. `tls::IssuerPolicy` is such a rule for every chain, with
+private roots and of clients too. It is off by
 default for now, and the default will change in a release. Set it with
-`issuers` on a policy or the builder of a configuration, `issuer_policy` on `TlsConnector`,
-or `with_issuer_policy` on a `CertificatePolicy`:
+`issuers` on a policy or the builder of a configuration, or `with_issuer_policy` on a `CertificatePolicy`:
 
 ```rust
 use straumr_tls::tls::{ClientPolicy, IssuerPolicy};
@@ -318,9 +331,15 @@ takes no pin of a certificate that a CA issued.
 your own. It has no clock: every check is told the moment it judges at. A
 `CertificateVerifier` hands it the peer it was shown:
 
-```rust,ignore
-fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
-    Ok(peer.verify_server_with(&self.policy)?)
+```rust
+use straumr_tls::tls::{CertificatePolicy, CertificateVerifier, PeerCertificates, VerifierError};
+
+struct OwnPolicy(CertificatePolicy);
+
+impl CertificateVerifier for OwnPolicy {
+    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+        Ok(peer.verify_server_with(&self.0)?)
+    }
 }
 ```
 
@@ -350,8 +369,8 @@ so they do not replace the calls above. `ClientConfig::server_policy` and
 `ServerConfig::client_policy` return what a configuration checks with. `server_policy` is
 `None` if a platform verifier decides or verification is off, `client_policy`
 without `client_auth`.
-`ClientConfigBuilder::platform_verifier` and `TlsConnector::with_platform_verifier`
-delegate server trust, time and revocation to a mandatory X.509 verifier.
+`ClientConfigBuilder::platform_verifier`
+delegates server trust, time and revocation to a mandatory X.509 verifier.
 The TLS layer checks leaf syntax, usage, SAN and proof of possession. This
 mode excludes separate roots, CRLs, a custom time, an issuer
 policy that refuses anything, a request for a stapled CRL where TLS 1.3 is offered, and a second verifier. Nobody tells
@@ -363,10 +382,13 @@ applied to the path that it reports.
 With the `system-trust` feature, `SystemTrust` asks the machine. One line
 serves every platform:
 
-```rust,ignore
-let trust = straumr_tls::SystemTrust::new()?; // or with_extra_roots(ders)
-let connector = straumr_tls::TlsConnector::with_system_trust(&trust);
-let builder = ClientConfig::builder(ClientPolicy::public()).system_trust(&trust);
+```rust
+use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy}};
+
+fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
+    let trust = SystemTrust::new()?; // or with_extra_roots(ders)
+    Ok(ClientConfig::builder(ClientPolicy::public()).system_trust(&trust).build()?)
+}
 ```
 
 On Windows CryptoAPI decides in every handshake, with the trusted and
@@ -395,9 +417,15 @@ platform. A call to the system that fails is `Error::VerifierUnavailable` with a
 To reach a server under a name its certificate does not carry, such as a mail
 server behind an alias, keep the trust and drop the name:
 
-```rust,ignore
-let builder = ClientConfig::builder(ClientPolicy::public()).system_trust(&trust)
-    .dangerously_accept_invalid_hostnames(); // after choosing the trust
+```rust
+use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, ConfigError}};
+
+fn any_name(trust: &SystemTrust) -> Result<ClientConfig, ConfigError> {
+    ClientConfig::builder(ClientPolicy::public())
+        .system_trust(trust)
+        .dangerously_accept_invalid_hostnames() // after choosing the trust
+        .build()
+}
 ```
 
 Whoever holds a certificate this trust accepts, for any name, can then pose as
@@ -445,15 +473,7 @@ does this itself; `pop` and `recv` still return owned buffers. Which
 allocator a service runs on (glibc, `tikv-jemallocator`, `mimalloc`, glibc
 tuned with `GLIBC_TUNABLES`) is the application's decision.
 
-## Reproducing the comparisons
+## Comparisons with other verifiers
 
-Run `brokkr test -p straumr-tls --release pki_` from the workspace root for
-OpenSSL verification, mutations and live HTTPS peers. For the separate
-offline corpus test download [limbo.json](https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json)
-outside the source tree. Its SHA-256 is
-`5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540`.
-Run `LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls --release compare_limbo`.
-The test checks every outcome. Each divergence is recorded by ID,
-direction and reason in `tests/limbo-policy.txt`. Both new and disappearing
-differences fail the comparison, and so does a change in which of the corpus's
-roots and CRLs a store refuses to load.
+The tests compare the certificate checks with OpenSSL and with the x509-limbo corpus.
+They are in the repository, whose `docs/test-environment.md` says how to run them.

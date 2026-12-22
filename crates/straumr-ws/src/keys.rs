@@ -75,7 +75,7 @@ impl fmt::Display for AcceptKey {
 
 /// Computes the `Sec-WebSocket-Accept` value for a client's
 /// `Sec-WebSocket-Key`. Validation of the key is
-/// [`ServerHandshake`]'s job; this is the bare computation.
+/// [`ServerHandshake`](crate::ServerHandshake)'s job; this is the bare computation.
 ///
 /// # Examples
 ///

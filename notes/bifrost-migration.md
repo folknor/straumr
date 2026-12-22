@@ -3,7 +3,9 @@
 bifrost builds against this tree by path (`../straumr/crates/...`), and does not compile
 against it as it is now. This has what has to change there, and every public API change
 since `e1bf72e`, as the difference between then and now. From reading both sides,
-bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open here.
+bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open here. Whoever
+has already moved to an earlier state of this tree finds the old names under
+[For those who are at `3f9adbe`](#for-those-who-are-at-3f9adbe).
 
 ## What has to change, by file
 
@@ -59,8 +61,9 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
   - `build_with_native_roots`: `ClientConfig::builder(policy)` stands for `Config::builder()`,
     without `os_rng`. `min_version` moves into the policy: `ClientPolicy::public()` for
     TLS 1.2 and up, and `ClientPolicy::public().tls13_only()` for `Tlsv13`.
-    `replace_identity(id)` is `identity(id)`. `TlsConnector` holds a `ClientConfig`. The rest
-    of the builder is as it was.
+    `replace_identity(id)` is `identity(id)`. `TlsConnector`, which is bifrost's own type, holds a
+    `ClientConfig`, client identity included. The `TlsConnector` of straumr-tls is for ureq,
+    refuses identities and has nothing to do with it. The rest of the builder is as it was.
   - `TlsError::protocol` has an arm for `tls::Error::Config`, which is gone: `Connection::client`
     cannot fail over the configuration any more, only for `MissingServerName` and `Entropy`.
   - `TlsError::handshake` uses `tls::Error::of`. `protocol` keeps the certificate's
@@ -71,6 +74,9 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
     installed does the same and keeps the reason of a refusal. It works with
     `system_trust` as well, so the refusal of `invalid_names` on Windows and macOS is a
     choice now and no necessity.
+  - A key in a device would fail with `Error::SignerFailed`, about this side. Its `source()` can
+    hold a TLS error of another connection, so nobody may look for a certificate or an alert in
+    there. `tls::Error::of`, `certificate` and `peer_alert` do not.
   - The error of explicit roots is typed. `tls/tests.rs` builds a textual one, and calls
     `Config::verify_server_path` too: the method is on `CertificatePolicy` now and takes a
     time.
@@ -111,14 +117,16 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
   with an Ed25519 key cannot be used.
 - No session is resumed any more, so every connection has a full handshake.
 - P-384 and the hybrid group come before X25519. Every host surveyed still completes.
-- An unreadable or refused stapled OCSP response refuses the server, on any certificate of
-  the path. A pin on a leaf that a CA issued belongs in a store of its own: beside CAs, a
-  server that staples is refused.
+- An unreadable or refused stapled OCSP response rules out every path with its certificate,
+  and the server is refused if no other path holds. A pin on a leaf that a CA issued belongs in
+  a store of its own: beside other CAs, a server that staples is refused unless the store also
+  has the CA of the leaf.
 - The rule that refuses P-256 keys of authorities is off by default (straumr#4 has the
   dates). `IssuerPolicy` turns it on, and a private authority with such a key has to be
   named in it by then.
 - A server that has nothing but a P-521 key is refused. Over TLS 1.2 a client certificate is
-  sent only if the server listed the algorithms its chain is signed with.
+  sent only if the server listed the algorithms its chain is signed with. Self-signed ones are
+  exempt.
 - With system trust on Windows and macOS, a path with a key or a signature that the
   built-in check would refuse, such as SHA-1 or RSA below 2048 bits, is refused as well.
 - A proxy password that was refused is not sent again. Neither is one whose renewed Digest
@@ -129,7 +137,21 @@ bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open her
   answer, and does not wait for more.
 
 - A client certificate whose key the policy does not permit, such as P-521, fails when the
-  configuration is built and no longer in the handshake.
+  configuration is built and no longer in the handshake. So does one whose chain shows issuers
+  that the permitted signatures do not cover, and no way around them. A chain with a certificate
+  that cannot be read or is signed with SHA-1, but for a self-signed one, and a leaf that may not
+  sign, fail in `Identity::new` and `Identity::with_signer`.
+- A panic in a certificate verifier that blocks goes on in the task that runs the handshake,
+  where that task used to wait for ever. If the handshake was given up, it ends on the
+  verifier's thread.
+
+## Versions of other crates
+
+Each requirement of straumr on a crate from the registry is now the version it was tested
+with, as the oldest that will do. Newer compatible ones are fine. If a lock file has an older
+one, or a manifest pins one, `cargo update` or a new pin is needed. bifrost's manifest permits
+them all. Its local lock file has tokio 1.54.1, socket2 0.6.5 and rustix 1.1.6, and needs
+1.55.0, 0.6.7 and 1.1.7.
 
 ## Every TLS setting that changed, and what stands for it
 
@@ -160,7 +182,7 @@ offers the hybrid group, P-384, X25519 and P-256 in that order, with shares for 
 | `private_key(chain, signer)`, `try_private_key(chain, signer)?` | `Identity::with_signer(chain, signer)?`, likewise |
 | `replace_identity(id)` | `config.to_builder().identity(id)`, which drops the staples |
 | `Identity { cert_chain, key }`, `check_key_matches_leaf()` | private fields, `chain()` and `is_external()`; `Identity::new` checks |
-| `has_handshake_signer()` | `is_external()` of the `Identity`, which `ServerConfig::identity()` gives. It is true for a manual `SigningKey::External` too, and nothing tells the two apart |
+| `has_handshake_signer()` | `is_external()` of the `Identity`, which `ServerConfig::identity()` gives. It is true for a manual `SigningKey::External` too. For a client, `ClientConfig::check_automatic_signing()` tells the two apart |
 | `min_version(TLSv1_3)` for an external key | nothing: TLS 1.2 is off by itself |
 | `roots`, `server_name`, `system_trust`, `platform_verifier` and `dangerously_accept_invalid_*` | the same, on the builder of a client alone |
 | `client_auth`, `stapled_crl`, `stapled_ocsp_response` | the same, on the builder of a server alone |
@@ -170,7 +192,7 @@ offers the hybrid group, P-384, X25519 and P-256 in that order, with shares for 
 | `Connection::server(&config)?` | `Connection::server(&config)`, which cannot fail |
 | `TlsPolicy::custom` with a `Config` | with a `ClientConfig` and a policy of its own |
 | a TLS setting in straumr-http, short of a factory | `TlsPolicy::with_client_policy(policy)`; not beside `custom` |
-| one in the ureq connector | `TlsConnector::with_policy(policy)` |
+| any setting of the ureq connector | `TlsConnector::new(&config)?`, with a built `ClientConfig` |
 | `Acceptor::with_config(&config, identity)` | `Acceptor::with_config(&server_config)`, with the identity in it |
 | a listener for our own clients | `Acceptor::private(identity)` |
 
@@ -178,7 +200,9 @@ Settings that go together badly are now refused by `build`: `h2` in the ALPN lis
 offers TLS 1.2 without P-256 or without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`; the private
 profile with certificates or names unchecked, Extended Master Secret off, `SystemTrust` on
 Windows and macOS or a `platform_verifier`; those two with `no_256_bit_authentication()` or a
-higher `min_rsa_bits`. A `certificate_verifier` goes with every policy.
+higher `min_rsa_bits`; an identity whose chain only has ways over issuers that the permitted signatures do not cover.
+A `certificate_verifier` is a second judgement and goes with every policy, but not beside a
+`platform_verifier` or `SystemTrust` on Windows and macOS.
 
 What else is different:
 
@@ -190,10 +214,27 @@ What else is different:
 
 ## Every public API change since `e1bf72e`
 
-Those marked with * are used by bifrost, by a search for the names. The list was held against a
-comparison of what rustdoc says of `e1bf72e` and `3f9adbe` on Linux with every feature: names,
-fields, signatures and implemented traits. What changed later, or only in types of Windows and
-macOS, is not in that. Variants of a new type are not listed one by one.
+Of the nine crates that get published. Those marked with * are used by bifrost, by a search for
+the names. Up to `3f9adbe` the list was held against a
+comparison of what rustdoc says of it and of `e1bf72e` on Linux with every feature: names,
+fields, signatures and implemented traits. What only types of Windows and macOS have is not in
+that. From there up to `1c9ddfc` it is from reading every changed line of the sources, on all
+platforms. Variants of a new type are not listed one by one.
+
+### For those who are at `3f9adbe`
+
+What changed since, by the old name. The entries themselves are below.
+
+| Name | Entry |
+|---|---|
+| `TlsConnector::{default, with_roots, with_policy, issuer_policy, with_system_trust, with_platform_verifier, require_extended_master_secret, dangerously_accept_invalid_*}` | straumr-tls, ureq |
+| `ConfigError::{IdentityLeaf, MissingTrust}`, `Identity::new` | straumr-tls, own certificates and ureq |
+| `HandshakeSigner`, `SignOp`, `SigningKey::External`, `InappropriateState` from `drive()` | straumr-tls, signers |
+| `UnexpectedMessage` from a server or `ClientHelloPeeker` for an alert | straumr-tls, alert in place of a ClientHello |
+| `MlKem768DecapsKey: Clone`, `CurveId::order_bits`, `X25519Error` | straumr-tls, primitives |
+| `Socket::AsyncIo` | straumr-http, dialling |
+| `tls::Identity::{from_pem, from_der}` and `IdentityError::field` of straumr-server | straumr-server |
+| tokio, socket2, rustix and others | [versions of other crates](#versions-of-other-crates) |
 
 ### straumr-tls
 
@@ -205,7 +246,7 @@ macOS, is not in that. Variants of a new type are not listed one by one.
   `certificate_rejection`. New: `Error::of`*, `VerifierUnavailable`, `DisallowedSignature`,
   `OcspRefusal`, `NameForm`, `PathLimit`, `RootsError`*,
   `RootSetting`, `SkipReason`, `ExtraRootError`, `ExtraRootFault`, `PlatformError`,
-  `CrlError`, `ConfigError::{IdentityChainEmpty, IdentityLeaf, IdentityKeyMismatch,
+  `CrlError`, `ConfigError::{IdentityChainEmpty, IdentityCertificate, IdentityKeyMismatch,
   SignerKey, NoUsableSignatureSchemes, StapledCrl, StaplesTooLarge, StapledOcspEmpty,
   IdentityChainTooLarge, IdentityNotPermitted, Http2NeedsTls13, Alpn}`,
   `OcspCheckError::{Unsuccessful, ResponderId}`, `RngError::HostUnwritten(rng::Unwritten)`.
@@ -225,14 +266,13 @@ macOS, is not in that. Variants of a new type are not listed one by one.
   `Secured`. Gone: `ConfigBuilder::preferred_key_exchange_group`,
   `ConfigError::UnsupportedGroup`. `NamedGroup::ALL` sets no default, and a suite list for one
   version turns the other off.
-- Issuers: `IssuerPolicy`, `issuers` on policies and builders, `TlsConnector::issuer_policy`,
+- Issuers: `IssuerPolicy`, `issuers` on policies and builders,
   `CertificatePolicy::with_issuer_policy`, `CertificateReason::P256Issuer`.
 - Policies and configurations*, see the table above: `ClientPolicy` with `offer()`,
   `ServerPolicy`, `Offer`, `PolicySetting`, `SignaturePolicy::private`,
   `ConfigError::{NotInProfile, NoUsableVersions}`; `ClientConfig`, `ClientConfigBuilder`,
   `ServerConfig` and `ServerConfigBuilder` in place of `Config` and `ConfigBuilder`;
-  `ClientConfig::offer`; `Identity::{with_signer, chain, is_external}`;
-  `TlsConnector::with_policy`.
+  `ClientConfig::offer`; `Identity::{with_signer, chain, is_external}`.
 - Stapling: `peer_ocsp_response(index)`, `PeerCertificates::ocsp_response(index)`,
   `PeerCertificates::stapled_crl`, `ClientConfigBuilder::request_stapled_crl`, off by default;
   `AlertDescription::BadCertificateStatusResponse`.
@@ -245,6 +285,69 @@ macOS, is not in that. Variants of a new type are not listed one by one.
   in place of `x509::Error`: `CertificateRevocationList::{from_der, from_pem, entries}`,
   `CrlBuilder::sign`, `PreparedCrl::finish`, and `StoreError::Crl` holds one.
 - `RootCertStore::configured()` is `NotFound` with no root feature on.
+- Own certificates: `Identity::new` and `with_signer` refuse a leaf that cannot be read or may not
+  sign, another certificate of which cannot be told how it is signed, and one that is signed with
+  SHA-1 or older, unless it is shown to be self-signed:
+  `ConfigError::{IdentityCertificate { index, cause }, IdentityWeakSignature { index },
+  IdentityKeyUsage}`. `build` holds the issuers in the chain to the permitted signatures, not to the
+  `IssuerPolicy`, and one good way through the chain is enough:
+  `IdentityIssuerNotPermitted { index }`.
+- Signers: `SignerFailure`, `Error::{SignerFailed, OwnSignatureInvalid, ManualSignatureRequired}`.
+  `HandshakeSigner` and `SignOp` have the signatures they had, but what they return as an error is
+  wrapped in a `SignerFailure`, unless it is one already, and is no longer the connection's own. A signature from
+  outside is checked before it is sent, and so is one by an RSA key of ours. A signer that fails
+  in `drive()`, or a wrong signature, queues `internal_error` for `pop()`; a `TlsStream` ends
+  without sending that.
+  `SignerFailure::new(cause)`
+  converts into an `Error`, its `source()` is the cause, and two are equal only if they are the
+  same failure. `drive()` with
+  a `SigningKey::External` asks for the signature with an error that leaves the connection
+  usable, and `close()` withdraws the request. `ClientConfig::check_automatic_signing`, with
+  `ConfigError::ManualSigner`.
+- ureq: `TlsConnector::new(&ClientConfig)` is the only way to make one. Gone from it: `Default`,
+  `with_roots`, `with_platform_verifier`, `with_system_trust`, `with_policy`, `issuer_policy`,
+  `require_extended_master_secret`, `dangerously_accept_invalid_{certificates, hostnames}`; and
+  `ConfigError::MissingTrust`. It refuses an identity (`ConnectorIdentity`) and ALPN other than
+  `http/1.1` (`ConnectorAlpn`). What stands for each: `ClientConfig::builder(policy)` for `with_policy`,
+  and on that builder `roots`, `platform_verifier`, `system_trust` and `issuers`; the last three
+  names of the list are the same there. The roots have to be named: `Default` took
+  `RootCertStore::mozilla()` with `webpki-roots` and failed with `MissingTrust` without. A
+  configuration without any can be built and trusts nobody. An agent from `agent()` refuses the
+  host of an `https` URL that cannot be verified before it is looked up.
+- An alert in place of a ClientHello is `AlertReceived` from a server for both versions,
+  `peek_client_hello` and `ClientHelloPeeker`, where it was `UnexpectedMessage`. A
+  `user_canceled` at warning level is passed over, and too many of them are `PeerFlood`. A
+  client that offers both versions has no `negotiated_version()` if it ends before the server
+  chose one, and has it if the hello and a refusal came in one read.
+- Before a version is chosen a record with more than 16,384 bytes behind its header is
+  `RecordOverflow`, also from `peek_client_hello` and `ClientHelloPeeker`. A server for both
+  versions queues an alert for a malformed opening, where it could end with nothing to `pop()`.
+  An alert of the client still gets no answer.
+- If the transport of an asynchronous `TlsStream` panics, the panic goes on, the stream has failed
+  in both directions, and a task that waits on the other side is woken. What was decrypted
+  before is still read, but not through a splitter whose lock the panic has poisoned, as those
+  of tokio and futures-lite.
+
+#### Primitives
+
+- `mlkem`: `MlKem1024DecapsKey`, `MlKem1024EncapsKey` and `MlKem1024Ciphertext` beside those of
+  ML-KEM-768, and `BYTES` on all six. The constants of the module stay and are those of
+  ML-KEM-768. `MlKem768DecapsKey` is no longer `Clone`. It is wiped as before, by its field, so
+  the type itself has no `Drop`.
+- `mldsa`, new: `ParameterSet`, `PublicKey`, `PrivateKey` and `Error`, for ML-DSA-44, -65 and -87.
+  Keys are made with `try_generate` or `from_seed`, read and written raw and as DER
+  (`from_expanded_bytes`, `from_pkcs8_der`, `from_spki_der` and their opposites), and used with
+  `try_sign` and `verify`, always with the empty context.
+- `ec`: `CurveId::order_bits` is gone, without a replacement: `order_len` is in bytes, which for
+  P-521 is not the same. `x25519::X25519Error` is non-exhaustive.
+
+#### X.509 and keys
+
+- Certificates and `AnyPrivateKey` know nothing of ML-DSA.
+
+#### Groups and signatures of the handshake
+
+- ML-KEM-1024 is in no group, and no handshake is signed with ML-DSA.
 
 ### straumr-http-core
 
@@ -281,10 +384,16 @@ macOS, is not in that. Variants of a new type are not listed one by one.
   `Dispatch`*; `Resolve` yields `DialError`.
 - `SocksReply` is `V4(Socks4Reply)` or `V5(Socks5Reply)`, and its former variants are in those
   two, `RequestRejected` as `Socks4Reply::Rejected`. It has `version()` and `code()`.
+- `socket::Socket::AsyncIo`, with `blocking`, holds a `socket::AsyncIoStream` and no
+  `async_net::TcpStream`. It reads and writes by the traits of futures-io. Nobody else can make
+  one or take the inner stream out, so a `Socket` comes from `socket::dial`, and
+  `Socket::into_std` gives the socket back.
 - Dialling: `socket::Wait::Peer { all_tried }`; `socket::DialError::{Silent, lookup, io}`; `DialError::source()` is the
   `io::Error`, where there is one.
 - TLS: `TlsPolicy::client` returns a `TlsSession` with `open` and `into_connection`; `TlsPeer`; `TlsPolicy::handshake` and
   `tls::certificate_rejection` are gone; `UnofferedProtocol`; `TlsPolicy::{with_issuer_policy, with_client_policy}`; `PolicyBesideFactory`.
+  A factory whose identity needs a signature by hand fails before the dial, with
+  `ConfigError::ManualSigner`.
 - `Response::handshake`. A response as a reader never says `TimedOut`, and one that failed
   stays failed.
 
@@ -322,6 +431,8 @@ macOS, is not in that. Variants of a new type are not listed one by one.
   `handshake()` on the dialled streams.
 - A dialled blocking stream says `WouldBlock` for a write, flush or shutdown whose time is up.
 - `CallRefusal` is non-exhaustive.
+- If the stream or the clock of a WebSocket shared by two tasks panics, the other task gets an
+  I/O error, where it used to sleep on or to see a clean end.
 - Every `Display` leaves the cause to `source()`. `WsUrl` prints no query in `Debug`.
 
 ### straumr-time
@@ -353,7 +464,10 @@ macOS, is not in that. Variants of a new type are not listed one by one.
 - `forwarded::WalkError` is an `Error`, `Copy` and non-exhaustive.
 - `tls::{IdentityError, IdentityField}`; `Acceptor::private`; `Acceptor::with_config` takes a
   `ServerConfig`; `From<tls::Identity>` for the identity of straumr-tls;
-  `tls::Info::handshake` in place of `version` and `cipher_suite`. Clients with only P-256 key exchange are refused.
+  `tls::Info::handshake` in place of `version` and `cipher_suite`. Clients with only P-256 key
+  exchange are refused.
+- `tls::Identity::{from_pem, from_der}` refuse a chain with a certificate that cannot be read, or
+  that is signed with SHA-1 and not self-signed. `IdentityError::field` has its position.
 
 ### straumr-sftp, not used by bifrost
 

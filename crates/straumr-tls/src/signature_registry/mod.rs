@@ -13,8 +13,8 @@
 //!   * the X.509 `AlgorithmIdentifier` OIDs it matches (a single algorithm
 //!     may match several),
 //!   * a `verify(key, message, signature)` method over an already-parsed
-//!     [`AnyPublicKey`](crate::x509::AnyPublicKey). The SPKI is walked once,
-//!     by [`crate::x509::AnyPublicKey`], and never by an entry.
+//!     [`AnyPublicKey`]. The SPKI is walked once, by that type, and never by an
+//!     entry.
 //!
 //! The slice is small (≈10-20 entries) and linear scans cost a few nanoseconds
 //! - dwarfed by the actual asymmetric verification. There is no `HashMap`, no

@@ -8,7 +8,8 @@ import tomllib
 
 
 LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
-WS_EXCLUDED = {"autobahn", "proptest-regressions"}
+# What belongs to the repository and not to a package.
+REPOSITORY_ONLY = {"tests", "testdata", "tools", "autobahn", "proptest-regressions"}
 
 
 def main():
@@ -27,20 +28,19 @@ def main():
             errors.append(f"{name}: {listing.stderr.strip()}")
             continue
         files = set(listing.stdout.splitlines())
-        required = {"Cargo.toml", "README.md"}
+        required = {"Cargo.toml", "README.md", *LICENSES}
+        required.update(file.name for file in root.glob("*.md"))
         if (root / "NOTICE").is_file():
             required.add("NOTICE")
         required.update(file.relative_to(root).as_posix() for file in
                         (root / "LICENSES").glob("*") if file.is_file())
         for license_name in LICENSES:
-            if (root / license_name).is_file():
-                required.add(license_name)
-                if (root / license_name).read_bytes() != Path(license_name).read_bytes():
-                    errors.append(f"{name}: {license_name} is not the workspace's")
+            copy = root / license_name
+            if copy.is_file() and copy.read_bytes() != Path(license_name).read_bytes():
+                errors.append(f"{name}: {license_name} is not the workspace's")
         errors.extend(f"{name}: package omits {file}" for file in sorted(required - files))
-        if name == "straumr-ws":
-            errors.extend(f"{name}: package includes {file}" for file in sorted(files)
-                          if file.split("/", 1)[0] in WS_EXCLUDED)
+        errors.extend(f"{name}: package includes {file}" for file in sorted(files)
+                      if file.split("/", 1)[0] in REPOSITORY_ONLY)
         print(f"{name}: {len(files)} package files")
 
     if errors:

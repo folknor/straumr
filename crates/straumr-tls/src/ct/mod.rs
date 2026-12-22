@@ -15,7 +15,7 @@
 //!
 //! These routines avoid secret-dependent branches and table indexing at the
 //! source level, and pass every secret-derived mask through the one
-//! optimisation barrier in [`barrier`].
+//! optimisation barrier in `barrier`.
 //!
 //! Converting a [`Choice`] into a plain [`bool`] is the one deliberately
 //! *variable-time* operation - do it only once a value is no longer secret.

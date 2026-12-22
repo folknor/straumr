@@ -24,8 +24,9 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 
 /// Types whose contents can be overwritten with zeros.
 ///
-/// See the [module documentation](self) for what the wipe does and does not
-/// guarantee. Implementations must leave the value in a valid state (an
+/// The stores are volatile, so the compiler cannot leave them out. Copies that it or
+/// the system made elsewhere, in registers, by a move or in swap, are not reached.
+/// Implementations must leave the value in a valid state (an
 /// all-zero one for plain data; an empty one for containers such as `Vec`), so
 /// that a zeroized value can still be dropped or reused normally.
 pub trait Zeroize {
@@ -78,7 +79,7 @@ pub trait DefaultIsZeroes: Copy + Default {
     /// vectorized by the compiler, so a byte-typed slice would otherwise cost
     /// one store per byte. Override this only if `Self`'s all-zero *bit
     /// pattern* is a valid value (it is for plain integers and `#[repr(C)]`
-    /// structs of them) - and see [`volatile::zero_bytes_of`] for the exact
+    /// structs of them) - and see `volatile::zero_bytes_of` for the exact
     /// contract. Not part of the stable surface.
     #[doc(hidden)]
     #[inline]

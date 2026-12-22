@@ -25,6 +25,20 @@ the checkout and Cargo's target directory when the default is unsuitable.
 | `STRAUMR_WS_SOAK_PAIRS` | WebSocket test environment | Number of pairs in the ignored soak, default 10000. |
 | `STRAUMR_WS_SOAK_SECS` | WebSocket test environment | Duration of the ignored soak in seconds, default 60. |
 
+## TLS comparisons
+
+`brokkr test -p straumr-tls pki_` compares the certificate checks with those of OpenSSL
+and runs mutated chains. It also connects to public hosts, so it needs the Internet.
+
+`compare_limbo` holds the verifier to the x509-limbo corpus and needs no network. Download
+[limbo.json](https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json)
+to a place outside the source tree. Its SHA-256 is
+`5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540`. Then run
+`LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo`. The test checks
+every outcome. `crates/straumr-tls/tests/limbo-policy.txt` has each divergence by ID,
+direction and reason. A new difference fails the comparison, so does one that is gone, and
+so does a change in which of the corpus's roots and CRLs a store refuses to load.
+
 ## External WebSocket conformance suite
 
 The full gate runs the in-tree Autobahn-derived tests. For an independent

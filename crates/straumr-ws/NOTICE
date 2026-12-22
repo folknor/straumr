@@ -6,7 +6,8 @@ Apache-2.0: Copyright 2025 James Gober.
 The sans-IO engine (connection, frames, handshake, policy, limits, keepalive,
 prepared messages), the shape of the blocking driver, and their
 tests. Changed:
-SHA-1 and base64 replaced with library dependencies; permessage-deflate,
+SHA-1 replaced with that of straumr-tls and base64 with code of our own in
+src/keys.rs; permessage-deflate,
 the extension parser, and no_std support removed; the
 client refuses any Sec-WebSocket-Extensions field; the message timeout also
 covers incomplete frame headers and control frames; the default frame limit
@@ -17,6 +18,7 @@ blocking driver's timeouts, write failures, idle clock, and close deadline
 rewritten. New: src/tokio.rs, src/ending.rs, src/url.rs, the examples,
 everything in autobahn/, and
 tests/{async_driver,async_model,blocking_driver,connections}.rs.
+autobahn/ and tests/ are in the repository and not in the published package.
 
 parse-net | https://github.com/jamesgober/parse-net
 Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf

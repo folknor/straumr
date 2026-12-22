@@ -31,6 +31,16 @@ pub mod signature_registry;
 // The two roles share the connection state machine.
 pub mod tls;
 
+/// Compiles the examples of the README.
+#[cfg(all(
+    doctest,
+    feature = "ureq",
+    feature = "webpki-roots",
+    feature = "system-trust"
+))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 /// ALPN protocol identifier for HTTP/1.1.
 pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
 pub mod x509;

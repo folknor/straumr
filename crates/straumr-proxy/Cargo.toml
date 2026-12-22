@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords = ["proxy", "socks", "socks5", "pac", "wpad"]
+categories = ["network-programming"]
+exclude = ["/tests", "/clippy.toml"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["http-connector", "webpki-roots", "public-suffix"]

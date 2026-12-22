@@ -168,7 +168,8 @@ impl Dialer {
     /// [`with_tls`](Self::with_tls).
     ///
     /// The connector is asked for an `http` or `https` URL in place of `ws`
-    /// or `wss`, and for a tunnel ([`Target::tunnel`]).
+    /// or `wss`, and for a tunnel
+    /// ([`RouteRequirement::Tunnel`](straumr_http::RouteRequirement::Tunnel)).
     ///
     /// # Examples
     ///

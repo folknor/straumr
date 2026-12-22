@@ -41,7 +41,7 @@ confidence-threshold = 0.8
 # Each exception admits one licence for one crate, never the whole graph.
 exceptions = [
   # The Public Suffix List data embedded in straumr-tls
-  # (src/tls/pki/public_suffix_list.rs). The code itself is MIT OR Apache-2.0.
+  # (src/tls/pki/public_suffix_list.rs). Its manifest says what the rest is under.
   { crate = "straumr-tls", allow = ["MPL-2.0"] },
   # The Mozilla root certificates, as webpki-root-certs publishes them.
   { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },

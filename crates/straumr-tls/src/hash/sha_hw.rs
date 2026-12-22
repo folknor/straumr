@@ -455,8 +455,11 @@ mod arm {
     }
 
     /// SHA-512 compression of one 128-byte block using the ARMv8 `sha512`
-    /// extension. Ported from RustCrypto's `sha2` aarch64 backend (MIT/Apache):
-    /// state held as `ab`/`cd`/`ef`/`gh` (`uint64x2_t`), 8 byte-reversed message
+    /// extension. Ported from RustCrypto's `sha2` aarch64 backend (MIT/Apache), which
+    /// adapted it from Mbed TLS (Apache-2.0), where it is Simon Tatham's from PuTTY (MIT).
+    /// Modified here and in purecrypto: one block for each call, loads and stores of
+    /// fixed-size arrays, no feature detection and no inline assembly. See NOTICE.
+    /// State held as `ab`/`cd`/`ef`/`gh` (`uint64x2_t`), 8 byte-reversed message
     /// vectors, the first 16 rounds unrolled then 64 more in groups of 16 with
     /// `sha512su0`/`sha512su1` scheduling.
     #[target_feature(enable = "sha3")]

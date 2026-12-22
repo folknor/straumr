@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-exclude = ["/autobahn", "/proptest-regressions"]
+keywords = ["websocket", "rfc6455", "sans-io", "tokio"]
+categories = ["web-programming::websocket", "network-programming"]
+exclude = ["/autobahn", "/proptest-regressions", "/tests"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["public-suffix"]

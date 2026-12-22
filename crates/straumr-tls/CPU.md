@@ -75,11 +75,14 @@ or taint study, or execution on Arm, Windows or Wasm.
 
 ## Hardware run
 
+The commands, the fixtures and the converter below are in the repository and not in
+the published package. The figures are of the build of that time.
+
 From the workspace root, set `RUSTFLAGS=-Ctarget-cpu=x86-64` before running
 `brokkr test -p straumr-tls --release cpu_`, `tls_gcm_dispatch` and
 `public_versions` as separate filters. The all-feature release test
 executables were built locally. All three fingerprints had that baseline.
-The two machines used the same binaries. On kdbrain the fixture root
+The two machines used the same binaries. On the Xeon the fixture root
 `STRAUMR_TEST_ROOT` pointed to the copied crate directory containing
 `testdata/wycheproof`. See the [test environment](../../docs/test-environment.md)
 for current fixture and scratch settings.
@@ -96,7 +99,7 @@ using configured trust roots and received HTTP 200.
 
 | Processor | TLS 1.2 pairs/s | TLS 1.3 pairs/s | AES-128-GCM MiB/s | ChaCha20-Poly1305 MiB/s |
 |---|---:|---:|---:|---:|
-| Xeon E5-1650 (kdbrain) | 1750.3 | 1534.1 | 1152.0 | 314.2 |
+| Xeon E5-1650 | 1750.3 | 1534.1 | 1152.0 | 314.2 |
 | Ryzen 9 9950X3D2 | 3273.4 | 3928.8 | 17672.1 | 5223.6 |
 
 Medians of three two-second runs per metric on shared, unpinned machines.

@@ -95,8 +95,9 @@ impl RootCertStore {
             .filter(|der| self.add_der(der.as_ref().to_vec()).is_ok())
             .count()
     }
-    /// Load the installed roots, see [`add_native_roots_reporting`]
-    /// (Self::add_native_roots_reporting), and return how many were added.
+    /// Load the installed roots, see
+    /// [`add_native_roots_reporting`](Self::add_native_roots_reporting), and return how
+    /// many were added.
     /// The error holds a [`RootsError`]: its kind is that of the failure to read
     /// a source that was named, `NotFound` if there is no source, and otherwise,
     /// if none gave a usable root, that of the first failure to read one or

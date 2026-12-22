@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Make every package that would be published, judge its contents, and build it from them.
 
-Nothing is uploaded. Cargo builds each package from its unpacked file, with every
-feature, against the packages of the others where the registry does not have them. That
-is a build for this machine: a source file that only another system or feature needs is
-found missing by comparing the package with the tree. The documentation is built from
-the tree, with every feature and with warnings refused. Brokkr runs this on demand:
+Nothing is uploaded. Each package is built from its unpacked file, with its default
+features and with all, against the unpacked files of the others. That is a build for this
+machine: a source file that only another system or feature needs is found missing by
+comparing the package with the tree. The documentation is built from the tree, with every
+feature and with warnings refused. Brokkr runs this on demand:
 
     brokkr check --script release
 
@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Of its own, and emptied first, so that no older package can be judged for this one.
 TARGET = ROOT / "target" / "release-check"
 PACKAGES = TARGET / "package"
+FAMILY = TARGET / "family"
 # What crates.io takes, compressed.
 MAX_UPLOAD = 10 * 1024 * 1024
 LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
@@ -38,11 +39,11 @@ def read(path):
     return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
-def cargo(*args, **env):
+def cargo(*args, cwd=ROOT, **env):
     # Set for the encoded form, the plain one would count for nothing.
     env = {**os.environ, **env}
     env.pop("CARGO_ENCODED_RUSTDOCFLAGS", None)
-    return subprocess.run(["cargo", *args, "--target-dir", str(TARGET)], cwd=ROOT, env=env,
+    return subprocess.run(["cargo", *args, "--target-dir", str(TARGET)], cwd=cwd, env=env,
                           capture_output=True, text=True, check=False)
 
 
@@ -60,7 +61,7 @@ def sources(name):
                              cwd=crate, capture_output=True, text=True, check=True)
     # A deleted file is listed until its deletion is staged.
     files = {file for file in listing.stdout.split("\0") if (crate / file).is_file()}
-    files |= {"README.md", *LICENSES}
+    files |= {"README.md", *LICENSES, *(file.name for file in crate.glob("*.md"))}
     if (crate / "NOTICE").is_file():
         files.add("NOTICE")
     files |= {f"LICENSES/{file.name}" for file in (crate / "LICENSES").glob("*")}
@@ -144,6 +145,61 @@ def check_package(name, version, members, unpublished):
             yield f"{name}: {section} wants {dependency} {spec.get('version')}, not {version}"
 
 
+def unpack(members, version):
+    """A workspace of what the packages hold, in which they find each other.
+
+    Cargo's own check would unpack the others into its home, once for each version, and not
+    look again when they have changed since. A package would be judged against the family of
+    an earlier run.
+    """
+    shutil.rmtree(FAMILY, ignore_errors=True)
+    for name in members:
+        with tarfile.open(PACKAGES / f"{name}-{version}.crate") as archive:
+            for entry in archive:
+                if entry.isfile():
+                    # Written now and not with the date in the archive, by which cargo
+                    # would take it for older than the last build. The directory has the
+                    # version in its name, so no path from one crate to another works here
+                    # that works in the repository.
+                    path = FAMILY / entry.name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(archive.extractfile(entry).read())
+    quoted = ", ".join(json.dumps(f"{name}-{version}") for name in members)
+    patches = "".join(f'{name} = {{ path = "{name}-{version}" }}\n' for name in members)
+    (FAMILY / "Cargo.toml").write_text(
+        f'[workspace]\nresolver = "3"\nmembers = [{quoted}]\n\n[patch.crates-io]\n{patches}',
+        encoding="utf-8")
+    shutil.copyfile(ROOT / "Cargo.lock", FAMILY / "Cargo.lock")
+
+
+def resolution(path):
+    """What a lock file has chosen: each package with its checksum, source and dependencies."""
+    lock = read(path)["package"]
+    versions = {package["name"]: package["version"] for package in lock}
+    chosen = {}
+    for package in lock:
+        edges = set()
+        for edge in package.get("dependencies", []):
+            # The version is there only if the lock file has more than one.
+            name, version = (edge.split(" ") + [versions.get(edge)])[:2]
+            edges.add((name, version))
+        chosen[package["name"], package["version"]] = (
+            package.get("checksum"), package.get("source"), edges)
+    return chosen
+
+
+def check_resolution(members, version):
+    """The family was built from its packages, and with what their own lock files say."""
+    built = resolution(FAMILY / "Cargo.lock")
+    for name in members:
+        if built.get((name, version), (None, "nothing"))[1] is not None:
+            yield f"{name}: the others were not built with its package"
+        for package, (checksum, _, edges) in resolution(FAMILY / f"{name}-{version}" / "Cargo.lock").items():
+            other, _, others = built.get(package, (None, None, set()))
+            if not edges <= others or (package[0] not in members and checksum != other):
+                yield f"{name}: its Cargo.lock has another {' '.join(package)} than it was built with"
+
+
 def order(manifests, members):
     """Every crate after those it depends on, tests and examples included."""
     graph = TopologicalSorter()
@@ -170,7 +226,7 @@ def main():
 
     shutil.rmtree(PACKAGES, ignore_errors=True)
     # A tree with changes in it can be judged as well. A release needs one without.
-    packaged = cargo("package", "--allow-dirty", "--locked", "--offline", "--all-features",
+    packaged = cargo("package", "--allow-dirty", "--locked", "--offline", "--no-verify",
                      "--color", "never", *selection)
     if packaged.returncode != 0:
         print(packaged.stderr, file=sys.stderr)
@@ -186,6 +242,14 @@ def main():
           f"the largest {largest} with {sizes[largest] / 1e6:.2f} MB of {MAX_UPLOAD / 1e6:.2f}")
     for name in members:
         errors.extend(check_package(name, version, set(members), unpublished))
+    unpack(members, version)
+    for name in members:
+        for features in ((), ("--all-features",)):
+            built = cargo("build", "--offline", "--color", "never", "-p", name, *features,
+                          cwd=FAMILY)
+            if built.returncode != 0:
+                errors.append(f"{name}: its package does not build\n{built.stderr}")
+    errors.extend(check_resolution(members, version))
 
     documented = cargo("doc", "--no-deps", "--keep-going", "--locked", "--offline", "--all-features",
                        "--color", "never", *selection, RUSTDOCFLAGS="-D warnings")

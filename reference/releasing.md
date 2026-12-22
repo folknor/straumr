@@ -20,8 +20,8 @@ one that a dependent can get is then the one that was tested. After `cargo updat
 
 ## What a package holds
 
-Sources, examples, README, `NOTICE` and the licence texts. Tests, test data and tools
-stay in the repository, see [Lints and conventions](../docs/lints.md). Crates.io takes
+Sources, examples, README and other Markdown files, `NOTICE` and the licence texts. Tests,
+test data and their tools stay in the repository, see [Lints and conventions](../docs/lints.md). Crates.io takes
 10 MiB for a crate, compressed. `straumr-test-support` is not published and has no
 version under `[workspace.dependencies]`, so that Cargo leaves it out of the packages.
 With a version there, Cargo looks for it in the registry and refuses to make them.
@@ -49,8 +49,12 @@ With a version there, Cargo looks for it in the registry and refuses to make the
    exact names first. Crates.io takes `-` and `_` for the same.
 6. Publish:
 
-       cargo publish --workspace --locked --registry crates-io
+       cargo publish --workspace --locked --registry crates-io --target-dir target/publish-1
 
+   The directory has to be a new one each time that this is run, with `--dry-run` too.
+   Cargo builds each crate against the packages of the others, unpacks those once for
+   each version and build directory, and does not see that they have changed since. The
+   build directory is in the target directory unless `build.build-dir` says otherwise.
    Cargo skips the crates marked `publish = false`, takes the others in the order of
    their dependencies, and waits for the index in between. `--dry-run`
    builds and checks the same and uploads nothing. It only warns of a version that is
@@ -76,7 +80,7 @@ reach.
 A version that is up cannot be replaced, and `cargo publish` starts nothing if one of its
 crates is up already. So go on with those that are missing, from the same commit:
 
-    cargo publish --locked --registry crates-io -p straumr-proxy -p straumr-ws -p straumr-server
+    cargo publish --locked --registry crates-io --target-dir target/publish-2 -p straumr-proxy -p straumr-ws -p straumr-server
 
 Take what is missing from crates.io and not from Cargo's message. Its list of what
 "has not been published yet" leaves out the crate that was just refused, and a crate that

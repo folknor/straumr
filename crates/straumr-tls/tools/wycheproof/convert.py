@@ -2,7 +2,7 @@
 """Convert Wycheproof `testvectors_v1/*.json` into the line format read by
 `src/wycheproof/` (the files under `testdata/wycheproof/`).
 
-The crate has no JSON dependency, not even for tests, so each applicable file
+The unit tests read no JSON, so each applicable file
 is re-encoded into flat `key=value` lines that a few lines of Rust can parse:
 
     # wycheproof <file> commit=<sha> algorithm=<alg> schema=<schema> numberOfTests=<n>

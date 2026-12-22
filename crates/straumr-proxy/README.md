@@ -43,7 +43,8 @@ the memory of refused logins and proxies that are down that given to
 `ProxyConnector::new_with_clock`, or else the resolver's. Without either both
 use the operating system's.
 A 407 from a forward proxy or CONNECT maps to `ProxyAuthenticationRequired`
-or `ProxyAuthenticationRejected`. With `HttpConnector::refusals_as_responses` one
+or `ProxyAuthenticationRejected`, unless making the answer to it failed, which has a
+kind of its own. With `HttpConnector::refusals_as_responses` one
 from a forward proxy reaches the caller as the response instead, and the login is
 judged all the same. The source of the HTTP error is a
 `straumr_proxy::ConnectError`, see below. A failure of TLS keeps
@@ -105,7 +106,11 @@ protocol give the same numbers different meanings.
 `Resolver::default()` follows the machine:
 
 1. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, uppercase first.
-   When any proxy variable is set they decide alone.
+   When any proxy variable is set they decide alone. An empty one counts as
+   unset, and `NO_PROXY` by itself leaves the proxy to the system. Where
+   `REQUEST_METHOD` is set, as for a CGI program, `HTTP_PROXY` is ignored, since
+   a client could have set it with a `Proxy` header. On Unix `http_proxy` still
+   counts there.
 2. The system: Internet Options on Windows, System Configuration on macOS,
    and GNOME, MATE, KDE or NetworkManager elsewhere. Their PAC script or
    discovery comes before their manual proxies. `NO_PROXY` still counts.
@@ -141,7 +146,8 @@ DNS. A PAC script's `SOCKS5` means `socks5h`, as in browsers.
 
 WinHTTP and CFNetwork run them on Windows and macOS. Elsewhere enable `pac`,
 which uses the Boa engine. Without it a script named by the system is an
-error, and discovery counts as having found nothing. Loops and time are
+error, and discovery counts as having found nothing. `Resolver::pac_script`, for
+a script of your own, needs `pac` on every system. Loops and time are
 bounded but Boa has no limit on memory, so treat the script's source as
 trusted.
 

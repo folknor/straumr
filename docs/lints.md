@@ -147,13 +147,14 @@ Run `brokkr fmt` before committing.
 ## Package file inventory
 
 `brokkr check --script package-files` compares Cargo's release file lists
-with the README, notices and licences that each crate has, and a crate's copies of
-`LICENSE-MIT` and `LICENSE-APACHE` with those at the root. The workspace
+with the README, the other Markdown files, notices and licences of each crate, and its
+copies of `LICENSE-MIT` and `LICENSE-APACHE` with those at the root. Every published crate
+has to have these, and nothing that belongs to the repository alone. The workspace
 check also requires dated copyright notices from copied licence texts to appear
 in each crate's `NOTICE`.
 
 A package holds what builds and documents the crate. Integration tests, test data
-and tools stay in the repository, by `exclude` in the manifest: they need
+and their tools stay in the repository, by `exclude` in the manifest: they need
 `straumr-test-support`, which is not published, and programs of the host. Unit tests
 are in `src/` and so in the package, where most crates' do not compile. The fuzzers live
 outside every published crate, under `devtools/`.

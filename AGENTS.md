@@ -51,7 +51,7 @@ So do not be timid:
 | `crates/straumr-server` | HTTP/1.1 server, web layer, TLS listener, test stub |
 | `crates/straumr-ws` | WebSocket client and server, and dialing |
 | `crates/straumr-http` | HTTP/1.1 and HTTP/2 client |
-| `crates/straumr-http-core` | Shared HTTP/1.1 grammar and sans-IO engines |
+| `crates/straumr-http-core` | Shared HTTP/1.1 and HTTP/2 grammar and sans-IO engines |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
 | `crates/straumr-time` | What a timeout means: `Duration::MAX` is off, and how far ahead a driver arms |
@@ -73,7 +73,8 @@ local gate cannot: the tests on Windows and macOS, and the oldest Rust version w
 promise, on which the tests run on Linux too, built for the baseline CPU. None
 of them runs on a push. Before any release, start every one of them by hand on
 the commit to be released (`gh workflow run FILE --ref main`), and release only
-when all have passed. They see only what has been pushed.
+when all have passed. They see only what has been pushed. The whole procedure is in
+`reference/releasing.md`.
 
 ## Document folders
 
@@ -110,6 +111,7 @@ line, what was changed. Upstream license texts go in the crate's `LICENSES/`.
 - Builds and tests go through `brokkr` (`brokkr man` lists the topics); raw
   cargo is blocked. Its lock queues concurrent runs, so wait, and do not kill
   other runs.
+- Test with `--release` only when absolutely necessary, which is almost never.
 - This machine is shared with agents in other projects, and the brokkr lock is
   what shares it. Anything heavy goes through `brokkr` so that it holds the
   lock: fuzzers, soaks, load tests, benchmarks and mutation runs as much as

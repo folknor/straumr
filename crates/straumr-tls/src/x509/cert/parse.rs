@@ -223,6 +223,7 @@ impl Certificate {
     /// `id-RSASSA-PSS` key SPKI is [`AnyPublicKey::RsaPss`] with its RFC
     /// 4055 restriction preserved).
     ///
+    /// [`AnyPublicKey`]: crate::x509::AnyPublicKey
     /// [`AnyPublicKey::from_spki_der`]: crate::x509::AnyPublicKey::from_spki_der
     /// [`AnyPublicKey::RsaPss`]: crate::x509::AnyPublicKey::RsaPss
     pub fn subject_public_key(&self) -> Result<crate::x509::AnyPublicKey, Error> {
@@ -550,7 +551,7 @@ impl Certificate {
     /// or `None` if the certificate has none. The dNSName, iPAddress,
     /// rfc822Name, uniformResourceIdentifier and directoryName subtrees are
     /// surfaced by form; any other GeneralName form is recorded in
-    /// [`NameSubtrees::unsupported_forms`] so the chain validator can fail
+    /// `NameSubtrees::unsupported_forms` so the chain validator can fail
     /// closed when a subordinate certificate presents a name of that form.
     pub fn name_constraints(&self) -> Result<Option<NameConstraints>, Error> {
         let mut out: Option<NameConstraints> = None;

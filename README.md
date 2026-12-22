@@ -91,6 +91,7 @@ the upstream licence texts are in each crate's `LICENSES/`.
 | Project | Licence | Used in |
 | --- | --- | --- |
 | [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-tls: the crypto, TLS and X.509 base |
+| [RustCrypto hashes](https://github.com/RustCrypto/hashes), Artyom Pavlov and others, from [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), originally by Simon Tatham for PuTTY | MIT OR Apache-2.0, Apache-2.0, MIT | straumr-tls: SHA-512 with AArch64 instructions |
 | [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: the ureq connector |
 | [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), 1Password | MIT | straumr-tls: Windows certificate verification |
 | [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), [ws-net](https://github.com/jamesgober/ws-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-http, straumr-ws |
@@ -103,6 +104,8 @@ Test data and embedded data, all in straumr-tls:
 
 - [Wycheproof](https://github.com/C2SP/wycheproof) test vectors, Google Inc. and
   Wycheproof contributors (Apache-2.0).
+- ACVP vectors for ML-KEM and ML-DSA of the National Institute of Standards and
+  Technology ([ACVP-Server](https://github.com/usnistgov/ACVP-Server)).
 - [x509-limbo](https://github.com/C2SP/x509-limbo) case identifiers, the
   x509-limbo contributors (Apache-2.0).
 - The [Public Suffix List](https://publicsuffix.org/), ICANN section, the

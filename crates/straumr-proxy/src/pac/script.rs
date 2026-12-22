@@ -396,7 +396,7 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
     // Every character but `*` and `?` is literal, where browsers turn the
     // pattern into a regex and leave the other metacharacters live. That is
     // on purpose: an unparenthesised `|` there anchors only one branch, so a
-    // client can pick its own URL into a rule. See research/ledger.md.
+    // client can pick its own URL into a rule.
     ("shExpMatch", 2, |_, a, c| {
         let (text, pattern) = (arg(a, 0, c)?, arg(a, 1, c)?);
         Ok(spend(|b| glob_within(&pattern, &text, &mut b.meter()))?.into())

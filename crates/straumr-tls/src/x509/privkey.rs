@@ -15,8 +15,9 @@ use crate::rsa::BoxedRsaPrivateKey;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
-/// A private key of any algorithm this crate supports - the value returned by
-/// [`AnyPrivateKey::from_pkcs8_der`]. Mirrors [`AnyPublicKey`](super::AnyPublicKey).
+/// An RSA, ECDSA or X25519 private key - the value returned by
+/// [`AnyPrivateKey::from_pkcs8_der`]. Those of ML-DSA are read by
+/// [`mldsa::PrivateKey`](crate::mldsa::PrivateKey). Mirrors [`AnyPublicKey`](super::AnyPublicKey).
 ///
 /// `#[non_exhaustive]`: new key algorithms are added over time. A `Debug` is
 /// provided but deliberately redacts the secret key material.

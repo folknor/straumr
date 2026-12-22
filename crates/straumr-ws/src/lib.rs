@@ -116,6 +116,11 @@ pub mod tokio;
 mod upgrade;
 mod url;
 
+/// Compiles the examples of the README.
+#[cfg(all(doctest, feature = "dial"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 /// HTTP types used by the handshake adapters.
 pub use straumr_http_core::{Method, RefusalStatus, Status};
 
