@@ -1,12 +1,12 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
     Error, ProxyConnector, Target, TargetScheme,
-    connector::Plan,
+    connector::{Budget, Plan},
     forward::{Forward, Mode},
 };
 use straumr_http::{
-    ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Error as HttpError, ErrorKind,
-    ForwardProxy, LocalKind, Protocol, TlsPeer, Transport,
+    ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Cutoff, Error as HttpError,
+    ErrorKind, ForwardProxy, LocalKind, Protocol, TlsPeer, Transport,
 };
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -31,16 +31,24 @@ impl HttpConnector {
     }
     async fn open(&self, request: straumr_http::Target) -> straumr_http::Result<Transport> {
         let target = Target::from_url(request.origin.url()).map_err(connector_error)?;
-        self.routes
-            .report(&target, self.transport(&request, &target).await)
-            .map_err(connector_error)
+        let (end, budget) = self.routes.within(&request.deadline);
+        let opened = self.transport(&request, &target, end, budget).await;
+        self.routes.report(&target, opened).map_err(|error| {
+            let error = connector_error(error);
+            // Each share of the time is one of the limit that was first.
+            match budget {
+                Budget::Full => error.of_own_limit(),
+                Budget::Shared => error,
+            }
+        })
     }
     async fn transport(
         &self,
         request: &straumr_http::Target,
         target: &Target,
+        end: Cutoff,
+        budget: Budget,
     ) -> crate::Result<Transport> {
-        let (end, budget) = self.routes.within(&request.deadline);
         let plan = Plan {
             end: end.clone(),
             budget,
@@ -177,10 +185,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
         Error::Refused { status } => ErrorKind::ProxyRefused((*status).into()),
         Error::Socks(code) => ErrorKind::Socks((*code).into()),
-        Error::OriginDial(_)
-        | Error::ProxyDial(_)
-        | Error::ProxyNoRoute(_)
-        | Error::LocalSocket(_) => ErrorKind::Connect,
+        Error::Dial { source, .. } => ErrorKind::of_dial(source),
         // The proxy broke, went over a limit, or its settings or script
         // failed: all before the request, all the proxy's business.
         Error::Io(_)

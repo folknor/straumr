@@ -9,9 +9,8 @@ use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 ///
 /// Every reason is a closed type, so callers branch on it and `Display` is a
 /// function of it. The variant names whose fault it was: the origin, the
-/// proxy (`ProxyDial`, `ProxyTls`, `Io`, `Closed`, `Protocol`, refusals),
-/// this host (`LocalSocket`, `ProxyNoRoute`), local settings, the caller
-/// (`Misuse`) or a PAC script.
+/// proxy (`ProxyTls`, `Io`, `Closed`, `Protocol`, refusals), local settings,
+/// the caller (`Misuse`) or a PAC script. For a failed dial its source does.
 #[non_exhaustive]
 pub enum Error {
     /// A setting, a target or a credential that cannot be used.
@@ -20,18 +19,17 @@ pub enum Error {
     InvalidConnect(UsageError),
     InvalidLimit(InvalidLimit),
     Unsupported(UnsupportedFeature),
-    /// Resolving or reaching the origin failed before sending a request.
-    OriginDial(io::Error),
-    /// Resolving or reaching the configured proxy failed.
-    ProxyDial(io::Error),
-    /// This host can use none of the proxy's addresses, such as an IPv6 proxy
-    /// on a host without IPv6. Another route can be tried, but it says
-    /// nothing about the proxy, which is not marked down.
-    ProxyNoRoute(io::Error),
-    /// A socket or a name lookup failed on this side, for the proxy or the
-    /// origin: an option that cannot be set, a local policy, a resource that
-    /// ran out. No other route is tried.
-    LocalSocket(io::Error),
+    /// Looking up or reaching `target` failed, and `source` says whose failure
+    /// that was.
+    ///
+    /// After [`DialError::Local`], such as an option that cannot be set, a local
+    /// policy or a resource that ran out, no other route is tried. After the others
+    /// one can be, if no proxy has answered yet. [`DialError::NoRoute`] says nothing
+    /// about a proxy, which is not marked down for it. A dial that the time cut short is [`Error::Timeout`].
+    Dial {
+        target: DialTarget,
+        source: DialError,
+    },
     /// A named environment setting could not be read as a proxy.
     InvalidEnvironment(crate::ProxyVariable),
     /// A system settings source supplied an unusable proxy setting.
@@ -107,18 +105,15 @@ pub enum Error {
 }
 impl Error {
     pub(crate) fn origin_dial(e: DialError) -> Self {
-        match e {
-            DialError::Local(e) => Self::LocalSocket(e),
-            DialError::Expired => Self::Timeout,
-            e => Self::OriginDial(e.into()),
-        }
+        Self::dial(DialTarget::Origin, e)
     }
     pub(crate) fn proxy_dial(e: DialError) -> Self {
-        match e {
-            DialError::Local(e) => Self::LocalSocket(e),
-            DialError::NoRoute(e) => Self::ProxyNoRoute(e),
+        Self::dial(DialTarget::Proxy, e)
+    }
+    fn dial(target: DialTarget, source: DialError) -> Self {
+        match source {
             DialError::Expired => Self::Timeout,
-            e => Self::ProxyDial(e.into()),
+            source => Self::Dial { target, source },
         }
     }
 
@@ -137,15 +132,14 @@ impl Error {
     /// Whether the connection failed without a definitive peer or local error.
     pub(crate) fn unreachable(&self) -> bool {
         match self {
-            Self::OriginDial(_)
-            | Self::ProxyDial(_)
-            | Self::ProxyNoRoute(_)
-            | Self::Timeout
-            | Self::Closed
-            | Self::Io(_) => true,
+            Self::Timeout | Self::Closed | Self::Io(_) => true,
+            // What is not known to be the peer's or the network's is final.
+            Self::Dial { source, .. } => matches!(
+                source,
+                DialError::Unreachable(_) | DialError::Silent(_) | DialError::NoRoute(_)
+            ),
             Self::ProxyTls { fault, .. } => *fault == ProxyTlsFault::Transport,
             Self::ProxyTlsSetup(_)
-            | Self::LocalSocket(_)
             | Self::Invalid(_)
             | Self::InvalidConnect(_)
             | Self::InvalidLimit(_)
@@ -174,6 +168,15 @@ impl Error {
             | Self::MissingEngine => false,
         }
     }
+}
+
+/// Whom a dial was for. Through a proxy that is the origin only for a SOCKS proxy
+/// that leaves the lookup of its name to this host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DialTarget {
+    Origin,
+    Proxy,
 }
 
 /// Why TLS to a proxy failed, by where the failure came from.
@@ -570,10 +573,11 @@ impl fmt::Debug for Error {
             Self::InvalidConnect(why) => one(f, "InvalidConnect", why),
             Self::InvalidLimit(why) => one(f, "InvalidLimit", why),
             Self::Unsupported(what) => one(f, "Unsupported", what),
-            Self::OriginDial(e) => one(f, "OriginDial", &SafeDebug(e)),
-            Self::ProxyDial(e) => one(f, "ProxyDial", &SafeDebug(e)),
-            Self::ProxyNoRoute(e) => one(f, "ProxyNoRoute", &SafeDebug(e)),
-            Self::LocalSocket(e) => one(f, "LocalSocket", &SafeDebug(e)),
+            Self::Dial { target, source } => f
+                .debug_struct("Dial")
+                .field("target", target)
+                .field("source", source)
+                .finish(),
             Self::InvalidEnvironment(variable) => one(f, "InvalidEnvironment", variable),
             Self::InvalidSystemSettings(origin) => one(f, "InvalidSystemSettings", origin),
             Self::SettingsProgram { program, cause } => f
@@ -634,12 +638,10 @@ impl fmt::Display for Error {
             Self::InvalidConnect(why) => write!(f, "invalid CONNECT request: {why}"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
-            Self::OriginDial(_) => f.write_str("connection to the origin failed"),
-            Self::ProxyDial(_) => f.write_str("connection to the proxy failed"),
-            Self::ProxyNoRoute(_) => {
-                f.write_str("no address of the proxy can be used from this host")
-            }
-            Self::LocalSocket(_) => f.write_str("a socket could not be set up on this host"),
+            Self::Dial { target, .. } => f.write_str(match target {
+                DialTarget::Origin => "no connection to the origin could be made",
+                DialTarget::Proxy => "no connection to the proxy could be made",
+            }),
             Self::InvalidEnvironment(variable) => {
                 write!(f, "invalid proxy environment variable {variable}")
             }
@@ -690,11 +692,8 @@ impl std::error::Error for Error {
                 ..
             }
             | Self::KdeSettings(error) => Some(error),
-            Self::OriginDial(e)
-            | Self::ProxyDial(e)
-            | Self::ProxyNoRoute(e)
-            | Self::LocalSocket(e)
-            | Self::Io(e)
+            Self::Dial { source, .. } => Some(source),
+            Self::Io(e)
             | Self::OriginTls(e)
             | Self::OriginTlsSetup(e)
             | Self::ProxyTlsSetup(e)
@@ -724,11 +723,12 @@ impl std::error::Error for Error {
 impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
         let kind = match &e {
-            Error::OriginDial(e)
-            | Error::ProxyDial(e)
-            | Error::ProxyNoRoute(e)
-            | Error::LocalSocket(e)
-            | Error::Io(e) => e.kind(),
+            Error::Dial {
+                source: DialError::Expired,
+                ..
+            } => io::ErrorKind::TimedOut,
+            Error::Dial { source, .. } => source.io().map_or(io::ErrorKind::Other, io::Error::kind),
+            Error::Io(e) => e.kind(),
             Error::Timeout => io::ErrorKind::TimedOut,
             Error::Closed => io::ErrorKind::UnexpectedEof,
             Error::Invalid(_)
@@ -772,10 +772,13 @@ mod tests {
     fn reachability_for_route_selection_and_pac_fetches() {
         let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
         for (error, unreachable) in [
-            (Error::OriginDial(broken()), true),
-            (Error::ProxyDial(broken()), true),
-            (Error::ProxyNoRoute(broken()), true),
-            (Error::LocalSocket(broken()), false),
+            (Error::origin_dial(DialError::Unreachable(broken())), true),
+            (Error::proxy_dial(DialError::Unreachable(broken())), true),
+            (Error::proxy_dial(DialError::Silent(broken())), true),
+            (Error::proxy_dial(DialError::NoRoute(broken())), true),
+            (Error::origin_dial(DialError::NoRoute(broken())), true),
+            (Error::proxy_dial(DialError::Local(broken())), false),
+            (Error::origin_dial(DialError::Local(broken())), false),
             (Error::Io(broken()), true),
             (Error::Timeout, true),
             (Error::Closed, true),
@@ -835,7 +838,7 @@ mod tests {
                 fault: ProxyTlsFault::Handshake,
             },
             Error::Io(foreign()),
-            Error::LocalSocket(foreign()),
+            Error::proxy_dial(DialError::Local(foreign())),
             Error::LoginProvider(foreign().into()),
             Error::SystemRead(std::sync::Arc::new(Error::SettingsProgram {
                 program: SettingsHelper::Nmcli,

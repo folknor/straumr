@@ -280,6 +280,9 @@ struct Hop {
     /// The requests that were answered with a redirect. The last bytes of one
     /// can still be on their way out when the next is made.
     earlier: Vec<Arc<session::Progress>>,
+    /// What the request does as long as it has no connection. Kept here, so that
+    /// a deadline that ends all of it from outside can say what it ended.
+    stage: Option<ConnectStage>,
 }
 
 impl Hop {
@@ -288,7 +291,9 @@ impl Hop {
     fn failure(&self, error: Error) -> Error {
         let (stream, evidence) =
             session::Progress::evidence(self.progress.as_deref(), &self.earlier);
-        error.of(&self.origin, stream, evidence)
+        error
+            .timed_out_in(self.stage)
+            .of(&self.origin, stream, evidence)
     }
 }
 
@@ -311,13 +316,15 @@ fn too_late(total: &Cutoff, connect: &Cutoff) -> Option<ErrorKind> {
 }
 
 /// What a step came to if it took no longer than it may. A failure that is not
-/// a matter of time stays, except behind the total.
+/// a matter of time stays, and is the cause of the total's.
 fn in_time<T>(total: &Cutoff, connect: &Cutoff, result: Result<T>) -> Result<T> {
     let late = too_late(total, connect);
-    if late == Some(ErrorKind::TotalTimeout) {
-        return Err(Error::new(ErrorKind::TotalTimeout));
-    }
-    let value = result?;
+    let value = match result {
+        Err(e) if late == Some(ErrorKind::TotalTimeout) => {
+            return Err(e.behind_total(total.end()));
+        }
+        result => result?,
+    };
     late.map_or(Ok(value), |late| Err(Error::new(late)))
 }
 
@@ -362,9 +369,11 @@ impl Client {
         total: &Cutoff,
         home: &Home,
         route: Route,
-        origin: &Arc<url::Origin>,
+        hop: &mut Hop,
     ) -> Result<Reservation> {
         let cfg = &self.cfg;
+        let origin = Arc::clone(&hop.origin);
+        hop.stage = Some(ConnectStage::Pool);
         let deadline = total.within(cfg.connect_timeout);
         let url = host.url();
         let partition =
@@ -373,9 +382,12 @@ impl Client {
             } else {
                 RoutePartition::Shared
             };
-        let checkout = self.pool.checkout(origin, partition, home, &deadline).await;
-        let ticket = match in_time(total, &deadline, checkout)? {
-            Checkout::Reused(r) => return Ok(r),
+        let checkout = self.pool.checkout(&origin, partition, home, &deadline);
+        let ticket = match in_time(total, &deadline, checkout.await)? {
+            Checkout::Reused(r) => {
+                hop.stage = None;
+                return Ok(r);
+            }
             Checkout::Dial(ticket) => ticket,
         };
         let target = Target {
@@ -393,23 +405,24 @@ impl Client {
             Route::Loopback(_) => (&Tcp, None),
             Route::Configured(_) => (cfg.connector.as_ref(), cfg.resolver.as_deref()),
         };
+        hop.stage = Some(ConnectStage::Connector);
         let dial = async { connector.connect_until(target, resolver, &cfg.limits).await };
-        let transport = home.run(dial).await;
-        // The connector's own failure answers for the callers that wait for
-        // this dial. That this request is out of time does not.
-        let stream = match (too_late(total, &deadline), transport) {
-            (Some(late @ ErrorKind::TotalTimeout), _) | (Some(late), Ok(_)) => {
-                return Err(Error::new(late));
+        let transport = home.run(dial).await.map_err(Error::connector_failure);
+        let stream = match transport {
+            Ok(stream) => in_time(total, &deadline, Ok(stream))?,
+            Err(e) => {
+                // Before it is made this request's own, and before the clock is
+                // read: this can wake others and drop what is not ours.
+                ticket.failed(e.clone());
+                return in_time(total, &deadline, Err(e));
             }
-            (_, Err(e)) => {
-                ticket.failed(e.clone())?;
-                return Err(e);
-            }
-            (None, Ok(stream)) => stream,
         };
+        hop.stage = Some(ConnectStage::Pool);
         // If this took too long, the connection is there for another request.
         let connected = ticket.connected(stream, cfg, total.clock());
-        in_time(total, &deadline, connected)
+        let reservation = in_time(total, &deadline, connected)?;
+        hop.stage = None;
+        Ok(reservation)
     }
 
     pub async fn send(&self, req: Request) -> Result<Response> {
@@ -425,6 +438,7 @@ impl Client {
             origin: Arc::new(req.url.origin()),
             progress: None,
             earlier: Vec::new(),
+            stage: None,
         };
         let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
@@ -470,7 +484,7 @@ impl Client {
             }
             let sent = admitted.sent();
             let reserve = self
-                .acquire(&admitted.host, total, home, admitted.route, &hop.origin)
+                .acquire(&admitted.host, total, home, admitted.route, hop)
                 .await?;
             hop.progress = Some(reserve.progress());
             // The pool gave out a connection on the same time as `total`.
@@ -785,6 +799,7 @@ mod body_tests {
                 origin: Arc::new(url.origin()),
                 progress: Some(Arc::clone(&progress)),
                 earlier: Vec::new(),
+                stage: None,
             },
             status: StatusCode::OK,
             url,
@@ -888,6 +903,8 @@ mod clock_tests {
             assert_eq!(got, value);
             let got = in_time::<()>(&total, &connect, failed()).unwrap_err();
             assert_eq!(got.kind(), failure);
+            let kept = std::error::Error::source(&got).is_some();
+            assert_eq!(kept, failure == ErrorKind::TotalTimeout);
         }
     }
 

@@ -21,62 +21,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 Behaviour, or a promise in the documentation, that is wrong whatever shape the
 error types get.
 
-### straumr-server
-
-**ERR-9 - A client's malformed JSON, form or multipart is answered with a 500.**
-`Body::json` and `Body::form` in `web/body.rs` wrap the parse error in
-`io::Error::other`, `web/multipart.rs` returns `InvalidData` for bad syntax and for
-limits, and `From<io::Error> for Reply` makes a 500 of all of them. The README
-promises the right 4xx when the body was at fault. An application's own
-`io::Error`, `InvalidData` included, has to stay a 500, and a parser's text can quote
-the body. Both.
-
-**ERR-10 - A timeout and a limit reach a handler as text.** `BodyError::error` in
-`exchange.rs` keeps the type for `Malformed` only, and a limit has the same kind as
-bad framing, so a handler cannot make its own 413.
-
-**ERR-11 - The application's failing body is blamed on the connection.** An error
-from a streamed reply's own reader leaves `answer` in `web/drive.rs` and is
-classified as `Transport` or `Timeout`, as if the client had gone. A TLS handshake
-that this side refused is `Transport` too. That `classify` goes by kind was ruled for
-the decision about a 408; marking the source does not touch it. Both.
-
-**ERR-12 - A late request timeout may be recorded as an upload failure.** If a
-handler has seen a failed upload and then runs into `request_timeout`, `Next::run`
-and `App::serve` may overwrite `RequestTimeout` with `Upload`. From the order of the
-assignments; the scheduling was not worked out.
-
-**ERR-13 - Small ones.** `WalkError` in `web/forwarded.rs` has neither `Display` nor
-`Error`. README examples answer `Err(_)` with a 400, which is wrong for an exceeded
-limit. The README's asynchronous example needs an explicit conversion to `Reply`.
-
-### straumr-http and straumr-http-core
-
-**ERR-15 - A cut-off answer is `Truncated` over HTTP and `Transport` over HTTPS.**
-`pump` in `session.rs` makes every read error `Transport`, the TLS stream's missing
-`close_notify` included. A caller that resumes on `Truncated` works in tests and not
-in production.
-
-**ERR-16 - Causes are dropped.** A failing request body (`poll_upload` in
-`session.rs`, `follow` in `client.rs`) becomes a bare `Upload`, so a broken disk
-cannot be told from a server that answered early. The same for JSON, text and
-decoder errors, for `Invalid` from `client/policy.rs`, for `header_error` and for
-`resume.rs`. Text that can quote a body has to stay out. Both.
-
-**ERR-18 - `DialError::source` skips the error it holds.** In `socket/connect.rs` it
-returns the source of its `io::Error`, usually nothing. On the direct path
-`transport.rs` then loses whether the failure was `Local`, `NoRoute` or
-`Unreachable`, so a process out of file descriptors reports an unreachable server.
-Both.
-
-**ERR-19 - An unusable TLS setting is found after the dial and blamed on the
-origin.** Roots that do not load read `OriginTls` on the direct path. The proxy checks
-its own before dialing. Both.
-
-**ERR-20 - Small ones.** `Response` as a reader gives every error the kind `Other`.
-The `Tcp` connector gives `Connect` without a source for an https URL, a wrong
-setting. The `Unix` connector sets no stage.
-
 ### straumr-proxy
 
 **ERR-21 - A SOCKS reply forgets its version.** `Socks4::receive` and
@@ -89,39 +33,10 @@ meaning in straumr-http's `SocksReply`.
 turns `WouldBlock` and `TimedOut` into a `Timeout` without a source, and a write of
 zero bytes is taken for the peer's end of input.
 
-**ERR-23 - Missing local connectivity is blamed on the proxy.** `route_failure` in
-`connector.rs` reports `ProxyNoRoute` as `ProxyUnreachable`, and `origin_dial` in
-`error.rs` merges `NoRoute` into `OriginDial`.
-
-### straumr-ws
-
-**ERR-25 - An untrusted server has another name behind a proxy.**
-`From<HttpError> for DialError` in `dial.rs` looks at the stage before the kind, so
-the same refusal is `Certificate` directly and `Connector` through a proxy.
-`test_untrusted_certificates_are_refused` pins the difference without a reason.
-Both.
-
 ### Left out of the merge
 
 Smaller points of the two reports that had no entry, and eight found while the
 design was made (ERR-59 to ERR-66), and what the landings came across.
-
-**ERR-43 - A client certificate refused over TLS 1.3 is a transport error.** The
-server's alert comes after this side's handshake is done, so straumr-http gives
-`Transport` on the first read, and `OriginTls` for the same refusal over TLS 1.2.
-
-**ERR-44 - An ALPN answer that was not offered is a string.** `TlsPolicy::handshake`
-in straumr-http's `tls.rs` puts "unexpected ALPN" in an `io::Error`. The session it is
-given then offered more than the caller says, through a factory or a session built
-apart, so it is a wrong setting and not the origin's fault.
-
-**ERR-47 - Foreign sources appear in `Debug`.** The error types of straumr-http,
-straumr-proxy and straumr-ws and the server's `ListenerEvent` derive `Debug`, so the
-error of a custom TLS factory, resolver or connector is printed with whatever it
-quotes. straumr-proxy says so in its rustdoc, the others do not.
-
-**ERR-49 - An error about an imported identity is a private type.** `IdentityInput` in
-straumr-server's `tls.rs` knows the field, and nobody outside can read it.
 
 **ERR-50 - A remembered login refusal looks like a new one.** straumr-proxy returns
 `AuthenticationRejected` both when the proxy has just refused and when
@@ -132,30 +47,13 @@ lockout cannot count.
 into an error. bifrost needs the response for its ledger and wraps `ForwardProxy` to
 swallow the verdict.
 
-**ERR-54 - Middleware sees a 500 where the client gets a 413.** The status of a failed
-upload replaces the handler's only in `App::serve`, after every layer has run.
-
-**ERR-55 - A standalone server connection keeps handled failures to itself.**
-`web::serve_connection` and its Tokio twin return the error that ended the connection.
-One that was answered goes to the process-wide diagnostics as an `io::ErrorKind`.
-
 **ERR-57 - A WebSocket dial timeout drops the connector's error.**
 `From<HttpError> for DialError` in straumr-ws keeps the stage only.
-
-**ERR-58 - A ranged response that is too short and one that is too long are both
-`Resume`.** `Reading::poll` in straumr-http's `client.rs`.
 
 **ERR-63 - A Windows login that fails here counts as refused by the proxy.**
 `Client::step` in straumr-proxy's `auth/sspi.rs` turns every unexpected status of the
 security provider into `AuthenticationRejected`, also in the first step, before any
 credential was sent. The verdict is remembered, so later connections are refused too.
-
-**ERR-65 - A good answer can fail as `Upload` after the wait for 100 is over.** The
-session in straumr-http clears `Exchange::waiting` when the continue timeout ends, while
-the core still waits for the first write of the body. If the reader is not ready until a
-final response has come, `ClientConn` in straumr-http-core has refused the upload by
-then, `Exchange::head` has not stopped it, and the next `send` ends an exchange whose
-answer is still arriving.
 
 **ERR-66 - A blocking proxy handshake forgets a flush.** `drive` in straumr-proxy's
 `drive.rs` starts every call with `flushed = true`. If a flush gives `WouldBlock` and the
@@ -168,6 +66,15 @@ of the application can put anything in it, a setting it keeps in a static for on
 formatters print it, and `tls::Error::Entropy` and `VerifierUnavailable` pass it on. The
 crate's own three texts, in `rng/host_fill.rs`, are harmless. Move: an enum of the three.
 
+**ERR-130 - TLS reads nothing more once a write has failed.** `TlsStream::readable`
+in straumr-tls's `stream.rs`, for both drivers, gives the output's failure instead of
+asking the transport. So what the peer sent before it closed stays unread: an early
+answer to an upload, which straumr-http looks for after a failed write and finds only
+without TLS, and the alert that refuses a client certificate over TLS 1.3, if our
+request runs into a closed socket. `pump` in straumr-http's `session.rs` prefers that
+alert already. Move: after a failed output let a read take what is ready, without
+waiting, before it reports the failure. By reading.
+
 ---
 
 ## Decisions
@@ -176,31 +83,17 @@ Changes to the model itself. They break public types, which is free only before 
 first release. Each carries the readers' proposal. **Not to be worked before the
 user has ruled on them.**
 
-**ERR-32 - One way to the TLS cause.** An `io::Error` hides its payload from
-`source()`, so bifrost wrote the same workaround twice. Proposal: a typed accessor on
-the HTTP, proxy and WebSocket errors that works through any connector. One reader
-would also store the payload itself as the source. Both.
-
-**ERR-33 - HTTP kinds that merge different events.** `Limit` names no setting, and
-head limits read `Protocol`; `Upload` covers a failing body and an early answer.
-Proposal: name the limit, and split the others. Both.
-
 **ERR-36 - A timeout says which budget and which step.** The proxy's `Timeout` covers
-lookup, dial, login, CONNECT and TLS; the server's body timeout covers the total and
-the progress window; the pool wait has no stage. Both.
-
-**ERR-38 - The Tokio server gets the event channel of the threaded ones.** It reports
-failures only to the process-wide diagnostics, with an `io::ErrorKind`. Both.
+lookup, dial, login, CONNECT and TLS. Both.
 
 **ERR-39 - Proxy errors name the route.** Only the last route's failure is returned,
 and no error says which proxy it was.
 
 **ERR-40 - One rule for messages.** Some errors print their source and also return it,
-so a chain is printed twice, and HTTP prints "HTTP Connect". Proposal: a full sentence
+so a chain is printed twice. straumr-http is done. Proposal: a full sentence
 about this layer, the cause only in `source()`, as straumr-proxy does.
 
 **ERR-41 - `#[non_exhaustive]` where a set will grow.** Among them `ErrorKind`,
-`ConnectStage`, `SocksReply`, `RedirectRefusal`, `FailureCause`, `BodyError`,
-`RequestFailure`, `ListenerEvent`, and several in straumr-ws.
+`ConnectStage`, `SocksReply`, `RedirectRefusal`, and several in straumr-ws.
 `Dispatch` can stay closed. Both. A compile-time check that every public error is
 `Send` and `Sync` belongs to the same change.

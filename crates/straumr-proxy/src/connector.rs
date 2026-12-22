@@ -1,12 +1,13 @@
 //! Takes a target through its routes to an open stream.
 use crate::{
-    Error, Handshake, Limits, LoginProvider, Proxy, Resolver, Result, Route, Target, TlsPolicy,
+    DialTarget, Error, Handshake, Limits, LoginProvider, Proxy, Resolver, Result, Route, Target,
+    TlsPolicy,
     down::DownList,
     drive::{Progress, handshake_io_error, poll_drive},
     forward::{Forward, Mode},
     host::bare,
     logins::{Logins, Permit},
-    socket::{Driver, Socket, Wait, Waits, dial, resolve},
+    socket::{DialError, Driver, Socket, Wait, Waits, dial, resolve},
     tls::TlsStream,
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
@@ -291,7 +292,13 @@ impl Error {
 
     fn marks_down(&self, reach: Reach, budget: Budget, phase: Phase) -> bool {
         self.unreachable()
-            && !matches!(self, Error::ProxyNoRoute(_))
+            && !matches!(
+                self,
+                Error::Dial {
+                    source: DialError::NoRoute(_),
+                    ..
+                }
+            )
             && matches!(reach, Reach::Dialing | Reach::TlsAnswered)
             && (!matches!(self, Error::Timeout)
                 || phase == Phase::Network && budget != Budget::Shared)
@@ -695,7 +702,7 @@ impl ProxyConnector {
             first_byte: Some(Arc::clone(&seen.reach)),
             handshake: Some(Arc::clone(&seen.attempt)),
         };
-        match TlsPolicy::handshake(socket, session, offer).await {
+        match session.open(socket).await {
             Ok(mut tls) => {
                 tls.get_mut().handshake = None;
                 seen.reach.advance(Reach::Answered);
@@ -1055,11 +1062,19 @@ impl io::Write for BlockingTunnel {
 fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
     use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
     let cause = match error {
-        Error::OriginDial(error) => Cause::OriginUnreachable(error.kind()),
-        Error::ProxyDial(error) | Error::ProxyNoRoute(error) => {
-            Cause::ProxyUnreachable(error.kind())
-        }
-        Error::LocalSocket(error) => Cause::LocalSocket(error.kind()),
+        Error::Dial { target, source } => match (source, target) {
+            (DialError::Expired, _) => Cause::Timeout,
+            (DialError::Local(e), _) => Cause::LocalSocket(e.kind()),
+            (DialError::NoRoute(e), _) => Cause::NoRoute(e.kind()),
+            (DialError::Unreachable(e) | DialError::Silent(e), DialTarget::Origin) => {
+                Cause::OriginUnreachable(e.kind())
+            }
+            (DialError::Unreachable(e) | DialError::Silent(e), DialTarget::Proxy) => {
+                Cause::ProxyUnreachable(e.kind())
+            }
+            // Not known here, so nobody is blamed.
+            (source, _) => Cause::Io(source.io().map_or(io::ErrorKind::Other, io::Error::kind)),
+        },
         Error::Io(error) => Cause::Io(error.kind()),
         Error::Timeout => Cause::Timeout,
         Error::OriginTls(_) => Cause::OriginTls,
@@ -1159,7 +1174,6 @@ mod tests {
     /// what an earlier connection to it heard still counts.
     #[test]
     fn dial_failures_route_by_whose_they_are() {
-        use straumr_http::socket::DialError;
         let net = Phase::Network;
         let io = || io::Error::from(io::ErrorKind::Other);
         for (dialled, retry, down) in [
@@ -1179,7 +1193,11 @@ mod tests {
             }
         }
         assert!(matches!(
-            Error::ProxyNoRoute(io()).fallback(Reach::Dialing, Some(Error::Socks(3)), net),
+            Error::proxy_dial(DialError::NoRoute(io())).fallback(
+                Reach::Dialing,
+                Some(Error::Socks(3)),
+                net
+            ),
             Failure::Final(Error::Socks(3))
         ));
     }
@@ -1262,7 +1280,7 @@ mod tests {
         let error = futures_lite::future::block_on(async {
             let policy = TlsPolicy::dangerously_accept_invalid_certificates();
             let session = policy.client("proxy.example", &[]).await.unwrap();
-            TlsPolicy::handshake(Late, session, &[]).await.unwrap_err()
+            session.open(Late).await.unwrap_err()
         });
         let source = error;
         let error = Error::ProxyTls {
@@ -1281,6 +1299,42 @@ mod tests {
         use straumr_http::socket::DialError::Expired;
         for error in [Error::proxy_dial(Expired), Error::origin_dial(Expired)] {
             assert!(matches!(error, Error::Timeout));
+        }
+    }
+
+    /// Whose failure it was, for whom looks at the diagnostics.
+    #[test]
+    fn a_route_failure_is_reported_by_whose_it_is() {
+        use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
+        let kind = io::ErrorKind::Other;
+        let cause = |error: &Error| match route_failure(true, error) {
+            Event::ProxyRouteFailed { cause, .. } => cause,
+            event => panic!("{event:?}"),
+        };
+        for (dialled, proxy, origin) in [
+            (
+                DialError::Unreachable as fn(_) -> _,
+                Cause::ProxyUnreachable(kind),
+                Cause::OriginUnreachable(kind),
+            ),
+            (
+                DialError::Silent,
+                Cause::ProxyUnreachable(kind),
+                Cause::OriginUnreachable(kind),
+            ),
+            (
+                DialError::NoRoute,
+                Cause::NoRoute(kind),
+                Cause::NoRoute(kind),
+            ),
+            (
+                DialError::Local,
+                Cause::LocalSocket(kind),
+                Cause::LocalSocket(kind),
+            ),
+        ] {
+            assert_eq!(cause(&Error::proxy_dial(dialled(kind.into()))), proxy);
+            assert_eq!(cause(&Error::origin_dial(dialled(kind.into()))), origin);
         }
     }
 
@@ -1329,7 +1383,11 @@ mod tests {
                 Box::pin(std::future::pending())
             }
         }
-        let refused = || Error::ProxyDial(io::ErrorKind::ConnectionRefused.into());
+        let refused = || {
+            Error::proxy_dial(DialError::Unreachable(
+                io::ErrorKind::ConnectionRefused.into(),
+            ))
+        };
         // Whether each step comes before or after the end, and the verdict on
         // a refusal and on a timeout.
         let begin = |a: &Attempt| a.network();
@@ -1366,7 +1424,7 @@ mod tests {
             *clock.0.lock().unwrap() += second;
             late.iter().for_each(|step| step(&attempt));
             let (error, phase) = attempt.judge(refused());
-            assert_eq!(matches!(error, Error::ProxyDial(_)), refusal);
+            assert_eq!(matches!(error, Error::Dial { .. }), refusal);
             assert_eq!(phase == Phase::Network, network);
             assert!(attempt.start().is_err() && attempt.go_on().is_err());
         }

@@ -242,8 +242,8 @@ pub enum ProxySettingsOrigin {
 pub enum ProxyRouteFailure {
     OriginUnreachable(std::io::ErrorKind),
     ProxyUnreachable(std::io::ErrorKind),
-    /// This host can use no address of the proxy, or on a direct route of the
-    /// origin. It says nothing about either.
+    /// This host can use no address of whom it had to reach. It says nothing about
+    /// them.
     NoRoute(std::io::ErrorKind),
     /// This side could not make, set up or look up for a socket.
     LocalSocket(std::io::ErrorKind),

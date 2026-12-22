@@ -4,6 +4,8 @@ use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
 mod connect;
 mod tuning;
 pub use connect::{DialError, Wait, Waits};
+#[cfg(all(unix, feature = "high-level-client"))]
+pub(crate) use connect::{connect_unix, unix_address};
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};
 
 use std::{
@@ -192,8 +194,9 @@ pub(crate) async fn dial_with_delay(
     cutoff: &Cutoff,
     waits: &Waits,
 ) -> Result<Socket, DialError> {
-    let connect =
-        |addr| -> Attempt<Socket> { Box::pin(connect::connect(addr, reactor, keepalive)) };
+    let connect = |addr| -> Attempt<Socket> {
+        Box::pin(connect::connect(addr, reactor, keepalive, cutoff.clone()))
+    };
     race(list, delay, cutoff, waits, connect).await
 }
 

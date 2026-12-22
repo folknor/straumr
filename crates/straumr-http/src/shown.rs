@@ -61,7 +61,12 @@ impl<'a> Known<'a> {
         if let Some(io) = error.downcast_ref::<Arc<io::Error>>() {
             return Some(Self::Io(SafeDebug(io)));
         }
-        plain!(tls::Error, tls::ConfigError, crate::socket::DialError,);
+        plain!(
+            tls::Error,
+            tls::ConfigError,
+            crate::socket::DialError,
+            crate::tls::UnofferedProtocol,
+        );
         #[cfg(any(feature = "native-roots", feature = "system-trust"))]
         plain!(straumr_tls::RootsError);
         #[cfg(feature = "high-level-client")]

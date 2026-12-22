@@ -1754,8 +1754,13 @@ fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
             if self.0 <= straumr_sftp::proto::init().len() {
                 return Ok(());
             }
-            self.1.send(()).map_err(io::Error::other)?;
             Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    impl Drop for Written {
+        /// The session has been told of the failure by then.
+        fn drop(&mut self) {
+            let _heard = self.1.send(());
         }
     }
     let (read, mut server) = io::pipe().unwrap();
@@ -1763,8 +1768,6 @@ fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
     let (failing, failed) = std::sync::mpsc::channel();
     let answer = std::thread::spawn(move || {
         failed.recv().unwrap();
-        // Well after the failure is known.
-        std::thread::sleep(Duration::from_millis(50));
         io::Write::write_all(&mut server, &status(0, 0)).unwrap();
         server
     });

@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_proxy::{
-    Error, Proxy, ProxyConnector, ProxyTlsFault, Resolver, Route, Target, TlsPolicy,
+    DialError, DialTarget, Error, Proxy, ProxyConnector, ProxyTlsFault, Resolver, Route, Target,
+    TlsPolicy,
 };
 use straumr_test_support::ClosedPort;
 use support::*;
@@ -226,6 +227,15 @@ fn a_socket_option_that_fails_never_falls_through() {
         let addr = listener.local_addr().unwrap();
         (listener, addr)
     };
+    let local = |e: &Error| {
+        matches!(
+            e,
+            Error::Dial {
+                target: DialTarget::Proxy,
+                source: DialError::Local(_),
+            }
+        )
+    };
     for idle in [
         Duration::from_millis(500),
         Duration::from_secs(32_768),
@@ -239,9 +249,9 @@ fn a_socket_option_that_fails_never_falls_through() {
                 .with_timeout(Duration::from_secs(2));
             for _ in 0..2 {
                 let e = c.connect_blocking(&at(origin_addr)).unwrap_err();
-                assert!(matches!(e, Error::LocalSocket(_)), "{e:?}");
+                assert!(local(&e), "{e:?}");
                 let e = block_on(c.connect(&at(origin_addr))).unwrap_err();
-                assert!(matches!(e, Error::LocalSocket(_)), "{e:?}");
+                assert!(local(&e), "{e:?}");
             }
             for (who, listener) in [("origin", origin), ("proxy", proxy)] {
                 let dialled = listener.accept().map(|(_, from)| from);
@@ -378,7 +388,10 @@ fn failover() {
     assert_eq!(count.load(SeqCst), 1);
     assert!(matches!(
         through(&[&down]).connect_blocking(&at(origin)),
-        Err(Error::ProxyDial(_))
+        Err(Error::Dial {
+            target: DialTarget::Proxy,
+            source: DialError::Unreachable(_),
+        })
     ));
     // Any answer ends the search, even where a direct route is next.
     for reply in [

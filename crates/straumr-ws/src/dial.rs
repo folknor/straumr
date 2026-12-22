@@ -302,7 +302,7 @@ impl From<HttpError> for DialError {
         if error.kind() == ErrorKind::ConnectTimeout {
             return Self::Timeout(match stage {
                 ConnectStage::Resolve => Stage::Resolve,
-                ConnectStage::Tcp => Stage::Connect,
+                ConnectStage::Dial => Stage::Connect,
                 ConnectStage::Tls => Stage::Tls,
                 _ => Stage::Connector,
             });
@@ -313,7 +313,7 @@ impl From<HttpError> for DialError {
             ErrorKind::OriginTls => Self::Tls(error),
             ErrorKind::TlsSetup => Self::TlsSetup(error),
             _ => match stage {
-                ConnectStage::Resolve | ConnectStage::Tcp => Self::Connect(error),
+                ConnectStage::Resolve | ConnectStage::Dial => Self::Connect(error),
                 _ => Self::Connector(error),
             },
         }
@@ -388,9 +388,9 @@ struct Opened {
 pub enum Stage {
     /// The name lookup.
     Resolve,
-    /// The TCP connection.
+    /// The connection to an address, or to a Unix socket.
     Connect,
-    /// The TLS handshake with the server.
+    /// Building the TLS session or the handshake with the server.
     Tls,
     /// The connector, which does all of the above and the proxy's part. Its
     /// own limit counts too.
@@ -424,7 +424,8 @@ pub enum DialError {
     Config(ConfigError),
     /// The WebSocket connection could not be initialized.
     ConnectionSetup(crate::WsError),
-    /// The name lookup or the TCP connection failed.
+    /// The name lookup or the connection failed. The kind of the error is
+    /// `Local` if it failed on this host.
     Connect(HttpError),
     /// The server certificate could not be authenticated.
     Certificate(HttpError),
@@ -506,7 +507,7 @@ impl fmt::Display for DialError {
             Self::Timeout(stage) => f.write_str(match stage {
                 Stage::Resolve => "timed out looking up the host",
                 Stage::Connect => "timed out connecting",
-                Stage::Tls => "timed out in the TLS handshake",
+                Stage::Tls => "timed out setting up TLS",
                 Stage::Connector => "timed out in the connector",
                 Stage::Upgrade => "timed out waiting for the upgrade",
             }),

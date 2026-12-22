@@ -81,6 +81,10 @@ reasons! {
         /// The URL, the method, the body, the redirect policy or one of the
         /// fields that pin the download.
         ResumedDownload => "the pinned download was changed after it was made",
+        /// The path given to the `Unix` connector is empty, too long or has a zero
+        /// byte in it. A name outside the file system, which Linux has, begins with
+        /// one and can have more.
+        SocketPath => "the path of the Unix socket cannot be the name of one",
         /// See [`BlockingClient::send_within`](crate::BlockingClient::send_within).
         Clock => "the cutoff is not on the clock of the client",
         /// A forward proxy where the request needs a tunnel, or HTTP/2 where it

@@ -22,18 +22,17 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## HTTP core
 
-## STR-530 - A connect refused for its own port counts as an unreachable peer
+## STR-680 - A dial to a closed local port can reach itself
 
-`DialError::connecting` in `straumr-http/src/socket/connect.rs` makes every error it
-does not know `Unreachable`, `AddrInUse` among them. macOS gives that from `connect`
-before anything is sent if the pair of addresses and ports is still taken, by a
-connection in `TIME_WAIT` for one. Nothing was learnt about the peer, and straumr-proxy
-goes on to the next route or marks a proxy down for it. (Its own search for PAC scripts,
-where such an error would pass a server over, is not built on macOS.) Linux reports an
-exhausted port range as `AddrNotAvailable`, which is `NoRoute`. Move: classify it by
-itself, tested by kind like the others. To settle: `Local`, after which a proxy
-connector tries no other route, or `NoRoute`; whether another try with another port is
-better than either. From reading XNU and this crate, not run.
+If nothing listens on a port of this host that is in the range the system chooses local
+ports from, the system can choose that very port for a connect to it. TCP then connects
+the socket to itself, as a simultaneous open, and `settled` in
+`straumr-http/src/socket/connect.rs` takes it for a connection. The client then reads its
+own request as the answer, which is `Protocol` and not a refusal, and straumr-proxy takes a
+proxy that is down for one that answered. The port stays taken too, so a server that
+restarts there cannot bind. Rare per try, and met by whoever polls a local server until it
+is up. Move: a socket whose local and peer address are the same is closed and tried again
+with another one. The retry has to go around `settled` too, not only around `begin`. From reading, not run.
 
 ## TLS
 

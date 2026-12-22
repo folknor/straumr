@@ -494,7 +494,7 @@ fn test_bad_switch_and_broken_streams() {
     let url = format!("ws://{}/", gone.address());
     fails(&url, &request(), &Dialer::new(), |e| {
         assert!(
-            matches!(e, DialError::Connect(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tcp)),
+            matches!(e, DialError::Connect(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Dial)),
             "{e:?}"
         );
     });

@@ -15,7 +15,7 @@ mod shown;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 pub use shown::SafeDebug;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
-pub use tls::{TlsPeer, TlsPolicy, TlsStream};
+pub use tls::{TlsPeer, TlsPolicy, TlsSession, TlsStream};
 
 #[cfg(all(
     feature = "high-level-client",

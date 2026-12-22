@@ -140,7 +140,14 @@ pub struct Transport {
     pub tls_peer: Option<TlsPeer>,
 }
 /// A lookup used by the built-in direct connectors for unpinned hosts.
-pub type Resolve = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
+///
+/// [`DialError::lookup`](socket::DialError::lookup) makes the error of an I/O
+/// error. A resolver does not know the deadline of the request, so
+/// [`Expired`](socket::DialError::Expired) can only mean a limit of its own, and
+/// is taken for [`Silent`](socket::DialError::Silent). An empty list is a name
+/// that did not resolve.
+pub type Resolve = Pin<Box<dyn Future<Output = DialResult<Vec<SocketAddr>>> + Send>>;
+type DialResult<T> = std::result::Result<T, socket::DialError>;
 pub trait Resolver: Send + Sync {
     fn resolve(&self, host: &str, port: u16) -> Resolve;
 }
@@ -164,7 +171,9 @@ pub trait Connector: Send + Sync {
     /// A connector that needs to report which step timed out can enforce
     /// the deadline at each step. The HTTP client leaves that reporting to
     /// the connector, so an override must end the wait itself. The request's
-    /// total timeout can still cancel the dial before it reports anything.
+    /// total timeout can still cancel the dial before it reports anything. A
+    /// timeout of a limit that the connector has itself says so with
+    /// [`Error::of_own_limit`].
     fn connect_until<'a>(
         &'a self,
         target: Target,
@@ -176,7 +185,7 @@ pub trait Connector: Send + Sync {
             deadline
                 .race(
                     async { self.connect(target).await },
-                    Error::timeout(ConnectStage::Connector),
+                    Error::timeout(ConnectStage::Connector, deadline.end()),
                 )
                 .await
                 .map_err(Error::connector_failure)
@@ -243,10 +252,17 @@ impl Connector for Direct {
 /// apply as over TCP. The socket path replaces the TCP address, and TCP
 /// keepalive has no effect on a Unix socket.
 #[cfg(unix)]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Unix {
     path: std::path::PathBuf,
     tls: TlsPolicy,
+}
+/// Without the path.
+#[cfg(unix)]
+impl std::fmt::Debug for Unix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unix(..)")
+    }
 }
 #[cfg(unix)]
 impl Unix {
@@ -264,25 +280,30 @@ impl Unix {
 #[cfg(unix)]
 impl Connector for Unix {
     fn connect(&self, target: Target) -> Connect {
-        let (path, tls) = (self.path.clone(), self.tls.clone());
+        let unix = self.clone();
         Box::pin(async move {
-            let session = target.session(&tls).await?;
-            let io: Box<dyn Duplex> = match target.driver {
-                #[cfg(feature = "blocking")]
-                Driver::Blocking => Box::new(
-                    async_net::unix::UnixStream::connect(&path)
-                        .await
-                        .map_err(|e| Error::with_source(ErrorKind::Connect, e))?,
-                ),
-                #[cfg(feature = "tokio")]
-                Driver::Tokio => {
-                    use tokio_util::compat::TokioAsyncReadCompatExt;
-                    let s = tokio::net::UnixStream::connect(&path)
-                        .await
-                        .map_err(|e| Error::with_source(ErrorKind::Connect, e))?;
-                    Box::new(s.compat())
-                }
+            unix.connect_until(target, None, &ClientLimits::default())
+                .await
+        })
+    }
+
+    fn connect_until<'a>(
+        &'a self,
+        target: Target,
+        _: Option<&'a dyn Resolver>,
+        _: &'a ClientLimits,
+    ) -> ConnectUntil<'a> {
+        Box::pin(async move {
+            // Settings first: one that cannot be used reaches nobody.
+            let address = socket::unix_address(&self.path)
+                .ok_or_else(|| Error::invalid(InvalidRequest::SocketPath))?;
+            let session = target.session(&self.tls).await?;
+            let dial = async {
+                socket::connect_unix(&address, target.driver)
+                    .await
+                    .map_err(|e| Error::from_dial(ConnectStage::Dial, e))
             };
+            let io = target.phase(ConnectStage::Dial, dial).await?;
             target.start(session, io).await
         })
     }
@@ -305,18 +326,22 @@ impl Target {
         &self,
         resolver: Option<&dyn Resolver>,
         dns: &socket::DnsPool,
-    ) -> io::Result<Vec<SocketAddr>> {
+    ) -> DialResult<Vec<SocketAddr>> {
+        use socket::DialError;
         let host = self.origin.dial_host();
-        let port = self
-            .origin
-            .url()
-            .port_or_known_default()
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        if let Some(resolver) = resolver {
-            resolver.resolve(host, port).await
-        } else {
-            let waits = socket::Waits::default();
-            Ok(dns.resolve(host, port, &waits).await?)
+        let Some(port) = self.origin.url().port_or_known_default() else {
+            // Both schemes that get here have one.
+            return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
+        };
+        let Some(resolver) = resolver else {
+            return dns.resolve(host, port, &socket::Waits::default()).await;
+        };
+        match resolver.resolve(host, port).await {
+            Ok(list) if list.is_empty() => {
+                Err(DialError::Unreachable(io::ErrorKind::NotFound.into()))
+            }
+            Err(DialError::Expired) => Err(DialError::Silent(DialError::Expired.into())),
+            result => result,
         }
     }
 
@@ -325,15 +350,19 @@ impl Target {
         resolver: Option<&dyn Resolver>,
         limits: &ClientLimits,
     ) -> Result<socket::Socket> {
-        let failed = |e| Error::with_source(ErrorKind::Connect, e);
         let list = match self.address {
             Some(addr) => vec![addr],
             None => {
-                let lookup = async { self.resolve(resolver, &limits.dns).await.map_err(failed) };
-                self.phase(ConnectStage::Resolve, lookup).await?
+                let stage = ConnectStage::Resolve;
+                let lookup = async {
+                    let list = self.resolve(resolver, &limits.dns).await;
+                    list.map_err(|e| Error::from_dial(stage, e))
+                };
+                self.phase(stage, lookup).await?
             }
         };
-        self.phase(ConnectStage::Tcp, async {
+        let stage = ConnectStage::Dial;
+        self.phase(stage, async {
             let waits = socket::Waits::default();
             let socket = socket::dial_with_delay(
                 list,
@@ -344,10 +373,8 @@ impl Target {
                 &waits,
             )
             .await;
-            socket.map_err(|e| match e {
-                socket::DialError::Expired => Error::timeout(ConnectStage::Tcp),
-                e => failed(e.into()),
-            })
+            // A dial that expired did so at this very deadline.
+            socket.map_err(|e| Error::from_dial(stage, e).of_deadline(self.deadline.end()))
         })
         .await
     }
@@ -358,7 +385,9 @@ impl Target {
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         let work = async { work.await.map_err(|e| e.at_stage(stage)) };
-        self.deadline.race(work, Error::timeout(stage)).await
+        self.deadline
+            .race(work, Error::timeout(stage, self.deadline.end()))
+            .await
     }
 
     /// As [`Self::origin_session`], with its failures told apart.
@@ -424,7 +453,7 @@ impl Target {
 /// The TLS session for one connection to an origin, before its handshake, or
 /// that it needs none. From [`Target::origin_session`].
 pub struct OriginSession {
-    tls: Option<Box<straumr_tls::tls::Connection>>,
+    tls: Option<Box<TlsSession>>,
     protocol: Protocol,
 }
 
@@ -441,7 +470,7 @@ impl OriginSession {
         let Some(session) = self.tls else {
             return Ok(Transport::origin(io, self.protocol));
         };
-        let tls = TlsPolicy::handshake(io, *session, &self.protocol.alpn_offer()).await?;
+        let tls = session.open(io).await?;
         let protocol = self.protocol.negotiated(tls.protocol())?;
         Ok(Transport {
             tls_peer: Some(TlsPeer::Origin),

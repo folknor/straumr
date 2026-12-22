@@ -1,19 +1,24 @@
-use crate::{StatusCode, shown::Known, tls::TlsPeer};
+use crate::{StatusCode, shown::Known, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_http_core::h2::{self, frame::StreamId};
+use straumr_time::Deadline;
 use straumr_tls::tls;
 
 /// The phase in which a connection attempt failed.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectStage {
+    /// Waiting for a place in the pool or for the dial of another request, or
+    /// handing a new connection to the pool.
+    Pool,
     /// Resolving the origin address.
     Resolve,
-    /// Opening a TCP connection.
-    Tcp,
-    /// Negotiating TLS and authenticating the origin.
+    /// Opening a connection to an address or a Unix socket.
+    Dial,
+    /// Building the TLS session, negotiating TLS and authenticating the origin.
     Tls,
-    /// Establishing a custom route.
+    /// In a connector that did not say closer where, or was cut short before it
+    /// could. The built-in ones are cut short by the total timeout.
     Connector,
 }
 
@@ -86,6 +91,10 @@ pub enum LocalKind {
     /// What drives the connection is gone: its runtime was shut down, or a body's
     /// reader, a forward proxy or a transport of the caller's panicked in it.
     Task,
+    /// A socket or a name lookup, as the [`DialError`](crate::socket::DialError)
+    /// has it that is the source, or that of the proxy's error.
+    /// [`Error::connect_stage`] can say which.
+    Socket,
     /// Something in this crate that cannot happen did. A bug here, which no
     /// waiting repairs.
     Invariant,
@@ -107,7 +116,10 @@ pub enum ErrorKind {
     /// The TLS policy for the origin or the proxy gave no session: its roots do
     /// not load, for one. It is built before each dial, so this one was not made.
     TlsSetup,
-    /// The lookup or the dial failed. See [`Error::connect_stage`].
+    /// The lookup or the dial failed, and it is not known that a socket or a lookup
+    /// of this host's was at fault. See [`Error::connect_stage`]. For the built-in connectors the source is a
+    /// [`DialError`](crate::socket::DialError), which tells a refusal from silence
+    /// and from a host without a route.
     Connect,
     /// The origin's certificate was refused here. [`Error::tls`] has the reason.
     OriginCertificate,
@@ -179,6 +191,16 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    /// The kind of a failed lookup or dial. For a connector whose error has another
+    /// source than this one: otherwise [`Error::from_dial`] does it all.
+    pub fn of_dial(error: &DialError) -> Self {
+        match error {
+            DialError::Local(_) => Self::Local(LocalKind::Socket),
+            DialError::Expired => Self::ConnectTimeout,
+            _ => Self::Connect,
+        }
+    }
+
     /// The kind of a TLS stream's `error` in the handshake or later, by whose TLS
     /// it is. For a connector whose error has another source than this one:
     /// otherwise [`Error::from_tls`] does it all.
@@ -255,6 +277,17 @@ pub(crate) struct Evidence {
     pub redirected: bool,
 }
 
+/// The limit behind a connect timeout. Whoever ended the attempt says it: a look
+/// at the clock afterwards cannot tell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spent {
+    /// One that the connector has itself.
+    Connector,
+    /// A deadline that somebody else gave, which was this one. The connector that
+    /// was given it can have got it from another, which gave it a part of its own.
+    Deadline(Deadline),
+}
+
 #[derive(Clone)]
 struct Cause {
     /// Taken only by the drop.
@@ -293,6 +326,9 @@ pub struct Error {
     origin: Option<Arc<url::Origin>>,
     stream: Option<StreamId>,
     connect_stage: Option<ConnectStage>,
+    /// Whose limit ended the attempt, if that is known. Only for a connect
+    /// timeout.
+    limit: Option<Spent>,
     evidence: Option<Evidence>,
 }
 impl Error {
@@ -306,6 +342,7 @@ impl Error {
             origin: None,
             stream: None,
             connect_stage: None,
+            limit: None,
             evidence: None,
         }
     }
@@ -352,6 +389,14 @@ impl Error {
         }
     }
 
+    /// The failure of a lookup or a dial, in the phase that it belongs to: a
+    /// [`Local`](ErrorKind::Local) one of this host, a
+    /// [`ConnectTimeout`](ErrorKind::ConnectTimeout) if the time ran out with
+    /// addresses left, and otherwise [`Connect`](ErrorKind::Connect).
+    pub fn from_dial(stage: ConnectStage, error: DialError) -> Self {
+        Self::with_source(ErrorKind::of_dial(&error), error).at_stage(stage)
+    }
+
     /// Records the TLS error behind this one, and whose TLS it is. For an error
     /// with another source than the TLS stream's own, see [`Self::from_tls`].
     pub fn with_tls(mut self, peer: TlsPeer, error: tls::Error) -> Self {
@@ -363,6 +408,44 @@ impl Error {
     pub fn at_stage(mut self, stage: ConnectStage) -> Self {
         self.connect_stage = Some(stage);
         self
+    }
+
+    /// Says of a [`ConnectTimeout`](ErrorKind::ConnectTimeout) that a limit of the
+    /// connector itself ended the attempt, or a part of that limit, and not
+    /// [`Target::deadline`](crate::Target::deadline) or a part of that.
+    ///
+    /// The client gives such a timeout to the other requests too that waited for
+    /// this attempt. Any other says nothing about them, since each has its own
+    /// deadline.
+    pub fn of_own_limit(mut self) -> Self {
+        self.limit = Some(Spent::Connector);
+        self
+    }
+
+    /// Whether it answers for the requests that waited for the same dial. What
+    /// is about the time of one request does not, and neither does what may be.
+    pub(crate) fn is_shared(&self) -> bool {
+        match self.kind {
+            ErrorKind::TotalTimeout => false,
+            ErrorKind::ConnectTimeout => self.limit == Some(Spent::Connector),
+            _ => true,
+        }
+    }
+
+    /// The total timeout is over, and this is what was found with it. It is the
+    /// cause, unless it is known to be about the same `end`.
+    pub(crate) fn behind_total(self, end: Deadline) -> Self {
+        if self.kind == ErrorKind::ConnectTimeout && self.limit == Some(Spent::Deadline(end)) {
+            return Self {
+                kind: ErrorKind::TotalTimeout,
+                ..self
+            };
+        }
+        Self {
+            tls: self.tls.clone(),
+            connect_stage: self.connect_stage,
+            ..Self::caused(ErrorKind::TotalTimeout, Arc::new(self), true)
+        }
     }
 
     pub(crate) fn invalid(why: crate::InvalidRequest) -> Self {
@@ -439,16 +522,31 @@ impl Error {
         }
     }
 
-    pub(crate) fn timeout(stage: ConnectStage) -> Self {
-        Self {
-            connect_stage: Some(stage),
-            ..Self::new(ErrorKind::ConnectTimeout)
-        }
+    /// The deadline that a dial was given ended this phase.
+    pub(crate) fn timeout(stage: ConnectStage, end: Deadline) -> Self {
+        Self::new(ErrorKind::ConnectTimeout)
+            .at_stage(stage)
+            .of_deadline(end)
     }
 
-    pub(crate) fn connector_failure(mut self) -> Self {
-        if self.kind == ErrorKind::ConnectTimeout {
-            self.connect_stage.get_or_insert(ConnectStage::Connector);
+    /// Says of a connect timeout that this deadline ended it.
+    pub(crate) fn of_deadline(mut self, end: Deadline) -> Self {
+        self.limit = Some(Spent::Deadline(end));
+        self
+    }
+
+    /// A timeout of a connector that does not say where.
+    pub(crate) fn connector_failure(self) -> Self {
+        self.timed_out_in(Some(ConnectStage::Connector))
+    }
+
+    /// Where the request was when it ran out of time, unless the error knows.
+    pub(crate) fn timed_out_in(mut self, stage: Option<ConnectStage>) -> Self {
+        if matches!(
+            self.kind,
+            ErrorKind::ConnectTimeout | ErrorKind::TotalTimeout
+        ) {
+            self.connect_stage = self.connect_stage.or(stage);
         }
         self
     }
@@ -478,7 +576,8 @@ impl Error {
         )
     }
 
-    /// The connection phase, when the producer recorded one.
+    /// The connection phase, when it is known. A total timeout has one as well if
+    /// it ended the request while that was getting a connection.
     pub fn connect_stage(&self) -> Option<ConnectStage> {
         self.connect_stage
     }
@@ -590,9 +689,10 @@ impl fmt::Debug for Error {
 impl fmt::Display for ConnectStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Pool => "in the pool",
             Self::Resolve => "looking up the host",
-            Self::Tcp => "connecting",
-            Self::Tls => "in the TLS handshake",
+            Self::Dial => "connecting",
+            Self::Tls => "setting up TLS",
             Self::Connector => "in the connector",
         })
     }
@@ -627,6 +727,7 @@ impl fmt::Display for ErrorKind {
             Self::Local(LocalKind::Random) => "the system gave no random numbers",
             Self::Local(LocalKind::Thread) => "no thread could be started for the connection",
             Self::Local(LocalKind::Task) => "the task that drives the connection is gone",
+            Self::Local(LocalKind::Socket) => "this host could not set up a connection",
             Self::Local(LocalKind::Invariant) => "the HTTP client broke an invariant of its own",
             Self::TlsSetup => "the TLS policy cannot be used",
             Self::Connect => "no connection could be made",
@@ -683,7 +784,13 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.kind.fmt(f)?;
         match (self.kind, self.connect_stage) {
-            (ErrorKind::Connect | ErrorKind::ConnectTimeout, Some(stage)) => write!(f, ", {stage}"),
+            (
+                ErrorKind::Connect
+                | ErrorKind::ConnectTimeout
+                | ErrorKind::TotalTimeout
+                | ErrorKind::Local(LocalKind::Socket),
+                Some(stage),
+            ) => write!(f, ", {stage}"),
             _ => Ok(()),
         }
     }
@@ -706,8 +813,8 @@ impl From<Error> for io::Error {
         use io::ErrorKind as Io;
         let below = || {
             let source = error.source.as_ref()?.error()?;
-            let source = source.downcast_ref::<io::Error>()?;
-            Some(source.kind())
+            let dial = source.downcast_ref::<DialError>().and_then(DialError::io);
+            Some(dial.or_else(|| source.downcast_ref())?.kind())
         };
         let kind = match error.kind {
             ErrorKind::Truncated => Io::UnexpectedEof,
@@ -726,6 +833,7 @@ impl From<Error> for io::Error {
             | ErrorKind::PingTimeout => Io::ConnectionAborted,
             ErrorKind::Transport
             | ErrorKind::Connect
+            | ErrorKind::Local(LocalKind::Socket)
             | ErrorKind::OriginTls
             | ErrorKind::OriginCertificate
             | ErrorKind::ProxyTls
@@ -862,6 +970,82 @@ mod tests {
         // One that a reader took from elsewhere says nothing of this length.
         let error = Error::request_body(io::Error::other(short));
         assert!(error.source().unwrap().is::<io::Error>());
+    }
+
+    /// What the total timeout replaces stays in sight, unless it was the same end.
+    #[test]
+    fn the_total_timeout_keeps_what_it_replaces() {
+        let refused = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
+        let total = Error::from_dial(ConnectStage::Dial, refused()).behind_total(Deadline::NEVER);
+        assert_eq!(total.kind(), ErrorKind::TotalTimeout);
+        assert_eq!(total.connect_stage(), Some(ConnectStage::Dial));
+        let cause = total.source().unwrap().downcast_ref::<Error>().unwrap();
+        assert_eq!(cause.kind(), ErrorKind::Connect);
+
+        let certificate = io::Error::other(TlsError::Certificate(Reason::Expired.into()));
+        let total = Error::from_tls(TlsPeer::Origin, certificate).behind_total(Deadline::NEVER);
+        assert_eq!(total.tls().unwrap().0, TlsPeer::Origin);
+
+        let timeout = || {
+            let slow = io::Error::from(io::ErrorKind::TimedOut);
+            Error::with_source(ErrorKind::ConnectTimeout, slow).at_stage(ConnectStage::Tls)
+        };
+        let start = std::time::Instant::now();
+        let [end, earlier] =
+            [2, 1].map(|s| Deadline::at(start + std::time::Duration::from_secs(s)));
+        // Whether others are told, and whether it was the same end.
+        for (error, shared, same) in [
+            (timeout().of_deadline(end), false, true),
+            // A connector gave another one a part of the time.
+            (timeout().of_deadline(earlier), false, false),
+            (timeout().of_own_limit(), true, false),
+            (timeout(), false, false),
+        ] {
+            assert_eq!(error.is_shared(), shared);
+            let total = error.behind_total(end);
+            assert_eq!(total.kind(), ErrorKind::TotalTimeout);
+            assert_eq!(total.connect_stage(), Some(ConnectStage::Tls));
+            assert_eq!(total.source().unwrap().is::<io::Error>(), same);
+            assert!(!total.is_shared());
+            // That of another request, which a connector made.
+            let outer = total.behind_total(end);
+            assert!(outer.source().unwrap().is::<Error>());
+        }
+    }
+
+    #[test]
+    fn a_dial_is_named_by_whose_failure_it_was() {
+        let io = || io::Error::from(io::ErrorKind::ConnectionRefused);
+        let socket = ErrorKind::Local(LocalKind::Socket);
+        for (error, kind, reader) in [
+            (
+                DialError::Local(io()),
+                socket,
+                io::ErrorKind::ConnectionRefused,
+            ),
+            (
+                DialError::NoRoute(io()),
+                ErrorKind::Connect,
+                io::ErrorKind::ConnectionRefused,
+            ),
+            (
+                DialError::Silent(io::ErrorKind::TimedOut.into()),
+                ErrorKind::Connect,
+                io::ErrorKind::ConnectionAborted,
+            ),
+            (
+                DialError::Expired,
+                ErrorKind::ConnectTimeout,
+                io::ErrorKind::ConnectionAborted,
+            ),
+        ] {
+            let error = Error::from_dial(ConnectStage::Dial, error);
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+            assert!(error.source().unwrap().is::<DialError>());
+            assert!(error.to_string().ends_with(", connecting"), "{error}");
+            assert_eq!(io::Error::from(error).kind(), reader);
+        }
     }
 
     /// Whoever attached it finds it in `source()`.

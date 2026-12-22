@@ -35,9 +35,9 @@ pub use crate::bypass::{Bypass, Dialect};
 pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{
-    Error, HttpViolation, InvalidInput, Invariant, Misuse, NativeErrorDomain, NativePacFailure,
-    NtlmViolation, PacDiscovery, PacFailureCause, PacFetchFailure, ProxyTlsFault, ProxyViolation,
-    Result, ScriptFailure, SettingsHelper, SettingsProgramFailure, SocksViolation,
+    DialTarget, Error, HttpViolation, InvalidInput, Invariant, Misuse, NativeErrorDomain,
+    NativePacFailure, NtlmViolation, PacDiscovery, PacFailureCause, PacFetchFailure, ProxyTlsFault,
+    ProxyViolation, Result, ScriptFailure, SettingsHelper, SettingsProgramFailure, SocksViolation,
     UnsupportedFeature, WpadFailure,
 };
 pub use crate::handshake::{Handshake, Limits, Step};
@@ -51,6 +51,8 @@ pub use crate::resolver::{PacFailure, ProxyConfig, ProxyVariable, Resolver, Reso
 pub use crate::system::{Origin, PacSource, SystemSettings};
 pub use crate::target::{Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
+/// Whose failure an [`Error::Dial`] is.
+pub use straumr_http::socket::DialError;
 /// What a time limit or a clock given to this crate is made of.
 pub use straumr_http::{Clock, Cutoff, Sleep, SystemClock};
 pub use straumr_tls;

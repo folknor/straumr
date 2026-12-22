@@ -41,6 +41,12 @@ fn until_closed(s: &mut TcpStream) {
     drop(s.shutdown(std::net::Shutdown::Write));
     drop(io::copy(s, &mut io::sink()));
 }
+/// Why the dial failed, which is the direct cause.
+fn dialled(error: &Error) -> &socket::DialError {
+    std::error::Error::source(error)
+        .and_then(|e| e.downcast_ref())
+        .unwrap()
+}
 fn server(f: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", l.local_addr().unwrap());
@@ -442,19 +448,195 @@ fn driver_callers_share_a_dial_and_its_timeout() {
     });
     let end = clock.now() + T;
     thread::scope(|s| {
-        for _ in 0..4 {
+        let callers = [(); 4].map(|()| {
             s.spawn(|| {
-                assert!(matches!(
-                    c.send(Request::get("http://dummy/").unwrap()),
-                    Err(e) if e.kind() == ErrorKind::ConnectTimeout
-                ));
-            });
-        }
+                let sent = c.send(Request::get("http://dummy/").unwrap());
+                let error = sent.err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+                error.connect_stage().unwrap()
+            })
+        });
         // The dial begins only after its own wait is armed.
         while clock.waiting_for(end) < 4 || never.0.load(Ordering::SeqCst) == 0 {
             thread::yield_now();
         }
         clock.advance(T);
+        // One had the dial, and the others waited for it.
+        let stages = callers.map(|caller| caller.join().unwrap());
+        let of = |stage| stages.iter().filter(|s| **s == stage).count();
+        assert_eq!(of(ConnectStage::Connector), 1);
+        assert_eq!(of(ConnectStage::Pool), 3);
+    });
+    assert_eq!(never.0.load(Ordering::SeqCst), 1);
+}
+/// Waits for something that other threads do. Not without end: the test then goes on
+/// to let them go, and finds out what did not happen.
+fn until(done: impl Fn() -> bool) {
+    let begun = std::time::Instant::now();
+    while !done() && begun.elapsed() < Duration::from_secs(5) {
+        thread::yield_now();
+    }
+}
+/// The timeout of one request says nothing to another that has time left. One of
+/// a limit that the connector has itself does.
+#[test]
+fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
+    struct Slow {
+        dials: AtomicUsize,
+        fail: async_channel::Receiver<()>,
+        own: bool,
+    }
+    impl Connector for Slow {
+        fn connect(&self, _: Target) -> Connect {
+            unreachable!("the client brings a deadline")
+        }
+        /// It does not say where it was.
+        fn connect_until<'a>(
+            &'a self,
+            _: Target,
+            _: Option<&'a dyn Resolver>,
+            _: &'a ClientLimits,
+        ) -> ConnectUntil<'a> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                assert!(self.fail.recv().await.is_err());
+                let error = Error::new(ErrorKind::ConnectTimeout);
+                Err(if self.own {
+                    error.of_own_limit()
+                } else {
+                    error
+                })
+            })
+        }
+    }
+    for (own, dials) in [(true, 1), (false, 2)] {
+        let (go, fail) = async_channel::unbounded::<()>();
+        let slow = Arc::new(Slow {
+            dials: AtomicUsize::new(0),
+            fail,
+            own,
+        });
+        let clock = Manual::new();
+        let c = BlockingClient::new(Config {
+            protocol: Protocol::Http2,
+            connector: Arc::<Slow>::clone(&slow),
+            connect_timeout: T,
+            clock: Some(Arc::<Manual>::clone(&clock)),
+            ..setup()
+        });
+        let send = || {
+            let error = c
+                .send(Request::get("http://dummy/").unwrap())
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+            assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
+        };
+        thread::scope(|s| {
+            s.spawn(send);
+            until(|| slow.dials.load(Ordering::SeqCst) == 1);
+            clock.advance(T / 2);
+            let end = clock.now() + T;
+            s.spawn(send);
+            until(|| clock.waiting_for(end) > 0);
+            // Every dial fails from now on.
+            drop(go);
+        });
+        assert_eq!(slow.dials.load(Ordering::SeqCst), dials);
+    }
+}
+/// A dial that fails when its request is out of time has still failed for whoever
+/// waits, and is the cause of that timeout.
+#[test]
+fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
+    struct Refused {
+        clock: Arc<Manual>,
+        dials: AtomicUsize,
+        fail: async_channel::Receiver<()>,
+    }
+    impl Connector for Refused {
+        fn connect(&self, _: Target) -> Connect {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let (clock, fail) = (Arc::clone(&self.clock), self.fail.clone());
+            Box::pin(async move {
+                assert!(fail.recv().await.is_err());
+                clock.advance(T);
+                let refused = io::ErrorKind::ConnectionRefused.into();
+                let error = socket::DialError::Unreachable(refused);
+                Err(Error::from_dial(ConnectStage::Dial, error))
+            })
+        }
+    }
+    let (go, fail) = async_channel::unbounded::<()>();
+    let clock = Manual::new();
+    let route = Arc::new(Refused {
+        clock: Arc::clone(&clock),
+        dials: AtomicUsize::new(0),
+        fail,
+    });
+    let c = BlockingClient::new(Config {
+        protocol: Protocol::Http2,
+        connector: Arc::<Refused>::clone(&route),
+        connect_timeout: Duration::MAX,
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        ..setup()
+    });
+    let send = |total| {
+        let mut request = Request::get("http://dummy/").unwrap();
+        request.timeout = Some(total);
+        let error = c.send(request).err().unwrap();
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+        error
+    };
+    let start = clock.now();
+    let (first, second) = thread::scope(|s| {
+        let first = s.spawn(|| send(T));
+        until(|| route.dials.load(Ordering::SeqCst) == 1);
+        let second = s.spawn(|| send(T * 9));
+        // The request itself, and behind the gate of the dial.
+        until(|| clock.waiting_for(start + T * 9) == 2);
+        drop(go);
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_eq!(first.kind(), ErrorKind::TotalTimeout);
+    let cause = std::error::Error::source(&first).unwrap();
+    let cause = cause.downcast_ref::<Error>().unwrap();
+    for error in [cause, &second] {
+        assert_eq!(error.kind(), ErrorKind::Connect);
+        assert!(matches!(dialled(error), socket::DialError::Unreachable(_)));
+    }
+    assert_eq!(route.dials.load(Ordering::SeqCst), 1);
+}
+/// The total timeout ends the request from outside, and still says where.
+#[test]
+fn driver_a_total_timeout_says_what_it_ended() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let clock = Manual::new();
+    let c = BlockingClient::new(Config {
+        protocol: Protocol::Http2,
+        connector: Arc::<Never>::clone(&never),
+        connect_timeout: Duration::MAX,
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        ..setup()
+    });
+    let send = |total, stage| {
+        let mut request = Request::get("http://dummy/").unwrap();
+        request.timeout = Some(total);
+        let error = c.send(request).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+        assert_eq!(error.connect_stage(), Some(stage));
+    };
+    let start = clock.now();
+    thread::scope(|s| {
+        let first = s.spawn(|| send(T * 2, ConnectStage::Connector));
+        until(|| never.0.load(Ordering::SeqCst) == 1);
+        let second = s.spawn(|| send(T, ConnectStage::Pool));
+        // The second is armed behind the gate of the dial.
+        until(|| clock.waiting_for(start + T) == 2);
+        while !(first.is_finished() && second.is_finished()) {
+            clock.advance(T);
+            thread::yield_now();
+        }
     });
     assert_eq!(never.0.load(Ordering::SeqCst), 1);
 }
@@ -896,11 +1078,11 @@ fn driver_policy() {
     .err()
     .unwrap();
     assert_eq!(error.kind(), ErrorKind::Connect, "{error:?}");
-    assert_eq!(error.connect_stage(), Some(ConnectStage::Tcp));
-    let cause = std::error::Error::source(&error)
-        .and_then(|e| e.downcast_ref::<io::Error>())
-        .unwrap();
-    assert_eq!(cause.kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+    assert!(matches!(
+        dialled(&error),
+        socket::DialError::Unreachable(e) if e.kind() == io::ErrorKind::ConnectionRefused
+    ));
     for name in [
         "content-length",
         "transfer-encoding",
@@ -1672,7 +1854,8 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
         fn resolve(&self, host: &str, port: u16) -> Resolve {
             let address = host.parse::<std::net::IpAddr>();
             Box::pin(async move {
-                let ip = address.map_err(|_| io::ErrorKind::NotFound)?;
+                let ip = address
+                    .map_err(|_| socket::DialError::lookup(io::ErrorKind::NotFound.into()))?;
                 Ok(vec![(ip, port).into()])
             })
         }
@@ -2447,10 +2630,84 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         connector: Arc::new(Unix::new(&path)),
         ..setup()
     });
-    assert_eq!(
-        c.send(Request::get(url).unwrap()).err().map(|e| e.kind()),
-        Some(ErrorKind::Connect)
-    );
+    let error = c.send(Request::get(url).unwrap()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Connect);
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+    assert!(matches!(
+        dialled(&error),
+        socket::DialError::Unreachable(e) if e.kind() == io::ErrorKind::NotFound
+    ));
+}
+
+/// A path that cannot be a socket's is a setting. It is said before anything is
+/// asked, and not repeated.
+#[cfg(unix)]
+#[test]
+fn an_unusable_unix_path_is_a_setting() {
+    for path in ["", "hunter2\0", &"hunter2".repeat(50)] {
+        let unix = Unix::new(path);
+        assert!(!format!("{unix:?}").contains("hunter2"));
+        let error = BlockingClient::new(Config {
+            connector: Arc::new(unix),
+            ..setup()
+        })
+        .send(Request::get("http://daemon/").unwrap())
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        let reason = std::error::Error::source(&error).unwrap();
+        assert_eq!(
+            reason.downcast_ref::<InvalidRequest>(),
+            Some(&InvalidRequest::SocketPath)
+        );
+    }
+}
+
+/// Linux refuses at once what does not fit in the queue of the listener. That is
+/// no wait, and no failure of this side.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_unix_listener_is_not_waited_for() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let scratch = straumr_test_support::Scratch::new("driver-unix-full");
+    let path = scratch.path().join("s.sock");
+    let address = SockAddr::unix(&path).unwrap();
+    let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    listener.bind(&address).unwrap();
+    listener.listen(0).unwrap();
+    let mut held = Vec::new();
+    loop {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let connected = socket.connect(&address);
+        held.push(socket);
+        if let Err(e) = connected {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            break;
+        }
+    }
+    let config = || Config {
+        connector: Arc::new(Unix::new(&path)),
+        ..setup()
+    };
+    let request = || Request::get("http://daemon/").unwrap();
+    let full = |error: Error| {
+        assert_eq!(error.kind(), ErrorKind::Connect);
+        assert!(matches!(
+            dialled(&error),
+            socket::DialError::Unreachable(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+    };
+    full(BlockingClient::new(config()).send(request()).err().unwrap());
+    #[cfg(feature = "tokio")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sent = async { Client::tokio(config()).send(request()).await };
+        full(runtime.block_on(sent).err().unwrap());
+    }
 }
 
 #[cfg(all(unix, feature = "tokio"))]
@@ -2532,7 +2789,8 @@ fn resolver_failure_keeps_its_cause_and_origin() {
     impl Resolver for Missing {
         fn resolve(&self, host: &str, port: u16) -> Resolve {
             assert_eq!((host, port), ("example.invalid", 80));
-            Box::pin(async { Err(io::Error::new(io::ErrorKind::NotFound, "test resolver")) })
+            let missing = io::Error::new(io::ErrorKind::NotFound, "test resolver");
+            Box::pin(async { Err(socket::DialError::lookup(missing)) })
         }
     }
 
@@ -2551,10 +2809,68 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         error.origin(),
         Some(&Url::parse("http://example.invalid").unwrap().origin())
     );
-    let cause = std::error::Error::source(&error)
-        .and_then(|source| source.downcast_ref::<io::Error>())
-        .unwrap();
-    assert_eq!(cause.kind(), io::ErrorKind::NotFound);
+    let socket::DialError::Unreachable(cause) = dialled(&error) else {
+        panic!("{error:?}")
+    };
+    assert_eq!(cause.to_string(), "test resolver");
+    assert!(!format!("{error:?} {error}").contains("test resolver"));
+}
+
+/// Every failure of a resolver is one of the lookup, and says whose it was. The
+/// time that it can run out of is its own.
+#[test]
+fn a_resolver_says_whose_failure_it_was() {
+    use socket::DialError;
+    type Answer = fn() -> std::result::Result<Vec<std::net::SocketAddr>, DialError>;
+    struct Fixed(Answer);
+    impl Resolver for Fixed {
+        fn resolve(&self, _: &str, _: u16) -> Resolve {
+            let answer = (self.0)();
+            Box::pin(async move { answer })
+        }
+    }
+    let socket = ErrorKind::Local(LocalKind::Socket);
+    for (answer, kind, whose) in [
+        ((|| Ok(vec![])) as Answer, ErrorKind::Connect, "Unreachable"),
+        (|| Err(DialError::Expired), ErrorKind::Connect, "Silent"),
+        (
+            || Err(DialError::lookup(io::ErrorKind::PermissionDenied.into())),
+            socket,
+            "Local",
+        ),
+    ] {
+        let client = BlockingClient::new(Config {
+            resolver: Some(Arc::new(Fixed(answer))),
+            ..setup()
+        });
+        let error = client
+            .send(Request::get("http://a.test/").unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
+        assert!(
+            format!("{:?}", dialled(&error)).starts_with(whose),
+            "{error:?}"
+        );
+    }
+}
+
+/// Linux takes no such keepalive, which is no fault of the server's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_that_cannot_be_set_up_is_this_hosts_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let error = BlockingClient::new(Config {
+        tcp_keepalive: Some(Duration::from_secs(40_000)),
+        ..setup()
+    })
+    .send(Request::get(&format!("http://{}/", listener.local_addr().unwrap())).unwrap())
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Socket));
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+    assert!(matches!(dialled(&error), socket::DialError::Local(_)));
 }
 
 /// Each setting is refused by itself, for both protocols, by its name. The

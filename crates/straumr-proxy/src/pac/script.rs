@@ -1046,7 +1046,7 @@ impl AsyncWrite for Heard {
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
     use std::error::Error as _;
-    use straumr_http::ErrorKind;
+    use straumr_http::{ErrorKind, socket::DialError};
     let failed = FetchFailure::Failed;
     let own = error
         .source()
@@ -1054,7 +1054,7 @@ fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
     let silent = match own {
         Some(Error::Timeout) => true,
         // The system gave up on an address that did not answer.
-        Some(Error::OriginDial(e)) => e.kind() == std::io::ErrorKind::TimedOut,
+        Some(Error::Dial { source, .. }) => matches!(source, DialError::Silent(_)),
         _ => error.kind() == ErrorKind::TotalTimeout,
     };
     if silent {
@@ -1696,7 +1696,7 @@ mod tests {
             collections::VecDeque,
             io::{Error as Io, ErrorKind::*, Result},
         };
-        use straumr_http::{Error as Http, ErrorKind};
+        use straumr_http::{Error as Http, ErrorKind, socket::DialError};
         struct Peer(VecDeque<Result<usize>>);
         impl AsyncRead for Peer {
             fn poll_read(
@@ -1775,10 +1775,29 @@ mod tests {
 
         let dial = |e| Http::with_source(ErrorKind::Connect, e);
         for (error, expected) in [
-            (dial(Error::OriginDial(ConnectionRefused.into())), "absent"),
+            (
+                dial(Error::origin_dial(DialError::Unreachable(
+                    ConnectionRefused.into(),
+                ))),
+                "absent",
+            ),
+            (
+                dial(Error::origin_dial(DialError::NoRoute(
+                    AddrNotAvailable.into(),
+                ))),
+                "absent",
+            ),
             // By the system, in a lookup with more time than that has patience.
-            (dial(Error::OriginDial(TimedOut.into())), "Fetch(Deadline)"),
-            (dial(Error::LocalSocket(OutOfMemory.into())), FAILED),
+            (
+                dial(Error::origin_dial(DialError::Silent(TimedOut.into()))),
+                "Fetch(Deadline)",
+            ),
+            // Also a local port that was taken, which says nothing about the
+            // server.
+            (
+                dial(Error::origin_dial(DialError::Local(AddrInUse.into()))),
+                FAILED,
+            ),
             (Http::new(ErrorKind::TotalTimeout), "Fetch(Deadline)"),
         ] {
             assert_eq!(verdict(&judge(&error, false).into()), expected, "{error:?}");

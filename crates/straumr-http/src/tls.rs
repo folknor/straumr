@@ -124,17 +124,27 @@ impl TlsPolicy {
     }
 
     /// Build the client session for a server name, offering these ALPN
-    /// protocols. Hand it to [`TlsStream::new_async`] for a tokio stream or
-    /// [`TlsStream::new_futures`] for a futures-io one, or use [`connect`].
+    /// protocols, before anything is dialled for it: whatever fails here is a
+    /// setting that cannot be used, and no peer's fault.
     ///
-    /// [`connect`]: Self::connect
-    pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<Connection> {
+    /// A factory may offer fewer protocols, or none. One that offers another is
+    /// [`UnofferedProtocol`], whichever the server would have chosen.
+    pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<TlsSession> {
+        let session = async {
+            let config = self.config(name, offer).await?;
+            let asked = |p: &Vec<u8>| offer.contains(&p.as_slice());
+            if !config.alpn_protocols().iter().all(asked) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    UnofferedProtocol,
+                ));
+            }
+            Connection::client(&config).map(TlsSession).map_err(invalid)
+        };
         // A factory can fail with an error about the certificate of somebody else.
-        let report = |error: &io::Error| report_failure(false, error);
-        let config = self.config(name, offer).await.inspect_err(report)?;
-        Connection::client(&config)
-            .map_err(invalid)
-            .inspect_err(report)
+        session
+            .await
+            .inspect_err(|error| report_failure(false, error))
     }
     /// Run the client handshake over a futures-io stream. A verifier that
     /// blocks runs off the executor. Apply the deadline to the whole future.
@@ -144,35 +154,7 @@ impl TlsPolicy {
         name: &str,
         offer: &[&[u8]],
     ) -> io::Result<TlsStream<S>> {
-        let conn = self.client(name, offer).await?;
-        Self::handshake(io, conn, offer).await
-    }
-    /// The second half of [`connect`]: run the handshake of a session that
-    /// [`client`] built for these ALPN protocols. A caller that has to tell
-    /// a setting that cannot be used from a peer that failed builds the
-    /// session first, before it opens the stream.
-    ///
-    /// [`connect`]: Self::connect
-    /// [`client`]: Self::client
-    pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
-        io: S,
-        conn: Connection,
-        offer: &[&[u8]],
-    ) -> io::Result<TlsStream<S>> {
-        let stream = TlsStream::new_futures(io, conn)
-            .await
-            .inspect_err(|error| {
-                let refused = straumr_tls::tls::Error::of(error)
-                    .is_some_and(|error| error.certificate().is_some());
-                report_failure(refused, error);
-            })?;
-        if stream.protocol().is_some_and(|p| !offer.contains(&p)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected ALPN",
-            ));
-        }
-        Ok(stream)
+        self.client(name, offer).await?.open(io).await
     }
     async fn config(&self, name: &str, offer: &[&[u8]]) -> io::Result<Config> {
         let config = if let Some(make) = &self.make {
@@ -213,6 +195,48 @@ impl TlsPolicy {
         builder.build().map_err(unusable)
     }
 }
+/// The factory of a [`TlsPolicy`] offers an ALPN protocol that it was not asked
+/// for, so the server could choose one that nobody here speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnofferedProtocol;
+impl fmt::Display for UnofferedProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the TLS configuration offers an ALPN protocol that was not asked for")
+    }
+}
+impl std::error::Error for UnofferedProtocol {}
+
+/// A client session before its handshake, from [`TlsPolicy::client`]. It offers no
+/// ALPN protocol but those asked for, so the server can choose no other.
+pub struct TlsSession(Connection);
+impl fmt::Debug for TlsSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TlsSession(..)")
+    }
+}
+impl TlsSession {
+    /// Run the handshake over a futures-io stream. A verifier that blocks runs off
+    /// the executor. Apply the deadline to the whole future. A failure is about
+    /// this stream and its peer.
+    pub async fn open<S: AsyncRead + AsyncWrite + Unpin + Send>(
+        self,
+        io: S,
+    ) -> io::Result<TlsStream<S>> {
+        TlsStream::new_futures(io, self.0)
+            .await
+            .inspect_err(|error| {
+                let refused = straumr_tls::tls::Error::of(error)
+                    .is_some_and(|error| error.certificate().is_some());
+                report_failure(refused, error);
+            })
+    }
+    /// The bare session, for another driver such as `TlsStream::new_async` over a
+    /// tokio stream.
+    pub fn into_connection(self) -> Connection {
+        self.0
+    }
+}
+
 fn report_failure(certificate: bool, error: &io::Error) {
     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsFailed {
         certificate,
@@ -315,23 +339,39 @@ mod tests {
         (client, peer.join().unwrap())
     }
 
+    /// Known before there is a peer, whatever that would have chosen.
     #[test]
     fn custom_factory_cannot_expand_the_callers_offer() {
-        let policy = TlsPolicy::custom(|name, offer| {
-            assert_eq!(offer, &[straumr_tls::ALPN_HTTP_11]);
-            Config::builder()
-                .os_rng()
-                .server_name(name)
-                .alpn(vec![b"h2".to_vec()])
-                .dangerously_accept_invalid_certificates()
-                .build()
-                .map_err(unusable)
-        });
-        let (client, server) = connect(&policy, &[straumr_tls::ALPN_HTTP_11], async {});
-        server.unwrap();
-        let error = client.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "unexpected ALPN");
+        const H1: &[u8] = straumr_tls::ALPN_HTTP_11;
+        for (given, allowed) in [
+            (&[][..], true),
+            (&[H1], true),
+            (&[b"h2"], false),
+            (&[H1, b"h2"], false),
+        ] as [(&[&[u8]], bool); 4]
+        {
+            let given: Vec<_> = given.iter().map(|p| p.to_vec()).collect();
+            let policy = TlsPolicy::custom(move |name, offer| {
+                assert_eq!(offer, &[H1]);
+                Config::builder()
+                    .os_rng()
+                    .server_name(name)
+                    .alpn(given.clone())
+                    .dangerously_accept_invalid_certificates()
+                    .build()
+                    .map_err(unusable)
+            });
+            // The settings of the policy come on top.
+            for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
+                let session = policy.client("a.test", &[H1]);
+                let error = futures_lite::future::block_on(session).err();
+                assert_eq!(error.is_none(), allowed);
+                if let Some(error) = error {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                    assert!(error.get_ref().unwrap().is::<UnofferedProtocol>());
+                }
+            }
+        }
     }
 
     #[test]

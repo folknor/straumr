@@ -375,10 +375,21 @@ mod whose_tls {
         }
     }
 
+    /// Never accepted from while the client runs: a dial waits in the queue.
+    fn unasked() -> (std::net::TcpListener, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    }
+    fn nobody_asked(listener: &std::net::TcpListener) {
+        let asked = listener.accept().map(|(_, from)| from);
+        assert_eq!(asked.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
     #[test]
     fn an_origin_policy_that_cannot_be_used_reaches_no_proxy() {
-        let rules = Rules::default();
-        let (addr, _) = proxy(rules.clone());
+        let (listener, addr) = unasked();
         let unusable = TlsPolicy::custom(|_, _| Err(io::Error::other("hunter2")));
         let c = client(
             ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(unusable),
@@ -388,7 +399,36 @@ mod whose_tls {
         assert_eq!(error.kind(), ErrorKind::TlsSetup);
         assert_eq!(error.tls(), None);
         assert!(!format!("{error:?}").contains("hunter2"));
-        assert_eq!(rules.door.knocks.load(SeqCst), 0);
+        nobody_asked(&listener);
+    }
+
+    /// The same failure as on the direct path, under the same name: Linux takes
+    /// no such keepalive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_that_cannot_be_set_up_is_this_hosts_failure() {
+        use straumr_proxy::{DialError, DialTarget};
+        let (listener, addr) = unasked();
+        let c = ProxyConnector::new(explicit(&format!("http://{addr}")));
+        let error = BlockingClient::new(Config {
+            connector: Arc::new(HttpConnector::new(c)),
+            tcp_keepalive: Some(std::time::Duration::from_secs(40_000)),
+            ..Config::default()
+        })
+        .send(Request::get("http://o.test/").unwrap())
+        .err()
+        .unwrap();
+        let local = ErrorKind::Local(straumr_http::LocalKind::Socket);
+        assert_eq!(error.kind(), local, "{error:?}");
+        let own = std::error::Error::source(&error).unwrap();
+        assert!(matches!(
+            own.downcast_ref::<Error>(),
+            Some(Error::Dial {
+                target: DialTarget::Proxy,
+                source: DialError::Local(_),
+            })
+        ));
+        nobody_asked(&listener);
     }
 
     /// It logs in with what it gets through another proxy, and passes on what goes
@@ -538,6 +578,109 @@ mod clocks {
             Some(straumr_proxy::Error::Timeout)
         ));
         assert_eq!(*seen.lock().unwrap(), ["Timeout"]);
+    }
+
+    /// Moved by hand, which wakes whoever waits for the time that has come.
+    #[derive(Clone)]
+    struct Manual(Arc<Mutex<Moved>>);
+    struct Moved {
+        now: Instant,
+        waiting: Vec<(Instant, std::task::Waker)>,
+    }
+    impl Manual {
+        fn advance(&self, time: Duration) {
+            let mut state = self.0.lock().unwrap();
+            state.now += time;
+            let now = state.now;
+            let (due, left) = std::mem::take(&mut state.waiting)
+                .into_iter()
+                .partition(|(at, _)| *at <= now);
+            state.waiting = left;
+            drop(state);
+            let due: Vec<(Instant, std::task::Waker)> = due;
+            due.into_iter().for_each(|(_, waker)| waker.wake());
+        }
+        fn is_waited_for(&self, end: Instant) -> bool {
+            let state = self.0.lock().unwrap();
+            state.waiting.iter().any(|(at, _)| *at == end)
+        }
+    }
+    impl Clock for Manual {
+        fn now(&self) -> Instant {
+            self.0.lock().unwrap().now
+        }
+        fn sleep_until(&self, at: Instant) -> Sleep {
+            let clock = self.clone();
+            Box::pin(std::future::poll_fn(move |cx| {
+                let mut state = clock.0.lock().unwrap();
+                if at <= state.now {
+                    return std::task::Poll::Ready(());
+                }
+                state.waiting.push((at, cx.waker().clone()));
+                std::task::Poll::Pending
+            }))
+        }
+    }
+
+    /// Two requests wait for one dial through a silent proxy, the second since half
+    /// a second later. A limit of the connector ends the wait of both. The deadline
+    /// of the first is only its own, and the second goes on to dial.
+    #[test]
+    fn only_the_connectors_own_limit_ends_the_wait_of_others() {
+        use straumr_http::{ErrorKind, Protocol};
+        let second = Duration::from_secs(1);
+        for (own, client, dials) in [(second, second * 60, 1), (second * 60, second, 2)] {
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let keep = Arc::clone(&held);
+            let silent = serve(move |s| keep.lock().unwrap().push(s));
+            // Not without end, if there is a dial too few or too many.
+            let give_up = SystemClock.now() + LIMIT / 4;
+            let until = |done: &dyn Fn() -> bool| {
+                while !done() && SystemClock.now() < give_up {
+                    std::thread::yield_now();
+                }
+            };
+            let accepted = |count| until(&|| held.lock().unwrap().len() >= count);
+            let clock = Manual(Arc::new(Mutex::new(Moved {
+                now: SystemClock.now(),
+                waiting: Vec::new(),
+            })));
+            let routes = ProxyConnector::new(explicit(&format!("http://{silent}")));
+            let c = BlockingClient::new(Config {
+                clock: Some(Arc::new(clock.clone())),
+                connector: Arc::new(HttpConnector::new(routes.with_timeout(own))),
+                protocol: Protocol::Http2,
+                connect_timeout: client,
+                ..Config::default()
+            });
+            let send = || {
+                let request = Request::get("http://o.test/").unwrap();
+                let error = c.send(request).err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+                // It is the connector's in both, and not that of the wait.
+                assert!(std::error::Error::source(&error).is_some());
+            };
+            std::thread::scope(|s| {
+                let first = s.spawn(send);
+                accepted(1);
+                clock.advance(second / 2);
+                let end = clock.now() + client;
+                let other = s.spawn(send);
+                until(&|| clock.is_waited_for(end));
+                clock.advance(second / 2);
+                accepted(dials);
+                if dials == 2 {
+                    clock.advance(second / 2);
+                }
+                let both = || first.is_finished() && other.is_finished();
+                until(&both);
+                while !both() {
+                    clock.advance(second * 60);
+                    std::thread::yield_now();
+                }
+            });
+            assert_eq!(held.lock().unwrap().len(), dials);
+        }
     }
 
     /// Tokio's clock stood still for a while and runs again.

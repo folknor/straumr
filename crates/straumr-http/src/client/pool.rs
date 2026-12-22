@@ -166,8 +166,14 @@ impl DialTicket<'_> {
         Ok(reservation)
     }
 
-    pub fn failed(self, error: Error) -> Result<()> {
+    /// Whoever waits for this dial is given its failure too, unless that is only
+    /// the end of the time that this request had, or may be: they have their own,
+    /// and go on to dial one after the other. A broken pool tells them itself.
+    pub fn failed(self, error: Error) {
         straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailed);
+        if !error.is_shared() {
+            return;
+        }
         // Dropped from the last to the first.
         let _displaced;
         let Self {
@@ -181,7 +187,9 @@ impl DialTicket<'_> {
             home: _,
         } = self;
         _displaced = {
-            let mut origins = pool.lock()?;
+            let Ok(mut origins) = pool.lock() else {
+                return;
+            };
             let number = pool.number(&mut origins);
             let origin = known(&mut origins, key);
             origin.failure.replace(DialFailure {
@@ -190,7 +198,6 @@ impl DialTicket<'_> {
                 error,
             })
         };
-        Ok(())
     }
 }
 
@@ -270,7 +277,7 @@ impl Pool {
         home: &'a Home,
         deadline: &Cutoff,
     ) -> Result<Checkout<'a>> {
-        let timeout = || Error::new(ErrorKind::ConnectTimeout);
+        let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
         if deadline.expired() {
@@ -475,7 +482,7 @@ mod tests {
                 .kind(),
             ErrorKind::ConnectTimeout
         );
-        ticket.failed(Error::new(ErrorKind::Connect)).unwrap();
+        ticket.failed(Error::new(ErrorKind::Connect));
         assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
         assert!(matches!(
             pool.checkout(&a, Path("/b".into()), &home, &end).await,
@@ -688,7 +695,7 @@ mod tests {
             let gate = Arc::default();
             let late = Late(Arc::clone(&gate), Arc::clone(&open));
             let error = Error::with_source(ErrorKind::Connect, late);
-            ticket.failed(error).unwrap();
+            ticket.failed(error);
             let Checkout::Dial(ticket) = pool.checkout(next, Shared, &home, &end).await.unwrap()
             else {
                 panic!()
@@ -696,7 +703,7 @@ mod tests {
             assert!(open.get().is_none(), "dropped with the gate held");
             gate.set(Arc::clone(&pool.lock().unwrap()[next].gate))
                 .unwrap();
-            ticket.failed(Error::new(ErrorKind::Connect)).unwrap();
+            ticket.failed(Error::new(ErrorKind::Connect));
             assert_eq!(open.get(), Some(&true));
         }
     }

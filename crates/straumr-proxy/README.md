@@ -212,14 +212,16 @@ Negotiate (Kerberos) is Windows only: there is no Kerberos client here, and
 The next route is tried when a proxy never sends a byte: it could not be
 reached, or the connection failed or went silent before it answered. A
 refusal, a broken reply and a failed TLS handshake with a proxy that answered
-are final. So is every failure on this side: a TLS policy that cannot build a
+are final. So is every failure on this side: a socket that cannot be made or set up
+(`Error::Dial` with `DialError::Local`), a TLS policy that cannot build a
 session (`Error::ProxyTlsSetup` and, under an HTTP client,
 `Error::OriginTlsSetup`, before the dial that it is for, as when the roots fail
 to load), a TLS handshake that fails here before the proxy sends
 anything, and a deadline that runs out while this side is still working, such
 as waiting for a login slot or verifying a certificate. An address that there
 was no time left to try counts for nothing: a dial that the time cut short
-only marks a proxy as down once all its addresses were tried. A direct route is used only where the list
+only marks a proxy as down once all its addresses were tried. Nor is a proxy
+marked that this host has no route to. A direct route is used only where the list
 of routes has one.
 
 The handshake itself is `Handshake`, which does no IO. `drive` runs it on a

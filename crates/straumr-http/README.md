@@ -19,7 +19,8 @@ connection of the default policy fails as well. Enabled root sources combine acr
 and set `Config::connector` to `Arc::new(Direct(TlsPolicy::with_roots(roots)))`.
 With the `system-trust` feature, `TlsPolicy::with_system_trust` lets the system
 decide on Windows and macOS and uses the installed root bundle elsewhere.
-`TlsPolicy::custom` supplies the complete config for a name and ALPN offer.
+`TlsPolicy::custom` supplies the complete config for a name and ALPN offer. It may
+offer less than it was asked to, and offering more is a setting that cannot be used.
 Whatever built the policy, a verifier whose `CertificateVerifier::blocks` is
 true runs on the blocking pool, off the executor.
 
@@ -37,7 +38,9 @@ that predate RFC 7627; straumr-ws `Dialer::with_tls` and straumr-proxy's
 `with_proxy_tls` and `with_origin_tls` take the same policy.
 `Tcp` remains available for plain HTTP only. On Unix, `Unix::new(path)` sends
 every connection to one Unix socket, such as a local daemon's HTTP API: the
-URL's host still goes in `Host`, and the timeouts apply as over TCP.
+URL's host still goes in `Host`, and the timeouts apply as over TCP. A path that is
+empty, too long or has a zero byte in it is `ErrorKind::Invalid`, except that Linux
+names sockets outside the file system by a zero byte in front.
 
 ```rust,no_run
 #[cfg(feature = "blocking")]
@@ -95,7 +98,10 @@ HTTP/1.1 response without a body or with a zero
 `Content-Length`, or HTTP/2 headers that carry END_STREAM.
 Dropping any other response, or a request that is still being sent, frees its
 place at once too, or lets the next request replace the connection. Another
-caller can take that place first. At the client-wide cap a new connection
+caller can take that place first. With HTTP/2 preferred, requests that can use the same
+connection wait for one dial, and its failure is that of all of them. A timeout is that
+only if the connector said that it was of a limit it has itself. After any other the next
+one dials within its own time. At the client-wide cap a new connection
 waits, within the connect timeout, for one that is closing, if there is one
 that nobody else waits for.
 Holding an unread response also holds a reservation. The pool opens another
@@ -119,7 +125,8 @@ construction, each named by the `InvalidSetting` in the error's source. That
 covers the limits of both protocols, whichever is selected. The convenience
 constructors panic on invalid settings.
 `Config::resolver` supplies DNS for built-in direct connections with no
-pinned address. Routed connectors can supply their own DNS policy.
+pinned address. Its errors are `socket::DialError`, which `DialError::lookup` makes of
+an `io::Error`. Routed connectors can supply their own DNS policy.
 Direct connections use `ClientLimits::attempt_delay` (250 ms by default)
 between address attempts. OS lookups share 16 permits by default. Assign
 a `socket::DnsPool` to `ClientLimits::dns` to give clients a separate budget.
@@ -218,6 +225,13 @@ identifies the failing hop without credentials, path or query. On HTTP/2,
 `stream()` identifies the stream once assigned, including on body errors.
 `is_timeout()` is true for each of the client's own time limits.
 `Limit` names the limit after its setting, and `Local` is a failure of this host.
+`Local(LocalKind::Socket)` is a lookup or a dial that is known to have failed for a
+socket or a lookup of this host's, and `Connect` any other. For the built-in connectors the source of both is a
+`socket::DialError`, which tells a refusal from silence and from a host that has no
+route. `connect_stage()` says what a request without a connection was doing, also
+when it ran out of time: waiting in the pool, looking up the host, dialling, setting
+up TLS, or something in a connector. A total timeout that came with another failure
+has that as its source.
 
 The message of an error is about that error alone. The cause is in `source()`:
 
@@ -294,11 +308,14 @@ origin stream implementing futures-io and the negotiated protocol. If that strea
 runs TLS itself, `Transport::tls_peer` says with whom, or its TLS errors are only
 `Transport`. `Target::origin_session` builds the session for an `https` origin, best
 before anything is dialled, and `OriginSession::open` runs its handshake.
+`Error::from_dial` makes the error of a failed lookup or dial.
 `Error::from_tls` makes the error of a TLS stream. Use it where that TLS runs, never
 around a factory, which can fail with the error of another connection.
 HTTP and WebSocket drivers call `Connector::connect_until`, which ends the
 attempt at `Target::deadline`. That is a `Cutoff`, a deadline with the clock
-it is judged by. A connector with limits of its own takes them from it with
-`Cutoff::within`, so that one clock judges all of them. `Error::connect_stage()` identifies where setup failed when known.
+it is judged by. A connector with a limit of its own adds it with `Cutoff::cap`, so
+that one clock judges both, and is told which of them ends first. If that is its
+own, `Limit::Added`, it marks the timeout with `Error::of_own_limit`, and then that counts
+for the other requests too that wait for the same dial.
 Use separate clients for different trust or proxy policies. Address
 overrides affect dialing only. The URL retains the logical authority.
