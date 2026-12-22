@@ -354,6 +354,21 @@ pub(crate) fn parse_status_request(body: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The request for a stapled CRL in a ClientHello: empty.
+pub(crate) fn stapled_crl_request() -> RawExtension {
+    (ExtensionType::STAPLED_CRL, Vec::new())
+}
+
+/// Whether the leaf's extensions fit their `u16` length with these staples:
+/// four bytes of header each, and four of `CertificateStatus` around the OCSP
+/// response.
+pub(crate) fn staples_fit(ocsp: Option<&[u8]>, crl: Option<&[u8]>) -> bool {
+    let block = |staple: Option<&[u8]>, framing: usize| {
+        staple.map_or(0, |der| der.len().saturating_add(framing))
+    };
+    block(ocsp, 8).saturating_add(block(crl, 4)) <= usize::from(u16::MAX)
+}
+
 /// `status_request` for a TLS 1.2 ServerHello (RFC 6066 §8): an empty body
 /// signals that the server will follow with a `CertificateStatus` handshake
 /// message after `Certificate`.

@@ -117,6 +117,7 @@ fn stapled_crl_no_revocation() {
 
     let mut config = client_config(roots);
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+    config.options().request_stapled_crl = true;
 
     let mut crng = HmacDrbg::<Sha256>::new(b"staple-ok-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"staple-ok-server", b"nonce", &[]);
@@ -126,6 +127,7 @@ fn stapled_crl_no_revocation() {
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking(), "client did not finish");
     assert!(!server.is_handshaking(), "server did not finish");
+    assert_eq!(client.peer_stapled_crl(), Some(crl.to_der()));
 }
 
 /// Server staples a CRL that DOES revoke the leaf → client rejects
@@ -148,6 +150,7 @@ fn stapled_crl_revokes_leaf() {
 
     let mut config = client_config(roots);
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+    config.options().request_stapled_crl = true;
 
     let mut crng = HmacDrbg::<Sha256>::new(b"staple-rev-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"staple-rev-server", b"nonce", &[]);
@@ -194,6 +197,7 @@ fn stapled_crl_skipped_when_verification_disabled() {
 
     let mut config = client_config(RootCertStore::new());
     config.options().chain_status = crate::tls::config::ChainStatus::Unchecked;
+    config.options().request_stapled_crl = true;
     let mut crng = HmacDrbg::<Sha256>::new(b"staple-noverify-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"staple-noverify-s", b"nonce", &[]);
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
@@ -201,6 +205,45 @@ fn stapled_crl_skipped_when_verification_disabled() {
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking());
     assert!(!server.is_handshaking());
+    // It did arrive.
+    assert_eq!(client.peer_stapled_crl(), Some(crl.to_der()));
+}
+
+/// The request for a CRL is empty. Under a private code point anything else
+/// may be another program's extension, which a server with nothing to staple
+/// leaves alone.
+#[test]
+fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
+    use crate::tls::codec::ExtensionType;
+    for (crl, expected) in [(true, Err(crate::tls::Error::Decode)), (false, Ok(()))] {
+        let (mut server_config, _root_der, _leaf_der, _seed) = ca_signed_ed25519_leaf();
+        if crl {
+            server_config = server_config.with_stapled_crl(alloc::vec![0x30, 0x00]);
+        }
+        let mut config = client_config(RootCertStore::new());
+        config.options().request_stapled_crl = true;
+        let mut crng = HmacDrbg::<Sha256>::new(b"crl-request-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"crl-request-s", b"nonce", &[]);
+        let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
+        let mut hello = decode_ch_record(&client.write_tls());
+        let request = hello
+            .extensions
+            .iter_mut()
+            .find(|(ty, _)| *ty == ExtensionType::STAPLED_CRL)
+            .unwrap();
+        request.1.push(1);
+        let mut record = Vec::new();
+        crate::tls::codec::write_record(
+            &mut record,
+            crate::tls::ContentType::Handshake,
+            crate::tls::ProtocolVersion::TLSv1_2,
+            &hello.encode(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(server_config, srng);
+        server.read_tls(&record);
+        assert_eq!(server.process_new_packets(), expected);
+    }
 }
 
 /// Server staples a `good` OCSP response for the leaf's serial → handshake

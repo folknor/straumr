@@ -1526,7 +1526,7 @@ impl ClientConnection12 {
                 chain: self.cert_chain.as_ref().ok_or(Error::BadCertificate)?,
                 stapled: super::peer::Stapled {
                     ocsp: self.peer_ocsp_response.as_deref(),
-                    crls: None,
+                    crl: None,
                 },
             },
             |key| {

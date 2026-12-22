@@ -272,6 +272,14 @@ pub enum Error {
     /// leaf certificate. Maps to `bad_certificate` - the staple cannot be
     /// trusted, so the chain cannot be admitted under stapling.
     OcspResponseInvalid,
+    /// A CRL the server stapled at this client's
+    /// [request](crate::tls::ConfigBuilder::request_stapled_crl) cannot be
+    /// read: it is malformed, or has an extension this crate would have to
+    /// act on and cannot. A CRL that reads but cannot be used gives
+    /// [`BadCertificate`](Self::BadCertificate) if the path depends on it, and
+    /// any other fault of the certificate is reported instead of this one.
+    /// Maps to `bad_certificate`.
+    StapledCrlInvalid(super::StoreError),
     /// A verifying client was configured without a reference identity.
     /// Neither a missing name nor an empty string identifies a peer.
     MissingServerName,
@@ -359,6 +367,7 @@ impl core::fmt::Display for Error {
                 write!(f, "peer certificate rejected by the verifier ({a:?})")
             }
             Error::OcspResponseInvalid => f.write_str("stapled OCSP response invalid"),
+            Error::StapledCrlInvalid(refusal) => write!(f, "stapled CRL refused: {refusal}"),
             Error::MissingServerName => {
                 f.write_str("client Config has no server_name (SNI / verify reference)")
             }
@@ -404,7 +413,8 @@ impl Error {
     /// [`SelfSignedCertificate`](Self::SelfSignedCertificate),
     /// [`CertificateExpired`](Self::CertificateExpired),
     /// [`CertificateRevoked`](Self::CertificateRevoked),
-    /// [`OcspResponseInvalid`](Self::OcspResponseInvalid) and
+    /// [`OcspResponseInvalid`](Self::OcspResponseInvalid),
+    /// [`StapledCrlInvalid`](Self::StapledCrlInvalid) and
     /// [`CertificateRejected`](Self::CertificateRejected). Handy for code
     /// that matched `BadCertificate` alone before the specific chain
     /// failures got variants of their own. A verifier that answered
@@ -421,6 +431,7 @@ impl Error {
                 | Error::CertificateExpired
                 | Error::CertificateRevoked
                 | Error::OcspResponseInvalid
+                | Error::StapledCrlInvalid(_)
                 | Error::CertificateRejected(_)
         ) && *self != Error::CertificateRejected(AlertDescription::InternalError)
     }
@@ -439,7 +450,8 @@ impl Error {
             Self::BadCertificate
             | Self::PathLimit
             | Self::CertificateNameMismatch
-            | Self::OcspResponseInvalid => A::BadCertificate,
+            | Self::OcspResponseInvalid
+            | Self::StapledCrlInvalid(_) => A::BadCertificate,
             Self::UnknownIssuer | Self::SelfSignedCertificate => A::UnknownCa,
             Self::CertificateExpired => A::CertificateExpired,
             Self::CertificateRevoked => A::CertificateRevoked,

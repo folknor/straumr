@@ -40,7 +40,10 @@ use core::ops::Range;
 use super::SerialNumber;
 
 use super::time::read_time;
-use super::{AnyPublicKey, CertSigner, DistinguishedName, Error, SignatureAlgId, Time, oid};
+use super::{
+    AnyPublicKey, CertSigner, DistinguishedName, Error, SignatureAlgId, Time, UnsupportedExtension,
+    oid,
+};
 use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_octet_string,
     encode_sequence, encode_tlv, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
@@ -134,6 +137,55 @@ impl CrlReason {
     }
 }
 
+/// Why a CRL was refused when it was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CrlError {
+    /// It is malformed, or could not be signed.
+    Invalid(Error),
+    /// The list has an extension this crate cannot act on: any critical one
+    /// it does not know, a `deltaCRLIndicator`, or an
+    /// `issuingDistributionPoint`, critical or not.
+    UnsupportedExtension(UnsupportedExtension),
+    /// One of its entries has such an extension: a critical one this crate
+    /// does not know, or a `certificateIssuer`, critical or not.
+    UnsupportedEntryExtension(UnsupportedExtension),
+}
+
+impl From<Error> for CrlError {
+    fn from(error: Error) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl From<crate::der::Error> for CrlError {
+    fn from(error: crate::der::Error) -> Self {
+        Self::Invalid(error.into())
+    }
+}
+
+impl core::fmt::Display for CrlError {
+    /// The identifier is the CRL's own choice, so it is left out here.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            // `Error` speaks of certificates.
+            Self::Invalid(Error::Malformed) => f.write_str("malformed CRL"),
+            Self::Invalid(e) => e.fmt(f),
+            Self::UnsupportedExtension(_) => f.write_str("unsupported CRL extension"),
+            Self::UnsupportedEntryExtension(_) => f.write_str("unsupported CRL entry extension"),
+        }
+    }
+}
+
+impl core::error::Error for CrlError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Invalid(e) => Some(e),
+            Self::UnsupportedExtension(_) | Self::UnsupportedEntryExtension(_) => None,
+        }
+    }
+}
+
 /// One row in the CRL's `revokedCertificates` list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevokedCertificate {
@@ -219,7 +271,7 @@ impl CrlBuilder {
 
     /// Signs the accumulated CRL with `signer`, producing a
     /// [`CertificateRevocationList`].
-    pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, Error> {
+    pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
         let algid = signer.algorithm_identifier();
         let tbs = encode_tbs_cert_list(
             &self.issuer_der,
@@ -279,7 +331,7 @@ impl PreparedCrl {
     /// the [`SignatureAlgId`] variant).
     /// The assembled DER goes through [`CertificateRevocationList::from_der`],
     /// so a signed CRL meets every check a received one does.
-    pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, Error> {
+    pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, CrlError> {
         let der = encode_sequence(&[self.tbs, self.algid, encode_bit_string(signature)].concat());
         CertificateRevocationList::from_der(der)
     }
@@ -381,7 +433,7 @@ impl CertificateRevocationList {
     /// refused. Every `revokedCertificates` entry is parsed with the checks
     /// of [`entries`](Self::entries), and a serial listed twice is refused.
     /// This fails closed, mirroring the certificate parser.
-    pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
+    pub fn from_der(der: Vec<u8>) -> Result<Self, CrlError> {
         let mut r = Reader::new(&der);
         r.read_sequence()?;
         r.finish()?;
@@ -404,14 +456,14 @@ impl CertificateRevocationList {
             .windows(2)
             .any(|w| der[w[0].clone()] == der[w[1].clone()])
         {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed.into());
         }
         Ok(CertificateRevocationList(Arc::new(Listed { der, serials })))
     }
 
     /// Parses a PEM `X509 CRL` document (RFC 7468 label). The decoded body
     /// goes through exactly the checks of [`from_der`](Self::from_der).
-    pub fn from_pem(pem: &str) -> Result<Self, Error> {
+    pub fn from_pem(pem: &str) -> Result<Self, CrlError> {
         Self::from_der(pem_decode(pem, PEM_LABEL)?)
     }
 
@@ -610,7 +662,7 @@ impl CertificateRevocationList {
     ///   instance is rejected.
     /// * A duplicate top-level extension OID is rejected (matching the
     ///   certificate parser's CVE-2014-1568-shaped guard).
-    fn validate_extensions(&self) -> Result<(), Error> {
+    fn validate_extensions(&self) -> Result<(), CrlError> {
         let mut seq = self.tbs_at_crl_extensions()?;
         // crlExtensions [0] EXPLICIT - absent is fine, but it is the last
         // TBSCertList field (RFC 5280 §5.1), so the only things that may
@@ -626,7 +678,7 @@ impl CertificateRevocationList {
                 return Ok(());
             }
             Some(t) if t == tag::context(0) => {}
-            Some(_) => return Err(Error::Malformed),
+            Some(_) => return Err(Error::Malformed.into()),
         }
         let wrapper = seq.read_tlv(tag::context(0))?;
         seq.finish()?;
@@ -636,27 +688,26 @@ impl CertificateRevocationList {
         // Extensions ::= SEQUENCE SIZE (1..MAX): a present-but-empty block is
         // malformed.
         if exts.is_empty() {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed.into());
         }
         let mut seen: Vec<Vec<u64>> = Vec::new();
         while !exts.is_empty() {
             let mut ext = exts.read_sequence()?;
             let id = parse_oid(ext.read_oid()?)?;
             if seen.iter().any(|prior| prior.as_slice() == id.as_slice()) {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed.into());
             }
             if seen.len() >= MAX_CRL_EXTENSIONS {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed.into());
             }
             seen.push(id.clone());
             let critical = super::read_default_false_boolean(&mut ext)?;
             let _value = ext.read_octet_string()?;
             ext.finish()?;
-            let id = id.as_slice();
             if id == OID_DELTA_CRL_INDICATOR {
                 // Delta CRLs are not supported; refuse regardless of the
                 // critical flag (the RFC requires it to be critical anyway).
-                return Err(Error::UnsupportedAlgorithm);
+                return Err(CrlError::UnsupportedExtension(UnsupportedExtension(id)));
             } else if id == OID_ISSUING_DISTRIBUTION_POINT {
                 // We do not evaluate the IDP scoping fields (onlySomeReasons,
                 // onlyContainsUserCerts / onlyContainsCACerts, indirectCRL),
@@ -668,17 +719,17 @@ impl CertificateRevocationList {
                 // turns a legitimately absent serial into "not revoked".
                 // Refuse regardless of the critical bit, exactly like
                 // `deltaCRLIndicator` above.
-                return Err(Error::UnsupportedAlgorithm);
+                return Err(CrlError::UnsupportedExtension(UnsupportedExtension(id)));
             } else if id == OID_CRL_NUMBER || id == OID_AUTHORITY_KEY_IDENTIFIER {
                 // Recognized informational extensions. RFC 5280 mandates these
                 // be non-critical; a critical instance is malformed.
                 if critical {
-                    return Err(Error::Malformed);
+                    return Err(Error::Malformed.into());
                 }
             } else if critical {
                 // RFC 5280 §5.2: an unrecognized critical extension MUST cause
                 // the CRL to be rejected.
-                return Err(Error::UnsupportedAlgorithm);
+                return Err(CrlError::UnsupportedExtension(UnsupportedExtension(id)));
             }
             // Unrecognized non-critical extensions are ignored.
         }
@@ -719,7 +770,7 @@ impl CertificateRevocationList {
     /// The `revokedCertificates` entries, in the order the CRL lists them;
     /// empty if the field is absent. Parsed again from the DER, which
     /// [`from_der`](Self::from_der) already checked: lookups do not need this.
-    pub fn entries(&self) -> Result<Vec<RevokedCertificate>, Error> {
+    pub fn entries(&self) -> Result<Vec<RevokedCertificate>, CrlError> {
         let mut out = Vec::new();
         self.each_entry(|magnitude, revocation_date, reason| {
             out.push(RevokedCertificate {
@@ -737,7 +788,7 @@ impl CertificateRevocationList {
     fn each_entry(
         &self,
         mut f: impl FnMut(Range<usize>, Time, Option<CrlReason>),
-    ) -> Result<(), Error> {
+    ) -> Result<(), CrlError> {
         let der = &self.0.der;
         let mut seq = self.tbs_after_algid()?;
         seq.read_element()?; // issuer
@@ -786,17 +837,16 @@ impl CertificateRevocationList {
                         let mut ext = exts.read_sequence()?;
                         let id = parse_oid(ext.read_oid()?)?;
                         if seen.iter().any(|prior| prior.as_slice() == id.as_slice()) {
-                            return Err(Error::Malformed);
+                            return Err(Error::Malformed.into());
                         }
                         if seen.len() >= MAX_CRL_EXTENSIONS {
-                            return Err(Error::Malformed);
+                            return Err(Error::Malformed.into());
                         }
                         seen.push(id.clone());
                         let critical = super::read_default_false_boolean(&mut ext)?;
                         let value = ext.read_octet_string()?;
                         // No trailing bytes inside the Extension SEQUENCE.
                         ext.finish()?;
-                        let id = id.as_slice();
                         if id == oid::CRL_REASON_CODE {
                             let mut vr = Reader::new(value);
                             let enum_body = vr.read_tlv(0x0a)?;
@@ -805,19 +855,23 @@ impl CertificateRevocationList {
                             // of-range codes (including the reserved value 7
                             // and any unassigned value ≥ 11).
                             if enum_body.len() != 1 {
-                                return Err(Error::Malformed);
+                                return Err(Error::Malformed.into());
                             }
                             reason = Some(CrlReason::from_u8(enum_body[0])?);
                         } else if id == OID_CERTIFICATE_ISSUER {
                             // Indirect CRLs are not supported; refuse the entry
                             // rather than mis-attribute it to the CRL issuer.
-                            return Err(Error::UnsupportedAlgorithm);
+                            return Err(CrlError::UnsupportedEntryExtension(UnsupportedExtension(
+                                id,
+                            )));
                         } else if id == OID_INVALIDITY_DATE {
                             // Recognized, non-critical hint; nothing to do.
                         } else if critical {
                             // RFC 5280 §5.2: an unrecognized *critical* entry
                             // extension MUST cause rejection. Fail closed.
-                            return Err(Error::UnsupportedAlgorithm);
+                            return Err(CrlError::UnsupportedEntryExtension(UnsupportedExtension(
+                                id,
+                            )));
                         }
                         // Unrecognized non-critical entry extensions: ignored.
                     }
@@ -1166,7 +1220,7 @@ mod tests {
                 .revoke(second, at.clone(), None);
             assert!(matches!(
                 b.sign(&CertSigner::Rsa(&key)),
-                Err(Error::Malformed)
+                Err(CrlError::Invalid(Error::Malformed))
             ));
         }
         let mut b = CrlBuilder::new(&issuer_dn(), Time::utc(2026, 1, 1, 0, 0, 0), None);
@@ -1262,7 +1316,7 @@ mod tests {
         let wire: [&[u8]; 4] = [&[0x05], &[0x01], &[0x00, 0x90], &[0x05]];
         assert!(matches!(
             CertificateRevocationList::from_der(wire_crl(&wire)),
-            Err(Error::Malformed)
+            Err(CrlError::Invalid(Error::Malformed))
         ));
         let unique: [&[u8]; 3] = [&[0x05], &[0x01], &[0x00, 0x90]];
         assert!(CertificateRevocationList::from_der(wire_crl(&unique)).is_ok());
@@ -1291,7 +1345,7 @@ mod tests {
         // time - fail closed at the boundary.
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(Error::Malformed)
+            Err(CrlError::Invalid(Error::Malformed))
         ));
     }
 
@@ -1332,7 +1386,7 @@ mod tests {
         // Refused when the CRL is made: the entries are checked there.
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(Error::Malformed)
+            Err(CrlError::Invalid(Error::Malformed))
         ));
     }
 
@@ -1373,7 +1427,7 @@ mod tests {
         // Refused when the CRL is made: the entries are checked there.
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(Error::Malformed)
+            Err(CrlError::Invalid(Error::Malformed))
         ));
     }
 
@@ -1433,10 +1487,12 @@ mod tests {
         // Baselines: the splice helper itself produces acceptable CRLs.
         CertificateRevocationList::from_der(crl_der_with_splices(&[], &benign, &[])).unwrap();
         CertificateRevocationList::from_der(crl_der_with_splices(&[], &[], &[])).unwrap();
-        assert!(matches!(
+        assert_eq!(
             CertificateRevocationList::from_der(crl_der_with_splices(&[], &critical_unknown, &[])),
-            Err(Error::UnsupportedAlgorithm)
-        ));
+            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+                alloc::vec![2, 5, 29, 99]
+            )))
+        );
 
         for (before, exts, after, what) in [
             (
@@ -1456,7 +1512,9 @@ mod tests {
             assert!(
                 matches!(
                     CertificateRevocationList::from_der(crl_der_with_splices(before, exts, after)),
-                    Err(Error::Malformed | Error::Der(crate::der::Error::TrailingData))
+                    Err(CrlError::Invalid(
+                        Error::Malformed | Error::Der(crate::der::Error::TrailingData)
+                    ))
                 ),
                 "{what}"
             );
@@ -1468,10 +1526,12 @@ mod tests {
         // A bogus critical top-level extension (OID 2.5.29.99) must cause the
         // CRL to be rejected at parse time (RFC 5280 §5.2 fail-closed).
         let der = crl_der_with_extensions(&ext(&[2, 5, 29, 99], true, &[0x05, 0x00]));
-        assert!(matches!(
+        assert_eq!(
             CertificateRevocationList::from_der(der),
-            Err(Error::UnsupportedAlgorithm)
-        ));
+            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+                alloc::vec![2, 5, 29, 99]
+            )))
+        );
     }
 
     #[test]
@@ -1479,10 +1539,12 @@ mod tests {
         // deltaCRLIndicator (2.5.29.27) marks an unsupported delta CRL.
         let base_crl_number = encode_integer(&[0x01]);
         let der = crl_der_with_extensions(&ext(&[2, 5, 29, 27], true, &base_crl_number));
-        assert!(matches!(
+        assert_eq!(
             CertificateRevocationList::from_der(der),
-            Err(Error::UnsupportedAlgorithm)
-        ));
+            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+                OID_DELTA_CRL_INDICATOR.to_vec()
+            )))
+        );
     }
 
     #[test]
@@ -1490,10 +1552,12 @@ mod tests {
         // A critical IDP narrows scope in ways we don't evaluate → fail closed.
         let idp = encode_sequence(&[]); // empty IssuingDistributionPoint SEQUENCE
         let der = crl_der_with_extensions(&ext(&[2, 5, 29, 28], true, &idp));
-        assert!(matches!(
+        assert_eq!(
             CertificateRevocationList::from_der(der),
-            Err(Error::UnsupportedAlgorithm)
-        ));
+            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+                OID_ISSUING_DISTRIBUTION_POINT.to_vec()
+            )))
+        );
     }
 
     /// LOW: a **non-critical** IDP is just as scope-narrowing as a critical
@@ -1506,10 +1570,48 @@ mod tests {
         // IssuingDistributionPoint { onlyContainsCACerts [2] BOOLEAN TRUE }.
         let idp = encode_sequence(&encode_tlv(tag::context(2), &[0xff]));
         let der = crl_der_with_extensions(&ext(&[2, 5, 29, 28], false, &idp));
-        assert!(matches!(
+        assert_eq!(
             CertificateRevocationList::from_der(der),
-            Err(Error::UnsupportedAlgorithm)
-        ));
+            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+                OID_ISSUING_DISTRIBUTION_POINT.to_vec()
+            )))
+        );
+    }
+
+    /// An entry's extension is refused as an entry's, with its identifier,
+    /// and the reason never speaks of an algorithm.
+    #[test]
+    fn unsupported_entry_extensions_say_where_and_which() {
+        let crl = |ext: &[u8]| {
+            let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+            let date = |month| Time::utc(2026, month, 1, 0, 0, 0).to_der_choice().unwrap();
+            let entry = [encode_integer(&[7]), date(2), encode_sequence(ext)].concat();
+            let tbs = [
+                encode_integer(&[1]),
+                algid.clone(),
+                issuer_dn().to_der(),
+                date(1),
+                encode_sequence(&encode_sequence(&entry)),
+            ]
+            .concat();
+            let crl = [encode_sequence(&tbs), algid, encode_bit_string(&[0])].concat();
+            CertificateRevocationList::from_der(encode_sequence(&crl))
+        };
+        for (arcs, critical) in [
+            (&[2, 5, 29, 99][..], true),
+            (OID_CERTIFICATE_ISSUER, true),
+            (OID_CERTIFICATE_ISSUER, false),
+        ] {
+            let error = crl(&ext(arcs, critical, &[0x05, 0x00])).unwrap_err();
+            let CrlError::UnsupportedEntryExtension(extension) = &error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(extension.arcs(), arcs);
+            assert_eq!(alloc::format!("{error}"), "unsupported CRL entry extension");
+        }
+        for ignored in [&[2, 5, 29, 99][..], OID_INVALIDITY_DATE] {
+            crl(&ext(ignored, false, &[0x05, 0x00])).unwrap();
+        }
     }
 
     /// LOW: the top-level extension block is walked (with a quadratic
@@ -1525,7 +1627,7 @@ mod tests {
         let der = crl_der_with_extensions(&exts);
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(Error::Malformed)
+            Err(CrlError::Invalid(Error::Malformed))
         ));
     }
 
@@ -1597,7 +1699,7 @@ mod tests {
         let der = crl_der_with_extensions(&ext(&[2, 5, 29, 20], true, &encode_integer(&[0x01])));
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(Error::Malformed)
+            Err(CrlError::Invalid(Error::Malformed))
         ));
     }
 

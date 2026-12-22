@@ -48,6 +48,8 @@ pub(super) struct Negotiated<'a> {
     pub(super) server_cert_type: crate::tls::CertType,
     pub(super) client_cert_type: crate::tls::CertType,
     pub(super) peer_ocsp_response: Option<&'a [u8]>,
+    /// TLS 1.3 clients only.
+    pub(super) peer_stapled_crl: Option<&'a [u8]>,
     pub(super) record_size_limit: bool,
 }
 
@@ -177,6 +179,7 @@ impl SessionEngine for ClientConnection {
             server_cert_type: self.negotiated_server_cert_type(),
             client_cert_type: self.negotiated_client_cert_type(),
             peer_ocsp_response: self.peer_ocsp_response(),
+            peer_stapled_crl: self.peer_stapled_crl(),
             record_size_limit: self.record_size_limit_negotiated(),
         }
     }
@@ -256,6 +259,7 @@ impl SessionEngine for ServerConnection<ConfigRng> {
             server_cert_type: self.negotiated_server_cert_type(),
             client_cert_type: self.negotiated_client_cert_type(),
             peer_ocsp_response: None,
+            peer_stapled_crl: None,
             record_size_limit: self.record_size_limit_negotiated(),
         }
     }

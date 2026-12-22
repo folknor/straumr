@@ -25,7 +25,9 @@ mod signer;
 mod time;
 
 pub use cert::{CaStatus, Certificate, PreparedCertificate, SanIp};
-pub use crl::{CertificateRevocationList, CrlBuilder, CrlReason, PreparedCrl, RevokedCertificate};
+pub use crl::{
+    CertificateRevocationList, CrlBuilder, CrlError, CrlReason, PreparedCrl, RevokedCertificate,
+};
 pub use csr::CertificationRequest;
 pub use extension::{
     ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits,
@@ -315,12 +317,15 @@ pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<
 
 mod identity;
 
-/// An unsupported critical extension. Inspect its arcs explicitly.
-/// Peer-supplied identifiers are excluded from diagnostic formatting.
+/// The extension a certificate or a CRL was refused for. In a certificate it
+/// is always a critical one; [`CrlError`] says which others a CRL is refused
+/// for. Inspect its arcs explicitly: peer-supplied identifiers are excluded
+/// from diagnostic formatting.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UnsupportedExtension(Vec<u64>);
 
 impl UnsupportedExtension {
+    /// The arcs of its object identifier.
     pub fn arcs(&self) -> &[u64] {
         &self.0
     }

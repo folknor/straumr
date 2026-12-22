@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use straumr_tls::{
     der::pem_decode,
     tls::{CertificatePolicy, CrlStore, Error, ReferenceName, RootCertStore, StoreError},
-    x509::{Certificate, Time},
+    x509::{Certificate, CrlError, Time},
 };
 
 /// Every root and CRL of the corpus that a store refuses to load: the case,
@@ -21,17 +21,17 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "rfc5280::crl::crlnumber-critical",
         "crl 0",
-        "Crl(Malformed)",
+        "Crl(Invalid(Malformed))",
     ),
     (
         "rfc5280::crl::crl-unknown-critical-extension",
         "crl 0",
-        "Crl(UnsupportedAlgorithm)",
+        "list extension [1, 3, 6, 1, 4, 1, 55738, 666, 1]",
     ),
     (
         "rfc5280::crl::entry-unknown-critical-extension",
         "crl 0",
-        "Crl(UnsupportedAlgorithm)",
+        "entry extension [1, 3, 6, 1, 4, 1, 55738, 666, 1]",
     ),
     (
         "rfc5280::nc::invalid-ipv4-address",
@@ -106,7 +106,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "webpki::crl::crl-duplicate-revoked-serial",
         "crl 0",
-        "Crl(Malformed)",
+        "Crl(Invalid(Malformed))",
     ),
     (
         "webpki::explicit-curve",
@@ -129,6 +129,12 @@ fn refusal(error: &StoreError) -> String {
     match error {
         // Its `Debug` leaves the identifier out.
         StoreError::UnsupportedCritical(extension) => format!("critical {:?}", extension.arcs()),
+        StoreError::Crl(CrlError::UnsupportedExtension(extension)) => {
+            format!("list extension {:?}", extension.arcs())
+        }
+        StoreError::Crl(CrlError::UnsupportedEntryExtension(extension)) => {
+            format!("entry extension {:?}", extension.arcs())
+        }
         error => format!("{error:?}"),
     }
 }

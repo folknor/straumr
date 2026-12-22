@@ -210,12 +210,10 @@ pub(crate) struct ServerConfig {
     /// 0-RTT, as is any binder while the set is full of live entries.
     /// Defaults to the process-wide [`ReplayWindow::shared`].
     pub(crate) replay_window: ReplayWindow,
-    /// Optional DER-encoded CRL to staple as a per-certificate extension
-    /// on the leaf entry of the TLS 1.3 `Certificate` message
-    /// (this crate's private extension `0xFE10`). The client validates the
-    /// stapled CRL against the chain it just verified and consults it for
-    /// revocation. TLS 1.2 has no per-cert extension list in `Certificate`,
-    /// so stapling is silently dropped for TLS 1.2 servers.
+    /// The DER-encoded CRL to staple on an X.509 leaf for a client that asks
+    /// for one (this crate's private extension `STAPLED_CRL`).
+    /// `Config::validate` made sure that a client can read it and that it
+    /// fits.
     pub(crate) stapled_crl: Option<Vec<u8>>,
     /// Deployment-shaped HelloRetryRequest knob (RFC 8446 §4.1.4). When
     /// `Some(g)` and the client advertises `g` in `supported_groups` but did
@@ -322,12 +320,7 @@ impl ServerConfig {
     }
 
     #[cfg(test)]
-    /// Staples `crl_der` (a DER-encoded RFC 5280 `CertificateList`) on the
-    /// leaf cert in the TLS 1.3 `Certificate` message, via the private
-    /// extension `0xFE10`. The client validates the CRL against the chain
-    /// it received and treats it as a per-connection
-    /// [`crate::tls::pki::CrlStore`]. TLS 1.2 has no per-cert extension
-    /// list in its `Certificate` message; stapling is a TLS-1.3-only feature.
+    /// Staples `crl_der` for a client that asks for a CRL.
     pub fn with_stapled_crl(mut self, crl_der: Vec<u8>) -> Self {
         self.stapled_crl = Some(crl_der);
         self
@@ -625,6 +618,9 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     /// (RFC 8446 §4.4.2.1); takes effect only when `config.common.stapled_ocsp_response`
     /// is also set.
     peer_offered_ocsp_staple: bool,
+    /// Whether the client asked for a stapled CRL. Not looked at without one
+    /// to staple.
+    peer_requested_crl: bool,
     /// Whether the client offered the `server_certificate_type` extension
     /// (RFC 7250 §4.2). When set, the server MUST echo the selection in
     /// `EncryptedExtensions`; when unset, both peers default to X.509 and
@@ -683,6 +679,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             #[cfg(test)]
             server_hs_secret: None,
             peer_offered_ocsp_staple: false,
+            peer_requested_crl: false,
             peer_offered_server_cert_type: false,
             peer_offered_client_cert_type: false,
             negotiated_server_cert_type: CertType::X509,
@@ -1515,6 +1512,17 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             self.peer_offered_ocsp_staple = true;
         }
 
+        // The code point is private, so without a CRL to staple another
+        // program's use of it is none of our business.
+        if self.config.stapled_crl.is_some()
+            && let Some(body) = ext::find(&ch.extensions, ExtensionType::STAPLED_CRL)
+        {
+            if !body.is_empty() {
+                return Err(Error::Decode);
+            }
+            self.peer_requested_crl = true;
+        }
+
         // RFC 8879 §3: the client advertises compress_certificate to
         // indicate which algorithms it can decompress the server's
         // Certificate under. Remember the offer; emission of
@@ -2160,11 +2168,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                 for (i, cert) in self.config.identity.chain().iter().enumerate() {
                     with_len_u24(list, |c| c.extend_from_slice(cert));
                     // Per-certificate extensions: only the leaf (i == 0)
-                    // ever carries any. Two opt-in extensions today: the
-                    // RFC 6066 §8 `status_request` carrying a stapled OCSP
-                    // response (emitted only when the client offered the
-                    // extension), and the crate-private CRL_RESPONSE
-                    // staple.
+                    // ever carries any, and only what the client asked for
+                    // (RFC 8446 §4.4.2): the RFC 6066 §8 `status_request`
+                    // carrying a stapled OCSP response, and the crate-private
+                    // STAPLED_CRL.
                     with_len_u16(list, |b| {
                         if i == 0
                             && self.peer_offered_ocsp_staple
@@ -2175,9 +2182,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                             crate::tls::codec::with_len_u16(b, |bb| bb.extend_from_slice(&body));
                         }
                         if i == 0
+                            && self.peer_requested_crl
                             && let Some(crl) = &self.config.stapled_crl
                         {
-                            crate::tls::codec::put_u16(b, ExtensionType::CRL_RESPONSE.0);
+                            crate::tls::codec::put_u16(b, ExtensionType::STAPLED_CRL.0);
                             crate::tls::codec::with_len_u16(b, |bb| bb.extend_from_slice(crl));
                         }
                     });

@@ -14,6 +14,9 @@
 //!   * If none of them is usable, the status is undetermined and the path
 //!     fails closed. Only the party that configured or stapled the CRLs can
 //!     cause that, and it already decides whom it trusts.
+//!   * A CRL the store refuses is not in it and requests nothing. Whoever
+//!     adds one must act on the refusal, as the check of a server does for
+//!     a stapled CRL (`tls::conn::peer::verify_server`).
 //!
 //! The checks run at chain-validation time, where the issuer key is known
 //! (`tls::pki::revocation::check_revocation`).
@@ -32,7 +35,7 @@ use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
 /// indexed. The store is not capped: the configured CRLs come from the
 /// application, and a peer can add at most one stapled CRL to a connection
 /// (the leaf's CRL extension, bounded by the TLS extension length field
-/// and handshake message limit). CRL signature checks share the path
+/// and handshake message limit), if the client asked for one. CRL signature checks share the path
 /// verification budget.
 #[derive(Clone, Default)]
 pub struct CrlStore {
@@ -73,10 +76,19 @@ impl CrlStore {
     /// verified at this point - verification happens during chain
     /// validation, where the issuer key is known. Only the wire-format
     /// well-formedness is checked here (single SEQUENCE, readable entries
-    /// listing each serial once, parsable issuer, internal algid
-    /// consistency). [`StoreError`] identifies the failed check.
+    /// listing each serial once, no extension this crate would have to act
+    /// on and cannot, parsable issuer, internal algid consistency). [`StoreError`] identifies the failed check.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
         self.add(CertificateRevocationList::from_der(der).map_err(StoreError::Crl)?)
+    }
+
+    /// The store of the one CRL a server stapled. This is what admits a
+    /// staple: every judgement of one goes through here, and so does a
+    /// server's configuration before it sends one.
+    pub(crate) fn from_staple(der: &[u8]) -> Result<Self, StoreError> {
+        let mut store = Self::new();
+        store.add_der(der.to_vec())?;
+        Ok(store)
     }
 
     /// Adds a CRL already parsed; the checks of [`add_der`](Self::add_der)

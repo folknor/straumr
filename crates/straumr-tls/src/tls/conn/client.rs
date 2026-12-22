@@ -286,9 +286,10 @@ pub struct ClientConnection {
     exporter_secret: Option<Secret>,
 
     cert_chain: Option<crate::tls::CertChain>,
-    /// Per-connection CRL store populated from the leaf's stapled
-    /// `CRL_RESPONSE` extension. Empty when the server doesn't staple.
-    stapled_crls: crate::tls::pki::CrlStore,
+    /// The CRL stapled on the leaf at our request, unread. Judged with the
+    /// chain in `on_certificate_verify`; `None` when the server didn't
+    /// staple.
+    peer_stapled_crl: Option<Vec<u8>>,
     /// RFC 6066 §8 + RFC 8446 §4.4.2.1: the OCSP response stapled on the
     /// leaf's per-cert `status_request` extension. Validated against the
     /// chain in `on_certificate_verify`; `None` when the server didn't
@@ -477,6 +478,12 @@ impl ClientConnection {
     /// `CertificateVerify`. `None` when the server did not staple.
     pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
         self.peer_ocsp_response.as_deref()
+    }
+
+    /// DER bytes of the CRL stapled on the leaf at our request, unjudged
+    /// until `CertificateVerify`. `None` when the server did not staple.
+    pub fn peer_stapled_crl(&self) -> Option<&[u8]> {
+        self.peer_stapled_crl.as_deref()
     }
 
     /// The most recent `NewSessionTicket` received from the server, if any.
@@ -838,7 +845,7 @@ impl ClientConnection {
             hs: None,
             exporter_secret: None,
             cert_chain: None,
-            stapled_crls: crate::tls::pki::CrlStore::new(),
+            peer_stapled_crl: None,
             peer_ocsp_response: None,
             negotiated_server_cert_type: CertType::X509, // X.509 default per RFC 7250.
             negotiated_client_cert_type: CertType::X509,
@@ -1054,6 +1061,10 @@ impl ClientConnection {
         // TLS 1.3 the staple rides in the leaf `CertificateEntry`'s per-cert
         // `status_request` extension (RFC 8446 §4.4.2.1).
         extensions.push(ext::status_request_ocsp());
+        // Not a registered extension, so only sent when asked for.
+        if self.config.common.request_stapled_crl {
+            extensions.push(ext::stapled_crl_request());
+        }
         // RFC 7250 §3 server_certificate_type / client_certificate_type.
         // Default-X.509 clients omit both extensions: emit them only when
         // the preference list contains anything other than just X.509 (a
@@ -2274,18 +2285,33 @@ impl ClientConnection {
             return Err(Error::UnexpectedMessage);
         }
         let entries = CertificateList::decode(body, CertificateFormat::Tls13Server)?;
+        // A CRL we did not ask for is refused as RFC 8446 §4.2 has it. One we
+        // asked for belongs to an X.509 leaf: anywhere else it would be
+        // evidence nobody looks at.
+        let raw_key = self.negotiated_server_cert_type == CertType::RawPublicKey;
+        for (index, extensions) in entries.extensions().enumerate() {
+            if ext::find(extensions, ExtensionType::STAPLED_CRL).is_none() {
+                continue;
+            }
+            if !self.config.common.request_stapled_crl {
+                return Err(Error::UnsupportedExtension);
+            }
+            if raw_key || index > 0 {
+                return Err(Error::IllegalParameter);
+            }
+        }
         let exts = entries.leaf_extensions().ok_or(Error::BadCertificate)?;
         // RFC 7250 §4.2: when RawPublicKey is the negotiated server-cert
         // type, the CertificateEntry list MUST have exactly one entry and
         // its body is the bare `SubjectPublicKeyInfo` DER (no X.509
-        // wrapping, no chain, and stapled OCSP/CRL extensions don't apply
-        // - we ignore any that might be present rather than treat them
+        // wrapping, no chain, and a stapled OCSP response doesn't apply
+        // - we ignore one that might be present rather than treat it
         // as authoritative).
-        if self.negotiated_server_cert_type == CertType::RawPublicKey {
+        if raw_key {
             if entries.len() != 1 {
                 return Err(Error::BadCertificate);
             }
-            self.stapled_crls = crate::tls::pki::CrlStore::new();
+            self.peer_stapled_crl = None;
             self.peer_ocsp_response = None;
             self.cert_chain = crate::tls::CertChain::new(entries.into_chain());
             self.core.transcript.update(raw);
@@ -2295,17 +2321,13 @@ impl ClientConnection {
         // The TLS 1.3 `Certificate` message carries per-cert extensions
         // (RFC 8446 §4.4.2). We recognise two on the leaf entry: the
         // RFC 6066 §8 `status_request` (stapled OCSP response) and the
-        // crate-private `CRL_RESPONSE` staple.
-        let mut stapled = crate::tls::pki::CrlStore::new();
+        // crate-private `STAPLED_CRL`. Both are kept as they came: only
+        // `judge_server` knows whether and against what they are judged.
+        let mut stapled_crl: Option<Vec<u8>> = None;
         let mut stapled_ocsp: Option<Vec<u8>> = None;
         for (ty, data) in exts {
-            if *ty == crate::tls::codec::ExtensionType::CRL_RESPONSE {
-                // Best-effort: `add_der` enforces wire-format
-                // well-formedness; a malformed staple is dropped silently
-                // since stapling is purely advisory.
-                if stapled.add_der(data.clone()).is_err() {
-                    // Dropped: see above.
-                }
+            if *ty == crate::tls::codec::ExtensionType::STAPLED_CRL {
+                stapled_crl = Some(data.clone());
             } else if *ty == crate::tls::codec::ExtensionType::STATUS_REQUEST {
                 // RFC 8446 §4.4.2.1: the leaf's `status_request`
                 // extension body is the RFC 6066 `CertificateStatus`
@@ -2316,7 +2338,7 @@ impl ClientConnection {
                 stapled_ocsp = Some(ocsp);
             }
         }
-        self.stapled_crls = stapled;
+        self.peer_stapled_crl = stapled_crl;
         self.peer_ocsp_response = stapled_ocsp;
         self.cert_chain = crate::tls::CertChain::new(entries.into_chain());
         self.core.transcript.update(raw);
@@ -2362,7 +2384,7 @@ impl ClientConnection {
                 chain,
                 stapled: super::peer::Stapled {
                     ocsp: self.peer_ocsp_response.as_deref(),
-                    crls: Some(&self.stapled_crls),
+                    crl: self.peer_stapled_crl.as_deref(),
                 },
             },
             // The scheme alone decides which keys fit, and the signature
@@ -3266,6 +3288,86 @@ mod tests {
             matches!(err, Error::Decode),
             "over-limit EE extension count must be rejected with Decode, got {err:?}"
         );
+    }
+
+    /// A stapled CRL counts on an X.509 leaf whose client asked for one.
+    /// Unasked it is `unsupported_extension` wherever it is (RFC 8446 §4.2),
+    /// and asked for but on another entry or beside a raw public key it is
+    /// refused rather than overlooked. Verification does not come into it.
+    #[test]
+    fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
+        // Two entries, or one, with the CRL on the one numbered `at`.
+        let certificate = |entries: usize, at: Option<usize>| {
+            let mut body = alloc::vec![0u8];
+            with_len_u24(&mut body, |list| {
+                for index in 0..entries {
+                    with_len_u24(list, |der| der.extend_from_slice(&[0x30, 0x00]));
+                    crate::tls::codec::with_len_u16(list, |extensions| {
+                        if at == Some(index) {
+                            extensions
+                                .extend_from_slice(&ExtensionType::STAPLED_CRL.0.to_be_bytes());
+                            extensions.extend_from_slice(&[0, 1, 0xaa]);
+                        }
+                    });
+                }
+            });
+            body
+        };
+        for (asked, cert_type, entries, at, expected) in [
+            (true, CertType::X509, 2, None, Ok(None)),
+            (true, CertType::X509, 2, Some(0), Ok(Some(&[0xaa][..]))),
+            (
+                true,
+                CertType::X509,
+                2,
+                Some(1),
+                Err(Error::IllegalParameter),
+            ),
+            (true, CertType::RawPublicKey, 1, None, Ok(None)),
+            (
+                true,
+                CertType::RawPublicKey,
+                1,
+                Some(0),
+                Err(Error::IllegalParameter),
+            ),
+            (false, CertType::X509, 2, None, Ok(None)),
+            (
+                false,
+                CertType::X509,
+                2,
+                Some(0),
+                Err(Error::UnsupportedExtension),
+            ),
+            (
+                false,
+                CertType::X509,
+                2,
+                Some(1),
+                Err(Error::UnsupportedExtension),
+            ),
+            (
+                false,
+                CertType::RawPublicKey,
+                1,
+                Some(0),
+                Err(Error::UnsupportedExtension),
+            ),
+        ] {
+            let mut rng = HmacDrbg::<Sha256>::new(b"crl-placement", b"nonce", &[]);
+            let config = ClientConfig::new(RootCertStore::new())
+                .configure(|opts| opts.request_stapled_crl = asked);
+            let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
+            client.state = State::WaitCertificate;
+            client.negotiated_server_cert_type = cert_type;
+            let body = certificate(entries, at);
+            let result = client.on_certificate(hs_type::CERTIFICATE, &body, &body);
+            assert_eq!(
+                result.map(|()| client.peer_stapled_crl()),
+                expected,
+                "{asked} {cert_type:?} {at:?}"
+            );
+        }
     }
 
     /// RFC 8446 §4.3.2 / §4.4.3: `CertificateRequest.signature_algorithms`

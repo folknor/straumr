@@ -27,7 +27,12 @@ pub(super) struct Evidence {
     pub(super) issued: u64,
     pub(super) verified: crate::tls::config::ChainStatus,
     pub(super) chain: Option<crate::tls::CertChain>,
-    pub(super) staple: Option<Vec<u8>>,
+    /// What the server stapled, as it sent it. Kept whole: evidence left
+    /// behind here could make a session pass where a full handshake on the
+    /// same evidence fails, as with a CRL that revokes a leaf pinned then and
+    /// judged by its CA now.
+    pub(super) ocsp: Option<Vec<u8>>,
+    pub(super) crl: Option<Vec<u8>>,
 }
 
 /// How a client connection records the evidence of the session it takes.
@@ -58,8 +63,10 @@ impl ResumptionSession {
             .verification_time
             .clone()
             .unwrap_or_else(|| crate::x509::Time::from_unix(now));
-        // The live handshake's sequence, over the evidence it captured. The
-        // evidence holds no stapled CRLs, so only the configured ones count.
+        // The live handshake's sequence, over all the evidence it captured and
+        // the trust configured now. Whether this configuration asks for a
+        // stapled CRL does not matter: that decides what is requested, not
+        // what a CRL already received says.
         let trust = super::super::conn::peer::Trust {
             roots: &config.roots,
             crls: &config.crls,
@@ -76,8 +83,8 @@ impl ResumptionSession {
             &trust,
             chain,
             super::super::conn::peer::Stapled {
-                ocsp: evidence.staple.as_deref(),
-                crls: None,
+                ocsp: evidence.ocsp.as_deref(),
+                crl: evidence.crl.as_deref(),
             },
             name,
             crate::tls::config::NameCheck::Required,

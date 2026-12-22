@@ -1626,6 +1626,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 let clock = alloc::sync::Arc::new(OneReading::default());
                 let client = client
                     .clock(std::sync::Arc::<OneReading>::clone(&clock))
+                    .request_stapled_crl(true)
                     .build()
                     .unwrap();
                 let mut client = Connection::client(&client).unwrap();
@@ -1712,7 +1713,7 @@ fn a_verifier_with_a_policy_gets_the_staples_after_the_built_in_check() {
                 },
             ),
         ] {
-            let mut client = verifying_client(v, v, roots_of(&leaf));
+            let mut client = verifying_client(v, v, roots_of(&leaf)).request_stapled_crl(true);
             if let Some(verifier) = verifier {
                 client = client.certificate_verifier(verifier);
             }
@@ -1722,6 +1723,354 @@ fn a_verifier_with_a_policy_gets_the_staples_after_the_built_in_check() {
         }
         assert_eq!(delegate.verdict(), Some(expected), "{serial}");
     }
+}
+
+/// A CA, one leaf of it for [`HOST`] with serial 70, and handshakes about it.
+struct Stapling {
+    ca: CaFixture,
+    leaf: Vec<u8>,
+    key: SigningKey,
+}
+
+const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
+
+impl Stapling {
+    fn new(seed: &[u8]) -> Self {
+        let ca = CaFixture::new(seed);
+        let (leaf, key) = ca.issue(b"stapling-leaf", HOST, 70, &validity());
+        Self { ca, leaf, key }
+    }
+
+    /// A server with tickets that staples `crl`, readable or not.
+    fn server(&self, crl: Option<Vec<u8>>) -> Config {
+        let mut server = server_builder(
+            ProtocolVersion::TLSv1_2,
+            V13,
+            vec![self.leaf.clone()],
+            self.key.clone(),
+        )
+        .ticket_key([0x5a; 32])
+        .build()
+        .unwrap();
+        // `build` would refuse the unreadable ones, and so would the engine
+        // pick, which asks `plan` again: the verdict of the good one is kept.
+        server.plan().unwrap();
+        server.stapled_crl = crl;
+        server
+    }
+
+    /// Trusts the CA and asks for a CRL.
+    fn client(&self) -> ConfigBuilder {
+        verifying_client(V13, V13, self.ca.roots()).request_stapled_crl(true)
+    }
+
+    /// Trusts the leaf itself, which leaves its issuer's CRLs unconsulted.
+    fn pinned(&self) -> ConfigBuilder {
+        verifying_client(V13, V13, roots_of(&self.leaf)).request_stapled_crl(true)
+    }
+
+    fn crl(&self, serial: u8, until: Option<Time>) -> Vec<u8> {
+        let from = Time::utc(2030, 1, 1, 0, 0, 0);
+        let mut crl = crate::x509::CrlBuilder::new(&self.ca.ca_name, from.clone(), until);
+        crl.revoke(&[serial], from, None);
+        let crl = crl.sign(&CertSigner::Ecdsa(&self.ca.ca_key)).unwrap();
+        crl.to_der().to_vec()
+    }
+}
+
+fn connect(client: ConfigBuilder, server: &Config) -> (Result<(), Error>, Connection) {
+    let mut client = Connection::client(&client.build().unwrap()).unwrap();
+    let out = run(&mut client, &mut Connection::server(server).unwrap());
+    (out.client, client)
+}
+
+/// A CRL store as an application configures it.
+fn store_of(crl: Vec<u8>) -> crate::tls::CrlStore {
+    let mut store = crate::tls::CrlStore::new();
+    store.add_der(crl).unwrap();
+    store
+}
+
+/// A session is offered again only if the evidence it came with, the stapled
+/// CRL included, passes the checks of the configuration now in use: a full
+/// handshake on the same evidence would come to the same verdict.
+#[test]
+fn a_stapled_crl_is_judged_again_before_a_session_is_offered() {
+    let s = Stapling::new(b"resume-crl-ca");
+    let session = |client: ConfigBuilder, server: &Config| {
+        let (result, mut client) = connect(client, server);
+        assert_eq!(result, Ok(()));
+        client.take_session().unwrap()
+    };
+
+    // The pin does not consult the CRL that revokes the leaf. Trust in the CA
+    // does, whether or not that configuration asks for CRLs itself. A server
+    // that has since stopped stapling is no way around it.
+    let revoking = s.server(Some(s.ca.crl_der_revoking(70)));
+    let silent = s.server(None);
+    let ticket = session(s.pinned(), &revoking);
+    let (result, client) = connect(s.pinned().resumption_session(ticket.clone()), &silent);
+    assert_eq!((result, client.resumed()), (Ok(()), true));
+    for ask in [true, false] {
+        let config = s.client().request_stapled_crl(ask);
+        let (result, client) = connect(config.resumption_session(ticket.clone()), &silent);
+        assert_eq!((result, client.resumed()), (Ok(()), false), "{ask}");
+    }
+    let (result, _) = connect(s.client().resumption_session(ticket), &revoking);
+    assert_eq!(result, Err(Error::CertificateRevoked));
+
+    // Past its nextUpdate the CRL decides nothing any more, as in a full
+    // handshake. The session after a renewal still carries it.
+    let clean = s.server(Some(s.crl(9, Some(Time::utc(2030, 7, 1, 0, 0, 0)))));
+    let ticket = session(s.client(), &clean);
+    let (result, mut client) = connect(s.client().resumption_session(ticket), &clean);
+    assert_eq!((result, client.resumed()), (Ok(()), true));
+    let renewed = client.take_session().unwrap();
+    let later = s.client().verification_time(Time::utc(2030, 8, 1, 0, 0, 0));
+    let (result, mut client) = connect(later.resumption_session(renewed.clone()), &silent);
+    assert_eq!((result, client.resumed()), (Ok(()), false));
+    // That full handshake brought no CRL, and neither does its session.
+    let fresh = client.take_session().unwrap();
+    let later = s.client().verification_time(Time::utc(2030, 8, 1, 0, 0, 0));
+    let (result, client) = connect(later.resumption_session(fresh), &silent);
+    assert_eq!((result, client.resumed()), (Ok(()), true));
+
+    // A server that turns down a session worth offering is judged by what it
+    // sends now, and the next session carries that and not the old evidence.
+    let mut other = s.server(Some(s.crl(9, None)));
+    other.ticket_key = Some([0xa5; 32].into());
+    let (result, mut client) = connect(s.client().resumption_session(renewed.clone()), &other);
+    assert_eq!((result, client.resumed()), (Ok(()), false));
+    let ticket = client.take_session().unwrap();
+    let later = s.client().verification_time(Time::utc(2030, 8, 1, 0, 0, 0));
+    let (result, client) = connect(later.resumption_session(ticket), &other);
+    assert_eq!((result, client.resumed()), (Ok(()), true));
+
+    // The staple can be what makes the path acceptable, then and now.
+    let stale = store_of(s.crl(9, Some(Time::utc(2030, 2, 1, 0, 0, 0))));
+    let client = || s.client().crls(stale.clone());
+    assert_eq!(connect(client(), &silent).0, Err(Error::BadCertificate));
+    let (result, client) = connect(client().resumption_session(renewed), &silent);
+    assert_eq!((result, client.resumed()), (Ok(()), true));
+
+    // Asking now does not question a session from before.
+    let ticket = session(s.client().request_stapled_crl(false), &revoking);
+    let (result, client) = connect(s.client().resumption_session(ticket), &revoking);
+    assert_eq!((result, client.resumed()), (Ok(()), true));
+}
+
+/// A CRL the server staples is never thrown away unread: one that cannot be
+/// read fails the built-in check and a verifier's own policy alike, for the
+/// reason it was refused, whatever else would have sufficed. Every other fault
+/// is reported first.
+#[test]
+fn an_unreadable_stapled_crl_is_refused() {
+    use crate::tls::StoreError;
+    use crate::x509::CrlError;
+    let s = Stapling::new(b"unreadable-crl-ca");
+    let garbage = vec![0x30, 0x00];
+    // The outer algorithm is no longer the inner one: the last arc of
+    // ecdsa-with-SHA256 becomes ecdsa-with-SHA384.
+    let mut mismatched = s.crl(9, None);
+    let oid = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    let outer = mismatched.windows(8).rposition(|w| w == oid).unwrap();
+    mismatched[outer + 7] = 0x03;
+    // The cRLNumber extension, 1, gives way to one of the same length: an
+    // issuingDistributionPoint (2.5.29.28) or a critical 2.5.29.99.
+    let instead_of_number = |with: [u8; 10]| {
+        let mut crl = s.crl(9, None);
+        let number = [0x06, 0x03, 0x55, 0x1d, 0x14, 0x04, 0x03, 0x02, 0x01, 0x01];
+        let at = crl.windows(10).position(|w| w == number).unwrap();
+        crl[at..at + 10].copy_from_slice(&with);
+        crl
+    };
+    let scoped = instead_of_number([0x06, 0x03, 0x55, 0x1d, 0x1c, 0x04, 0x03, 0x30, 0x01, 0x00]);
+    let critical = instead_of_number([0x06, 0x03, 0x55, 0x1d, 0x63, 0x01, 0x01, 0xff, 0x04, 0x00]);
+    let extension = |refusal: &StoreError, last: u64| {
+        matches!(
+            refusal,
+            StoreError::Crl(CrlError::UnsupportedExtension(e)) if e.arcs() == [2, 5, 29, last]
+        )
+    };
+
+    let reasons: [&dyn Fn(&StoreError) -> bool; 4] = [
+        &|refusal| matches!(refusal, StoreError::Crl(CrlError::Invalid(_))),
+        &|refusal| matches!(refusal, StoreError::CrlAlgorithm(_)),
+        &|refusal| extension(refusal, 28),
+        &|refusal| extension(refusal, 99),
+    ];
+    for (crl, reason) in [garbage.clone(), mismatched, scoped, critical]
+        .into_iter()
+        .zip(reasons)
+    {
+        let refusal = crate::tls::CrlStore::from_staple(&crl).err().unwrap();
+        assert!(reason(&refusal), "{refusal:?}");
+        let expected = Error::StapledCrlInvalid(refusal.clone());
+        assert_eq!(
+            expected.certificate_rejection(),
+            Some(AlertDescription::BadCertificate)
+        );
+        let server = s.server(Some(crl.clone()));
+        let usable = store_of(s.crl(9, None));
+        for client in [s.client(), s.pinned(), s.client().crls(usable)] {
+            let (result, client) = connect(client, &server);
+            assert_eq!(result, Err(expected.clone()));
+            assert!(!client.is_handshake_complete());
+        }
+
+        // With verification off it is there to be looked at, and refused by
+        // the policy a verifier brings.
+        let unchecked = || {
+            unverifying_client(V13, V13)
+                .verification_time(now())
+                .request_stapled_crl(true)
+        };
+        assert_eq!(connect(unchecked(), &server).0, Ok(()));
+        let delegate = Delegate::new(crate::tls::CertificatePolicy::new(s.ca.roots()));
+        let verifier = std::sync::Arc::<Delegate>::clone(&delegate);
+        let (result, _) = connect(unchecked().certificate_verifier(verifier), &server);
+        assert_eq!(
+            result,
+            Err(Error::CertificateRejected(AlertDescription::BadCertificate))
+        );
+        assert_eq!(delegate.verdict(), Some(Err(expected)));
+
+        // A server cannot be built with it.
+        let build = server_builder(V13, V13, vec![s.leaf.clone()], s.key.clone())
+            .stapled_crl(crl)
+            .build();
+        assert_eq!(
+            build.err(),
+            Some(crate::tls::ConfigError::StapledCrl(refusal))
+        );
+    }
+
+    let server = s.server(Some(garbage.clone()));
+    for (client, expected) in [
+        (
+            verifying_client(V13, V13, CaFixture::new(b"stranger-ca").roots()),
+            Error::UnknownIssuer,
+        ),
+        (
+            s.client().server_name("other.example"),
+            Error::CertificateNameMismatch,
+        ),
+        (
+            s.client().crls(s.ca.crl_revoking(70)),
+            Error::CertificateRevoked,
+        ),
+    ] {
+        let (result, _) = connect(client.request_stapled_crl(true), &server);
+        assert_eq!(result, Err(expected));
+    }
+    let mut server = s.server(Some(garbage));
+    server.stapled_ocsp_response = Some(s.ca.ocsp(&s.leaf, true));
+    assert_eq!(
+        connect(s.client(), &server).0,
+        Err(Error::CertificateRevoked)
+    );
+}
+
+/// The CRL is stapled for a client that asks and for no other, survives a
+/// HelloRetryRequest, and costs a TLS 1.2 fallback nothing.
+#[test]
+fn a_crl_is_stapled_on_request_only() {
+    use crate::tls::NamedGroup::{Secp384r1, X25519};
+    /// Accepts, and keeps the CRL it was shown.
+    #[derive(Default)]
+    struct Seen(std::sync::Mutex<Option<Option<Vec<u8>>>>);
+    impl crate::tls::CertificateVerifier for Seen {
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "A poisoned fixture lock must fail the test"
+        )]
+        fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            *self.0.lock().unwrap() = Some(peer.stapled_crl().map(<[u8]>::to_vec));
+            Ok(())
+        }
+    }
+    let s = Stapling::new(b"request-crl-ca");
+    let crl = s.crl(9, None);
+    let server = s.server(Some(crl.clone()));
+    let retrying = server
+        .to_builder()
+        .key_exchange_groups(&[Secp384r1])
+        .build()
+        .unwrap();
+    for (server, retried) in [(&server, false), (&retrying, true)] {
+        for ask in [true, false] {
+            let seen = std::sync::Arc::new(Seen::default());
+            let client = s
+                .client()
+                .request_stapled_crl(ask)
+                .key_shares(&[X25519])
+                .certificate_verifier(std::sync::Arc::<Seen>::clone(&seen));
+            let (result, client) = connect(client, server);
+            assert_eq!(result, Ok(()));
+            assert_eq!(client.hello_retry_request_used(), retried);
+            let shown = seen.0.lock().unwrap().take().unwrap();
+            assert_eq!(shown, ask.then(|| crl.clone()), "{retried}");
+        }
+    }
+
+    let tls12 = ProtocolVersion::TLSv1_2;
+    let old = server.to_builder().max_version(tls12).build().unwrap();
+    let spanning = || s.client().min_version(tls12);
+    let (result, mut client) = connect(spanning(), &old);
+    assert_eq!(result, Ok(()));
+    assert_eq!(client.negotiated_version(), Some(tls12));
+    let ticket = client.take_session().unwrap();
+    let (result, client) = connect(spanning().resumption_session(ticket), &old);
+    assert_eq!((result, client.resumed()), (Ok(()), true));
+}
+
+/// What `build` says about stapled CRLs: the size of the extension block to
+/// the byte, and no request beside a platform verifier unless TLS 1.2 is all
+/// there is.
+#[test]
+fn stapled_crl_configuration_is_checked_at_build() {
+    use crate::tls::ConfigError;
+    use crate::tls::codec::extension::staples_fit;
+    struct Platform;
+    impl crate::tls::CertificateVerifier for Platform {
+        fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            Ok(())
+        }
+    }
+    let der = vec![0u8; 65535];
+    let fits = |ocsp: Option<usize>, crl: Option<usize>| {
+        staples_fit(ocsp.map(|n| &der[..n]), crl.map(|n| &der[..n]))
+    };
+    assert!(fits(None, None));
+    assert!(fits(None, Some(65531)) && !fits(None, Some(65532)));
+    assert!(fits(Some(65527), None) && !fits(Some(65528), None));
+    assert!(fits(Some(5000), Some(60523)) && !fits(Some(5000), Some(60524)));
+
+    let s = Stapling::new(b"build-crl-ca");
+    let tls12 = ProtocolVersion::TLSv1_2;
+    let server = |max| server_builder(tls12, max, vec![s.leaf.clone()], s.key.clone());
+    let large = Some(ConfigError::StaplesTooLarge);
+    assert_eq!(server(V13).stapled_crl(der.clone()).build().err(), large);
+    let ocsp = |max| server(max).stapled_ocsp_response(der.clone()).build();
+    assert_eq!(ocsp(V13).err(), large);
+    // A message of its own there, with a longer length.
+    ocsp(tls12).unwrap();
+    server(V13).stapled_crl(s.crl(9, None)).build().unwrap();
+
+    let platform = |max| {
+        Config::builder()
+            .os_rng()
+            .versions(tls12, max)
+            .server_name(HOST)
+            .platform_verifier(std::sync::Arc::new(Platform))
+            .request_stapled_crl(true)
+            .build()
+    };
+    platform(tls12).unwrap();
+    assert_eq!(
+        platform(V13).err(),
+        Some(ConfigError::PlatformVerifierConflict)
+    );
 }
 
 /// The same for a client's certificates, which only the client-auth roots

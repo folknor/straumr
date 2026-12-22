@@ -85,7 +85,7 @@ v2 on both processes. Drain v1 connections before a rolling upgrade.
 * Ticket age uses the live clock even with an explicit certificate validation
   time. Original authentication expires after one day for TLS 1.2 and seven
   days for TLS 1.3 at the latest. Renewal preserves that time and the
-  original chain and OCSP staple. The client rechecks the evidence before
+  original chain, OCSP staple and stapled CRL. The client rechecks the evidence before
   offering a verified session. Client credentials disable client tickets.
   A server requesting client authentication disables its ticket key.
 
@@ -102,9 +102,9 @@ examples and the code responsible for each rule.
 | [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/records.rs`, `conn/record12.rs`, `conn/record13.rs`, `connection/` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |
 | [TLS 1.2 state transitions](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4), downgrade protection and EMS | `conn/client12.rs`, `conn/server12.rs`, `crypto/prf.rs` | `tls12_client_rejects_handshake_fragment_spanning_ccs`, `tls12_server_writes_downgrade_sentinel`, `tls12_no_ems_is_full_handshake_only` |
 | [ECC groups, signing keys and point formats](https://www.rfc-editor.org/rfc/rfc8422.html#section-5) | Both TLS 1.2 roles, `crypto/kex.rs` and `crypto/sign.rs` | `tls12_optional_ec_extensions_and_explicit_versions`, `tls12_group_policy_covers_exchange_and_signing_curve`, `shares_are_an_ordered_subset_of_supported_groups` |
-| One judgement of a server's chain, staple and verifier, at one clock reading, before anything relies on them | `conn/peer.rs`, both client engines, `connection/mod.rs` | `tls12_chain_staple_and_verifier_share_one_reading`, `tls12_server_is_judged_with_its_key_exchange`, `what_a_peer_presented_is_reported_only_after_completion` |
-| A verifier's own policy judges at that same reading, on the same evidence | `config.rs`, `pki/verify.rs`, `conn/peer.rs` | `a_verifier_with_a_policy_judges_as_the_handshake_does`, `a_verifier_with_a_policy_judges_clients_too` |
-| Resumption and issuer continuity | `connection/resumption.rs`, `conn/peer.rs`, `conn/resume/`, both client engines and `pki/ocsp.rs` | `pki_ticket_revalidates_original_chain`, `client12_session_scoping`, `tls12_ticket_expiry_uses_live_time_with_pinned_cert_time`, `stapled_ocsp_good` |
+| One judgement of a server's chain, staples and verifier, at one clock reading, before anything relies on them | `conn/peer.rs`, both client engines, `connection/mod.rs` | `tls12_chain_staple_and_verifier_share_one_reading`, `tls12_server_is_judged_with_its_key_exchange`, `what_a_peer_presented_is_reported_only_after_completion` |
+| A verifier's own policy judges at that same reading, on the same evidence | `config.rs`, `pki/verify.rs`, `conn/peer.rs` | `a_verifier_with_a_policy_judges_as_the_handshake_does`, `a_verifier_with_a_policy_judges_clients_too`, `an_unreadable_stapled_crl_is_refused` |
+| Resumption and issuer continuity | `connection/resumption.rs`, `conn/peer.rs`, `conn/resume/`, both client engines and `pki/ocsp.rs` | `pki_ticket_revalidates_original_chain`, `a_stapled_crl_is_judged_again_before_a_session_is_offered`, `client12_session_scoping`, `tls12_ticket_expiry_uses_live_time_with_pinned_cert_time`, `stapled_ocsp_good` |
 
 Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that
 supports X25519MLKEM768 and the EMS switch. The local peers exchange data

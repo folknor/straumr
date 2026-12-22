@@ -168,9 +168,20 @@ issuer. An issuer no configured or stapled CRL names is not checked. Once one
 names it, a usable CRL must decide: signed by the issuer under the policy,
 current, with a CRL number, from an issuer whose key usage allows CRL
 signing. If none is usable the path fails. A supplied OCSP staple must
-validate. A delegated responder certificate is checked for distrust, usage,
+validate. A stapled CRL must be one `CrlStore::add_der` takes, even when the
+leaf is pinned or another CRL is usable: malformed, or with a critical
+extension the crate does not know, a delta indicator or an issuing distribution
+point, it refuses the server, with `StapledCrlInvalid` if nothing else is
+wrong. A delegated responder certificate is checked for distrust, usage,
 issuer and validity, and against the CRLs like the leaf unless it carries
 `id-pkix-ocsp-nocheck`.
+
+A CRL is stapled only between two programs using this crate, in TLS 1.3, under
+a private extension: the client asks with `request_stapled_crl(true)` and the
+server has one from `stapled_crl(der)`. Nothing makes a server send one, so
+its absence is no error, and an issuer without any CRL stays unchecked. The
+server's `build` refuses a CRL that clients could not read. Many public CAs
+publish only CRLs with an issuing distribution point, which are among those.
 
 `CertificatePolicy` holds roots, CRLs and a signature policy for checks of
 your own. It has no clock: every check is told the moment it judges at. A
@@ -184,7 +195,7 @@ fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
 ```
 
 That judges at the handshake's own verification time and covers the stapled
-OCSP response and CRLs. The service name is compared unless the configuration of
+OCSP response and CRL. The service name is compared unless the configuration of
 the handshake exempts it, see `dangerously_accept_invalid_hostnames` below.
 Turning certificate verification off is no exemption. `verify_client_with` does
 the same for a client certificate, against the policy's roots, and the
@@ -201,7 +212,7 @@ without `client_auth`.
 delegate server trust, time and revocation to a mandatory X.509 verifier.
 The TLS layer checks leaf syntax, usage, SAN and proof of possession. This
 mode excludes separate roots, CRLs, custom time or signature policy, raw
-keys, external PSKs and a second verifier.
+keys, external PSKs, a request for a stapled CRL and a second verifier.
 
 With the `system-trust` feature, `SystemTrust` asks the machine. One line
 serves every platform:
@@ -256,7 +267,7 @@ hands it back only if it holds the name mismatch and nothing else. A list that
 looks any different is a refusal.
 
 Before offering a verified session, the client rechecks the original chain,
-name and staple with the current policy. Renewal retains the original age
+name, OCSP response and stapled CRL with the current policy. Renewal retains the original age
 limit of one day for TLS 1.2 or seven days for TLS 1.3. Client credentials,
 custom verifiers, raw keys and external PSKs disable client tickets.
 A server configured for optional or required client authentication ignores

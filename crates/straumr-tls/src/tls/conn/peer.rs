@@ -27,16 +27,17 @@ pub(crate) struct Trust<'a> {
 pub(crate) struct Stapled<'a> {
     /// The OCSP response.
     pub(crate) ocsp: Option<&'a [u8]>,
-    /// CRLs, which count beside the configured ones. Only what the peer sent:
-    /// every judgement merges them with its own.
-    pub(crate) crls: Option<&'a CrlStore>,
+    /// The CRL, which counts beside the configured ones. Only what the peer
+    /// sent, as it sent it: every judgement reads it and merges it with its
+    /// own, so none can miss that it cannot be read.
+    pub(crate) crl: Option<&'a [u8]>,
 }
 
 impl core::fmt::Debug for Stapled<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Stapled")
             .field("ocsp", &self.ocsp)
-            .field("crls", &self.crls.map_or(0, CrlStore::len))
+            .field("crl", &self.crl.map(<[u8]>::len))
             .finish()
     }
 }
@@ -51,6 +52,11 @@ impl core::fmt::Debug for Stapled<'_> {
 /// `chain[1]`, which is unvalidated when the path closed at the leaf. The CRL
 /// checks of a delegated responder go on with what the path left of its
 /// signature budget. Both `revoked` and `unknown` are refused.
+///
+/// A stapled CRL must be one [`CrlStore::add_der`] takes, whatever it covers
+/// and whether or not the path needs it: what the server offered as evidence is
+/// never dropped unread. Once read it counts like a configured one. A refusal
+/// is reported last, since any other fault says more about the certificate.
 pub(crate) fn verify_server(
     trust: &Trust<'_>,
     chain: &crate::tls::CertChain,
@@ -59,7 +65,11 @@ pub(crate) fn verify_server(
     check: NameCheck,
     time: &Time,
 ) -> Result<AnyPublicKey, Error> {
-    let merged = stapled.crls.map(|crls| trust.crls.merged_with(crls));
+    let (merged, unreadable) = match stapled.crl.map(CrlStore::from_staple) {
+        None => (None, None),
+        Some(Ok(staple)) => (Some(trust.crls.merged_with(&staple)), None),
+        Some(Err(refusal)) => (None, Some(refusal)),
+    };
     let crls = merged.as_ref().unwrap_or(trust.crls);
     let path = Verifier::new(
         trust.roots,
@@ -83,6 +93,9 @@ pub(crate) fn verify_server(
             trust.policy,
             time,
         )?;
+    }
+    if let Some(refusal) = unreadable {
+        return Err(Error::StapledCrlInvalid(refusal));
     }
     Ok(path.leaf_key)
 }

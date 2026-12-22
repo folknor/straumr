@@ -67,6 +67,11 @@ impl<'a> CertificateList<'a> {
         self.0.first().map(|leaf| leaf.extensions.as_slice())
     }
 
+    /// Each entry's extensions, leaf first.
+    pub(crate) fn extensions(&self) -> impl Iterator<Item = &[RawExtension]> {
+        self.0.iter().map(|entry| entry.extensions.as_slice())
+    }
+
     pub(crate) fn into_chain(self) -> Vec<Vec<u8>> {
         self.0.into_iter().map(|entry| entry.der.to_vec()).collect()
     }

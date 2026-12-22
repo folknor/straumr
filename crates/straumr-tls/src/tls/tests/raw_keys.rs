@@ -166,7 +166,11 @@ fn raw_key_pins_preclude_client_tickets() {
             .build()
             .unwrap();
         let ticket = connect(&base).take_session().unwrap();
-        let primed = base.to_builder().resumption_session(ticket).build().unwrap();
+        let primed = base
+            .to_builder()
+            .resumption_session(ticket)
+            .build()
+            .unwrap();
         assert!(connect(&primed).resumed());
 
         for kind in [CertType::X509, CertType::RawPublicKey] {

@@ -302,11 +302,14 @@ pub struct Config {
     /// Ticket lifetimes always use [`Self::clock`].
     pub(crate) verification_time: Option<Time>,
 
+    /// Ask a TLS 1.3 server to staple a CRL.
+    pub(crate) request_stapled_crl: bool,
+
     // ---- Server-side ----
     /// Client-authentication policy. `None` = no client auth.
     pub(crate) client_auth: Option<ClientAuth>,
     /// DER bytes of a CRL to staple in the TLS 1.3 `Certificate` message
-    /// (TLS 1.2 has no per-cert extension slot).
+    /// (TLS 1.2 has no per-cert extension slot), for a client that asks.
     pub(crate) stapled_crl: Option<Vec<u8>>,
     /// DER bytes of an OCSP `OCSPResponse` to staple (RFC 6066 §8 + RFC
     /// 6960). On TLS 1.2 the server emits it as the body of a
@@ -709,6 +712,16 @@ impl<'a> PeerCertificates<'a> {
         self.stapled.ocsp
     }
 
+    /// The DER CRL the server stapled at this client's
+    /// [request](ConfigBuilder::request_stapled_crl), as it came. It says
+    /// that one was sent and no more: not that it is signed, current or about
+    /// any certificate of the chain, whatever
+    /// [`verification`](Self::verification()) says. `None` when the server
+    /// stapled none and on the server role.
+    pub fn stapled_crl(&self) -> Option<&'a [u8]> {
+        self.stapled.crl
+    }
+
     /// The time the chain is to be valid at:
     /// [`ConfigBuilder::verification_time`] when pinned, else a reading of
     /// [`ConfigBuilder::clock`]. It is the reading the built-in verification
@@ -726,8 +739,14 @@ impl<'a> PeerCertificates<'a> {
 
     /// Checks a server against `policy` with the built-in checks, as if the
     /// handshake had been configured with it: path, validity and usage, the
-    /// service name, and what the server stapled (its OCSP response and
-    /// CRLs), all at [`verification_time`](Self::verification_time()).
+    /// service name, and what the server stapled (its OCSP response and its
+    /// CRL), all at [`verification_time`](Self::verification_time()).
+    ///
+    /// A stapled CRL counts beside those of `policy`. One that cannot be read
+    /// fails a check that nothing else fails, with
+    /// [`Error::StapledCrlInvalid`](super::Error::StapledCrlInvalid). Nothing
+    /// here requires the server to staple one: an issuer that neither it nor
+    /// `policy` has a CRL of is not checked for revocation.
     ///
     /// The name is left out only where the handshake's own configuration
     /// [exempts it](Self::name_exempt()). Disabling verification does not, so
@@ -841,6 +860,7 @@ impl Default for Config {
             verification_time: None,
             client_auth: None,
             stapled_crl: None,
+            request_stapled_crl: false,
             stapled_ocsp_response: None,
             ticket_key: None,
             ticket_lifetime: TicketLifetime::default(),
@@ -975,7 +995,7 @@ impl Config {
     /// The verdict of [`validate`](Self::validate), worked out once per
     /// configuration and shared by its clones.
     pub(crate) fn plan(&self) -> Result<VersionPlan, ConfigError> {
-        *self.engines.plan.get_or_init(|| self.validate())
+        self.engines.plan.get_or_init(|| self.validate()).clone()
     }
 
     pub(crate) fn spans_tls12_and_tls13(&self) -> bool {
@@ -1068,6 +1088,25 @@ impl Config {
         {
             return Err(ConfigError::PlatformVerifierConflict);
         }
+        // Nor does a platform verifier look at a stapled CRL. Not one of the
+        // alternates above: those also rule out resumption.
+        if self.server_auth.runs_own_verifier()
+            && self.request_stapled_crl
+            && plan.admitted != Versions::Tls12
+        {
+            return Err(ConfigError::PlatformVerifierConflict);
+        }
+        // The clients that ask would refuse the server over a CRL they cannot
+        // read, so it fails here. Size first: it bounds what is parsed.
+        if plan.usable != Versions::Tls12 {
+            let crl = self.stapled_crl.as_deref();
+            if !super::codec::extension::staples_fit(self.stapled_ocsp_response.as_deref(), crl) {
+                return Err(ConfigError::StaplesTooLarge);
+            }
+            if let Some(crl) = crl {
+                CrlStore::from_staple(crl).map_err(ConfigError::StapledCrl)?;
+            }
+        }
         Ok(plan)
     }
 }
@@ -1131,7 +1170,7 @@ impl VersionPlan {
 /// A [`Config`] that cannot be used, refused by [`ConfigBuilder::build`]
 /// and by the connection constructors (as
 /// [`Error::Config`](super::Error::Config)).
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ConfigError {
     /// The connector has neither bundled nor explicit trust.
@@ -1167,8 +1206,8 @@ pub enum ConfigError {
     /// [`ConfigBuilder::platform_verifier`] delegates trust to the platform,
     /// and something else that decides trust is also configured: roots,
     /// distrust entries, CRLs, a pinned verification time, a non-default
-    /// signature policy, a certificate verifier, raw public keys or external
-    /// PSKs.
+    /// signature policy, a certificate verifier, raw public keys, external
+    /// PSKs or, where TLS 1.3 is offered, a request for a stapled CRL.
     PlatformVerifierConflict,
     /// A server role was asked for without an identity, and the
     /// configuration is not a TLS 1.3 server serving external PSKs only.
@@ -1177,11 +1216,22 @@ pub enum ConfigError {
     /// server ([`ConfigBuilder::server_cert_type_preference`]), without
     /// naming one ([`ConfigBuilder::add_expected_raw_public_key`]).
     MissingRawPublicKeyPin,
+    /// [`ConfigBuilder::stapled_crl`] is no CRL a client of this crate would
+    /// read, and why not.
+    StapledCrl(super::StoreError),
+    /// The stapled CRL and OCSP response do not fit into the leaf's extensions
+    /// in a TLS 1.3 `Certificate` message: 65535 bytes, with 4 bytes of
+    /// framing for the CRL and 8 for the response.
+    StaplesTooLarge,
 }
 
 impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
+        let text = match self {
+            ConfigError::StapledCrl(refusal) => {
+                return write!(f, "stapled_crl cannot be used: {refusal}");
+            }
+            ConfigError::StaplesTooLarge => "the stapled CRL and OCSP response are too large",
             ConfigError::InvalidServerName => "invalid TLS server name",
             ConfigError::MissingTrust => "enable webpki-roots or provide explicit trust",
             ConfigError::UnsupportedVersion => {
@@ -1213,7 +1263,8 @@ impl core::fmt::Display for ConfigError {
             ConfigError::MissingRawPublicKeyPin => {
                 "a client that offers raw public keys needs the keys to expect"
             }
-        })
+        };
+        f.write_str(text)
     }
 }
 
@@ -1522,7 +1573,33 @@ impl ConfigBuilder {
         self.inner.client_auth = Some(auth);
         self
     }
-    /// TLS 1.3 server: DER bytes of a CRL to staple to the leaf cert.
+    /// TLS 1.3 client: ask the server to staple a CRL to its certificate, off
+    /// by default. The extension is this crate's own, so only a server of this
+    /// crate with a [`stapled_crl`](Self::stapled_crl) answers. TLS 1.2 has no
+    /// place for it.
+    ///
+    /// This is a request and no more: a server that sends none is accepted. The
+    /// built-in verification counts one that is sent beside
+    /// [`crls`](Self::crls), and refuses a server that passes every other check
+    /// but sends one that cannot be read, with
+    /// [`Error::StapledCrlInvalid`](super::Error::StapledCrlInvalid).
+    ///
+    /// A resumed handshake brings no new CRL, though the request goes out with
+    /// an offered session too. The CRL the session came with, if any, is
+    /// checked again before the session is offered, under the trust configured
+    /// then and even with this option off.
+    pub fn request_stapled_crl(mut self, request: bool) -> Self {
+        self.inner.request_stapled_crl = request;
+        self
+    }
+    /// TLS 1.3 server: DER bytes of a CRL to staple to the leaf cert, for
+    /// clients that [ask for one](Self::request_stapled_crl).
+    ///
+    /// [`build`](Self::build) refuses a CRL that [`CrlStore::add_der`] refuses
+    /// or that does not fit the message. Whether the clients can use it (its
+    /// issuer, its dates, its signature) is not checked here. A client that
+    /// cannot, and has no other usable CRL of that issuer, refuses the
+    /// certificates the issuer signed.
     pub fn stapled_crl(mut self, der: Vec<u8>) -> Self {
         self.inner.stapled_crl = Some(der);
         self
@@ -1928,14 +2005,14 @@ mod tests {
         let chain = chain_for(&key);
         let external =
             |schemes| Config::builder().identity(chain.clone(), SigningKey::External { schemes });
-        let reason = ConfigError::ExternalSigningRequiresTls13;
+        let reason = || ConfigError::ExternalSigningRequiresTls13;
         for max in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
             assert_eq!(
                 external(vec![SignatureScheme(0x0807)])
                     .max_version(max)
                     .build()
                     .err(),
-                Some(reason)
+                Some(reason())
             );
             let plugin = Arc::new(LocalSigner::new(SigningKey::Ed25519(key.clone())));
             assert_eq!(
@@ -1944,7 +2021,7 @@ mod tests {
                     .private_key(chain.clone(), plugin)
                     .build()
                     .err(),
-                Some(reason)
+                Some(reason())
             );
         }
         for schemes in [
@@ -1965,8 +2042,14 @@ mod tests {
             .build()
             .unwrap();
         cfg.edit(|c| c.min_version = ProtocolVersion::TLSv1_2);
-        assert_eq!(Connection::client(&cfg).err(), Some(Error::Config(reason)));
-        assert_eq!(Connection::server(&cfg).err(), Some(Error::Config(reason)));
+        assert_eq!(
+            Connection::client(&cfg).err(),
+            Some(Error::Config(reason()))
+        );
+        assert_eq!(
+            Connection::server(&cfg).err(),
+            Some(Error::Config(reason()))
+        );
     }
 
     /// `try_private_key` checks the SPKI a `HandshakeSigner` declares

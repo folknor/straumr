@@ -570,11 +570,13 @@ impl Connection {
         let evidence = if self.resumed() {
             capture.offered.clone()?
         } else {
+            let peer = self.established();
             Arc::new(Evidence {
                 issued: capture.issued,
                 verified: capture.verified,
                 chain: self.peer_certificates().cloned(),
-                staple: self.peer_ocsp_response().map(<[u8]>::to_vec),
+                ocsp: self.peer_ocsp_response().map(<[u8]>::to_vec),
+                crl: peer.and_then(|p| p.peer_stapled_crl).map(<[u8]>::to_vec),
             })
         };
         Some(ResumptionSession(kind, evidence))
@@ -888,7 +890,7 @@ impl Connection {
     /// completed, like [`peer_certificates`](Self::peer_certificates).
     pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
         if let Some(e) = self.resumed_evidence() {
-            return e.staple.as_deref();
+            return e.ocsp.as_deref();
         }
         self.established()?.peer_ocsp_response
     }
