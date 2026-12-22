@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::SessionTimeout;
-use crate::error::{Error, Failure, Result};
+use crate::error::{Error, Failure, RequiredBy, Result, Setting, SettingFault};
 use crate::process::HostKeyLog;
 #[cfg(test)]
 use crate::process::ProcessFailure;
@@ -29,16 +29,18 @@ impl Secret {
 
     /// OpenSSH readpass.c ssh_askpass reads one line of at most 1023 bytes and drops the rest without
     /// a word, so anything longer would be sent wrong.
-    fn checked(&self) -> Result<&str> {
-        if self.0.is_empty() {
-            return Err(config("the password or passphrase is empty"));
-        }
-        if self.0.len() > 1023 || self.0.contains(['\r', '\n', '\0']) {
-            return Err(config(
-                "ssh cannot take a password or passphrase over 1023 bytes or with a line break",
-            ));
-        }
-        Ok(&self.0)
+    fn checked(&self, setting: Setting) -> Result<&str> {
+        const MAX: usize = 1023;
+        let fault = if self.0.is_empty() {
+            SettingFault::Empty
+        } else if self.0.len() > MAX {
+            SettingFault::TooLong { max: MAX }
+        } else if self.0.contains(['\r', '\n', '\0']) {
+            SettingFault::LineBreakOrNul
+        } else {
+            return Ok(&self.0);
+        };
+        Err(Error::config(setting, fault))
     }
 }
 
@@ -335,7 +337,7 @@ impl SshConfig {
         self
     }
 
-    /// The `ssh` program to run. By default `/usr/bin/ssh` if it exists, or
+    /// The `ssh` program to run. By default `/usr/bin/ssh` if it can be run, or
     /// else the first in `PATH`.
     ///
     /// With a shell script here, a password or passphrase needs
@@ -382,10 +384,7 @@ impl SshConfig {
     pub fn validate(&self) -> Result<ValidatedSshConfig> {
         let mut config = self.clone();
         let program = config.ssh_program();
-        let resolved = resolve_program(&program).ok_or_else(|| {
-            self::config(format!("cannot resolve SSH program {}", program.display()))
-        })?;
-        config.program = Some(resolved);
+        config.program = Some(resolve_program(&program)?);
         let mut command = config.command(SessionTimeout::new(Duration::from_secs(1))?)?;
         if matches!(command.environment, Environment::Inherit) {
             command.environment = Environment::Snapshot(std::env::vars_os().collect());
@@ -405,7 +404,7 @@ impl SshConfig {
             SshConfigFile::File(path) => {
                 args.extend([
                     OsString::from("-F"),
-                    readable(path, "the configuration file")?.into_os_string(),
+                    readable(path, Setting::ConfigFile)?.into_os_string(),
                 ]);
             }
         }
@@ -452,10 +451,10 @@ impl SshConfig {
         }
         if let Some(path) = &self.known_hosts {
             let path = match self.host_key_policy {
-                HostKeyPolicy::Strict => readable(path, "the known hosts file")?,
-                HostKeyPolicy::AcceptNew => absolute(path)?,
+                HostKeyPolicy::Strict => readable(path, Setting::KnownHosts)?,
+                HostKeyPolicy::AcceptNew => absolute(path, Setting::KnownHosts)?,
             };
-            set("UserKnownHostsFile", &quote(&path)?);
+            set("UserKnownHostsFile", &quote(&path, Setting::KnownHosts)?);
             set("GlobalKnownHostsFile", null_device());
             set("KnownHostsCommand", "none");
         }
@@ -467,18 +466,18 @@ impl SshConfig {
                 set("PreferredAuthentications", "password");
                 set("NumberOfPasswordPrompts", "1");
                 let Some(user) = &self.user else {
-                    return Err(config("a password needs a user name"));
+                    return Err(required(Setting::User, RequiredBy::Password));
                 };
                 prompts = password_prompts(user, &name);
                 Some(secret)
             }
             Auth::Key { path, passphrase } => {
-                let path = readable(path, "the private key")?;
+                let path = readable(path, Setting::PrivateKey)?;
                 set("PreferredAuthentications", "publickey");
                 set("IdentitiesOnly", "yes");
                 set("IdentityAgent", "none");
                 set("NumberOfPasswordPrompts", "1");
-                set("IdentityFile", &quote(&path)?);
+                set("IdentityFile", &quote(&path, Setting::PrivateKey)?);
                 if passphrase.is_some() {
                     prompts = passphrase_prompts(&path)?;
                 }
@@ -486,19 +485,31 @@ impl SshConfig {
             }
         };
         set("BatchMode", if secret.is_some() { "no" } else { "yes" });
-        for (name, value) in &self.options {
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return Err(config(format!("{name:?} is not the name of an option")));
+        for (index, (name, value)) in self.options.iter().enumerate() {
+            if name.is_empty() {
+                return Err(Error::config(
+                    Setting::OptionName(index),
+                    SettingFault::Empty,
+                ));
+            }
+            if !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(Error::config(
+                    Setting::OptionName(index),
+                    SettingFault::NotAlphanumeric,
+                ));
             }
             if value.contains(['\r', '\n', '\0']) {
-                return Err(config(format!("the value of {name} holds a line break")));
+                return Err(Error::config(
+                    Setting::OptionValue(index),
+                    SettingFault::LineBreakOrNul,
+                ));
             }
             set(name, value);
         }
 
         if let Some(port) = self.port {
             if port == 0 {
-                return Err(config("port 0 cannot be connected to"));
+                return Err(Error::config(Setting::Port, SettingFault::OutOfRange));
             }
             args.extend([OsString::from("-p"), OsString::from(port.to_string())]);
         }
@@ -528,7 +539,7 @@ impl SshConfig {
             Some(path) => path.clone(),
             None => {
                 let usual = PathBuf::from("/usr/bin/ssh");
-                if executable(&usual) {
+                if executable(&usual, Setting::Program).is_ok() {
                     usual
                 } else {
                     PathBuf::from("ssh")
@@ -580,32 +591,31 @@ impl SshConfig {
             return Ok(());
         };
         if let Some(program) = &self.askpass {
-            overrides.push(("SSH_ASKPASS".into(), absolute(program)?.into_os_string()));
+            let program = absolute(program, Setting::Askpass)?;
+            overrides.push(("SSH_ASKPASS".into(), program.into_os_string()));
             return Ok(());
         }
-        let value = secret.checked()?;
+        // The secret, and what its prompt is made of besides the checked host.
+        let (kind, asked) = match self.auth {
+            Auth::Key { .. } => (Setting::Passphrase, Setting::PrivateKey),
+            Auth::Default | Auth::Password(_) => (Setting::Password, Setting::User),
+        };
+        let value = secret.checked(kind)?;
+        let needed = |by| required(Setting::Askpass, by);
         if !isolated {
-            return Err(config(
-                "with a configuration file, a password or passphrase needs an askpass program",
-            ));
+            return Err(needed(RequiredBy::ConfigFile));
         }
-        let printenv = printenv_program().ok_or_else(|| {
-            config("there is no printenv here; a password or passphrase needs an askpass program")
-        })?;
+        let printenv = printenv_program().ok_or_else(|| needed(RequiredBy::NoBuiltInAskpass))?;
         if prompts.iter().any(|prompt| prompt.contains('=')) {
-            return Err(config(
-                "with '=' in the user name or key path, a secret needs an askpass program",
-            ));
+            return Err(needed(RequiredBy::EqualsSign(asked)));
         }
         let leaks = |(name, _): &(String, String)| {
             ["SendEnv", "Include"]
                 .iter()
                 .any(|bad| name.eq_ignore_ascii_case(bad))
         };
-        if self.options.iter().any(leaks) {
-            return Err(config(
-                "with SendEnv or Include, a password or passphrase needs an askpass program",
-            ));
+        if let Some(index) = self.options.iter().position(leaks) {
+            return Err(needed(RequiredBy::LeakingOption(index)));
         }
         overrides.push(("SSH_ASKPASS".into(), printenv.as_os_str().to_owned()));
         for prompt in prompts {
@@ -626,10 +636,11 @@ fn password_prompts(user: &str, host: &str) -> Vec<String> {
 
 /// Mirrors OpenSSH sshconnect2.c load_identity_file, including the older byte cut.
 fn passphrase_prompts(path: &Path) -> Result<Vec<String>> {
-    let path = text(path)?;
+    let path = text(path, Setting::PrivateKey)?;
     if path.len() > 100 && !path.is_char_boundary(100) {
-        return Err(config(
-            "the path of the key has a character across byte 100, where ssh cuts its prompt",
+        return Err(Error::config(
+            Setting::PrivateKey,
+            SettingFault::CutByPrompt,
         ));
     }
     Ok(vec![
@@ -648,31 +659,48 @@ fn cut(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-fn resolve_program(program: &Path) -> Option<PathBuf> {
-    if program.components().count() != 1 {
-        return absolute(program).ok().filter(|path| executable(path));
+fn resolve_program(program: &Path) -> Result<PathBuf> {
+    let setting = Setting::Program;
+    if program.as_os_str().is_empty() {
+        return Err(Error::config(setting, SettingFault::Empty));
     }
-    let search_path = std::env::var_os("PATH")?;
-    std::env::split_paths(&search_path).find_map(|dir| {
-        let mut candidate = absolute(&dir.join(program)).ok()?;
-        if cfg!(windows) && candidate.extension().is_none() {
-            candidate.set_extension("exe");
-        }
-        executable(&candidate).then_some(candidate)
-    })
+    // Only a bare name is searched for, which `/`, `..` and `name/` are not.
+    if program.file_name() != Some(program.as_os_str()) {
+        let path = absolute(program, setting)?;
+        executable(&path, setting)?;
+        return Ok(path);
+    }
+    // One place without it says nothing about the next, so the reasons of
+    // the single places are not reported.
+    let found = |search_path: OsString| {
+        std::env::split_paths(&search_path).find_map(|dir| {
+            let mut candidate = absolute(&dir.join(program), setting).ok()?;
+            if cfg!(windows) && candidate.extension().is_none() {
+                candidate.set_extension("exe");
+            }
+            executable(&candidate, setting).ok().map(|()| candidate)
+        })
+    };
+    std::env::var_os("PATH")
+        .and_then(found)
+        .ok_or_else(|| Error::config(setting, SettingFault::ProgramNotFound))
 }
 
-fn executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|metadata| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return false;
-            }
+fn executable(path: &Path, setting: Setting) -> Result<()> {
+    let metadata = path
+        .metadata()
+        .map_err(|source| Error::unreadable(setting, source))?;
+    if !metadata.is_file() {
+        return Err(Error::config(setting, SettingFault::NotAFile));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(Error::config(setting, SettingFault::NotExecutable));
         }
-        metadata.is_file()
-    })
+    }
+    Ok(())
 }
 
 fn printenv_program() -> Option<&'static Path> {
@@ -684,11 +712,11 @@ fn printenv_program() -> Option<&'static Path> {
     ["/usr/bin/printenv", "/bin/printenv"]
         .into_iter()
         .map(Path::new)
-        .find(|path| executable(path))
+        .find(|path| executable(path, Setting::Askpass).is_ok())
 }
 
-fn config(text: impl Into<String>) -> Error {
-    Error::InvalidConfig(text.into())
+fn required(setting: Setting, by: RequiredBy) -> Error {
+    Error::config(setting, SettingFault::Required(by))
 }
 
 fn null_device() -> &'static str {
@@ -697,6 +725,9 @@ fn null_device() -> &'static str {
 
 /// `ssh` also takes `user@host` and `ssh://` here. Neither gets through.
 fn check_host(host: &str) -> Result<()> {
+    if host.is_empty() {
+        return Err(Error::config(Setting::Host, SettingFault::Empty));
+    }
     let valid = if host.contains(':') {
         let (address, scope) = host.split_once('%').unwrap_or((host, "0"));
         address.parse::<Ipv6Addr>().is_ok()
@@ -715,55 +746,56 @@ fn check_host(host: &str) -> Result<()> {
     if valid {
         Ok(())
     } else {
-        Err(config(format!("{host:?} is not a host name or address")))
+        Err(Error::config(Setting::Host, SettingFault::NotAHost))
     }
 }
 
 /// The characters refused here are those `ssh` refuses too.
 fn check_user(user: &str) -> Result<()> {
     let bad = |c: char| c.is_control() || "'`\";&<>|(){}$".contains(c);
-    if user.is_empty() || user.starts_with('-') || user.ends_with('\\') || user.contains(bad) {
-        return Err(config(format!("{user:?} is not a usable user name")));
+    if user.is_empty() {
+        return Err(Error::config(Setting::User, SettingFault::Empty));
+    }
+    if user.starts_with('-') || user.ends_with('\\') || user.contains(bad) {
+        return Err(Error::config(Setting::User, SettingFault::UnsafeText));
     }
     Ok(())
 }
 
 /// An absolute path cannot start with `-` or `~`, or be the word `none`.
-fn absolute(path: &Path) -> Result<PathBuf> {
-    std::path::absolute(path)
-        .map_err(|error| config(format!("the path {} is unusable: {error}", path.display())))
+fn absolute(path: &Path, setting: Setting) -> Result<PathBuf> {
+    let mut absolute =
+        std::path::absolute(path).map_err(|source| Error::unresolved(setting, source))?;
+    // `file/.` names no file. The standard library drops the dot, but keeps a
+    // slash, which says the same.
+    if path.as_os_str().as_encoded_bytes().ends_with(b"/.") {
+        absolute.push("");
+    }
+    Ok(absolute)
 }
 
 /// Check now what `ssh` would only mention in passing.
-fn readable(path: &Path, what: &str) -> Result<PathBuf> {
-    let path = absolute(path)?;
+fn readable(path: &Path, setting: Setting) -> Result<PathBuf> {
+    let path = absolute(path, setting)?;
+    let unreadable = |source| Error::unreadable(setting, source);
     // Opening something like a named pipe could block.
-    let result = std::fs::metadata(&path).and_then(|meta| {
-        if meta.is_file() {
-            std::fs::File::open(&path).map(drop)
-        } else {
-            Err(std::io::Error::other("not a regular file"))
-        }
-    });
-    match result {
-        Ok(()) => Ok(path),
-        Err(error) => Err(config(format!(
-            "cannot read {what} {}: {error}",
-            path.display()
-        ))),
+    if !path.metadata().map_err(unreadable)?.is_file() {
+        return Err(Error::config(setting, SettingFault::NotAFile));
     }
+    std::fs::File::open(&path).map_err(unreadable)?;
+    Ok(path)
 }
 
-fn text(path: &Path) -> Result<&str> {
+fn text(path: &Path, setting: Setting) -> Result<&str> {
     path.to_str()
-        .ok_or_else(|| config(format!("the path {} is not UTF-8", path.display())))
+        .ok_or_else(|| Error::config(setting, SettingFault::NotUtf8))
 }
 
 /// A path as one word for the option parser, safe from its expansions.
-fn quote(path: &Path) -> Result<String> {
-    let path = text(path)?;
+fn quote(path: &Path, setting: Setting) -> Result<String> {
+    let path = text(path, setting)?;
     if path.contains(|c: char| c.is_control()) || path.contains("${") {
-        return Err(config(format!("ssh cannot take the path {path:?}")));
+        return Err(Error::config(setting, SettingFault::UnquotablePath));
     }
     let mut quoted = String::from("\"");
     for c in path.chars() {
@@ -836,19 +868,218 @@ mod tests {
         }
     }
 
+    /// Any setting can be given a whole URL by mistake. The error says which
+    /// setting it was and what is wrong, and nothing of the text.
+    #[test]
+    fn refused_settings_are_named_and_never_quoted() {
+        use crate::Sftp;
+        use SettingFault as Fault;
+
+        const PASTED: &str = "ssh://u5er:pa55word@h0st/pa7h?t0ken=qu3ry";
+        const MARKERS: [&str; 6] = ["u5er", "pa55word", "h0st", "pa7h", "t0ken", "qu3ry"];
+        let config = || SshConfig::new("h");
+        let secret = |text: &str| config().user("u5er").auth(Auth::Password(text.into()));
+        let key = |path: &str| {
+            config().auth(Auth::Key {
+                path: path.into(),
+                passphrase: Some("pa55word\n".into()),
+            })
+        };
+        let refused = |config: SshConfig| {
+            let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
+            config.command(timeout).unwrap_err()
+        };
+        let own = std::env::current_exe().unwrap();
+        let own = own.to_str().unwrap();
+        let needs = |by| (Setting::Askpass, Fault::Required(by));
+        let pasted_with = |end: &str| format!("{PASTED}{end}");
+
+        let mut cases = vec![
+            (refused(SshConfig::new("")), (Setting::Host, Fault::Empty)),
+            (
+                refused(SshConfig::new(PASTED)),
+                (Setting::Host, Fault::NotAHost),
+            ),
+            (
+                refused(config().port(0)),
+                (Setting::Port, Fault::OutOfRange),
+            ),
+            (refused(config().user("")), (Setting::User, Fault::Empty)),
+            (
+                refused(config().user(pasted_with(";"))),
+                (Setting::User, Fault::UnsafeText),
+            ),
+            (
+                refused(config().auth(Auth::Password("pa55word".into()))),
+                (Setting::User, Fault::Required(RequiredBy::Password)),
+            ),
+            (refused(secret("")), (Setting::Password, Fault::Empty)),
+            (
+                refused(secret(&pasted_with("\0"))),
+                (Setting::Password, Fault::LineBreakOrNul),
+            ),
+            (
+                refused(secret(&PASTED.repeat(30))),
+                (Setting::Password, Fault::TooLong { max: 1023 }),
+            ),
+            (
+                refused(key(own)),
+                (Setting::Passphrase, Fault::LineBreakOrNul),
+            ),
+            (
+                refused(key(PASTED)),
+                (Setting::PrivateKey, Fault::Unreadable),
+            ),
+            (
+                refused(config().known_hosts(PASTED)),
+                (Setting::KnownHosts, Fault::Unreadable),
+            ),
+            (
+                refused(config().known_hosts(std::env::temp_dir())),
+                (Setting::KnownHosts, Fault::NotAFile),
+            ),
+            (
+                refused(
+                    config()
+                        .known_hosts("pa7h${qu3ry}")
+                        .host_key_policy(HostKeyPolicy::AcceptNew),
+                ),
+                (Setting::KnownHosts, Fault::UnquotablePath),
+            ),
+            (
+                refused(config().config_file(SshConfigFile::File(PASTED.into()))),
+                (Setting::ConfigFile, Fault::Unreadable),
+            ),
+            (
+                refused(secret("pa55word").askpass("")),
+                (Setting::Askpass, Fault::Unresolved),
+            ),
+            (
+                refused(secret("pa55word").config_file(SshConfigFile::User)),
+                needs(RequiredBy::ConfigFile),
+            ),
+            (
+                refused(config().option("", PASTED)),
+                (Setting::OptionName(0), Fault::Empty),
+            ),
+            (
+                refused(config().option("Good", PASTED).option(PASTED, PASTED)),
+                (Setting::OptionName(1), Fault::NotAlphanumeric),
+            ),
+            (
+                refused(config().option("t0ken", pasted_with("\n"))),
+                (Setting::OptionValue(0), Fault::LineBreakOrNul),
+            ),
+            (
+                config().program("").validate().unwrap_err(),
+                (Setting::Program, Fault::Empty),
+            ),
+            (
+                config().program(PASTED).validate().unwrap_err(),
+                (Setting::Program, Fault::Unreadable),
+            ),
+            (
+                config()
+                    .program(std::env::temp_dir())
+                    .validate()
+                    .unwrap_err(),
+                (Setting::Program, Fault::NotAFile),
+            ),
+            (
+                config().program("qu3ry").validate().unwrap_err(),
+                (Setting::Program, Fault::ProgramNotFound),
+            ),
+            (
+                config().program("..").validate().unwrap_err(),
+                (Setting::Program, Fault::NotAFile),
+            ),
+        ];
+        if cfg!(unix) {
+            for path in [format!("{own}/."), format!("{own}/")] {
+                cases.push((
+                    config().program(&path).validate().unwrap_err(),
+                    (Setting::Program, Fault::Unreadable),
+                ));
+                cases.push((
+                    refused(config().known_hosts(&path)),
+                    (Setting::KnownHosts, Fault::Unreadable),
+                ));
+            }
+            let cut = format!("/{}é", "x".repeat(98));
+            assert!(matches!(
+                passphrase_prompts(Path::new(&cut)),
+                Err(Error::InvalidConfig(error)) if error.fault() == Fault::CutByPrompt
+            ));
+            cases.extend([
+                (
+                    refused(secret("pa55word").user("u5er=x")),
+                    needs(RequiredBy::EqualsSign(Setting::User)),
+                ),
+                (
+                    refused(
+                        secret("pa55word")
+                            .option("Good", PASTED)
+                            .option("sendenv", PASTED),
+                    ),
+                    needs(RequiredBy::LeakingOption(1)),
+                ),
+            ]);
+        }
+        let quiet = |shown: String| {
+            for marker in MARKERS {
+                assert!(!shown.contains(marker), "{shown}");
+            }
+        };
+        let check = |error: Error| {
+            quiet(format!("{error} {error:?} {error:#?}"));
+            let error = std::io::Error::from(error);
+            quiet(format!("{error} {error:?} {error:#?}"));
+            error.kind()
+        };
+        for (error, expected) in cases {
+            let Error::InvalidConfig(invalid) = &error else {
+                panic!("{error:?}");
+            };
+            assert_eq!((invalid.setting(), invalid.fault()), expected);
+            let cause = std::error::Error::source(&error);
+            if matches!(expected.1, Fault::Unresolved | Fault::Unreadable) {
+                assert!(cause.unwrap().is::<std::io::Error>(), "{error}");
+            } else {
+                assert!(cause.is_none(), "{error}");
+            }
+            assert_eq!(check(error), std::io::ErrorKind::InvalidInput);
+        }
+        // Even a cause that quotes the text is only there for who asks for it.
+        let quoting = std::io::Error::other(PASTED);
+        let error = Error::unreadable(Setting::PrivateKey, quoting);
+        let cause = std::error::Error::source(&error).unwrap();
+        assert_eq!(cause.to_string(), PASTED);
+        assert!(format!("{error:?}").contains("Other"), "{error:?}");
+        check(error);
+        // Without `validate`, a program is found missing when it is started.
+        let error = Sftp::connect(&config().program(PASTED)).unwrap_err();
+        assert!(matches!(error, Error::Spawn { .. }), "{error}");
+        check(error);
+    }
+
     #[test]
     fn paths_are_one_literal_word() {
         assert_eq!(
-            quote(Path::new(r#"/a b/%h "x" \ #~"#)).unwrap(),
+            quote(Path::new(r#"/a b/%h "x" \ #~"#), Setting::PrivateKey).unwrap(),
             r#""/a b/%%h \"x\" \\ #~""#
         );
-        assert!(quote(Path::new("/a/${HOME}")).is_err());
-        assert!(quote(Path::new("/a\nb")).is_err());
+        for bad in ["/a/${HOME}", "/a\nb"] {
+            assert!(quote(Path::new(bad), Setting::PrivateKey).is_err());
+        }
     }
 
     #[test]
     fn secrets_ssh_would_garble_are_refused() {
-        assert!(Secret::new("x".repeat(1023)).checked().is_ok());
+        assert!(
+            Secret::new("x".repeat(1023))
+                .checked(Setting::Password)
+                .is_ok()
+        );
         for bad in [
             String::new(),
             "x".repeat(1024),
@@ -856,7 +1087,7 @@ mod tests {
             "a\rb".into(),
             "a\0".into(),
         ] {
-            assert!(Secret::new(bad).checked().is_err());
+            assert!(Secret::new(bad).checked(Setting::Password).is_err());
         }
         assert_eq!(format!("{:?}", Secret::new("hunter2")), "Secret(..)");
     }
@@ -920,10 +1151,12 @@ mod tests {
             .into_command();
         assert!(command.get_args().any(|arg| arg == "ConnectTimeout=2"));
         let start = std::time::Instant::now();
-        assert_eq!(
-            crate::types::deadline(start, SessionTimeout::new(timeout).unwrap()).unwrap() - start,
-            timeout
+        let end = crate::types::deadline(
+            start,
+            SessionTimeout::new(timeout).unwrap(),
+            Setting::ConnectTimeout,
         );
+        assert_eq!(end.unwrap() - start, timeout);
         assert!(SessionTimeout::new(Duration::ZERO).is_err());
         assert!(SessionTimeout::new(crate::types::MAX_TIMEOUT + timeout).is_err());
     }

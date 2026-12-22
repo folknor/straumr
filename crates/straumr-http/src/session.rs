@@ -564,7 +564,7 @@ mod pipe {
         outcome: std::sync::OnceLock<Dispatch>,
     }
     impl Progress {
-        pub(super) fn finish(&self, dispatch: Dispatch) {
+        pub(crate) fn finish(&self, dispatch: Dispatch) {
             self.outcome.get_or_init(|| dispatch);
         }
         pub(crate) fn failure(&self) -> Dispatch {

@@ -151,11 +151,7 @@ pub(crate) fn prepare_process(
     command: &mut std::process::Command,
 ) -> impl Fn(std::io::Error) -> crate::Error + use<> {
     pipe_stdio(command);
-    let program = command.get_program().to_owned();
-    move |source| crate::Error::Spawn {
-        program: program.clone(),
-        source,
-    }
+    |source| crate::Error::Spawn { source }
 }
 
 pub(crate) struct HostKeyLog(std::path::PathBuf);

@@ -67,6 +67,11 @@ refuses unless the account accepts one.
 `Sftp::from_io` takes any reader and writer, and `Sftp::from_command` any
 program that speaks SFTP.
 
+A setting that the checks before the start refuse is `Error::InvalidConfig`. It
+names the setting and the rule it broke, and never the value, since a password or
+a whole URL can end up in any setting by mistake. `SshConfig::validate` checks the
+`ssh` program too. Without it, one that cannot be run is `Error::Spawn`.
+
 ## Time limits
 
 `SessionTimeout::new` checks each duration before connecting. It must be

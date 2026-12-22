@@ -217,6 +217,226 @@ pub enum Capability {
     OpenFileSize,
 }
 
+/// The setting that an [`InvalidConfig`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Setting {
+    /// The host.
+    Host,
+    /// The port.
+    Port,
+    /// The remote user name.
+    User,
+    /// The password.
+    Password,
+    /// The passphrase of the private key.
+    Passphrase,
+    /// The path of the private key.
+    PrivateKey,
+    /// The path of the known hosts file.
+    KnownHosts,
+    /// The path of the `ssh` configuration file.
+    ConfigFile,
+    /// The `ssh` program.
+    Program,
+    /// The askpass program.
+    Askpass,
+    /// The name of an extra option, by its position, counting from 0.
+    OptionName(usize),
+    /// The value of an extra option, by its position, counting from 0.
+    OptionValue(usize),
+    /// A timeout, before it is known which one it will be.
+    Timeout,
+    /// The timeout for connecting.
+    ConnectTimeout,
+    /// The timeout for waiting without progress.
+    IdleTimeout,
+    /// The timeout for closing.
+    ShutdownTimeout,
+    /// The timeout for collecting status and stderr.
+    LastWordsTimeout,
+}
+
+impl fmt::Display for Setting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Host => "the host",
+            Self::Port => "the port",
+            Self::User => "the user name",
+            Self::Password => "the password",
+            Self::Passphrase => "the passphrase",
+            Self::PrivateKey => "the private key file",
+            Self::KnownHosts => "the known hosts file",
+            Self::ConfigFile => "the configuration file",
+            Self::Program => "the SSH program",
+            Self::Askpass => "the askpass program",
+            Self::OptionName(index) => return write!(f, "the name of extra option #{index}"),
+            Self::OptionValue(index) => return write!(f, "the value of extra option #{index}"),
+            Self::Timeout => "the timeout",
+            Self::ConnectTimeout => "the connect timeout",
+            Self::IdleTimeout => "the idle timeout",
+            Self::ShutdownTimeout => "the shutdown timeout",
+            Self::LastWordsTimeout => "the last words timeout",
+        })
+    }
+}
+
+/// The rule that a setting broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SettingFault {
+    /// It is empty.
+    Empty,
+    /// It is neither a host name nor an address. A URL, `user@host` and
+    /// `host:port` are not accepted.
+    NotAHost,
+    /// It starts with `-`, ends with a backslash, or holds a character that
+    /// `ssh` refuses in a user name.
+    UnsafeText,
+    /// It holds something other than ASCII letters and digits.
+    NotAlphanumeric,
+    /// It holds a line break or a NUL.
+    LineBreakOrNul,
+    /// It has more than `max` bytes.
+    TooLong {
+        /// The most bytes there can be.
+        max: usize,
+    },
+    /// The number is zero or beyond its limit.
+    OutOfRange,
+    /// The deadline is beyond what the clock can represent.
+    BeyondClock,
+    /// The path is not UTF-8.
+    NotUtf8,
+    /// The path holds a control character or `${`, which `ssh` would expand.
+    UnquotablePath,
+    /// The absolute path has a character across byte 100, where `ssh` cuts its
+    /// question for the passphrase.
+    CutByPrompt,
+    /// The path could not be made absolute. The error has the cause.
+    Unresolved,
+    /// The file could not be examined or opened. The error has the cause.
+    Unreadable,
+    /// The path names something other than a regular file.
+    NotAFile,
+    /// The file may not be executed.
+    NotExecutable,
+    /// The search in `PATH` came to no usable program of this name.
+    ProgramNotFound,
+    /// It is not set, and something else needs it.
+    Required(RequiredBy),
+}
+
+impl fmt::Display for SettingFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "is empty",
+            Self::NotAHost => "is not a host name or address",
+            Self::UnsafeText => "is not one that ssh accepts",
+            Self::NotAlphanumeric => "holds more than ASCII letters and digits",
+            Self::LineBreakOrNul => "holds a line break or a NUL",
+            Self::TooLong { max } => return write!(f, "has more than {max} bytes"),
+            Self::OutOfRange => "is out of range",
+            Self::BeyondClock => "ends beyond what the clock can represent",
+            Self::NotUtf8 => "has a path that is not UTF-8",
+            Self::UnquotablePath => "has a path with a control character or \"${\"",
+            Self::CutByPrompt => "has a path with a character across byte 100",
+            Self::Unresolved => "has a path that cannot be made absolute",
+            Self::Unreadable => "cannot be read",
+            Self::NotAFile => "is not a regular file",
+            Self::NotExecutable => "is not executable",
+            Self::ProgramNotFound => "was not found in PATH as a usable program",
+            Self::Required(by) => return write!(f, "is missing, which {by}"),
+        })
+    }
+}
+
+/// What needs a setting that is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequiredBy {
+    /// Logging in with a password, which needs a user name.
+    Password,
+    /// A secret together with a configuration file, whose commands would see
+    /// what the built-in askpass passes on.
+    ConfigFile,
+    /// A secret where the built-in askpass is not available.
+    NoBuiltInAskpass,
+    /// A secret together with a `=` in this setting, or for
+    /// [`Setting::PrivateKey`] in its absolute path. The built-in askpass
+    /// needs a variable with that in its name.
+    EqualsSign(Setting),
+    /// A secret together with `SendEnv` or `Include` as the name of the extra
+    /// option at this position, counting from 0.
+    LeakingOption(usize),
+}
+
+impl fmt::Display for RequiredBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password => f.write_str("a password needs"),
+            Self::ConfigFile => f.write_str("a secret with a configuration file needs"),
+            Self::NoBuiltInAskpass => f.write_str("a secret needs on this system"),
+            Self::EqualsSign(Setting::PrivateKey) => {
+                f.write_str("a secret needs with \"=\" in the absolute path of the private key")
+            }
+            Self::EqualsSign(setting) => write!(f, "a secret needs with \"=\" in {setting}"),
+            Self::LeakingOption(index) => {
+                write!(
+                    f,
+                    "a secret needs with SendEnv or Include as extra option #{index}"
+                )
+            }
+        }
+    }
+}
+
+/// A setting that cannot be used, and the rule it broke.
+///
+/// It never holds the value, a path included: a password or a whole URL can
+/// end up in any setting by mistake.
+pub struct InvalidConfig {
+    setting: Setting,
+    fault: SettingFault,
+    source: Option<io::Error>,
+}
+
+impl InvalidConfig {
+    /// The setting.
+    pub fn setting(&self) -> Setting {
+        self.setting
+    }
+
+    /// The rule it broke. For [`SettingFault::Unresolved`] and
+    /// [`SettingFault::Unreadable`] the source, of this and of the [`Error`]
+    /// around it, is what the system said.
+    pub fn fault(&self) -> SettingFault {
+        self.fault
+    }
+}
+
+impl fmt::Debug for InvalidConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvalidConfig")
+            .field("setting", &self.setting)
+            .field("fault", &self.fault)
+            .field("source", &self.source.as_ref().map(io::Error::kind))
+            .finish()
+    }
+}
+
+impl fmt::Display for InvalidConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.setting, self.fault)
+    }
+}
+
+impl std::error::Error for InvalidConfig {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_ref().map(|source| source as _)
+    }
+}
+
 /// The result of an SFTP operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -298,7 +518,7 @@ impl fmt::Display for Failure {
 #[non_exhaustive]
 pub enum Error {
     /// The connection settings cannot be used. Nothing was started.
-    InvalidConfig(String),
+    InvalidConfig(InvalidConfig),
     /// A remote path is empty or holds a NUL byte. Nothing was sent.
     InvalidPath(&'static str),
     /// The handle belongs to another session.
@@ -307,11 +527,10 @@ pub enum Error {
     CheckpointMismatch,
     /// Could not generate a temporary upload name.
     RandomUnavailable,
-    /// The configured process could not be started.
+    /// Starting the configured process or setting up its pipes failed. Which
+    /// program that was is left out, as is every value in [`InvalidConfig`].
     Spawn {
-        /// Executable supplied to the process driver.
-        program: std::ffi::OsString,
-        /// Process creation error.
+        /// What the system said.
         source: io::Error,
     },
     /// A named SFTP driver thread could not be started.
@@ -388,6 +607,30 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn config(setting: Setting, fault: SettingFault) -> Self {
+        Self::InvalidConfig(InvalidConfig {
+            setting,
+            fault,
+            source: None,
+        })
+    }
+
+    pub(crate) fn unresolved(setting: Setting, source: io::Error) -> Self {
+        Self::InvalidConfig(InvalidConfig {
+            setting,
+            fault: SettingFault::Unresolved,
+            source: Some(source),
+        })
+    }
+
+    pub(crate) fn unreadable(setting: Setting, source: io::Error) -> Self {
+        Self::InvalidConfig(InvalidConfig {
+            setting,
+            fault: SettingFault::Unreadable,
+            source: Some(source),
+        })
+    }
+
     /// Whether a resumable transfer must discard its checkpoint.
     pub fn invalidates_checkpoint(&self) -> bool {
         matches!(self, Self::Changed(_) | Self::SizeMismatch { .. })
@@ -425,13 +668,13 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::InvalidConfig(text) => write!(f, "invalid SSH settings: {text}"),
+            Error::InvalidConfig(invalid) => write!(f, "invalid SFTP settings: {invalid}"),
             Error::RandomUnavailable => f.write_str("temporary upload name entropy unavailable"),
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
             Error::WorkerSpawn { name, source } => write!(f, "cannot start {name}: {source}"),
             Error::ForeignHandle => f.write_str("the file belongs to another session"),
             Error::CheckpointMismatch => f.write_str("the checkpoint is for another file"),
-            Error::Spawn { program, source } => write!(f, "cannot start {program:?}: {source}"),
+            Error::Spawn { source } => write!(f, "cannot start the SFTP process: {source}"),
             Error::Connect(failure) => write!(f, "cannot open an SFTP session: {failure}"),
             Error::HostKey(failure) => write!(f, "host key verification failed: {failure}"),
             Error::Authentication(failure) => write!(f, "authentication failed: {failure}"),
@@ -486,8 +729,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Error::InvalidConfig(invalid) => invalid.source(),
             Error::WorkerSpawn { source, .. }
-            | Error::Spawn { source, .. }
+            | Error::Spawn { source }
             | Error::Local(source)
             | Error::LocalFile { source, .. } => Some(source),
             Error::CommitUnknown { source, .. } => Some(source.as_ref()),
@@ -504,7 +748,7 @@ impl From<Error> for io::Error {
             | Error::ForeignHandle
             | Error::CheckpointMismatch => io::ErrorKind::InvalidInput,
             Error::WorkerSpawn { source, .. }
-            | Error::Spawn { source, .. }
+            | Error::Spawn { source }
             | Error::Local(source)
             | Error::LocalFile { source, .. } => source.kind(),
             Error::Connect(_) | Error::HostKey(_) => io::ErrorKind::ConnectionRefused,

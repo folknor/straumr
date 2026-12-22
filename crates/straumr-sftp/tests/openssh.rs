@@ -21,7 +21,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, pattern, quick};
-use straumr_sftp::{Auth, Error, HostKeyPolicy, SessionOptions, Sftp, SshConfig, SshConfigFile};
+use straumr_sftp::{
+    Auth, Error, HostKeyPolicy, RequiredBy, SessionOptions, Setting, SettingFault as Fault, Sftp,
+    SshConfig, SshConfigFile,
+};
 
 const HOST: &str = "Sftp.Test.Invalid";
 
@@ -231,6 +234,13 @@ fn connect(config: &SshConfig) -> straumr_sftp::Result<Sftp> {
     )
 }
 
+fn refused(error: &Error) -> (Setting, Fault) {
+    match error {
+        Error::InvalidConfig(invalid) => (invalid.setting(), invalid.fault()),
+        error => panic!("{error}"),
+    }
+}
+
 #[test]
 fn a_key_opens_a_working_session() {
     let world = World::new();
@@ -273,7 +283,8 @@ fn validated_reconnect_and_askpass_line_boundary() {
     }
     let too_long = format!("{passphrase}x");
     let error = connect(&world.config(world.key("long", Some(&too_long)))).unwrap_err();
-    assert!(matches!(error, Error::InvalidConfig(_)));
+    let too_long = (Setting::Passphrase, Fault::TooLong { max: 1023 });
+    assert_eq!(refused(&error), too_long);
 }
 
 #[test]
@@ -481,7 +492,8 @@ fn a_configuration_file_is_read_only_on_request() {
     assert!(matches!(error, Error::Authentication(_)), "{error}");
     // The configuration can run programs, which would see the secret.
     let error = connect(&config.auth(Auth::Password("x".into()))).unwrap_err();
-    assert!(matches!(error, Error::InvalidConfig(_)), "{error}");
+    let askpass = Fault::Required(RequiredBy::ConfigFile);
+    assert_eq!(refused(&error), (Setting::Askpass, askpass));
 }
 
 #[test]
@@ -498,35 +510,68 @@ fn unusable_settings_fail_before_anything_runs() {
             .unwrap()
             .success()
     );
-    for (what, config) in [
-        ("host", SshConfig::new("-oProxyCommand=x").program(&program)),
-        ("user", config().user("-oProxyCommand=x")),
-        ("port", config().port(0)),
-        ("key", config().auth(world.key("missing", None))),
+    let needs_askpass = |by| (Setting::Askpass, Fault::Required(by));
+    // `config` has an option of its own in front.
+    for (expected, config) in [
         (
-            "known hosts",
+            (Setting::Host, Fault::NotAHost),
+            SshConfig::new("-oProxyCommand=x").program(&program),
+        ),
+        (
+            (Setting::User, Fault::UnsafeText),
+            config().user("-oProxyCommand=x"),
+        ),
+        ((Setting::Port, Fault::OutOfRange), config().port(0)),
+        (
+            (Setting::PrivateKey, Fault::Unreadable),
+            config().auth(world.key("missing", None)),
+        ),
+        (
+            (Setting::KnownHosts, Fault::Unreadable),
             config().known_hosts(world.dir.path("missing")),
         ),
-        ("directory", config().known_hosts(world.dir.path(""))),
-        ("passphrase", config().auth(locked("a\nb"))),
         (
-            "password",
+            (Setting::KnownHosts, Fault::NotAFile),
+            config().known_hosts(world.dir.path("")),
+        ),
+        (
+            (Setting::Passphrase, Fault::LineBreakOrNul),
+            config().auth(locked("a\nb")),
+        ),
+        (
+            (Setting::User, Fault::Required(RequiredBy::Password)),
             SshConfig::new(HOST)
                 .program(&program)
                 .auth(Auth::Password("x".into())),
         ),
         (
-            "variable",
+            needs_askpass(RequiredBy::EqualsSign(Setting::User)),
             config().user("a=b").auth(Auth::Password("x".into())),
         ),
-        ("option name", config().option("-x", "y")),
-        ("option value", config().option("LogLevel", "x\ny")),
-        ("pipe", config().known_hosts(&pipe)),
-        ("leak", config().auth(locked("x")).option("sendenv", "*")),
+        (
+            (Setting::OptionName(1), Fault::NotAlphanumeric),
+            config().option("-x", "y"),
+        ),
+        (
+            (Setting::OptionValue(1), Fault::LineBreakOrNul),
+            config().option("LogLevel", "x\ny"),
+        ),
+        (
+            (Setting::KnownHosts, Fault::NotAFile),
+            config().known_hosts(&pipe),
+        ),
+        (
+            needs_askpass(RequiredBy::LeakingOption(1)),
+            config().auth(locked("x")).option("sendenv", "*"),
+        ),
     ] {
         let error = connect(&config).unwrap_err();
-        assert!(matches!(error, Error::InvalidConfig(_)), "{what}: {error}");
+        assert_eq!(refused(&error), expected);
     }
+    let plain = world.dir.path("key");
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o600)).unwrap();
+    let error = config().program(plain).validate().unwrap_err();
+    assert_eq!(refused(&error), (Setting::Program, Fault::NotExecutable));
     assert!(!world.dir.path("ran").exists());
 }
 

@@ -549,6 +549,207 @@ fn driver_total_deadline_holds_while_the_peer_goes_on() {
     clock.advance(T);
     let error = Error::from(response.read(&mut [0]).unwrap_err());
     assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+    // Half a body does not become a whole one for a caller that reads on.
+    let again = response.chunk().unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::TotalTimeout);
+}
+
+/// Whichever way the body is read on after a failure, the answer is that same
+/// failure, and never a clean end.
+#[test]
+fn driver_a_failed_body_never_reads_as_complete() {
+    type Ask = fn(&str) -> Request;
+    let get: Ask = |url| Request::get(url).unwrap();
+    let whole = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+    for (wire, ask, reply, kind) in [
+        (
+            u64::MAX,
+            get,
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab",
+            ErrorKind::Truncated,
+        ),
+        (2, get, whole, ErrorKind::Limit),
+        (
+            u64::MAX,
+            |url| {
+                let mut request = Request::get(url).unwrap();
+                request.decoded_limit = Some(DecodedBytes(2));
+                request
+            },
+            whole,
+            ErrorKind::Limit,
+        ),
+        (
+            u64::MAX,
+            get,
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nnope",
+            ErrorKind::Decode,
+        ),
+        // Framed correctly to its end, and shorter than the range it states.
+        (
+            u64::MAX,
+            |url| resume::download(url, 3, "\"one\"").unwrap(),
+            "HTTP/1.1 206 Partial\r\nETag: \"one\"\r\nContent-Range: bytes 3-5/6\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+            ErrorKind::Resume,
+        ),
+    ] {
+        let clock = Manual::new();
+        let (url, t) = server(move |mut s| {
+            head(&mut s);
+            s.write_all(reply.as_bytes()).unwrap();
+        });
+        let mut response = BlockingClient::new(Config {
+            clock: Some(Arc::<Manual>::clone(&clock)),
+            wire_limit: WireBytes(wire),
+            ..setup()
+        })
+        .send(ask(&url))
+        .unwrap();
+        t.join().unwrap();
+        let first = loop {
+            match response.chunk() {
+                Ok(chunk) => assert!(chunk.is_some(), "a clean end instead of {kind:?}"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(first.kind(), kind);
+        // The failure came first, so the total deadline has no say any more.
+        clock.advance(Duration::from_secs(60));
+        let mut data = vec![1; 5];
+        let reads = [
+            Error::from(response.read(&mut []).unwrap_err()),
+            Error::from(response.read(&mut [0; 8]).unwrap_err()),
+            response.chunk_into(&mut data).unwrap_err(),
+            response.chunk().unwrap_err(),
+            response.bytes().unwrap_err(),
+        ];
+        assert!(data.is_empty());
+        let facts = |error: &Error| {
+            let source = std::error::Error::source(error);
+            (
+                (error.kind(), error.dispatch(), error.redirected()),
+                (error.stream(), error.origin().cloned()),
+                source.map(|cause| std::ptr::from_ref(cause).cast::<()>()),
+            )
+        };
+        for error in reads {
+            assert_eq!(facts(&error), facts(&first));
+        }
+    }
+}
+
+/// A body that was read to its end stays at its end, however late it is.
+#[test]
+fn driver_a_complete_body_stays_complete() {
+    let clock = Manual::new();
+    let (url, t) = server(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+    let mut response = BlockingClient::new(Config {
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        ..setup()
+    })
+    .send(Request::get(&url).unwrap())
+    .unwrap();
+    t.join().unwrap();
+    let mut body = Vec::new();
+    response.read_to_end(&mut body).unwrap();
+    assert_eq!(body, b"ok");
+    clock.advance(Duration::from_secs(60));
+    assert_eq!(response.read(&mut [0; 8]).unwrap(), 0);
+    assert!(response.chunk().unwrap().is_none());
+}
+
+/// The stream ends after the failure, also after one that was there before.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_byte_stream_gives_a_failure_once() {
+    use futures_lite::StreamExt;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for failed_before in [false, true] {
+        let (url, t) = server(|mut s| {
+            head(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi")
+                .unwrap();
+        });
+        runtime.block_on(async {
+            let client = Client::tokio(setup());
+            let mut response = client.send(Request::get(&url).unwrap()).await.unwrap();
+            if failed_before {
+                while let Ok(chunk) = response.chunk().await {
+                    assert!(chunk.is_some());
+                }
+                let mut space = [0; 4];
+                let mut space = tokio::io::ReadBuf::new(&mut space);
+                let read = std::future::poll_fn(|cx| {
+                    let response = std::pin::Pin::new(&mut response);
+                    tokio::io::AsyncRead::poll_read(response, cx, &mut space)
+                });
+                let again = Error::from(read.await.unwrap_err());
+                assert_eq!(again.kind(), ErrorKind::Truncated);
+            }
+            let mut stream = std::pin::pin!(response.bytes_stream());
+            let failure = loop {
+                match stream.next().await.expect("a failure before the end") {
+                    Ok(chunk) => assert!(!chunk.is_empty()),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(failure.kind(), ErrorKind::Truncated);
+            assert!(stream.next().await.is_none());
+        });
+        t.join().unwrap();
+    }
+}
+
+/// A field that no list of credentials knows can hold one all the same, and so
+/// can the path or the query of a URL in it.
+#[test]
+fn debug_output_has_header_names_and_no_values() {
+    let mut request = Request::get("http://a/path-token?key=query-token")
+        .unwrap()
+        .header("referer", "http://b/path-token?key=query-token")
+        .unwrap()
+        .bearer("bearer-token")
+        .unwrap();
+    for value in ["first-token", "second-token"] {
+        request
+            .headers
+            .append("x-tenant", http::HeaderValue::from_static(value));
+    }
+    let (url, t) = server(|mut s| {
+        head(&mut s);
+        s.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: /path-token?key=query-token\r\nX-Tenant: first-token\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+    });
+    let response = BlockingClient::new(setup())
+        .send(Request::get(&url).unwrap())
+        .unwrap();
+    t.join().unwrap();
+    for shown in [
+        format!("{request:?}"),
+        format!("{request:#?}"),
+        format!("{:?}", *response),
+        format!("{:#?}", *response),
+    ] {
+        assert!(!shown.contains("token"), "{shown}");
+        assert!(!shown.contains("127.0.0.1"), "{shown}");
+    }
+    // Nothing beside the names either, such as a length.
+    assert_eq!(
+        format!("{request:?}"),
+        r#"Request { method: GET, headers: ["referer", "authorization", "x-tenant", "x-tenant"], .. }"#
+    );
+    let shown = format!("{:?}", *response);
+    let names = r#"headers: ["location", "x-tenant", "content-length"], .. }"#;
+    assert!(shown.ends_with(names), "{shown}");
 }
 /// Reads until the client has had enough. A peer that hung up after a while
 /// could be found gone before the timeout under test is judged.

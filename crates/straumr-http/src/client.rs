@@ -504,14 +504,58 @@ impl Client {
                 headers: head.headers,
                 redirect_refused,
                 progress: head.progress,
-                reader: Some(reader),
-                total: total.alarm(),
-                budget: BodyBudget::new(sent.decoded_limit, expected, cfg.limits.buffered_body),
+                body: ResponseBody::Reading(Reading {
+                    reader,
+                    total: total.alarm(),
+                    budget: BodyBudget::new(sent.decoded_limit, expected, cfg.limits.buffered_body),
+                }),
             });
         }
     }
 }
 
+/// The body as read so far. How it ended is final.
+enum ResponseBody {
+    Reading(Reading),
+    Ended,
+    /// What every later read gives as well: whoever reads on after an error
+    /// must not take the part it has for the whole.
+    Failed(Error),
+}
+
+struct Reading {
+    reader: Reader,
+    total: Alarm,
+    budget: BodyBudget,
+}
+
+impl Reading {
+    /// Read into `out`, which is not empty. Zero is the end of the body, with
+    /// nothing missing.
+    fn poll(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
+        let late = || Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
+        if self.total.cutoff().expired() {
+            return late();
+        }
+        let max = self.budget.probe().min(out.len());
+        let n = match Pin::new(&mut self.reader).poll_read(cx, &mut out[..max]) {
+            // A decoder or a reader can take its time.
+            Poll::Ready(Ok(_)) if self.total.cutoff().expired() => return late(),
+            Poll::Ready(read) => read?,
+            Poll::Pending if self.total.poll(cx).is_ready() => return late(),
+            Poll::Pending => return Poll::Pending,
+        };
+        Poll::Ready(self.budget.accept(n).map(|()| n).map_err(|failure| {
+            Error::new(match failure {
+                BodyFailure::Limit => ErrorKind::Limit,
+                BodyFailure::Short | BodyFailure::Over => ErrorKind::Resume,
+            })
+        }))
+    }
+}
+
+/// Read the body with the methods here or as a reader. A failure that a read
+/// reports is final: every later read gives the same one, and never a clean end.
 pub struct Response {
     origin: Arc<url::Origin>,
     stream: Option<h2::frame::StreamId>,
@@ -523,10 +567,9 @@ pub struct Response {
     /// The reason automatic redirect handling stopped at this response, if refused.
     pub redirect_refused: Option<RedirectRefusal>,
     progress: Arc<session::Progress>,
-    reader: Option<Reader>,
-    total: Alarm,
-    budget: BodyBudget,
+    body: ResponseBody,
 }
+/// Shows the names of the headers and no values.
 impl std::fmt::Debug for Response {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Response")
@@ -575,7 +618,9 @@ impl Response {
         self.buffer().await
     }
     async fn buffer(&mut self) -> Result<Vec<u8>> {
-        self.budget.collecting();
+        if let ResponseBody::Reading(reading) = &mut self.body {
+            reading.budget.collecting();
+        }
         let mut data = Vec::new();
         self.read_to_end(&mut data).await?;
         Ok(data)
@@ -596,50 +641,25 @@ impl AsyncRead for Response {
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let s = self.get_mut();
-        s.poll_body(cx, out)
-            .map_err(|error| io::Error::other(s.failure(error)))
-    }
-}
-
-impl Response {
-    fn poll_body(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
-        if out.is_empty() || self.reader.is_none() {
-            return Poll::Ready(Ok(0));
-        }
-        if self.total.cutoff().expired() {
-            self.reader = None;
-            return Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
-        }
-        let reader = self.reader.as_mut().unwrap();
-        let max = self.budget.probe().min(out.len());
-        let n = match Pin::new(reader).poll_read(cx, &mut out[..max]) {
-            // A decoder or a reader can take its time.
-            Poll::Ready(Ok(_)) if self.total.cutoff().expired() => {
-                self.reader = None;
-                return Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
-            }
-            Poll::Ready(Ok(n)) => n,
-            Poll::Pending if self.total.poll(cx).is_ready() => {
-                self.reader = None;
-                return Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
-            }
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => {
-                self.reader = None;
-                return Poll::Ready(Err(e.into()));
+        let read = match &mut s.body {
+            ResponseBody::Failed(error) => Err(error.clone()),
+            ResponseBody::Ended => Ok(0),
+            ResponseBody::Reading(_) if out.is_empty() => Ok(0),
+            ResponseBody::Reading(reading) => {
+                let read = std::task::ready!(reading.poll(cx, out));
+                if !matches!(read, Ok(1..)) {
+                    // Letting go of the reader ends the exchange. What is known
+                    // after that of how much was sent goes into the error once.
+                    s.body = ResponseBody::Ended;
+                }
+                read.map_err(|error| {
+                    let error = s.failure(error);
+                    s.body = ResponseBody::Failed(error.clone());
+                    error
+                })
             }
         };
-        if n == 0 {
-            self.reader = None;
-        }
-        if let Err(failure) = self.budget.accept(n) {
-            self.reader = None;
-            return Poll::Ready(Err(Error::new(match failure {
-                BodyFailure::Limit => ErrorKind::Limit,
-                BodyFailure::Short | BodyFailure::Over => ErrorKind::Resume,
-            })));
-        }
-        Poll::Ready(Ok(n))
+        Poll::Ready(read.map_err(io::Error::other))
     }
 }
 
@@ -711,13 +731,11 @@ impl BlockingResponse {
 }
 
 impl Response {
+    /// The rest of the body as a stream, which ends after a failure.
     pub fn bytes_stream(self) -> impl futures_lite::Stream<Item = Result<Bytes>> + Send {
-        futures_lite::stream::unfold(self, |mut response| async move {
-            match response.chunk().await {
-                Ok(Some(chunk)) => Some((Ok(Bytes::from(chunk)), response)),
-                Ok(None) => None,
-                Err(e) => Some((Err(e), response)),
-            }
+        futures_lite::stream::try_unfold(self, |mut response| async move {
+            let chunk = response.chunk().await?;
+            Ok(chunk.map(|chunk| (Bytes::from(chunk), response)))
         })
     }
 }
@@ -731,6 +749,44 @@ impl tokio::io::AsyncRead for Response {
         let n = std::task::ready!(AsyncRead::poll_read(self, cx, buf.initialize_unfilled()))?;
         buf.advance(n);
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(all(test, feature = "blocking"))]
+mod body_tests {
+    use super::*;
+
+    /// The connection can go on to learn that all was sent. A failure that was
+    /// already reported does not change with it.
+    #[test]
+    fn a_reported_failure_keeps_its_progress() {
+        let progress = Arc::new(session::Progress::default());
+        let url = Url::parse("http://a.test/").unwrap();
+        let cutoff = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
+        let limit = crate::BufferedBytes(1);
+        let mut response = Response {
+            origin: Arc::new(url.origin()),
+            stream: None,
+            redirected: false,
+            status: StatusCode::OK,
+            url,
+            protocol: Protocol::Http1,
+            headers: HeaderMap::new(),
+            redirect_refused: None,
+            progress: Arc::clone(&progress),
+            body: ResponseBody::Reading(Reading {
+                reader: Box::new(futures_lite::io::Cursor::new(b"ab")),
+                total: cutoff.alarm(),
+                budget: BodyBudget::new(crate::DecodedBytes(1), None, limit),
+            }),
+        };
+        let first = block_on(response.chunk()).unwrap_err();
+        assert_eq!(first.kind(), ErrorKind::Limit);
+        assert_eq!(first.dispatch(), Dispatch::MaybeSent);
+        progress.finish(Dispatch::Sent);
+        let again = block_on(response.chunk()).unwrap_err();
+        assert_eq!(again.kind(), ErrorKind::Limit);
+        assert_eq!(again.dispatch(), Dispatch::MaybeSent);
     }
 }
 

@@ -25,22 +25,19 @@ pub struct Request {
     /// HTTP/1.1, and nothing about who sees the URL.
     pub never_index_target: bool,
 }
+/// The names, one for each field. A value can be or hold a secret under any
+/// name: a token of the application's own, or a signed URL in `Location`.
 pub(crate) struct DebugHeaders<'a>(pub(crate) &'a HeaderMap);
 
 impl std::fmt::Debug for DebugHeaders<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut map = f.debug_map();
-        for (name, value) in self.0 {
-            if value.is_sensitive() || straumr_http_core::fields::is_credential(name) {
-                map.entry(name, &"<redacted>");
-            } else {
-                map.entry(name, value);
-            }
-        }
-        map.finish()
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
     }
 }
 
+/// Shows the names of the headers, no values, and not the URL.
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Request")

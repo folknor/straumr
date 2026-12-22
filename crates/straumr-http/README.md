@@ -82,7 +82,8 @@ Use an owned, finite reader for a known length, including each multipart
 file. The reader must reach EOF at the promised length.
 
 A response implements streaming reads. Keep reading through EOF to observe
-framing and decoder errors. Drop it to abandon the exchange. An unfinished
+framing and decoder errors. A failure of the response is final: every later read gives the same
+error, and a byte stream gives it once and ends. Drop the response to abandon the exchange. An unfinished
 HTTP/1.1 response retires its connection. HTTP/2 cancels the stream.
 Reading a response through EOF gives its place on the connection back at
 once. Dropping one unread does the same when it ended with its headers: an
@@ -192,6 +193,9 @@ a signed download URL. Over HTTP/2 the path, the query and the authority are
 then sent as never-indexed literals, which this request adds to no compression
 table and which a proxy has to forward the same way. The setting follows
 redirects. It does not hide the URL from anyone.
+
+The `Debug` output of a request or a response has the names of its headers and no
+values, since any of them can hold a token or a signed URL.
 
 Classify failures with `Error::kind()`. For a failed request, `origin()`
 identifies the failing hop without credentials, path or query. On HTTP/2,

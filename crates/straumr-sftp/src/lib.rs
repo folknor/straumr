@@ -21,7 +21,10 @@ mod types;
 mod windows_pipe;
 
 pub use driver::blocking::Sftp;
-pub use error::{Change, Error, Failure, Limit, Op, PipeFailure, PipeOp, Result, Timeout};
+pub use error::{
+    Change, Error, Failure, InvalidConfig, Limit, Op, PipeFailure, PipeOp, RequiredBy, Result,
+    Setting, SettingFault, Timeout,
+};
 pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};

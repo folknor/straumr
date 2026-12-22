@@ -4,7 +4,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use crate::RemotePath;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Setting, SettingFault};
 use crate::model::{Attrs, Handle, Mode, RemoteName};
 
 /// A session timeout, positive and at most one day. Construction does not
@@ -55,10 +55,10 @@ pub struct SessionOptions {
 
 impl SessionOptions {
     pub(crate) fn startup_deadline(&self, started: Instant) -> Result<Instant> {
-        deadline(started, self.idle_timeout)?;
-        deadline(started, self.shutdown_timeout)?;
-        deadline(started, self.last_words_timeout)?;
-        deadline(started, self.connect_timeout)
+        deadline(started, self.idle_timeout, Setting::IdleTimeout)?;
+        deadline(started, self.shutdown_timeout, Setting::ShutdownTimeout)?;
+        deadline(started, self.last_words_timeout, Setting::LastWordsTimeout)?;
+        deadline(started, self.connect_timeout, Setting::ConnectTimeout)
     }
 }
 
@@ -250,16 +250,18 @@ pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
 
 pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
     if timeout.is_zero() || timeout > MAX_TIMEOUT {
-        return Err(Error::InvalidConfig(
-            "timeouts must be positive and at most one day".into(),
-        ));
+        return Err(Error::config(Setting::Timeout, SettingFault::OutOfRange));
     }
     Ok(())
 }
 
-pub(crate) fn deadline(start: Instant, timeout: crate::SessionTimeout) -> Result<Instant> {
+pub(crate) fn deadline(
+    start: Instant,
+    timeout: SessionTimeout,
+    setting: Setting,
+) -> Result<Instant> {
     checked_deadline(start, timeout.get())
-        .ok_or_else(|| Error::InvalidConfig("the deadline cannot be represented".into()))
+        .ok_or_else(|| Error::config(setting, SettingFault::BeyondClock))
 }
 
 pub(crate) fn checked_deadline(start: Instant, timeout: Duration) -> Option<Instant> {
@@ -284,7 +286,8 @@ mod tests {
         for invalid in [Duration::ZERO, day + tick, Duration::MAX] {
             assert!(matches!(
                 SessionTimeout::new(invalid),
-                Err(Error::InvalidConfig(_))
+                Err(Error::InvalidConfig(error)) if error.setting() == Setting::Timeout
+                    && error.fault() == SettingFault::OutOfRange
             ));
         }
         let options = SessionOptions {
@@ -318,28 +321,41 @@ mod tests {
             ..SessionOptions::default()
         };
         assert!(options.startup_deadline(start).is_ok());
-        for late in [
-            SessionOptions {
-                idle_timeout: long,
-                ..options
-            },
-            SessionOptions {
-                shutdown_timeout: long,
-                ..options
-            },
-            SessionOptions {
-                last_words_timeout: long,
-                ..options
-            },
-            SessionOptions {
-                connect_timeout: long,
-                ..options
-            },
+        for (setting, late) in [
+            (
+                Setting::IdleTimeout,
+                SessionOptions {
+                    idle_timeout: long,
+                    ..options
+                },
+            ),
+            (
+                Setting::ShutdownTimeout,
+                SessionOptions {
+                    shutdown_timeout: long,
+                    ..options
+                },
+            ),
+            (
+                Setting::LastWordsTimeout,
+                SessionOptions {
+                    last_words_timeout: long,
+                    ..options
+                },
+            ),
+            (
+                Setting::ConnectTimeout,
+                SessionOptions {
+                    connect_timeout: long,
+                    ..options
+                },
+            ),
         ] {
             assert!(late.startup_deadline(now).is_ok());
             assert!(matches!(
                 late.startup_deadline(start),
-                Err(Error::InvalidConfig(_))
+                Err(Error::InvalidConfig(error)) if error.setting() == setting
+                    && error.fault() == SettingFault::BeyondClock
             ));
         }
     }
