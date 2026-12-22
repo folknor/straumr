@@ -5,7 +5,9 @@ use crate::{
         BodyError, Phase, Stream,
         transport::{Conn, Socket},
     },
-    exchange::{Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, head_out},
+    exchange::{
+        Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, head_out, prepare,
+    },
     time::Deadline,
 };
 use futures_lite::future::{block_on, or};
@@ -73,10 +75,6 @@ pub(crate) trait Wire {
     async fn close(&mut self, unread: bool) -> io::Result<()>;
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
         r.reader().read(b).await
-    }
-    #[cfg(feature = "tokio")]
-    fn runtime(&self) -> Option<tokio::runtime::Handle> {
-        None
     }
     /// Run the handler of a request that has a body, feeding it that body.
     async fn exchange(
@@ -207,6 +205,8 @@ impl Wire for Memory<'_> {
 }
 impl App {
     /// Exercise the entire HTTP path in memory. Use only with finite replies.
+    /// Await it in a Tokio runtime if the handlers need one: workers find it
+    /// as they do under [`call`](Self::call).
     pub async fn exchange(&self, input: &[u8], config: Config) -> io::Result<Vec<u8>> {
         let mut wire = Memory(input, vec![]);
         let threads = Threads::shared();
@@ -487,40 +487,61 @@ async fn expect_eof(w: &mut impl Wire, source: &mut Source) -> io::Result<()> {
     BodyLength::new(0).consume(extra).map_err(io::Error::other)
 }
 
-/// A reply ready to be sent.
-struct Answer {
-    reply: Reply,
-    /// The worker its body will run on, if it needs one.
-    admitted: Option<sync::Admitted>,
-    /// Part of the request was not read, which rules out a handoff.
-    unread: bool,
+/// Why a reply's head did not go out.
+enum Unsent {
+    /// Every worker its body could run on is taken.
+    Busy,
+    /// It cannot be sent as it is. The client gets a 500 instead.
+    Refused(io::Error),
+    /// There is nobody left to answer.
+    Gone(io::Error),
 }
 
-/// Reserve the worker a streamed reply needs while a 503 can still be sent.
-/// A response without content never runs its producer and needs none.
-fn admit(c: &ServerConn, app: &App, mut reply: Reply, inline: bool, unread: bool) -> Answer {
-    let plain = |reply| Answer {
-        reply,
-        admitted: None,
-        unread,
-    };
-    match &reply.body {
-        ReplyBody::Stream(source)
-            if source.offloads(inline) && c.response_carries_content(reply.response.status()) => {}
-        _ => return plain(reply),
-    }
-    let offload = reply.offload.take().expect("set by App::call");
-    match offload.admit() {
-        Some(admitted) => Answer {
-            reply,
-            admitted: Some(admitted),
-            unread,
-        },
-        None => {
-            let busy = crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE);
-            plain(app.decorate(busy.into()))
+/// Write a reply's head into `out`, and return its plan with the worker its
+/// body will run on, if it needs one. In this order: validate, reserve the
+/// worker, check that a body declared empty is, commit. A reply that cannot
+/// be sent anyway takes no worker and runs none of the application's code,
+/// and nothing that was found out here can still refuse the head. The worker
+/// is a permit under the app's limit: its thread starts after the head.
+async fn commit(
+    w: &mut impl Wire,
+    c: &mut ServerConn,
+    clocks: crate::Clocks,
+    reply: &mut Reply,
+    out: &mut Vec<u8>,
+) -> Result<(BodyPlan, Option<sync::Admitted>), Unsent> {
+    let prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
+    let mut admitted = None;
+    // A response without content never runs its producer and needs no worker.
+    if let ReplyBody::Stream(source) = &mut reply.body
+        && prepared.streams()
+    {
+        if source.offloads(w.inline()) {
+            let offload = reply.offload.take().expect("set by App::call");
+            admitted = Some(offload.admit().ok_or(Unsent::Busy)?);
+        }
+        // For length zero the head itself completes the download.
+        if reply.response.outgoing_body() == crate::OutgoingBody::Length(0) {
+            let panicked = admitted.take().map(|a| source.launch_empty(a));
+            let checked = expect_eof(w, source).await;
+            if let Some(panic) = panicked.and_then(|p| {
+                p.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            }) {
+                std::panic::resume_unwind(panic);
+            }
+            checked.map_err(|error| {
+                if crate::exchange::cancelled(&error) {
+                    Unsent::Gone(error)
+                } else {
+                    Unsent::Refused(error)
+                }
+            })?;
         }
     }
+    out.clear();
+    Ok((prepared.commit(Some(&clocks.date()), out), admitted))
 }
 
 /// Settles the upload however its exchange ends, also when the connection's
@@ -542,56 +563,59 @@ struct Out {
     block: Vec<u8>,
 }
 
+/// What every reply of a connection is sent with.
+struct Site<'a> {
+    app: &'a App,
+    cfg: &'a Config,
+    info: &'a ContextInfo,
+}
+
+/// Send a reply. `unread` says that part of the request was not read, which
+/// rules out a handoff.
 async fn answer(
     w: &mut impl Wire,
     c: &mut ServerConn,
-    cfg: &Config,
+    site: &Site<'_>,
     exchange: &Exchange,
-    answer: Answer,
+    mut reply: Reply,
+    unread: bool,
     bufs: &mut Out,
-    info: &ContextInfo,
 ) -> io::Result<Option<Upgrade>> {
-    let Answer {
-        mut reply,
-        mut admitted,
-        unread,
-    } = answer;
+    let Site { app, cfg, info } = *site;
     w.phase(Phase::Response);
     // CONNECT success depends on the request method. The wire must also
     // be able to deliver the requested handoff before we send its head, and
     // what is left of an upload would be taken for the new protocol.
-    let status = reply.response.status();
-    let tunnel = exchange.hands_off(status);
-    let ready = match &mut reply.body {
-        ReplyBody::Upgrade(upgrade) if tunnel && !unread && w.takes(upgrade) => Ok(()),
-        ReplyBody::Upgrade(_) => Err(crate::HandoffRefused.into()),
-        _ if tunnel => Err(crate::HandoffRefused.into()),
-        // For length zero the head itself completes the download.
-        ReplyBody::Stream(source)
-            if c.response_carries_content(status)
-                && reply.response.outgoing_body() == crate::OutgoingBody::Length(0) =>
-        {
-            let panicked = admitted.take().map(|a| source.launch_empty(a));
-            let checked = expect_eof(w, source).await;
-            if let Some(panic) = panicked.and_then(|p| {
-                p.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-            }) {
-                std::panic::resume_unwind(panic);
-            }
-            match checked {
-                Err(error) if crate::exchange::cancelled(&error) => return Err(error),
-                checked => checked,
-            }
-        }
-        _ => Ok(()),
+    let tunnel = exchange.hands_off(reply.response.status());
+    let taken = match &reply.body {
+        ReplyBody::Upgrade(upgrade) => tunnel && !unread && w.takes(upgrade),
+        _ => !tunnel,
     };
-    let date = cfg.transport.clocks.date();
+    let clocks = cfg.transport.clocks;
     let out = &mut bufs.wire;
-    let (plan, response) = head_out(c, ready.map(|()| reply.response), &date, out, |error| {
-        w.failure(info, Phase::Response, error);
-    })?;
+    let sent = if taken {
+        commit(w, c, clocks, &mut reply, out).await
+    } else {
+        Err(Unsent::Refused(crate::HandoffRefused.into()))
+    };
+    let (plan, mut admitted) = match sent {
+        Ok(sent) => sent,
+        Err(unsent) => {
+            let instead = match unsent {
+                Unsent::Gone(error) => return Err(error),
+                Unsent::Refused(error) => Err(error),
+                Unsent::Busy => {
+                    let busy = crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE);
+                    Ok(app.decorate(busy.into()).response)
+                }
+            };
+            let (plan, response) = head_out(c, instead, &clocks.date(), out, |error| {
+                w.failure(info, Phase::Response, error);
+            })?;
+            reply = Reply::from(response);
+            (plan, None)
+        }
+    };
     w.write(out, cfg.budget(cfg.transport.write_timeout))
         .await?;
     match plan {
@@ -603,7 +627,7 @@ async fn answer(
             }
         }
         BodyPlan::Raw => {
-            for part in response.body_bytes().unwrap().chunks(BLOCK) {
+            for part in reply.response.body_bytes().unwrap().chunks(BLOCK) {
                 w.write(part, cfg.budget(cfg.transport.write_timeout))
                     .await?;
             }
@@ -675,8 +699,13 @@ pub(crate) async fn drive(
 ) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
     info.clocks = cfg.transport.clocks;
     let now = cfg.transport.clocks.monotonic;
-    let (mut exchange, mut c) = Exchange::new(cfg.exchange, now());
+    let (mut exchange, mut c) = Exchange::new(cfg.exchange, now);
     let mut bufs = Out::default();
+    let site = Site {
+        app,
+        cfg: &cfg,
+        info,
+    };
     w.phase(Phase::Head);
     w.head(true);
     loop {
@@ -686,7 +715,7 @@ pub(crate) async fn drive(
                 w.close(false).await?;
                 return Ok(None);
             }
-            match exchange.poll(&mut c, now)? {
+            match exchange.poll(&mut c)? {
                 Head::Call(h) => break Ok(h.to_owned()),
                 Head::Again => continue,
                 Head::Close => {
@@ -727,7 +756,7 @@ pub(crate) async fn drive(
                         }
                         break Err(HeadFailure::Timeout);
                     }
-                    exchange.received(now());
+                    exchange.received();
                 }
                 Head::Failed(error) => break Err(error),
             }
@@ -743,20 +772,8 @@ pub(crate) async fn drive(
                 let mut unread = false;
                 if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
                     unread = true;
-                    answer(
-                        w,
-                        &mut c,
-                        &cfg,
-                        &exchange,
-                        Answer {
-                            reply: app.decorate(response.into()),
-                            admitted: None,
-                            unread: true,
-                        },
-                        &mut bufs,
-                        info,
-                    )
-                    .await?;
+                    let reply = app.decorate(response.into());
+                    answer(w, &mut c, &site, &exchange, reply, unread, &mut bufs).await?;
                 }
                 w.close(unread).await?;
                 return Ok(None);
@@ -766,10 +783,6 @@ pub(crate) async fn drive(
         req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
         req.info = info.clone();
         req.threads = Some(threads.clone());
-        #[cfg(feature = "tokio")]
-        {
-            req.runtime = w.runtime();
-        }
         req.inline = w.inline();
         w.phase(Phase::Handler);
         let framing = req.head.view().framing();
@@ -795,15 +808,15 @@ pub(crate) async fn drive(
         }
         let unread = !state.finished();
         Exchange::before_reply(&mut c, unread, w.stopping());
-        let reply = admit(&c, app, reply, w.inline(), unread);
-        let state = Box::pin(answer(w, &mut c, &cfg, &exchange, reply, &mut bufs, info)).await?;
+        let sent = answer(w, &mut c, &site, &exchange, reply, unread, &mut bufs);
+        let state = Box::pin(sent).await?;
         // answer retains a handoff only when the wire supports it and the
         // HTTP engine accepted the switching response.
         debug_assert_eq!(c.is_upgraded(), state.is_some());
         if let Some(state) = state {
             return Ok(Some((c.remaining_input().to_vec(), state)));
         }
-        if let Some(discard) = exchange.finish(&c, unread, now(), || {
+        if let Some(discard) = exchange.finish(&c, unread, || {
             w.phase(Phase::Head);
             !w.stopping() && w.head(true)
         }) {

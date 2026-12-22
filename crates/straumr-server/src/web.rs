@@ -105,8 +105,6 @@ pub struct Request {
     /// Where offloaded work runs: the serving driver's, or one set by the
     /// caller. None means the process-wide default.
     threads: Option<Threads>,
-    #[cfg(feature = "tokio")]
-    runtime: Option<tokio::runtime::Handle>,
 }
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -128,8 +126,6 @@ impl Request {
             inline: false,
             route_unknown_expectations: false,
             threads: None,
-            #[cfg(feature = "tokio")]
-            runtime: None,
         }
     }
     /// Run this request's offloaded synchronous work, and its reply's
@@ -137,12 +133,6 @@ impl Request {
     /// The servers set their own.
     pub fn set_threads(&mut self, threads: Threads) {
         self.threads = Some(threads);
-    }
-    /// Supply the executor for async work reached through a synchronous layer.
-    /// The Tokio server sets this for its requests.
-    #[cfg(feature = "tokio")]
-    pub fn set_runtime(&mut self, runtime: tokio::runtime::Handle) {
-        self.runtime = Some(runtime);
     }
 
     pub fn param(&self, key: &str) -> Option<RawPath<'_>> {

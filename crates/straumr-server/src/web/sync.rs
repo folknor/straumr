@@ -179,13 +179,38 @@ impl Threads {
     }
 }
 
+/// The Tokio runtime work comes from, entered again on the thread it moves
+/// to. Captured where work is handed over on behalf of a request and not in
+/// [`Threads::submit`], which the poller also uses, from the thread of whoever
+/// notified a connection. The job alone holds it: a pooled thread keeps none.
+#[derive(Clone, Default)]
+pub(crate) struct Ambient {
+    #[cfg(feature = "tokio")]
+    runtime: Option<tokio::runtime::Handle>,
+}
+impl Ambient {
+    pub fn here() -> Self {
+        Self {
+            #[cfg(feature = "tokio")]
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+    fn run(self, job: impl FnOnce()) {
+        #[cfg(feature = "tokio")]
+        let _entered = self.runtime.as_ref().map(|r| r.enter());
+        job();
+    }
+}
+
 /// Where a reply's synchronous body runs when the wire cannot run it in
-/// place: under the app's permits, on the serving driver's threads.
+/// place: under the app's permits, on the serving driver's threads, in the
+/// runtime its request was called in.
 #[derive(Clone, Default)]
 pub(crate) struct Offload {
     pub workers: Arc<Workers>,
     pub threads: Threads,
     pub info: ContextInfo,
+    pub ambient: Ambient,
 }
 impl Offload {
     /// Reserve the worker before the head is sent. A 200 cannot be taken back
@@ -195,6 +220,7 @@ impl Offload {
             permit: self.workers.permit()?,
             threads: self.threads,
             info: self.info,
+            ambient: self.ambient,
         })
     }
 }
@@ -203,6 +229,7 @@ pub(crate) struct Admitted {
     permit: Permit,
     threads: Threads,
     info: ContextInfo,
+    ambient: Ambient,
 }
 
 /// A worker keeps its permit until the call returns, even if nobody waits.
@@ -214,15 +241,12 @@ fn launch(
     let (tx, rx) = async_channel::bounded(1);
     if let Some(permit) = permit {
         req.inline = true;
-        // Async handlers inside a synchronous layer still need their runtime.
-        #[cfg(feature = "tokio")]
-        let runtime = req.runtime.clone();
         let id = req.info.id;
         let listener = req.info.listener;
         let threads = req.threads.clone().unwrap_or_else(Threads::shared);
-        if let Err((_, error)) = threads.submit(Box::new(move || {
-            #[cfg(feature = "tokio")]
-            let _entered = runtime.as_ref().map(|r| r.enter());
+        // Async handlers inside a synchronous layer still need their runtime.
+        let ambient = Ambient::here();
+        let work = move || {
             if !tx.is_closed() {
                 let reply = catch_unwind(AssertUnwindSafe(|| job(req)));
                 // A keep-alive peer may issue its next request immediately.
@@ -244,7 +268,8 @@ fn launch(
                     resume_unwind(Box::new(()));
                 }
             }
-        })) {
+        };
+        if let Err((_, error)) = threads.submit(Box::new(move || ambient.run(work))) {
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
                 id,
                 listener,
@@ -452,11 +477,12 @@ pub(super) fn pipe(producer: Producer, admitted: Admitted) -> io::Result<Reader>
         permit,
         threads,
         info,
+        ambient,
     } = admitted;
     let (tx, rx) = async_channel::bounded(1);
     // Room for every block in flight, so a spent one is never dropped.
     let (back_tx, back) = async_channel::bounded(3);
-    let spawned = threads.submit(Box::new(move || {
+    let work = move || {
         let permit = permit;
         let mut out = PipeWriter {
             tx,
@@ -469,8 +495,8 @@ pub(super) fn pipe(producer: Producer, admitted: Admitted) -> io::Result<Reader>
         // end of this body.
         drop(permit);
         drop(out.tx.send_blocking(end.map(|()| Vec::new())));
-    }));
-    if let Err((_, error)) = spawned {
+    };
+    if let Err((_, error)) = threads.submit(Box::new(move || ambient.run(work))) {
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
             id: info.id,
             listener: info.listener,
@@ -498,5 +524,117 @@ impl futures_lite::io::AsyncRead for FailedReader {
         _: &mut [u8],
     ) -> std::task::Poll<io::Result<usize>> {
         std::task::Poll::Ready(Err(self.0.into()))
+    }
+}
+
+#[cfg(all(test, feature = "tokio", feature = "compression"))]
+mod tests {
+    use super::*;
+    use crate::{FinalStatus, Method, OwnedRequestHead, ServerConn, ServerEvent};
+    use futures_lite::AsyncReadExt;
+    use tokio::runtime::{Builder, Handle, Runtime};
+
+    fn runtime() -> Runtime {
+        Builder::new_current_thread().build().unwrap()
+    }
+    fn head() -> OwnedRequestHead {
+        let mut conn = ServerConn::new();
+        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n";
+        assert_eq!(conn.feed(wire), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("request")
+        };
+        head.to_owned()
+    }
+    type Seen = (std::thread::ThreadId, Option<tokio::runtime::Id>);
+    fn seen() -> Seen {
+        let runtime = Handle::try_current().ok().map(|h| h.id());
+        (std::thread::current().id(), runtime)
+    }
+
+    #[test]
+    fn a_reused_worker_enters_the_runtime_of_each_request_and_keeps_none() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::default();
+        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
+            tx.send(seen()).unwrap();
+            Response::new(FinalStatus::OK)
+        });
+        let threads = Threads::new(Duration::from_secs(60));
+        let request = || {
+            // The last job has given its thread back.
+            while threads.0.ids.load(Ordering::Relaxed) != 0 && threads.spare().is_empty() {
+                std::thread::yield_now();
+            }
+            let mut req = Request::new(head(), Vec::new());
+            req.set_threads(threads.clone());
+            req
+        };
+        let (a, b) = (runtime(), runtime());
+        let mut workers = Vec::new();
+        for rt in [Some(&a), Some(&b), None] {
+            match rt {
+                Some(rt) => rt.block_on(app.call(request())),
+                None => block_on(app.call(request())),
+            };
+            let (worker, runtime) = rx.recv().unwrap();
+            assert_eq!(runtime, rt.map(|rt| rt.handle().id()));
+            workers.push(worker);
+        }
+        workers.dedup();
+        assert_eq!(workers.len(), 1);
+    }
+
+    /// Also when the reply is compressed and read long after the call, from
+    /// inside another runtime.
+    #[test]
+    fn a_body_runs_where_its_request_was_called() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::default();
+        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
+            let tx = tx.clone();
+            Reply::writer(Response::new(FinalStatus::OK), None, move |out| {
+                tx.send(seen().1).unwrap();
+                out.write_all(b"x")
+            })
+        });
+        let (a, b) = (runtime(), runtime());
+        for called in [Some(&a), None] {
+            for compress in [false, true] {
+                let call = app.call(Request::new(head(), Vec::new()));
+                let reply = match called {
+                    Some(rt) => rt.block_on(call),
+                    None => block_on(call),
+                };
+                let reply = if compress {
+                    reply.compress(&head().view())
+                } else {
+                    reply
+                };
+                assert_eq!(
+                    reply.response().header_value("content-encoding").is_some(),
+                    compress
+                );
+                let mut bytes = Vec::new();
+                b.block_on(async { reply.into_reader().read_to_end(&mut bytes).await })
+                    .unwrap();
+                assert!(!bytes.is_empty());
+                assert_eq!(rx.recv().unwrap(), called.map(|rt| rt.handle().id()));
+            }
+        }
+    }
+
+    #[test]
+    fn compression_after_the_call_keeps_the_worker_limit() {
+        let mut app = App::default();
+        app.max_workers(0);
+        app.route(Method::GET, "/", BodyLimit(0), |_| async {
+            Reply::writer(Response::new(FinalStatus::OK), None, |_| {
+                panic!("no worker")
+            })
+        });
+        let reply = block_on(app.call(Request::new(head(), Vec::new()))).compress(&head().view());
+        let error = block_on(reply.into_reader().read(&mut [0])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
 }

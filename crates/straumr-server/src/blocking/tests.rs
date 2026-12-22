@@ -127,9 +127,11 @@ fn partial_output_and_flush_share_one_deadline() {
     }
 }
 
+/// Drips share one budget, which the time before the connection is served
+/// does not touch. That time counts against the connection's own.
 #[test]
-fn absolute_head_budget_includes_drips_and_accept_to_dispatch() {
-    for elapsed in [0, 10] {
+fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
+    for (elapsed, total) in [(0, None), (10, None), (10, Some(ms(10)))] {
         let start = Instant::now();
         CLOCK.set(start + ms(elapsed));
         let mut stream = Script::new(GET);
@@ -145,19 +147,21 @@ fn absolute_head_budget_includes_drips_and_accept_to_dispatch() {
             },
             transport: crate::TransportConfig {
                 linger_timeout: ms(0),
+                connection_timeout: total,
                 clocks: clocks(),
                 ..Default::default()
             },
             ..Config::default()
         };
-        Driver::new(config, start, None)
-            .drive(&mut stream, &|_, _| -> Answer { panic!() })
-            .unwrap();
-        if elapsed == 0 {
+        let result =
+            Driver::new(config, start, None).drive(&mut stream, &|_, _| -> Answer { panic!() });
+        if total.is_none() {
+            result.unwrap();
             assert_eq!(stream.attempts[..4], [ms(10), ms(7), ms(4), ms(1)]);
             assert!(stream.output.starts_with(b"HTTP/1.1 408 "));
             assert!(stream.finished);
         } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
             assert!(stream.attempts.is_empty());
         }
     }

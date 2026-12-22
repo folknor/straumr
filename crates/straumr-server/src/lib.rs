@@ -45,7 +45,9 @@ pub use straumr_http_core::{
     BodyFraming, BodyLimit, FinalStatus, Limits, Method, OwnedRequestHead, PeerError, RequestHead,
     Response, UsageError, Version,
 };
-use straumr_http_core::{BodyPlan, HttpDate, MethodSet, Progress, ServerConn, ServerEvent};
+use straumr_http_core::{
+    BodyPlan, HttpDate, MethodSet, PreparedResponse, Progress, ServerConn, ServerEvent,
+};
 #[cfg(feature = "web")]
 use straumr_http_core::{BodyToken, OutgoingBody};
 pub use time::NonZeroDuration;
@@ -89,6 +91,12 @@ const DEFAULT_LINGER_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug)]
 pub struct TransportConfig {
     pub clocks: Clocks,
+    /// Time for everything a connection does, from its acceptance on: waiting
+    /// for a slot, a TLS handshake, every exchange and an upgrade. The only
+    /// budget that also covers the time the server itself takes to get to the
+    /// peer. It ends no wait by itself in two places: a peer without a slot
+    /// is let go after `admission_timeout`, and a parked session of the
+    /// blocking web server finds out when it next uses its stream.
     pub connection_timeout: Option<Duration>,
     pub read_slice: NonZeroDuration,
     /// The blocking server and the stub allow this for a whole final
@@ -161,7 +169,10 @@ pub struct Admission {
     pub max_pending: usize,
     /// Time an accepted peer may wait for a slot.
     pub admission_timeout: Duration,
-    /// Time from acceptance to complete the TLS handshake.
+    /// Time to complete the TLS handshake, or the accept hook of the Tokio
+    /// listeners. It starts once the connection has its slot and is taken up
+    /// there, so waiting for one costs nothing of it. Plain connections have
+    /// no handshake and ignore it.
     pub handshake_timeout: Duration,
     /// Backoff after a recoverable accept failure.
     pub accept_retry: Duration,
@@ -187,8 +198,10 @@ impl Default for Admission {
 /// Read budgets for the first request and for requests on a reused connection.
 #[derive(Clone, Copy, Debug)]
 pub struct HeadTimeouts {
-    /// Budget to receive the first complete head, and each later head
-    /// once reading it begins.
+    /// Budget to receive a complete head. For the first it starts when the
+    /// server is ready to read it, on every driver: the connection has its
+    /// slot and any handshake is done. Neither counts against the peer here,
+    /// see [`Admission`]. For each later head it starts once reading begins.
     pub head: Duration,
     /// Separate budget for the first byte between requests. With `None`,
     /// the head budget also covers the wait for that byte.

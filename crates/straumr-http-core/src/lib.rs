@@ -90,7 +90,7 @@ pub use parse::{
 pub use preface::{H2_PREFACE, is_h2_preface};
 pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse_request_head};
 pub use scheme::{Transport, WebScheme};
-pub use server::{Progress, ServerConn, ServerEvent};
+pub use server::{PreparedResponse, Progress, ServerConn, ServerEvent};
 pub use status::{FinalStatus, HandOff, InterimStatus, RefusalStatus, Status, StatusClass};
 pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
 
@@ -100,6 +100,7 @@ const _: () = {
     const fn assert<T: Send + Sync>() {}
     assert::<ServerConn>();
     assert::<ServerEvent<'_>>();
+    assert::<PreparedResponse<'_>>();
     assert::<Response>();
     assert::<RequestHead<'_>>();
     assert::<OwnedRequestHead>();

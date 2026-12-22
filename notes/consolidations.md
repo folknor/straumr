@@ -22,21 +22,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ---
 
-## Server
-
-## CON-120 - When the budget for a connection's first head starts
-
-`HeadTimeouts::head` starts at acceptance in the callback server and the stub
-(`Exchange::new(.., self.io.start)` in `straumr-server/src/blocking.rs`) and
-once a connection is admitted and served in the web drivers
-(`Exchange::new(.., now())` in `web/drive.rs`). A peer that waited in the
-admission queue has spent part of its head budget on one and none on the other,
-although `Admission::admission_timeout` already bounds that wait. After a TLS
-handshake both start afresh. `absolute_head_budget_includes_drips_and_accept_to_dispatch`
-pins the callback side. Decide on one start, and say so at `HeadTimeouts::head`.
-
----
-
 ## Time
 
 ## CON-150 - Two crates still have their own answer to what a timeout means

@@ -826,20 +826,47 @@ impl ServerConn {
         self.start_response(response, None, out)
     }
 
-    /// [`respond_head_only`](Self::respond_head_only) with a `date` field
-    /// the caller supplies (from a [`DateCache`](crate::DateCache), say),
-    /// for a driver that writes the body itself.
+    /// Checks everything about `response` that could refuse it, and holds the
+    /// connection until the head is [committed](PreparedResponse::commit) or
+    /// the preparation is dropped. Nothing is written and the connection does
+    /// not change before the commit, which cannot fail. For a driver that has
+    /// something to do only if the response will go out, and that may then
+    /// still decide on another one: reserve a worker, say, or run a producer.
     ///
     /// # Errors
     ///
-    /// As [`respond_head_only`](Self::respond_head_only).
-    pub fn respond_head_dated(
-        &mut self,
-        response: &Response,
-        date: Option<&crate::HttpDate>,
-        out: &mut Vec<u8>,
-    ) -> Result<BodyPlan, UsageError> {
-        self.start_response(response, date.map(|d| &d.as_bytes()[..]), out)
+    /// As [`respond`](Self::respond).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{BodyPlan, FinalStatus, Response, ServerConn, ServerEvent, UsageError};
+    ///
+    /// let mut conn = ServerConn::new();
+    /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    /// while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
+    /// let bad = Response::new(FinalStatus::OK).header("a b", "x").chunked();
+    /// assert_eq!(conn.prepare_response(&bad).err(), Some(UsageError::InvalidHeaderName));
+    ///
+    /// let stream = Response::new(FinalStatus::OK).chunked();
+    /// assert!(conn.prepare_response(&stream)?.streams());
+    /// // Nobody can write that body after all, so say so instead.
+    /// let busy = Response::new(FinalStatus::SERVICE_UNAVAILABLE);
+    /// let mut out = Vec::new();
+    /// assert_eq!(conn.prepare_response(&busy)?.commit(None, &mut out), BodyPlan::None);
+    /// assert!(out.starts_with(b"HTTP/1.1 503 "));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn prepare_response<'a>(
+        &'a mut self,
+        response: &'a Response,
+    ) -> Result<PreparedResponse<'a>, UsageError> {
+        let plan = self.plan_response(response)?;
+        Ok(PreparedResponse {
+            conn: self,
+            response,
+            plan,
+        })
     }
 
     /// Writes an interim (1xx) response other than `100` and `101`, for
@@ -1191,32 +1218,6 @@ impl ServerConn {
         Ok(plan)
     }
 
-    /// Whether an answer with `status` to the current request carries
-    /// content after its head: false for `HEAD` (including a request whose
-    /// head failed but whose request line says `HEAD`), 1xx, 204, 304, and
-    /// a 2xx to `CONNECT`. The same rule
-    /// [`respond_head_only`](Self::respond_head_only) applies when it picks
-    /// its [`BodyPlan`]; drivers ask it before the head is written, for
-    /// example to check that a declared empty body really is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{ServerConn, ServerEvent};
-    ///
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
-    /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
-    /// assert!(!conn.response_carries_content(straumr_http_core::FinalStatus::OK));
-    /// ```
-    #[must_use]
-    pub fn response_carries_content(&self, status: crate::FinalStatus) -> bool {
-        matches!(
-            response_kind(self.answer_method(), status.as_status()),
-            ResponseKind::Body
-        )
-    }
-
     /// The method a response answers: the request's, or for a failed head
     /// `HEAD` when its request line says so and `GET` otherwise.
     fn answer_method(&self) -> Kind {
@@ -1278,8 +1279,9 @@ impl ServerConn {
     /// Validates and writes a response head, and moves the connection to
     /// the state it implies: the one code path behind `respond`,
     /// `respond_into`, and `write_head`. Nothing is written on error.
-    // Forced inline: called from several entry points, it otherwise stays
-    // out of line and `respond` measured about 7% slower than in 0.4.
+    // Forced inline, with both its halves: called from several entry points,
+    // it otherwise stays out of line and `respond` measured about 7% slower
+    // than in 0.4.
     #[inline(always)]
     pub(crate) fn start_response<S: HeadSource + ?Sized, O: Output + ?Sized>(
         &mut self,
@@ -1287,6 +1289,14 @@ impl ServerConn {
         date: Option<&[u8]>,
         out: &mut O,
     ) -> Result<BodyPlan, UsageError> {
+        let plan = self.plan_response(spec)?;
+        Ok(self.commit_response(spec, plan, date, out))
+    }
+
+    /// Everything that can refuse a response, without touching the
+    /// connection. The plan holds for as long as neither changes.
+    #[inline(always)]
+    fn plan_response<S: HeadSource + ?Sized>(&self, spec: &S) -> Result<HeadPlan, UsageError> {
         // Builder errors (a Response) or field errors (a borrowed head)
         // come first, as when a Response is written.
         let has_date = spec.check()?;
@@ -1318,7 +1328,7 @@ impl ServerConn {
         // framing fields it declared and is complete here, so no driver runs
         // a body producer for it, and body calls after it are refused like
         // after any finished response.
-        let plan = match body {
+        let body = match body {
             _ if kind != ResponseKind::Body => BodyPlan::None,
             OutgoingBody::Empty | OutgoingBody::Full(0) => BodyPlan::None,
             OutgoingBody::Full(_) => BodyPlan::Raw,
@@ -1326,9 +1336,33 @@ impl ServerConn {
                 BodyPlan::Stream(BodyToken::issue()?)
             }
         };
+        Ok(HeadPlan {
+            version,
+            has_date,
+            framing: send_framing.then_some(encoder),
+            persistence,
+            body,
+        })
+    }
 
-        write_status_line(out, status.as_status());
-        if send_framing {
+    /// Writes the head `plan` was made for and moves the connection on.
+    #[inline(always)]
+    fn commit_response<S: HeadSource + ?Sized, O: Output + ?Sized>(
+        &mut self,
+        spec: &S,
+        plan: HeadPlan,
+        date: Option<&[u8]>,
+        out: &mut O,
+    ) -> BodyPlan {
+        let HeadPlan {
+            version,
+            has_date,
+            framing,
+            persistence,
+            body,
+        } = plan;
+        write_status_line(out, spec.status().as_status());
+        if let Some(encoder) = framing {
             push_framing(out, encoder);
         }
         match persistence {
@@ -1357,13 +1391,13 @@ impl ServerConn {
             RequestPhase::Failed { .. } => self.state = RequestPhase::Closed(persistence),
             _ => unreachable!("response_version checked the phase"),
         }
-        if let BodyPlan::Stream(token) = plan {
+        if let (BodyPlan::Stream(token), Some(encoder)) = (body, framing) {
             self.resp = ResponsePhase::Streaming { token, encoder };
         } else {
             self.resp = ResponsePhase::Sent;
             self.requests_served += 1;
         }
-        Ok(plan)
+        body
     }
 
     fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, UsageError> {
@@ -1556,6 +1590,46 @@ impl ServerConn {
         self.resp = ResponsePhase::Sent;
         self.requests_served += 1;
         Ok(())
+    }
+}
+
+/// What a response turned out to mean on its connection.
+#[derive(Clone, Copy)]
+struct HeadPlan {
+    version: Version,
+    /// The response brings its own `date`.
+    has_date: bool,
+    /// How the content is framed, if the head says so. Content that follows
+    /// is always framed.
+    framing: Option<Encoder>,
+    persistence: Persistence,
+    body: BodyPlan,
+}
+
+/// A response that will be accepted, from
+/// [`ServerConn::prepare_response`]. Dropping it leaves the connection as it
+/// was, still waiting for a response.
+#[must_use]
+pub struct PreparedResponse<'a> {
+    conn: &'a mut ServerConn,
+    response: &'a Response,
+    plan: HeadPlan,
+}
+
+impl PreparedResponse<'_> {
+    /// Whether the caller has a body to produce after the head: the commit
+    /// will return [`BodyPlan::Stream`].
+    #[must_use]
+    pub fn streams(&self) -> bool {
+        matches!(self.plan.body, BodyPlan::Stream(_))
+    }
+
+    /// Writes the head, as [`ServerConn::respond_head_only`] does, with
+    /// `date`, if given, as its `date` field unless the response has its own.
+    pub fn commit(self, date: Option<&HttpDate>, out: &mut Vec<u8>) -> BodyPlan {
+        let date = date.map(|d| &d.as_bytes()[..]);
+        self.conn
+            .commit_response(self.response, self.plan, date, out)
     }
 }
 

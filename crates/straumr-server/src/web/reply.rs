@@ -408,6 +408,7 @@ impl Reply {
             workers: Arc::clone(&WORKERS),
             threads: Threads::shared(),
             info: ContextInfo::default(),
+            ambient: sync::Ambient::here(),
         };
         match self.body {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {

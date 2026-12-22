@@ -64,6 +64,24 @@ proptest! {
         let mut got = Vec::new();
         let plan = split.respond_head_only(&r, &mut got);
 
+        // Prepared, given up and prepared again, it is the same once more.
+        let mut kept = ready(REQUESTS[request]);
+        let before = kept.persistence();
+        drop(kept.prepare_response(&r));
+        prop_assert_eq!(kept.persistence(), before);
+        let mut committed = Vec::new();
+        let prepared = kept.prepare_response(&r).map(|p| (p.streams(), p.commit(None, &mut committed)));
+        prop_assert_eq!(&committed, &got);
+        match (prepared, plan) {
+            (Ok((streams, a)), Ok(b)) => {
+                prop_assert_eq!(streams, matches!(b, BodyPlan::Stream(_)));
+                prop_assert_eq!(core::mem::discriminant(&a), core::mem::discriminant(&b));
+                prop_assert_eq!(kept.persistence(), split.persistence());
+                prop_assert_eq!(kept.progress(), split.progress());
+            }
+            (a, b) => prop_assert_eq!(a.err(), b.err()),
+        }
+
         match (full, plan) {
             (Ok(full), Ok(plan)) => {
                 let head = request == 1;
@@ -137,7 +155,7 @@ fn test_head_only_plans() {
             conn.respond_head_only(&r, &mut Vec::new()),
             Ok(BodyPlan::None)
         );
-        assert!(!conn.response_carries_content(straumr_http_core::FinalStatus::OK));
+        assert!(!ready(REQUESTS[1]).prepare_response(&r).unwrap().streams());
     }
 
     // Empty body, 204, and a streamed body.
@@ -194,4 +212,38 @@ fn test_head_only_errors_write_nothing() {
         Err(UsageError::InvalidState(_))
     ));
     assert_eq!(out.len(), len);
+}
+
+/// A handoff and a forced close are decided at preparation and take effect at
+/// the commit alone.
+#[test]
+fn test_abandoned_preparation_changes_nothing() {
+    use straumr_http_core::{FinalStatus, Progress};
+    const UPGRADE: &[u8] =
+        b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n";
+    for (request, given_up) in [
+        (REQUESTS[0], Response::new(FinalStatus::OK).chunked()),
+        (REQUESTS[0], Response::new(FinalStatus::OK).close()),
+        (REQUESTS[3], Response::new(FinalStatus::OK).chunked()),
+        (UPGRADE, Response::switching_protocols("x")),
+    ] {
+        let mut conn = ready(request);
+        drop(conn.prepare_response(&given_up).unwrap());
+        assert_eq!(conn.progress(), Progress::AwaitingResponse);
+        assert_eq!(conn.requests_served(), 0);
+        let mut out = Vec::new();
+        let answer = Response::new(FinalStatus::SERVICE_UNAVAILABLE);
+        let plan = conn
+            .prepare_response(&answer)
+            .unwrap()
+            .commit(None, &mut out);
+        assert_eq!(plan, BodyPlan::None);
+
+        let mut plain = ready(request);
+        let mut expected = Vec::new();
+        plain.respond(&answer, &mut expected).unwrap();
+        assert_eq!(out, expected);
+        assert!(conn.persistence().is_keep_alive());
+        assert_eq!(after(&mut conn), after(&mut plain));
+    }
 }

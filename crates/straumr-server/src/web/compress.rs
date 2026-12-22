@@ -336,46 +336,40 @@ impl Reply {
             }
             ReplyBody::Upgrade(_) => unreachable!("excluded before negotiation"),
         };
-        let response = self.response.header("content-encoding", coding.token());
         let output = Cursor::new(prefix);
         let done = false;
-        match source {
-            Source::Blocking(source) => Reply::reader(
-                response,
-                None,
-                Encoded {
-                    source,
+        let source = match source {
+            Source::Blocking(source) => Source::Blocking(Box::new(Encoded {
+                source,
+                codec,
+                left,
+                output,
+                done,
+            })),
+            Source::Async(source) => Source::Async(Box::new(Encoded {
+                source,
+                codec,
+                left,
+                output,
+                done,
+            })),
+            source => Source::Transform(Box::new(move |admitted| {
+                Ok(Box::new(Encoded {
+                    source: source.start(admitted)?,
                     codec,
                     left,
                     output,
                     done,
-                },
-            ),
-            Source::Async(source) => Reply::stream(
-                response,
-                None,
-                Encoded {
-                    source,
-                    codec,
-                    left,
-                    output,
-                    done,
-                },
-            ),
-            source => Reply::body(
-                response,
-                None,
-                Source::Transform(Box::new(move |admitted| {
-                    Ok(Box::new(Encoded {
-                        source: source.start(admitted)?,
-                        codec,
-                        left,
-                        output,
-                        done,
-                    }))
-                })),
-            ),
-        }
+                }))
+            })),
+        };
+        // The rest of the reply stays, above all where its body may run.
+        self.response = self
+            .response
+            .header("content-encoding", coding.token())
+            .chunked();
+        self.body = ReplyBody::Stream(source);
+        self
     }
 }
 

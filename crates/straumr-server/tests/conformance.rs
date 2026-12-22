@@ -30,8 +30,8 @@ use std::{
 };
 use straumr_diagnostics::Event;
 use straumr_server::{
-    BodyLimit, Clocks, ExchangeConfig, FinalStatus, HeadErrors, HeadTimeouts, Method, RequestHead,
-    Response, TransportConfig,
+    Admission, BodyLimit, Clocks, ExchangeConfig, FinalStatus, HeadErrors, HeadTimeouts, Method,
+    RequestHead, Response, TransportConfig,
     blocking::{self, BodyError, Decision, FailureCause, ListenerEvent, Phase, Stream},
     router::Router,
     stub::{self, Rule, Stub},
@@ -109,6 +109,10 @@ enum Needs {
     NoTaker,
     /// Content in the same read as the head. TCP does not promise it.
     Together,
+    /// The caller's Tokio runtime. The blocking drivers have none.
+    Runtime,
+    /// Connections that may have to wait for each other.
+    Admission,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +160,9 @@ struct Row {
     write_timeout: Duration,
     /// Bytes handed over with the connection.
     leftover: Option<&'static str>,
+    /// Another connection holds the only slot first, with an upload that
+    /// takes longer than this one has to send its head.
+    queued: bool,
 }
 
 const fn row(
@@ -181,6 +188,7 @@ const fn row(
         panics: None,
         write_timeout: WATCHDOG,
         leftover: None,
+        queued: false,
     }
 }
 
@@ -296,6 +304,9 @@ const ROWS: &[Row] = &[
     Row { end: End::Stall(Phase::Setup), failures: &[(Phase::Head, ErrorKind::TimedOut)], ..row("an idle connection ends in silence",
         &["GET /text HTTP/1.1\nHost: a\n\n"], "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1) },
 
+    Row { needs: Needs::Admission, queued: true, upload: Some(Duration::from_secs(60)), write_timeout: Duration::from_secs(60), ..row("waiting for a slot costs nothing of the time for a head",
+        &["GET /text HTTP/1.1\nHost: a\n\n"], "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
+
     // Replies the driver cannot send.
     Row { failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("an invalid header",
         &["GET /invalid HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
@@ -358,6 +369,19 @@ const ROWS: &[Row] = &[
         &["GET /piped HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\nGET /piped HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\nHEAD /text HTTP/1.1\nHost: a\n\n"],
         "TWICE GZIP", 3) },
 
+    Row { needs: Needs::WebBody, max_workers: 0, failures: &[(Phase::Response, ErrorKind::InvalidInput)],
+        ..row("an invalid header is a 500 whether or not the body finds a worker",
+        &["GET /packed-invalid HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n"], INVALID, 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::InvalidInput)],
+        ..row("a body declared empty is not asked for behind an invalid header",
+        &["GET /zero-invalid HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { needs: Needs::Runtime, ..row("a handler behind a synchronous layer has the caller's runtime",
+        &["GET /timer HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1) },
+    Row { needs: Needs::Runtime, ..row("and so has a body written on a worker",
+        &["GET /timer-writer HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1) },
+
     // What a handler leaves of its upload decides the rest of the connection,
     // however much of it had arrived.
     Row { needs: Needs::WebBody, ..row("every declared byte read is a finished upload",
@@ -398,6 +422,10 @@ impl Row {
             Needs::Listener => matches!(driver, CallbackServer | WebServer | TokioServer),
             Needs::NoTaker => !matches!(driver, Web | Tokio),
             Needs::Together => delivery == Whole,
+            Needs::Runtime => matches!(driver, Tokio | TokioServer | Memory),
+            Needs::Admission => {
+                matches!(driver, CallbackServer | Stub | WebServer | TokioServer)
+            }
         };
         let interactive = self.end != End::Eof || self.send.len() > 1;
         // A stall costs its budget in real time. Fragments are not its subject.
@@ -427,13 +455,28 @@ impl Row {
         cfg.limits = cfg.limits.with_max_body(BodyLimit(self.max_body));
         cfg
     }
+    fn admission(&self, usual: Admission) -> Admission {
+        if !self.queued {
+            return usual;
+        }
+        Admission {
+            max_connections: 1,
+            max_pending: 1,
+            admission_timeout: Duration::from_secs(3600),
+            // Nothing here shakes hands.
+            handshake_timeout: Duration::ZERO,
+            ..usual
+        }
+    }
     fn callback(&self) -> blocking::Config {
+        let usual = blocking::Config::default();
         blocking::Config {
+            admission: self.admission(usual.admission),
             transport: transport(self),
             exchange: self.exchange(),
             collection_limit: BodyLimit(LIMIT),
             body_timeout: self.upload.unwrap_or(WATCHDOG),
-            ..blocking::Config::default()
+            ..usual
         }
     }
     fn web(&self) -> web::Config {
@@ -655,6 +698,33 @@ fn app(row: &Row, calls: &Calls) -> App {
         Reply::writer(Response::new(FinalStatus::OK), None, parts).compress(&req.head.view())
     });
 
+    get("/packed-invalid", |req| {
+        let head = Response::new(FinalStatus::OK).header("bad name", "x");
+        Reply::writer(head, None, |_| panic!("nobody gets this")).compress(&req.head.view())
+    });
+    get("/zero-invalid", |_| {
+        let head = Response::new(FinalStatus::OK).header("bad name", "x");
+        Reply::writer(head, Some(0), |_| panic!("nobody gets this"))
+    });
+    get("/timer-writer", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(5), |out| {
+            let pause = async { tokio::time::sleep(Duration::from_millis(1)).await };
+            tokio::runtime::Handle::current().block_on(pause);
+            out.write_all(TEXT)
+        })
+    });
+    if row.needs == Needs::Runtime {
+        app.sync_layer(|req, next| next.run(req));
+    }
+    let timed = Arc::clone(calls);
+    app.route(Method::GET, "/timer", BodyLimit(0), move |_| {
+        timed.fetch_add(1, Ordering::SeqCst);
+        async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Response::new(FinalStatus::OK).body(TEXT).into()
+        }
+    });
+
     let panicked = Arc::clone(calls);
     app.blocking_route(Method::GET, "/panic", BodyLimit(0), move |_| -> Response {
         panicked.fetch_add(1, Ordering::SeqCst);
@@ -808,7 +878,16 @@ impl tokio::io::AsyncWrite for ByByte {
 }
 
 /// The same peer on a socket. A driver that gave up may reset it.
-fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End) -> Vec<u8> {
+fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u8> {
+    let ahead = queued.then(|| {
+        let mut ahead = TcpStream::connect(addr).unwrap();
+        ahead.set_read_timeout(Some(WATCHDOG)).unwrap();
+        ahead.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n")
+            .unwrap();
+        // Its own head is done with once this arrives.
+        ahead.read_exact(&mut [0; CONTINUE.len()]).unwrap();
+        ahead
+    });
     let mut peer = TcpStream::connect(addr).unwrap();
     peer.set_read_timeout(Some(WATCHDOG)).unwrap();
     let mut out = Vec::new();
@@ -819,6 +898,21 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End) -> Vec<u8> {
             out.push(byte[0]);
         }
         peer.write_all(segment).unwrap();
+    }
+    if let Some(mut ahead) = ahead {
+        // There is room for one to wait, so a third is turned away as soon
+        // as this one does.
+        let _third = TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+        while REJECTED.swap(0, Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < WATCHDOG, "nobody was turned away");
+            thread::sleep(Duration::from_millis(1));
+        }
+        SKEW.fetch_add(WATCHDOG.as_secs() + 1, Ordering::SeqCst);
+        ahead.write_all(b"x").unwrap();
+        let mut reply = Vec::new();
+        ahead.read_to_end(&mut reply).unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200 ") && reply.ends_with(b"x"));
     }
     match end {
         End::Eof => peer.shutdown(Shutdown::Write).unwrap(),
@@ -837,6 +931,7 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End) -> Vec<u8> {
 }
 
 static SEEN: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
+static REJECTED: AtomicUsize = AtomicUsize::new(0);
 static PANICS: Mutex<Vec<Phase>> = Mutex::new(Vec::new());
 
 struct Outcome {
@@ -922,7 +1017,13 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             }
         }
         Memory => {
-            let result = block_on(app(row, calls).exchange(&segments.concat(), row.web()));
+            let (app, input) = (app(row, calls), segments.concat());
+            // It needs a runtime only as far as the application does.
+            let result = if row.needs == Needs::Runtime {
+                rt().block_on(app.exchange(&input, row.web()))
+            } else {
+                block_on(app.exchange(&input, row.web()))
+            };
             match result {
                 Ok(out) => standalone(Ok(()), out),
                 // The bytes before the error are not returned.
@@ -937,7 +1038,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let (addr, stop) = (server.local_addr().unwrap(), server.shutdown_handle());
             let handler = callback(Arc::clone(calls));
             let task = thread::spawn(move || server.serve(handler));
-            let out = talk(addr, &segments, row.end);
+            let out = talk(addr, &segments, row.end, row.queued);
             stop.shutdown();
             assert_eq!(task.join().unwrap().unwrap(), 0);
             Outcome::listener(out, Some(events))
@@ -950,9 +1051,10 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                 .tcp(listener)
                 .with_events(tx);
             server.config = row.web();
+            server.admission = row.admission(server.admission);
             let stop = server.shutdown_handle();
             let task = thread::spawn(move || server.serve());
-            let out = talk(addr, &segments, row.end);
+            let out = talk(addr, &segments, row.end, row.queued);
             stop.shutdown();
             assert_eq!(task.join().unwrap().unwrap(), 0);
             Outcome::listener(out, Some(events))
@@ -974,7 +1076,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                 row.callback(),
             )
             .unwrap();
-            let out = talk(stub.addr, &segments, row.end);
+            let out = talk(stub.addr, &segments, row.end, row.queued);
             let verified = stub.verified();
             assert_eq!(verified, !incomplete, "{}", row.name);
             // An unfinished call stays an error of the test that caused it.
@@ -1033,11 +1135,13 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
         TokioServer => {
             let mut server = runtime::Server::new(app(row, calls));
             server.config = row.web();
-            let end = row.end;
+            server.admission = row.admission(server.admission);
+            let (end, queued) = (row.end, row.queued);
             let out = rt().block_on(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
-                let client = tokio::task::spawn_blocking(move || talk(addr, &segments, end));
+                let client =
+                    tokio::task::spawn_blocking(move || talk(addr, &segments, end, queued));
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 server
                     .tcp(listener, async { tx.send(client.await.unwrap()).unwrap() })
@@ -1059,6 +1163,10 @@ fn every_driver_serves_the_same_exchange() {
             Event::ServerStubFailed { kind } => (Phase::Response, kind),
             Event::ServerPanicked { phase, .. } => {
                 PANICS.lock().unwrap().push(phase);
+                return;
+            }
+            Event::ServerRejected { .. } => {
+                REJECTED.fetch_add(1, Ordering::SeqCst);
                 return;
             }
             _ => return,
@@ -1133,7 +1241,7 @@ fn the_stub_hands_off_only_on_purpose() {
         ("CONNECT a:1 HTTP/1.1\nHost: a:1\n\n", "HTTP/1.1 200 OK\r\n"),
         ("GET / HTTP/1.1\nHost: a\n\n", "HTTP/1.1 500 "),
     ] {
-        let out = talk(stub.addr, &[crlf(request)], End::Eof);
+        let out = talk(stub.addr, &[crlf(request)], End::Eof, false);
         assert!(out.starts_with(status.as_bytes()));
     }
     assert!(stub.verified());

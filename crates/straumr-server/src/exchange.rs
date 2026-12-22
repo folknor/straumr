@@ -1,6 +1,7 @@
 //! Per-request decisions shared by the server drivers.
 use crate::{
-    BodyFraming, BodyLimit, BodyPlan, HttpDate, Method, PeerError, Progress, Response, ServerConn,
+    BodyFraming, BodyLimit, BodyPlan, HttpDate, Method, PeerError, PreparedResponse, Progress,
+    Response, ServerConn,
 };
 use crate::{
     ExchangeConfig, RequestHead, ServerEvent,
@@ -142,6 +143,15 @@ impl HeadErrors {
     }
 }
 
+/// Validate a response before anything is done for it or written.
+pub(crate) fn prepare<'a>(
+    conn: &'a mut ServerConn,
+    response: &'a Response,
+) -> io::Result<PreparedResponse<'a>> {
+    conn.prepare_response(response)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
 /// Driver preflight and engine validation share one recovery point. Report the
 /// original error once, then propagate any failure of the fallback itself.
 pub(crate) fn head_out(
@@ -151,11 +161,10 @@ pub(crate) fn head_out(
     out: &mut Vec<u8>,
     report: impl FnOnce(io::Error),
 ) -> io::Result<(BodyPlan, Response)> {
+    out.clear();
     let mut write = |response: Response| {
-        out.clear();
-        conn.respond_head_dated(&response, Some(date), out)
-            .map(|plan| (plan, response))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        let plan = prepare(conn, &response)?.commit(Some(date), out);
+        Ok((plan, response))
     };
     candidate.and_then(&mut write).or_else(|error| {
         report(error);
@@ -167,6 +176,9 @@ pub(crate) fn head_out(
 /// synchronous dispatch or own it while streaming through an async handler.
 pub(crate) struct Exchange {
     cfg: ExchangeConfig,
+    /// Read here alone, so that no driver has its own idea of when the time
+    /// for a head starts.
+    now: fn() -> Instant,
     deadline: Deadline,
     idle: bool,
     /// The request being answered is a CONNECT. Kept here because the parser
@@ -184,13 +196,16 @@ pub(crate) enum Head<'a> {
 }
 
 impl Exchange {
-    pub fn new(cfg: ExchangeConfig, start: Instant) -> (Self, ServerConn) {
+    /// Call it when the connection is ready to be served: the time for its
+    /// first head starts here.
+    pub fn new(cfg: ExchangeConfig, now: fn() -> Instant) -> (Self, ServerConn) {
         let mut conn = ServerConn::with_limits(cfg.limits);
         conn.set_keep_alive(cfg.keep_alive);
         (
             Self {
                 cfg,
-                deadline: Deadline::new(start, cfg.head_timeouts.head),
+                now,
+                deadline: Deadline::new(now(), cfg.head_timeouts.head),
                 idle: false,
                 connect: false,
             },
@@ -198,13 +213,9 @@ impl Exchange {
         )
     }
 
-    pub fn poll<'a>(
-        &mut self,
-        conn: &'a mut ServerConn,
-        now: fn() -> Instant,
-    ) -> io::Result<Head<'a>> {
+    pub fn poll<'a>(&mut self, conn: &'a mut ServerConn) -> io::Result<Head<'a>> {
         let event = conn.poll();
-        if self.deadline.left(now()).is_err() {
+        if self.deadline.left((self.now)()).is_err() {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
@@ -228,9 +239,9 @@ impl Exchange {
             .saturating_sub(conn.remaining_input().len())
     }
 
-    pub fn received(&mut self, now: Instant) {
+    pub fn received(&mut self) {
         if std::mem::take(&mut self.idle) {
-            self.deadline = Deadline::new(now, self.cfg.head_timeouts.head);
+            self.deadline = Deadline::new((self.now)(), self.cfg.head_timeouts.head);
         }
     }
 
@@ -260,9 +271,9 @@ impl Exchange {
         &mut self,
         conn: &ServerConn,
         unread: bool,
-        now: Instant,
         transition: impl FnOnce() -> bool,
     ) -> Option<bool> {
+        let now = (self.now)();
         let buffered = !conn.remaining_input().is_empty();
         if !conn.persistence().is_keep_alive() || conn.is_upgraded() || !transition() {
             return Some(unread || buffered);

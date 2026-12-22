@@ -66,7 +66,11 @@ timeout, incomplete EOF or HTTP/2 preface.
 The listener drivers share `Admission`, with a default of 256 active
 connections. The small blocking server disables queuing by default.
 `HeadTimeouts` supports either one budget for the entire head or a
-separate keep-alive wait for the first byte. Take a `shutdown_handle()`
+separate keep-alive wait for the first byte. On every driver the time for the
+first head starts when the server is ready to read it. Waiting for a slot has
+`admission_timeout`, and a TLS handshake has `handshake_timeout`, which starts
+once the connection has its slot. Only `connection_timeout` counts from
+acceptance and covers all of them. Take a `shutdown_handle()`
 before serving to stop a blocking listener from another thread.
 
 The configurable monotonic clock measures elapsed time and deadlines.
@@ -177,7 +181,9 @@ app.blocking_route(straumr_server::Method::GET, "/events", BodyLimit(0), |req| {
 
 With `tokio`, the same `App` runs on tasks. `route` takes async handlers.
 Blocking handlers work here too, on worker threads, and `route` works on the
-blocking server for futures that need no Tokio. The second argument stops the
+blocking server for futures that need no Tokio. Work that moves to a worker
+thread enters the runtime its request was called in, here as well as under
+`App::exchange` and `App::call`. The second argument stops the
 server when it completes, and active requests then get `drain_timeout` to
 finish. Pass an array or vector of TCP listeners to `Server::tcp` to share
 admission and shutdown. For mixed transports, pass `runtime::Listener`

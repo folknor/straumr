@@ -73,7 +73,15 @@ impl App {
         );
     }
     /// Invoke the same application stack without HTTP serialization.
+    ///
+    /// With the `tokio` feature, synchronous work that moves to a worker
+    /// thread enters the runtime this is awaited in, if any, so that async
+    /// handlers behind a synchronous layer find their timers and sockets. So
+    /// does a synchronous body, wherever the reply is read. An asynchronous
+    /// one is polled by its reader, in the reader's runtime. The runtime has
+    /// to be running for as long as the work needs it.
     pub async fn call(&self, mut req: Request) -> Reply {
+        let ambient = sync::Ambient::here();
         let head = req.head.view();
         let refusal = crate::exchange::expectation_refusal(&head, req.route_unknown_expectations);
         if refusal.is_none()
@@ -125,6 +133,7 @@ impl App {
                 workers: Arc::clone(&self.workers),
                 threads: threads.unwrap_or_else(Threads::shared),
                 info,
+                ambient,
             });
         }
         self.decorate(reply)

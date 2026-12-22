@@ -480,7 +480,8 @@ impl Driver {
         R: Final<S>,
     {
         let config = self.config;
-        let (mut exchange, mut conn) = Exchange::new(config.exchange, self.io.start);
+        let (mut exchange, mut conn) =
+            Exchange::new(config.exchange, config.transport.clocks.monotonic);
         loop {
             self.io.phase(Phase::Head);
             let (decision, expect, framing) = loop {
@@ -488,7 +489,7 @@ impl Driver {
                     return self.io.close(stream, false);
                 }
                 self.io.remaining()?;
-                let event = exchange.poll(&mut conn, config.transport.clocks.monotonic)?;
+                let event = exchange.poll(&mut conn)?;
                 self.io.remaining()?;
                 match event {
                     Head::Call(head) => {
@@ -533,7 +534,7 @@ impl Driver {
                                 HeadFailure::Timeout,
                             );
                         }
-                        exchange.received(self.io.now());
+                        exchange.received();
                     }
                     Head::Again => continue,
                     Head::Close => return self.io.close(stream, false),
@@ -561,7 +562,7 @@ impl Driver {
             {
                 return Ok(());
             }
-            if let Some(discard) = exchange.finish(&conn, unread, self.io.now(), || {
+            if let Some(discard) = exchange.finish(&conn, unread, || {
                 self.io.slot().is_none_or(|s| s.transition(true))
             }) {
                 return self.io.close(stream, discard);

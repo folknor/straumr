@@ -181,6 +181,18 @@ async fn timed<T>(
     d.left(clock())?;
     Ok(result)
 }
+/// The time a transport may take to become a stream of requests. Only one
+/// that shakes hands spends it, so a plain connection cannot run out of it.
+struct Handshake {
+    clock: fn() -> Instant,
+    budget: Duration,
+}
+impl Handshake {
+    async fn within<T>(self, opening: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let end = Deadline::new((self.clock)(), self.budget);
+        timed(self.clock, end, opening).await
+    }
+}
 // One outer timer includes queueing, handshake, exchanges and any upgrade.
 // A connection timeout aborts the operation even while a handler is pending.
 // The flag beside an error says that the timeout caused it, which the error
@@ -299,9 +311,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     }
     fn takes(&self, upgrade: &Upgrade) -> bool {
         self.can_upgrade && matches!(upgrade, Upgrade::State(_))
-    }
-    fn runtime(&self) -> Option<tokio::runtime::Handle> {
-        Some(tokio::runtime::Handle::current())
     }
     fn phase(&mut self, phase: Phase) {
         *self.phase = phase;
@@ -492,12 +501,13 @@ impl Server {
         self.run(
             listeners.into(),
             shutdown,
-            |s: TcpStream| async { Ok(Ready::from(s)) },
+            |s: TcpStream, _| async { Ok(Ready::from(s)) },
             None::<fn(Upgraded<TcpStream>) -> std::future::Ready<io::Result<()>>>,
         )
         .await
     }
     /// The accept hook runs inside admission and may perform a TLS handshake.
+    /// It must finish within `handshake_timeout`.
     /// The upgrade callback owns the socket until it returns or drain expires.
     pub async fn tcp_with<S, H, F, U, G>(
         self,
@@ -513,12 +523,17 @@ impl Server {
         U: Fn(Upgraded<S>) -> G + Send + Sync + 'static,
         G: Future<Output = io::Result<()>> + Send,
     {
+        let accept = Arc::new(accept);
         self.run(
             listeners.into(),
             shutdown,
-            move |s| {
-                let ready = accept(s);
-                async move { ready.await.map(Ready::from) }
+            move |s, handshake: Handshake| {
+                let accept = Arc::clone(&accept);
+                async move {
+                    // What the hook does before its future counts as well.
+                    let opened = handshake.within(async { accept(s).await }).await;
+                    opened.map(Ready::from)
+                }
             },
             Some(upgrade),
         )
@@ -569,10 +584,10 @@ impl Server {
         self.run(
             listeners.into(),
             shutdown,
-            move |s| {
+            move |s, handshake: Handshake| {
                 let acceptor = acceptor.clone();
                 async move {
-                    let (stream, info) = acceptor.accept_async(s).await?;
+                    let (stream, info) = handshake.within(acceptor.accept_async(s)).await?;
                     Ok(Ready {
                         stream,
                         tls: Some(info),
@@ -592,7 +607,7 @@ impl Server {
         self.run(
             listeners.into(),
             shutdown,
-            |s: tokio::net::UnixStream| async { Ok(Ready::from(s)) },
+            |s: tokio::net::UnixStream, _| async { Ok(Ready::from(s)) },
             None::<fn(Upgraded<tokio::net::UnixStream>) -> std::future::Ready<io::Result<()>>>,
         )
         .await
@@ -606,7 +621,7 @@ impl Server {
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        H: Fn(L::Stream) -> F + Send + Sync + 'static,
+        H: Fn(L::Stream, Handshake) -> F + Send + Sync + 'static,
         F: Future<Output = io::Result<Ready<S>>> + Send,
         U: Fn(Upgraded<S>) -> G + Send + Sync + 'static,
         G: Future<Output = io::Result<()>> + Send,
@@ -696,7 +711,10 @@ impl Server {
             };
             let app = std::sync::Arc::<_>::clone(&self.app);
             let cfg = self.config;
-            let handshake = self.admission.handshake_timeout;
+            let handshake = Handshake {
+                clock: cfg.transport.clocks.monotonic,
+                budget: self.admission.handshake_timeout,
+            };
             let evict = std::sync::Arc::<_>::clone(&evict);
             let hooks = std::sync::Arc::<_>::clone(&hooks);
             let threads = Threads::clone(&threads);
@@ -710,8 +728,14 @@ impl Server {
                     phase = Phase::Handshake;
                     let ready = tokio::select! {
                         _ = stopped(&mut rx) => return Ok(()),
-                        r = timed(cfg.transport.clocks.monotonic, Deadline::new(start, handshake), (hooks.0)(stream)) => r?,
+                        r = (hooks.0)(stream, handshake) => r?,
                     };
+                    // The handshake has a budget of its own, which may outlast
+                    // the connection's. No request is served then.
+                    Deadline::optional(start, cfg.transport.connection_timeout)
+                        .left((cfg.transport.clocks.monotonic)())
+                        .inspect_err(|_| phase = Phase::Connection)
+                        .map_err(|_| Cancelled::ConnectionDeadline)?;
                     #[cfg(feature = "tls")]
                     let info = ContextInfo {
                         tls: ready.tls,

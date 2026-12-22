@@ -228,6 +228,41 @@ async fn idle_and_handshake_do_not_block_drain() {
     assert!(rest.ends_with("data: bye\n\n\r\n0\r\n\r\n"), "{rest}");
     assert_eq!(silent.read(&mut [0; 1]).await.unwrap(), 0);
 }
+/// An accept hook that is out of time is not even called, whatever it would do
+/// before its first await.
+#[tokio::test(flavor = "current_thread")]
+async fn the_accept_hook_spends_the_handshake_budget() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for (budget, calls) in [(Duration::ZERO, 0), (Duration::from_secs(5), 1)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = Server::new(App::default());
+        server.admission.handshake_timeout = budget;
+        let called = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&called);
+        let serving = server.tcp_with(
+            listener,
+            async {
+                let mut peer = TcpStream::connect(addr).await.unwrap();
+                // Reset or closed, with nothing said.
+                assert_eq!(peer.read(&mut [0; 1]).await.unwrap_or(0), 0);
+            },
+            move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err::<TcpStream, _>(std::io::ErrorKind::Other.into()))
+            },
+            |_| async { Ok(()) },
+        );
+        timeout(Duration::from_secs(5), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(called.load(Ordering::SeqCst), calls);
+    }
+}
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn unix_listener() {

@@ -6,7 +6,6 @@ use std::sync::Arc;
 pub(crate) struct Conn {
     config: TransportConfig,
     drain: Duration,
-    pub(super) start: Instant,
     total: Deadline,
     slot: Option<std::sync::Arc<Slot>>,
     /// Connection and listener numbers to report without a slot.
@@ -26,7 +25,6 @@ impl Conn {
         Self {
             config,
             drain,
-            start,
             total,
             slot: slot.cloned(),
             standalone,
@@ -308,26 +306,26 @@ impl Stream for &Transport {
 }
 
 impl Transport {
-    pub(super) fn open(
-        conn: &mut Conn,
-        slot: &Arc<Slot>,
-        _handshake: Duration,
-    ) -> io::Result<Self> {
+    pub(super) fn open(conn: &Conn, slot: &Arc<Slot>, _handshake: Duration) -> io::Result<Self> {
         #[cfg(feature = "tls")]
         if let endpoint::Security::Tls(acceptor) = slot.socket().security() {
             conn.phase(Phase::Handshake);
-            let end = Deadline::new(conn.start, _handshake);
-            conn.left(end)?;
+            let end = Deadline::new(conn.now(), _handshake);
+            // Taken before the clock is read again, so that a pause between the
+            // two cannot make the deadline earlier than either budget.
+            let left = conn.left(end)?;
             let stream = crate::tls::Stream::accept(
                 acceptor.connection()?,
                 slot.tcp().ok_or(io::ErrorKind::Unsupported)?,
                 Some(Arc::clone(slot)),
-                Deadline::new(conn.now(), conn.left(end)?),
+                Deadline::new(conn.now(), left),
                 conn.config.clocks.monotonic,
-            )?;
-            // Head time starts after the handshake. The total deadline
-            // still runs from acceptance.
-            conn.start = conn.now();
+            );
+            // Name the connection's own budget if that is what ran out.
+            conn.remaining()?;
+            let stream = stream?;
+            // The last flight can be done just too late.
+            conn.left(end)?;
             let info = Arc::clone(stream.info());
             return Ok(Self::Tls(Box::new(std::cell::RefCell::new(stream)), info));
         }
@@ -392,8 +390,8 @@ impl Socket<Transport> {
         admission: crate::Admission,
         start: Instant,
     ) -> io::Result<Self> {
-        let mut io = Conn::new(cfg, admission.drain_timeout, start, Some(slot), (0, 0));
-        let stream = Transport::open(&mut io, slot, admission.handshake_timeout)?;
+        let io = Conn::new(cfg, admission.drain_timeout, start, Some(slot), (0, 0));
+        let stream = Transport::open(&io, slot, admission.handshake_timeout)?;
         Ok(Self { stream, io })
     }
     pub fn slot(&self) -> &Slot {

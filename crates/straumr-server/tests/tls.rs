@@ -164,8 +164,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
                 admission: straumr_server::Admission {
                     handshake_timeout: handshake,
                     max_connections: connections,
-
-                    max_pending: 0,
+                    max_pending: 1,
                     ..straumr_server::Admission::default()
                 },
                 ..blocking::Config::default()
@@ -200,6 +199,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             let mut server = web::blocking::Server::new(app).tls(listener, acceptor);
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
+            server.admission.max_pending = 1;
             let stop = server.shutdown_handle();
             let join = thread::spawn(move || assert_eq!(server.serve().unwrap(), 0));
             Running {
@@ -216,6 +216,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             let mut server = runtime::Server::new(app());
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
+            server.admission.max_pending = 1;
             let join = thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -440,6 +441,76 @@ fn handshakes_hold_an_admission_slot() {
     }
     stop.shutdown();
     assert_eq!(join.join().unwrap().unwrap(), 0);
+}
+
+/// The first peer has shaken hands and holds the only slot. The next one waits
+/// for longer than its own handshake may take.
+#[test]
+fn waiting_for_a_slot_costs_nothing_of_the_handshake() {
+    let budget = Duration::from_millis(700);
+    for kind in ALL {
+        let id = identity();
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), budget, 1);
+        let holder = connect(server.addr, trust(&id)).unwrap();
+        let waiting = tcp(server.addr);
+        // One may wait, so this one is turned away once that one does.
+        assert_eq!(tcp(server.addr).read(&mut [0; 1]).unwrap_or(0), 0);
+        thread::sleep(budget + Duration::from_millis(50));
+        drop(holder);
+        let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
+        ask(&mut TlsStream::new(waiting, client).unwrap());
+        server.finish();
+    }
+}
+
+/// A handshake that the connection's own budget cuts short is not blamed on
+/// the handshake.
+#[test]
+fn a_connection_budget_that_ends_a_handshake_is_named() {
+    let total = Some(Duration::from_millis(100));
+    let acceptor = Acceptor::new(identity()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, events) = mpsc::sync_channel(8);
+    for web in [false, true] {
+        let listener = listener.try_clone().unwrap();
+        let (stop, join) = if web {
+            let mut server = web::blocking::Server::new(app())
+                .tls(listener, acceptor.clone())
+                .with_events(tx.clone());
+            server.config.transport.connection_timeout = total;
+            (
+                server.shutdown_handle(),
+                thread::spawn(move || server.serve()),
+            )
+        } else {
+            let mut config = blocking::Config::default();
+            config.transport.connection_timeout = total;
+            let server = blocking::Server::from_listener(listener, config)
+                .unwrap()
+                .with_tls(acceptor.clone())
+                .with_events(tx.clone());
+            (
+                server.shutdown_handle(),
+                thread::spawn(move || {
+                    server.serve(|_| -> Answer {
+                        Decision::Respond(Response::new(straumr_server::FinalStatus::NO_CONTENT))
+                    })
+                }),
+            )
+        };
+        let _silent = tcp(addr);
+        match events.recv_timeout(TIME).unwrap() {
+            ListenerEvent::Failure { phase, cause, .. } => {
+                assert_eq!(phase, Phase::Connection);
+                let expired = blocking::Cancelled::ConnectionDeadline;
+                assert_eq!(cause, blocking::FailureCause::Cancelled(expired));
+            }
+            other => panic!("{other:?}"),
+        }
+        stop.shutdown();
+        assert_eq!(join.join().unwrap().unwrap(), 0);
+    }
 }
 
 #[test]

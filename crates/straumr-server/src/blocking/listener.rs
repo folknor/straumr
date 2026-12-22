@@ -629,7 +629,7 @@ impl Server {
         let (listen, config) = self.into_listener();
         listen.serve(move |slot, origin| {
             let mut driver = Driver::new(config, origin.start, Some(slot));
-            match Transport::open(&mut driver.io, slot, config.admission.handshake_timeout) {
+            match Transport::open(&driver.io, slot, config.admission.handshake_timeout) {
                 Ok(stream) => {
                     driver.transport = Some(stream);
                     let mut stream = driver.transport.as_ref().expect("installed above");
@@ -637,7 +637,7 @@ impl Server {
                         slot.failure(slot.current(), error);
                     }
                 }
-                Err(error) if !slot.stopping() => slot.failure(Phase::Handshake, error),
+                Err(error) if !slot.stopping() => slot.failure(slot.current(), error),
                 Err(_) => {}
             }
         })
