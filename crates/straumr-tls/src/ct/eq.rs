@@ -8,9 +8,12 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
-use super::Choice;
+use super::{Choice, barrier};
 
 /// Equality testing that runs in time independent of the values compared.
+///
+/// Slices and arrays of bytes (`u8`) and limbs (`u64`) accumulate differences
+/// across the entire input. Slice lengths are public and may differ.
 pub trait ConstantTimeEq {
     /// Returns a [`Choice`] that is true iff `self` and `other` are equal.
     fn ct_eq(&self, other: &Self) -> Choice;
@@ -62,26 +65,53 @@ impl ConstantTimeEq for bool {
     }
 }
 
-impl<T: ConstantTimeEq> ConstantTimeEq for [T] {
-    /// Compares two slices element-by-element.
-    ///
-    /// The length comparison is *not* secret: unequal-length slices return
-    /// false immediately. For equal lengths, every element is always compared,
-    /// so the running time depends only on the (public) length.
+// Make the entire OR of differences observable before testing for zero.
+// Otherwise an optimizer could replace the reduction with a short-circuit
+// equality test. Scalar ct_eq then protects the resulting Choice as usual.
+#[inline]
+fn all_equal(diff: u64) -> Choice {
+    barrier::opaque(diff).ct_eq(&0)
+}
+
+impl ConstantTimeEq for [u8] {
+    /// Lengths are public. For equal lengths, compare every word and tail byte.
     #[inline]
-    fn ct_eq(&self, other: &[T]) -> Choice {
+    fn ct_eq(&self, other: &Self) -> Choice {
         if self.len() != other.len() {
             return Choice::from(0);
         }
-        let mut acc = Choice::from(1);
-        for (a, b) in self.iter().zip(other.iter()) {
-            acc &= a.ct_eq(b);
+        let (a, a_tail) = self.as_chunks::<8>();
+        let (b, b_tail) = other.as_chunks::<8>();
+        let mut diff = 0;
+        for (&x, &y) in a.iter().zip(b) {
+            diff |= u64::from_ne_bytes(x) ^ u64::from_ne_bytes(y);
         }
-        acc
+        for (x, y) in a_tail.iter().zip(b_tail) {
+            diff |= u64::from(x ^ y);
+        }
+        all_equal(diff)
     }
 }
 
-impl<T: ConstantTimeEq, const N: usize> ConstantTimeEq for [T; N] {
+impl ConstantTimeEq for [u64] {
+    /// Lengths are public. For equal lengths, compare every limb.
+    #[inline]
+    fn ct_eq(&self, other: &Self) -> Choice {
+        if self.len() != other.len() {
+            return Choice::from(0);
+        }
+        let mut diff = 0;
+        for (x, y) in self.iter().zip(other) {
+            diff |= x ^ y;
+        }
+        all_equal(diff)
+    }
+}
+
+impl<T, const N: usize> ConstantTimeEq for [T; N]
+where
+    [T]: ConstantTimeEq,
+{
     #[inline]
     fn ct_eq(&self, other: &[T; N]) -> Choice {
         self[..].ct_eq(&other[..])
@@ -144,5 +174,37 @@ mod tests {
         assert!(!eq(a[..].ct_eq(&a[..3])));
         // Empty slices are equal.
         assert!(eq((&[] as &[u8]).ct_eq(&[])));
+    }
+
+    #[test]
+    fn byte_words_and_tails() {
+        let a: [u8; 65] = core::array::from_fn(|i| i as u8);
+        let mut b = [0; 66];
+        b[1..].copy_from_slice(&a);
+        for len in 0..=a.len() {
+            let x = &a[..len];
+            let y = &mut b[1..][..len];
+            assert!(eq(x.ct_eq(y)));
+            for i in 0..len {
+                y[i] ^= 0x80;
+                assert!(!eq(x.ct_eq(y)), "len {len}, byte {i}");
+                y[i] ^= 0x80;
+            }
+        }
+        // Equal differences in the same lane of successive words must survive.
+        assert!(!eq([0u8; 16].ct_eq(&[1; 16])));
+    }
+
+    #[test]
+    fn limb_slices_and_arrays() {
+        let a = [0u64; 4];
+        assert!(eq(a.ct_eq(&a)));
+        assert!(!eq(a[..].ct_eq(&a[..3])));
+        for i in 0..a.len() {
+            let mut b = a;
+            b[i] = 1 << 63;
+            assert!(!eq(a.ct_eq(&b)));
+        }
+        assert!(!eq(a.ct_eq(&[1; 4])));
     }
 }
