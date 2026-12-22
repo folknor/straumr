@@ -1,10 +1,10 @@
 # Performance findings from the design hunt
 
 Hot-path costs the design hunters noticed while reading for structure. They
-were not the question asked, and none of them was measured: each is a hunter's
-reading of the code and may be wrong. Costs that are a side effect of a
-structural or consolidation finding are recorded with that finding rather than
-here.
+were not the question asked, and the hunters measured none of them: each began
+as a reading of the code and may be wrong. Measurements taken since are given
+with the finding. Costs that are a side effect of a structural or consolidation
+finding are recorded with that finding rather than here.
 
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.
@@ -27,13 +27,11 @@ says how they measure), with calibration figures from this host noted:
 | Finding | Benches | First reading |
 |---|---|---|
 | PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
-| PERF-002 | `ct-eq` | 13 ns per 48-byte compare |
-| PERF-006 | `http-send` | 15 us per h1 request, 17 us per h2 |
-| PERF-008 | `sftp-decode` | straddled 32 KiB replies: `planned_surviving_bytes_moved` / `bytes` = 0.45 |
+| PERF-180 | `http-send` | h2: 14 us per request with 8 fields, 20 us with 32 |
 
 ---
 
-## PERF-001 - Sandy Bridge, the declared target, gets scalar code for everything except AES and GHASH
+## PERF-001 - Sandy Bridge, the declared target, still gets scalar Poly1305, and its new kernels are unmeasured there
 
 Reported by the tls-crypto-sym hunter, as one of its top findings.
 
@@ -59,16 +57,17 @@ Done, under the sandybridge mask on this host with the plain build:
   at one block per call. An SSSE3 build gained nothing and is not there. The
   same kernel takes over one-block calls from the AVX2 one (2.1 s to 1.9 s).
 
-On a real Sandy Bridge (the Xeon E5-1650) the numbers are still to be taken: `brokkr bench digest
---build sandybridge --mask none`, with `--algo sha256` and `sha512`, against the
-same with `--mask portable`, and again with `--chunk 64` (`128` for SHA-512).
-
 - **Default suite order** follows the AES-GCM backend, for both TLS versions:
   AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 with hardware AES-GCM, and
   ChaCha20-Poly1305 first without it. `tls-bulk`: AES-256-GCM 0.70 s against
   ChaCha20 3.3 s per 2 GiB under the sandybridge mask; AES-128-GCM 2.4 s
   against ChaCha20 0.15 s per 64 MiB under the portable one. On AArch64 the
   order is an extrapolation, nothing was measured there.
+
+On a real Sandy Bridge (the Xeon E5-1650) the numbers are still to be taken:
+`brokkr bench digest --build sandybridge --mask none`, with `--algo sha256` and
+`sha512`, against the same with `--mask portable`, and again with `--chunk 64`
+(`128` for SHA-512).
 
 Decided against, for now: **a two-lane radix-2^26 SSE2/AVX Poly1305 kernel.**
 The bar was 15% on the whole AEAD. With the MAC made a no-op, `tls-bulk` goes
@@ -98,31 +97,28 @@ That is a new server mode, left out of the default-order change.
 Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
 
-## PERF-002 - `[T]::ct_eq` runs one barrier per byte
+## PERF-180 - The HPACK encoder scans every field name for credentials, even on a table hit
 
-Reported by the tls-crypto-sym hunter.
+`Encoder::field` in `straumr-http-core` (`h2/hpack/encoder.rs`) calls
+`credential_bytes` on every regular field not already marked sensitive, before
+it looks the field up. That tries 12 substrings at each position of the name,
+also when the field then goes out as one index byte.
 
-`[T]::ct_eq` (`ct/eq.rs:73`) builds a `Choice` per element, and each
-`Choice::from` goes through `barrier::opaque`. So a 48-byte HMAC tag compare is
-48 barriers and 48 byte-wise and-folds. The hunter proposes the standard shape:
-OR-accumulate `a ^ b` over `u64` words and run one barrier at the end. It is no
-less constant-time.
+Measured by repeating the same scan (`fields::is_credential` over the request's
+fields) 20 times in the client's `Engine::begin`, under `http-send --protocol
+h2`: one walk takes about 0.63 us with 8 fields and 2.6 us with 32, of 13.7 and
+20.2 us per request. That estimates the encoder's own scan; a changed encoder
+was not measured. Servers pay it for response fields too.
 
-## PERF-006 - Per-request allocations on the HTTP client's h2 send path
+Move: look the field up first. An exact match in the dynamic table proves that
+the name passed the scan before, since the encoder inserts nothing else, so a
+field not marked sensitive can be sent as that index at once. What must hold:
 
-Reported by the http-client hunter, as minor.
+- A field marked sensitive is still a never-indexed literal, whatever the table
+  holds.
+- An exact match in the static table proves nothing (`authorization` with an
+  empty value is there), so it still needs the scan, or a rule per entry.
+- An indexed name is allowed for a sensitive field; its value is not.
 
-`Engine::begin` for HTTP/2 (`session/http2.rs`) builds a `Vec<HeaderField>`
-per request, and the `HeaderMap` to `h1::Request` conversion rebuilds the
-request through a builder chain, one call per field (not rechecked since the
-hunt). The hunter does not think these are hot enough to matter.
-
-## PERF-008 - The SFTP decoder memmoves its unconsumed bytes on every feed
-
-Reported by the sftp hunter.
-
-`Decoder::feed` (`proto/codec.rs`) drains the consumed prefix on every feed
-that has one, which is a memmove of all unconsumed bytes for each 64 KiB read. With 256 KiB
-packets this is bounded. The hunter proposes a ring buffer, or compacting only
-once past half capacity.
-
+Test the same name and value sent ordinary, sensitive and ordinary again:
+representations, decoded sensitivity and table state.

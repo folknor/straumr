@@ -22,107 +22,58 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ---
 
-## TLS
+## Server
 
-## CON-024 - "May this kernel run on this CPU?" is answered per module, as a bool
+## CON-120 - When the budget for a connection's first head starts
 
-Reported by both the tls-crypto-asym and tls-crypto-sym hunters. The sym
-hunter tags it a hazard.
+`HeadTimeouts::head` starts at acceptance in the callback server and the stub
+(`Exchange::new(.., self.io.start)` in `straumr-server/src/blocking.rs`) and
+once a connection is admitted and served in the web drivers
+(`Exchange::new(.., now())` in `web/drive.rs`). A peer that waited in the
+admission queue has spent part of its head budget on one and none on the other,
+although `Admission::admission_timeout` already bounds that wait. After a TLS
+handshake both start afresh. `absolute_head_budget_includes_drips_and_accept_to_dispatch`
+pins the callback side. Decide on one start, and say so at `HeadTimeouts::head`.
 
-Since the hunt, probing is centralised: `cpu.rs` computes one cached
-`Features` and exports accessors (`cpu::avx2()`, ...), and the kernels no
-longer call `is_x86_feature_detected!`. What remains open is the rest: each
-module still composes its own bool conjunction, and there are no tokens. The
-site list below is from the hunt; paths have moved (`cipher/aes/wide_x86.rs`
-is `cipher/wide_x86.rs`, `gcm.rs` is `cipher/gcm/mod.rs`, the digests are
-under `hash/`) and line numbers are stale.
+---
 
-Sites:
-- `cipher/clmul.rs:27` (`pclmulqdq && sse2 && ssse3`, test-only on x86) and
-  `:32` (aarch64 `aes && neon`).
-- `cipher/aes/wide_x86.rs:57 detect()` (`sse2 && ssse3 && aes && pclmulqdq`,
-  then `avx2 && vaes && vpclmulqdq`, then `avx512f && avx512bw`).
-- `aes/mod.rs:38 detect_backend` (`aes` only).
-- `gcm.rs:71 hw_aes_available`, which exists only to distrust the
-  `BlockCipher` hook.
-- `chacha20.rs:310` (avx512f), `:552` (avx2), `:778` and `:923` (neon).
-  Added since the hunt: `xmm::supported()` (`avx`, else `ssse3`), whose two
-  entry points carry the matching `#[target_feature]` strings by hand.
-- `poly1305.rs:686` (avx512ifma), `:1067` (avx2), and `stitch_ready` (`:130`).
-- `sha512.rs:396 x86_backend` (`avx2 && bmi1 && bmi2`, then `avx512vl`),
-  copied by hand into the test at `sha512.rs:916,921`.
-- `sha_hw.rs:24,29,72,98,102`. `sha1_supported` and `sha256_supported` are the
-  same predicate, "spelled out separately because the SHA-1 dispatch is a
-  different call site" (`sha_hw.rs:96`).
-- `keccak_x4.rs:24,47`.
-- `bignum::ifma::supported()` checks `avx512ifma` (`bignum/ifma.rs:75`), and
-  its kernels declare `avx512f` or `avx512f,avx512ifma` (`:311-679`).
-  `ifma::run` and `pow_public_u64` then `assert!(supported())` (`:261`,
-  `:303`), and `boxed_montgomery.rs:158,177` re-ask. This pair is correct only
-  because `cpu.rs:146-149` deliberately forces `avx512ifma ⇒ avx512f`.
-- `curve25519::ifma::supported()` checks `avx512ifma && avx512vl`
-  (`ec/curve25519/ifma.rs:64-74`), and its kernels declare
-  `avx512f,avx512vl,avx512ifma`.
+## Time
 
-The `#[target_feature]` strings on the kernels (`wide_x86.rs:1267-1277`,
-`sha_hw.rs:155`, ...) are a third, textual copy of each predicate, and nothing
-ties them to the `cpu::` conjunctions.
+## CON-150 - Two crates still have their own answer to what a timeout means
 
-Disagreements already visible:
-- On x86 there are two answers to "can GHASH use the carry-less multiplier".
-  `clmul::supported()` says yes on a CPU with PCLMULQDQ but no AES-NI, but `Gcm`
-  uses `wide_x86::tier()`, which requires AES-NI, so that host gets software
-  GHASH.
-- The AES backend is fixed at `Aes*::new` (`aes/mod.rs:399`), while
-  `encrypt_blocks` and the CBC hooks re-probe `wide_x86::tier()` on every call
-  (`aes/mod.rs:92,108,464,475`), and `Gcm` caches its tier at construction. In
-  tests, `test_cap::with` is thread-local and read per call. So a `Gcm` built
-  outside a cap but used inside one runs a GHASH tier different from its AES
-  tier. That is harmless today, since both are verified.
-- Two lists in `cpu.rs` answer "what does Sandy Bridge lack", and they still
-  differ. `TestProfile::SandyBridge` masks `avx2`, `fma`, `f16c`, `sha`,
-  `bmi1` and `bmi2`; `build_stays_within_sandy_bridge` checks `avx2`, `bmi1`,
-  `bmi2`, `adx`, `movbe`, `sha`, `fma` and `avx512f`, but not `f16c`. It is
-  cosmetic today: no kernel consumes `adx`, `movbe` or `f16c`.
+`straumr-time` owns the rule for the HTTP client, the proxy and WebSocket:
+`Duration::MAX` is off, any other value is finite, and a distant deadline is
+waited for in steps. Two sites are left:
 
-The only proof token, `wide_x86::Tier` (`wide_x86.rs:49`), is a plain enum that
-any crate code can write. So each of the five dispatchers re-runs `detect()` and
-compares `t as u8 <= max as u8` (`wide_x86.rs:1305,1324,1336,1353,1383`).
+- `straumr-tls` `tls/signer.rs`: `wait_timeout(Some(limit))` computes
+  `Instant::now() + limit`, so `Some(Duration::MAX)` panics. A limit above
+  `i32::MAX` milliseconds is polled for once and then reported as not ready,
+  before its time.
+- `straumr-server` `time.rs`: its own `Deadline` reads `Duration::MAX` as off,
+  and also any finite budget that overflows the clock. Move to
+  `straumr_time::Deadline`; its `left` as an error on expiry is the server's.
 
-Owner proposed: `cpu.rs`. One `Caps` struct computed once, plus zero-sized
-tokens with private constructors (`AesClmul`, `WideAes(Tier)`, `Avx2`,
-`Avx512Ifma`, `Ifma52`, `ShaNi`, `ArmAes`, ...). Each token's constructor is the
-single conjunction, written against a `const FEATURES: &str` that the kernel's
-doc and `debug_assert` refer to. Each kernel's safe wrapper takes its token by
-value, and the token can be cached (in `IfmaModulus`, for example). `Tier` gets
-a private field so it is a real witness. The test masking (`TestProfile`,
-`test_cap`) moves onto the same struct; today it is split between `cpu.rs` (the
-env profile) and `wide_x86::test_cap` (a thread-local tier cap that, per the
-comment at `wide_x86.rs:86`, covers only AES and GHASH). That gives one "run
-this test at every capability level" harness for all kernels (see the test
-entry in `structural.md`). The sym hunter also suggests the TLS 1.2 suite order
-take its preference from the same owner (see `performance.md`).
+`NonZeroDuration` is also defined twice, in `straumr-http/src/client.rs` and
+`straumr-server/src/time.rs`, and could live in `straumr-time`.
 
 ---
 
 ## HTTP
 
-## CON-039 - Hop-by-hop membership is kept twice and held together by a test
+## CON-180 - Three HTTP/2 writers each prepare an outgoing field section
 
-Reported by the http-core hunter.
+`send_request` (`h2/conn/client.rs`), `send_head` (`h2/conn/server.rs`) and
+`send_trailers` (`h2/conn/mod.rs`) in `straumr-http-core` each lowercase the
+names into scratch space, check every field, record spans, rebuild the fields
+for the encoder and put the scratch buffers back, on every error exit as well.
+Only the checks and the pseudo-fields differ. Move: one preparation for all
+three, with the checks passed in. All fields must be checked before the encoder
+runs, because encoding changes the HPACK table and cannot be undone.
 
-`straumr-http-core/src/forward.rs` has `is_hop_by_hop` (a linear scan of the
-`Connection` options) and `ForwardPolicy::contains` (a sorted binary search).
-Their agreement is pinned by `test_hop_by_hop_set_agrees_with_is_hop_by_hop`.
-Owner proposed: keep `ForwardPolicy` only, with the public
-`is_hop_by_hop(name, options)` building the set once or taking a
-`&ForwardPolicy`.
-
-The same pattern applies to `fast_field` and `parse_field`
-(`parse/scanner.rs`).
-That duplication is deliberate for speed, and the hunter considers the agreement
-test a reasonable price there. It is still two parsers of the field-line
-grammar, so it should be fuzzed differentially, not only property-tested.
+It could read from a closed set of borrowed sources, a slice or a `HeaderMap`
+with the generated fields, which would also remove the `Vec` the HTTP client
+collects per request. Not from any cloneable iterator: a clone may yield other
+fields the second time, so what was checked is not what is sent.
 
 ---
 

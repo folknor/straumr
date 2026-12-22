@@ -37,6 +37,7 @@ packages = [
     "straumr-server",
     "straumr-sftp",
     "straumr-test-support",
+    "straumr-time",
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
@@ -87,6 +88,7 @@ packages = [
     "straumr-server",
     "straumr-sftp",
     "straumr-test-support",
+    "straumr-time",
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
@@ -192,6 +194,38 @@ pattern = 'eprintln!\(\s*"[^"]*\b(?:RUNNING|SKIPPED)\b'
 paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/cpu.rs"]
 message = "report kernel coverage with crate::cpu::report_kernel"
+
+# The CPU is asked in one place, so a kernel can only run on the proof its
+# token is (`src/cpu.rs`).
+[[textlint]]
+name = "tls-cpu-probe-owner"
+pattern = '\bis_(?:x86|aarch64)_feature_detected\b'
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/cpu.rs"]
+region = "code"
+message = "take the kernel's token from crate::cpu"
+
+# An intrinsic inside `unsafe` escapes the compiler's check that the kernel is
+# compiled with the features it needs. An attributed kernel is a safe function,
+# and `unsafe` is for memory.
+[[textlint]]
+name = "tls-attributed-kernels-are-safe"
+pattern = '#\[target_feature\([^\]]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?unsafe\s+fn|allow\([^)]*unused_unsafe'
+paths = ["crates/straumr-tls/src/**/*.rs"]
+region = "code"
+multiline = true
+message = "make the kernel a safe fn and keep unsafe to the memory access"
+
+# Outside these files a crate-wide `deny(unsafe_code)` keeps a kernel from
+# calling an intrinsic it is not compiled for. These walk their buffers with raw
+# pointers, so they need `unsafe`, and may name vector types and nothing else.
+[[textlint]]
+name = "tls-token-kernels-import-no-intrinsics"
+pattern = '\b(?:core|std)\s*::\s*arch\b'
+except = ['^use core::arch::x86_64::(?:__m\w+|\{(?:__m\w+(?:, )?)+\});$']
+paths = ["crates/straumr-tls/src/cipher/aes/x86_wide.rs", "crates/straumr-tls/src/cipher/gcm/fused_x86.rs", "crates/straumr-tls/src/cipher/ghash/clmul_x86.rs", "crates/straumr-tls/src/cipher/wide_x86.rs"]
+region = "code"
+message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
 
 # One optimisation barrier for secret-derived masks, so its strength and its
 # fallback cannot diverge between backends again.
@@ -325,6 +359,7 @@ packages = [
     "straumr-server",
     "straumr-sftp",
     "straumr-test-support",
+    "straumr-time",
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
@@ -355,6 +390,12 @@ features = [
 [[lint_sweep]]
 name = "aarch64"
 target = "aarch64-unknown-linux-musl"
+when = "off"
+
+# A target with no accelerated kernels, which stands for all the others.
+[[lint_sweep]]
+name = "riscv64"
+target = "riscv64gc-unknown-linux-gnu"
 when = "off"
 
 [[script_check]]

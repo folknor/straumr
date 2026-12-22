@@ -108,6 +108,11 @@ In `brokkr.toml`, all text-only and fast:
 - `tls-no-allow-dead-code`: `straumr-tls` code unused on some targets carries
   a per-item, cfg-scoped `expect(dead_code, reason = ...)`, never an `allow`,
   so the exception fails once the code is used or gone.
+- `tls-cpu-probe-owner`, `tls-attributed-kernels-are-safe` and
+  `tls-token-kernels-import-no-intrinsics`: they keep `straumr-tls`'s
+  accelerated kernels inside the scheme `src/cpu.rs` describes, where the
+  compiler compares a kernel's instructions with what was probed. They are
+  tripwires for the ways around it, not the check itself.
 - `tls-features` (a script check, `scripts/check_tls_features.py`): no
   `straumr-tls` cfg, doc or README names a Cargo feature the crate does not
   declare. The crate was cut from a larger one whose features its prose kept
