@@ -31,13 +31,13 @@ use straumr_http_core::BodyLength;
 pub struct Config {
     pub transport: crate::TransportConfig,
     pub exchange: crate::ExchangeConfig,
-    /// Time to retain connection buffers while waiting for a new request.
-    /// The blocking [`serve_connection`] has no timer for it and lets go of
-    /// them at once.
+    /// Time to retain buffers while idle, measured from the end of the last
+    /// exchange. Empty lines and a lone CR leave this deadline unchanged.
+    /// The blocking [`serve_connection`] releases buffers before waiting.
     pub idle_buffer_timeout: Duration,
-    /// Capacity above which each idle connection buffer is released. The
-    /// default of zero keeps none. An input buffer in which an empty line has
-    /// arrived stays until the next request is done.
+    /// Release each response buffer above this capacity. When the input
+    /// buffer exceeds it, release its storage and field index too, keeping
+    /// only a pending CR. Defaults to zero.
     pub idle_buffer_bytes: usize,
     /// Time waiting for each 16 KiB of decoded upload progress.
     pub upload_timeout: Duration,
@@ -72,14 +72,14 @@ pub(crate) trait Wire {
     async fn read(&mut self, b: &mut [u8], deadline: Deadline) -> io::Result<usize>;
     /// Read the first bytes of a head, between requests or before the first.
     /// The wait may be long, so a driver can let go of its thread meanwhile.
-    /// `shrink` frees the connection's idle memory. A driver that can wait on
-    /// a timer calls it once the wait passes the configured idle buffer timeout, so a keep-alive
-    /// peer quick with its next request finds its buffers still there;
-    /// otherwise it calls it first.
+    /// Timed drivers call `shrink` if still waiting at `shrink_at`, or
+    /// before parking if it has passed. Before the first request there is
+    /// no previous exchange and hence no timer for its buffers.
     async fn idle_read(
         &mut self,
         b: &mut [u8],
         deadline: Deadline,
+        _shrink_at: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
         shrink();
@@ -238,6 +238,7 @@ impl Wire for Memory<'_> {
         &mut self,
         b: &mut [u8],
         deadline: Deadline,
+        _shrink_at: Deadline,
         _shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
         // In-memory input is immediately available or already at EOF, so
@@ -786,7 +787,11 @@ pub(crate) async fn drive(
                 Head::Read(d) => {
                     let cap = exchange.capacity(&c);
                     let result = if c.progress() == Progress::Idle {
-                        w.idle(exchange.idle_since(&c));
+                        let since = exchange.idle_since(&c);
+                        let shrink_at = since.map_or(Deadline::NEVER, |start| {
+                            Deadline::after(start, cfg.idle_buffer_timeout)
+                        });
+                        w.idle(since);
                         let mut first = [0; 512];
                         let mut shrink = || {
                             c.shrink_idle_above(cfg.idle_buffer_bytes);
@@ -797,7 +802,7 @@ pub(crate) async fn drive(
                             }
                         };
                         let n = w
-                            .idle_read(&mut first[..cap.min(512)], d, &mut shrink)
+                            .idle_read(&mut first[..cap.min(512)], d, shrink_at, &mut shrink)
                             .await;
                         w.idle(None);
                         n.and_then(|n| {

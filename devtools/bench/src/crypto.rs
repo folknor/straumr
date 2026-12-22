@@ -1,5 +1,8 @@
-//! Symmetric crypto, digests, ML-KEM and constant-time comparison
-//! (PERF-001, PERF-002).
+//! Symmetric crypto, digests, ML-KEM and constant-time comparison.
+//!
+//! Compare the Sandy Bridge dispatch with other CPU masks. For byte
+//! equality, vary the length to see the cost of processing whole words
+//! and tail bytes with two optimisation barriers per equal-length pair.
 //!
 //! Every workload does a fixed amount of work through the public API inside
 //! the window and reports how much it did. Outside the window it reports the

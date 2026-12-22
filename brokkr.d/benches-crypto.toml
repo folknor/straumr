@@ -1,4 +1,8 @@
-# -- crypto: symmetric crypto, digests, constant-time comparison (PERF-001, PERF-002)
+# -- crypto: symmetric crypto, digests, ML-KEM and constant-time comparison
+#
+# Compare CPU masks to see which kernels Sandy Bridge can use. For ct-eq,
+# vary the length to measure how word and tail processing scale with a
+# fixed number of optimisation barriers per comparison.
 #
 # The straumr-bench crypto instruments (devtools/bench/src/crypto.rs). Each
 # bench builds for the Sandy Bridge baseline by default (params.build

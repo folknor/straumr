@@ -1,16 +1,15 @@
 -- ct-eq: --count calls of [u8]::ct_eq (straumr_tls::ct) on --len-byte
 -- buffers, cycling through a batch of pairs made opaque with black_box,
 -- every result consumed and checked (all match for --equal yes, none for
--- no, where the pairs differ in the last byte). The wall is the comparison's
--- cost per byte (PERF-002: one optimisation barrier per element). Tail
--- lengths such as 47 show what a word-at-a-time rewrite does with the bytes
--- after its last whole word.
+-- no, where the pairs differ in the last byte). Compare bytes= / window_ms
+-- across lengths to see the cost of the optimisation barriers. The old
+-- loop paid for one per byte. The word loop protects the accumulated
+-- difference and the final Choice once each. Lengths such as 47 also
+-- exercise the tail after the last whole word.
 --
 -- Unset, --count is 240e9 / --len, so every length compares about the same
--- bytes; a calibration run took 13 ns per 48-byte compare, so the window is
--- about a minute on a modern x86 host today;
--- compare bytes= / window_ms across lengths. ct_eq has no CPU dispatch, so
--- --mask only keeps the build and environment the other crypto benches use.
+-- number of bytes. ct_eq has no CPU dispatch, so --mask only keeps the
+-- build and environment the other crypto benches use.
 --
 --   brokkr bench --dry-run ct-eq --len 47 --equal no
 

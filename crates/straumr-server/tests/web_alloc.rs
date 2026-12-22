@@ -182,6 +182,76 @@ mod drive {
         web::{App, Config, Reply},
     };
 
+    /// A streamed reply leaves a 16 KiB block behind. Check the live
+    /// allocation while the server is still waiting for the next request.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn empty_lines_do_not_extend_buffer_retention() {
+        use futures_lite::future::poll_once;
+        use std::time::Duration;
+        use straumr_server::{FinalStatus, Method, web::runtime::serve_connection};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |_| async {
+            Reply::stream(Response::new(FinalStatus::OK), Some(2), Cursor::new(b"ok"))
+        });
+        let mut cfg = Config::default();
+        cfg.transport.clocks.monotonic = || tokio::time::Instant::now().into_std();
+        cfg.exchange.head_timeouts.idle = None;
+        cfg.idle_buffer_timeout = Duration::from_secs(1);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let check = async |readable_at_expiry: bool| {
+            let (mut peer, server) = duplex(4096);
+            let mut serving =
+                std::pin::pin!(serve_connection(server, &app, cfg, Default::default()));
+            let get = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+            // Time before the first request cannot age the reply's buffers.
+            peer.write_all(b"\r\n").await.unwrap();
+            assert!(poll_once(&mut serving).await.is_none());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            peer.write_all(get).await.unwrap();
+            assert!(poll_once(&mut serving).await.is_none());
+            // Half a block leaves room for small allocations in the runtime.
+            let live = || super::COUNTERS.with(|c| c.live.get());
+            let warm = live();
+            for bytes in [b"\r\n".as_slice(), b"\r"] {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                peer.write_all(bytes).await.unwrap();
+                assert!(poll_once(&mut serving).await.is_none());
+                assert!(live() + 8192 > warm, "freed the block early");
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if readable_at_expiry {
+                // Input wins over a ready timer. Poll between timer ticks
+                // so a new zero-duration sleep would still be pending.
+                tokio::time::advance(Duration::from_micros(500)).await;
+                peer.write_all(b"\n\r").await.unwrap();
+            }
+            assert!(poll_once(&mut serving).await.is_none());
+            assert!(
+                live() + 8192 < warm,
+                "still holding the block after 1.2 s, readable={readable_at_expiry}"
+            );
+
+            // The lone CR must survive shrinking.
+            peer.write_all(b"\n").await.unwrap();
+            peer.write_all(get).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert!(serving.await.unwrap().is_none());
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            assert_eq!(replies.matches("HTTP/1.1 200 OK").count(), 2, "{replies}");
+        };
+        for readable in [false, true] {
+            measure(|| rt.block_on(check(readable)));
+        }
+    }
+
     /// An upload of many chunks, echoed back as a streamed reply.
     fn requests(n: usize) -> Vec<u8> {
         let mut chunks = String::new();

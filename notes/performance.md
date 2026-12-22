@@ -3,8 +3,8 @@
 Hot-path costs the design hunters noticed while reading for structure. They
 were not the question asked, and the hunters measured none of them: each began
 as a reading of the code and may be wrong. Measurements taken since are given
-with the finding. Costs that are a side effect of a structural or consolidation
-finding are recorded with that finding rather than here.
+with the finding. Costs caused by a structural issue are recorded with
+that issue in `structural.md`.
 
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.

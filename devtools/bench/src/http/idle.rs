@@ -1,22 +1,17 @@
 //! `http-idle --protocol h1|h2 --connections N --seconds S --deadline
 //! no|yes`: N pooled client connections to the loopback peer, held idle
-//! for a fixed observation time with no request in flight (PERF-007).
+//! for a fixed observation time with no request in flight.
 //!
-//! Every deadline the client could hold on an idle connection is pushed
-//! past the window, so that the only wake left is the session tick's
-//! fallback (`now + total_timeout.max(1s)`), which re-arms itself on every
-//! tick whether or not anything is pending:
+//! The session pump used to schedule its next wake at
+//! `now + total_timeout.max(1s)` even when no deadline needed it. On waking
+//! it could replace the old timer before polling it again. That showed up
+//! as one new timer per connection per second with zero completions.
 //!
-//! * the pool's idle expiry and the exchange idle timeout are a day beyond
-//!   the observation;
-//! * the HTTP/2 keepalive ping is off, and so is TCP keepalive;
-//! * `total_timeout` is one second, the fallback's floor, so the fallback
-//!   fires once a second per connection; the setup requests carry their
-//!   own timeout, so the short total bounds none of them.
-//!
-//! The values are in the result as `knob_*`. A client that arms nothing
-//! for an idle connection shows no timers in the window; today's shows
-//! about one per connection per second.
+//! Keep `total_timeout` at the old one-second floor for comparison.
+//! Setup requests have their own timeout. Pool expiry and the exchange
+//! idle timeout lie a day beyond the window, with HTTP/2 pings and TCP
+//! keepalive disabled. An idle pump should arm no new timer in the window.
+//! The `knob_*` values include the former interval as `knob_tick_fallback_ms`.
 //!
 //! The client's `Clock` is a counting wrapper over the system clock
 //! (`clock.rs`), so the window's timer constructions, cancellations
@@ -52,7 +47,7 @@ use straumr_http::{BlockingClient, ClientLimits, ErrorKind, IdlePool, NonZeroDur
 /// The session pump's thread name, which counts live connections.
 const PUMP: &str = "straumr-http";
 
-/// The fallback's floor: what `total_timeout` is set to.
+/// Set `total_timeout` to the former periodic wake interval's lower bound.
 const TOTAL: Duration = Duration::from_secs(1);
 
 /// How far beyond the observation every other deadline lies.

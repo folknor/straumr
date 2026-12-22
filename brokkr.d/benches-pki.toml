@@ -1,4 +1,8 @@
-# -- pki: path verification, CRLs, RSA keys (PERF-003 to PERF-005)
+# -- pki: path verification, CRLs and RSA keys
+#
+# Measure building the serial index separately from verifying against it.
+# The alternate chain revisits a signature check with a cached issuer key
+# digest. Public key extraction copies the RSA modulus context.
 #
 # The straumr-bench pki instruments (devtools/bench/src/pki.rs). The inputs
 # are the committed fixtures `straumr-bench fixtures` wrote into

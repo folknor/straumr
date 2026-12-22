@@ -378,11 +378,12 @@ The server never sets a global allocator and needs none in particular. It
 avoids allocating per request by reusing buffers, which works the same under
 any allocator:
 
-- A connection keeps its parse buffer, field index and response buffers
-  from one keep-alive request to the next, and frees them only after it has
-  been idle for a second, so an idle connection holds little. An empty line
-  that arrives meanwhile keeps the parse buffer and the index. The blocking
-  `web::serve_connection` frees them as soon as it has to wait for a request.
+- By default the web servers reuse the parse buffer, field index and response
+  buffers until a connection has been idle for a second after a reply. Empty
+  lines leave that timer running. Even a lone CR can be kept while freeing
+  the buffers. Set `idle_buffer_timeout` to change the wait and
+  `idle_buffer_bytes` to keep smaller buffers. The blocking
+  `web::serve_connection` frees buffers as soon as it has to wait.
 - An upload's body chunks go back to the connection to be filled again
   rather than being copied into a new buffer each.
 - A compressed reply takes its gzip or zstd encoder from a small per-thread

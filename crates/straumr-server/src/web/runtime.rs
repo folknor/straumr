@@ -259,17 +259,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         &mut self,
         b: &mut [u8],
         d: Deadline,
+        shrink_at: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
         let clock = self.cfg.transport.clocks.monotonic;
-        let shrink_at = Deadline::after(clock(), self.cfg.idle_buffer_timeout);
+        // Input can win even when the timer is ready. At the next wait,
+        // shrink immediately if due. Even a zero Tokio timeout can wait
+        // for the next millisecond and lose to yet another empty line.
+        let release = async {
+            if !shrink_at.passed(clock()) {
+                within(clock, shrink_at, std::future::pending::<()>()).await;
+            }
+        };
         // Preserve the idle registration across the buffer shrink timer.
         let result = tokio::select! {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
             r = timed(self.cfg.transport.clocks.monotonic, d, self.stream.read(b)) => r,
-            _ = within(clock, shrink_at, std::future::pending::<()>()) => {
+            _ = release => {
                 shrink();
                 return self.read(b, d).await;
             }

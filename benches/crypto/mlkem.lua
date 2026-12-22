@@ -3,8 +3,9 @@
 -- time), encapsulate (encapsulate_deterministic, a fresh message each time)
 -- or decapsulate (one ciphertext, checked outside the window to recover the
 -- encapsulated secret). ML-KEM is the public caller of the multi-lane
--- Keccak, so the wall moves with kernel_keccak_x4 (PERF-001: the 4-way
--- kernel needs AVX2, which Sandy Bridge lacks).
+-- Keccak, so the wall moves with kernel_keccak_x4. Sandy Bridge runs
+-- scalar Keccak because the four-way kernel requires AVX2 and the
+-- eight-way kernel requires AVX-512.
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; kernel_keccak_x4= names the sponge it

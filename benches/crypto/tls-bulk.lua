@@ -3,7 +3,7 @@
 -- one --suite. The handshake and the post-handshake flights are setup; the
 -- window is --bytes of plaintext sent in --record-bytes pieces, each one
 -- sealed by the client and opened by the server, so the wall is the
--- record path's seal + open cost for that suite (PERF-001).
+-- record path's seal + open cost for that suite.
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; the child prints kernel_NAME= lines
@@ -11,11 +11,10 @@
 -- kernel_poly1305). A masked run on newer silicon measures that dispatch on
 -- that silicon, not Sandy Bridge timing.
 --
--- Unset, --bytes is sized so the window is roughly a minute on a modern x86
--- host under the sandybridge mask: AES-GCM runs the stitched AES-NI kernel
--- there, ChaCha20-Poly1305 scalar code, and small records pay the per-record
--- cost. The record carries suite=, protocol=, bytes=, records= and
--- wire_bytes=.
+-- The sandybridge mask allows AES-NI for AES-GCM and four-way ChaCha20
+-- for large records. Poly1305 stays scalar. Compare suites at the same
+-- record size because small records pay more per byte for framing.
+-- The record carries suite=, protocol=, bytes=, records= and wire_bytes=.
 --
 --   brokkr bench --dry-run tls-bulk --suite tls12-ecdhe-ecdsa-chacha20 --record-bytes 256
 

@@ -303,7 +303,6 @@ impl Worker {
             link: Some(link),
             head: true,
             cell,
-            idle_buffer_timeout: self.config.idle_buffer_timeout,
         };
         let done = drive(&mut wire, &self.app, self.config, &mut info, &self.threads).await?;
         let Some((leftover, upgrade)) = done else {
@@ -678,7 +677,6 @@ struct Direct<'a> {
     link: Option<Socket<Transport>>,
     head: bool,
     cell: &'a ParkCell,
-    idle_buffer_timeout: Duration,
 }
 impl Direct<'_> {
     fn link(&mut self) -> &mut Socket<Transport> {
@@ -700,9 +698,9 @@ impl Wire for Direct<'_> {
         &mut self,
         b: &mut [u8],
         d: Deadline,
+        mut shrink_at: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
-        let mut shrink_at = Deadline::after(self.link().now(), self.idle_buffer_timeout);
         loop {
             let write = self.link().write_timeout();
             let result = self.link().try_read(b, d, write);

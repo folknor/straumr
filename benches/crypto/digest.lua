@@ -1,9 +1,10 @@
 -- digest: one streaming hash of --algo over --bytes, fed in --chunk-byte
 -- update calls through the public straumr_tls::hash API, the digest consumed
 -- through black_box. The wall is the compression function's cost for that
--- algorithm under the dispatch the mask allows (PERF-001). Compare tiers with
--- --build x86-64: the default sandybridge build's rotates are slow on AMD
--- hosts (brokkr.d/benches.toml, data.build).
+-- algorithm under the dispatch the mask allows. The sandybridge mask
+-- exercises the SHA-2 message schedules available without SHA-NI or AVX2.
+-- Compare tiers with --build x86-64 because the default sandybridge
+-- build's rotates are slow on AMD hosts (brokkr.d/benches.toml, data.build).
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; kernel_sha1=, kernel_sha256= and

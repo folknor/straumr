@@ -1,11 +1,15 @@
--- http-idle: PERF-007, the wakes an idle HTTP client connection costs. The
--- instrument (straumr-bench http-idle) opens --connections pooled
--- connections to a loopback peer it runs as a process of its own, lets
--- them go idle, and observes them for a fixed --seconds with no request in
--- flight. Every client deadline but the session tick's fallback
--- (now + total_timeout.max(1s)) is pushed beyond the window: pool expiry
--- and idle timeout a day out, no HTTP/2 ping, no TCP keepalive, and
--- total_timeout at the one-second floor, recorded as knob_*.
+-- http-idle measures wake-ups on pooled HTTP client connections. The
+-- instrument opens --connections to a separate loopback peer process,
+-- finishes the setup requests and observes the idle pool for --seconds.
+-- Pool expiry and the idle timeout fall a day beyond the window. HTTP/2
+-- pings and TCP keepalive are off.
+--
+-- The session pump used to schedule a wake every max(total_timeout, 1s)
+-- even with no deadline due. With total_timeout set to one second this
+-- cost 6,000 timer arms over 60 seconds on 100 idle connections. Watch
+-- timers_armed for a recurrence. The pump could replace a timer before
+-- polling it to completion, so timers_fired alone missed those wakes.
+-- knob_tick_fallback_ms records the old interval for comparison.
 --
 -- This bench runs one iteration and its result is its record and the
 -- window phase: the window is a fixed observation, so the wall says
@@ -22,9 +26,6 @@
 -- and the client process's CPU time and wakes over the window (the peer is
 -- another process) from `brokkr sidecar UUID`, the WINDOW_START..WINDOW_END
 -- phase: avg_cores, vol_cs_delta, nonvol_cs_delta.
---
--- Today's client arms and fires about one timer per connection per second;
--- a client that arms nothing for an idle connection shows none.
 --
 -- --deadline yes adds one connection carrying a request the peer never
 -- answers, with a head timeout of half the observation, so a change that

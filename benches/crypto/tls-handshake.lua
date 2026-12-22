@@ -3,11 +3,12 @@
 -- exactly the two ECDHE-ECDSA AEAD suites, AES-128-GCM and
 -- ChaCha20-Poly1305, in the --order given; the server keeps its own suite
 -- list and order. The child counts which suite each handshake selected
--- (selected_aes128gcm=, selected_chacha20=), so comparing --mask none,
--- sandybridge and portable answers whether the suite preference consults
--- the CPU (PERF-001: without AES-NI, software AES-GCM is far slower than
--- scalar ChaCha20), and comparing the two orders shows whose preference
--- wins. The wall is the handshakes' cost, mostly the ECDHE and ECDSA work.
+-- (selected_aes128gcm=, selected_chacha20=). Compare --mask none,
+-- sandybridge and portable to check the default preference for AES-GCM
+-- with hardware acceleration and ChaCha20 without it. Software AES-GCM
+-- was slower than scalar ChaCha20 in bulk tests on x86. Comparing the
+-- two orders shows whose preference wins. The wall is the handshakes'
+-- cost, mostly the ECDHE and ECDSA work.
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; kernel_NAME= lines name what was

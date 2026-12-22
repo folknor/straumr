@@ -1,4 +1,9 @@
-//! Certificate path verification, CRLs and RSA keys (PERF-003 to PERF-005).
+//! Certificate path verification, CRLs and RSA keys.
+//!
+//! CRL ingestion builds the serial index that verification searches.
+//! The alternate path exercises signature memo lookups that reuse the
+//! issuer key digest. RSA public key extraction clones the public half
+//! with its precomputed Montgomery context.
 //!
 //! * `crl-ingest`: `--crl PATH --count N`. N fresh `CrlStore`s, each
 //!   loading the CRL with `add_der` and dropped inside the loop. The DER is

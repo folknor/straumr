@@ -1,7 +1,8 @@
--- sftp-idle: blocking SFTP sessions over the installed sftp-server that
--- nobody uses (PERF-009: the stderr worker polls a non-blocking pipe with a
--- backoff capped at 50 ms for the whole life of a session). An idle bench:
--- one iteration, and the wall is not the result.
+-- sftp-idle measures wake-ups on idle blocking SFTP sessions over the
+-- installed sftp-server. A stderr worker that checked its pipe every
+-- 50 ms used to wake about 20 times a second per session. On Unix it
+-- now waits in poll for stderr or a stop signal. Read the counts from
+-- one observation window. Its duration is fixed.
 --
 -- --case idle opens --sessions sessions and makes no call for --seconds.
 -- Its result is the sidecar's window phase: read `brokkr sidecar UUID`,
