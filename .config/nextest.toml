@@ -1,0 +1,19 @@
+# How the Windows and macOS workflows run the tests. The local gate is
+# `brokkr check`, which does not read this file.
+
+[profile.ci]
+fail-fast = false
+# A test that hangs is killed and named, with what it printed, and costs no
+# other test. The slowest tests need a little over a minute on the Windows
+# runner.
+slow-timeout = { period = "60s", terminate-after = 3 }
+# Many hanging tests together still end in a summary and a report, which are
+# written only when the run ends by itself. The workflows' limit on the step
+# leaves some minutes on top of this for listing the tests and shutting down.
+global-timeout = "30m"
+
+[profile.ci.junit]
+# In target/nextest/ci. scripts/ci_required_tests.py reads it.
+path = "junit.xml"
+# Some tests pass without a host program they need and say so in their output.
+store-success-output = true

@@ -9,24 +9,53 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 60
+    # More than the limits of the steps together. A job that reaches its own
+    # limit is cancelled, and the steps that report on the tests are skipped.
+    timeout-minutes: 150
     env:
       RUST_BACKTRACE: '1'
       RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
       CARGO_TERM_COLOR: never
+      # Compiling is most of the run. A backtrace needs no more than lines, and
+      # no later build edits a source and would gain from incremental state.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         id: rust
+        timeout-minutes: 10
         run: |
           New-Item -ItemType Directory -Force windows-logs | Out-Null
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal 2>&1 |
             Tee-Object windows-logs/rust.txt
           exit $LASTEXITCODE
+      - name: Install pinned nextest
+        id: nextest
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          VERSION: 0.9.154
+          SHA256: 5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'nextest.zip'
+          $bin = Join-Path $env:RUNNER_TEMP 'nextest'
+          $release = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$env:VERSION"
+          curl.exe -fsSL --retry 3 -o $archive "$release/cargo-nextest-$env:VERSION-x86_64-pc-windows-msvc.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $env:SHA256) {
+            throw 'The nextest archive is not the pinned one'
+          }
+          Expand-Archive $archive -DestinationPath $bin
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $bin 'cargo-nextest.exe') nextest --version
+          exit $LASTEXITCODE
       - name: Prepare interop peers
         if: ${{ !cancelled() }}
+        timeout-minutes: 12
         run: |
           New-Item -ItemType Directory -Force windows-logs | Out-Null
           choco install openssl zstandard --yes --no-progress 2>&1 |
@@ -48,43 +77,70 @@ jobs:
             throw 'OpenSSL 3.5 or later is required for TLS interop'
           }
           # The real OpenSSH peer suites are cfg(unix).
-      - name: Native workspace tests
+      - name: Build the workspace and its tests
+        id: build
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        timeout-minutes: 45
+        # The steps below select the same packages and features, so cargo finds
+        # these built. Only the doctests are compiled later, by rustdoc.
         run: |
-          cargo test --locked --workspace --all-features --no-fail-fast -- --format pretty 2>&1 |
+          cargo test --no-run --locked --workspace --all-features 2>&1 |
+            Tee-Object windows-logs/build.txt
+          exit $LASTEXITCODE
+      - name: Native workspace tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        # Above the global-timeout in .config/nextest.toml.
+        timeout-minutes: 36
+        run: |
+          cargo nextest run --profile ci --locked --workspace --all-features 2>&1 |
             Tee-Object windows-logs/workspace.txt
           exit $LASTEXITCODE
       - name: Require CryptoAPI test results
-        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        timeout-minutes: 2
         # The fixtures supply extra roots directly to SystemTrust.
+        # The copy fails if the tests left no report. It comes before the next
+        # step, whose nextest run writes to the same place.
         run: |
-          foreach ($test in @(
-            'system::tests::on_windows::system_many_checks',
-            'system::tests::on_windows::system_stapled_response',
-            'system_handshakes',
-            'http::system_ureq'
-          )) {
-            if (-not (Select-String -Path windows-logs/workspace.txt -Quiet -CaseSensitive -Pattern (
-              '^test ' + [regex]::Escape($test) + ' \.\.\. ok$'
-            ))) {
-              Write-Error "Required CryptoAPI test did not pass: $test" -ErrorAction Continue
-              $missing = $true
-            }
-          }
-          if ($missing) { exit 1 }
+          Copy-Item target/nextest/ci/junit.xml windows-logs/junit.xml
+          $required = @(
+            'straumr-tls system::tests::on_windows::system_many_checks'
+            'straumr-tls system::tests::on_windows::system_stapled_response'
+            'straumr-tls::system system_handshakes'
+            'straumr-tls::system http::system_ureq'
+          )
+          python scripts/ci_required_tests.py windows-logs/junit.xml @required
+          exit $LASTEXITCODE
       - name: Read Windows proxy settings
-        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        timeout-minutes: 6
         # The hosted runner has no configured PAC or authenticated proxy.
         # This exercises WinHTTP settings discovery. Native PAC and SSPI exchanges lack a fixture.
+        # The filter names one test, and nextest fails if it matches none.
         run: |
-          cargo test --locked -p straumr-proxy --all-features --test tunnel -- this_machine_can_be_read --ignored --exact 2>&1 |
+          cargo nextest run --profile ci --locked --workspace --all-features --run-ignored only --no-tests=fail -E 'binary_id(=straumr-proxy::tunnel) & test(=this_machine_can_be_read)' 2>&1 |
             Tee-Object windows-logs/proxy-settings.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Select-String -Path windows-logs/proxy-settings.txt -Quiet -CaseSensitive -Pattern '^test this_machine_can_be_read \.\.\. ok$')) {
-            throw 'Required Windows proxy-settings test did not run'
+          exit $LASTEXITCODE
+      - name: Documentation tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER: python ${{ github.workspace }}\scripts\ci_doctest_runner.py
+          DOCTEST_TIMEOUTS: ${{ github.workspace }}\windows-logs\doctest-timeouts.txt
+        # One at a time, libtest prints a test's name before it runs it, so a
+        # hanging one is named.
+        run: |
+          cargo test --doc --locked --workspace --all-features --no-fail-fast -- --format pretty --test-threads=1 --nocapture 2>&1 |
+            Tee-Object windows-logs/doctests.txt
+          $status = $LASTEXITCODE
+          if (Test-Path $env:DOCTEST_TIMEOUTS) {
+            Get-Content $env:DOCTEST_TIMEOUTS
+            exit 1
           }
+          exit $status
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
+        timeout-minutes: 5
         with:
           name: windows-logs
           path: windows-logs/
