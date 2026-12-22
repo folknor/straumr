@@ -441,7 +441,10 @@ fn watch_stderr(
             return;
         }
         if out.contains(PollFlags::NVAL) {
-            record(&buf, Err(io::Error::other("the stderr descriptor is not open")));
+            record(
+                &buf,
+                Err(io::Error::other("the stderr descriptor is not open")),
+            );
             return;
         }
         if out.is_empty() {
@@ -454,7 +457,10 @@ fn watch_stderr(
                 // A hang-up or error with nothing to read would wake poll
                 // again at once: end instead of spinning.
                 if out.intersects(PollFlags::HUP | PollFlags::ERR) {
-                    record(&buf, Err(io::Error::other("stderr failed with nothing to read")));
+                    record(
+                        &buf,
+                        Err(io::Error::other("stderr failed with nothing to read")),
+                    );
                     return;
                 }
             }

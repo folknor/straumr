@@ -49,7 +49,10 @@ fn main() -> ExitCode {
         eprintln!("error: no subcommand {name:?}");
         return ExitCode::from(2);
     };
-    match outcome.and_then(|()| args.finish()).and_then(|()| report.emit()) {
+    match outcome
+        .and_then(|()| args.finish())
+        .and_then(|()| report.emit())
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

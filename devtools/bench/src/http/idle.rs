@@ -77,7 +77,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let wire = Wire::parse(args)?;
     let connections = args.u64_or("connections", 100)?;
     if connections == 0 || connections > MAX_CONNECTIONS {
-        return Err(format!("--connections {connections}: 1 to {MAX_CONNECTIONS}"));
+        return Err(format!(
+            "--connections {connections}: 1 to {MAX_CONNECTIONS}"
+        ));
     }
     let seconds = args.u64_or("seconds", 60)?;
     if seconds == 0 {

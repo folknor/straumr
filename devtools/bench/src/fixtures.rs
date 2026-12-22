@@ -219,7 +219,12 @@ fn leaf_extensions() -> Vec<Extension> {
     ]
 }
 
-fn root(name: &str, key: Key, validity: &Validity, serial: u64) -> Result<(Ca, Certificate), Failure> {
+fn root(
+    name: &str,
+    key: Key,
+    validity: &Validity,
+    serial: u64,
+) -> Result<(Ca, Certificate), Failure> {
     let name = DistinguishedName::common_name(name);
     let cert = Certificate::self_signed_with_extensions(
         &key.signer(),
@@ -272,7 +277,10 @@ fn leaf(issuer: &Ca, key: &Key, validity: &Validity, serial: u64) -> Result<Cert
 /// The big-endian magnitude of `serial`, without leading zero octets.
 fn magnitude(serial: u64) -> Vec<u8> {
     let bytes = serial.to_be_bytes();
-    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len() - 1);
+    let start = bytes
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(bytes.len() - 1);
     bytes[start..].to_vec()
 }
 
@@ -314,7 +322,8 @@ fn concat<'a>(objects: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 fn crl_fixture(dir: &Path, size: &str, entries: u64) -> Result<u64, Failure> {
     let mut keys = Keys::new(&format!("straumr-bench/pki/crl-{size}"), Kind::Ecdsa);
     let (root_ca, root_cert) = root("bench crl root", keys.draw()?, &pki_validity(), 1)?;
-    let (int_ca, int_cert) = intermediate(&root_ca, "bench crl intermediate", keys.draw()?, 2, &[])?;
+    let (int_ca, int_cert) =
+        intermediate(&root_ca, "bench crl intermediate", keys.draw()?, 2, &[])?;
     let leaf_key = keys.draw()?;
     let good = leaf(&int_ca, &leaf_key, &pki_validity(), LEAF_SERIAL)?;
     let revoked = leaf(&int_ca, &leaf_key, &pki_validity(), REVOKED_SERIAL)?;
@@ -350,8 +359,16 @@ fn chain_files(
     fields: &[(&str, String)],
 ) -> Result<u64, Failure> {
     let mut n = 0;
-    n += write(dir, "roots.der", &concat(roots.iter().copied().map(Certificate::to_der)))?;
-    n += write(dir, "chain.der", &concat(chain.iter().copied().map(Certificate::to_der)))?;
+    n += write(
+        dir,
+        "roots.der",
+        &concat(roots.iter().copied().map(Certificate::to_der)),
+    )?;
+    n += write(
+        dir,
+        "chain.der",
+        &concat(chain.iter().copied().map(Certificate::to_der)),
+    )?;
     n += write(dir, "crls.der", &concat(crls.iter().map(Vec::as_slice)))?;
     let mut all = vec![
         ("verification_time", VERIFY_AT.to_owned()),
@@ -415,7 +432,8 @@ fn alternate_fixture(dir: &Path) -> Result<u64, Failure> {
     let (root_b, root_b_cert) = root("bench alternate root B", keys.draw()?, &pki_validity(), 2)?;
     let shared = keys.draw()?;
     let shared_name = "bench alternate intermediate";
-    let constrained = extension::name_constraints(&[GeneralName::Dns("example.com".to_owned())], &[]);
+    let constrained =
+        extension::name_constraints(&[GeneralName::Dns("example.com".to_owned())], &[]);
     let shared_public = shared.public();
     let (int_ca, int_a_cert) = intermediate(&root_a, shared_name, shared, 3, &[constrained])?;
     let int_b_cert = Certificate::issue_with_extensions(
@@ -450,8 +468,15 @@ fn alternate_fixture(dir: &Path) -> Result<u64, Failure> {
 fn crl_covered_fixture(dir: &Path) -> Result<u64, Failure> {
     let mut keys = Keys::new("straumr-bench/pki/chain-crl-covered", Kind::Ecdsa);
     let (root_ca, root_cert) = root("bench covered root", keys.draw()?, &pki_validity(), 1)?;
-    let (int1, int1_cert) = intermediate(&root_ca, "bench covered intermediate 1", keys.draw()?, 2, &[])?;
-    let (int2, int2_cert) = intermediate(&int1, "bench covered intermediate 2", keys.draw()?, 3, &[])?;
+    let (int1, int1_cert) = intermediate(
+        &root_ca,
+        "bench covered intermediate 1",
+        keys.draw()?,
+        2,
+        &[],
+    )?;
+    let (int2, int2_cert) =
+        intermediate(&int1, "bench covered intermediate 2", keys.draw()?, 3, &[])?;
     let leaf_cert = leaf(&int2, &keys.draw()?, &pki_validity(), LEAF_SERIAL)?;
     let fillers = |base: u64| (0..16).map(move |i| base + i);
     let crls = vec![

@@ -72,14 +72,19 @@ fn options(seconds: u64) -> Result<SessionOptions, Failure> {
     let long = SessionTimeout::new(long).map_err(|e| e.to_string())?;
     Ok(SessionOptions {
         idle_timeout: long,
-        shutdown_timeout: SessionTimeout::new(Duration::from_secs(30)).map_err(|e| e.to_string())?,
+        shutdown_timeout: SessionTimeout::new(Duration::from_secs(30))
+            .map_err(|e| e.to_string())?,
         ..SessionOptions::default()
     })
 }
 
 /// Opens `count` sessions over `command()`, and notes when they do not run
 /// one stderr worker each.
-fn open(count: u64, options: &SessionOptions, command: impl Fn() -> Command) -> Result<Vec<Sftp>, Failure> {
+fn open(
+    count: u64,
+    options: &SessionOptions,
+    command: impl Fn() -> Command,
+) -> Result<Vec<Sftp>, Failure> {
     let before = threads_named(WORKER)?;
     let mut sessions = Vec::new();
     for n in 0..count {
@@ -97,7 +102,13 @@ fn open(count: u64, options: &SessionOptions, command: impl Fn() -> Command) -> 
     Ok(sessions)
 }
 
-fn idle(server: &Path, count: u64, seconds: u64, report: &mut Report, markers: &Markers) -> Outcome {
+fn idle(
+    server: &Path,
+    count: u64,
+    seconds: u64,
+    report: &mut Report,
+    markers: &Markers,
+) -> Outcome {
     let mut phases = Phases::start(markers);
     let options = options(seconds)?;
     let sessions = open(count, &options, || Command::new(server))?;
@@ -112,16 +123,26 @@ fn idle(server: &Path, count: u64, seconds: u64, report: &mut Report, markers: &
     report.put("live_sessions", live);
     report.put("stderr_threads", threads);
     if live != sessions.len() {
-        return Err(format!("{} of {count} sessions ended during the window", sessions.len() - live));
+        return Err(format!(
+            "{} of {count} sessions ended during the window",
+            sessions.len() - live
+        ));
     }
     for (n, sftp) in sessions.into_iter().enumerate() {
-        sftp.close().map_err(|e| format!("closing session {n}: {e}"))?;
+        sftp.close()
+            .map_err(|e| format!("closing session {n}: {e}"))?;
     }
     phases.finish(report);
     Ok(())
 }
 
-fn stop_to_join(server: &Path, count: u64, hold: u64, report: &mut Report, markers: &Markers) -> Outcome {
+fn stop_to_join(
+    server: &Path,
+    count: u64,
+    hold: u64,
+    report: &mut Report,
+    markers: &Markers,
+) -> Outcome {
     let mut phases = Phases::start(markers);
     let holders = PathBuf::from(HOLDERS);
     std::fs::write(&holders, b"").map_err(|e| format!("{HOLDERS}: {e}"))?;
@@ -144,7 +165,10 @@ fn stop_to_join(server: &Path, count: u64, hold: u64, report: &mut Report, marke
     let result = opened.and_then(|sessions| {
         let pids = pids.clone()?;
         if pids.len() as u64 != count {
-            return Err(format!("{} holders started for {count} sessions", pids.len()));
+            return Err(format!(
+                "{} holders started for {count} sessions",
+                pids.len()
+            ));
         }
         measure(sessions, &pids, hold, report, &mut phases)
     });
@@ -199,7 +223,12 @@ fn measure(
 /// The holders' process ids, one a line.
 fn read_pids(path: &Path) -> Result<Vec<String>, Failure> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Whether the process is there and not a zombie.

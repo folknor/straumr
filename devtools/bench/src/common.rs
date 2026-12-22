@@ -63,17 +63,14 @@ impl Args {
     /// A required unsigned integer.
     pub fn u64(&mut self, name: &str) -> Result<u64, Failure> {
         let text = self.string(name)?;
-        text.parse()
-            .map_err(|e| format!("--{name} {text:?}: {e}"))
+        text.parse().map_err(|e| format!("--{name} {text:?}: {e}"))
     }
 
     /// An unsigned integer with a default.
     pub fn u64_or(&mut self, name: &str, default: u64) -> Result<u64, Failure> {
         match self.values.remove(name) {
             None => Ok(default),
-            Some(text) => text
-                .parse()
-                .map_err(|e| format!("--{name} {text:?}: {e}")),
+            Some(text) => text.parse().map_err(|e| format!("--{name} {text:?}: {e}")),
         }
     }
 
@@ -142,15 +139,18 @@ impl Markers {
     /// costs the run its markers, never its result.
     pub fn open() -> Self {
         let start = Instant::now();
-        let fifo = std::env::var_os("BROKKR_MARKER_FIFO").and_then(|path| {
-            match std::fs::OpenOptions::new().write(true).open(&path) {
-                Ok(file) => Some(file),
-                Err(e) => {
-                    eprintln!("note: cannot open the marker FIFO ({e}); this run records no markers");
-                    None
-                }
-            }
-        });
+        let fifo =
+            std::env::var_os("BROKKR_MARKER_FIFO").and_then(
+                |path| match std::fs::OpenOptions::new().write(true).open(&path) {
+                    Ok(file) => Some(file),
+                    Err(e) => {
+                        eprintln!(
+                            "note: cannot open the marker FIFO ({e}); this run records no markers"
+                        );
+                        None
+                    }
+                },
+            );
         Self { fifo, start }
     }
 

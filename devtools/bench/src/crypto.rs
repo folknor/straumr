@@ -61,7 +61,9 @@ fn to_usize(name: &str, value: u64) -> Result<usize, Failure> {
 /// number of units, so the work done is exactly what was asked for.
 fn whole_units(total: u64, unit: u64, what: &str) -> Result<u64, Failure> {
     if unit == 0 || total == 0 || !total.is_multiple_of(unit) {
-        return Err(format!("{what}: {total} is not a positive multiple of {unit}"));
+        return Err(format!(
+            "{what}: {total} is not a positive multiple of {unit}"
+        ));
     }
     Ok(total / unit)
 }
@@ -127,7 +129,10 @@ impl Identity {
 const BULK_SUITES: &[(&str, SupportedCipherSuite)] = &[
     ("tls13-aes128-gcm", SupportedCipherSuite::Aes128GcmSha256),
     ("tls13-aes256-gcm", SupportedCipherSuite::Aes256GcmSha384),
-    ("tls13-chacha20", SupportedCipherSuite::ChaCha20Poly1305Sha256),
+    (
+        "tls13-chacha20",
+        SupportedCipherSuite::ChaCha20Poly1305Sha256,
+    ),
     (
         "tls12-ecdhe-ecdsa-aes128-gcm",
         SupportedCipherSuite::EcdheEcdsaAes128GcmSha256,
@@ -166,13 +171,15 @@ fn server_config(
         Some(suites) => builder.cipher_suites(suites),
         None => builder,
     };
-    builder
-        .build()
-        .map_err(|e| format!("server config: {e:?}"))
+    builder.build().map_err(|e| format!("server config: {e:?}"))
 }
 
 /// Moves whatever `from` has to send into `to`. Returns the bytes moved.
-fn flight(from: &mut Connection, to: &mut Connection, wire: &mut Vec<u8>) -> Result<usize, Failure> {
+fn flight(
+    from: &mut Connection,
+    to: &mut Connection,
+    wire: &mut Vec<u8>,
+) -> Result<usize, Failure> {
     wire.clear();
     let n = from.pop_into(wire).map_err(|e| format!("pop: {e:?}"))?;
     if n > 0 {
@@ -202,7 +209,9 @@ fn count_records(wire: &[u8]) -> u64 {
     let mut rest = wire;
     while let [_, _, _, hi, lo, body @ ..] = rest {
         records += 1;
-        rest = body.get(usize::from(u16::from_be_bytes([*hi, *lo]))..).unwrap_or(&[]);
+        rest = body
+            .get(usize::from(u16::from_be_bytes([*hi, *lo]))..)
+            .unwrap_or(&[]);
     }
     records
 }
@@ -252,7 +261,8 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     // arrive intact.
     c.send(&data).map_err(|e| format!("send: {e:?}"))?;
     flight(&mut c, &mut s, &mut wire)?;
-    s.recv_into(&mut plain).map_err(|e| format!("recv: {e:?}"))?;
+    s.recv_into(&mut plain)
+        .map_err(|e| format!("recv: {e:?}"))?;
     if plain != data {
         return Err("the first record arrived changed".to_owned());
     }
@@ -277,7 +287,9 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
             return Err(format!("the server took {taken} of {n} bytes"));
         }
         plain.clear();
-        let got = s.recv_into(&mut plain).map_err(|e| format!("recv: {e:?}"))?;
+        let got = s
+            .recv_into(&mut plain)
+            .map_err(|e| format!("recv: {e:?}"))?;
         if got != record_len {
             return Err(format!("received {got} of {record_len} bytes"));
         }
@@ -308,7 +320,10 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
     if identity.kind != "ecdsa" {
-        return Err(format!("the ECDHE-ECDSA suites need an ECDSA identity, not {}", identity.kind));
+        return Err(format!(
+            "the ECDHE-ECDSA suites need an ECDSA identity, not {}",
+            identity.kind
+        ));
     }
     let offer: [SupportedCipherSuite; 2] = if order == "aes-first" {
         [AES, CHACHA]
@@ -408,7 +423,10 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("updates", updates);
     // Prefixed, so the record keeps it as text even when every digit is
     // decimal.
-    report.put("digest_prefix", format!("x{}", hex(out.get(..8).unwrap_or(&out))));
+    report.put(
+        "digest_prefix",
+        format!("x{}", hex(out.get(..8).unwrap_or(&out))),
+    );
     phases.finish(report);
     Ok(())
 }
@@ -516,7 +534,9 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     phases.close_window();
     let want = if equal { count } else { 0 };
     if matched != want {
-        return Err(format!("{matched} of {count} comparisons matched, want {want}"));
+        return Err(format!(
+            "{matched} of {count} comparisons matched, want {want}"
+        ));
     }
     report.put("count", count);
     report.put("bytes", count.saturating_mul(len_arg));

@@ -131,7 +131,8 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let mut roots = RootCertStore::new();
     roots.add_der(root).map_err(|e| format!("root: {e:?}"))?;
     let mut crls = CrlStore::new();
-    crls.add_der(crl.clone()).map_err(|e| format!("crl: {e:?}"))?;
+    crls.add_der(crl.clone())
+        .map_err(|e| format!("crl: {e:?}"))?;
     let config = config(roots, crls, manifest.time()?)?;
     let name = manifest.hostname()?;
     let chain = vec![leaf, intermediate];
@@ -141,7 +142,10 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     for i in 0..count {
         let result = config.verify_server_chain(black_box(&chain), &name);
         if !case.accepts(&result) {
-            return Err(format!("call {i}: expected {}, got {result:?}", case.name()));
+            return Err(format!(
+                "call {i}: expected {}, got {result:?}",
+                case.name()
+            ));
         }
     }
     phases.close_window();
@@ -172,7 +176,9 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
 
     let expect = manifest.get("expect")?;
     if expect != "verified" {
-        return Err(format!("the manifest expects {expect:?}; this instrument checks verified"));
+        return Err(format!(
+            "the manifest expects {expect:?}; this instrument checks verified"
+        ));
     }
     for (key, found) in [
         ("roots", roots_der.len()),
@@ -181,16 +187,21 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     ] {
         let declared = manifest.get(key)?;
         if declared.parse::<usize>().ok() != Some(found) {
-            return Err(format!("{found} {key} in the files, {declared} in the manifest"));
+            return Err(format!(
+                "{found} {key} in the files, {declared} in the manifest"
+            ));
         }
     }
     let mut roots = RootCertStore::new();
     for der in &roots_der {
-        roots.add_der(der.clone()).map_err(|e| format!("root: {e:?}"))?;
+        roots
+            .add_der(der.clone())
+            .map_err(|e| format!("root: {e:?}"))?;
     }
     let mut crls = CrlStore::new();
     for der in &crls_der {
-        crls.add_der(der.clone()).map_err(|e| format!("crl: {e:?}"))?;
+        crls.add_der(der.clone())
+            .map_err(|e| format!("crl: {e:?}"))?;
     }
     let config = config(roots, crls, manifest.time()?)?;
     let name = manifest.hostname()?;
@@ -226,8 +237,8 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let path = args.path("key")?;
     let bits = args.u64("bits")?;
     let count = args.u64("count")?;
-    let pem = String::from_utf8(read_fixture(&path)?)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let pem =
+        String::from_utf8(read_fixture(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
     let key = BoxedRsaPrivateKey::from_pkcs1_pem(&pem)
         .map_err(|e| format!("{}: not a PKCS#1 RSA key: {e:?}", path.display()))?;
     let found = key.modulus().bit_len();
@@ -374,7 +385,10 @@ impl Manifest {
         let field = |range: std::ops::Range<usize>| -> Result<u8, Failure> {
             text.get(range).and_then(|s| s.parse().ok()).ok_or_else(bad)
         };
-        let year: u64 = text.get(0..4).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+        let year: u64 = text
+            .get(0..4)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(bad)?;
         Time::utc_checked(
             year,
             field(5..7)?,

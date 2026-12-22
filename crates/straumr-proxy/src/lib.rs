@@ -31,8 +31,8 @@ pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{
     Error, HttpViolation, InvalidInput, Invariant, Misuse, NativePacFailure, NtlmViolation,
-    PacDiscovery, PacFailureCause, PacFetchFailure, ProxyTlsFault, ProxyViolation, Result, ScriptFailure,
-    SettingsProgramFailure, SocksViolation, UnsupportedFeature,
+    PacDiscovery, PacFailureCause, PacFetchFailure, ProxyTlsFault, ProxyViolation, Result,
+    ScriptFailure, SettingsProgramFailure, SocksViolation, UnsupportedFeature,
 };
 pub use crate::handshake::{Handshake, Limits, Step};
 #[cfg(feature = "http-connector")]

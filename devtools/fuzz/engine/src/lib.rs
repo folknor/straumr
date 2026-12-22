@@ -87,7 +87,9 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
             (2, Some(_)) => input[at] = rng.next_word().to_le_bytes()[0],
             (3, Some(b)) => {
                 // `below(9)` is under 9, so the byte is the whole value.
-                input[at] = b.wrapping_add(rng.below(9).to_le_bytes()[0]).wrapping_sub(4);
+                input[at] = b
+                    .wrapping_add(rng.below(9).to_le_bytes()[0])
+                    .wrapping_sub(4);
             }
             (4, Some(_)) => {
                 let n = 1 + rng.below((input.len() - at).min(64));

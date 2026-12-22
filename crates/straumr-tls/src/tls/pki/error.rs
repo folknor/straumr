@@ -193,10 +193,9 @@ impl core::fmt::Display for StoreError {
 impl core::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Certificate(e)
-            | Self::Crl(e)
-            | Self::CrlAlgorithm(e)
-            | Self::CrlIssuer(e) => Some(e),
+            Self::Certificate(e) | Self::Crl(e) | Self::CrlAlgorithm(e) | Self::CrlIssuer(e) => {
+                Some(e)
+            }
             Self::UnsupportedCritical(_) => None,
         }
     }

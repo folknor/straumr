@@ -400,7 +400,10 @@ impl CertificateRevocationList {
         // differential on a signed object (CA/Browser Forum servercert issue
         // 589; rustls-webpki and x509-limbo reject it too).
         serials.sort_unstable_by(|a, b| der[a.clone()].cmp(&der[b.clone()]));
-        if serials.windows(2).any(|w| der[w[0].clone()] == der[w[1].clone()]) {
+        if serials
+            .windows(2)
+            .any(|w| der[w[0].clone()] == der[w[1].clone()])
+        {
             return Err(Error::Malformed);
         }
         Ok(CertificateRevocationList(Arc::new(Listed { der, serials })))
@@ -1200,7 +1203,14 @@ mod tests {
     /// `is_revoked` strips, and the wire order `entries` keeps.
     #[test]
     fn lookups_over_an_unsorted_list() {
-        let wire: [&[u8]; 6] = [&[0x00, 0x80], &[0x05], &[0x00], &[0x01, 0x00], &[0x7f], &[0x04, 0xff]];
+        let wire: [&[u8]; 6] = [
+            &[0x00, 0x80],
+            &[0x05],
+            &[0x00],
+            &[0x01, 0x00],
+            &[0x7f],
+            &[0x04, 0xff],
+        ];
         let crl = CertificateRevocationList::from_der(wire_crl(&wire)).unwrap();
         let order: Vec<_> = crl
             .entries()
@@ -1208,7 +1218,14 @@ mod tests {
             .iter()
             .map(|e| e.serial.magnitude().to_vec())
             .collect();
-        let magnitudes: [&[u8]; 6] = [&[0x80], &[0x05], &[0x00], &[0x01, 0x00], &[0x7f], &[0x04, 0xff]];
+        let magnitudes: [&[u8]; 6] = [
+            &[0x80],
+            &[0x05],
+            &[0x00],
+            &[0x01, 0x00],
+            &[0x7f],
+            &[0x04, 0xff],
+        ];
         assert_eq!(order, magnitudes.map(<[u8]>::to_vec));
         for (query, listed) in [
             (&[][..], false),

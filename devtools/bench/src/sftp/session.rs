@@ -42,8 +42,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         shutdown_timeout: long,
         ..SessionOptions::default()
     };
-    let mut sftp =
-        Sftp::from_io(client_read, client_write, None, options).map_err(|e| format!("connect: {e}"))?;
+    let mut sftp = Sftp::from_io(client_read, client_write, None, options)
+        .map_err(|e| format!("connect: {e}"))?;
     let path = RemotePath::new("/bench/file").map_err(|e| e.to_string())?;
     let mut sink = Counting(0);
 
@@ -60,7 +60,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ));
     }
     report.put("bytes", bytes);
-    report.put("gib_per_s", format!("{:.3}", super::decode::gib_per_s(bytes, window)));
+    report.put(
+        "gib_per_s",
+        format!("{:.3}", super::decode::gib_per_s(bytes, window)),
+    );
     sftp.close().map_err(|e| format!("close: {e}"))?;
     // A reply the client closed on is no failure: the download was whole.
     match server.join().map_err(|_| "the server thread panicked")? {
@@ -140,7 +143,9 @@ fn serve(mut from: PipeReader, mut to: PipeWriter, size: u64) -> io::Result<()> 
                 reply.extend_from_slice(&length.to_be_bytes());
                 reply.push(kinds::DATA);
                 reply.extend_from_slice(&id.to_be_bytes());
-                reply.extend_from_slice(&u32::try_from(len).map_err(io::Error::other)?.to_be_bytes());
+                reply.extend_from_slice(
+                    &u32::try_from(len).map_err(io::Error::other)?.to_be_bytes(),
+                );
                 to.write_all(&reply)?;
                 to.write_all(data)?;
             }

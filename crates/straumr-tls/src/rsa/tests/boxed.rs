@@ -897,13 +897,34 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
     let sk = gen_small_key(b"rsa-blind-nonce");
     let c = BoxedUint::from_u64(0x1234_5678_9abc_def0);
     let salt = [0u8; 16];
-    let r0 = derive_blinder_boxed(&sk.public.mont, &sk.blinding_seed, sk.public.k, 0, &salt, &c);
-    let r1 = derive_blinder_boxed(&sk.public.mont, &sk.blinding_seed, sk.public.k, 1, &salt, &c);
+    let r0 = derive_blinder_boxed(
+        &sk.public.mont,
+        &sk.blinding_seed,
+        sk.public.k,
+        0,
+        &salt,
+        &c,
+    );
+    let r1 = derive_blinder_boxed(
+        &sk.public.mont,
+        &sk.blinding_seed,
+        sk.public.k,
+        1,
+        &salt,
+        &c,
+    );
     assert_ne!(r0, r1, "blinder must depend on the operation counter");
     // ...and on the random salt, which is what makes the sequence
     // unpredictable (the counter is public and replayable).
     let other_salt = [0xa5u8; 16];
-    let r0b = derive_blinder_boxed(&sk.public.mont, &sk.blinding_seed, sk.public.k, 0, &other_salt, &c);
+    let r0b = derive_blinder_boxed(
+        &sk.public.mont,
+        &sk.blinding_seed,
+        sk.public.k,
+        0,
+        &other_salt,
+        &c,
+    );
     assert_ne!(r0, r0b, "blinder must depend on the random salt");
 
     assert_eq!(
@@ -1451,7 +1472,11 @@ fn from_crt_components_rejects_inconsistent_parts() {
     let (dp, dq, qinv) = (&good[5], &good[6], &good[7]);
     let cases: alloc::vec::Vec<(&str, [BoxedUint; 8], Error)> = alloc::vec![
         // n
-        ("n ≠ p·q", with(0, other.public.n.clone()), Error::InvalidKey),
+        (
+            "n ≠ p·q",
+            with(0, other.public.n.clone()),
+            Error::InvalidKey
+        ),
         ("n even", with(0, n.add(&one)), Error::EvenModulus),
         (
             "n too small",
@@ -1734,7 +1759,9 @@ fn cached_blinding_through_refreshes() {
 
     let clone = key.clone();
     let refresh = std::panic::catch_unwind(|| {
-        clone.blind_cache.take(&clone.public.mont, 0, || panic!("refresh"));
+        clone
+            .blind_cache
+            .take(&clone.public.mont, 0, || panic!("refresh"));
     });
     assert!(refresh.is_err());
     assert!(clone.blind_cache.try_lock().is_some());
