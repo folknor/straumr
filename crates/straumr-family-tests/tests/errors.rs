@@ -86,6 +86,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_tls::ec::x25519::X25519Error>();
     error::<straumr_tls::kdf::HkdfError>();
     error::<straumr_tls::kdf::Pbkdf2Error>();
+    error::<straumr_tls::mldsa::Error>();
     error::<straumr_tls::mlkem::EncapsKeyCheckError>();
     error::<straumr_tls::rng::RngError>();
     error::<straumr_tls::rsa::Error>();

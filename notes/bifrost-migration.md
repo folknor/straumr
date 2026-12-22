@@ -51,8 +51,9 @@ has already moved to an earlier state of this tree finds the old names under
   refused. `transport_error_is_replayable` keeps leaving out proxy logins.
 - `crates/net-core/src/tls.rs`
   - `AnyPrivateKey::Ed25519` and `SigningKey::Ed25519` are gone, so the arm for them in
-    `Identity::from_pem` goes too. The wildcard arm stays, for X25519. This is what
-    stops the crate from compiling (bifrost#37).
+    `Identity::from_pem` goes too. The wildcard arm stays, for X25519
+    and ML-DSA: the public policy that bifrost has permits no ML-DSA. The missing variants are
+    what stops the crate from compiling (bifrost#37).
   - `Error::is_certificate_error` is gone: `source.certificate().is_some()` in
     `protocol`.
   - `Identity::from_pem`: `tls::Identity::new(certs, key)` does the check itself and gives a
@@ -218,8 +219,7 @@ Of the nine crates that get published. Those marked with * are used by bifrost, 
 the names. Up to `3f9adbe` the list was held against a
 comparison of what rustdoc says of it and of `e1bf72e` on Linux with every feature: names,
 fields, signatures and implemented traits. What only types of Windows and macOS have is not in
-that. From there up to `1c9ddfc` it is from reading every changed line of the sources, on all
-platforms. Variants of a new type are not listed one by one.
+that. From there on it is from reading the changes of the sources, on all platforms. Variants of a new type are not listed one by one.
 
 ### For those who are at `3f9adbe`
 
@@ -232,6 +232,7 @@ What changed since, by the old name. The entries themselves are below.
 | `HandshakeSigner`, `SignOp`, `SigningKey::External`, `InappropriateState` from `drive()` | straumr-tls, signers |
 | `UnexpectedMessage` from a server or `ClientHelloPeeker` for an alert | straumr-tls, alert in place of a ClientHello |
 | `MlKem768DecapsKey: Clone`, `CurveId::order_bits`, `X25519Error` | straumr-tls, primitives |
+| `signature_registry::AlgorithmId`, `NamedGroup::ALL`, a refused key usage | straumr-tls, X.509 and groups |
 | `Socket::AsyncIo` | straumr-http, dialling |
 | `tls::Identity::{from_pem, from_der}` and `IdentityError::field` of straumr-server | straumr-server |
 | tokio, socket2, rustix and others | [versions of other crates](#versions-of-other-crates) |
@@ -300,12 +301,16 @@ What changed since, by the old name. The entries themselves are below.
   sends that. A client sends its certificate only together with its signature, so a server does
   not see whose it did not get. A signer that a `TlsStream` cannot wait for
   is a `SignerFailed` as well, no longer a bare `io::Error`.
+  While a client waits for its signature, the server may already send data, key updates or an
+  alert. That was `BadRecordMac`. The data can be read once the handshake is complete.
   `SignerFailure::new(cause)`
   converts into an `Error`, its `source()` is the cause, and two are equal only if they are the
   same failure. `drive()` with
   a `SigningKey::External` asks for the signature with an error that leaves the connection
   usable, and `close()` withdraws the request. `ClientConfig::check_automatic_signing`, with
   `ConfigError::ManualSigner`.
+- `close()` during a TLS 1.2 handshake ends it: the peer's next handshake message is
+  `InappropriateState`, as in TLS 1.3, and is not answered with a flight.
 - ureq: `TlsConnector::new(&ClientConfig)` is the only way to make one. Gone from it: `Default`,
   `with_roots`, `with_platform_verifier`, `with_system_trust`, `with_policy`, `issuer_policy`,
   `require_extended_master_secret`, `dangerously_accept_invalid_{certificates, hostnames}`; and
@@ -357,6 +362,10 @@ What changed since, by the old name. The entries themselves are below.
   Opt in per set with `SignaturePolicy::permit` for offline chain checking.
   ML-DSA key usage is checked for each
   role, including direct and delegated OCSP signatures.
+- A certificate with an ML-DSA key must not have a key usage that is not about signing (RFC
+  9881). One that has is `CertificateReason::ForbiddenKeyUsage` as the leaf of a peer and
+  unusable as an issuer, where the reason can be `RejectedIssuerCandidate` around that. It is
+  `ConfigError::IdentityCertificate` in an identity, and is not added to a `RootCertStore`.
 
 #### Groups and signatures of the handshake
 

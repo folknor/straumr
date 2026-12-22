@@ -42,8 +42,8 @@ knows both. Most faults this model was made for were in such conversions.
 9. **An error type that can grow is `#[non_exhaustive]`, and every public one is `Send`
    and `Sync`**, one with a parameter if that is. `Dispatch`, `HeadReadError` and
    `VerifierError` are closed on purpose:
-   whoever matches them has to deal with every case. So are the steps a caller drives,
-   such as `straumr_proxy::Step`. Settings and other enums that are no errors are not
+   whoever matches them has to deal with every case. So is `straumr_proxy::Step`, since
+   a caller that passes over a step gets no further. Settings and other enums that are no errors are not
    bound by this.
 
 ## Who decides
