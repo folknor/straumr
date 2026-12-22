@@ -176,25 +176,53 @@ impl ClientAuth {
     }
 }
 
-#[derive(Clone, Default)]
+/// Whether a server certificate must be for the name the client asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameCheck {
+    Required,
+    /// Set by [`ConfigBuilder::dangerously_accept_invalid_hostnames`] alone.
+    Exempt,
+}
+
+#[derive(Clone)]
 pub(crate) enum ServerAuth {
-    #[default]
-    Builtin,
+    Builtin(NameCheck),
     Dangerous,
-    Platform(Arc<dyn CertificateVerifier>),
+    Platform(Arc<dyn CertificateVerifier>, NameCheck),
+}
+
+impl Default for ServerAuth {
+    fn default() -> Self {
+        Self::Builtin(NameCheck::Required)
+    }
 }
 
 impl ServerAuth {
+    /// The same trust without the name. From `Dangerous` this is the
+    /// built-in check: the later, narrower choice replaces the earlier one.
+    pub(crate) fn exempt_name(self) -> Self {
+        match self {
+            Self::Builtin(_) | Self::Dangerous => Self::Builtin(NameCheck::Exempt),
+            Self::Platform(verifier, _) => Self::Platform(verifier, NameCheck::Exempt),
+        }
+    }
+    pub(crate) fn name_check(&self) -> NameCheck {
+        match self {
+            Self::Builtin(name) | Self::Platform(_, name) => *name,
+            // Nothing is checked, but nobody asked for the exemption either.
+            Self::Dangerous => NameCheck::Required,
+        }
+    }
     pub(crate) fn requires_name(&self) -> bool {
         !matches!(self, Self::Dangerous)
     }
     pub(crate) fn runs_own_verifier(&self) -> bool {
-        matches!(self, Self::Platform(_))
+        matches!(self, Self::Platform(..))
     }
     pub(crate) fn chain_status(&self) -> ChainStatus {
         match self {
-            Self::Builtin => ChainStatus::Verified,
-            Self::Dangerous | Self::Platform(_) => ChainStatus::Unchecked,
+            Self::Builtin(_) => ChainStatus::Verified,
+            Self::Dangerous | Self::Platform(..) => ChainStatus::Unchecked,
         }
     }
 }
@@ -596,6 +624,24 @@ pub trait CertificateVerifier: Send + Sync {
     }
 }
 
+/// What TLS itself established about a peer's certificate before it called a
+/// [`CertificateVerifier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CertificateVerification {
+    /// Nothing: verification is off, delegated to a platform verifier, or
+    /// does not apply.
+    Unchecked,
+    /// The built-in verification accepted the chain (trust anchor, validity,
+    /// revocation), and no name was compared: the chain is a client's, or
+    /// the configuration
+    /// [accepts any name](ConfigBuilder::dangerously_accept_invalid_hostnames).
+    Chain,
+    /// The built-in verification accepted the chain, and the certificate is
+    /// for the server name.
+    ChainAndName,
+}
+
 /// What a [`CertificateVerifier`] is shown.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -605,15 +651,20 @@ pub struct PeerCertificates<'a> {
     /// The client's normalized reference identity. Absent on the server
     /// and on clients with verification disabled and no name configured.
     pub server_name: Option<&'a super::ReferenceName>,
-    /// `true` when the built-in verification ran and accepted the chain
-    /// (trust anchor, validity, revocation, host name); `false` when it was
-    /// disabled or delegated to a platform verifier.
-    pub verified: bool,
+    /// What the built-in verification established before this call.
+    pub verification: CertificateVerification,
+    /// The configuration
+    /// [accepts a certificate for another name](ConfigBuilder::dangerously_accept_invalid_hostnames).
+    /// A verifier that compares the name itself should then not refuse for
+    /// that, and only for that. A request, not a finding: it says nothing
+    /// about whether the name matches. Always `false` for client
+    /// certificates and with verification disabled.
+    pub name_exempt: bool,
     /// `true` when this is a server's chain (we are the client), `false`
     /// for a client certificate a server checks (mTLS).
     pub peer_is_server: bool,
     /// The DER `OCSPResponse` the server stapled (RFC 6066 §8), unchecked
-    /// when [`verified`](Self::verified) is `false`. `None` when the server
+    /// when [`verification`](Self::verification) is `Unchecked`. `None` when the server
     /// stapled nothing and on the server role.
     pub ocsp_response: Option<&'a [u8]>,
     /// The time the chain is to be valid at, the same one the built-in
@@ -670,7 +721,7 @@ impl Default for Config {
             crls: CrlStore::new(),
             signature_policy: SignaturePolicy::modern(),
             server_name: None,
-            server_auth: ServerAuth::Builtin,
+            server_auth: ServerAuth::default(),
             clock: Arc::new(SystemClock),
             verification_time: None,
             client_auth: None,
@@ -1266,10 +1317,14 @@ impl ConfigBuilder {
     /// with out-of-band key pinning.
     pub(crate) fn verify_certificates(mut self, v: bool) -> Self {
         self.inner.server_auth = if v {
-            ServerAuth::Builtin
+            ServerAuth::default()
         } else {
             ServerAuth::Dangerous
         };
+        self
+    }
+    pub(crate) fn exempt_name(mut self) -> Self {
+        self.inner.server_auth = self.inner.server_auth.exempt_name();
         self
     }
     /// Replace the signature-algorithm policy.
@@ -1491,8 +1546,13 @@ impl ConfigBuilder {
     /// TLS checks leaf syntax, usage, SAN and proof of possession. This mode
     /// requires X.509, the default algorithm policy and no other trust inputs.
     /// Client tickets are disabled and the platform owns revocation checking.
+    ///
+    /// Replaces an exemption set before. Under a later
+    /// [`dangerously_accept_invalid_hostnames`](Self::dangerously_accept_invalid_hostnames)
+    /// TLS no longer compares the SAN, and tells the verifier through
+    /// [`PeerCertificates::name_exempt`].
     pub fn platform_verifier(mut self, verifier: Arc<dyn CertificateVerifier>) -> Self {
-        self.inner.server_auth = ServerAuth::Platform(verifier);
+        self.inner.server_auth = ServerAuth::Platform(verifier, NameCheck::Required);
         self
     }
 

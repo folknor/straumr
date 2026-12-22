@@ -49,8 +49,8 @@ use crate::tls::codec::{
 #[cfg(test)]
 use crate::tls::crypto::finished_key;
 use crate::tls::crypto::{
-    HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data,
-    default_suites, kex, psk_binder, psk_from_resumption, tls_exporter,
+    HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
+    finished_verify_data, kex, psk_binder, psk_from_resumption, tls_exporter,
 };
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode};
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
@@ -2311,12 +2311,15 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         )?;
         super::peer::run_certificate_verifier(
             &self.config.common.certificate_verifier,
-            &chain,
-            None,
-            crate::tls::config::ChainStatus::Verified,
-            super::peer::PeerRole::Client,
-            None,
-            Some(&now),
+            &crate::tls::PeerCertificates {
+                chain: &chain,
+                server_name: None,
+                verification: crate::tls::CertificateVerification::Chain,
+                name_exempt: false,
+                peer_is_server: false,
+                ocsp_response: None,
+                verification_time: Some(&now),
+            },
         )?;
         self.client_cert_chain = Some(chain);
         self.client_leaf_key = Some(leaf_key);

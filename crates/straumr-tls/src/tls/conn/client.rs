@@ -25,6 +25,7 @@ use crate::tls::codec::{
     NewSessionTicket as NstWire, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
     read_handshake, with_len_u16, with_len_u24,
 };
+use crate::tls::config::NameCheck;
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
     finished_verify_data, kex, lookup_suite, psk_binder, psk_from_resumption, tls_exporter,
@@ -2412,6 +2413,7 @@ impl ClientConnection {
                     &trust,
                     chain,
                     self.server_name.as_ref().ok_or(Error::MissingServerName)?,
+                    self.config.common.name_check,
                     now,
                 )?;
                 // RFC 6066 §8 / RFC 6960: a stapled OCSP response is only
@@ -2427,12 +2429,15 @@ impl ClientConnection {
             };
         super::peer::run_certificate_verifier(
             &self.config.common.client_verifier,
-            chain,
-            self.server_name.as_ref(),
-            self.config.common.chain_status,
-            super::peer::PeerRole::Server,
-            self.peer_ocsp_response.as_deref(),
-            now.as_ref().ok(),
+            &crate::tls::PeerCertificates {
+                chain,
+                server_name: self.server_name.as_ref(),
+                verification: self.config.common.server_verification(),
+                name_exempt: self.config.common.name_check == NameCheck::Exempt,
+                peer_is_server: true,
+                ocsp_response: self.peer_ocsp_response.as_deref(),
+                verification_time: now.as_ref().ok(),
+            },
         )?;
 
         let th = self.core.transcript.current_hash();

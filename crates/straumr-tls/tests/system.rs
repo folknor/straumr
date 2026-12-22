@@ -1,27 +1,41 @@
 //! SystemTrust in real handshakes. The same tests run on every platform.
 #![cfg(feature = "system-trust")]
-mod support;
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use straumr_tls::{
     SystemTrust, TlsStream,
-    tls::{AlertDescription, Config, Connection, Error, ProtocolVersion::*},
+    tls::{AlertDescription, Config, Connection, Error, ProtocolVersion::*, SigningKey},
+    x509::{Certificate, Time, Validity},
 };
 
 /// A server for one connection, with a fresh self-signed certificate.
 fn serve() -> (u16, Vec<u8>, thread::JoinHandle<()>) {
-    let (key, cert, _, _) = support::identity("p256");
+    serve_on("127.0.0.1")
+}
+fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
+    // Short-lived and marked for servers, or macOS finds more wrong with it
+    // than the root and the name.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let valid = Validity::new(
+        Time::from_unix(now - 86_400),
+        Time::from_unix(now + 90 * 86_400),
+    );
+    let (cert, key) = Certificate::loopback_server(&valid, &["localhost"]).unwrap();
+    let key = SigningKey::Ecdsa(key);
     let der = cert.to_der().to_vec();
     let config = Config::builder()
         .os_rng()
         .identity(vec![der.clone()], key)
         .build()
         .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer = thread::spawn(move || {
         let socket = timed(listener.accept().unwrap().0);
@@ -58,24 +72,34 @@ fn reason(e: &io::Error) -> &Error {
 #[test]
 fn system_handshakes() {
     for version in [TLSv1_2, TLSv1_3] {
-        for (known, name, refusal) in [
-            (true, "localhost", None),
-            (false, "localhost", Some(AlertDescription::UnknownCa)),
+        for (known, name, exempt, refusal) in [
+            (true, "localhost", false, None),
+            (false, "localhost", false, Some(AlertDescription::UnknownCa)),
             (
                 true,
                 "other.example",
+                false,
                 Some(AlertDescription::BadCertificate),
+            ),
+            (true, "other.example", true, None),
+            (
+                false,
+                "other.example",
+                true,
+                Some(AlertDescription::UnknownCa),
             ),
         ] {
             let (port, der, peer) = serve();
             let trust = SystemTrust::with_extra_roots(known.then_some(der)).unwrap();
-            let config = Config::builder()
+            let mut config = Config::builder()
                 .os_rng()
                 .versions(version, version)
                 .server_name(name)
-                .system_trust(&trust)
-                .build()
-                .unwrap();
+                .system_trust(&trust);
+            if exempt {
+                config = config.dangerously_accept_invalid_hostnames();
+            }
+            let config = config.build().unwrap();
             let socket = timed(TcpStream::connect(("127.0.0.1", port)).unwrap());
             match TlsStream::new(socket, Connection::client(&config).unwrap()) {
                 Ok(mut tls) => {
@@ -148,6 +172,37 @@ mod http {
             Some(AlertDescription::UnknownCa)
         );
         peer.join().unwrap();
+    }
+
+    /// The certificate names `localhost` and 127.0.0.1, so 127.0.0.2 is
+    /// another name for the same server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_ureq_hostname_exemption() {
+        // Clones built in either order keep their own answer.
+        for lax_first in [true, false] {
+            let (port, der, peer) = serve_on("127.0.0.2");
+            let (second, der2, peer2) = serve_on("127.0.0.2");
+            let trust = SystemTrust::with_extra_roots([der, der2]).unwrap();
+            let strict = TlsConnector::with_system_trust(&trust);
+            let lax = strict.clone().dangerously_accept_invalid_hostnames();
+            assert!(format!("{lax:?}").contains("any_hostname: true"));
+            assert!(format!("{strict:?}").contains("any_hostname: false"));
+            let ask = |connector: &TlsConnector, port| {
+                get(connector.clone(), &format!("https://127.0.0.2:{port}/"))
+            };
+            let (accepted, refused) = if lax_first {
+                let accepted = ask(&lax, port);
+                (accepted, ask(&strict, second))
+            } else {
+                let refused = ask(&strict, second);
+                (ask(&lax, port), refused)
+            };
+            assert_eq!(accepted.unwrap(), "hello");
+            assert_eq!(refusal(refused), Error::CertificateNameMismatch);
+            peer.join().unwrap();
+            peer2.join().unwrap();
+        }
     }
 
     /// A verifier that could not check is not a verdict on the certificate.

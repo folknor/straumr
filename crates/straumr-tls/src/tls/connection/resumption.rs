@@ -68,8 +68,17 @@ impl ResumptionSession {
         let Some(chain) = &evidence.chain else {
             return false;
         };
-        let Ok(verified) = super::super::conn::peer::verify_server(&trust, chain, name, &time)
-        else {
+        // The name counts here even where the configuration exempts it: RFC
+        // 8446 section 4.6.1 resumes only if the original certificate is
+        // valid for the name now sent. So evidence for another name is
+        // never offered, whichever configuration gathered it.
+        let Ok(verified) = super::super::conn::peer::verify_server(
+            &trust,
+            chain,
+            name,
+            crate::tls::config::NameCheck::Required,
+            &time,
+        ) else {
             return false;
         };
         evidence

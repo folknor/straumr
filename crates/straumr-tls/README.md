@@ -81,7 +81,9 @@ let agent = Agent::with_parts(
 `TlsConnector::with_roots(store)` supplies the entire trust store instead of
 the bundled Mozilla roots. `dangerously_accept_invalid_certificates()`, also on
 the core builder, is for unauthenticated testing and exposes the connection to
-interception. The integration uses the public unversioned interface of ureq 3.6
+interception. `dangerously_accept_invalid_hostnames()`, on both as well, accepts
+a certificate issued for another name and still checks everything else, see
+below. The integration uses the public unversioned interface of ureq 3.6
 and turns ureq's default features off. Enable the ones you need, such as `json`
 or `gzip`, on your own ureq dependency.
 
@@ -197,8 +199,11 @@ seconds in total on fetching revocation data. A status that stays unknown,
 as without a network, does not fail the handshake. Missing intermediates and
 roots are fetched under the limits Windows has for that. The whole check
 blocks the thread that feeds the connection and no timeout interrupts it.
-A stapled OCSP response is not passed to Windows yet. Elsewhere `SystemTrust`
-is the built-in verifier over the installed root bundle, read once.
+A stapled OCSP response is passed on. One that verifies against the leaf's issuer
+and says revoked refuses even if Windows did not use it. On macOS
+Security.framework decides in every full handshake, with the current keychain
+trust settings. Elsewhere, and on macOS with explicit sources, `SystemTrust` is
+the built-in verifier over an installed root bundle, read once.
 
 Extra roots must be self-issued. On Windows they count only if the root being
 unknown is the sole thing wrong with the path Windows chose.
@@ -206,6 +211,29 @@ unknown is the sole thing wrong with the path Windows chose.
 Unknown issuer, expired and revoked read the same on every platform.
 `internal_error` from a verifier means it could not check and is not a
 certificate error.
+
+To reach a server under a name its certificate does not carry, such as a mail
+server behind an alias, keep the trust and drop the name:
+
+```rust,ignore
+let builder = straumr_tls::tls::Config::builder().system_trust(&trust)
+    .dangerously_accept_invalid_hostnames(); // after choosing the trust
+```
+
+Whoever holds a certificate this trust accepts, for any name, can then pose as
+the server. With public roots that is anyone. Every other check still counts:
+chain, validity, usage and revocation, and on Windows and macOS the machine's
+own trust and distrust settings. The server name is still required, and a DNS
+name still goes into SNI. The same call works with explicit roots. It applies to every connection made from the configuration, so keep a
+separate one for the server that needs it.
+
+Windows and macOS are first asked with the name, and asked again without the
+comparison only if the name was what they objected to. macOS has no documented
+way to leave out the comparison alone, since the name also selects keychain
+settings and pinned keys. The verifier therefore reads the list of faults that
+`SecTrustCopyExceptions` returns, whose layout Apple does not document, and
+hands it back only if it holds the name mismatch and nothing else. A list that
+looks any different is a refusal.
 
 Before offering a verified session, the client rechecks the original chain,
 name and staple with the current policy. Renewal retains the original age

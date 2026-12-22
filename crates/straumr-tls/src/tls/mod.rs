@@ -30,8 +30,9 @@ mod version;
 pub use crate::ident::{DnsName, ReferenceName};
 pub use codec::{CertType, CertTypePreference};
 pub use config::{
-    CertificateVerifier, ClientAuth, Clock, Config, ConfigBuilder, ConfigError, EntropySource,
-    Identity, PeerCertificates, RecordSizeLimit, SigningKey, SystemClock, TicketLifetime,
+    CertificateVerification, CertificateVerifier, ClientAuth, Clock, Config, ConfigBuilder,
+    ConfigError, EntropySource, Identity, PeerCertificates, RecordSizeLimit, SigningKey,
+    SystemClock, TicketLifetime,
 };
 // ReplayWindow and HashAlg are configuration inputs (shared replay state
 // and the external PSK hash). Expose the actual types the builders accept.

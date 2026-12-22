@@ -30,6 +30,26 @@ unsafe extern "C" {
     fn CFDateCreate(allocator: Ref, seconds: f64) -> Ref;
     fn CFRelease(value: Ref);
     fn CFErrorGetCode(error: Ref) -> isize;
+    fn CFGetTypeID(value: Ref) -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(array: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFDictionaryGetCount(dictionary: Ref) -> isize;
+    fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
+    fn CFDataGetTypeID() -> usize;
+    fn CFDataGetLength(data: Ref) -> isize;
+    fn CFDataGetBytePtr(data: Ref) -> *const u8;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(value: Ref) -> u8;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFPropertyListCreateWithData(
+        allocator: Ref,
+        data: Ref,
+        options: usize,
+        format: *mut isize,
+        error: *mut Ref,
+    ) -> Ref;
 }
 
 #[repr(C)]
@@ -52,6 +72,8 @@ unsafe extern "C" {
     fn SecTrustSetAnchorCertificatesOnly(trust: Ref, only: u8) -> i32;
     fn SecTrustSetOCSPResponse(trust: Ref, response: Ref) -> i32;
     fn SecTrustEvaluateWithError(trust: Ref, error: *mut Ref) -> bool;
+    fn SecTrustCopyExceptions(trust: Ref) -> Ref;
+    fn SecTrustSetExceptions(trust: Ref, exceptions: Ref) -> bool;
 }
 
 struct Owned(Ref);
@@ -69,6 +91,19 @@ impl Owned {
     fn data(bytes: &[u8]) -> Result<Self, AlertDescription> {
         // SAFETY: CF copies the bytes from the live slice.
         Self::created(unsafe { CFDataCreate(NULL, bytes.as_ptr(), bytes.len().cast_signed()) })
+    }
+
+    fn string(text: &str) -> Result<Self, AlertDescription> {
+        // SAFETY: CF copies the UTF-8 bytes from the live slice.
+        Self::created(unsafe {
+            CFStringCreateWithBytes(
+                NULL,
+                text.as_ptr(),
+                text.len().cast_signed(),
+                0x0800_0100,
+                0,
+            )
+        })
     }
 
     fn certificate_array(certificates: &[Self]) -> Result<Self, AlertDescription> {
@@ -98,6 +133,83 @@ fn settings_status(cert: &Owned, domain: u32) -> i32 {
     let status = unsafe { SecTrustSettingsCopyTrustSettings(cert.0, domain, &raw mut settings) };
     drop(Owned::created(settings));
     status
+}
+
+/// Decode what [`SecTrustCopyExceptions`] returned. `None` if it does not have
+/// the expected structure.
+fn faults(exceptions: &Owned) -> Option<macos_decide::Faults> {
+    let (digest, hostname, reset_count) = (
+        Owned::string("SHA1Digest").ok()?,
+        Owned::string("SSLHostname").ok()?,
+        Owned::string("ExceptionResetCount").ok()?,
+    );
+    // SAFETY: exceptions is a live CFData, and NULL stands for the default
+    // allocator and the results that are not wanted. Every value is checked
+    // against its type before it is used as one, and those borrowed from the
+    // list are read while `list` keeps them alive. A CFData's pointer is valid
+    // for its length, and is not read when that is zero.
+    unsafe {
+        let list = Owned::created(CFPropertyListCreateWithData(
+            NULL,
+            exceptions.0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ))
+        .ok()?;
+        if CFGetTypeID(list.0) != CFArrayGetTypeID() {
+            return None;
+        }
+        let certificates = usize::try_from(CFArrayGetCount(list.0)).ok()?;
+        if certificates == 0 {
+            return None;
+        }
+        let leaf = CFArrayGetValueAtIndex(list.0, 0);
+        if leaf.is_null() || CFGetTypeID(leaf) != CFDictionaryGetTypeID() {
+            return None;
+        }
+        let get = |key: &Owned, kind: usize| {
+            let value = CFDictionaryGetValue(leaf, key.0);
+            (!value.is_null() && CFGetTypeID(value) == kind).then_some(value)
+        };
+        Some(macos_decide::Faults {
+            certificates,
+            entries: usize::try_from(CFDictionaryGetCount(leaf)).ok()?,
+            digest: get(&digest, CFDataGetTypeID()).and_then(|data| {
+                let length = usize::try_from(CFDataGetLength(data)).ok()?;
+                let bytes = CFDataGetBytePtr(data);
+                (length != 0 && !bytes.is_null())
+                    .then(|| core::slice::from_raw_parts(bytes, length).to_vec())
+            }),
+            hostname: get(&hostname, CFBooleanGetTypeID())
+                .map(|value| CFBooleanGetValue(value) != 0),
+            reset_count: get(&reset_count, CFNumberGetTypeID()).is_some(),
+        })
+    }
+}
+
+/// Whether `trust`, just refused, is accepted once the comparison of `leaf`
+/// with the name is excepted.
+///
+/// The hostname stays in the policy. It selects more than the comparison:
+/// keychain settings for that host, denials among them, and pinned keys. A
+/// second evaluation without a hostname would lose those, and could accept a
+/// path the first one never described. An exception is bound to the leaf and
+/// to one check, so whatever passes here passed the full policy but for that.
+///
+/// The exceptions macOS recorded are used unchanged or not at all: they hold
+/// every fault found, and only a list with the name alone is given back.
+fn passes_but_for_the_name(trust: &Owned, leaf: &[u8]) -> bool {
+    // SAFETY: trust is a live, evaluated SecTrust. The copied exceptions are
+    // an owned CFData, or null.
+    unsafe {
+        let Ok(exceptions) = Owned::created(SecTrustCopyExceptions(trust.0)) else {
+            return false;
+        };
+        faults(&exceptions).is_some_and(|faults| macos_decide::only_the_name(&faults, leaf))
+            && SecTrustSetExceptions(trust.0, exceptions.0)
+            && SecTrustEvaluateWithError(trust.0, ptr::null_mut())
+    }
 }
 
 impl Drop for Owned {
@@ -134,16 +246,9 @@ impl CertificateVerifier for Verifier {
         certs.extend(intermediates.iter().filter_map(|der| certificate(der).ok()));
         let certs = Owned::certificate_array(&certs)?;
         let anchors = macos_decide::anchors(&self.0, leaf, time, certificate, settings_status)?;
-        // SAFETY: CoreFoundation copies the live hostname bytes. All
-        // subsequent calls receive live objects of the indicated types.
+        let hostname = Owned::string(&name)?;
+        // SAFETY: every call receives live objects of the indicated types.
         unsafe {
-            let hostname = Owned::created(CFStringCreateWithBytes(
-                NULL,
-                name.as_ptr(),
-                name.len().cast_signed(),
-                0x0800_0100,
-                0,
-            ))?;
             let policy = Owned::created(SecPolicyCreateSSL(1, hostname.0))?;
             let mut trust = NULL;
             let status = SecTrustCreateWithCertificates(certs.0, policy.0, &raw mut trust);
@@ -176,9 +281,14 @@ impl CertificateVerifier for Verifier {
                 return Ok(());
             }
             // Security.framework reports the primary failure as an OSStatus.
-            Err(macos_decide::alert(
-                error.ok().map(|error| CFErrorGetCode(error.0)),
-            ))
+            let code = error.ok().map(|error| CFErrorGetCode(error.0));
+            if peer.name_exempt
+                && macos_decide::names_another_host(code)
+                && passes_but_for_the_name(&trust, leaf)
+            {
+                return Ok(());
+            }
+            Err(macos_decide::alert(code))
         }
     }
 }

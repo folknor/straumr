@@ -1297,12 +1297,15 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         )?;
         super::peer::run_certificate_verifier(
             &self.config.common.certificate_verifier,
-            &chain,
-            None,
-            crate::tls::config::ChainStatus::Verified,
-            super::peer::PeerRole::Client,
-            None,
-            Some(&now),
+            &crate::tls::PeerCertificates {
+                chain: &chain,
+                server_name: None,
+                verification: crate::tls::CertificateVerification::Chain,
+                name_exempt: false,
+                peer_is_server: false,
+                ocsp_response: None,
+                verification_time: Some(&now),
+            },
         )?;
         self.transcript.update(raw);
         self.client_cert_chain = Some(chain);

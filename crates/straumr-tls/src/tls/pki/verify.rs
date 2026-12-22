@@ -31,6 +31,7 @@ use super::{
     search::{ChainPurpose, CheckTime, Verifier},
 };
 use crate::signature_registry::SignaturePolicy;
+use crate::tls::config::NameCheck;
 use crate::tls::{Error, ReferenceName};
 use crate::x509::cert::CertFields;
 use crate::x509::{AnyPublicKey, CaStatus, Certificate, KeyUsage, KeyUsageBit, Time, cert::CaRole};
@@ -204,7 +205,13 @@ pub(super) fn check_leaf_profile(
     })
 }
 
-pub(crate) fn platform_leaf(der: &[u8], name: &ReferenceName) -> Result<(), Error> {
+/// What TLS checks of a leaf before it asks a platform verifier. `check`
+/// decides about the name alone.
+pub(crate) fn platform_leaf(
+    der: &[u8],
+    name: &ReferenceName,
+    check: NameCheck,
+) -> Result<(), Error> {
     let cert = Certificate::decode_checked(der)
         .map_err(|_| Error::BadCertificate)?
         .fields;
@@ -215,7 +222,10 @@ pub(crate) fn platform_leaf(der: &[u8], name: &ReferenceName) -> Result<(), Erro
     if check_leaf_profile(&cert, ChainPurpose::Server)? == LeafKind::ExactAnchor {
         return Err(Error::BadCertificate);
     }
-    cert.san.verify_hostname(name)
+    match check {
+        NameCheck::Required => cert.san.verify_hostname(name),
+        NameCheck::Exempt => Ok(()),
+    }
 }
 
 impl crate::tls::Config {
@@ -413,7 +423,19 @@ mod tests {
             .unwrap();
             let der = leaf.to_der();
             assert_eq!(
-                platform_leaf(der, &ReferenceName::parse("leaf.example").unwrap()).is_ok(),
+                platform_leaf(
+                    der,
+                    &ReferenceName::parse("leaf.example").unwrap(),
+                    NameCheck::Required
+                )
+                .is_ok(),
+                accepted
+            );
+            // An exemption is about the name and nothing else.
+            let other = ReferenceName::parse("other.example").unwrap();
+            assert!(platform_leaf(der, &other, NameCheck::Required).is_err());
+            assert_eq!(
+                platform_leaf(der, &other, NameCheck::Exempt).is_ok(),
                 accepted
             );
             assert_eq!(
@@ -461,7 +483,12 @@ mod tests {
             let mut roots = RootCertStore::new();
             roots.add_der(pinned.clone()).unwrap();
             assert_eq!(
-                platform_leaf(&pinned, &ReferenceName::parse("leaf.example").unwrap()).is_ok(),
+                platform_leaf(
+                    &pinned,
+                    &ReferenceName::parse("leaf.example").unwrap(),
+                    NameCheck::Required
+                )
+                .is_ok(),
                 !ca
             );
             Verifier::new(

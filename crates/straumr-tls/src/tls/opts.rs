@@ -5,7 +5,7 @@
 use super::ProtocolVersion;
 use super::SigningKey;
 use super::codec::SignatureScheme;
-use super::config::ChainStatus;
+use super::config::{CertificateVerification, ChainStatus, NameCheck};
 use super::crypto::sign::LeafRsaForm;
 use super::{
     CertTypePreference, CertificateVerifier, ClientAuth, Clock, Config, CrlStore, KeyLog,
@@ -44,6 +44,7 @@ pub(crate) struct EngineCommon {
 
     pub client_verifier: Option<Arc<dyn CertificateVerifier>>,
     pub chain_status: ChainStatus,
+    pub name_check: NameCheck,
     pub identity: Option<Arc<EngineIdentity>>,
     pub ticket_key: Option<Secret32>,
     pub prefer_client_order: bool,
@@ -121,6 +122,7 @@ impl EngineCommon {
 
             client_verifier,
             chain_status: server_auth.chain_status(),
+            name_check: server_auth.name_check(),
             identity: identity.as_ref().map(|id| {
                 Arc::new(EngineIdentity::from_key(
                     id.cert_chain.clone(),
@@ -132,6 +134,16 @@ impl EngineCommon {
                 .filter(|_| client_auth.is_none())
                 .cloned(),
             prefer_client_order: !prefer_server_cipher_order,
+        }
+    }
+
+    /// What the client engines have established about a server's X.509 chain
+    /// once their own checks passed.
+    pub(crate) fn server_verification(&self) -> CertificateVerification {
+        match (self.chain_status, self.name_check) {
+            (ChainStatus::Unchecked, _) => CertificateVerification::Unchecked,
+            (ChainStatus::Verified, NameCheck::Exempt) => CertificateVerification::Chain,
+            (ChainStatus::Verified, NameCheck::Required) => CertificateVerification::ChainAndName,
         }
     }
 }

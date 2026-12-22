@@ -37,7 +37,7 @@ ureq = { workspace = true, optional = true }
 webpki-root-certs = { workspace = true, optional = true}
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"]}
+windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"]}
 
 [dev-dependencies]
 straumr-test-support.workspace = true

@@ -47,6 +47,39 @@ const CERTIFICATE_NOT_VALID_YET: isize = -67819;
 const CERTIFICATE_REVOKED: isize = -67820;
 const NOT_TRUSTED: isize = -67843;
 const CREATE_CHAIN_FAILED: isize = -25318;
+const HOST_NAME_MISMATCH: isize = -67602;
+
+/// Whether a refusal reads as a name mismatch. macOS names the most serious
+/// fault only, so this is a reason to look closer and never one to accept.
+pub(super) fn names_another_host(code: Option<isize>) -> bool {
+    code == Some(HOST_NAME_MISMATCH)
+}
+
+/// What `SecTrustCopyExceptions` recorded: every fault of the path macOS
+/// chose, one dictionary per certificate from the leaf up, without trailing
+/// empty ones.
+pub(super) struct Faults {
+    /// Dictionaries in the array.
+    pub certificates: usize,
+    /// Entries in the first one.
+    pub entries: usize,
+    /// Its `SHA1Digest`, the certificate the exceptions belong to.
+    pub digest: Option<Vec<u8>>,
+    /// Its `SSLHostname`, `Some(false)` for a failed name comparison.
+    pub hostname: Option<bool>,
+    /// It has a numeric `ExceptionResetCount`, which macOS adds once the
+    /// user has ever reset the exceptions.
+    pub reset_count: bool,
+}
+
+/// The name comparison is the one thing wrong with the path. The layout is
+/// Apple's own and not documented, so anything unexpected is a no.
+pub(super) fn only_the_name(faults: &Faults, leaf: &[u8]) -> bool {
+    faults.certificates == 1
+        && faults.digest.as_deref() == Some(crate::hash::sha1(leaf).as_slice())
+        && faults.hostname == Some(false)
+        && faults.entries == 2 + usize::from(faults.reset_count)
+}
 
 /// Called only after SecTrustEvaluateWithError has refused the path.
 pub(super) fn alert(code: Option<isize>) -> AlertDescription {
@@ -63,6 +96,7 @@ pub(super) fn alert(code: Option<isize>) -> AlertDescription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn all_domains_must_report_absence() {
@@ -107,6 +141,98 @@ mod tests {
                 );
                 assert!(select(leaf, now, 0).unwrap().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn only_a_lone_name_mismatch_of_this_leaf_is_excused() {
+        let leaf = b"leaf";
+        let good = || Faults {
+            certificates: 1,
+            entries: 2,
+            digest: Some(crate::hash::sha1(leaf).to_vec()),
+            hostname: Some(false),
+            reset_count: false,
+        };
+        assert!(only_the_name(&good(), leaf));
+        let counted = Faults {
+            entries: 3,
+            reset_count: true,
+            ..good()
+        };
+        assert!(only_the_name(&counted, leaf));
+        assert!(!only_the_name(&good(), b"another leaf"));
+        for (what, faults) in [
+            (
+                "no path",
+                Faults {
+                    certificates: 0,
+                    ..good()
+                },
+            ),
+            (
+                "a fault above the leaf",
+                Faults {
+                    certificates: 2,
+                    ..good()
+                },
+            ),
+            (
+                "another fault of the leaf",
+                Faults {
+                    entries: 3,
+                    ..good()
+                },
+            ),
+            (
+                "both",
+                Faults {
+                    entries: 4,
+                    ..counted
+                },
+            ),
+            (
+                "a missing entry",
+                Faults {
+                    entries: 2,
+                    reset_count: true,
+                    ..good()
+                },
+            ),
+            (
+                "no digest",
+                Faults {
+                    digest: None,
+                    ..good()
+                },
+            ),
+            (
+                "a short digest",
+                Faults {
+                    digest: Some(vec![0; 4]),
+                    ..good()
+                },
+            ),
+            (
+                "no name fault",
+                Faults {
+                    hostname: None,
+                    ..good()
+                },
+            ),
+            (
+                "an odd value",
+                Faults {
+                    hostname: Some(true),
+                    ..good()
+                },
+            ),
+        ] {
+            assert!(!only_the_name(&faults, leaf), "{what}");
+        }
+        assert!(names_another_host(Some(-67602)));
+        for code in [None, Some(0), Some(-67818), Some(-67820), Some(-67843)] {
+            assert!(!names_another_host(code));
         }
     }
 

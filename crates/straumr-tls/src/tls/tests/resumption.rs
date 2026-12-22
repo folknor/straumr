@@ -69,6 +69,113 @@ fn pki_platform_requires_a_name_and_runs_before_resumption() {
     }
 }
 
+/// Under the hostname exemption a platform verifier decides without the name
+/// comparison. Choosing the verifier again brings the comparison back.
+#[test]
+fn platform_verifier_hostname_exemption() {
+    struct Exempt(Result<(), AlertDescription>);
+    impl crate::tls::CertificateVerifier for Exempt {
+        fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            assert!(peer.name_exempt && peer.peer_is_server);
+            assert_eq!(
+                peer.verification,
+                crate::tls::CertificateVerification::Unchecked
+            );
+            assert_eq!(
+                peer.server_name,
+                crate::tls::ReferenceName::parse("alias.example").as_ref()
+            );
+            self.0
+        }
+    }
+    for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+        let mut server = tls13_server_cfg(true);
+        server.edit(|c| c.min_version = version);
+        server.edit(|c| c.max_version = version);
+        let connect = |builder: crate::tls::ConfigBuilder| {
+            let config = builder.build().unwrap();
+            let mut client = Connection::client(&config).unwrap();
+            let mut peer = Connection::server(&server).unwrap();
+            let result = try_drive_pair(&mut client, &mut peer).err();
+            assert!(client.take_session().is_none());
+            (
+                result,
+                peer.peer_server_name().map(alloc::string::String::from),
+            )
+        };
+        let exempt = |verdict| {
+            Config::builder()
+                .os_rng()
+                .versions(version, version)
+                .server_name("alias.example")
+                .platform_verifier(Arc::new(Exempt(verdict)))
+                .dangerously_accept_invalid_hostnames()
+        };
+        assert_eq!(
+            connect(exempt(Ok(()))),
+            (None, Some("alias.example".into()))
+        );
+        for alert in [
+            AlertDescription::BadCertificate,
+            AlertDescription::UnknownCa,
+        ] {
+            assert!(connect(exempt(Err(alert))).0.is_some());
+        }
+        assert_eq!(
+            connect(exempt(Ok(())).platform_verifier(Arc::new(Exempt(Ok(()))))).0,
+            Some(Error::CertificateNameMismatch)
+        );
+    }
+}
+
+/// A session is offered only where its certificate is valid for the name,
+/// exemption or not. A mismatch let through once does not come back as a
+/// resumption, in a strict configuration least of all.
+#[test]
+fn hostname_exemption_does_not_reach_resumption() {
+    for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+        let mut server = tls13_server_cfg(true);
+        server.edit(|c| c.min_version = version);
+        server.edit(|c| c.max_version = version);
+        let leaf = server.identity.as_ref().unwrap().cert_chain.as_ref();
+        let mut roots = crate::tls::RootCertStore::new();
+        roots.add_der(leaf.unwrap().leaf().to_vec()).unwrap();
+        let strict = |name: &str| {
+            Config::builder()
+                .os_rng()
+                .versions(version, version)
+                .server_name(name)
+                .roots(roots.clone())
+        };
+        let exempt = |name: &str| strict(name).dangerously_accept_invalid_hostnames();
+        let session = |builder: crate::tls::ConfigBuilder| {
+            let mut client = Connection::client(&builder.build().unwrap()).unwrap();
+            drive_pair(&mut client, &mut Connection::server(&server).unwrap());
+            client.take_session().unwrap()
+        };
+        let resume = |builder: crate::tls::ConfigBuilder, session| {
+            let config = builder.resumption_session(session).build().unwrap();
+            let mut client = Connection::client(&config).unwrap();
+            let mut peer = Connection::server(&server).unwrap();
+            let result = try_drive_pair(&mut client, &mut peer).err();
+            (result, client.resumed())
+        };
+        let mismatched = session(exempt("alias.example"));
+        assert_eq!(
+            resume(strict("alias.example"), mismatched.clone()),
+            (Some(Error::CertificateNameMismatch), false)
+        );
+        assert_eq!(resume(exempt("alias.example"), mismatched), (None, false));
+        // Good evidence is good evidence, wherever it was gathered.
+        let matching = session(exempt("tls.example"));
+        assert_eq!(
+            resume(strict("tls.example"), matching.clone()),
+            (None, true)
+        );
+        assert_eq!(resume(exempt("tls.example"), matching), (None, true));
+    }
+}
+
 #[test]
 fn pki_ticket_revalidates_original_chain() {
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {

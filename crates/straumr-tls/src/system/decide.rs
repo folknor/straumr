@@ -36,7 +36,7 @@ pub(super) mod trust {
 
 /// The path Windows chose, and what it thinks of it.
 pub(super) struct Report {
-    /// `dwError` of the SSL policy.
+    /// `dwError` of the SSL policy, asked with nothing allowed.
     pub policy: u32,
     /// Everything found wrong with the path.
     pub status: u32,
@@ -48,29 +48,57 @@ pub(super) struct Report {
     pub last: Vec<u8>,
 }
 
-/// Accept what Windows accepts. A path whose only fault is a root Windows does
-/// not know is accepted if the caller supplied that root. `again` applies the
-/// SSL policy to the same path once more, this time not minding the root, and
-/// has the last word.
+/// Faults the SSL policy is told not to mind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Allowed {
+    pub root: bool,
+    pub name: bool,
+}
+
+/// `SECURITY_FLAG_IGNORE_CERT_CN_INVALID` for `fdwChecks`: the comparison with
+/// the server name. `CERT_CHAIN_POLICY_IGNORE_INVALID_NAME_FLAG` is about
+/// name constraints and must never be used for this.
+pub(super) const IGNORE_NAME: u32 = 0x1000;
+
+impl Allowed {
+    pub(super) fn checks(self) -> u32 {
+        if self.name { IGNORE_NAME } else { 0 }
+    }
+}
+
+/// Accept what Windows accepts. Two faults can be forgiven: a root Windows
+/// does not know, if it is the path's only fault and the caller supplied that
+/// root, and the name, if the configuration exempts it.
+///
+/// The policy names one fault at a time, so forgiving means asking again
+/// about the same path with that fault allowed, never taking the answer as an
+/// acceptance. Each is allowed at most once and any other answer is final.
 pub(super) fn verdict(
     report: &Report,
     extras: &[Extra],
-    again: impl FnOnce() -> Result<u32, AlertDescription>,
+    name_exempt: bool,
+    mut again: impl FnMut(Allowed) -> Result<u32, AlertDescription>,
 ) -> Result<(), AlertDescription> {
     let forgivable = trust::UNTRUSTED_ROOT | trust::REVOCATION_UNKNOWN | trust::REVOCATION_OFFLINE;
     // Relax unknown-root policy only for one simple chain. The last
     // certificate cannot authorize a second chain in the same report.
-    let supplied = report.policy == code::UNTRUSTED_ROOT
-        && report.status & trust::UNTRUSTED_ROOT != 0
+    let supplied = report.status & trust::UNTRUSTED_ROOT != 0
         && report.status & !forgivable == 0
         && report.chains == 1
         && extras.iter().any(|e| {
             e.der == report.last
                 && crate::x509::cert::anchor_allows_path(e.issues, report.length == 1)
         });
-    match if supplied { again()? } else { report.policy } {
-        0 => Ok(()),
-        code => Err(alert(code)),
+    let mut allowed = Allowed::default();
+    let mut code = report.policy;
+    loop {
+        match code {
+            0 => return Ok(()),
+            code::UNTRUSTED_ROOT if supplied && !allowed.root => allowed.root = true,
+            code::NAME_MISMATCH if name_exempt && !allowed.name => allowed.name = true,
+            code => return Err(alert(code)),
+        }
+        code = again(allowed)?;
     }
 }
 

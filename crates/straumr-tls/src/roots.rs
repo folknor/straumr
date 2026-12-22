@@ -4,6 +4,28 @@ impl ConfigBuilder {
     pub fn dangerously_accept_invalid_certificates(self) -> Self {
         self.verify_certificates(false)
     }
+
+    /// Accept a certificate issued for another name. Anyone who holds a
+    /// certificate this configuration trusts, for any name at all, can then
+    /// read and change the traffic. With public roots that is anyone.
+    ///
+    /// Only the comparison with the server name is dropped, DNS name or IP
+    /// address. Every other check of the trust in use still counts: chain,
+    /// validity, usage and revocation, and with a platform verifier what the
+    /// platform trusts or distrusts. [`server_name`](Self::server_name) is
+    /// still required, and a DNS name is still sent as SNI.
+    ///
+    /// Call this after choosing the trust: `platform_verifier` and
+    /// `system_trust` bring the name check back, and
+    /// `dangerously_accept_invalid_certificates` before it is undone, which
+    /// leaves the configured roots. It holds for every connection made from
+    /// the configuration, whatever name [`Config::with_server_name`] gives
+    /// it, so keep a separate configuration for the server that needs it.
+    ///
+    /// [`Config::with_server_name`]: crate::tls::Config::with_server_name
+    pub fn dangerously_accept_invalid_hostnames(self) -> Self {
+        self.exempt_name()
+    }
 }
 impl RootCertStore {
     /// The bundled Mozilla server roots alone.

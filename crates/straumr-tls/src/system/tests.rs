@@ -1,6 +1,6 @@
 use super::{
     Extra, SystemTrust,
-    decide::{self, Report, code, trust, verdict},
+    decide::{self, Allowed, Report, code, trust, verdict},
 };
 use crate::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
@@ -18,6 +18,16 @@ fn key() -> BoxedEcdsaPrivateKey {
 }
 fn years(from: u64, to: u64) -> Validity {
     Validity::new(Time::utc(from, 1, 1, 0, 0, 0), Time::utc(to, 1, 1, 0, 0, 0))
+}
+/// Valid now, and for no longer than macOS lets a server certificate be: 825
+/// days below a root the caller supplied.
+fn current() -> Validity {
+    const DAY: u64 = 86_400;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    Validity::new(Time::from_unix(now - DAY), Time::from_unix(now + 90 * DAY))
 }
 /// A root that calls itself `name`.
 fn root(name: &str, key: &BoxedEcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
@@ -107,7 +117,12 @@ fn system_verdict_forgives_only_a_supplied_root() {
             issues: false,
         },
     ];
-    let never = || -> Result<u32, Alert> { panic!("asked again") };
+    // Without an exemption, which `system_verdict_forgives_the_name_only_if_exempt`
+    // covers.
+    let verdict = |report: &Report, extras: &[Extra], again: &dyn Fn(Allowed) -> _| {
+        verdict(report, extras, false, again)
+    };
+    let never = &|_: Allowed| -> Result<u32, Alert> { panic!("asked again") };
     let unknown = trust::UNTRUSTED_ROOT;
     let ur = code::UNTRUSTED_ROOT;
 
@@ -126,14 +141,20 @@ fn system_verdict_forgives_only_a_supplied_root() {
         (unknown, 1, 2),
     ] {
         let r = report(ur, status, length, &[last]);
-        assert_eq!(verdict(&r, &extras, || Ok(0)), Ok(()));
+        assert_eq!(
+            verdict(&r, &extras, &|allowed| {
+                assert!(allowed.root && !allowed.name);
+                Ok(0)
+            }),
+            Ok(())
+        );
         // The second answer is final, and so is a failure to give one.
         assert_eq!(
-            verdict(&r, &extras, || Ok(code::NAME_MISMATCH)),
+            verdict(&r, &extras, &|_| Ok(code::NAME_MISMATCH)),
             Err(Alert::BadCertificate)
         );
         assert_eq!(
-            verdict(&r, &extras, || Err(Alert::InternalError)),
+            verdict(&r, &extras, &|_| Err(Alert::InternalError)),
             Err(Alert::InternalError)
         );
         assert_eq!(verdict(&r, &[], never), Err(Alert::UnknownCa));
@@ -169,6 +190,77 @@ fn system_verdict_forgives_only_a_supplied_root() {
     let mut lists = report(ur, unknown, 2, &[1]);
     lists.chains = 2;
     assert!(verdict(&lists, &extras, never).is_err());
+}
+
+/// The name is forgiven only when exempt, only by asking again, and only once.
+/// It combines with a supplied root in whichever order Windows names the two.
+#[test]
+fn system_verdict_forgives_the_name_only_if_exempt() {
+    use core::cell::Cell;
+    let extras = [Extra {
+        der: vec![1],
+        validity: years(2024, 2044),
+        issues: true,
+    }];
+    let (name, root) = (code::NAME_MISMATCH, code::UNTRUSTED_ROOT);
+    // What Windows answers: the first fault in this order not yet allowed.
+    let ask = |faults: &[u32], status, last, exempt| {
+        let questions = Cell::new(0);
+        let answer = |allowed: Allowed| {
+            faults
+                .iter()
+                .copied()
+                .find(|fault| {
+                    !(*fault == name && allowed.name) && !(*fault == root && allowed.root)
+                })
+                .unwrap_or(0)
+        };
+        let first = report(answer(Allowed::default()), status, 2, &[last]);
+        let result = verdict(&first, &extras, exempt, |allowed| {
+            questions.set(questions.get() + 1);
+            Ok(answer(allowed))
+        });
+        (result, questions.get())
+    };
+    let unknown = trust::UNTRUSTED_ROOT;
+    assert_eq!(ask(&[], 0, 9, true), (Ok(()), 0));
+    assert_eq!(ask(&[name], 0, 9, true), (Ok(()), 1));
+    assert_eq!(ask(&[name], 0, 9, false), (Err(Alert::BadCertificate), 0));
+    for faults in [[name, root], [root, name]] {
+        assert_eq!(ask(&faults, unknown, 1, true), (Ok(()), 2));
+        assert_eq!(ask(&faults, unknown, 1, false).0, Err(decide::alert(name)));
+        // A root nobody supplied, and a supplied one below another fault.
+        for (status, last) in [(unknown, 9), (unknown | 1, 1)] {
+            assert_eq!(ask(&faults, status, last, true).0, Err(Alert::UnknownCa));
+        }
+    }
+    // Everything else counts, whether Windows names it before or after.
+    for other in [
+        code::EXPIRED,
+        code::REVOKED,
+        code::CHAINING,
+        code::WRONG_USAGE,
+        code::EXPLICIT_DISTRUST,
+        code::INVALID_NAME,
+        code::BAD_SIGNATURE,
+        code::BASIC_CONSTRAINTS,
+        0x8000_4005,
+    ] {
+        for faults in [[name, other], [other, name]] {
+            assert_eq!(ask(&faults, 0, 9, true).0, Err(decide::alert(other)));
+        }
+    }
+    // An answer that ignores what was allowed, and none at all.
+    let mismatch = report(name, 0, 2, &[9]);
+    assert_eq!(
+        verdict(&mismatch, &extras, true, |_| Ok(name)),
+        Err(Alert::BadCertificate)
+    );
+    assert_eq!(
+        verdict(&mismatch, &extras, true, |_| Err(Alert::InternalError)),
+        Err(Alert::InternalError)
+    );
+    assert_eq!(Allowed::default().checks(), 0);
 }
 
 #[test]
@@ -335,6 +427,11 @@ impl Pki {
 
 /// What the machine says about a chain below a private root, through the same
 /// `check` a handshake uses on Windows and the built-in verifier elsewhere.
+fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Option<Alert>> {
+    ask_exempting(chain, name, false, extras)
+}
+
+/// [`ask`], with or without the hostname exemption.
 // The Windows arm unwraps inside a closure, where the lint does not look.
 #[cfg_attr(
     not(windows),
@@ -343,13 +440,26 @@ impl Pki {
         reason = "The fixture anchors must load before the platform verdict is compared"
     )
 )]
-fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Option<Alert>> {
+fn ask_exempting(
+    chain: &[Vec<u8>],
+    name: &str,
+    exempt: bool,
+    extras: &[&Certificate],
+) -> Result<(), Option<Alert>> {
     let name = crate::tls::ReferenceName::parse(name).ok_or(None)?;
     let ders = extras.iter().map(|c| c.to_der().to_vec());
     #[cfg(windows)]
     {
         let extras: Vec<_> = ders.map(|d| Extra::parse(d).unwrap()).collect();
-        super::windows::check(chain, &name, None, Some(&on_windows::wall()), &extras).map_err(Some)
+        super::windows::check(
+            chain,
+            &name,
+            exempt,
+            None,
+            Some(&on_windows::wall()),
+            &extras,
+        )
+        .map_err(Some)
     }
     #[cfg(target_os = "macos")]
     {
@@ -365,7 +475,8 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
             .verify(&PeerCertificates {
                 chain: &crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?,
                 server_name: Some(&name),
-                verified: false,
+                verification: crate::tls::CertificateVerification::Unchecked,
+                name_exempt: exempt,
                 peer_is_server: true,
                 ocsp_response: None,
                 verification_time: Some(&now),
@@ -375,19 +486,23 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let trust = SystemTrust::with_extra_roots(ders).unwrap();
-        crate::tls::Config::builder()
+        let config = crate::tls::Config::builder()
             .system_trust(&trust)
             .build()
-            .unwrap()
-            .verify_server_chain(chain, &name)
-            .map_err(|e| e.certificate_rejection())
+            .unwrap();
+        if exempt {
+            config.verify_server_path(chain)
+        } else {
+            config.verify_server_chain(chain, &name)
+        }
+        .map_err(|e| e.certificate_rejection())
     }
 }
 
 #[test]
 fn system_private_root() {
     let pki = Pki::new();
-    let now = years(2024, 2044);
+    let now = current();
     let server = oid::ID_KP_SERVER_AUTH;
     let good = pki.chain(&pki.leaf(&now, server));
     for name in ["server.example", "127.0.0.1"] {
@@ -429,9 +544,44 @@ fn system_private_root() {
     assert_eq!(ask(&junk, "server.example", &[&pki.root]), Ok(()));
 }
 
+/// The exemption lets a certificate for another name pass and no other fault,
+/// on every platform.
+#[test]
+fn system_hostname_exemption() {
+    let pki = Pki::new();
+    let now = current();
+    let server = oid::ID_KP_SERVER_AUTH;
+    let good = pki.chain(&pki.leaf(&now, server));
+    let ask =
+        |chain: &[Vec<u8>], name, extras: &[&Certificate]| ask_exempting(chain, name, true, extras);
+    for name in ["server.example", "other.example", "192.0.2.1"] {
+        assert_eq!(ask(&good, name, &[&pki.root]), Ok(()), "{name}");
+        assert_eq!(ask(&good, name, &[]), Err(Some(Alert::UnknownCa)), "{name}");
+        for (what, chain) in [
+            ("no path", good[..1].to_vec()),
+            ("expired", pki.chain(&pki.leaf(&years(2020, 2021), server))),
+            (
+                "client certificate",
+                pki.chain(&pki.leaf(&now, oid::ID_KP_CLIENT_AUTH)),
+            ),
+            ("forged", {
+                let mut forged = good.clone();
+                *forged[0].last_mut().unwrap() ^= 1;
+                forged
+            }),
+        ] {
+            assert!(ask(&chain, name, &[&pki.root]).is_err(), "{what} {name}");
+        }
+    }
+    let (cert, _) = Certificate::loopback_server(&now, &["localhost"]).unwrap();
+    let pinned = [cert.to_der().to_vec()];
+    assert_eq!(ask(&pinned, "elsewhere", &[&cert]), Ok(()));
+    assert_eq!(ask(&pinned, "elsewhere", &[]), Err(Some(Alert::UnknownCa)));
+}
+
 #[test]
 fn system_self_signed_server() {
-    let (cert, _) = Certificate::loopback_server(&years(2024, 2044), &["localhost"]).unwrap();
+    let (cert, _) = Certificate::loopback_server(&current(), &["localhost"]).unwrap();
     let chain = [cert.to_der().to_vec()];
     for name in ["localhost", "127.0.0.1"] {
         assert_eq!(ask(&chain, name, &[&cert]), Ok(()));
@@ -504,6 +654,7 @@ mod on_windows {
             super::super::windows::check(
                 &chain,
                 &crate::tls::ReferenceName::parse("server.example").unwrap(),
+                false,
                 staple,
                 Some(&at),
                 &extras,
@@ -519,6 +670,7 @@ mod on_windows {
             super::super::windows::check(
                 &chain,
                 &crate::tls::ReferenceName::parse("server.example").unwrap(),
+                false,
                 Some(&good),
                 Some(&at),
                 &extras
@@ -547,6 +699,7 @@ mod on_windows {
             super::super::windows::check(
                 &chain,
                 &crate::tls::ReferenceName::parse("server.example").unwrap(),
+                false,
                 None,
                 time,
                 &extras,

@@ -70,6 +70,7 @@ use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, Ve
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
 use crate::tls::ReferenceName;
+use crate::tls::config::NameCheck;
 use crate::tls::crypto::{Transcript, verify_signature_tls12};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 #[cfg(test)]
@@ -1472,6 +1473,7 @@ impl ClientConnection12 {
                         &trust,
                         &chain,
                         self.server_name.as_ref().ok_or(Error::MissingServerName)?,
+                        self.config.common.name_check,
                         &now,
                     )?;
                     let key = verified.key.clone();
@@ -1520,14 +1522,24 @@ impl ClientConnection12 {
             self.config.common.verification_time.as_ref(),
             &*self.config.common.clock,
         );
+        // No chain or name was checked for a raw key, whatever the
+        // configuration asks of a certificate.
+        let x509 = self.negotiated_server_cert_type != CertType::RawPublicKey;
         super::peer::run_certificate_verifier(
             &self.config.common.client_verifier,
-            self.cert_chain.as_ref().ok_or(Error::BadCertificate)?,
-            self.server_name.as_ref(),
-            self.config.common.chain_status,
-            super::peer::PeerRole::Server,
-            self.peer_ocsp_response.as_deref(),
-            now.as_ref().ok(),
+            &crate::tls::PeerCertificates {
+                chain: self.cert_chain.as_ref().ok_or(Error::BadCertificate)?,
+                server_name: self.server_name.as_ref(),
+                verification: if x509 {
+                    self.config.common.server_verification()
+                } else {
+                    crate::tls::CertificateVerification::Unchecked
+                },
+                name_exempt: x509 && self.config.common.name_check == NameCheck::Exempt,
+                peer_is_server: true,
+                ocsp_response: self.peer_ocsp_response.as_deref(),
+                verification_time: now.as_ref().ok(),
+            },
         )
     }
 

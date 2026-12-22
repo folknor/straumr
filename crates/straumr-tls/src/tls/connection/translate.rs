@@ -6,7 +6,7 @@ use crate::tls::ReferenceName;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::super::config::{Config, ConfigError, ServerAuth};
+use super::super::config::{Config, ConfigError, NameCheck, ServerAuth};
 use super::super::conn::ResumptionSessionKind;
 use super::super::error::{AlertDescription, Error};
 use super::super::opts::EngineCommon;
@@ -34,7 +34,12 @@ impl super::super::CertificateVerifier for Platform {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
             return Err(bad);
         };
-        super::super::pki::platform_leaf(leaf, name).map_err(|e| match e {
+        let check = if peer.name_exempt {
+            NameCheck::Exempt
+        } else {
+            NameCheck::Required
+        };
+        super::super::pki::platform_leaf(leaf, name, check).map_err(|e| match e {
             Error::CertificateNameMismatch => e,
             _ => bad,
         })?;
@@ -58,7 +63,7 @@ impl super::super::CertificateVerifier for Platform {
 /// trust input.
 fn client_verifier(cfg: &Config) -> Option<Arc<dyn super::super::CertificateVerifier>> {
     match &cfg.server_auth {
-        ServerAuth::Platform(verifier) => Some(Arc::new(Platform(
+        ServerAuth::Platform(verifier, _) => Some(Arc::new(Platform(
             std::sync::Arc::<_>::clone(verifier),
             cfg.signature_policy.clone(),
         ))),

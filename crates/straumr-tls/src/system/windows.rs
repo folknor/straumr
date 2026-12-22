@@ -6,7 +6,7 @@
 
 use super::{
     Extra,
-    decide::{self, Report, code, trust},
+    decide::{self, Allowed, Report, code, trust},
 };
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
@@ -45,6 +45,10 @@ const _: () = {
     assert!(code::ASN1 == error::CRYPT_E_ASN1_ERROR.cast_unsigned());
     assert!(code::ASN1_INTERNAL == error::CRYPT_E_ASN1_INTERNAL.cast_unsigned());
     assert!(code::ASN1_MEMORY == error::CRYPT_E_ASN1_MEMORY.cast_unsigned());
+    assert!(
+        decide::IGNORE_NAME
+            == windows_sys::Win32::Networking::WinHttp::SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+    );
     assert!(trust::UNTRUSTED_ROOT == CERT_TRUST_IS_UNTRUSTED_ROOT);
     assert!(trust::REVOCATION_UNKNOWN == CERT_TRUST_REVOCATION_STATUS_UNKNOWN);
     assert!(trust::REVOCATION_OFFLINE == CERT_TRUST_IS_OFFLINE_REVOCATION);
@@ -67,6 +71,7 @@ impl CertificateVerifier for Verifier {
         check(
             peer.chain.as_slice(),
             name,
+            peer.name_exempt,
             peer.ocsp_response,
             peer.verification_time,
             &self.0,
@@ -78,10 +83,12 @@ impl CertificateVerifier for Verifier {
 }
 
 /// Ask Windows about a chain, leaf first, for a server of this name, valid
-/// at `time`.
+/// at `time`. `name_exempt` drops the comparison with the name, which Windows
+/// is still told.
 pub(super) fn check(
     chain: &[Vec<u8>],
     name: &crate::tls::ReferenceName,
+    name_exempt: bool,
     staple: Option<&[u8]>,
     time: Option<&crate::x509::Time>,
     extras: &[Extra],
@@ -109,9 +116,9 @@ pub(super) fn check(
         leaf.staple(staple)?;
     }
     let path = Path::build(&store, &leaf, &at)?;
-    let report = path.report(path.policy(&mut name, 0)?)?;
-    let verdict = decide::verdict(&report, extras, || {
-        path.policy(&mut name, CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG)
+    let report = path.report(path.policy(&mut name, Allowed::default())?)?;
+    let verdict = decide::verdict(&report, extras, name_exempt, |allowed| {
+        path.policy(&mut name, allowed)
     });
     if verdict.is_err() {
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsWindowsTrustRejected {
@@ -290,7 +297,7 @@ impl Path {
     }
 
     /// `dwError` of the SSL policy for a NUL-terminated name. Zero accepts.
-    fn policy(&self, name: &mut [u16], flags: u32) -> Result<u32, AlertDescription> {
+    fn policy(&self, name: &mut [u16], allowed: Allowed) -> Result<u32, AlertDescription> {
         if name.last() != Some(&0) {
             return Err(FAILED);
         }
@@ -299,12 +306,17 @@ impl Path {
                 cbSize: size_u32::<HTTPSPolicyCallbackData>(),
             },
             dwAuthType: AUTHTYPE_SERVER,
-            fdwChecks: 0,
+            fdwChecks: allowed.checks(),
             pwszServerName: name.as_mut_ptr(),
+        };
+        let root = if allowed.root {
+            CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG
+        } else {
+            0
         };
         let para = CERT_CHAIN_POLICY_PARA {
             cbSize: size_u32::<CERT_CHAIN_POLICY_PARA>(),
-            dwFlags: CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS | flags,
+            dwFlags: CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS | root,
             pvExtraPolicyPara: ptr::from_mut(&mut server).cast(),
         };
         let mut status = CERT_CHAIN_POLICY_STATUS {

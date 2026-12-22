@@ -14,8 +14,8 @@ use crate::hash::Sha256;
 use crate::rng::HmacDrbg;
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::tls::{
-    AlertDescription, Config, ConfigBuilder, Connection, Error, ProtocolVersion, RootCertStore,
-    SigningKey,
+    AlertDescription, CertificateVerification, Config, ConfigBuilder, Connection, Error,
+    ProtocolVersion, RootCertStore, SigningKey,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 
@@ -590,6 +590,160 @@ fn client_verification_failures_send_matching_alerts() {
     }
 }
 
+/// The hostname exemption drops the name comparison and nothing else: with
+/// the built-in verification a certificate for another name passes, and one
+/// that has any other fault as well is refused for that fault.
+#[test]
+fn hostname_exemption_forgives_the_name_alone() {
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    const OTHER: &str = "other.example";
+    let ca = CaFixture::new(b"exempt-ca");
+    let stranger = CaFixture::new(b"exempt-stranger");
+    let expired = Validity::new(
+        Time::utc(2020, 1, 1, 0, 0, 0),
+        Time::utc(2021, 1, 1, 0, 0, 0),
+    );
+    let (leaf, key) = ca.issue(b"exempt-leaf", OTHER, 90, &validity());
+    let (old, old_key) = ca.issue(b"exempt-old", OTHER, 91, &expired);
+    let staple = |revoked: bool| {
+        let cert = Certificate::from_der(leaf.clone()).unwrap();
+        let issuer = Certificate::from_der(ca.ca_der.clone()).unwrap();
+        let until = Some(Time::utc(2033, 1, 1, 0, 0, 0));
+        let from = Time::utc(2030, 1, 1, 0, 0, 0);
+        let builder = if revoked {
+            crate::x509::OcspResponseBuilder::revoked(
+                &cert,
+                &issuer,
+                from.clone(),
+                until,
+                from,
+                None,
+            )
+        } else {
+            crate::x509::OcspResponseBuilder::good(&cert, &issuer, from, until)
+        };
+        builder
+            .unwrap()
+            .sign(&CertSigner::Ecdsa(&ca.ca_key))
+            .unwrap()
+            .to_der()
+            .to_vec()
+    };
+    // The versions of the client and the server. The last pair downgrades.
+    for (min, max, server_max) in [
+        (TLSv1_2, TLSv1_2, TLSv1_2),
+        (TLSv1_3, TLSv1_3, TLSv1_3),
+        (TLSv1_2, TLSv1_3, TLSv1_2),
+    ] {
+        let connect = |client: ConfigBuilder, chain: &[u8], key: &SigningKey, staple| {
+            let mut server = server_builder(TLSv1_2, server_max, vec![chain.to_vec()], key.clone());
+            if let Some(staple) = staple {
+                server = server.stapled_ocsp_response(staple);
+            }
+            let mut client = Connection::client(&client.build().unwrap()).unwrap();
+            let mut server = Connection::server(&server.build().unwrap()).unwrap();
+            let result = run(&mut client, &mut server).client;
+            (
+                result,
+                server.peer_server_name().map(alloc::string::String::from),
+            )
+        };
+        let strict = |roots| verifying_client(min, max, roots);
+        let exempt = |roots| strict(roots).dangerously_accept_invalid_hostnames();
+
+        for good in [None, Some(staple(false))] {
+            assert_eq!(
+                connect(strict(ca.roots()), &leaf, &key, good.clone()).0,
+                Err(Error::CertificateNameMismatch)
+            );
+            let (result, sni) = connect(exempt(ca.roots()), &leaf, &key, good);
+            assert_eq!(result, Ok(()));
+            assert_eq!(sni.as_deref(), Some(HOST));
+        }
+        for (client, chain, key, staple, fault) in [
+            (
+                exempt(stranger.roots()),
+                &leaf,
+                &key,
+                None,
+                Error::UnknownIssuer,
+            ),
+            (
+                exempt(ca.roots()),
+                &old,
+                &old_key,
+                None,
+                Error::CertificateExpired,
+            ),
+            (
+                exempt(ca.roots()).crls(ca.crl_revoking(90)),
+                &leaf,
+                &key,
+                None,
+                Error::CertificateRevoked,
+            ),
+            (
+                exempt(ca.roots()),
+                &leaf,
+                &key,
+                Some(staple(true)),
+                Error::CertificateRevoked,
+            ),
+        ] {
+            assert_eq!(connect(client, chain, key, staple).0, Err(fault));
+        }
+
+        // A second verifier is told that no name was compared.
+        struct Told;
+        impl crate::tls::CertificateVerifier for Told {
+            fn verify(
+                &self,
+                peer: &crate::tls::PeerCertificates<'_>,
+            ) -> Result<(), AlertDescription> {
+                assert_eq!(peer.verification, CertificateVerification::Chain);
+                assert_eq!(
+                    peer.server_name,
+                    crate::tls::ReferenceName::parse(HOST).as_ref()
+                );
+                assert!(peer.name_exempt);
+                Err(AlertDescription::AccessDenied)
+            }
+        }
+        let told = exempt(ca.roots()).certificate_verifier(alloc::sync::Arc::new(Told));
+        assert_eq!(
+            connect(told, &leaf, &key, None).0,
+            Err(Error::CertificateRejected(AlertDescription::AccessDenied))
+        );
+
+        // The later choice wins. Undoing `invalid_certificates` leaves the
+        // roots, here none.
+        let narrowed = unverifying_client(min, max).dangerously_accept_invalid_hostnames();
+        assert_eq!(
+            connect(narrowed, &leaf, &key, None).0,
+            Err(Error::UnknownIssuer)
+        );
+        // A copy of a strict configuration does not turn lax with its source.
+        let base = strict(ca.roots()).build().unwrap();
+        let lax = base.to_builder().dangerously_accept_invalid_hostnames();
+        assert_eq!(connect(lax, &leaf, &key, None).0, Ok(()));
+        assert_eq!(
+            connect(base.to_builder(), &leaf, &key, None).0,
+            Err(Error::CertificateNameMismatch)
+        );
+    }
+    assert!(matches!(
+        Connection::client(
+            &Config::builder()
+                .os_rng()
+                .roots(ca.roots())
+                .dangerously_accept_invalid_hostnames()
+                .build()
+                .unwrap()
+        ),
+        Err(Error::MissingServerName)
+    ));
+}
+
 /// The same mapping on the server side of mTLS: an untrusted or expired
 /// client certificate is answered with `unknown_ca` / `certificate_expired`.
 #[test]
@@ -641,9 +795,14 @@ fn server_client_auth_failures_send_matching_alerts() {
     }
 }
 
-/// What [`Recorder`] keeps of one call: chain, server name, `verified`,
+/// What [`Recorder`] keeps of one call: chain, server name, `verification`,
 /// `peer_is_server`.
-type Seen = (Vec<Vec<u8>>, Option<crate::tls::ReferenceName>, bool, bool);
+type Seen = (
+    Vec<Vec<u8>>,
+    Option<crate::tls::ReferenceName>,
+    CertificateVerification,
+    bool,
+);
 
 /// A [`CertificateVerifier`](crate::tls::CertificateVerifier) that records
 /// what it was shown and answers with a fixed verdict.
@@ -673,7 +832,7 @@ impl crate::tls::CertificateVerifier for Recorder {
         self.seen.lock().unwrap().push((
             peer.chain.as_slice().to_vec(),
             peer.server_name.cloned(),
-            peer.verified,
+            peer.verification,
             peer.peer_is_server,
         ));
         self.verdict
@@ -764,13 +923,13 @@ fn client_certificate_verifier_chooses_the_alert() {
             (
                 vec![leaf.clone()],
                 crate::tls::ReferenceName::parse(HOST),
-                false,
+                CertificateVerification::Unchecked,
                 true
             )
         );
         drop(seen);
 
-        // Verification on and passing: the verifier sees `verified = true`
+        // Verification on and passing: the verifier sees what was checked
         // and its approval lets the handshake complete.
         let approver = Recorder::new(Ok(()));
         let client_cfg = verifying_client(v, v, ca.roots())
@@ -782,7 +941,10 @@ fn client_certificate_verifier_chooses_the_alert() {
         let out = run(&mut client, &mut server);
         out.client.unwrap();
         out.server.unwrap();
-        assert!(approver.seen.lock().unwrap()[0].2);
+        assert_eq!(
+            approver.seen.lock().unwrap()[0].2,
+            CertificateVerification::ChainAndName
+        );
 
         // Verification on and failing: the built-in alert wins and the
         // verifier is never consulted (it cannot override a rejection).
@@ -833,7 +995,15 @@ fn server_certificate_verifier_chooses_the_alert() {
             "{v:?}"
         );
         let seen = verifier.seen.lock().unwrap();
-        assert_eq!(seen[0], (vec![client_leaf.clone()], None, true, false));
+        assert_eq!(
+            seen[0],
+            (
+                vec![client_leaf.clone()],
+                None,
+                CertificateVerification::Chain,
+                false
+            )
+        );
     }
 }
 

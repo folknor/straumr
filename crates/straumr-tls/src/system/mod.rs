@@ -46,6 +46,14 @@ mod windows;
 /// `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the built-in verifier checks the
 /// chain.
 ///
+/// To reach a server whose certificate is for another name, follow
+/// `system_trust` with
+/// [`dangerously_accept_invalid_hostnames`](crate::tls::ConfigBuilder::dangerously_accept_invalid_hostnames).
+/// Everything above still counts, including what the machine trusts or
+/// distrusts for that name in particular. On macOS this relies on the layout
+/// of the list of faults Security.framework gives, which Apple does not
+/// document; a list that looks different is a refusal.
+///
 /// With platform trust on Windows or macOS, other roots, CRLs,
 /// raw keys, a fixed time or a changed signature policy in the same
 /// configuration make `Connection::client` fail.

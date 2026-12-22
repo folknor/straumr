@@ -49,7 +49,11 @@ fn tls13_server_cfg(with_tickets: bool) -> Config {
 struct TestPlatform(bool);
 impl crate::tls::CertificateVerifier for TestPlatform {
     fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
-        assert!(!peer.verified && peer.peer_is_server);
+        assert!(peer.peer_is_server && !peer.name_exempt);
+        assert_eq!(
+            peer.verification,
+            crate::tls::CertificateVerification::Unchecked
+        );
         assert_eq!(
             peer.server_name,
             crate::tls::ReferenceName::parse("tls.example").as_ref()

@@ -9,6 +9,7 @@
 
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
+use crate::tls::config::NameCheck;
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
 use crate::tls::pki::{CrlStore, LeafIssuer, RootCertStore};
 use crate::x509::{AnyPublicKey, Certificate, Time};
@@ -23,7 +24,8 @@ pub(crate) struct Trust<'a> {
     pub(crate) policy: &'a SignaturePolicy,
 }
 
-/// A server chain that passed path validation and the name check.
+/// A server chain that passed path validation and, unless exempt, the name
+/// check.
 pub(crate) struct VerifiedServer {
     serial: crate::x509::SerialNumber,
     pub(crate) key: AnyPublicKey,
@@ -31,7 +33,7 @@ pub(crate) struct VerifiedServer {
 }
 
 /// Validates a server's chain for [`ChainPurpose::Server`] at `time` and
-/// matches its leaf against `name`: the one sequence the TLS 1.3 and 1.2
+/// matches its leaf against `name`, unless `check` exempts it: the one sequence the TLS 1.3 and 1.2
 /// clients and resumption share. A stapled OCSP response is checked
 /// separately ([`VerifiedServer::check_staple`]), since TLS 1.2 receives it
 /// in a later message.
@@ -39,6 +41,7 @@ pub(crate) fn verify_server(
     trust: &Trust<'_>,
     chain: &crate::tls::CertChain,
     name: &crate::tls::ReferenceName,
+    check: NameCheck,
     time: &Time,
 ) -> Result<VerifiedServer, Error> {
     let path = Verifier::new(
@@ -49,7 +52,10 @@ pub(crate) fn verify_server(
         ChainPurpose::Server,
     )
     .verify(chain.as_slice())?;
-    path.verify_hostname(name)?;
+    match check {
+        NameCheck::Required => path.verify_hostname(name)?,
+        NameCheck::Exempt => {}
+    }
     Ok(VerifiedServer {
         serial: path.serial().clone(),
         key: path.leaf_key,
@@ -222,37 +228,15 @@ impl<'a> RawKeyTrust<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum PeerRole {
-    Client,
-    Server,
-}
-
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)
-/// (when one is installed) on the peer's X.509 `chain`; a rejection becomes
+/// (when one is installed) on the peer's X.509 chain; a rejection becomes
 /// [`Error::CertificateRejected`], which the engines answer with the alert
 /// the verifier chose unless it is a closure code (see `Error::alert`).
-/// `verified` says whether the built-in chain
-/// verification ran (and passed) before this call. `verification_time` is
-/// the time the engine resolved with `pki::verification_time`.
 pub(crate) fn run_certificate_verifier(
     verifier: &Option<alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
-    chain: &crate::tls::CertChain,
-    server_name: Option<&crate::tls::ReferenceName>,
-    status: crate::tls::config::ChainStatus,
-    role: PeerRole,
-    ocsp_response: Option<&[u8]>,
-    verification_time: Option<&crate::x509::Time>,
+    peer: &crate::tls::PeerCertificates<'_>,
 ) -> Result<(), Error> {
-    let Some(verifier) = verifier else {
-        return Ok(());
-    };
-    verifier.check(&crate::tls::PeerCertificates {
-        chain,
-        server_name,
-        verified: status == crate::tls::config::ChainStatus::Verified,
-        peer_is_server: matches!(role, PeerRole::Server),
-        ocsp_response,
-        verification_time,
-    })
+    verifier
+        .as_ref()
+        .map_or(Ok(()), |verifier| verifier.check(peer))
 }

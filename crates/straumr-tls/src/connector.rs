@@ -1,5 +1,5 @@
 //! ureq 3 transport for use after TCP, a proxy tunnel or a custom transport.
-use crate::tls::config::ServerAuth;
+use crate::tls::config::{NameCheck, ServerAuth};
 use crate::{
     TlsStream,
     stream::invalid,
@@ -43,6 +43,10 @@ impl fmt::Debug for TlsConnector {
                 "insecure",
                 &matches!(self.trust.auth, ServerAuth::Dangerous),
             )
+            .field(
+                "any_hostname",
+                &(self.trust.auth.name_check() == NameCheck::Exempt),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -80,7 +84,7 @@ impl TlsConnector {
     pub fn with_platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
         Self {
             trust: Trust {
-                auth: ServerAuth::Platform(verifier),
+                auth: ServerAuth::Platform(verifier, NameCheck::Required),
                 roots: None,
             },
             ..Self::default()
@@ -97,6 +101,28 @@ impl TlsConnector {
             base: Arc::default(),
         }
     }
+    /// Accept certificates issued for another name, from every server this
+    /// connector reaches, redirects included. The rest of the trust chosen
+    /// before still counts, see
+    /// [`ConfigBuilder::dangerously_accept_invalid_hostnames`](crate::tls::ConfigBuilder::dangerously_accept_invalid_hostnames).
+    ///
+    /// After `dangerously_accept_invalid_certificates` there is no trust left
+    /// to keep, so every certificate is refused.
+    pub fn dangerously_accept_invalid_hostnames(self) -> Self {
+        let roots = match &self.trust.auth {
+            // `None` would mean the Mozilla roots, which nobody chose.
+            ServerAuth::Dangerous => Some(RootCertStore::new()),
+            _ => self.trust.roots,
+        };
+        Self {
+            trust: Trust {
+                auth: self.trust.auth.exempt_name(),
+                roots,
+            },
+            allow_legacy_ems: self.allow_legacy_ems,
+            base: Arc::default(),
+        }
+    }
 
     fn base(&self) -> io::Result<&Config> {
         if let Some(config) = self.base.get() {
@@ -108,8 +134,8 @@ impl TlsConnector {
             .alpn(vec![crate::ALPN_HTTP_11.to_vec()]);
         let cfg = match &self.trust.auth {
             ServerAuth::Dangerous => cfg.dangerously_accept_invalid_certificates(),
-            ServerAuth::Platform(v) => cfg.platform_verifier(Arc::clone(v)),
-            ServerAuth::Builtin => match &self.trust.roots {
+            ServerAuth::Platform(v, _) => cfg.platform_verifier(Arc::clone(v)),
+            ServerAuth::Builtin(_) => match &self.trust.roots {
                 Some(r) => cfg.roots(r.clone()),
                 #[cfg(feature = "webpki-roots")]
                 None => cfg.roots(RootCertStore::mozilla()),
@@ -121,6 +147,10 @@ impl TlsConnector {
                     ));
                 }
             },
+        };
+        let cfg = match self.trust.auth.name_check() {
+            NameCheck::Required => cfg,
+            NameCheck::Exempt => cfg.dangerously_accept_invalid_hostnames(),
         };
         let built = cfg
             .build()
@@ -236,5 +266,28 @@ impl Transport for Secure {
     }
     fn is_tls(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Narrowing "any certificate" to "any name" leaves no trust, and in
+    /// particular not the bundled roots, which nobody chose.
+    #[test]
+    fn hostname_exemption_gains_no_roots() {
+        let narrowed = TlsConnector::default()
+            .dangerously_accept_invalid_certificates()
+            .dangerously_accept_invalid_hostnames();
+        let config = narrowed.base().unwrap();
+        assert!(config.roots.is_empty());
+        assert!(matches!(
+            config.server_auth,
+            ServerAuth::Builtin(NameCheck::Exempt)
+        ));
+        let widened = narrowed.dangerously_accept_invalid_certificates();
+        let config = widened.base().unwrap();
+        assert!(matches!(config.server_auth, ServerAuth::Dangerous));
     }
 }
