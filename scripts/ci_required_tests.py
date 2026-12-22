@@ -49,6 +49,10 @@ REQUIRED = {
         "straumr-sftp::openssh a_key_opens_a_working_session",
     ],
     "darwin": EVERYWHERE + VERIFIERS + [
+        # The Arm instructions themselves. Elsewhere the kernel runs over a model.
+        "straumr-tls hash::sha512_arm::tests::instructions_match_the_model_and_the_standard",
+        "straumr-tls hash::sha512::tests::every_kernel_matches_the_textbook_loop",
+        "straumr-tls hash::sha512::tests::dispatched_digest_at_every_level",
         "straumr-server web::park::tests::native_backend",
         "straumr-server web::park::tests::parks_expires_notifies_and_stops",
     ],

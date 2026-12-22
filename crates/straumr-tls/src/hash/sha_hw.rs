@@ -1,8 +1,7 @@
 //! Hardware SHA - SHA-256 via the x86_64 SHA-NI extension or the aarch64 `sha2`
-//! extension, SHA-512 via the aarch64 `sha512` extension (there is no
-//! broadly-available x86 SHA-512 instruction, so x86 keeps the software path),
-//! and SHA-1 via the SHA-1 instructions of those same two extensions (SHA-NI's
-//! `sha1rnds4` family on x86_64, `sha1c`/`sha1p`/`sha1m` on aarch64).
+//! extension, and SHA-1 via the SHA-1 instructions of those same two extensions
+//! (SHA-NI's `sha1rnds4` family on x86_64, `sha1c`/`sha1p`/`sha1m` on aarch64).
+//! SHA-512 with the aarch64 instructions is in `sha512_arm`.
 //!
 //! Each path produces identical state to the `*_soft` software compression, so
 //! it drops into the dispatch unchanged; pinned by differential tests. The SHA
@@ -27,7 +26,7 @@ pub(super) use crate::cpu::ArmSha2 as ShaIsa;
 pub(super) use crate::cpu::ShaNi as ShaIsa;
 
 #[cfg(target_arch = "aarch64")]
-pub(super) use arm::{compress_sha1_blocks, compress256_blocks, compress512_blocks};
+pub(super) use arm::{compress_sha1_blocks, compress256_blocks};
 #[cfg(target_arch = "x86_64")]
 pub(super) use x86::{compress_sha1_blocks, compress256_blocks};
 
@@ -352,7 +351,6 @@ mod arm {
     use crate::cpu;
     use crate::hash::sha1::K1;
     use crate::hash::sha256::K256;
-    use crate::hash::sha512::K512;
     use core::arch::aarch64::*;
 
     cpu::entry! { ArmSha2 =>
@@ -369,20 +367,8 @@ mod arm {
         pub(in crate::hash) fn compress_sha1_blocks(state: &mut [u32; 5], data: &[u8]) = compress_sha1;
     }
 
-    cpu::entry! { ArmSha512 =>
-        /// SHA-512 compression of the whole 128-byte blocks of `data`.
-        pub(in crate::hash) fn compress512_blocks(state: &mut [u64; 8], data: &[u8]) = compress512_all;
-    }
-
     /// The round constants, a vector's worth at a time.
     const K: &[[u32; 4]] = K256.as_chunks::<4>().0;
-
-    #[target_feature(enable = "sha3")]
-    fn compress512_all(state: &mut [u64; 8], data: &[u8]) {
-        for block in data.as_chunks::<128>().0 {
-            compress512(state, block);
-        }
-    }
 
     /// SHA-256 multi-block compression using the ARMv8 `sha2` extension. State
     /// (`abcd`/`efgh`) is loaded once and kept in registers across every block;
@@ -452,135 +438,6 @@ mod arm {
         }
         cpu::to_array(&mut state.as_chunks_mut::<4>().0[0], abcd);
         cpu::to_array(&mut state.as_chunks_mut::<4>().0[1], efgh);
-    }
-
-    /// SHA-512 compression of one 128-byte block using the ARMv8 `sha512`
-    /// extension. Ported from RustCrypto's `sha2` aarch64 backend (MIT/Apache), which
-    /// adapted it from Mbed TLS (Apache-2.0), where it is Simon Tatham's from PuTTY (MIT).
-    /// Modified here and in purecrypto: one block for each call, loads and stores of
-    /// fixed-size arrays, no feature detection and no inline assembly. See NOTICE.
-    /// State held as `ab`/`cd`/`ef`/`gh` (`uint64x2_t`), 8 byte-reversed message
-    /// vectors, the first 16 rounds unrolled then 64 more in groups of 16 with
-    /// `sha512su0`/`sha512su1` scheduling.
-    #[target_feature(enable = "sha3")]
-    fn compress512(state: &mut [u64; 8], block: &[u8; 128]) {
-        let mut ab = cpu::from_array(&state.as_chunks::<2>().0[0]);
-        let mut cd = cpu::from_array(&state.as_chunks::<2>().0[1]);
-        let mut ef = cpu::from_array(&state.as_chunks::<2>().0[2]);
-        let mut gh = cpu::from_array(&state.as_chunks::<2>().0[3]);
-        let (ab0, cd0, ef0, gh0) = (ab, cd, ef, gh);
-
-        let words = block.as_chunks::<16>().0;
-        let ld = |o: usize| vreinterpretq_u64_u8(vrev64q_u8(cpu::from_array(&words[o / 16])));
-        let mut s0 = ld(0);
-        let mut s1 = ld(16);
-        let mut s2 = ld(32);
-        let mut s3 = ld(48);
-        let mut s4 = ld(64);
-        let mut s5 = ld(80);
-        let mut s6 = ld(96);
-        let mut s7 = ld(112);
-        let constants = K512.as_chunks::<2>().0;
-        let k = |i: usize| -> uint64x2_t { cpu::from_array(&constants[i / 2]) };
-
-        let mut isum = vaddq_u64(s0, k(0));
-        let mut sum = vaddq_u64(vextq_u64(isum, isum, 1), gh);
-        let mut it = vsha512hq_u64(sum, vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1));
-        gh = vsha512h2q_u64(it, cd, ab);
-        cd = vaddq_u64(cd, it);
-        isum = vaddq_u64(s1, k(2));
-        sum = vaddq_u64(vextq_u64(isum, isum, 1), ef);
-        it = vsha512hq_u64(sum, vextq_u64(cd, ef, 1), vextq_u64(ab, cd, 1));
-        ef = vsha512h2q_u64(it, ab, gh);
-        ab = vaddq_u64(ab, it);
-        isum = vaddq_u64(s2, k(4));
-        sum = vaddq_u64(vextq_u64(isum, isum, 1), cd);
-        it = vsha512hq_u64(sum, vextq_u64(ab, cd, 1), vextq_u64(gh, ab, 1));
-        cd = vsha512h2q_u64(it, gh, ef);
-        gh = vaddq_u64(gh, it);
-        isum = vaddq_u64(s3, k(6));
-        sum = vaddq_u64(vextq_u64(isum, isum, 1), ab);
-        it = vsha512hq_u64(sum, vextq_u64(gh, ab, 1), vextq_u64(ef, gh, 1));
-        ab = vsha512h2q_u64(it, ef, cd);
-        ef = vaddq_u64(ef, it);
-        isum = vaddq_u64(s4, k(8));
-        sum = vaddq_u64(vextq_u64(isum, isum, 1), gh);
-        it = vsha512hq_u64(sum, vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1));
-        gh = vsha512h2q_u64(it, cd, ab);
-        cd = vaddq_u64(cd, it);
-        isum = vaddq_u64(s5, k(10));
-        sum = vaddq_u64(vextq_u64(isum, isum, 1), ef);
-        it = vsha512hq_u64(sum, vextq_u64(cd, ef, 1), vextq_u64(ab, cd, 1));
-        ef = vsha512h2q_u64(it, ab, gh);
-        ab = vaddq_u64(ab, it);
-        isum = vaddq_u64(s6, k(12));
-        sum = vaddq_u64(vextq_u64(isum, isum, 1), cd);
-        it = vsha512hq_u64(sum, vextq_u64(ab, cd, 1), vextq_u64(gh, ab, 1));
-        cd = vsha512h2q_u64(it, gh, ef);
-        gh = vaddq_u64(gh, it);
-        isum = vaddq_u64(s7, k(14));
-        sum = vaddq_u64(vextq_u64(isum, isum, 1), ab);
-        it = vsha512hq_u64(sum, vextq_u64(gh, ab, 1), vextq_u64(ef, gh, 1));
-        ab = vsha512h2q_u64(it, ef, cd);
-        ef = vaddq_u64(ef, it);
-
-        let mut t = 16usize;
-        while t < 80 {
-            s0 = vsha512su1q_u64(vsha512su0q_u64(s0, s1), s7, vextq_u64(s4, s5, 1));
-            isum = vaddq_u64(s0, k(t));
-            sum = vaddq_u64(vextq_u64(isum, isum, 1), gh);
-            it = vsha512hq_u64(sum, vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1));
-            gh = vsha512h2q_u64(it, cd, ab);
-            cd = vaddq_u64(cd, it);
-            s1 = vsha512su1q_u64(vsha512su0q_u64(s1, s2), s0, vextq_u64(s5, s6, 1));
-            isum = vaddq_u64(s1, k(t + 2));
-            sum = vaddq_u64(vextq_u64(isum, isum, 1), ef);
-            it = vsha512hq_u64(sum, vextq_u64(cd, ef, 1), vextq_u64(ab, cd, 1));
-            ef = vsha512h2q_u64(it, ab, gh);
-            ab = vaddq_u64(ab, it);
-            s2 = vsha512su1q_u64(vsha512su0q_u64(s2, s3), s1, vextq_u64(s6, s7, 1));
-            isum = vaddq_u64(s2, k(t + 4));
-            sum = vaddq_u64(vextq_u64(isum, isum, 1), cd);
-            it = vsha512hq_u64(sum, vextq_u64(ab, cd, 1), vextq_u64(gh, ab, 1));
-            cd = vsha512h2q_u64(it, gh, ef);
-            gh = vaddq_u64(gh, it);
-            s3 = vsha512su1q_u64(vsha512su0q_u64(s3, s4), s2, vextq_u64(s7, s0, 1));
-            isum = vaddq_u64(s3, k(t + 6));
-            sum = vaddq_u64(vextq_u64(isum, isum, 1), ab);
-            it = vsha512hq_u64(sum, vextq_u64(gh, ab, 1), vextq_u64(ef, gh, 1));
-            ab = vsha512h2q_u64(it, ef, cd);
-            ef = vaddq_u64(ef, it);
-            s4 = vsha512su1q_u64(vsha512su0q_u64(s4, s5), s3, vextq_u64(s0, s1, 1));
-            isum = vaddq_u64(s4, k(t + 8));
-            sum = vaddq_u64(vextq_u64(isum, isum, 1), gh);
-            it = vsha512hq_u64(sum, vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1));
-            gh = vsha512h2q_u64(it, cd, ab);
-            cd = vaddq_u64(cd, it);
-            s5 = vsha512su1q_u64(vsha512su0q_u64(s5, s6), s4, vextq_u64(s1, s2, 1));
-            isum = vaddq_u64(s5, k(t + 10));
-            sum = vaddq_u64(vextq_u64(isum, isum, 1), ef);
-            it = vsha512hq_u64(sum, vextq_u64(cd, ef, 1), vextq_u64(ab, cd, 1));
-            ef = vsha512h2q_u64(it, ab, gh);
-            ab = vaddq_u64(ab, it);
-            s6 = vsha512su1q_u64(vsha512su0q_u64(s6, s7), s5, vextq_u64(s2, s3, 1));
-            isum = vaddq_u64(s6, k(t + 12));
-            sum = vaddq_u64(vextq_u64(isum, isum, 1), cd);
-            it = vsha512hq_u64(sum, vextq_u64(ab, cd, 1), vextq_u64(gh, ab, 1));
-            cd = vsha512h2q_u64(it, gh, ef);
-            gh = vaddq_u64(gh, it);
-            s7 = vsha512su1q_u64(vsha512su0q_u64(s7, s0), s6, vextq_u64(s3, s4, 1));
-            isum = vaddq_u64(s7, k(t + 14));
-            sum = vaddq_u64(vextq_u64(isum, isum, 1), ab);
-            it = vsha512hq_u64(sum, vextq_u64(gh, ab, 1), vextq_u64(ef, gh, 1));
-            ab = vsha512h2q_u64(it, ef, cd);
-            ef = vaddq_u64(ef, it);
-            t += 16;
-        }
-
-        cpu::to_array(&mut state.as_chunks_mut::<2>().0[0], vaddq_u64(ab, ab0));
-        cpu::to_array(&mut state.as_chunks_mut::<2>().0[1], vaddq_u64(cd, cd0));
-        cpu::to_array(&mut state.as_chunks_mut::<2>().0[2], vaddq_u64(ef, ef0));
-        cpu::to_array(&mut state.as_chunks_mut::<2>().0[3], vaddq_u64(gh, gh0));
     }
 
     /// SHA-1 multi-block compression using the ARMv8 `sha2` extension (its

@@ -161,8 +161,14 @@ macro_rules! features {
         const FEATURES: &[(&str, &[&str])] = &[$(($name, &[$($implied),*])),*];
 
         /// What the CPU has and the operating system has enabled.
+        ///
+        /// Nothing on big-endian AArch64: the kernels there read and write
+        /// their vectors as a little-endian CPU does.
         fn detect() -> Features {
             let found = Features(0);
+            if cfg!(all(target_arch = "aarch64", target_endian = "big")) {
+                return found;
+            }
             $(let found = if probe!($name) { found.with(const { bit($name) }) } else { found };)*
             found
         }
@@ -496,6 +502,15 @@ mod vectors {
     unsafe impl super::Vector for uint64x2_t {}
 }
 
+// The registers of the model that Arm's SHA-512 kernel is tested over.
+#[cfg(all(test, not(target_arch = "aarch64")))]
+mod modelled_vectors {
+    // SAFETY: arrays of integers.
+    unsafe impl super::Vector for [u8; 16] {}
+    // SAFETY: as above.
+    unsafe impl super::Vector for [u64; 2] {}
+}
+
 /// An integer array element.
 ///
 /// # Safety
@@ -609,6 +624,18 @@ pub(crate) fn report_kernel(what: &str, kernel: &dyn core::fmt::Display, ran: bo
         std::eprintln!("{what}: SKIPPED {kernel} (not supported here)");
     }
     ran
+}
+
+/// Fails if a Mac refuses a token for `needed`, unless `STRAUMR_TEST_CPU` takes
+/// one of its features away. Every Mac with an Arm CPU has all the features in
+/// the table, and the macOS run is the one that has to show the kernels at
+/// work, so a test skipped there must not pass.
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn assert_granted_on_a_mac(needed: Features, granted: bool) {
+    assert!(
+        granted || !cfg!(target_os = "macos") || !process_level().features.contains(needed),
+        "a Mac without {needed:?}"
+    );
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

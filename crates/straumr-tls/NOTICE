@@ -21,23 +21,16 @@ Of ML-KEM-1024 the operation records match
 ad33b3d9504491767f1aa76382464f3b3fa2359e.
 See LICENSES/ML-KEM-NIST.txt for the NIST notice.
 
-SHA-512 with the AArch64 instructions, compress512 in src/hash/sha_hw.rs, came
-with purecrypto, which ported it from the sha2 crate of RustCrypto,
-https://github.com/RustCrypto/hashes (compared with 0.10.9, commit
-82c36a428f8d6f05f3bfccdedb243e9d1f85359d, sha2/src/sha512/aarch64.rs).
-MIT OR Apache-2.0, see LICENSES/RustCrypto-hashes-MIT.
-Copyright (c) 2006-2009 Graydon Hoare
-Copyright (c) 2009-2013 Mozilla Foundation
-Copyright (c) 2016 Artyom Pavlov
-That file says that it is adapted from Mbed TLS, library/sha512.c in
-https://github.com/Mbed-TLS/mbedtls, which has had the function since commit
-87fbfb5d82ec591e77d765fd05c401a64be73f32. Copyright The Mbed TLS Contributors,
-Apache-2.0 there, see LICENSE-APACHE. It credits the original: "Accelerated
-SHA-512 implementation originally written by Simon Tatham for PuTTY, under the
-MIT licence; dual-licensed as Apache 2 with his kind permission."
-Changed: one block for each call, loads and stores of fixed-size arrays, the
-round constants as an array of pairs, other names, and a token that proves the
-CPU feature in place of run-time detection and inline assembly.
+SHA-512 with the AArch64 instructions, src/hash/sha512_arm.rs, is a port to Rust
+of crypto/sha512-neon.c in PuTTY, https://git.tartarus.org/simon/putty.git
+commit fca13a17b160da3b5069df3ceab19d4448c4f389, written by Simon Tatham.
+PuTTY is copyright 1997-2021 Simon Tatham. MIT, see LICENSES/PuTTY-MIT, which
+also names the holders of portions of PuTTY.
+Changed: two rounds return the rotated state, the later rounds are a loop over
+the constants, the state is loaded and stored once for all blocks of a call, loads
+and stores take fixed-size arrays, and a token proves the CPU feature. The model
+of the instructions for tests, in src/hash/sha512_arm/, is ours. The port
+replaces the function that came with purecrypto.
 
 Connector integration adapted from https://github.com/algesten/ureq
 69f5491ddb278a709a815f902ba82f0a9c448a66, src/tls/rustls.rs.

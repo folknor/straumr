@@ -95,6 +95,7 @@ const LEVELS: &[Level] = &[
     level("alderlake", &[]),
     level("neon-only", &["neon"]),
     level("armv8-crypto", &["aes", "sha2"]),
+    level("sha512-only", &["sha3"]),
     level("armv8-sha512", &["aes", "sha3"]),
     HOST,
 ];

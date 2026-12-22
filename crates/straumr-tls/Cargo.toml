@@ -4,8 +4,7 @@ description = "Pure-Rust TLS 1.2 and 1.3 with X.509 path validation and a sans-I
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-# The code is MIT OR Apache-2.0, but for what NOTICE says of the AArch64
-# SHA-512, which has come through a file under Apache-2.0. The Public Suffix List data
+# The code is MIT OR Apache-2.0. The Public Suffix List data
 # (src/tls/pki/public_suffix_list.rs) is MPL-2.0. It is compiled in only with
 # the `public-suffix` feature, but ships in the published package either way,
 # so the licence names both.

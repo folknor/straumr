@@ -218,7 +218,7 @@ pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
     assert!(data.len().is_multiple_of(128));
     #[cfg(target_arch = "aarch64")]
     if let Some(isa) = crate::cpu::ArmSha512::get() {
-        return super::sha_hw::compress512_blocks(isa, h, data);
+        return super::sha512_arm::compress512_blocks(isa, h, data);
     }
     #[cfg(target_arch = "x86_64")]
     match x86_backend(data.len() / 128) {
@@ -279,14 +279,6 @@ pub(super) fn bench_kernel(blocks: usize) -> &'static str {
         X86Backend::Portable => {}
     }
     "scalar"
-}
-
-/// Portable software SHA-512 compression of one block (the constant-time
-/// fallback).
-#[inline]
-#[cfg(all(test, target_arch = "aarch64"))]
-fn compress512_soft(h: &mut [u64; 8], block: &[u8; 128]) {
-    compress512_soft_blocks(h, block);
 }
 
 /// Portable software SHA-512 compression of whole 128-byte blocks: fully
@@ -802,11 +794,24 @@ mod tests {
     use super::*;
     use crate::test_util::from_hex;
 
+    /// The published digests of the message "abc".
+    fn sha512_of_abc() -> [u8; 64] {
+        from_hex(
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        )
+    }
+    fn sha384_of_abc() -> [u8; 48] {
+        from_hex(
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+             8086072ba1e7cc2358baeca134c825a7",
+        )
+    }
+
     /// FIPS 180-4 section 6.4.2 as written: the whole schedule first, then 80
-    /// rounds shifting all eight variables. The reference every x86_64 kernel
-    /// and the portable path are compared with; it shares nothing with them
-    /// but `K512`.
-    #[cfg(target_arch = "x86_64")]
+    /// rounds shifting all eight variables. The reference every kernel and the
+    /// portable path are compared with; it shares nothing with them but
+    /// `K512`.
     fn textbook(h: &mut [u64; 8], data: &[u8]) {
         for block in data.as_chunks::<128>().0 {
             let mut w = [0u64; 80];
@@ -939,7 +944,8 @@ mod tests {
             .expect("haswell", "sha512::x86::compress_blocks_avx2")
             .expect("skylake-x", "sha512::x86::compress_blocks_avx512");
         #[cfg(target_arch = "aarch64")]
-        ran.expect("armv8-sha512", "sha_hw::arm::compress512_blocks");
+        ran.expect("sha512-only", "sha512_arm::compress512_blocks")
+            .expect("armv8-sha512", "sha512_arm::compress512_blocks");
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;
     }
@@ -959,24 +965,44 @@ mod tests {
         }
     }
 
-    /// Each x86_64 kernel (not just the one this CPU dispatches to) and the
-    /// portable path must equal the textbook loop for random states and 0-7 blocks, which
-    /// covers the paired and the odd-last-block paths, at every input
-    /// alignment within a vector. The input ends exactly at the end of its
-    /// heap allocation.
-    #[cfg(target_arch = "x86_64")]
+    /// Each kernel (not just the one this CPU dispatches to) and the portable
+    /// path must give the published digests of one block, and equal the
+    /// textbook loop for random states and 0-7 blocks, which covers the paired
+    /// and the odd-last-block paths, at 16 offsets into an allocation. The
+    /// input ends exactly at the end of its heap allocation. Where there are no
+    /// Arm instructions their kernel runs over a model of them.
+    ///
+    /// `scripts/ci_required_tests.py` requires this one on macOS.
     #[test]
     fn every_kernel_matches_the_textbook_loop() {
+        #[cfg(target_arch = "aarch64")]
+        use crate::cpu::ArmSha512;
+        #[cfg(target_arch = "x86_64")]
         use crate::cpu::{Avx, Avx2Bmi, Avx512VlBmi};
         type Kernel = fn(&mut [u64; 8], &[u8]);
-        let kernels: [(&str, bool, Kernel); 4] = [
+        #[cfg(target_arch = "aarch64")]
+        crate::cpu::assert_granted_on_a_mac(ArmSha512::REQUIRED, ArmSha512::get().is_some());
+        let kernels: &[(&str, bool, Kernel)] = &[
             ("portable", true, compress512_soft_blocks),
+            #[cfg(target_arch = "aarch64")]
+            ("armv8-sha512", ArmSha512::get().is_some(), |h, data| {
+                super::super::sha512_arm::compress512_blocks(ArmSha512::get().unwrap(), h, data);
+            }),
+            #[cfg(not(target_arch = "aarch64"))]
+            (
+                "armv8-sha512 (modelled)",
+                true,
+                super::super::sha512_arm::compress512,
+            ),
+            #[cfg(target_arch = "x86_64")]
             ("avx2", Avx2Bmi::get().is_some(), |h, data| {
                 x86::compress_blocks_avx2(Avx2Bmi::get().unwrap(), h, data);
             }),
+            #[cfg(target_arch = "x86_64")]
             ("avx512", Avx512VlBmi::get().is_some(), |h, data| {
                 x86::compress_blocks_avx512(Avx512VlBmi::get().unwrap(), h, data);
             }),
+            #[cfg(target_arch = "x86_64")]
             ("avx", Avx::get().is_some(), |h, data| {
                 xmm::compress_blocks_avx(Avx::get().unwrap(), h, data);
             }),
@@ -988,7 +1014,7 @@ mod tests {
             s ^= s << 17;
             s
         };
-        for (name, supported, kernel) in kernels {
+        for &(name, supported, kernel) in kernels {
             if !crate::cpu::report_kernel(
                 "sha512",
                 &format_args!("{name} kernel vs textbook"),
@@ -996,8 +1022,20 @@ mod tests {
             ) {
                 continue;
             }
-            for round in 0..512 {
-                let (blocks, offset) = (round % 8, round / 8 % 16);
+            // FIPS 180-4's message "abc", padded by hand.
+            let mut abc = [0; 128];
+            abc[..4].copy_from_slice(b"abc\x80");
+            abc[127] = 24;
+            for (iv, want) in [(H512, &sha512_of_abc()[..]), (H384, &sha384_of_abc()[..])] {
+                let mut h = iv;
+                kernel(&mut h, &abc);
+                let digest: alloc::vec::Vec<u8> = h.iter().flat_map(|w| w.to_be_bytes()).collect();
+                assert_eq!(&digest[..want.len()], want, "sha512 {name}, abc");
+            }
+            // Every other round is a single block.
+            for round in 0..2048 {
+                let blocks = if round % 2 == 0 { 1 } else { round / 2 % 8 };
+                let offset = round / 16 % 16;
                 let data: alloc::boxed::Box<[u8]> =
                     (0..offset + 128 * blocks).map(|_| next() as u8).collect();
                 let iv: [u64; 8] = core::array::from_fn(|_| next());
@@ -1010,47 +1048,6 @@ mod tests {
         }
     }
 
-    /// The aarch64 `sha512` hardware compression must equal the software path
-    /// for every block. Runs only where the extension exists.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn sha512_hardware_matches_software() {
-        // See the note in `sha1.rs`: report skip-vs-run so a green suite is not
-        // mistaken for evidence that the hardware kernel ran. On x86 this is the
-        // SHA512-extension path, which no CPU here can reach yet.
-        let isa = crate::cpu::ArmSha512::get();
-        crate::cpu::report_kernel("sha512", &"hardware kernel vs software", isa.is_some());
-        let Some(isa) = isa else { return };
-        let mut s = 0x0123_4567_89ab_cdefu64;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        for _ in 0..1000 {
-            let mut hw = H512;
-            for (j, v) in hw.iter_mut().enumerate() {
-                if j % 2 == 0 {
-                    *v = next();
-                }
-            }
-            let sw = hw;
-            let mut block = [0u8; 128];
-            for b in &mut block {
-                *b = (next() >> 24) as u8;
-            }
-            let mut a = sw;
-            let mut b = hw;
-            compress512_soft(&mut a, &block);
-            super::super::sha_hw::compress512_blocks(isa, &mut b, &block);
-            assert_eq!(a, b, "sha512 HW/soft mismatch");
-        }
-        // Dispatched digest must equal a pure-software digest of the same data.
-        let data: alloc::vec::Vec<u8> = (0..900u32).map(|i| (i * 5) as u8).collect();
-        assert_eq!(sha512(&data).to_vec(), software_digest(H512, &data, 64));
-    }
-
     #[test]
     fn sha512_vectors() {
         assert_eq!(
@@ -1060,13 +1057,7 @@ mod tests {
                  47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
             )
         );
-        assert_eq!(
-            sha512(b"abc"),
-            from_hex::<64>(
-                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
-                 2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
-            )
-        );
+        assert_eq!(sha512(b"abc"), sha512_of_abc());
     }
 
     #[test]
@@ -1094,13 +1085,7 @@ mod tests {
                  274edebfe76f65fbd51ad2f14898b95b"
             )
         );
-        assert_eq!(
-            sha384(b"abc"),
-            from_hex::<48>(
-                "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
-                 8086072ba1e7cc2358baeca134c825a7"
-            )
-        );
+        assert_eq!(sha384(b"abc"), sha384_of_abc());
     }
 
     #[test]

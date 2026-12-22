@@ -14,7 +14,8 @@ later features it lists unless `STRAUMR_NATIVE_BUILD` declares it native
 
 `src/cpu.rs` uses Rust's OS-aware feature detection. On x86-64 this includes
 the XCR0 requirements for AVX (XMM and YMM) and AVX-512 (also opmask and
-both ZMM components).
+both ZMM components). On big-endian AArch64 it reports nothing: the Arm kernels
+assume little-endian vectors, and that target takes the portable paths.
 
 A kernel runs only on a token, a zero-sized proof that the CPU has the
 kernel's features. A token's features are listed once, in the table in
@@ -35,7 +36,9 @@ with the installed compiler.
 Unit tests run the known answers of each primitive at every capability level
 the host can stand in for, from no features to all of them
 (`src/cpu/levels.rs`), and fail if a level the host covers is not routed to the kernel it
-should get. A newer CPU standing in for an older one tests the dispatch
+should get. The Arm SHA-512 kernel also runs on every other host, over a
+model of its instructions in plain Rust. On an AArch64 CPU that has
+them the tests compare the model with the instructions. A newer CPU standing in for an older one tests the dispatch
 and the arithmetic. That no newer instruction runs there rests on the
 compiler's check, and on building for the baseline.
 
@@ -45,7 +48,7 @@ compiler's check, and on building for the baseline.
 | cipher/wide_x86 | XMM requires AES, PCLMULQDQ, SSE2 and SSSE3. YMM adds AVX2, VAES and VPCLMULQDQ. ZMM adds AVX-512F and BW. Key expansion captures the supported tier for ECB, CBC, GHASH and fused GCM. Loads and stores are unaligned, with 1, 2 or 4 blocks per vector. Groups shrink for the tail, down to one XMM block. The power table covers eight vectors at the widest width. |
 | cipher/{ghash,gcm} | The key's tier builds the reflected key table and runs GHASH. The Arm path needs AES including PMULL and NEON. Whole blocks go to bulk kernels. Tails use bounded local blocks. Fused GCM takes the same typed AES schedule as the block kernels. |
 | cipher/{chacha20,poly1305,chacha20poly1305} | ChaCha uses AVX-512F, AVX2, a four-block XMM kernel that requires AVX or SSSE3, or NEON. Short buffers and short tails take the scalar loop. Poly1305 requires IFMA or AVX2 and nonempty multiples of 128 bytes for vector batches. Stitching requires IFMA, an empty MAC buffer and complete 1024-byte groups. The remainder uses the ordinary streaming path. |
-| hash/{sha1,sha256,sha512,sha_hw} | SHA-1/256 require SHA and SSE through SSE4.1, or Arm SHA2 and NEON; without SHA, SHA-256 schedules in XMM and requires AVX or SSSE3. SHA-512 requires AVX2 and both BMI features, plus F and VL for the wider schedule, or Arm SHA3 including SHA2; its XMM schedule requires AVX. Whole 64/128-byte blocks, fixed state arrays and a separate final single block bound the loads. |
+| hash/{sha1,sha256,sha512,sha512_arm,sha_hw} | SHA-1/256 require SHA and SSE through SSE4.1, or Arm SHA2 and NEON; without SHA, SHA-256 schedules in XMM and requires AVX or SSSE3. SHA-512 requires AVX2 and both BMI features, plus F and VL for the wider schedule, or Arm SHA3 including SHA2; its XMM schedule requires AVX. Whole 64/128-byte blocks, fixed state arrays and a separate final single block bound the loads. |
 | hash/keccak_x4 | AVX2 or AVX-512F. The interleaved permutation borrows exactly 25 × 4 or 25 × 8 words. Absorption checks the rate and leaves room for padding. |
 | bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers copy fixed arrays of eight or four u64 lanes respectively. |
 | bignum/safegcd, ec/p256_field | Empty assembly barriers constrain register optimization. They access no memory and issue no optional instructions. |

@@ -11,6 +11,8 @@ mod sha1;
 pub(crate) mod sha256;
 mod sha3;
 pub(crate) mod sha512;
+#[cfg(any(test, target_arch = "aarch64"))]
+mod sha512_arm;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod sha_hw;
 mod shake;
