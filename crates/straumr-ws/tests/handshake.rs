@@ -152,7 +152,10 @@ fn test_from_head_malformed_heads_refused() {
         b"GET /chat HTTP/1.1\r\n: a\r\n\r\n",
         b"GET /chat HTTP/1.1\r\nHost: a\x01b\r\n\r\n",
         b"G(T /chat HTTP/1.1\r\nHost: a\r\n\r\n",
-        b"\r\nGET /chat HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"\nGET /chat HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"\r\rGET /chat HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"\r\n\nGET /chat HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"\r\n GET /chat HTTP/1.1\r\nHost: a\r\n\r\n",
     ] {
         assert_eq!(
             ServerHandshake::from_head(bad),
@@ -165,6 +168,58 @@ fn test_from_head_malformed_heads_refused() {
     assert_eq!(
         ServerHandshake::from_head(b"GET / HTTP/1.1\n"),
         Err(RequestRefusal::MalformedHead)
+    );
+}
+
+/// Empty lines before the opening are no part of it, but use up its budget,
+/// and the first frame is what follows the head.
+#[test]
+fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
+    let plain = ServerHandshake::from_head(RFC_REQUEST).unwrap().unwrap().0;
+    let room = (ServerHandshake::MAX_HEAD - RFC_REQUEST.len()) / 2;
+    for lines in [1, 2, room] {
+        let wire = [&b"\r\n".repeat(lines), RFC_REQUEST, b"\x89\x80\0\0\0\0"].concat();
+        let head = 2 * lines + RFC_REQUEST.len();
+        let mut reader = HeadReader::new();
+        for end in 0..head {
+            assert_eq!(reader.server(&wire[..end]), Ok(None), "{end}");
+        }
+        assert_eq!(reader.server(&wire), Ok(Some((plain.clone(), head))));
+        assert_eq!(
+            ServerHandshake::from_head(&wire),
+            Ok(Some((plain.clone(), head)))
+        );
+        let policy =
+            AcceptPolicy::new().with_origins(OriginPolicy::allow(&["http://example.com"]).unwrap());
+        let mut accepted = straumr_ws::Acceptor::with_policy(policy)
+            .accept(&wire)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            accepted.connection.poll(),
+            Ok(straumr_ws::Event::Ping(b""))
+        ));
+    }
+    let over = [&b"\r\n".repeat(room + 1), RFC_REQUEST].concat();
+    assert_eq!(
+        ServerHandshake::from_head(&over),
+        Err(RequestRefusal::HeadTooLarge)
+    );
+    // A peer that sends nothing else is not waited for without end.
+    let lines = b"\r\n".repeat(ServerHandshake::MAX_HEAD / 2);
+    assert_eq!(
+        ServerHandshake::from_head(&lines),
+        Err(RequestRefusal::HeadTooLarge)
+    );
+    // A client's peer may send none.
+    let client = ClientHandshake::with_nonce(*b"the sample nonce");
+    assert_eq!(
+        client.verify_head(b"\r\n"),
+        Err(ResponseRejected::MalformedHead)
+    );
+    assert_eq!(
+        client.verify_head(b"HTTP/1.1 103 E\r\n\r\n\r\n"),
+        Err(ResponseRejected::MalformedHead)
     );
 }
 

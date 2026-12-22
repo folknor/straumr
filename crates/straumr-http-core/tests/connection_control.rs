@@ -328,6 +328,44 @@ fn test_server_progress_empty_lines_are_idle_and_counted() {
     assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
 }
 
+/// The answer to a refused head is one to `HEAD` once its request line has
+/// been read, wherever that line was in the input.
+#[test]
+fn test_error_answers_know_head_behind_empty_lines() {
+    for (start, rest, error, head) in [
+        (99, "X : y\r\n\r\n", PeerError::WhitespaceBeforeColon, true),
+        (99, "\r\n", PeerError::MissingHost, true),
+        (99, "\r", PeerError::UnexpectedEof, true),
+        (19, "", PeerError::UnexpectedEof, true),
+        (18, "", PeerError::StartLineTooLong, false),
+    ] {
+        let limits = Limits::new().try_with_max_start_line(start).unwrap();
+        let wire = format!("\r\nHEAD / HTTP/1.1\r\n{rest}");
+        for step in [1, wire.len()] {
+            let mut conn = ServerConn::with_limits(limits);
+            let mut pieces = wire.as_bytes().chunks(step);
+            let got = loop {
+                match conn.poll() {
+                    Ok(ServerEvent::NeedInput) => match pieces.next() {
+                        Some(piece) => assert_eq!(conn.feed(piece), piece.len()),
+                        None => conn.feed_eof(),
+                    },
+                    Ok(event) => panic!("{event:?}"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(got, error);
+            let mut out = Vec::new();
+            conn.respond(
+                &Response::text(straumr_http_core::FinalStatus::BAD_REQUEST, "why"),
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(!out.ends_with(b"why"), head, "{wire:?}");
+        }
+    }
+}
+
 /// FR-50: the client's progress at every step.
 #[test]
 fn test_client_progress_follows_each_phase() {

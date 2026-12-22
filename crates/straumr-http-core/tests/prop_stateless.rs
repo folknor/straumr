@@ -183,7 +183,12 @@ fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<String>, Pee
     let mut fields = [FieldSpan::default(); 64];
     match parse_request_head(input, &limits, &mut fields)? {
         Parsed::Complete { head, len } => {
-            assert_eq!(head.view().raw().bytes(), &input[..len]);
+            let raw = head.view().raw();
+            let (empty, head_bytes) = input[..len].split_at(len - raw.bytes().len());
+            assert_eq!(raw.bytes(), head_bytes);
+            assert_eq!(empty, b"\r\n".repeat(empty.len() / 2));
+            assert_eq!(raw.start_line().start, 0);
+            assert!(raw.start_line().end > 0);
             Ok(Some(request_facts(&head.view())))
         }
         Parsed::Partial => Ok(None),

@@ -193,7 +193,9 @@ fn body_framing(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RequestInfo {
     pub(crate) method: Kind,
-    pub(crate) start_line: Span,
+    /// The length of the request line, which the head starts with, without its
+    /// CRLF.
+    pub(crate) start_line: u32,
     pub(crate) method_span: Span,
     pub(crate) target: Span,
     pub(super) target_form: TargetForm,
@@ -267,14 +269,16 @@ fn split_absolute_form(target: &[u8]) -> Option<(usize, usize)> {
         .then_some((auth_start, auth_start + auth_len))
 }
 
+/// Reads a scanned request head, which starts with its `start_line` bytes of
+/// request line.
 pub(crate) fn interpret_request(
     head: &[u8],
-    start: Span,
+    start_line: usize,
     fields: &[Field],
     limits: &Limits,
 ) -> Result<RequestInfo, PeerError> {
-    let line = start.get(head);
-    let base = start.start as usize;
+    let whole = Span::new(0, start_line);
+    let line = whole.get(head);
     let sp1 = find_byte(b' ', line).ok_or(PeerError::InvalidStartLine)?;
     let sp2 = line
         .iter()
@@ -291,14 +295,14 @@ pub(crate) fn interpret_request(
     let method = Kind::from_bytes(method_bytes);
     let target = &line[sp1 + 1..sp2];
     check_target(method, target)?;
-    let target_start = base + sp1 + 1;
-    let target_span = Span::new(target_start, base + sp2);
+    let target_start = sp1 + 1;
+    let target_span = Span::new(target_start, sp2);
     let target_form = TargetForm::validated(method, target);
     let (authority, origin) = if target_form == TargetForm::Absolute {
         let (a, b) = split_absolute_form(target).ok_or(PeerError::InvalidTarget)?;
         (
             Some(Span::new(target_start + a, target_start + b)),
-            Span::new(target_start + b, base + sp2),
+            Span::new(target_start + b, sp2),
         )
     } else if target_form == TargetForm::Authority {
         (Some(target_span), target_span)
@@ -328,8 +332,8 @@ pub(crate) fn interpret_request(
     }
     Ok(RequestInfo {
         method,
-        start_line: start,
-        method_span: Span::new(base, base + sp1),
+        start_line: whole.end,
+        method_span: Span::new(0, sp1),
         target: target_span,
         target_form,
         version,
@@ -359,7 +363,9 @@ pub(crate) fn interpret_request(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResponseInfo {
     pub(crate) status: crate::Status,
-    pub(crate) start_line: Span,
+    /// The length of the status line, which the head starts with, without its
+    /// CRLF.
+    pub(crate) start_line: u32,
     pub(super) reason: Span,
     pub(crate) version: Version,
     pub(crate) framing: BodyFraming,
@@ -370,14 +376,14 @@ pub(crate) struct ResponseInfo {
 #[cfg(feature = "client")]
 pub(crate) fn interpret_response(
     head: &[u8],
-    start: Span,
+    start_line: usize,
     fields: &[Field],
     limits: &Limits,
     method: Kind,
     proxy_connection: bool,
 ) -> Result<ResponseInfo, PeerError> {
-    let line = start.get(head);
-    let base = start.start as usize;
+    let whole = Span::new(0, start_line);
+    let line = whole.get(head);
     // status-line = HTTP-version SP status-code SP [ reason-phrase ]
     // The SP after the code is required of senders, but some servers omit
     // it when the reason is empty (`HTTP/1.1 200`); accepting that cannot
@@ -419,8 +425,8 @@ pub(crate) fn interpret_response(
     };
     Ok(ResponseInfo {
         status,
-        start_line: start,
-        reason: Span::new(base + reason_start, base + line.len()),
+        start_line: whole.end,
+        reason: Span::new(reason_start, line.len()),
         version,
         framing,
         content_length: facts.content_length,

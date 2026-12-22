@@ -146,7 +146,7 @@ pub(crate) fn response_error(error: PeerError) -> ResponseRejected {
 // Version::Http11 also represents later minor versions in HTTP core.
 // WebSocket openings require the exact wire version, even after handoff.
 pub(crate) fn is_http11(raw: &straumr_http_core::RawHead<'_>) -> bool {
-    raw.start_line().start == 0 && raw.version().get(raw.bytes()) == b"HTTP/1.1"
+    raw.version().get(raw.bytes()) == b"HTTP/1.1"
 }
 
 /// One or more visible ASCII characters (no space, no control).

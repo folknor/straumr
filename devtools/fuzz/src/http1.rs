@@ -220,14 +220,14 @@ pub const TARGETS: &[Target] = &[
         "reference_diff",
         reference_diff,
         WORDS,
-        b"POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4;x=\"y\"\r\nWiki\r\n0\r\nT: v\r\n\r\nGET /u HTTP/1.1\r\nHost: a\r\nConnection: x, upgrade\r\nUpgrade: y/2\r\n\r\n",
+        b"POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4;x=\"y\"\r\nWiki\r\n0\r\nT: v\r\n\r\n\r\nGET /u HTTP/1.1\r\nHost: a\r\nConnection: x, upgrade\r\nUpgrade: y/2\r\n\r\n",
     ),
     ("chunk_line", chunk_line, WORDS, b"1aF;name=\"va lue\";x"),
     (
         "http1_server",
         server_split,
         WORDS,
-        b"\x03\x40\x40\x05\x20\x20\x05\x20\x02\x60\x10\x20\x30\x40POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nT: v\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"\x03\x40\x40\x05\x20\x20\x05\x20\x02\x60\x10\x20\x30\x40POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nT: v\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
     ),
     (
         "http1_client",

@@ -906,7 +906,8 @@ impl ClientConn {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn shrink_idle(&mut self) -> bool {
-        if !matches!(self.state, State::Idle) {
+        // Input now is an error the next poll reports.
+        if !matches!(self.state, State::Idle) || !self.buf.unread().is_empty() {
             return false;
         }
         self.buf.unpin();

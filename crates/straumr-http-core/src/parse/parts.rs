@@ -1,7 +1,6 @@
 //! Adapter for HTTP layers that expose individual fields instead of a raw
 //! buffer. Build the validated spans directly as we copy the components.
 
-use super::scanner::Span;
 use crate::headers::FieldBlock;
 use crate::{Limits, ParsedRequest, PeerError, fields::check_field_parts};
 #[cfg(feature = "client")]
@@ -73,12 +72,13 @@ impl HeadBuffer {
         )
     }
 
+    /// Returns the length of the start line without its CRLF.
     fn build<'h>(
         &mut self,
         line: &[&[u8]],
         headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
         max_bytes: usize,
-    ) -> Result<Span, PeerError> {
+    ) -> Result<usize, PeerError> {
         self.block.clear();
         // Keep all offsets representable, including the terminating CRLF.
         let limit = max_bytes.min(2 * crate::limits::HARD_CAP);
@@ -100,6 +100,6 @@ impl HeadBuffer {
                 .map_err(|_| PeerError::HeadersTooLarge)?;
         }
         self.block.bytes.extend_from_slice(b"\r\n");
-        Ok(Span::new(0, end))
+        Ok(end)
     }
 }

@@ -319,6 +319,65 @@ fn test_shrink_idle_only_frees_an_idle_connection() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(r)) if r.target() == "/after"));
 }
 
+/// Empty lines behind a request, whole or half arrived, do not keep an idle
+/// connection from letting go of its buffer, and what was freed does not
+/// change how the next request is read.
+#[test]
+fn test_shrink_idle_after_empty_lines() {
+    let limits = Limits::new().try_with_max_start_line(32).unwrap();
+    for (lines, next, error) in [
+        ("\r\n", "GET /b HTTP/1.1", None),
+        ("\r\n\r\n", "GET /b HTTP/1.1", None),
+        ("\r", "\nGET /b HTTP/1.1", None),
+        ("\r\n\r", "\nGET /b HTTP/1.1", None),
+        ("\r", "GET /b HTTP/1.1", Some(PeerError::BareCr)),
+        // 32 bytes with its CRLF, and then one more.
+        ("\r\n\r\n\r", "\nGET /234567890a HTTP/1.1", None),
+        (
+            "\r\n\r\n\r",
+            "\nGET /234567890ab HTTP/1.1",
+            Some(PeerError::StartLineTooLong),
+        ),
+    ] {
+        for wipe in [false, true] {
+            let mut conn = ServerConn::with_limits(limits);
+            conn.set_wipe(wipe);
+            let _feed_result = conn.feed(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n");
+            assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+            assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
+            conn.respond(
+                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            for byte in lines.as_bytes().chunks(1) {
+                assert_eq!(conn.feed(byte), 1);
+                assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+                assert_eq!(conn.progress(), Progress::Idle);
+                assert!(conn.shrink_idle(), "{lines:?}");
+                assert!(!conn.shrink_idle(), "nothing left to free");
+            }
+            // Input that was not polled for is kept, whatever it is.
+            let mut other = ServerConn::new();
+            assert_eq!(other.feed(b"\r\n\r"), 3);
+            assert!(!other.shrink_idle());
+            assert_eq!(conn.feed(next.as_bytes()), next.len());
+            assert_eq!(conn.feed(b"\r\nHost: a\r\n\r\n"), 13);
+            match (conn.poll(), error) {
+                (Ok(ServerEvent::Request(r)), None) => {
+                    let line = next.trim_start();
+                    assert_eq!(
+                        r.raw().bytes(),
+                        [line, "\r\nHost: a\r\n\r\n"].concat().as_bytes()
+                    );
+                }
+                (Err(e), Some(error)) => assert_eq!(e, error, "{lines:?} {next:?}"),
+                (event, _) => panic!("{lines:?} {next:?}: {event:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn test_client_reuse_reset_and_shrink() {
     let mut conn = ClientConn::with_buffer(Vec::with_capacity(4096), Limits::new());

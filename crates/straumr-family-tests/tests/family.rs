@@ -515,7 +515,11 @@ fn websocket_request_corpus_agrees_at_the_http_handoff() {
         ("GET http://other/x HTTP/1.1", "", true, false),
         ("GET / HTTP/1.0", "", true, false),
         ("GET / HTTP/1.2", "", true, false),
-        ("\r\nGET / HTTP/1.1", "", true, false),
+        ("\r\nGET / HTTP/1.1", "", true, true),
+        ("\r\n\r\nGET / HTTP/1.1", "", true, true),
+        ("\nGET / HTTP/1.1", "", false, false),
+        ("\r\rGET / HTTP/1.1", "", false, false),
+        ("\r\n GET / HTTP/1.1", "", false, false),
     ] {
         let text = format!(
             "{line}\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -554,6 +558,42 @@ fn websocket_request_corpus_agrees_at_the_http_handoff() {
             }
             other => panic!("{text:?} {other:?}"),
         }
+    }
+}
+
+/// An empty line that a client sent after its last request is not part of the
+/// opening that follows, however the bytes arrive.
+#[test]
+fn websocket_opens_behind_a_request_with_a_stray_empty_line() {
+    use straumr_http_core::{FinalStatus, ServerConn, ServerEvent};
+
+    let first = "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab\r\n";
+    let opening = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let wire = [first, opening].concat();
+    for cut in 0..=wire.len() {
+        let mut server = ServerConn::new();
+        let mut pieces = [&wire[..cut], &wire[cut..]].into_iter();
+        let mut accepted = None;
+        while accepted.is_none() {
+            match server.poll().unwrap() {
+                ServerEvent::NeedInput => {
+                    let piece = pieces.next().expect("the opening is complete");
+                    assert_eq!(server.feed(piece.as_bytes()), piece.len());
+                }
+                ServerEvent::Request(head) if head.path() == "/ws" => {
+                    assert_eq!(head.raw().bytes(), opening.as_bytes());
+                    accepted = Some(ws::AcceptPolicy::new().upgrade(&head).is_ok());
+                }
+                ServerEvent::RequestEnd => {
+                    let answer = Response::new(FinalStatus::NO_CONTENT);
+                    server.respond(&answer, &mut Vec::new()).unwrap();
+                }
+                ServerEvent::Request(_) | ServerEvent::Body(_) => {}
+                other => panic!("cut {cut}: {other:?}"),
+            }
+        }
+        assert_eq!(accepted, Some(true), "cut {cut}");
     }
 }
 

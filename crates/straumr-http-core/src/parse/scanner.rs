@@ -1,11 +1,11 @@
 //! Incremental scanning of message heads.
 //!
 //! The scanner finds one CRLF-terminated line at a time and remembers where
-//! it stopped searching, so head parsing is linear in the head's length no
-//! matter how it is split: a byte is searched for the line's end once and read
-//! as part of its line at most twice. Each line is fully validated when it completes; field
-//! positions are stored as offsets from the message start so the head can be
-//! read back without copying.
+//! it stopped searching, so head parsing is linear in the length of the input
+//! it takes no matter how that is split: a byte is searched for the line's end
+//! once and read as part of its line at most twice. Each line is fully
+//! validated when it completes; field positions are stored as offsets from the
+//! start of the head so it can be read back without copying.
 
 use alloc::vec::Vec;
 
@@ -16,11 +16,11 @@ use crate::{
 };
 
 /// A byte range of a message head: `start..end`, as offsets into
-/// [`RawHead::bytes`](crate::RawHead::bytes) (or into the input of a
-/// stateless parser).
+/// [`RawHead::bytes`](crate::RawHead::bytes), whichever parser made it: empty
+/// lines before a request are not part of its head and are not counted.
 ///
-/// Offsets are `u32` because the head and trailer budgets in [`Limits`]
-/// are each capped at 16 MiB, so
+/// Offsets are `u32` because the start line, header and trailer budgets in
+/// [`Limits`] are each capped at 16 MiB, so
 /// [`Limits::buffer_capacity`](crate::Limits::buffer_capacity) stays far
 /// below `u32::MAX`; body bytes are counted in `u64` and never indexed.
 /// Spans stay valid when the head
@@ -208,11 +208,14 @@ impl FieldSink for SliceSink<'_> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeadKind {
-    Request,
+    /// A head that has a budget as a whole: a request's, and in the opening of
+    /// another protocol a response's too.
+    Bounded,
+    /// A client's response head. Its start line and its fields have budgets of
+    /// their own only.
     #[cfg(any(test, feature = "client"))]
     Response,
     Trailer,
-    Upgrade,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -279,8 +282,14 @@ impl HeadScanner {
         self.lines.count
     }
 
-    pub(crate) fn start_line(&self) -> Span {
+    /// See [`LineScan::start_line`].
+    pub(crate) fn start_line(&self) -> usize {
         self.lines.start_line()
+    }
+
+    /// See [`LineScan::skip_empty_lines`].
+    pub(crate) fn skip_empty_lines(&mut self, msg: &[u8], limits: &Limits) -> usize {
+        self.lines.skip_empty_lines(msg, limits)
     }
 
     /// Whether a request has begun in `msg`, scanned or not.
@@ -288,7 +297,7 @@ impl HeadScanner {
         self.lines.begun(msg)
     }
 
-    /// Scans `msg` (the bytes from the message start to the end of input).
+    /// Scans `msg` (the bytes from the start of the head to the end of input).
     /// With `store` the fields are kept in [`fields`](Self::fields);
     /// otherwise they are validated and counted only.
     #[inline]
@@ -310,11 +319,19 @@ impl HeadScanner {
 /// The line-by-line state of a head scan: where the search stopped and
 /// what has been counted. Shared by the connections and the stateless
 /// parsers; the fields go to a [`FieldSink`].
+///
+/// A head starts with its start line, and every offset counts from there. The
+/// empty lines before a request are taken off first, by
+/// [`skip_empty_lines`](Self::skip_empty_lines), and only their number of
+/// bytes is remembered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct LineScan {
+    /// How far a line's end has been searched for.
     scan: usize,
     line_start: usize,
-    start_line: Option<Span>,
+    /// The start line's length without its CRLF, once it is complete.
+    start_line: Option<usize>,
+    /// The bytes of the empty lines taken off before the head.
     skipped: usize,
     field_bytes: usize,
     count: usize,
@@ -332,25 +349,49 @@ impl LineScan {
         }
     }
 
-    pub(crate) fn start_line(&self) -> Span {
+    /// The length of the start line without its CRLF, or 0 if it is not
+    /// complete.
+    pub(crate) fn start_line(&self) -> usize {
         self.start_line.unwrap_or_default()
     }
 
+    /// The length of the complete empty lines at the start of `msg`, which a
+    /// server ignores before a request (RFC 9112 section 2.2). The caller
+    /// drops that many bytes, and scans what follows them as the head.
+    ///
+    /// They count against the budgets of the request line and of the whole
+    /// head. A line there is no budget left for is not taken off: the scan
+    /// refuses the head for its size.
+    pub(crate) fn skip_empty_lines(&mut self, msg: &[u8], limits: &Limits) -> usize {
+        if self.start_line.is_some() {
+            return 0;
+        }
+        let budget = limits.max_start_line().min(limits.max_head_bytes());
+        let msg = &msg[..msg.len().min(budget.saturating_sub(self.skipped))];
+        let (pairs, _) = msg.as_chunks();
+        let empty = 2 * pairs.iter().take_while(|&pair| pair == b"\r\n").count();
+        if empty > 0 {
+            self.skipped += empty;
+            // The search had seen no more than the first line's CR.
+            self.scan = 0;
+        }
+        empty
+    }
+
     /// Whether `msg` holds more than the empty lines a request may have before
-    /// it. A CR at its end can only become another one, or an error. The lines
-    /// already stepped over are not looked at again.
+    /// it. A CR at its end can only become another one, or an error.
     pub(crate) fn begun(&self, msg: &[u8]) -> bool {
         if self.start_line.is_some() {
             return true;
         }
-        let mut rest = msg.get(self.line_start..).unwrap_or(&[]);
+        let mut rest = msg;
         while let [b'\r', b'\n', after @ ..] = rest {
             rest = after;
         }
         !matches!(rest, [] | [b'\r'])
     }
 
-    /// Scans `msg` (the bytes from the message start to the end of input),
+    /// Scans `msg` (the bytes from the start of the head to the end of input),
     /// handing each validated field to `sink`.
     ///
     /// Every field line goes through [`field_line`], the one reader of its
@@ -431,45 +472,34 @@ impl LineScan {
         }
     }
 
-    /// Reads the start line, after the empty lines a request may have before
-    /// it. Returns whether it is complete.
+    /// Reads the start line. Returns whether it is complete.
     fn advance_start_line(
         &mut self,
         msg: &[u8],
         limits: &Limits,
         kind: HeadKind,
     ) -> Result<bool, PeerError> {
-        loop {
-            let (budget, too_long) = self.within_head(
-                limits,
-                kind,
-                (
-                    limits.max_start_line().saturating_sub(self.skipped),
-                    PeerError::StartLineTooLong,
-                ),
-            );
-            let start = self.line_start;
-            let Some(end) = find_line(msg, start, &mut self.scan, budget, too_long)? else {
-                return Ok(false);
-            };
-            let line = &msg[start..end];
-            if line.is_empty() {
-                if kind != HeadKind::Request {
-                    return Err(PeerError::InvalidStartLine);
-                }
-                // RFC 9112 section 2.2: ignore empty lines before the
-                // request line. They count against its budget.
-                self.skipped += 2;
-                self.step_over(end + 2);
-                continue;
-            }
-            if find_byte(b'\r', line).is_some() {
-                return Err(PeerError::BareCr);
-            }
-            self.start_line = Some(Span::new(start, end));
-            self.step_over(end + 2);
-            return Ok(true);
+        let (budget, too_long) = self.within_head(
+            limits,
+            kind,
+            (
+                limits.max_start_line().saturating_sub(self.skipped),
+                PeerError::StartLineTooLong,
+            ),
+        );
+        let Some(end) = find_line(msg, 0, &mut self.scan, budget, too_long)? else {
+            return Ok(false);
+        };
+        let line = &msg[..end];
+        if line.is_empty() {
+            return Err(PeerError::InvalidStartLine);
         }
+        if find_byte(b'\r', line).is_some() {
+            return Err(PeerError::BareCr);
+        }
+        self.start_line = Some(end);
+        self.step_over(end + 2);
+        Ok(true)
     }
 
     /// Moves past an accepted line, to the next one.
@@ -479,9 +509,9 @@ impl LineScan {
         self.line_start = next;
     }
 
-    /// The line budget `own`, or what is left of the request's combined
-    /// budget when that is smaller. It counts from the start of the message,
-    /// including skipped CRLFs. A separate line limit wins a tie.
+    /// The line budget `own`, or what is left of the budget of a bounded head
+    /// as a whole when that is smaller. The empty lines before the head use
+    /// that up too. A separate line limit wins a tie.
     #[inline]
     fn within_head(
         &self,
@@ -489,8 +519,9 @@ impl LineScan {
         kind: HeadKind,
         own: (usize, PeerError),
     ) -> (usize, PeerError) {
-        if matches!(kind, HeadKind::Request | HeadKind::Upgrade) {
-            let left = limits.max_head_bytes().saturating_sub(self.line_start);
+        if kind == HeadKind::Bounded {
+            let used = self.skipped + self.line_start;
+            let left = limits.max_head_bytes().saturating_sub(used);
             if left < own.0 {
                 return (left, PeerError::HeadersTooLarge);
             }
@@ -501,7 +532,9 @@ impl LineScan {
 
 /// Incremental HTTP/1 head parser for protocol upgrades. The caller
 /// appends to the same buffer until completion and starts a new parser for
-/// the next head. Leading blank lines and obsolete folding are errors.
+/// the next head. Obsolete folding is an error. Empty lines before a request
+/// are skipped, as every server here does (RFC 9112 section 2.2); before a
+/// response they are an error.
 ///
 /// Scanning ends once. A head refused for its syntax or size stays refused.
 /// A complete head stays complete: calling again reads the same head, as the
@@ -515,8 +548,8 @@ impl LineScan {
 pub struct UpgradeHeadScan {
     lines: LineScan,
     fields: UpgradeFields,
-    /// How the scan ended: the length of the complete head, or why it was
-    /// refused.
+    /// How the scan ended: the length of the complete head, without the empty
+    /// lines before it, or why it was refused.
     outcome: Option<Result<usize, PeerError>>,
 }
 
@@ -552,7 +585,8 @@ impl UpgradeFields {
 
 impl UpgradeHeadScan {
     /// Read a request, retaining field spans and applying ordinary request
-    /// framing. The byte budget includes the terminating blank line.
+    /// framing. The byte budget and the returned length include the empty
+    /// lines before the head and the blank line that ends it.
     ///
     /// # Errors
     ///
@@ -565,13 +599,14 @@ impl UpgradeHeadScan {
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
             return Ok(crate::Parsed::Partial);
         };
+        let end = self.lines.skipped + len;
         let head = crate::ParsedRequest::interpret(
-            &bytes[..len],
+            &bytes[self.lines.skipped..end],
             self.lines.start_line(),
             self.fields.fields(),
             &limits,
         )?;
-        Ok(crate::Parsed::Complete { head, len })
+        Ok(crate::Parsed::Complete { head, len: end })
     }
 
     /// Read one response, including an informational response. Start a fresh
@@ -587,6 +622,12 @@ impl UpgradeHeadScan {
         max_bytes: usize,
         method: crate::Method,
     ) -> Result<crate::Parsed<crate::ParsedResponse<'a>>, PeerError> {
+        // Said of this reading only: the scan is that of either message, and
+        // a request may have the line.
+        let refused = matches!(self.outcome, Some(Err(_)));
+        if !refused && bytes[..bytes.len().min(max_bytes)].starts_with(b"\r\n") {
+            return Err(PeerError::InvalidStartLine);
+        }
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
             return Ok(crate::Parsed::Partial);
         };
@@ -622,7 +663,7 @@ impl UpgradeHeadScan {
         bytes: &[u8],
         max_bytes: usize,
     ) -> Result<Option<(usize, Limits)>, PeerError> {
-        if max_bytes == 0 || bytes.len().min(max_bytes) < self.lines.scan {
+        if max_bytes == 0 || bytes.len().min(max_bytes) < self.lines.skipped + self.lines.scan {
             return Err(PeerError::HeadersTooLarge);
         }
         // The request parser has room for the HTTP/2 preface. An upgrade
@@ -643,15 +684,17 @@ impl UpgradeHeadScan {
         }
         let at_budget = bytes.len() >= max_bytes;
         let bytes = &bytes[..bytes.len().min(max_bytes)];
+        let empty = &bytes[self.lines.skipped..];
+        let msg = &empty[self.lines.skip_empty_lines(empty, &limits)..];
         let from = self.lines.scan.saturating_sub(1);
         match self
             .lines
-            .advance(bytes, &limits, HeadKind::Upgrade, &mut self.fields)?
+            .advance(msg, &limits, HeadKind::Bounded, &mut self.fields)?
         {
             Scan::Done(len) => Ok(Some((len, limits))),
             Scan::Partial => {
                 // Refuse a bare CR as soon as its following byte arrives.
-                if bytes
+                if msg
                     .get(from..self.lines.scan)
                     .unwrap_or_default()
                     .windows(2)
@@ -791,7 +834,7 @@ fn field_name_error(line: &[u8]) -> PeerError {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
 
     use super::*;
 
@@ -997,8 +1040,8 @@ mod tests {
         for (wire, max, error) in [
             (
                 &b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
-                99,
-                PeerError::InvalidStartLine,
+                30,
+                PeerError::HeadersTooLarge,
             ),
             (
                 b"GET /\r HTTP/1.1\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -1089,11 +1132,11 @@ mod tests {
         };
         for head in heads {
             let mut whole = HeadScanner::new();
-            let whole_result = whole.advance(head, &Limits::new(), HeadKind::Request, true);
+            let whole_result = whole.advance(head, &Limits::new(), HeadKind::Bounded, true);
             let mut split = HeadScanner::new();
             let mut split_result = Ok(Scan::Partial);
             for end in 1..=head.len() {
-                split_result = split.advance(&head[..end], &Limits::new(), HeadKind::Request, true);
+                split_result = split.advance(&head[..end], &Limits::new(), HeadKind::Bounded, true);
                 if !matches!(split_result, Ok(Scan::Partial)) {
                     break;
                 }
@@ -1117,12 +1160,12 @@ mod tests {
         let mut s = HeadScanner::new();
         for end in 1..msg.len() {
             assert!(matches!(
-                s.advance(&msg[..end], &Limits::new(), HeadKind::Request, true),
+                s.advance(&msg[..end], &Limits::new(), HeadKind::Bounded, true),
                 Ok(Scan::Partial)
             ));
         }
         assert!(matches!(
-            s.advance(msg, &Limits::new(), HeadKind::Request, true),
+            s.advance(msg, &Limits::new(), HeadKind::Bounded, true),
             Ok(Scan::Done(n)) if n == msg.len()
         ));
         assert_eq!(s.fields.len(), 1);
@@ -1154,17 +1197,190 @@ mod tests {
             ),
         ];
         for (msg, err) in cases {
-            assert_eq!(scan(msg, HeadKind::Request).err(), Some(*err), "{msg:?}");
+            assert_eq!(scan(msg, HeadKind::Bounded).err(), Some(*err), "{msg:?}");
         }
     }
 
     #[test]
-    fn test_scanner_skips_leading_empty_lines_for_requests_only() {
-        assert!(scan(b"\r\n\r\nGET / HTTP/1.1\r\n\r\n", HeadKind::Request).is_ok());
+    fn test_a_head_starts_with_its_start_line() {
+        for kind in [HeadKind::Bounded, HeadKind::Response] {
+            let error = scan(b"\r\nGET / HTTP/1.1\r\n\r\n", kind).err();
+            assert_eq!(error, Some(PeerError::InvalidStartLine));
+        }
+        // What is taken off before it is whole empty lines, once, and only
+        // while there is no start line.
+        let mut s = HeadScanner::new();
+        let limits = Limits::new();
+        for (msg, empty) in [
+            (&b""[..], 0),
+            (b"\r", 0),
+            (b"\r\n\r\n\r", 4),
+            (b"\r\nG\r\n", 2),
+            (b"G\r\n", 0),
+        ] {
+            assert_eq!(s.skip_empty_lines(msg, &limits), empty, "{msg:?}");
+            let left = s.advance(&msg[empty..], &limits, HeadKind::Bounded, true);
+            assert_eq!(left, Ok(Scan::Partial), "{msg:?}");
+        }
+        assert_eq!((s.start_line(), s.lines.skipped), (1, 6));
+        assert_eq!(s.skip_empty_lines(b"\r\n", &limits), 0);
+    }
+
+    /// The upgrade scanner's answers count the empty lines before a request,
+    /// and none of them depends on what it was asked before.
+    #[test]
+    fn test_upgrade_scanner_with_empty_lines_before_a_request() {
+        let wire = b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n\x81\x80";
+        let whole = wire.len() - 2;
+        let mut state = UpgradeHeadScan::default();
+        for end in 0..=wire.len() {
+            match state.request(&wire[..end], whole).unwrap() {
+                crate::Parsed::Complete { head, len } => {
+                    assert!(end >= whole);
+                    assert_eq!(len, whole);
+                    assert_eq!(head.view().raw().bytes(), &wire[2..whole]);
+                }
+                crate::Parsed::Partial => assert!(end < whole),
+            }
+        }
+        // Too small a budget now refuses this call, not the head.
+        for max in [whole - 2, whole - 1] {
+            assert_eq!(
+                state.request(wire, max).unwrap_err(),
+                PeerError::HeadersTooLarge
+            );
+        }
+        assert!(matches!(
+            state.request(wire, whole),
+            Ok(crate::Parsed::Complete { len, .. }) if len == whole
+        ));
+        let mut state = UpgradeHeadScan::default();
         assert_eq!(
-            scan(b"\r\nHTTP/1.1 200 OK\r\n\r\n", HeadKind::Response).err(),
-            Some(PeerError::InvalidStartLine)
+            state.request(wire, whole - 1).unwrap_err(),
+            PeerError::HeadersTooLarge
         );
+        // A bare CR is refused at the next byte behind an empty line too.
+        let mut state = UpgradeHeadScan::default();
+        assert!(matches!(
+            state.request(b"\r", 99),
+            Ok(crate::Parsed::Partial)
+        ));
+        assert_eq!(
+            state.request(b"\r\n\rX", 99).unwrap_err(),
+            PeerError::BareCr
+        );
+        let mut state = UpgradeHeadScan::default();
+        assert_eq!(
+            state.request(b"\r\n", 1).unwrap_err(),
+            PeerError::HeadersTooLarge
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_upgrade_scanner_refuses_an_empty_line_before_a_response_only() {
+        use crate::Method;
+        let request = b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        for first in [0, 1, 2, 9, request.len()] {
+            let mut state = UpgradeHeadScan::default();
+            for end in [first, request.len()] {
+                let error = state.response(&request[..end], 99, Method::GET).err();
+                assert_eq!(error, (end > 1).then_some(PeerError::InvalidStartLine));
+                assert_eq!(
+                    matches!(
+                        state.request(&request[..end], 99),
+                        Ok(crate::Parsed::Complete { .. })
+                    ),
+                    end == request.len()
+                );
+            }
+        }
+        // A scan that was refused stays refused, for the same reason.
+        let mut state = UpgradeHeadScan::default();
+        for (bytes, max) in [(&b"\r"[..], 1), (b"\r\n", 99)] {
+            assert_eq!(
+                state.response(bytes, max, Method::GET).unwrap_err(),
+                PeerError::HeadersTooLarge
+            );
+        }
+        // The whole head has a budget, and it decides before a bare CR does.
+        assert_eq!(
+            UpgradeHeadScan::default()
+                .response(b"HTTP/1.1 101 X\r\nX: abc\rZ", 24, Method::GET)
+                .unwrap_err(),
+            PeerError::HeadersTooLarge
+        );
+    }
+
+    /// Empty lines use up the budgets of the request line and of the whole
+    /// head. The error is that of whichever runs out first, at the byte where
+    /// it does.
+    #[test]
+    fn test_empty_lines_count_against_both_budgets() {
+        const GET: &str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let limits = |start, whole| {
+            Limits::new()
+                .try_with_max_start_line(start)
+                .unwrap()
+                .try_with_max_head_bytes(whole)
+                .unwrap()
+        };
+        let lines = "\r\n".repeat(12);
+        for (start, whole, wire, at, answer) in [
+            (16, 99, &lines[..14], 15, Ok(0)),
+            (16, 99, &lines[..16], 16, Err(PeerError::StartLineTooLong)),
+            (17, 99, &lines[..16], 17, Ok(0)),
+            (17, 99, &lines[..17], 17, Err(PeerError::StartLineTooLong)),
+            (
+                17,
+                99,
+                &[&lines[..16], "\n"].concat(),
+                17,
+                Err(PeerError::BareLf),
+            ),
+            (24, 24, &lines, 24, Err(PeerError::StartLineTooLong)),
+            (32, 24, &lines, 24, Err(PeerError::HeadersTooLarge)),
+            (18, 99, &["\r\n", GET].concat(), 29, Ok(29)),
+            (
+                17,
+                99,
+                &["\r\n", GET].concat(),
+                17,
+                Err(PeerError::StartLineTooLong),
+            ),
+            (99, 29, &["\r\n", GET].concat(), 29, Ok(29)),
+            (
+                99,
+                28,
+                &["\r\n", GET].concat(),
+                28,
+                Err(PeerError::HeadersTooLarge),
+            ),
+        ] {
+            let (limits, wire) = (limits(start, whole), wire.as_bytes());
+            // Whole, at every cut, and one byte at a time.
+            let mut arrivals: Vec<Vec<usize>> =
+                (0..=wire.len()).map(|cut| vec![cut, wire.len()]).collect();
+            arrivals.push((0..=wire.len()).collect());
+            for ends in arrivals {
+                let mut s = HeadScanner::new();
+                let mut pos = 0;
+                for end in ends {
+                    pos += s.skip_empty_lines(&wire[pos..end], &limits);
+                    let got = s
+                        .advance(&wire[pos..end], &limits, HeadKind::Bounded, true)
+                        .map(|scan| match scan {
+                            Scan::Done(len) => pos + len,
+                            Scan::Partial => 0,
+                        });
+                    let wanted = if end < at { Ok(0) } else { answer };
+                    assert_eq!(got, wanted, "{start} {whole} {wire:?} {end}");
+                    if end >= at {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1173,19 +1389,19 @@ mod tests {
         // "GET / HTTP/1.1\r\n" is exactly 16 bytes.
         let mut s = HeadScanner::new();
         assert!(
-            s.advance(b"GET / HTTP/1.1\r\n\r\n", &limits, HeadKind::Request, true)
+            s.advance(b"GET / HTTP/1.1\r\n\r\n", &limits, HeadKind::Bounded, true)
                 .is_ok()
         );
         let mut s = HeadScanner::new();
         assert_eq!(
-            s.advance(b"GET /a HTTP/1.1\r\n\r\n", &limits, HeadKind::Request, true)
+            s.advance(b"GET /a HTTP/1.1\r\n\r\n", &limits, HeadKind::Bounded, true)
                 .err(),
             Some(PeerError::StartLineTooLong)
         );
         // Partial input already at the budget fails without waiting for LF.
         let mut s = HeadScanner::new();
         assert_eq!(
-            s.advance(b"GET /aaaaaaaaaaaa", &limits, HeadKind::Request, true)
+            s.advance(b"GET /aaaaaaaaaaaa", &limits, HeadKind::Bounded, true)
                 .err(),
             Some(PeerError::StartLineTooLong)
         );
@@ -1196,7 +1412,7 @@ mod tests {
             s.advance(
                 b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n",
                 &limits,
-                HeadKind::Request,
+                HeadKind::Bounded,
                 true
             )
             .err(),
@@ -1210,7 +1426,7 @@ mod tests {
             s.advance(
                 b"GET / HTTP/1.1\r\nA: 1\r\n\r\n",
                 &limits,
-                HeadKind::Request,
+                HeadKind::Bounded,
                 true
             )
             .is_ok()
@@ -1220,7 +1436,7 @@ mod tests {
             s.advance(
                 b"GET / HTTP/1.1\r\nA: 12\r\nB: 1\r\n\r\n",
                 &limits,
-                HeadKind::Request,
+                HeadKind::Bounded,
                 true
             )
             .err(),

@@ -30,7 +30,7 @@ const BODY_WINDOW: usize = 16 * 1024;
 ///
 /// | Budget | Default |
 /// |---|---|
-/// | request line / status line | 8 KiB |
+/// | request line, with any empty lines before it / status line | 8 KiB |
 /// | header section (all field lines) | 16 KiB |
 /// | one field line (headers and trailers) | 8 KiB |
 /// | header fields | 100 |
@@ -192,7 +192,8 @@ impl Limits {
     }
 
     /// Sets the longest accepted request or status line in bytes including
-    /// the CRLF. Supported range `16..=16 MiB`. Also supplies the default
+    /// the CRLF. Empty lines before a request count as part of its line.
+    /// Supported range `16..=16 MiB`. Also supplies the default
     /// for [`max_chunk_line`](Self::max_chunk_line).
     ///
     /// # Examples
@@ -419,7 +420,8 @@ impl Limits {
         self
     }
 
-    /// The longest accepted request or status line, CRLF included.
+    /// The longest accepted request or status line, CRLF included, and in a
+    /// request the empty lines before it.
     ///
     /// # Examples
     ///

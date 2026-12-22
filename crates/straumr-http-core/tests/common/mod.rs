@@ -98,8 +98,20 @@ pub fn drive_server(pieces: &[&[u8]], limits: Limits) -> Vec<Ev> {
     drive_server_opts(pieces, limits, Opts::default())
 }
 
-/// As [`drive_server`], with the reports `opts` asks for.
+/// As [`drive_server`], with the reports `opts` asks for. Freeing the memory
+/// of an idle connection must not change what it reads, so input in pieces is
+/// run both ways.
 pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev> {
+    let events = run_server(pieces, limits, opts, false);
+    if pieces.len() > 1 {
+        assert_eq!(run_server(pieces, limits, opts, true), events, "shrinking");
+    }
+    events
+}
+
+fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec<Ev> {
+    let input = pieces.concat();
+    let mut fed = 0;
     let mut conn = ServerConn::with_limits(limits);
     conn.set_report_trailers(opts.report_trailers);
     let mut out = Vec::new();
@@ -113,6 +125,10 @@ pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev
     for _ in 0..10_000_000 {
         match conn.poll() {
             Ok(ServerEvent::Request(r)) => {
+                let raw = r.raw();
+                assert_eq!(raw.start_line().start, 0);
+                assert!(raw.bytes().starts_with(r.method_str().as_bytes()));
+                let raw = raw.bytes().to_vec();
                 upgrade_to = r.is_upgrade().then(|| first_offered(&r)).flatten();
                 events.push(Ev::Head {
                     method: r.method_str().to_string(),
@@ -126,6 +142,8 @@ pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev
                     keep_alive: r.persistence().is_keep_alive(),
                     upgrade: r.is_upgrade(),
                 });
+                let end = fed - conn.remaining_input().len();
+                assert_eq!(raw, input[end - raw.len()..end], "the head's own bytes");
             }
             Ok(ServerEvent::Body(b)) => push_body(&mut events, b),
             Ok(ServerEvent::Trailers(t)) => events.push(Ev::Trailers(fields_of(t))),
@@ -139,6 +157,9 @@ pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev
             }
             Ok(ServerEvent::NeedInput) => {
                 assert!(!eof, "NeedInput after EOF");
+                if shrink {
+                    let _freed = conn.shrink_idle();
+                }
                 while pending.is_empty() && next < pieces.len() {
                     pending = pieces[next];
                     next += 1;
@@ -149,6 +170,7 @@ pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev
                 } else {
                     let n = conn.feed(pending);
                     assert!(n > 0, "buffer full while the parser waits for input");
+                    fed += n;
                     pending = &pending[n..];
                 }
             }
@@ -197,6 +219,7 @@ pub fn observe_server(input: &[u8]) -> Vec<Seen> {
         match conn.poll() {
             Ok(ServerEvent::Request(r)) => {
                 offer = first_offered(&r);
+                let raw = r.raw().bytes().to_vec();
                 let mut head = Seen::Head {
                     method: r.method_str().as_bytes().to_vec(),
                     target: r.target().as_bytes().to_vec(),
@@ -211,10 +234,13 @@ pub fn observe_server(input: &[u8]) -> Vec<Seen> {
                     },
                     keep_alive: r.persistence().is_keep_alive(),
                     upgrade: r.is_upgrade(),
+                    start: 0,
                     end: 0,
                 };
-                if let Seen::Head { end, .. } = &mut head {
+                if let Seen::Head { start, end, .. } = &mut head {
                     *end = input.len() - conn.remaining_input().len();
+                    *start = *end - raw.len();
+                    assert_eq!(raw, input[*start..*end], "the head's own bytes");
                 }
                 seen.push(head);
             }

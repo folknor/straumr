@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::{
-    CloseReason, Headers, HttpDate, Limits, PeerError, Persistence, RequestHead, Response,
+    CloseReason, Headers, HttpDate, Limits, PeerError, Persistence, RequestHead, Response, Span,
     UsageError, Version,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
@@ -538,10 +538,20 @@ impl ServerConn {
                 None => return Ok(self.need_input()),
             }
         }
+        // Empty lines before a request belong to no request. They are let go
+        // of here, so the head and its pin start with the request line.
+        let msg = self.buf.from(start);
+        let empty = self.scanner.skip_empty_lines(msg, &self.limits);
+        if empty > 0 {
+            self.buf.consume(empty);
+            self.buf.wipe_consumed();
+            self.buf.pin_at_pos();
+        }
+        let start = self.buf.pin();
         let msg = self.buf.from(start);
         let progress = self
             .scanner
-            .advance(msg, &self.limits, HeadKind::Request, true)
+            .advance(msg, &self.limits, HeadKind::Bounded, true)
             .map_err(|e| self.fail(e))?;
         let len = match progress {
             Scan::Partial if self.buf.is_eof() => {
@@ -624,11 +634,11 @@ impl ServerConn {
         // Save the request-line decision while the failed head is pinned.
         let request_line_is_head = match &self.state {
             RequestPhase::Active(exchange) => exchange.info.method == Kind::Head,
-            _ => self
-                .scanner
-                .start_line()
-                .get(self.buf.from(self.buf.pin()))
-                .starts_with(b"HEAD "),
+            _ => {
+                let line = Span::new(0, self.scanner.start_line());
+                line.get(self.buf.from(self.buf.pin()))
+                    .starts_with(b"HEAD ")
+            }
         };
         self.state = RequestPhase::Failed {
             request_line_is_head,
@@ -685,8 +695,8 @@ impl ServerConn {
         matches!(self.state, RequestPhase::Upgraded(..))
     }
 
-    /// Input that arrived after the last message this connection parsed:
-    /// after [`ServerEvent::Upgraded`], the first bytes of the new protocol.
+    /// Input that has arrived and that the connection has not taken yet: after
+    /// [`ServerEvent::Upgraded`], the first bytes of the new protocol.
     ///
     /// # Examples
     ///
@@ -1157,7 +1167,9 @@ impl ServerConn {
     /// Frees the input buffer and the field indexes while the connection is
     /// idle between requests with nothing buffered, so thousands of idle
     /// keep-alive connections cost only their struct size. Returns whether
-    /// memory was released; the next input allocates again.
+    /// memory was released; the next input allocates again. Empty lines that
+    /// [`poll`](Self::poll) has seen do not stand in the way. Half of one costs
+    /// an allocation of one byte.
     ///
     /// # Examples
     ///
@@ -1178,9 +1190,13 @@ impl ServerConn {
     }
 
     /// Release idle storage if the input allocation exceeds `retained_bytes`.
-    /// Buffered requests are kept regardless of their size.
+    /// Buffered requests, and input that has not been polled for, are kept
+    /// regardless of their size.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) -> bool {
-        if self.progress() != Progress::Idle
+        // The start of an empty line is all that polling leaves of an idle
+        // connection's input.
+        if !matches!(self.buf.unread(), [] | [b'\r'])
+            || self.progress() != Progress::Idle
             || !matches!(self.state, RequestPhase::Head | RequestPhase::Preface)
         {
             return false;
@@ -1912,6 +1928,44 @@ mod tests {
         assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
         conn.end_body(token, &mut out).unwrap();
         assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
+    }
+
+    /// Empty lines are let go of when they are read: they hold no memory of an
+    /// idle connection, are wiped like any request, and are not in the head.
+    #[test]
+    fn test_empty_lines_are_let_go_of() {
+        for wipe in [false, true] {
+            let mut conn = ServerConn::new();
+            conn.set_wipe(wipe);
+            let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+            assert_eq!(conn.feed(head), head.len());
+            assert_eq!(events(&mut conn), vec!["req /", "end"]);
+            conn.respond(
+                &Response::new(crate::FinalStatus::NO_CONTENT),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            for (line, unread) in [(&b"\r\n"[..], 0), (b"\r", 1)] {
+                assert_eq!(conn.feed(line), line.len());
+                assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+                assert_eq!(conn.remaining_input().len(), unread);
+                assert_eq!(conn.buf.pin(), conn.buf.pos());
+                conn.scanner.fields.reserve(1);
+                conn.trailers.fields.reserve(1);
+                assert!(conn.shrink_idle());
+                assert_eq!(conn.buf.storage_capacity(), unread);
+                assert_eq!(conn.scanner.fields.capacity(), 0);
+                assert_eq!(conn.trailers.fields.capacity(), 0);
+            }
+            assert_eq!(conn.feed(b"\n"), 1);
+            assert_eq!(conn.feed(head), head.len());
+            let Ok(ServerEvent::Request(request)) = conn.poll() else {
+                panic!("a request");
+            };
+            assert_eq!(request.raw().bytes(), head);
+            let gone = if wipe { b"\0\0" } else { b"\r\n" };
+            assert_eq!(conn.buf.range(0, 2), gone);
+        }
     }
 
     /// Serves `wire`, checking that a parser asking for input has room for

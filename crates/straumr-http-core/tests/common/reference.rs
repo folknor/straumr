@@ -20,8 +20,9 @@ pub type NameValue = (Vec<u8>, Vec<u8>);
 /// even where the requests around it come out the same.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Seen {
-    /// An accepted request head, which ends at `end`.
+    /// An accepted request head, from its request line at `start` to `end`.
     Head {
+        start: usize,
         method: Vec<u8>,
         target: Vec<u8>,
         http11: bool,
@@ -540,13 +541,14 @@ fn exchange(input: &[u8], pos: &mut usize, seen: &mut Vec<Seen>) -> Result<(), S
     if matches!(input[*pos..], [] | [b'\r']) {
         return Err(Stop::Closed);
     }
+    let begin = *pos;
     let start = line(input, pos)?;
     if start.contains(&b'\r') {
         return Err(Stop::Refused);
     }
     // What the start line says is judged with the head complete.
     let fields = counted_section(input, pos)?;
-    let head = judge(start, fields, *pos).ok_or(Stop::Refused)?;
+    let head = judge(start, fields, begin..*pos).ok_or(Stop::Refused)?;
 
     let connect = start.starts_with(b"CONNECT ");
     let protocol = head.protocol;
@@ -582,7 +584,7 @@ struct Judged {
 }
 
 /// Judges a complete head by its start line and fields: `None` refuses it.
-fn judge(start: &[u8], fields: Vec<NameValue>, end: usize) -> Option<Judged> {
+fn judge(start: &[u8], fields: Vec<NameValue>, at: Range<usize>) -> Option<Judged> {
     let parts: Vec<&[u8]> = start.split(|&b| b == b' ').collect();
     let [method, target, version] = parts.as_slice() else {
         return None;
@@ -643,7 +645,8 @@ fn judge(start: &[u8], fields: Vec<NameValue>, end: usize) -> Option<Judged> {
             framing,
             keep_alive,
             upgrade,
-            end,
+            start: at.start,
+            end: at.end,
             fields,
         },
     })

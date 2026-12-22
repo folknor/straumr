@@ -129,14 +129,18 @@ impl Buffer {
         self.data.capacity()
     }
 
-    /// Frees the allocation when nothing is buffered or pinned; returns
-    /// whether memory was released.
+    /// Frees the allocation when nothing is pinned, but for an exact one of
+    /// the unread bytes if there are any; returns whether memory was released.
+    /// Those bytes are copied, so the caller sees to it that they are few.
     pub(crate) fn shrink(&mut self) -> bool {
         let pinned = self.pin.is_some_and(|(start, end)| end > start);
-        if self.pos != self.filled || pinned || self.data.capacity() == 0 {
+        if pinned || self.data.capacity() <= self.unread().len() {
             return false;
         }
+        let unread = self.unread().to_vec();
         drop(self.take_storage());
+        self.filled = unread.len();
+        self.data = unread;
         true
     }
 

@@ -27,11 +27,11 @@ use crate::{
 /// The bytes of a head and the spans of its parts, all relative to
 /// [`bytes`](Self::bytes), as returned by [`RequestHead::raw`].
 ///
-/// The bytes run from the first byte the connection kept for the message
-/// (any empty lines a client sent before the request line, which RFC 9112
-/// section 2.2 lets a server skip, are included) to the end of the blank
-/// line that ends the head. Spans for parts a head does not have are empty:
-/// `status` on a request, `method` and `target` on a response.
+/// The bytes run from the first byte of the start line to the end of the blank
+/// line that ends the head. Empty lines a client sent before a request, which
+/// RFC 9112 section 2.2 lets a server skip, are not part of it. Spans for
+/// parts a head does not have are empty: `status` on a request, `method` and
+/// `target` on a response.
 ///
 /// `Debug` shows lengths and spans only, never the bytes, so a raw head in
 /// a log cannot leak a credential.
@@ -74,7 +74,8 @@ impl<'a> RawHead<'a> {
         self.bytes
     }
 
-    /// The request line or status line, without its CRLF.
+    /// The request line or status line, without its CRLF. It is at the start
+    /// of the head.
     ///
     /// # Examples
     ///
@@ -178,8 +179,8 @@ pub struct HeadFacts {
 /// The length of a validated head inside `bytes`: the line that holds the
 /// last field value (or the start line) ends at the next LF, and the blank
 /// line's CRLF follows it.
-pub(crate) fn head_len(bytes: &[u8], start_line: Span, fields: &[Field]) -> usize {
-    let after = fields.last().map_or(start_line.end, |f| f.value.end) as usize;
+pub(crate) fn head_len(bytes: &[u8], start_line: u32, fields: &[Field]) -> usize {
+    let after = fields.last().map_or(start_line, |f| f.value.end) as usize;
     match bytes.get(after..).and_then(|rest| find_byte(b'\n', rest)) {
         Some(lf) => (after + lf + 1 + 2).min(bytes.len()),
         None => bytes.len(),
@@ -196,16 +197,16 @@ impl<'a> RequestHead<'a> {
     #[must_use]
     pub fn raw(&self) -> RawHead<'a> {
         let (head, fields, info) = self.parts();
-        let sl = info.start_line;
-        let bytes = head.get(..head_len(head, sl, fields)).unwrap_or(head);
+        let end = info.start_line;
+        let bytes = head.get(..head_len(head, end, fields)).unwrap_or(head);
         RawHead {
             bytes,
-            start_line: sl,
+            start_line: Span { start: 0, end },
             method: info.method_span,
             target: info.target,
             version: Span {
                 start: info.target.end.saturating_add(1),
-                end: sl.end,
+                end,
             },
             status: Span::default(),
             fields,
@@ -304,8 +305,8 @@ impl OwnedRequestHead {
 
     /// Rebuilds an owned head from copied parts ([`RequestHead::copy_into`]),
     /// checking first that they still describe one head: every span lies
-    /// inside `bytes`, the start line and every field line have the
-    /// structure the parser accepted (method, target, and version where the
+    /// inside `bytes`, which starts with the start line; that and every field
+    /// line have the structure the parser accepted (method, target, and version where the
     /// facts say, each field name a token followed by a colon, each value
     /// without control bytes or surrounding whitespace, the lines in order
     /// and back to back, the blank line last), and the host and target
@@ -414,18 +415,12 @@ impl fmt::Debug for OwnedRequestHead {
 /// The checks behind [`OwnedRequestHead::from_parts`].
 fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), crate::InvalidState> {
     let len = bytes.len();
-    let sl = info.start_line;
+    let sl = Span {
+        start: 0,
+        end: info.start_line,
+    };
     if !sl.fits(len) || sl.is_empty() {
         return Err(crate::InvalidState::StartLineSpan);
-    }
-    // Only empty lines (RFC 9112 section 2.2) may come before the start line.
-    let before = Span {
-        start: 0,
-        end: sl.start,
-    }
-    .get(bytes);
-    if before.len() % 2 != 0 || !before.chunks(2).all(|c| c == b"\r\n") {
-        return Err(crate::InvalidState::LeadingBytes);
     }
     if bytes.get(sl.end as usize..sl.end as usize + 2) != Some(b"\r\n") {
         return Err(crate::InvalidState::StartLineEnd);
@@ -516,8 +511,8 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), cr
     Ok(())
 }
 
-/// The result of a stateless parse: a complete head and how many input
-/// bytes it took, or `Partial` when the input ends before the head does.
+/// The result of a stateless parse: a complete head and how many bytes of
+/// input were taken up to its end, or `Partial` when the input ends before the head does.
 ///
 /// # Examples
 ///
@@ -532,12 +527,13 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), cr
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Parsed<T> {
-    /// A whole head: `len` bytes of the input, any leading empty lines
-    /// included; the body (if any) starts there.
+    /// A whole head. It ends `len` bytes into the input, where the body (if
+    /// any) starts.
     Complete {
         /// The parsed head.
         head: T,
-        /// The bytes of input the head took.
+        /// The bytes of input that were taken: the head, and any empty lines
+        /// before a request, which are not part of it.
         len: usize,
     },
     /// The input ends before the head does: call again with more input.
@@ -594,8 +590,9 @@ impl fmt::Debug for ParsedRequest<'_> {
 
 /// Parses one request head from the start of `input`, with the rules and
 /// budgets of [`ServerConn`](crate::ServerConn) (the same scanner and
-/// interpretation code), writing the field records into `fields`.
-/// Allocates nothing. Unlike `ServerConn`, it does not check for the HTTP/2
+/// interpretation code), writing the field records into `fields`. Like it,
+/// it skips empty lines before the request; the records count from the
+/// request line, which [`RawHead::bytes`] starts with. Allocates nothing. Unlike `ServerConn`, it does not check for the HTTP/2
 /// connection preface first; call [`is_h2_preface`](crate::is_h2_preface)
 /// for that.
 ///
@@ -637,7 +634,9 @@ pub fn parse_request_head<'a>(
 ) -> Result<Parsed<ParsedRequest<'a>>, PeerError> {
     let mut lines = LineScan::new();
     let mut sink = SliceSink::new(fields);
-    let len = match lines.advance(input, limits, HeadKind::Request, &mut sink)? {
+    let skipped = lines.skip_empty_lines(input, limits);
+    let input = &input[skipped..];
+    let len = match lines.advance(input, limits, HeadKind::Bounded, &mut sink)? {
         Scan::Partial => return Ok(Parsed::Partial),
         Scan::Done(len) => len,
     };
@@ -646,17 +645,20 @@ pub fn parse_request_head<'a>(
     let fields = slots.get(..count).unwrap_or(&[]);
     let bytes = input.get(..len).unwrap_or(input);
     let head = ParsedRequest::interpret(bytes, lines.start_line(), fields, limits)?;
-    Ok(Parsed::Complete { head, len })
+    Ok(Parsed::Complete {
+        head,
+        len: skipped + len,
+    })
 }
 
 impl<'a> ParsedRequest<'a> {
     pub(crate) fn interpret(
         bytes: &'a [u8],
-        start: Span,
+        start_line: usize,
         fields: &'a [FieldSpan],
         limits: &Limits,
     ) -> Result<Self, PeerError> {
-        let info = interpret_request(bytes, start, fields, limits)?;
+        let info = interpret_request(bytes, start_line, fields, limits)?;
         Ok(Self {
             bytes,
             fields,
@@ -704,7 +706,7 @@ mod tests {
     fn test_raw_head_spans_point_at_the_parts() {
         let (bytes, fields, _) =
             owned_parts(b"\r\nPUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\nbody");
-        assert_eq!(bytes, b"\r\nPUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\n");
+        assert_eq!(bytes, b"PUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\n");
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].value.get(&bytes), b"v");
         let mut conn = ServerConn::new();
@@ -795,9 +797,10 @@ mod tests {
         let mut longer = bytes.clone();
         longer.push(b'x');
         assert!(refused(longer, fields.clone(), facts)); // bytes past the head
-        let mut leading = b"x\r\n".to_vec();
-        leading.extend_from_slice(&bytes);
-        assert!(refused(leading, fields.clone(), facts)); // junk before the start line
+        for before in [&b"x\r\n"[..], b"\r\n"] {
+            let leading = [before, &bytes].concat();
+            assert!(refused(leading, fields.clone(), facts)); // before the start line
+        }
         // Spans moved.
         let tamper_field = |i: usize, change: &dyn Fn(&mut FieldSpan)| {
             let mut f = fields.clone();
@@ -852,7 +855,7 @@ mod tests {
         assert!(refused(
             bytes.clone(),
             fields.clone(),
-            tamper_facts(&|i| i.start_line.end += 1)
+            tamper_facts(&|i| i.start_line += 1)
         ));
         assert!(refused(
             bytes.clone(),
@@ -926,6 +929,30 @@ mod tests {
             .err(),
             Some(PeerError::TooManyHeaders)
         );
+        // Empty lines are taken with the head, use up its budget, and are
+        // not in it. Which budget a head breaks first does not change.
+        let input = b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        for (whole, slots, error) in [
+            (26, 0, Some(PeerError::HeadersTooLarge)),
+            (27, 0, Some(PeerError::TooManyHeaders)),
+            (27, 1, Some(PeerError::HeadersTooLarge)),
+            (28, 0, Some(PeerError::TooManyHeaders)),
+            (28, 1, Some(PeerError::HeadersTooLarge)),
+            (29, 1, None),
+        ] {
+            let limits = Limits::new().try_with_max_head_bytes(whole).unwrap();
+            match parse_request_head(input, &limits, &mut one[..slots]) {
+                Ok(Parsed::Complete { head, len }) => {
+                    assert_eq!((len, error), (input.len(), None));
+                    let raw = head.view().raw();
+                    assert_eq!(raw.bytes(), &input[2..]);
+                    assert_eq!(raw.fields()[0].name, Span { start: 16, end: 20 });
+                    assert_eq!(raw.fields()[0].value, Span { start: 22, end: 23 });
+                }
+                Ok(other) => panic!("{whole} {slots}: {other:?}"),
+                Err(e) => assert_eq!(Some(e), error, "{whole} {slots}"),
+            }
+        }
         let mut none: [FieldSpan; 0] = [];
         assert!(matches!(
             parse_request_head(b"GET / HTTP/1.0\r\n\r\n", &Limits::new(), &mut none),

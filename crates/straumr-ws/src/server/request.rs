@@ -272,13 +272,15 @@ impl ServerHandshake {
 
     /// Validates a request from its raw head bytes, for use without an HTTP
     /// layer: `Ok(None)` until the blank line ending the head has arrived,
-    /// then the handshake and the head's length in bytes. Bytes after the
-    /// head are the connection's first frames: feed them to the
+    /// then the handshake and how many bytes were taken. Those after them
+    /// are the connection's first frames: feed them to the
     /// [`Connection`](crate::Connection).
     ///
-    /// The head must be strict HTTP/1.1 and at most
-    /// [`MAX_HEAD`](Self::MAX_HEAD) bytes: CRLF line endings (a bare CR or
-    /// LF is refused as soon as it arrives), `METHOD SP target SP HTTP/1.1`,
+    /// Empty lines before the request are skipped, as an HTTP server does
+    /// (RFC 9112 section 2.2). They are among the bytes taken. Together with
+    /// them the head may have [`MAX_HEAD`](Self::MAX_HEAD) bytes. It must be
+    /// strict HTTP/1.1: CRLF line endings (a bare LF is
+    /// refused as soon as it arrives, a bare CR with the byte after it), `METHOD SP target SP HTTP/1.1`,
     /// token field names with no space before the colon, no line folding,
     /// no control bytes in values. Each call scans at most `MAX_HEAD`
     /// bytes, so calling it again after every read costs bounded work per
@@ -434,7 +436,7 @@ impl ServerHandshake {
 impl HeadReader<RequestRefusal> {
     /// Reads a client's request head from `bytes` (the same buffer as on
     /// the previous call, grown at the end): `Ok(None)` until the head is
-    /// complete, then the handshake and the head's length, as
+    /// complete, then the handshake and how many bytes were taken, as
     /// [`ServerHandshake::from_head`].
     ///
     /// # Errors

@@ -45,8 +45,8 @@ pub struct Accepted {
 
 /// Accepts a WebSocket from a socket's first bytes, in one call.
 ///
-/// `bytes` starts with the request head. Until the head is complete the
-/// result is `Ok(None)`: read more, append, and call again. Then the request
+/// `bytes` starts with the request head, or with empty lines before it. Until
+/// the head is complete the result is `Ok(None)`: read more, append, and call again. Then the request
 /// is validated, the same-origin policy applied ([`AcceptPolicy::new`]),
 /// the `101` written, and a server [`Connection`] built and fed the bytes
 /// that followed the head.

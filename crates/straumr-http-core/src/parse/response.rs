@@ -287,20 +287,20 @@ impl<'a> ResponseHead<'a> {
     #[must_use]
     pub fn raw(&self) -> RawHead<'a> {
         let (head, fields, info) = self.parts();
-        let sl = info.start_line;
-        let bytes = head.get(..head_len(head, sl, fields)).unwrap_or(head);
+        let end = info.start_line;
+        let bytes = head.get(..head_len(head, end, fields)).unwrap_or(head);
         RawHead {
             bytes,
-            start_line: sl,
+            start_line: Span { start: 0, end },
             method: Span::default(),
             target: Span::default(),
             version: Span {
-                start: sl.start,
-                end: sl.start.saturating_add(8).min(sl.end),
+                start: 0,
+                end: end.min(8),
             },
             status: Span {
-                start: sl.start.saturating_add(9).min(sl.end),
-                end: sl.start.saturating_add(12).min(sl.end),
+                start: end.min(9),
+                end: end.min(12),
             },
             fields,
         }
@@ -419,14 +419,14 @@ pub fn parse_response_head<'a>(
 impl<'a> ParsedResponse<'a> {
     pub(crate) fn interpret(
         bytes: &'a [u8],
-        start: Span,
+        start_line: usize,
         fields: &'a [FieldSpan],
         limits: &Limits,
         request_method: Method,
     ) -> Result<Self, PeerError> {
         let connect = request_method == Method::CONNECT;
-        let info =
-            interpret_response(bytes, start, fields, limits, request_method.into(), connect)?;
+        let method = request_method.into();
+        let info = interpret_response(bytes, start_line, fields, limits, method, connect)?;
         Ok(Self {
             bytes,
             fields,
