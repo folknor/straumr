@@ -1523,12 +1523,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             self.peer_requested_crl = true;
         }
 
-        // RFC 8879 §3: the client advertises compress_certificate to
-        // indicate which algorithms it can decompress the server's
-        // Certificate under. Remember the offer; emission of
-        // CompressedCertificate is gated on the intersection with our
-        // own `config.cert_compression_algorithms` being non-empty.
-
         (
             self.negotiated_server_cert_type,
             self.peer_offered_server_cert_type,
@@ -2192,14 +2186,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
                 }
             });
         });
-        // RFC 8879 §4: if the client advertised cert-compression and one
-        // of our preferred algorithms appears in its offer, wrap the
-        // Certificate body into a CompressedCertificate. The transcript
-        // sees the compressed wire bytes; this matches the BoringSSL /
-        // rustls convention. The plaintext `msg` is `[hs_type::CERTIFICATE
-        // || u24 len || body]`; we strip the 4-byte header and recompose
-        // a `[hs_type::COMPRESSED_CERTIFICATE || u24 len || ...]` message.
-
         self.core.emit_handshake(&msg);
     }
 
@@ -2240,14 +2226,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         body: &[u8],
         raw: &[u8],
     ) -> Result<(), Error> {
-        // RFC 8879 §4: a client we invited (our CertificateRequest carried
-        // `compress_certificate`) may answer with a CompressedCertificate
-        // (type 25). Decompress it here; the rest of this handler runs on
-        // the recovered Certificate body, and the transcript takes the
-        // compressed wire bytes (`raw`), as on the client side. The
-        // bomb limits are the shared decoder's, identical to the server
-        // certificate direction.
-
+        // Nor a `CompressedCertificate` (RFC 8879): we never ask for one.
         if msg_type != hs_type::CERTIFICATE {
             return Err(Error::UnexpectedMessage);
         }

@@ -311,7 +311,6 @@ u16_id!(
         /// covers the CLIENT's mTLS `Certificate`. When a peer chooses one of
         /// the offered algorithms, it sends a `CompressedCertificate`
         /// handshake message (type 25) in place of `Certificate`.
-        #[expect(dead_code)]
         COMPRESS_CERTIFICATE = 0x001b,
         /// ClientHello padding (RFC 7685).
         PADDING = 0x0015,
@@ -375,7 +374,6 @@ u16_id!(
         /// CH wants to inherit verbatim; the server's decompression step
         /// substitutes the named outer extensions for this entry to
         /// reconstruct the canonical inner CH.
-        #[expect(dead_code)]
         ECH_OUTER_EXTENSIONS = 0xfd00,
     }
 );

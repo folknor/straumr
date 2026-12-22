@@ -705,9 +705,11 @@ impl<'a> PeerCertificates<'a> {
         self.peer_is_server
     }
 
-    /// The DER `OCSPResponse` the server stapled (RFC 6066 §8), unchecked
-    /// when [`verification`](Self::verification()) is `Unchecked`. `None` when
-    /// the server stapled nothing and on the server role.
+    /// The DER `OCSPResponse` the server stapled for its leaf (RFC 6066 §8),
+    /// unchecked when [`verification`](Self::verification()) is `Unchecked`.
+    /// `None` when there is none and on the server role. In TLS 1.3 a server
+    /// may also staple one on another certificate of the chain. Nothing judges
+    /// that one, and it does not show here.
     pub fn ocsp_response(&self) -> Option<&'a [u8]> {
         self.stapled.ocsp
     }
@@ -739,8 +741,8 @@ impl<'a> PeerCertificates<'a> {
 
     /// Checks a server against `policy` with the built-in checks, as if the
     /// handshake had been configured with it: path, validity and usage, the
-    /// service name, and what the server stapled (its OCSP response and its
-    /// CRL), all at [`verification_time`](Self::verification_time()).
+    /// service name, and what the server stapled on its leaf (the OCSP response
+    /// and the CRL), all at [`verification_time`](Self::verification_time()).
     ///
     /// A stapled CRL counts beside those of `policy`. One that cannot be read
     /// fails a check that nothing else fails, with

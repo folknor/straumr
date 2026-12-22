@@ -66,6 +66,9 @@ pub enum AlertDescription {
     UnsupportedExtension,
     /// `unrecognized_name` (112).
     UnrecognizedName,
+    /// `bad_certificate_status_response` (113) - RFC 6066 §8 and RFC 8446 §6.2:
+    /// the server's OCSP response is invalid or not acceptable.
+    BadCertificateStatusResponse,
     /// `no_application_protocol` (120).
     NoApplicationProtocol,
     /// `certificate_required` (116) - RFC 8446 §6: server demanded a client
@@ -115,6 +118,7 @@ impl AlertDescription {
             AlertDescription::MissingExtension => 109,
             AlertDescription::UnsupportedExtension => 110,
             AlertDescription::UnrecognizedName => 112,
+            AlertDescription::BadCertificateStatusResponse => 113,
             AlertDescription::NoApplicationProtocol => 120,
             AlertDescription::CertificateRequired => 116,
             AlertDescription::UserCanceled => 90,
@@ -147,6 +151,7 @@ impl AlertDescription {
             109 => AlertDescription::MissingExtension,
             110 => AlertDescription::UnsupportedExtension,
             112 => AlertDescription::UnrecognizedName,
+            113 => AlertDescription::BadCertificateStatusResponse,
             120 => AlertDescription::NoApplicationProtocol,
             116 => AlertDescription::CertificateRequired,
             90 => AlertDescription::UserCanceled,
@@ -218,10 +223,11 @@ pub enum Error {
     /// The peer's ALPN list contains nothing acceptable. Maps to
     /// `no_application_protocol` (RFC 7301).
     NoApplicationProtocol,
-    /// The server answered with an extension this client never offered, or
-    /// one that may not appear in that message at all (RFC 8446 §4.2:
-    /// "Upon receiving such an extension, an endpoint MUST abort the
-    /// handshake with an unsupported_extension alert"). Maps to
+    /// The server answered with an extension this client did not send (RFC
+    /// 8446 §4.2: "Upon receiving such an extension, an endpoint MUST abort
+    /// the handshake with an unsupported_extension alert"). In TLS 1.3 one that
+    /// was sent but has no place in the message is
+    /// [`IllegalParameter`](Self::IllegalParameter). Maps to
     /// `unsupported_extension`.
     UnsupportedExtension,
     /// A handshake message lacks an extension the specification makes
@@ -267,10 +273,13 @@ pub enum Error {
     /// [`Config::crls`](crate::tls::Config::crls) (or a stapled one) lists
     /// it. Maps to `certificate_revoked` (44).
     CertificateRevoked,
-    /// A stapled OCSP response is malformed, signed by an unrecognised
-    /// authority, outside its validity window, or reports `unknown` for the
-    /// leaf certificate. Maps to `bad_certificate` - the staple cannot be
-    /// trusted, so the chain cannot be admitted under stapling.
+    /// The OCSP response stapled on the leaf is malformed, signed by an
+    /// unrecognised authority, outside its validity window, or reports
+    /// `unknown` for the leaf. The staple cannot be trusted, so the chain
+    /// cannot be admitted under stapling. A fault in the TLS framing around it
+    /// is [`Decode`](Self::Decode) or
+    /// [`IllegalParameter`](Self::IllegalParameter). Maps to
+    /// `bad_certificate_status_response` (113).
     OcspResponseInvalid,
     /// A CRL the server stapled at this client's
     /// [request](crate::tls::ConfigBuilder::request_stapled_crl) cannot be
@@ -450,8 +459,8 @@ impl Error {
             Self::BadCertificate
             | Self::PathLimit
             | Self::CertificateNameMismatch
-            | Self::OcspResponseInvalid
             | Self::StapledCrlInvalid(_) => A::BadCertificate,
+            Self::OcspResponseInvalid => A::BadCertificateStatusResponse,
             Self::UnknownIssuer | Self::SelfSignedCertificate => A::UnknownCa,
             Self::CertificateExpired => A::CertificateExpired,
             Self::CertificateRevoked => A::CertificateRevoked,
@@ -513,6 +522,7 @@ mod tests {
             (Error::InappropriateFallback, 86),
             (Error::MissingExtension, 109),
             (Error::UnsupportedExtension, 110),
+            (Error::OcspResponseInvalid, 113),
         ] {
             assert_eq!(error.alert(), A::from_u8(code));
             assert_eq!(error.alert().as_u8(), code);

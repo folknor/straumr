@@ -20,8 +20,8 @@
 //! keys in both directions (the `server_certificate_type` /
 //! `client_certificate_type` extensions, negotiated in the ServerHello; a
 //! `Certificate` then carries a bare `SubjectPublicKeyInfo` instead of a
-//! chain, and the server's key is authenticated against the
-//! [`ClientConfig12::add_expected_raw_public_key`] allowlist). The abbreviated resumed
+//! chain, and the server's key is authenticated against the keys of
+//! [`crate::tls::ConfigBuilder::add_expected_raw_public_key`]). The abbreviated resumed
 //! handshake (RFC 5077 §3.4) skips Certificate / SKE / SHDone on both sides.
 //! Session resumption via the legacy `session_id` cache is not implemented:
 //! only a `session_ticket` carries resumable state. When we present a ticket

@@ -63,10 +63,6 @@ impl<'a> CertificateList<'a> {
         self.0.len()
     }
 
-    pub(crate) fn leaf_extensions(&self) -> Option<&[RawExtension]> {
-        self.0.first().map(|leaf| leaf.extensions.as_slice())
-    }
-
     /// Each entry's extensions, leaf first.
     pub(crate) fn extensions(&self) -> impl Iterator<Item = &[RawExtension]> {
         self.0.iter().map(|entry| entry.extensions.as_slice())
@@ -104,8 +100,7 @@ mod tests {
             0, 0, 0, 16, 0, 0, 1, 42, 0, 0, 0, 0, 1, 43, 0, 4, 0, 5, 0, 0,
         ];
         let list = CertificateList::decode(&body, Tls13Server).unwrap();
-        assert!(list.leaf_extensions().unwrap().is_empty());
-        assert_eq!(list.0[1].extensions.len(), 1);
+        assert!(list.extensions().map(<[_]>::len).eq([0, 1]));
         assert_eq!(list.into_chain(), [[42], [43]]);
         assert_eq!(
             CertificateList::decode(&body, Tls13Client).err(),

@@ -2,8 +2,12 @@
 
 A Rust TLS client and server with a sans-I/O core. Both roles are always
 available. The defaults enable `webpki-roots` and `public-suffix`.
-With `native-roots`, the configured trust store also loads the Linux system
-bundle. An explicit `RootCertStore::new()` starts empty.
+With `native-roots`, the configured trust store also loads the root bundle and
+certificate directories of the system, and fails if they give no usable root.
+Only Unix systems have them: elsewhere, as on
+Windows, the feature adds nothing unless `SSL_CERT_FILE` or `SSL_CERT_DIR` names
+a source. An explicit
+`RootCertStore::new()` starts empty.
 
 ```rust,no_run
 use straumr_tls::{TlsStream, tls::{Config, Connection, RootCertStore}};
@@ -126,8 +130,17 @@ The default ureq connector uses only the bundled Mozilla roots. Without
 `webpki-roots`, supply a trust source explicitly. To extend a single source,
 start with `RootCertStore::mozilla()` or `RootCertStore::native()?` and call
 `add_pem` once per private certificate. The native loader reads the first
-installed Linux CA bundle and skips unsupported entries. Use `configured()`
-for the union of all enabled sources.
+installed CA bundle and the hashed certificate directories, and skips
+unsupported entries. On Windows, which has neither, `native()` fails unless one
+of the two variables names a source. Use
+`configured()` for the union of all enabled sources, which is an error if it
+holds no root.
+
+None of these stores knows what Windows or macOS trusts or distrusts. A root
+installed only in the Windows certificate store or the macOS keychain is missing
+from them, and a certificate the machine
+distrusts can still pass, below the Mozilla roots too. `SystemTrust`, below,
+lets the machine decide.
 
 The client configuration normalizes a DNS name with IDNA and drops one
 terminal dot. Supply IP addresses without URL brackets. Only DNS names
@@ -167,8 +180,9 @@ The issuing anchor's own dates are outside the path. CRLs are opt-in per
 issuer. An issuer no configured or stapled CRL names is not checked. Once one
 names it, a usable CRL must decide: signed by the issuer under the policy,
 current, with a CRL number, from an issuer whose key usage allows CRL
-signing. If none is usable the path fails. A supplied OCSP staple must
-validate. A stapled CRL must be one `CrlStore::add_der` takes, even when the
+signing. If none is usable the path fails. An OCSP response stapled on the leaf
+must validate. Of one that a TLS 1.3 server staples on another certificate only
+the TLS framing is checked: it is neither read nor judged. A stapled CRL must be one `CrlStore::add_der` takes, even when the
 leaf is pinned or another CRL is usable: malformed, or with a critical
 extension the crate does not know, a delta indicator or an issuing distribution
 point, it refuses the server, with `StapledCrlInvalid` if nothing else is

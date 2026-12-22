@@ -41,7 +41,10 @@ impl RootCertStore {
             .clone()
     }
 
-    /// The installed system trust store, without bundled roots.
+    /// The installed root bundle, without the compiled-in roots. Fails where
+    /// there is none, which on Windows is always so unless the environment
+    /// names one, see
+    /// [`add_native_roots_reporting`](Self::add_native_roots_reporting).
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn native() -> std::io::Result<Self> {
         let mut roots = Self::new();
@@ -51,6 +54,17 @@ impl RootCertStore {
 
     /// Union of enabled sources. Feature unification may add sources.
     /// Use a source-specific constructor for a fixed trust policy.
+    ///
+    /// With `native-roots` it is an error, whatever else is enabled, if the
+    /// installed bundle and certificate directories give no usable root or a
+    /// named one cannot be read. Only Unix systems have known places for them:
+    /// elsewhere, as on Windows, the feature adds nothing unless
+    /// `SSL_CERT_FILE` or `SSL_CERT_DIR` names a source. A union without any
+    /// root is an error too.
+    ///
+    /// What Windows or macOS itself trusts or distrusts does not count, for
+    /// the compiled-in roots either. `SystemTrust`, with the `system-trust`
+    /// feature, asks the system.
     #[cfg_attr(not(feature = "native-roots"), allow(unused_mut))]
     pub fn configured() -> std::io::Result<Self> {
         #[cfg(feature = "webpki-roots")]
@@ -58,7 +72,13 @@ impl RootCertStore {
         #[cfg(not(feature = "webpki-roots"))]
         let mut roots = Self::new();
         #[cfg(feature = "native-roots")]
-        roots.add_native_roots()?;
+        native::add_if_expected(&mut roots, &native::Sources::from_env())?;
+        if roots.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no source of root certificates is compiled in for this platform",
+            ));
+        }
         Ok(roots)
     }
 
@@ -85,9 +105,10 @@ impl RootCertStore {
     /// 1. the file named by `SSL_CERT_FILE`, or else the first bundle file
     ///    of the known locations that can be read;
     /// 2. the hashed certificate directories named by `SSL_CERT_DIR`
-    ///    (separated by `:`), or else the known ones. Only files named like
-    ///    `c_rehash` names them (`5ad8a5d6.0`) count, so the bundle that
-    ///    usually sits in the same directory is not read twice.
+    ///    (separated as in `PATH`: by `:`, on Windows by `;`), or else the
+    ///    known ones. Only files named like `c_rehash` names them
+    ///    (`5ad8a5d6.0`) count, so the bundle that usually sits in the same
+    ///    directory is not read twice.
     ///
     /// A certificate found twice is added once. A file that cannot be read
     /// and a certificate that does not parse or is refused as an anchor are
@@ -97,6 +118,12 @@ impl RootCertStore {
     /// On macOS this reads the bundle file the system ships, not the trust
     /// settings of the keychains: roots an administrator added to or removed
     /// from the keychain are not seen.
+    ///
+    /// Windows, like any system but Unix, has no known locations, so only what
+    /// the variables name is read. Its certificate store is left alone: a list of the roots in it
+    /// would lack those Windows fetches on demand, and would lose what else it
+    /// knows about them, such as which certificates below them it distrusts.
+    /// `SystemTrust` asks Windows itself.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn add_native_roots_reporting(&mut self) -> NativeRoots {
         native::load(self, &native::Sources::from_env())
@@ -165,7 +192,11 @@ impl NativeRoots {
         if self.sources.is_empty() {
             return Err(Error::new(
                 ErrorKind::NotFound,
-                "no root certificate bundle or directory installed",
+                if cfg!(windows) {
+                    "Windows has no root certificate bundle (SystemTrust uses its own trust)"
+                } else {
+                    "no root certificate bundle or directory installed"
+                },
             ));
         }
         let mut why = alloc::string::String::from("no usable root certificate");
@@ -188,9 +219,15 @@ mod native {
         path::{Path, PathBuf},
     };
 
+    /// The known locations, which are those of Unix. Windows must not look
+    /// there: `/etc/ssl` is then a directory of the current drive, and where
+    /// nobody has made it, any user may and could put a root of their own in it.
+    const FILES: &[&str] = if cfg!(unix) { UNIX_FILES } else { &[] };
+    const DIRS: &[&str] = if cfg!(unix) { UNIX_DIRS } else { &[] };
+
     /// Bundle files, the first readable one wins. Most come from Go's
     /// `crypto/x509` and `openssl-probe`.
-    const FILES: &[&str] = &[
+    const UNIX_FILES: &[&str] = &[
         // Debian, Ubuntu, Gentoo, Arch (a link), Void
         "/etc/ssl/certs/ca-certificates.crt",
         // Fedora, RHEL 6
@@ -214,7 +251,7 @@ mod native {
     ];
 
     /// Hashed directories, all of them are read.
-    const DIRS: &[&str] = &[
+    const UNIX_DIRS: &[&str] = &[
         "/etc/ssl/certs",
         "/etc/pki/tls/certs",
         "/usr/local/share/certs",
@@ -251,6 +288,20 @@ mod native {
         }
     }
 
+    /// [`load`], where a system without any place to look has nothing to add
+    /// and nothing missing. That is decided by the sources, not by what was
+    /// read: places that turn out empty are a broken installation.
+    #[cfg(any(feature = "native-roots", test))]
+    pub(super) fn add_if_expected(
+        store: &mut RootCertStore,
+        sources: &Sources,
+    ) -> std::io::Result<()> {
+        if sources.files.is_empty() && sources.dirs.is_empty() {
+            return Ok(());
+        }
+        load(store, sources).into_result().map(|_| ())
+    }
+
     pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
         let mut out = NativeRoots::default();
         let mut staged = store.clone();
@@ -283,8 +334,11 @@ mod native {
             }
         }
         for dir in &sources.dirs {
-            let entries = match std::fs::read_dir(dir) {
-                Ok(entries) => entries,
+            // A listing that breaks off is no listing.
+            let listed: std::io::Result<Vec<PathBuf>> = std::fs::read_dir(dir)
+                .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect());
+            let mut names = match listed {
+                Ok(names) => names,
                 Err(e) if sources.explicit_dirs => return fail(out, "SSL_CERT_DIR", dir, e),
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => {
@@ -293,11 +347,7 @@ mod native {
                 }
             };
             out.sources.push(dir.clone());
-            let mut names: Vec<_> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(hashed))
-                .collect();
+            names.retain(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(hashed));
             names.sort();
             for path in names {
                 match read_hashed_file(&path) {
@@ -516,6 +566,70 @@ mod native {
             assert!(error.to_string().contains(&missing.display().to_string()));
         }
 
+        /// Only where there is no place to look may the native roots be left
+        /// out. A bundle that is missing, unreadable or empty stays an error
+        /// beside other roots, and changes nothing.
+        #[test]
+        fn native_roots_are_left_out_only_with_nowhere_to_look() {
+            let scratch = straumr_test_support::Scratch::new("expected");
+            let dir = scratch.path();
+            let (empty, bundle) = (dir.join("empty.pem"), dir.join("bundle.pem"));
+            std::fs::write(&empty, "").unwrap();
+            std::fs::write(&bundle, pem()).unwrap();
+            let missing = dir.join("missing");
+            let sources = |files: &[&PathBuf], dirs: &[&PathBuf], named: bool| Sources {
+                files: files.iter().copied().cloned().collect(),
+                first_file_only: !named,
+                dirs: dirs.iter().copied().cloned().collect(),
+                explicit_dirs: named,
+            };
+            let nowhere = sources(&[], &[], false);
+            for (sources, expected) in [
+                (&nowhere, Ok(0)),
+                (&sources(&[&bundle], &[], false), Ok(1)),
+                (&sources(&[&bundle], &[], true), Ok(1)),
+                (
+                    &sources(&[&missing], &[&missing], false),
+                    Err(ErrorKind::NotFound),
+                ),
+                (&sources(&[&missing], &[], true), Err(ErrorKind::NotFound)),
+                (&sources(&[], &[&missing], true), Err(ErrorKind::NotFound)),
+                (&sources(&[&empty], &[], false), Err(ErrorKind::InvalidData)),
+            ] {
+                let mut store = RootCertStore::new();
+                store
+                    .add_der(crate::der::pem_decode(&pem(), "CERTIFICATE").unwrap())
+                    .unwrap();
+                let result = add_if_expected(&mut store, sources);
+                assert_eq!(
+                    result.map(|()| store.len() - 1).map_err(|e| e.kind()),
+                    expected
+                );
+                if expected.is_err() {
+                    assert_eq!(store.len(), 1);
+                }
+            }
+            // Asked for alone they are never left out.
+            let alone = load(&mut RootCertStore::new(), &nowhere).into_result();
+            assert_eq!(alone.unwrap_err().kind(), ErrorKind::NotFound);
+        }
+
+        /// Naming one source leaves the other to the known locations, of
+        /// which only Unix has any.
+        #[test]
+        fn known_locations_are_those_of_unix() {
+            let named = [PathBuf::from("named")];
+            let sources = Sources::with_overrides(None, None);
+            assert_eq!(sources.files.is_empty(), !cfg!(unix));
+            assert_eq!(sources.dirs.is_empty(), !cfg!(unix));
+            let sources = Sources::with_overrides(Some(&named[0]), None);
+            assert_eq!(sources.files, named);
+            assert_eq!(sources.dirs.is_empty(), !cfg!(unix));
+            let sources = Sources::with_overrides(None, Some(&named));
+            assert_eq!(sources.files.is_empty(), !cfg!(unix));
+            assert_eq!(sources.dirs, named);
+        }
+
         /// A named file that is missing is reported, not silently passed.
         #[test]
         fn named_file_missing() {
@@ -551,6 +665,20 @@ mod tests {
             "loaded {loaded} of {} Mozilla certificates",
             webpki_root_certs::TLS_SERVER_ROOT_CERTS.len()
         );
+    }
+
+    /// The union is never empty: a store that trusts nobody would blame every
+    /// server for what this build lacks.
+    #[test]
+    fn configured_has_roots_or_fails() {
+        let result = super::RootCertStore::configured();
+        if let Ok(store) = &result {
+            assert!(!store.is_empty());
+        }
+        // With `native-roots` the rest is up to the host and its environment.
+        if cfg!(not(feature = "native-roots")) {
+            assert_eq!(result.is_ok(), cfg!(feature = "webpki-roots"));
+        }
     }
 
     #[cfg(all(feature = "native-roots", target_os = "linux"))]

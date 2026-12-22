@@ -819,6 +819,21 @@ fn zero_rtt_offer_then_hello_retry_request_resumes_without_early_data() {
         ),
         "no early data may be written after an HRR"
     );
+    // The server answers CH2, which no longer asked for early data.
+    let mut ee = alloc::vec![
+        crate::tls::codec::hs_type::ENCRYPTED_EXTENSIONS,
+        0,
+        0,
+        6,
+        0,
+        4
+    ];
+    ee.extend_from_slice(&ExtensionType::EARLY_DATA.0.to_be_bytes());
+    ee.extend_from_slice(&[0, 0]);
+    assert_eq!(
+        client.on_encrypted_extensions(crate::tls::codec::hs_type::ENCRYPTED_EXTENSIONS, &ee),
+        Err(Error::UnsupportedExtension)
+    );
 
     server.read_tls(&ch2_rec);
     server.process_new_packets().unwrap();
@@ -834,6 +849,75 @@ fn zero_rtt_offer_then_hello_retry_request_resumes_without_early_data() {
     server.read_tls(&c);
     server.process_new_packets().unwrap();
     assert_eq!(server.take_received_plaintext(), b"1-rtt");
+}
+
+/// RFC 8446 §4.2.10: early data was written for the protocol of the session it
+/// came from. A server that takes it and settles on another protocol has read
+/// it as something else, which the client does not let pass.
+#[test]
+fn accepted_early_data_goes_with_the_protocol_of_its_session() {
+    const H2: Option<&[u8]> = Some(b"h2");
+    const HTTP1: Option<&[u8]> = Some(b"http/1.1");
+    // What both sides speak on both connections, so that the server takes the
+    // early data, and what the client is made to remember of the first.
+    for (case, spoken, remembered) in [
+        (0u8, None, None),
+        (1, None, H2),
+        (2, H2, H2),
+        (3, H2, None),
+        (4, H2, HTTP1),
+    ] {
+        let accepted = spoken == remembered;
+        let protocols: Vec<Vec<u8>> = spoken.iter().map(|p| p.to_vec()).collect();
+        let connect = |session: Option<crate::tls::conn::StoredSession>| {
+            let (server_config, cert_der) = rsa_server();
+            let server_config = server_config
+                .configure(|opts| {
+                    opts.ticket_key = Some(crate::tls::Secret32::new([0x7cu8; 32]));
+                    opts.alpn_protocols.clone_from(&protocols);
+                })
+                .with_max_early_data(16384);
+            let mut roots = RootCertStore::new();
+            roots.add_der(cert_der).unwrap();
+            // A seed for each case: servers share a replay window, which
+            // refuses one session twice.
+            let seed = [b'a', case, u8::from(session.is_some())];
+            let mut crng = HmacDrbg::<Sha256>::new(&seed, b"client", &[]);
+            let srng = HmacDrbg::<Sha256>::new(&seed, b"server", &[]);
+            let config =
+                client_config(roots).configure(|opts| opts.alpn_protocols.clone_from(&protocols));
+            let config = match session {
+                Some(session) => config.with_session(session),
+                None => config,
+            };
+            let client = ClientConnection::new_with_offer(
+                config,
+                loopback(),
+                &mut crng,
+                &[CipherSuite::AES_128_GCM_SHA256],
+                &[NamedGroup::X25519],
+            );
+            (client, ServerConnection::new(server_config, srng))
+        };
+        let (mut client, mut server) = connect(None);
+        try_drive_pair(&mut client, &mut server).unwrap();
+        let mut session = client.take_session().unwrap();
+        assert_eq!(session.negotiated_alpn.as_deref(), spoken);
+        session.negotiated_alpn = remembered.map(<[u8]>::to_vec);
+
+        let (mut client, mut server) = connect(Some(session));
+        client.write_early_data(b"early").unwrap();
+        if accepted {
+            try_drive_pair(&mut client, &mut server).unwrap();
+        } else {
+            assert_eq!(
+                drive_until_client_error(&mut client, &mut server),
+                Error::IllegalParameter
+            );
+        }
+        assert!(server.early_data_accepted());
+        assert_eq!(client.early_data_accepted(), accepted, "case {case}");
+    }
 }
 
 fn zero_rtt_with_limits(original: Option<u16>, current: Option<u16>, oversized: bool) {

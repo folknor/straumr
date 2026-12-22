@@ -54,9 +54,10 @@ mod windows;
 /// of the list of faults Security.framework gives, which Apple does not
 /// document; a list that looks different is a refusal.
 ///
-/// With platform trust on Windows or macOS, other roots, CRLs,
-/// raw keys, a fixed time or a changed signature policy in the same
-/// configuration make `Connection::client` fail.
+/// With platform trust on Windows or macOS, other trust settings in the same
+/// configuration, such as roots, CRLs, raw keys, a fixed time or a changed
+/// signature policy, make [`ConfigBuilder::build`] fail with
+/// [`PlatformVerifierConflict`](crate::tls::ConfigError::PlatformVerifierConflict).
 #[derive(Clone)]
 pub struct SystemTrust(Backend);
 

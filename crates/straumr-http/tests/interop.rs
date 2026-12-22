@@ -407,8 +407,8 @@ lines.on("close",()=>process.exit(0))
             .into(),
             ..peer.config()
         };
-        // Not the default policy: with `native-roots` that needs a bundle of
-        // the system's, and Windows has none, which is another failure.
+        // Not the default policy: with `native-roots` that depends on the root
+        // bundle of the host, whose absence can be another failure.
         let mozilla = TlsPolicy::with_roots(RootCertStore::mozilla());
         cfg.connector = Arc::new(Direct(mozilla));
         let refused = BlockingClient::new(cfg.clone()).send(peer.get("/"));

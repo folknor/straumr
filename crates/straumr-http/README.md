@@ -10,10 +10,11 @@ Mozilla roots. For a Tokio-only client, disable default features and enable
 `high-level-client` and `tokio`, plus the roots you need. The blocking client
 and the synchronous upload reader adapter require `blocking`. The HTTP engines
 are available with neither driver. The
-`native-roots` feature adds the system's root bundle, and where none is found
-the default policy fails every TLS connection. That is so on Windows, whose
-certificate store it does not read, unless `SSL_CERT_FILE` or `SSL_CERT_DIR`
-names one. Enabled root sources combine across the dependency graph. For a fixed trust policy, build a
+`native-roots` feature adds the root bundle and certificate directories of the
+system, and where they give no usable root the default policy fails every TLS
+connection. Only Unix systems have them: elsewhere, as on Windows, the feature adds nothing unless `SSL_CERT_FILE` or
+`SSL_CERT_DIR` names one. It does not read the Windows certificate store. Without any root source every TLS
+connection of the default policy fails as well. Enabled root sources combine across the dependency graph. For a fixed trust policy, build a
 `straumr_tls::tls::RootCertStore`, add extra roots with `add_der` or `add_pem`
 and set `Config::connector` to `Arc::new(Direct(TlsPolicy::with_roots(roots)))`.
 With the `system-trust` feature, `TlsPolicy::with_system_trust` lets the system

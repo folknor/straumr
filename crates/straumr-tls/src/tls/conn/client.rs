@@ -274,6 +274,9 @@ pub struct ClientConnection {
     /// one of these is a protocol violation - the server already had a
     /// usable share - and the client MUST abort with `illegal_parameter`.
     ch1_share_groups: Vec<NamedGroup>,
+    /// The extensions of the last ClientHello sent, which are the ones the
+    /// server may answer (RFC 8446 §4.2).
+    offered_extensions: Vec<ExtensionType>,
     hrr: Option<HrrSelection>,
     /// The group of the server's `key_share`, once the ServerHello fixed it.
     negotiated_group: Option<NamedGroup>,
@@ -422,6 +425,7 @@ impl ReceivedSessionTicket {
         // Look up an optional early_data extension (type 0x002a).
         let mut max_early_data_size = None;
         for (ty, body) in &nst.extensions {
+            ext::check_request(*ty, ext::ServerMessage::NewSessionTicket)?;
             if *ty == ExtensionType::EARLY_DATA {
                 if body.len() != 4 {
                     return Err(Error::Decode);
@@ -839,6 +843,7 @@ impl ClientConnection {
                 .filter(|g| share_groups.is_empty() || share_groups.contains(g))
                 .filter(|g| NamedGroup::TLS13.contains(g))
                 .collect(),
+            offered_extensions: Vec::new(),
             hrr: None,
             negotiated_group: None,
 
@@ -911,8 +916,9 @@ impl ClientConnection {
             }
         }
         conn.prepare_key_shares(groups, share_groups);
-        let hello =
+        let (hello, offered) =
             conn.build_client_hello(random, &effective_suites, groups, share_groups, &[], None)?;
+        conn.offered_extensions = offered;
 
         // Pre-set the transcript alg so the CH update settles the
         // ClientEarlyTrafficSecret derivation below at the right hash.
@@ -964,7 +970,7 @@ impl ClientConnection {
     /// external PSKs), also adds a `pre_shared_key` extension whose binders
     /// are computed over the truncated ClientHello and patched in place. The
     /// returned bytes are ready to emit to the wire and to feed to the
-    /// transcript.
+    /// transcript. With them come the types of the extensions they carry.
     ///
     /// `hrr_transcript` is `None` for the first ClientHello and `Some(bytes)`
     /// when building the retry ClientHello after a HelloRetryRequest, where
@@ -982,7 +988,7 @@ impl ClientConnection {
         share_only: &[NamedGroup],
         extra_extensions: &[crate::tls::codec::RawExtension],
         hrr_transcript: Option<&[u8]>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(Vec<u8>, Vec<ExtensionType>), Error> {
         let offer_tls12 = self.offer_tls12;
         // The caller prepares key shares before building the hello.
         let mut key_shares = Vec::new();
@@ -1092,11 +1098,6 @@ impl ClientConnection {
                 &self.config.common.client_cert_type_preference,
             ));
         }
-        // RFC 8879 §3: `compress_certificate`. Advertise the algorithms we
-        // can decompress (the configured list, less anything this build
-        // does not implement). Suppressed when nothing is left (caller
-        // opted out).
-
         extensions.extend_from_slice(extra_extensions);
 
         // RFC 8446 §4.2.9: `psk_key_exchange_modes` names the modes this
@@ -1151,6 +1152,7 @@ impl ClientConnection {
             binders_len = len;
         }
 
+        let offered = extensions.iter().map(|(ty, _)| *ty).collect();
         // `try_encode` rather than `encode`: the extension list can carry
         // peer-influenced bytes - an HRR `cookie` echoed verbatim and a
         // server-issued session ticket - so an overlong hello must surface as
@@ -1178,7 +1180,7 @@ impl ClientConnection {
                 hrr_transcript.unwrap_or(&[]),
             );
         }
-        Ok(bytes)
+        Ok((bytes, offered))
     }
 
     /// Computes the obfuscated ticket age (RFC 8446 §4.2.11.1): elapsed
@@ -1535,20 +1537,7 @@ impl ClientConnection {
             return Err(Error::UnsupportedVersion);
         }
 
-        // RFC 8446 §4.1.3 / §4.2: a TLS 1.3 ServerHello carries only
-        // `key_share`, `pre_shared_key` and `supported_versions` - every one
-        // of which we offered. Anything else is an extension we never asked
-        // for, and the client MUST abort with `unsupported_extension`.
-        if sh.extensions.iter().any(|(ty, _)| {
-            !matches!(
-                *ty,
-                ExtensionType::KEY_SHARE
-                    | ExtensionType::PRE_SHARED_KEY
-                    | ExtensionType::SUPPORTED_VERSIONS
-            )
-        }) {
-            return Err(Error::UnsupportedExtension);
-        }
+        self.check_responses(&sh.extensions, ext::ServerMessage::ServerHello)?;
 
         // RFC 8446 §4.1.3: the ServerHello MUST echo `legacy_session_id` from
         // the ClientHello verbatim. This client offers an empty one unless it
@@ -1740,6 +1729,18 @@ impl ClientConnection {
         Ok(())
     }
 
+    /// Whether every one of these extensions answers our last hello and has a
+    /// place in `message`.
+    fn check_responses(
+        &self,
+        extensions: &[crate::tls::codec::RawExtension],
+        message: ext::ServerMessage,
+    ) -> Result<(), Error> {
+        extensions
+            .iter()
+            .try_for_each(|(ty, _)| ext::check_response(*ty, &self.offered_extensions, message))
+    }
+
     /// Handles a HelloRetryRequest (RFC 8446 §4.1.4): rewrites the transcript
     /// with the synthetic `message_hash`, validates the selected group is one
     /// we offered, and re-emits ClientHello2 narrowed to that group (echoing
@@ -1751,21 +1752,7 @@ impl ClientConnection {
             return Err(Error::UnexpectedMessage);
         }
 
-        // RFC 8446 §4.1.4 / §4.2: a HelloRetryRequest may carry only
-        // `key_share`, `cookie`, and `supported_versions`. Anything else is an
-        // unsolicited extension: abort with `unsupported_extension`.
-        if hrr.extensions.iter().any(|(ty, _)| {
-            let allowed = matches!(
-                *ty,
-                ExtensionType::KEY_SHARE
-                    | ExtensionType::SUPPORTED_VERSIONS
-                    | ExtensionType::COOKIE
-            );
-
-            !allowed
-        }) {
-            return Err(Error::UnsupportedExtension);
-        }
+        self.check_responses(&hrr.extensions, ext::ServerMessage::HelloRetryRequest)?;
 
         // RFC 8446 §4.1.4: like the real ServerHello, the HRR MUST echo
         // `legacy_session_id` from the ClientHello verbatim; anything else
@@ -1884,7 +1871,7 @@ impl ClientConnection {
         let extras: alloc::vec::Vec<crate::tls::codec::RawExtension> =
             cookie_ext.into_iter().collect();
 
-        let ch2_wire = self.build_client_hello(
+        let (ch2_wire, offered) = self.build_client_hello(
             self.client_random,
             &self.offered_suites.clone(),
             &self.offered_groups.clone(),
@@ -1893,6 +1880,7 @@ impl ClientConnection {
             Some(self.core.transcript.buffered_bytes()),
         )?;
         self.core.emit_handshake(&ch2_wire);
+        self.offered_extensions = offered;
         self.hrr = Some(HrrSelection {
             suite: hrr.cipher_suite,
             group: selected_group,
@@ -2045,81 +2033,29 @@ impl ClientConnection {
         if msg_type != hs_type::ENCRYPTED_EXTENSIONS {
             return Err(Error::UnexpectedMessage);
         }
-        // Parse the EE body to extract ALPN and early_data, ignoring others.
-        // The handshake body lives in raw[4..] (4-byte header).
+        // RFC 8446 §4.3.1: the message is exactly the extensions vector;
+        // trailing bytes are a malformed message, not padding. It follows the
+        // 4-byte handshake header.
+        let mut c = ReadCursor::new(raw.get(4..).ok_or(Error::Decode)?);
+        let block = c.vec_u16()?;
+        c.expect_empty()?;
+        let extensions = crate::tls::codec::parse_extensions(block)?;
+        self.check_responses(&extensions, ext::ServerMessage::EncryptedExtensions)?;
         let mut early_data_in_ee = false;
-        // RFC 8446 §4.2: "Implementations MUST NOT send extension responses
-        // if the remote endpoint did not send the corresponding extension
-        // requests ... Upon receiving such an extension, an endpoint MUST
-        // abort the handshake with an unsupported_extension alert." Which
-        // EE-legal extensions this ClientHello offered (the §4.2 table
-        // limits what may appear in EncryptedExtensions at all):
-
-        let sni_offered = super::common::sni_host_name(self.server_name.as_ref()).is_some();
-        let alpn_offered = !self.config.common.alpn_protocols.is_empty();
-        let rsl_offered = self.config.common.record_size_limit.is_some();
-        let sct_offered = !self
-            .config
-            .common
-            .server_cert_type_preference
-            .is_x509_only();
-        let cct_offered = !self
-            .config
-            .common
-            .client_cert_type_preference
-            .is_x509_only();
-        // An extension type we never handle is reported only once the walk
-        // is done: the extension-count cap below has to trip first on an
-        // over-long list, whatever it is padded with.
-        let mut unknown_extension = false;
-        if raw.len() >= 4 {
-            let body = &raw[4..];
-            let mut c = ReadCursor::new(body);
-            let exts_bytes = c.vec_u16()?;
-            // RFC 8446 §4.3.1: the body is exactly the extensions vector;
-            // trailing bytes are a malformed message, not padding.
-            c.expect_empty()?;
-            let mut ec = ReadCursor::new(exts_bytes);
-            // RFC 8446 §4.2: every extension type may appear at most once
-            // in a single handshake message. Track types we've seen and
-            // reject duplicates with `illegal_parameter`.
-            let mut seen: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
-            while !ec.is_empty() {
-                let ty = ec.u16()?;
-                let ext_body = ec.vec_u16()?;
-                // RFC 8446 §4.2: cap the extension count so the linear
-                // `seen.contains` duplicate scan below stays linear overall
-                // rather than going quadratic on attacker-controlled input
-                // (the EE body is bounded only by the 128 KiB reassembly cap,
-                // which permits ~32k minimal extensions → ~5e8 comparisons).
-                // Mirrors the shared `parse_extensions` ceiling.
-                if seen.len() >= crate::tls::limits::MAX_EXTENSIONS {
-                    return Err(Error::Decode);
-                }
-                if seen.contains(&ty) {
-                    return Err(Error::IllegalParameter);
-                }
-                seen.push(ty);
-                let solicited = match ExtensionType(ty) {
-                    ExtensionType::SERVER_NAME => sni_offered,
-                    ExtensionType::SUPPORTED_GROUPS => true,
-                    ExtensionType::ALPN => alpn_offered,
-                    ExtensionType::RECORD_SIZE_LIMIT => rsl_offered,
-                    // Offered-or-not is decided by the 0-RTT state checked in
-                    // the `early_data` branch below.
-                    ExtensionType::EARLY_DATA => true,
-                    ExtensionType::SERVER_CERTIFICATE_TYPE => sct_offered,
-                    ExtensionType::CLIENT_CERTIFICATE_TYPE => cct_offered,
-                    ExtensionType::ENCRYPTED_CLIENT_HELLO => false,
-                    _ => {
-                        unknown_extension = true;
-                        continue;
+        for (ty, ext_body) in &extensions {
+            match *ty {
+                // RFC 6066 §3: the acknowledgement is empty.
+                ExtensionType::SERVER_NAME => {
+                    if !ext_body.is_empty() {
+                        return Err(Error::Decode);
                     }
-                };
-                if !solicited {
-                    return Err(Error::UnsupportedExtension);
                 }
-                if ty == crate::tls::codec::ExtensionType::ALPN.0 {
+                // The server's own groups are for a later connection (RFC 8446
+                // §4.2.7), which we do not use them for.
+                ExtensionType::SUPPORTED_GROUPS => {
+                    ext::parse_supported_groups(ext_body)?;
+                }
+                ExtensionType::ALPN => {
                     let names = ext::parse_alpn(ext_body)?;
                     if names.len() != 1 {
                         // RFC 7301: server MUST select exactly one protocol.
@@ -2136,7 +2072,8 @@ impl ClientConnection {
                         return Err(Error::IllegalParameter);
                     }
                     self.alpn_negotiated = Some(names.into_iter().next().unwrap());
-                } else if ty == crate::tls::codec::ExtensionType::RECORD_SIZE_LIMIT.0 {
+                }
+                ExtensionType::RECORD_SIZE_LIMIT => {
                     let limit = ext::parse_record_size_limit(ext_body)?;
                     self.core.set_peer_record_size_limit(limit);
                     self.core.confirm_record_limit(
@@ -2145,11 +2082,12 @@ impl ClientConnection {
                             .record_size_limit
                             .ok_or(Error::UnsupportedExtension)?,
                     )?;
-                } else if ty == crate::tls::codec::ExtensionType::EARLY_DATA.0 {
+                }
+                ExtensionType::EARLY_DATA => {
                     // In EE, early_data is empty and signals acceptance of
                     // the client's 0-RTT offer.
                     if !ext_body.is_empty() {
-                        return Err(Error::IllegalParameter);
+                        return Err(Error::Decode);
                     }
                     let EarlyData::Offered { suite, .. } = self.early else {
                         return Err(Error::IllegalParameter);
@@ -2175,14 +2113,16 @@ impl ClientConnection {
                         return Err(Error::IllegalParameter);
                     }
                     early_data_in_ee = true;
-                } else if ty == crate::tls::codec::ExtensionType::SERVER_CERTIFICATE_TYPE.0 {
+                }
+                ExtensionType::SERVER_CERTIFICATE_TYPE => {
                     // RFC 7250 §4.2 server reply: a single byte picking the
                     // cert type for the server's leaf. Must be in our offer.
                     self.negotiated_server_cert_type = ext::parse_cert_type_selection(
                         ext_body,
                         &self.config.common.server_cert_type_preference,
                     )?;
-                } else if ty == crate::tls::codec::ExtensionType::CLIENT_CERTIFICATE_TYPE.0 {
+                }
+                ExtensionType::CLIENT_CERTIFICATE_TYPE => {
                     // RFC 7250 §4.2 server reply for the mTLS leaf. Must be
                     // in our offer.
                     self.negotiated_client_cert_type = ext::parse_cert_type_selection(
@@ -2190,10 +2130,21 @@ impl ClientConnection {
                         &self.config.common.client_cert_type_preference,
                     )?;
                 }
+                // `check_responses` lets no other through.
+                _ => return Err(Error::IllegalParameter),
             }
         }
-        if unknown_extension {
-            return Err(Error::UnsupportedExtension);
+        // RFC 8446 §4.2.10: nor may the server take early data and select
+        // another protocol than the one of the session, in which the data was
+        // written. Known only now: the two extensions come in any order.
+        if early_data_in_ee
+            && self
+                .config
+                .session
+                .as_ref()
+                .is_none_or(|s| s.negotiated_alpn != self.alpn_negotiated)
+        {
+            return Err(Error::IllegalParameter);
         }
         // RFC 7250 §4.2: a server that omits `server_certificate_type` from
         // EncryptedExtensions has selected X.509 (the absence *is* the
@@ -2202,8 +2153,10 @@ impl ClientConnection {
         // about to authenticate with a certificate type we never offered
         // - fail closed rather than try to read its leaf as X.509. Mirrors
         // the TLS 1.2 client. (An explicit selection outside our offer was
-        // already `illegal_parameter` in the walk above.)
-        if self.negotiated_server_cert_type == CertType::X509
+        // already `illegal_parameter` in the walk above.) Under a PSK the server
+        // sends no certificate, so its silence selects nothing.
+        if self.psk.mode().is_none()
+            && self.negotiated_server_cert_type == CertType::X509
             && !self
                 .config
                 .common
@@ -2254,9 +2207,6 @@ impl ClientConnection {
     ) -> Result<(), Error> {
         // mTLS: the server's `CertificateRequest` may precede `Certificate`.
         if msg_type == hs_type::CERTIFICATE_REQUEST {
-            // RFC 8446 §4.3.2: certificate_request_context is empty in
-            // handshake auth; we ignore the extensions list contents (just
-            // parse for structure) and remember that the server asked.
             // RFC 8446 §4.3.2: at most one CertificateRequest precedes the
             // server `Certificate` in the handshake flow. A second one here
             // is a protocol violation - reject it like any other unexpected
@@ -2266,77 +2216,52 @@ impl ClientConnection {
             }
             let cr = super::peer::parse_certificate_request_13(body)?;
             self.cr_signature_algorithms = cr.signature_algorithms;
-            // RFC 8879 §3: the algorithms the server can decompress our
-            // Certificate under.
-
             self.cert_request_received = true;
             self.core.transcript.update(raw);
             // Stay in WaitCertificate - Certificate is the next message.
             return Ok(());
         }
-        // RFC 8879: a peer may compress its `Certificate` and send it as
-        // `CompressedCertificate` (type 25) instead. Decompress in place;
-        // the rest of this handler then runs on the recovered Certificate
-        // body. The wire bytes that go into the transcript are the
-        // compressed message (`raw`) - matching the BoringSSL / rustls
-        // convention since both peers can reproduce that consistently.
-
+        // Nor a `CompressedCertificate` (RFC 8879): we never offer it.
         if msg_type != hs_type::CERTIFICATE {
             return Err(Error::UnexpectedMessage);
         }
         let entries = CertificateList::decode(body, CertificateFormat::Tls13Server)?;
-        // A CRL we did not ask for is refused as RFC 8446 §4.2 has it. One we
-        // asked for belongs to an X.509 leaf: anywhere else it would be
-        // evidence nobody looks at.
+        // RFC 8446 §4.4.2.4: an empty list from a server is `decode_error`.
+        if entries.len() == 0 {
+            return Err(Error::Decode);
+        }
         let raw_key = self.negotiated_server_cert_type == CertType::RawPublicKey;
-        for (index, extensions) in entries.extensions().enumerate() {
-            if ext::find(extensions, ExtensionType::STAPLED_CRL).is_none() {
-                continue;
-            }
-            if !self.config.common.request_stapled_crl {
-                return Err(Error::UnsupportedExtension);
-            }
-            if raw_key || index > 0 {
-                return Err(Error::IllegalParameter);
-            }
-        }
-        let exts = entries.leaf_extensions().ok_or(Error::BadCertificate)?;
-        // RFC 7250 §4.2: when RawPublicKey is the negotiated server-cert
-        // type, the CertificateEntry list MUST have exactly one entry and
-        // its body is the bare `SubjectPublicKeyInfo` DER (no X.509
-        // wrapping, no chain, and a stapled OCSP response doesn't apply
-        // - we ignore one that might be present rather than treat it
-        // as authoritative).
-        if raw_key {
-            if entries.len() != 1 {
-                return Err(Error::BadCertificate);
-            }
-            self.peer_stapled_crl = None;
-            self.peer_ocsp_response = None;
-            self.cert_chain = crate::tls::CertChain::new(entries.into_chain());
-            self.core.transcript.update(raw);
-            self.state = State::WaitCertificateVerify;
-            return Ok(());
-        }
-        // The TLS 1.3 `Certificate` message carries per-cert extensions
-        // (RFC 8446 §4.4.2). We recognise two on the leaf entry: the
-        // RFC 6066 §8 `status_request` (stapled OCSP response) and the
-        // crate-private `STAPLED_CRL`. Both are kept as they came: only
-        // `judge_server` knows whether and against what they are judged.
+        // The leaf's staples are kept as they came: only `judge_server` knows
+        // whether and against what they are judged.
         let mut stapled_crl: Option<Vec<u8>> = None;
         let mut stapled_ocsp: Option<Vec<u8>> = None;
-        for (ty, data) in exts {
-            if *ty == crate::tls::codec::ExtensionType::STAPLED_CRL {
-                stapled_crl = Some(data.clone());
-            } else if *ty == crate::tls::codec::ExtensionType::STATUS_REQUEST {
-                // RFC 8446 §4.4.2.1: the leaf's `status_request`
-                // extension body is the RFC 6066 `CertificateStatus`
-                // shape (u8 status_type ‖ u24-len response). Decode lazily;
-                // a malformed body fails the handshake.
-                let ocsp =
-                    ext::parse_certificate_status(data).map_err(|_| Error::OcspResponseInvalid)?;
-                stapled_ocsp = Some(ocsp);
+        for (index, extensions) in entries.extensions().enumerate() {
+            self.check_responses(extensions, ext::ServerMessage::Certificate)?;
+            for (ty, data) in extensions {
+                match *ty {
+                    // Staples speak of certificates. Beside a raw public key
+                    // they would be evidence nobody looks at.
+                    _ if raw_key => return Err(Error::IllegalParameter),
+                    // RFC 8446 §4.4.2.1 allows an OCSP response on every
+                    // certificate. Of those after the leaf only the TLS
+                    // framing is checked, and nobody judges the response.
+                    ExtensionType::STATUS_REQUEST => {
+                        let ocsp = ext::parse_certificate_status(data)?;
+                        if index == 0 {
+                            stapled_ocsp = Some(ocsp);
+                        }
+                    }
+                    ExtensionType::STAPLED_CRL if index == 0 => {
+                        stapled_crl = Some(data.clone());
+                    }
+                    _ => return Err(Error::IllegalParameter),
+                }
             }
+        }
+        // RFC 8446 §4.4.2: a raw public key is the only entry, a bare
+        // `SubjectPublicKeyInfo` in place of a certificate.
+        if raw_key && entries.len() != 1 {
+            return Err(Error::BadCertificate);
         }
         self.peer_stapled_crl = stapled_crl;
         self.peer_ocsp_response = stapled_ocsp;
@@ -2634,17 +2559,6 @@ impl ClientConnection {
                 }
             });
         });
-        // RFC 8879 §4: when the server's CertificateRequest advertised
-        // `compress_certificate` and one of our preferred algorithms is
-        // in its list, send a CompressedCertificate instead - the wire
-        // bytes of which are what the transcript hashes, as for the
-        // server's certificate. An empty chain ("no certificate": the
-        // body is the context byte and a zero u24 list length) stays
-        // plain: there is nothing to shrink, and a compressed empty list
-        // is longer than the plain one. RFC 7250 §4.4 raw public keys are
-        // compressed like any other Certificate body (RFC 8879 §4: "the
-        // resulting altered message is compressed instead").
-
         self.core.emit_handshake(&msg);
     }
 
@@ -3019,6 +2933,18 @@ mod tests {
             .unwrap();
         assert_eq!(client.negotiated_server_cert_type, CertType::RawPublicKey);
 
+        // A selected PSK authenticates the server, and no certificate of any
+        // type follows.
+        let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
+            opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
+        });
+        let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
+        client.psk = PskOutcome::selected(PskKeyExchangeMode::PskDheKe, Some(b"id".to_vec()));
+        client
+            .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee)
+            .unwrap();
+        assert!(client.state == State::WaitFinished);
+
         // Offered [RawPublicKey, X509]: silence means X.509, which we offered.
         let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
             opts.server_cert_type_preference =
@@ -3232,7 +3158,7 @@ mod tests {
         use crate::tls::limits::MAX_EXTENSIONS;
 
         // Build an EE body with `n` distinct empty extensions of unknown
-        // (GREASE-ish) types, which the EE walk counts but otherwise ignores.
+        // (GREASE-ish) types.
         fn ee_with_n_exts(n: usize) -> alloc::vec::Vec<u8> {
             let mut all_exts = alloc::vec::Vec::new();
             for i in 0..n {
@@ -3253,8 +3179,8 @@ mod tests {
         }
 
         // Exactly MAX_EXTENSIONS distinct extensions get through the cap;
-        // being unsolicited they are then refused (RFC 8446 §4.2) - but by
-        // the post-walk `unsupported_extension`, not the cap's `Decode`.
+        // being unsolicited they are then refused (RFC 8446 §4.2) - but with
+        // `unsupported_extension`, not the cap's `Decode`.
         let mut rng = HmacDrbg::<Sha256>::new(b"h1-ee-cap-ok", b"nonce", &[]);
         let mut client =
             ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
@@ -3298,20 +3224,11 @@ mod tests {
     fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
         // Two entries, or one, with the CRL on the one numbered `at`.
         let certificate = |entries: usize, at: Option<usize>| {
-            let mut body = alloc::vec![0u8];
-            with_len_u24(&mut body, |list| {
-                for index in 0..entries {
-                    with_len_u24(list, |der| der.extend_from_slice(&[0x30, 0x00]));
-                    crate::tls::codec::with_len_u16(list, |extensions| {
-                        if at == Some(index) {
-                            extensions
-                                .extend_from_slice(&ExtensionType::STAPLED_CRL.0.to_be_bytes());
-                            extensions.extend_from_slice(&[0, 1, 0xaa]);
-                        }
-                    });
-                }
-            });
-            body
+            let crl = [(ExtensionType::STAPLED_CRL, &[0xaa][..])];
+            let entries: Vec<_> = (0..entries)
+                .map(|index| if at == Some(index) { &crl[..] } else { &[] })
+                .collect();
+            certificate_body(&entries)
         };
         for (asked, cert_type, entries, at, expected) in [
             (true, CertType::X509, 2, None, Ok(None)),
@@ -3368,6 +3285,149 @@ mod tests {
                 "{asked} {cert_type:?} {at:?}"
             );
         }
+    }
+
+    type Extensions<'a> = &'a [(ExtensionType, &'a [u8])];
+
+    fn extension_block(extensions: Extensions<'_>) -> Vec<u8> {
+        let mut block = Vec::new();
+        crate::tls::codec::with_len_u16(&mut block, |b| {
+            for (ty, body) in extensions {
+                b.extend_from_slice(&ty.0.to_be_bytes());
+                crate::tls::codec::with_len_u16(b, |b| b.extend_from_slice(body));
+            }
+        });
+        block
+    }
+
+    /// A server's `Certificate` body, one entry for each list of extensions.
+    fn certificate_body(entries: &[Extensions<'_>]) -> Vec<u8> {
+        let mut body = alloc::vec![0u8];
+        with_len_u24(&mut body, |list| {
+            for extensions in entries {
+                with_len_u24(list, |der| der.extend_from_slice(&[0x30, 0x00]));
+                list.extend_from_slice(&extension_block(extensions));
+            }
+        });
+        body
+    }
+
+    const SIGNED_CERTIFICATE_TIMESTAMP: ExtensionType = ExtensionType(0x0012);
+    const GREASE: ExtensionType = ExtensionType(0x1a1a);
+
+    /// Every extension of every entry in a server's `Certificate` is judged:
+    /// one we did not send is `unsupported_extension`, one that has no place
+    /// there `illegal_parameter` (RFC 8446 §4.2). An OCSP response may be on
+    /// any certificate, but not beside a raw public key, and its framing is
+    /// read wherever it is.
+    #[test]
+    fn every_extension_of_a_server_certificate_is_judged() {
+        use CertType::{RawPublicKey, X509};
+        type Entry<'a> = Extensions<'a>;
+        type Case<'a> = (CertType, &'a [Entry<'a>], Result<Option<&'a [u8]>, Error>);
+        const PLAIN: Entry<'_> = &[];
+        const OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[1, 0, 0, 1, 0xaa])];
+        const OTHER_OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[1, 0, 0, 1, 0xbb])];
+        const EMPTY_OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[1, 0, 0, 0])];
+        const CUT_OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[1, 0, 0, 2, 0xaa])];
+        const NO_OCSP: Entry<'_> = &[(ExtensionType::STATUS_REQUEST, &[2, 0, 0, 1, 0xaa])];
+        const SCT: Entry<'_> = &[(SIGNED_CERTIFICATE_TIMESTAMP, &[0, 0])];
+        const UNKNOWN: Entry<'_> = &[(GREASE, &[])];
+        const ALPN: Entry<'_> = &[(ExtensionType::ALPN, &[0, 3, 2, b'h', b'2'])];
+        const COOKIE: Entry<'_> = &[(ExtensionType::COOKIE, &[0, 1, 1])];
+        const KEY_SHARE: Entry<'_> = &[(ExtensionType::KEY_SHARE, &[0, 29])];
+        const VERSIONS: Entry<'_> = &[(ExtensionType::SUPPORTED_VERSIONS, &[3, 4])];
+        let unsupported = || Err(Error::UnsupportedExtension);
+        let illegal = || Err(Error::IllegalParameter);
+        let ocsp = |der: &'static [u8]| Ok(Some(der));
+        let cases: &[Case<'_>] = &[
+            (X509, &[], Err(Error::Decode)),
+            (RawPublicKey, &[], Err(Error::Decode)),
+            (X509, &[PLAIN, PLAIN], Ok(None)),
+            (X509, &[OCSP, OTHER_OCSP], ocsp(&[0xaa])),
+            (X509, &[PLAIN, OTHER_OCSP], Ok(None)),
+            (X509, &[CUT_OCSP], Err(Error::Decode)),
+            (X509, &[PLAIN, CUT_OCSP], Err(Error::Decode)),
+            (X509, &[PLAIN, EMPTY_OCSP], Err(Error::Decode)),
+            (X509, &[NO_OCSP], illegal()),
+            (X509, &[PLAIN, NO_OCSP], illegal()),
+            (X509, &[SCT], unsupported()),
+            (X509, &[OCSP, SCT], unsupported()),
+            (X509, &[UNKNOWN], unsupported()),
+            (X509, &[PLAIN, UNKNOWN], unsupported()),
+            (X509, &[ALPN], unsupported()),
+            (X509, &[COOKIE], unsupported()),
+            (X509, &[KEY_SHARE], illegal()),
+            (X509, &[PLAIN, VERSIONS], illegal()),
+            (RawPublicKey, &[PLAIN], Ok(None)),
+            (RawPublicKey, &[OCSP], illegal()),
+            (RawPublicKey, &[CUT_OCSP], illegal()),
+            (RawPublicKey, &[KEY_SHARE], illegal()),
+            (RawPublicKey, &[SCT], unsupported()),
+        ];
+        for (index, (cert_type, entries, expected)) in cases.iter().enumerate() {
+            let mut rng = HmacDrbg::<Sha256>::new(b"certificate-extensions", b"nonce", &[]);
+            let config = ClientConfig::new(RootCertStore::new());
+            let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
+            client.state = State::WaitCertificate;
+            client.negotiated_server_cert_type = *cert_type;
+            let body = certificate_body(entries);
+            let result = client.on_certificate(hs_type::CERTIFICATE, &body, &body);
+            assert_eq!(
+                result.map(|()| client.peer_ocsp_response()),
+                *expected,
+                "case {index}"
+            );
+        }
+    }
+
+    /// A server may put into a `CertificateRequest` and a `NewSessionTicket`
+    /// what we never sent. Unknown extensions are ignored there, among them
+    /// the private code point of the stapled CRL, and known ones that have no
+    /// place are refused (RFC 8446 §4.2).
+    #[test]
+    fn requests_and_tickets_refuse_only_misplaced_extensions() {
+        let requested = |extra: &[(ExtensionType, &[u8])]| {
+            let mut extensions =
+                alloc::vec![(ExtensionType::SIGNATURE_ALGORITHMS, &[0, 2, 8, 7][..])];
+            extensions.extend_from_slice(extra);
+            let mut body = alloc::vec![0u8];
+            body.extend_from_slice(&extension_block(&extensions));
+            super::super::peer::parse_certificate_request_13(&body).map(|_| ())
+        };
+        let ticket = |extensions: &[(ExtensionType, &[u8])]| {
+            let mut body = alloc::vec![0, 0, 0, 60, 0, 0, 0, 0, 1, 7, 0, 1, 9];
+            body.extend_from_slice(&extension_block(extensions));
+            ReceivedSessionTicket::from_wire(NstWire::decode(&body)?).map(|t| t.max_early_data_size)
+        };
+        // Go's server asks for a staple and for timestamps like this.
+        for (ty, body) in [
+            (ExtensionType::STATUS_REQUEST, &[][..]),
+            (SIGNED_CERTIFICATE_TIMESTAMP, &[]),
+            (ExtensionType::COMPRESS_CERTIFICATE, &[2, 0, 1]),
+            (GREASE, &[]),
+            (ExtensionType::STAPLED_CRL, &[]),
+        ] {
+            assert_eq!(requested(&[(ty, body)]), Ok(()), "{ty:?}");
+        }
+        let early = (ExtensionType::EARLY_DATA, &[0, 0, 1, 0][..]);
+        assert_eq!(ticket(&[early]), Ok(core::num::NonZeroU32::new(256)));
+        for ty in [GREASE, ExtensionType::STAPLED_CRL] {
+            assert_eq!(ticket(&[(ty, &[])]), Ok(None), "{ty:?}");
+        }
+        for ty in [
+            ExtensionType::KEY_SHARE,
+            ExtensionType::SERVER_NAME,
+            ExtensionType::ALPN,
+        ] {
+            assert_eq!(requested(&[(ty, &[])]), Err(Error::IllegalParameter));
+            assert_eq!(ticket(&[(ty, &[])]), Err(Error::IllegalParameter));
+        }
+        assert_eq!(requested(&[early]), Err(Error::IllegalParameter));
+        assert_eq!(
+            ticket(&[(ExtensionType::STATUS_REQUEST, &[])]),
+            Err(Error::IllegalParameter)
+        );
     }
 
     /// RFC 8446 §4.3.2 / §4.4.3: `CertificateRequest.signature_algorithms`
@@ -3548,6 +3608,42 @@ mod tests {
             assert!(
                 matches!(err, Error::UnsupportedExtension),
                 "{exts:?} must be unsupported_extension, got {err:?}"
+            );
+        }
+        // Offered, but without a place in the message, or malformed there.
+        let sh = ServerHello {
+            random: [0x11; 32],
+            session_id: Vec::new(),
+            cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+            extensions: alloc::vec![
+                (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+                ext::supported_groups_list(&[NamedGroup::X25519]),
+            ],
+        };
+        let raw = sh.encode();
+        let mut client = fresh(b"misplaced-sh");
+        assert_eq!(
+            client.on_server_hello(hs_type::SERVER_HELLO, &raw[4..], &raw),
+            Err(Error::IllegalParameter)
+        );
+        for (ty, body, expected) in [
+            (
+                ExtensionType::KEY_SHARE,
+                alloc::vec![0u8, 29],
+                Error::IllegalParameter,
+            ),
+            (ExtensionType::SERVER_NAME, alloc::vec![0], Error::Decode),
+            (
+                ExtensionType::SUPPORTED_GROUPS,
+                alloc::vec![0, 3, 0, 29],
+                Error::Decode,
+            ),
+        ] {
+            let mut client = fresh(b"misplaced-ee");
+            assert_eq!(
+                client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &ee(&[(ty.0, body)])),
+                Err(expected),
+                "{ty:?}"
             );
         }
         // Control: an offered extension (`supported_groups`) is accepted.

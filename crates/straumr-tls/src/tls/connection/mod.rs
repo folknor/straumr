@@ -883,8 +883,9 @@ impl Connection {
         self.engine.negotiated().client_cert_type
     }
 
-    /// Client: the DER `OCSPResponse` the server stapled (RFC 6066 §8 /
-    /// RFC 6960), when it did. Unverified in platform and dangerous modes.
+    /// Client: the DER `OCSPResponse` the server stapled for its leaf (RFC 6066
+    /// §8 / RFC 6960), when it did. One on another certificate of the chain is
+    /// neither judged nor kept. Unverified in platform and dangerous modes.
     /// A resumed client reports the staple of the session it resumed, or
     /// none if that session had none. `None` until the handshake has
     /// completed, like [`peer_certificates`](Self::peer_certificates).

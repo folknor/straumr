@@ -14,8 +14,8 @@ type ConfiguredRoots = Result<RootCertStore, Arc<io::Error>>;
 
 type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync;
 /// How a TLS peer is authenticated. The default trusts the root sets that
-/// are compiled in, see the `webpki-roots` and `native-roots` features. The
-/// first lookup caches its configured roots or its error for this policy and
+/// are compiled in, see the `webpki-roots` and `native-roots` features and
+/// [`RootCertStore::configured`]. The first lookup caches its configured roots or its error for this policy and
 /// its clones.
 #[derive(Clone, Default)]
 pub struct TlsPolicy {

@@ -19,10 +19,13 @@ default = ["webpki-roots", "public-suffix"]
 public-suffix = []
 ureq = ["dep:ureq"]
 webpki-roots = ["dep:webpki-root-certs"]
+# Add the system's root bundle to RootCertStore::configured. Outside Unix only
+# what SSL_CERT_FILE or SSL_CERT_DIR names is added.
 native-roots = []
 # MD4 and MD5 for legacy protocol interoperability.
 legacy-digests = []
-# SystemTrust: CryptoAPI on Windows, the installed root bundle elsewhere.
+# SystemTrust: CryptoAPI on Windows, Security.framework on macOS, the installed
+# root bundle elsewhere.
 system-trust = ["dep:windows-sys"]
 tokio = ["dep:tokio"]
 # The same async stream over futures-io (async-io, smol), for other runtimes.

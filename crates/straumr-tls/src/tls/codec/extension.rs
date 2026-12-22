@@ -12,6 +12,88 @@ use crate::signature_registry::Use;
 use crate::tls::{Error, ProtocolVersion};
 use alloc::vec::Vec;
 
+/// The TLS 1.3 messages in which a server sends extensions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ServerMessage {
+    ServerHello,
+    HelloRetryRequest,
+    EncryptedExtensions,
+    Certificate,
+    CertificateRequest,
+    NewSessionTicket,
+}
+
+/// Where a TLS 1.3 server may send an extension (the table of RFC 8446 §4.2,
+/// and the RFCs that added to it), or `None` for one we do not know. The TLS
+/// registry also lists `server_name` for `CertificateRequest`: that is for the
+/// exported authenticators of RFC 9261, not for a handshake.
+fn places(ty: ExtensionType) -> Option<&'static [ServerMessage]> {
+    use ServerMessage::*;
+    Some(match ty {
+        ExtensionType::KEY_SHARE | ExtensionType::SUPPORTED_VERSIONS => {
+            &[ServerHello, HelloRetryRequest]
+        }
+        ExtensionType::PRE_SHARED_KEY => &[ServerHello],
+        ExtensionType::COOKIE => &[HelloRetryRequest],
+        ExtensionType::ENCRYPTED_CLIENT_HELLO => &[HelloRetryRequest, EncryptedExtensions],
+        ExtensionType::SERVER_NAME
+        | ExtensionType::SUPPORTED_GROUPS
+        | ExtensionType::ALPN
+        | ExtensionType::RECORD_SIZE_LIMIT
+        | ExtensionType::CLIENT_CERTIFICATE_TYPE
+        | ExtensionType::SERVER_CERTIFICATE_TYPE => &[EncryptedExtensions],
+        ExtensionType::EARLY_DATA => &[EncryptedExtensions, NewSessionTicket],
+        ExtensionType::STATUS_REQUEST => &[Certificate, CertificateRequest],
+        ExtensionType::STAPLED_CRL => &[Certificate],
+        ExtensionType::SIGNATURE_ALGORITHMS
+        | ExtensionType::SIGNATURE_ALGORITHMS_CERT
+        | ExtensionType::COMPRESS_CERTIFICATE => &[CertificateRequest],
+        ExtensionType::PSK_KEY_EXCHANGE_MODES
+        | ExtensionType::PADDING
+        | ExtensionType::EC_POINT_FORMATS
+        | ExtensionType::EXTENDED_MASTER_SECRET
+        | ExtensionType::SESSION_TICKET
+        | ExtensionType::RENEGOTIATION_INFO
+        | ExtensionType::ECH_OUTER_EXTENSIONS => &[],
+        _ => return None,
+    })
+}
+
+/// Judges an extension with which a server answers our ClientHello, whose
+/// extensions are `offered`. RFC 8446 §4.2: one we did not send is
+/// `unsupported_extension` (the cookie of a HelloRetryRequest is the
+/// exception), and one that has no place in `message` is `illegal_parameter`.
+/// Where both hold, the first is reported.
+pub(crate) fn check_response(
+    ty: ExtensionType,
+    offered: &[ExtensionType],
+    message: ServerMessage,
+) -> Result<(), Error> {
+    let unasked = ty == ExtensionType::COOKIE && message == ServerMessage::HelloRetryRequest;
+    if !unasked && !offered.contains(&ty) {
+        return Err(Error::UnsupportedExtension);
+    }
+    if places(ty).is_some_and(|places| places.contains(&message)) {
+        Ok(())
+    } else {
+        Err(Error::IllegalParameter)
+    }
+}
+
+/// Judges an extension a server sends on its own account, in a
+/// `CertificateRequest` or a `NewSessionTicket`. An unknown one is ignored
+/// (RFC 8446 §4.3.2, §4.6.1), and so is our stapled CRL: there the private code
+/// point can be another program's. One we know that has no place in `message`
+/// is `illegal_parameter` (§4.2).
+pub(crate) fn check_request(ty: ExtensionType, message: ServerMessage) -> Result<(), Error> {
+    match places(ty) {
+        Some(places) if ty != ExtensionType::STAPLED_CRL && !places.contains(&message) => {
+            Err(Error::IllegalParameter)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `supported_versions` for a ClientHello: a `u8`-length list holding only
 /// TLS 1.3.
 pub(crate) fn client_supported_versions() -> RawExtension {
@@ -404,12 +486,13 @@ pub(crate) fn certificate_status_ocsp(ocsp_der: &[u8]) -> Vec<u8> {
 }
 
 /// Parses a `CertificateStatus` body (RFC 6066 §8). Returns the inner OCSP
-/// DER bytes on success. Rejects any `status_type` other than `1 (ocsp)`.
+/// DER bytes on success, unread. Any `status_type` other than `1 (ocsp)` is
+/// `illegal_parameter`: we ask for no other.
 pub(crate) fn parse_certificate_status(body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut c = ReadCursor::new(body);
     let status_type = c.u8()?;
     if status_type != 1 {
-        return Err(Error::Decode);
+        return Err(Error::IllegalParameter);
     }
     let ocsp = c.vec_u24()?.to_vec();
     c.expect_empty()?;

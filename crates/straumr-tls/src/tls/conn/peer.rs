@@ -251,8 +251,10 @@ pub(crate) struct CertificateRequest13 {
 /// signature_algorithms extension MUST be specified"; a missing list is
 /// [`Error::MissingExtension`]. "There MUST NOT be more than one extension
 /// of the same type" (§4.2): a duplicated `signature_algorithms` or
-/// `compress_certificate` is [`Error::IllegalParameter`]. Other extensions
-/// (`certificate_authorities`, `oid_filters`, ...) are advisory and skipped.
+/// `compress_certificate` is [`Error::IllegalParameter`], and so is an
+/// extension we know that does not belong here. Others that ask for something
+/// we do not do (`status_request`, `compress_certificate`, `oid_filters`, ...)
+/// are skipped, whatever their body.
 pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateRequest13, Error> {
     use crate::tls::codec::{ExtensionType, ReadCursor, extension as ext};
     let mut c = ReadCursor::new(body);
@@ -263,6 +265,7 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
     c.expect_empty()?;
     let mut sig_algs = None;
     for (ty, body) in crate::tls::codec::parse_extensions(exts)? {
+        ext::check_request(ty, ext::ServerMessage::CertificateRequest)?;
         if ty == ExtensionType::SIGNATURE_ALGORITHMS {
             sig_algs = Some(ext::parse_signature_algorithms(&body)?);
         } else if ty == ExtensionType::SIGNATURE_ALGORITHMS_CERT {

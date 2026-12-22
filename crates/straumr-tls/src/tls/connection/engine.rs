@@ -4,8 +4,8 @@
 //!
 //! Each version's own rules live in its impl, once: TLS 1.2 maps an empty
 //! exporter context to "no context" and reports a failed close_notify
-//! write; only TLS 1.3 has early data, external signing, key updates and
-//! raw public keys. The facade keeps what is not the engine's: lifecycle,
+//! write; only TLS 1.3 has early data, external signing and key updates.
+//! The facade keeps what is not the engine's: lifecycle,
 //! the signing broker and resumption evidence.
 
 use crate::signature_registry::SignatureScheme;
