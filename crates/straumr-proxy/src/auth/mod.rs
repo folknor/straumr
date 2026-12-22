@@ -4,6 +4,7 @@ mod basic;
 mod challenge;
 mod credentials;
 mod digest;
+mod nonces;
 mod ntlm;
 mod policy;
 #[cfg(windows)]
@@ -18,7 +19,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use challenge::Challenges;
 pub(crate) use credentials::ConfiguredLogins;
 pub use credentials::Credentials;
-pub(crate) use digest::Session;
+use digest::Session;
+pub(crate) use nonces::{Answer, Next, Nonces, Seen, Stale};
 pub use ntlm::Ntlm;
 pub use policy::LoginPolicy;
 #[cfg(windows)]

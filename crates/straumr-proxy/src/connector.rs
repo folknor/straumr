@@ -490,7 +490,8 @@ impl ProxyConnector {
         &self.resolver
     }
     /// Allow refused credentials to be sent again, after the user has dealt
-    /// with the problem. Attempts that began earlier cannot undo this.
+    /// with the problem. Attempts that began earlier cannot undo this. That a proxy
+    /// asked for Digest is forgotten with them, so that Basic can go out again.
     pub fn clear_refusals(&self) {
         self.shared.logins.clear();
     }
@@ -735,6 +736,10 @@ impl ProxyConnector {
         } else {
             self.admit(proxy).await?
         };
+        let nonces = match &permit {
+            Some(permit) => permit.nonces(),
+            None => self.shared.logins.nonces(proxy),
+        };
         let mut left = targets.len();
         for target in &targets {
             left -= 1;
@@ -746,7 +751,7 @@ impl ProxyConnector {
                 self.limits,
                 provider.clone(),
                 Arc::clone(&self.entropy),
-                permit.as_ref().and_then(Permit::session),
+                Arc::clone(&nonces),
             )?;
             let result = loop {
                 let mut tunnel = self.reach(proxy, reactor, keepalive, seen).await?;
@@ -907,12 +912,15 @@ impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
             .poll_read(self.cx, buf)
             .map_err(broken)
     }
-    fn before_login(&mut self, handshake: &Handshake) -> Poll<Result<()>> {
+    fn before_login(&mut self, handshake: &mut Handshake) -> Poll<Result<()>> {
         self.attempt.start(ConnectStep::Login)?;
         if handshake.needs_credentials() {
             if !*self.asked {
                 *self.permit = std::task::ready!(self.admission.as_mut().poll(self.cx))?;
                 *self.asked = true;
+                if let Some(permit) = self.permit {
+                    handshake.share(permit.nonces());
+                }
                 // That can have taken a while.
                 self.attempt.start(ConnectStep::Login)?;
             }

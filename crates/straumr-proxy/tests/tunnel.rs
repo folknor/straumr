@@ -1219,6 +1219,109 @@ fn a_challenge_is_kept_when_the_login_ends_behind_it() {
     assert!(sent[1].contains("Proxy-Authorization: Digest "));
 }
 
+/// A connection that begins without a login, since a provider wants the proxy, knows
+/// what became of the Digest nonces before. A proxy that calls every nonce stale has
+/// the password twice, however many connections that takes, and is never sent Basic.
+#[test]
+fn a_provider_does_not_make_the_nonces_forgotten() {
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme};
+    struct Idle {
+        own: bool,
+    }
+    impl LoginProvider for Idle {
+        fn wants(&self, _: &Proxy) -> bool {
+            true
+        }
+        fn uses_credentials(&self, _: &Proxy) -> bool {
+            self.own
+        }
+        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
+            panic!("the proxy offers no scheme of a provider's");
+        }
+    }
+    for own in [false, true] {
+        let heads = Log::default();
+        let log = Arc::clone(&heads);
+        let basic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let only_basic = Arc::clone(&basic);
+        let addr = serve(move |mut s| {
+            loop {
+                let request = head(&mut s);
+                if request.is_empty() {
+                    return;
+                }
+                let count = {
+                    let mut log = log.lock().unwrap();
+                    log.push(request);
+                    log.len()
+                };
+                let challenge = if only_basic.load(SeqCst) {
+                    "Basic realm=r".to_owned()
+                } else {
+                    format!("Digest realm=r, nonce=n{count}, qop=auth, stale=true")
+                };
+                let reply = format!(
+                    "HTTP/1.1 407 No\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n"
+                );
+                drop(s.write_all(reply.as_bytes()));
+            }
+        });
+        // One request without a login and one with.
+        let limits = straumr_proxy::Limits::new(1024, 1 << 17, 2).unwrap();
+        let c = through(&[&format!("http://u:p@{addr}")])
+            .with_limits(limits)
+            .with_login_backoff(Duration::ZERO)
+            .with_login(Arc::new(Idle { own }));
+        let target = Target::new("x", "o.x", 1).unwrap();
+        let with = |scheme: &str| {
+            let scheme = format!("Proxy-Authorization: {scheme} ");
+            let heads = heads.lock().unwrap();
+            let has = |h: &&Vec<u8>| String::from_utf8_lossy(h).contains(&scheme);
+            heads.iter().filter(has).count()
+        };
+        assert!(matches!(
+            why(c.connect_blocking(&target)),
+            Error::Protocol(_)
+        ));
+        // It is known to want Digest.
+        basic.store(true, SeqCst);
+        assert!(matches!(
+            why(c.connect_blocking(&target)),
+            Error::AuthenticationRequired
+        ));
+        basic.store(false, SeqCst);
+        for remembered in [false, true] {
+            let e = why(c.connect_blocking(&target));
+            let expected = matches!(
+                e,
+                Error::AuthenticationRejected { remembered: r } if r == remembered
+            );
+            assert!(expected, "{own} {e:?}");
+        }
+        assert_eq!((with("Digest"), with("Basic")), (2, 0), "{own}");
+    }
+
+    // The challenge is known as well if the login gets no turn behind it. Whoever
+    // has the same login without a provider begins with Digest.
+    let heads = Log::default();
+    let log = Arc::clone(&heads);
+    let addr = serve(move |mut s| {
+        log.lock().unwrap().push(head(&mut s));
+        drop(s.write_all(b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 0\r\n\r\n"));
+    });
+    let limits = straumr_proxy::Limits::new(1024, 1 << 17, 1).unwrap();
+    let plain = through(&[&format!("http://u:p@{addr}")]).with_limits(limits);
+    let provided = plain.clone().with_login(Arc::new(Idle { own: false }));
+    let target = Target::new("x", "o.x", 1).unwrap();
+    for c in [&provided, &plain] {
+        drop(c.connect_blocking(&target).unwrap_err());
+    }
+    let heads = heads.lock().unwrap();
+    let sent: Vec<_> = heads.iter().map(|h| String::from_utf8_lossy(h)).collect();
+    assert!(!sent[0].contains("Proxy-Authorization"));
+    assert!(sent[1].contains("Proxy-Authorization: Digest "));
+}
+
 /// What a provider says of its own login is remembered only for the credentials
 /// that it was made with, and only a denial is.
 #[test]

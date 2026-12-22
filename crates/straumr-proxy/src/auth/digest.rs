@@ -4,7 +4,10 @@
 //! later requests and tunnels answer without a 407 first, counting up `nc`.
 use super::Challenges;
 use crate::{Credentials, Error, Result};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+};
 use straumr_tls::{
     hash::{Digest, Sha256, legacy::Md5},
     tls::EntropySource,
@@ -39,13 +42,12 @@ pub(crate) struct Session {
     hash: Hash,
     sess: bool,
     userhash: bool,
-    nc: AtomicU32,
+    /// Goes on in the next session if that has the same nonce. One that the proxy
+    /// comes back to after another begins again.
+    nc: Arc<AtomicU32>,
     /// A request answered with it was let through, so the password is right
     /// and a later 407 only means the nonce has gone.
     proven: AtomicBool,
-    /// This nonce was already the one allowed renewal. Only success
-    /// starts a new allowance, even across separate forwarded requests.
-    pub renewed: bool,
 }
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -95,9 +97,8 @@ impl Session {
                 userhash: c
                     .param("userhash")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true")),
-                nc: AtomicU32::new(0),
+                nc: Arc::default(),
                 proven: AtomicBool::new(false),
-                renewed: false,
             };
             let stale = c
                 .param("stale")
@@ -110,6 +111,34 @@ impl Session {
             }
         }
         best
+    }
+    /// Go on with the count of `known` if that has the same nonce.
+    pub fn counting_with(mut self, known: &Self) -> Self {
+        if self.nonce == known.nonce {
+            self.nc = Arc::clone(&known.nc);
+        }
+        self
+    }
+    /// The same challenge, of which nothing is known but the count.
+    pub fn afresh(&self) -> Self {
+        Self {
+            realm: self.realm.clone(),
+            nonce: self.nonce.clone(),
+            opaque: self.opaque.clone(),
+            hash: self.hash,
+            sess: self.sess,
+            userhash: self.userhash,
+            nc: Arc::clone(&self.nc),
+            proven: AtomicBool::new(false),
+        }
+    }
+    /// Whether it is the same challenge.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let of = |s: &Self| (s.hash, s.sess, s.userhash);
+        self.nonce == other.nonce
+            && self.realm == other.realm
+            && self.opaque == other.opaque
+            && of(self) == of(other)
     }
     pub fn prove(&self) {
         self.proven.store(true, Relaxed);

@@ -1,6 +1,12 @@
 //! Absolute-form eligibility and the login held across a forwarded request.
-use crate::{Error, Proxy, ProxyConnector, Result, auth::Session, logins::Permit};
-use std::sync::Arc;
+#[cfg(feature = "http-connector")]
+use crate::Error;
+use crate::{
+    Proxy, ProxyConnector, Result,
+    auth::{Answer, Nonces, Seen},
+    logins::Permit,
+};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -44,37 +50,25 @@ impl Mode {
             return Ok(None);
         }
         let permit = routes.admit(proxy).await?;
-        let authorization = if let Some(header) = &proxy.authorization {
-            Authorization::Header(header.clone())
-        } else if let Some((session, login)) = permit
-            .as_ref()
-            .and_then(Permit::session)
-            .zip(proxy.credentials.as_ref())
-        {
-            // Once the proxy has asked for Digest, never send Basic instead.
-            Authorization::Digest(session, login.clone())
-        } else {
-            match proxy.basic_authorization() {
-                Ok(Some(header)) => Authorization::Header(header),
-                Ok(None) => Authorization::Absent(None),
-                Err(e) => Authorization::Absent(Some(e)),
-            }
-        };
+        let nonces = permit.as_ref().map(Permit::nonces).unwrap_or_default();
         Ok(Some(Forward {
-            authorization,
+            proxy: proxy.clone(),
+            used: Mutex::new(Used::Nothing(nonces.look())),
+            nonces,
             permit,
         }))
     }
 }
 
+/// The login on a request.
 #[cfg_attr(
     not(feature = "http-connector"),
     expect(dead_code, reason = "Consumed by the HTTP integration")
 )]
-enum Authorization {
-    Absent(Option<Error>),
-    Header(http::HeaderValue),
-    Digest(Arc<Session>, crate::Credentials),
+enum Used {
+    Nothing(Seen),
+    Header(Seen),
+    Digest(Answer),
 }
 
 #[cfg_attr(
@@ -82,30 +76,44 @@ enum Authorization {
     expect(dead_code, reason = "Consumed by the HTTP integration")
 )]
 pub(crate) struct Forward {
-    authorization: Authorization,
+    proxy: Proxy,
+    nonces: Arc<Nonces>,
+    used: Mutex<Used>,
     permit: Option<Permit>,
 }
 
 #[cfg(feature = "http-connector")]
 impl Forward {
+    /// Chosen now and not with the route: another request can have learned since
+    /// that the proxy wants Digest, or with which nonce.
     pub fn authorization(
         &self,
         method: &http::Method,
         uri: &str,
         entropy: &dyn straumr_tls::tls::EntropySource,
     ) -> Result<Option<http::HeaderValue>> {
-        match &self.authorization {
-            Authorization::Digest(session, login) => session
-                .authorization(login, method.as_str(), uri, entropy)
-                .map(Some),
-            Authorization::Header(value) => Ok(Some(value.clone())),
-            Authorization::Absent(_) => Ok(None),
-        }
+        let seen = self.nonces.look();
+        let known = || self.proxy.credentials.as_ref().zip(self.nonces.unasked());
+        let (used, header) = if let Some(header) = &self.proxy.authorization {
+            (Used::Header(seen), Some(header.clone()))
+        } else if let Some((login, answer)) = known() {
+            let header = answer.authorization(login, method.as_str(), uri, entropy)?;
+            (Used::Digest(answer), Some(header))
+        } else {
+            // What Basic cannot carry waits for the challenge.
+            match self.proxy.basic_authorization().ok().flatten() {
+                Some(header) => (Used::Header(seen), Some(header)),
+                None => (Used::Nothing(seen), None),
+            }
+        };
+        *crate::util::lock(&self.used) = used;
+        Ok(header)
     }
 
     pub fn before_write(&mut self) -> Result<()> {
+        let sends = !matches!(*crate::util::lock(&self.used), Used::Nothing(_));
         if let Some(permit) = &mut self.permit {
-            permit.forwarding(!matches!(self.authorization, Authorization::Absent(_)))?;
+            permit.forwarding(sends)?;
         }
         Ok(())
     }
@@ -122,8 +130,9 @@ impl Forward {
         // login in it.
         let whole = asked == Dispatch::Sent;
         use crate::auth::{Challenges, LoginVerdict, Sent};
+        let used = crate::util::lock(&self.used);
         let Some(mut permit) = self.permit.take() else {
-            let sent = whole && !matches!(self.authorization, Authorization::Absent(_));
+            let sent = whole && !matches!(*used, Used::Nothing(_));
             // Application-supplied authorization has no cached login.
             return match (status.as_u16(), sent) {
                 (407, true) => Err(REFUSED),
@@ -143,24 +152,22 @@ impl Forward {
         } else {
             Challenges::default()
         };
-        let sent = match &self.authorization {
-            _ if !whole => Sent::Anonymous,
-            Authorization::Digest(session, _) => Sent::Digest(session),
-            Authorization::Absent(_) => Sent::Anonymous,
-            Authorization::Header(_) => Sent::Credentials,
+        // An answer is judged by its own evidence. Cut off, it proves nothing, and
+        // what was known by now is what the challenge may add to.
+        let (sent, seen) = match &*used {
+            Used::Digest(answer) if whole => (Sent::Digest(answer), self.nonces.look()),
+            Used::Digest(_) => (Sent::Anonymous, self.nonces.look()),
+            Used::Header(seen) if whole => (Sent::Credentials, seen.clone()),
+            Used::Header(seen) | Used::Nothing(seen) => (Sent::Anonymous, seen.clone()),
         };
-        let verdict = LoginVerdict::judge(status, sent, &offers);
-        match &verdict {
-            LoginVerdict::Retry(session) if !whole => permit.offer(Arc::clone(session)),
-            verdict => permit.record(verdict),
-        }
+        // The next request answers, with what is known by then.
+        let (verdict, next) = LoginVerdict::judge(status, sent, &offers, &self.nonces, &seen);
+        permit.record(verdict);
         match (status.as_u16(), verdict) {
-            (407, LoginVerdict::Refused) => Err(REFUSED),
-            (407, LoginVerdict::Unknown)
-                if offers.basic()
-                    && let Authorization::Absent(error) = &mut self.authorization =>
-            {
-                Err(error.take().unwrap_or(Error::AuthenticationRequired))
+            (407, LoginVerdict::Refused | LoginVerdict::Exhausted) => Err(REFUSED),
+            (407, _) if next.is_none() && offers.basic() && matches!(*used, Used::Nothing(_)) => {
+                let unusable = self.proxy.basic_authorization().err();
+                Err(unusable.unwrap_or(Error::AuthenticationRequired))
             }
             (407, _) => Err(Error::AuthenticationRequired),
             _ => Ok(()),

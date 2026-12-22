@@ -30,7 +30,7 @@ pub(crate) trait Line {
     fn flush(&mut self) -> Poll<Result<()>>;
     fn read(&mut self, buf: &mut [u8]) -> Poll<Result<usize>>;
     /// Asked before each step of a login.
-    fn before_login(&mut self, handshake: &Handshake) -> Poll<Result<()>>;
+    fn before_login(&mut self, handshake: &mut Handshake) -> Poll<Result<()>>;
     /// After what the proxy said was heard, and after each step of a login.
     /// `settled`: it was a whole reply and the answer to that, if one is due, is
     /// ready.
@@ -139,7 +139,7 @@ impl<S: Read + Write> Line for Plain<&mut S> {
         let read = self.0.read(buf);
         Poll::Ready(read.map_err(|e| Self::failed(e, During::Read)))
     }
-    fn before_login(&mut self, _: &Handshake) -> Poll<Result<()>> {
+    fn before_login(&mut self, _: &mut Handshake) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
     }
     fn heard(&mut self, _: &mut Handshake, _: bool) -> Result<()> {

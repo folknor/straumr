@@ -2,7 +2,7 @@
 //! must get it back at exactly the first byte of the tunnel.
 use crate::{
     Error, HttpViolation, Invariant, Limits, LoginProvider, Proxy, ProxyViolation, Result, Target,
-    auth::{Attempt, Challenges, LoginVerdict, News, Plan, Session},
+    auth::{Attempt, Challenges, LoginVerdict, News, Nonces, Plan, Seen},
     handshake::{HANDSHAKE_READ_SIZE, Phase},
 };
 use std::sync::Arc;
@@ -17,6 +17,11 @@ pub(super) struct Connect {
     pub entropy: Arc<dyn EntropySource>,
     pub login: Attempt,
     pub news: News,
+    /// What is known of the proxy's Digest nonces, together with everybody else
+    /// who has this login.
+    nonces: Arc<Nonces>,
+    /// The same as it was when the last request was made.
+    seen: Seen,
     due: Option<Due>,
     retry: Option<Retry>,
 }
@@ -55,17 +60,18 @@ impl Connect {
         limits: Limits,
         provider: Option<Arc<dyn LoginProvider>>,
         entropy: Arc<dyn EntropySource>,
-        cached: Option<Arc<Session>>,
+        nonces: Arc<Nonces>,
     ) -> Result<(Self, Phase)> {
         let authority = straumr_http_core::grammar::OwnedAuthority::parse(format!(
             "{}:{}",
             target.host, target.port
         ))
         .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?;
+        let seen = nonces.look();
         let (login, authorization) = Attempt::initial(
             proxy,
             provider,
-            cached,
+            &nonces,
             authority.view().as_str(),
             entropy.as_ref(),
         )?;
@@ -77,11 +83,18 @@ impl Connect {
             entropy,
             login,
             news: News::none(),
+            nonces,
+            seen,
             due: None,
             retry: None,
         };
         let bytes = this.request(authorization.as_ref().map(http::HeaderValue::as_bytes))?;
         Ok((this, Phase::send(bytes)))
+    }
+
+    /// From here on these are the nonces of the login.
+    pub fn share(&mut self, nonces: Arc<Nonces>) {
+        self.nonces = nonces;
     }
 
     fn request(&mut self, authorization: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -145,7 +158,9 @@ impl Connect {
                         let reusable = head.persistence().is_keep_alive();
                         let remaining = head.content_length();
                         // First, so that no limit of ours hides a refusal.
-                        let (verdict, plan) = self.login.judge(&self.proxy, &offers);
+                        let (verdict, plan) =
+                            self.login
+                                .judge(&self.proxy, &offers, &self.nonces, &self.seen);
                         self.news.is(verdict);
                         let plan = plan?;
                         let http = |v| Error::Protocol(ProxyViolation::Http(v));
@@ -193,7 +208,9 @@ impl Connect {
                         .response()
                         .ok_or(Error::Internal(Invariant::HttpEvent))?;
                     let offers = Challenges::new(head.header_all("proxy-authenticate"));
-                    let (verdict, token) = self.login.success(head.status(), &offers)?;
+                    let (verdict, token) =
+                        self.login
+                            .success(head.status(), &offers, &self.nonces, &self.seen)?;
                     let Some(token) = token else {
                         self.news.is(verdict);
                         return Ok(Phase::Open);
@@ -223,10 +240,12 @@ impl Connect {
                 remaining,
             }) => {
                 let sent = self.login.sends_credentials();
+                self.seen = self.nonces.look();
                 let answer = self.login.carry_out(
                     plan,
                     &self.proxy,
                     self.authority.view().as_str(),
+                    &self.nonces,
                     self.entropy.as_ref(),
                 );
                 let Some(answer) = self.heed(sent, answer)? else {

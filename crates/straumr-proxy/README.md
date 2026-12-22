@@ -205,7 +205,14 @@ Basic goes with the first request; once a proxy asks for Digest (RFC 7616,
 SHA-256 preferred over MD5, `qop=auth` only) its nonce is kept with the login
 and answers later tunnels and forwarded requests directly, counting `nc` up.
 A nonce can be renewed once before the login must succeed, even across
-requests. A forwarded request that meets the first
+requests and connections, with or without a `LoginProvider`. A proxy that calls
+the renewed one stale as well has refused the login, unless a Digest answer
+that was under way still succeeds. Once a proxy is known to ask for Digest,
+later requests do not fall back to Basic: if it takes only Basic by then, the
+login fails until `clear_refusals`. At most 1024 logins are kept. To make room,
+some that are not in use are forgotten and begin anew, those whose proxy asked
+for Digest last. One that was refused or has used up its renewal is never
+forgotten. A forwarded request that meets the first
 Digest challenge fails with `ProxyAuthenticationRequired`, and the next one
 answers it, since retries are the application's. A login Basic cannot carry
 (a `:` in the user, a control byte) is not sent first; it waits for the

@@ -1,7 +1,7 @@
 //! Keeps a rejected password from being sent again until the account locks.
 use crate::{
     Credentials, Error, Proxy, Result,
-    auth::{LoginVerdict, Session},
+    auth::{LoginVerdict, Nonces},
     proxy::ProxyAddress,
 };
 use async_lock::{Mutex as Gate, MutexGuardArc};
@@ -32,16 +32,40 @@ struct Login {
     /// Attempts in a row that sent the password and learned nothing.
     doubts: u32,
     not_before: Option<Cutoff>,
-    /// The last Digest nonce the proxy handed out for this login.
-    digest: Option<Arc<Session>>,
 }
 struct Entry {
     login: Mutex<Login>,
+    /// Has its own lock, under which one reply is judged as a whole. Whether the
+    /// renewals are exhausted is there and nowhere else.
+    nonces: Arc<Nonces>,
     gate: Arc<Gate<()>>,
 }
 impl Entry {
     fn lock(&self) -> MutexGuard<'_, Login> {
         crate::util::lock(&self.login)
+    }
+    /// The login, unless its credentials are not to be sent.
+    fn usable(&self) -> Result<MutexGuard<'_, Login>> {
+        let login = self.lock();
+        if login.state == State::Refused || self.nonces.is_exhausted() {
+            return Err(REMEMBERED);
+        }
+        Ok(login)
+    }
+    /// Forgetting it could send a rejected password again, or renew a nonce that
+    /// had its renewal.
+    ///
+    /// For whoever has locked the list, so that nobody new gets hold of it. Those who
+    /// have it come first: what they still change is seen after they have let go. And
+    /// whoever has the entry can get at the nonces.
+    fn is_needed(self: &Arc<Self>, now: std::time::Instant) -> bool {
+        if Arc::strong_count(self) > 1 || Arc::strong_count(&self.nonces) > 1 {
+            return true;
+        }
+        let login = self.lock();
+        login.state == State::Refused
+            || (login.not_before.as_ref()).is_some_and(|end| !end.end().passed(now))
+            || self.nonces.is_spent()
     }
 }
 
@@ -75,14 +99,12 @@ impl Logins {
             return Ok(Some(std::sync::Arc::<_>::clone(entry)));
         }
         if list.len() >= crate::tuning::LOGIN_SWEEP {
-            // Keep refusals and in-use entries so a full table cannot let
-            // another attempt send a rejected password.
-            list.retain(|(_, e)| {
-                let login = e.lock();
-                login.state == State::Refused
-                    || (login.not_before.as_ref()).is_some_and(|end| !end.end().passed(now))
-                    || Arc::strong_count(e) > 1
-            });
+            // That a proxy wants Digest is worth keeping too, since Basic goes out
+            // to one that is not known.
+            list.retain(|(_, e)| e.is_needed(now) || e.nonces.wants_digest());
+        }
+        if list.len() >= crate::tuning::LOGIN_CAPACITY {
+            list.retain(|(_, e)| e.is_needed(now));
         }
         if list.len() >= crate::tuning::LOGIN_CAPACITY {
             return Err(Error::LoginCapacity);
@@ -92,8 +114,8 @@ impl Logins {
                 state: State::Unknown,
                 doubts: 0,
                 not_before: None,
-                digest: None,
             }),
+            nonces: Arc::default(),
             gate: Arc::default(),
         });
         list.push((key, std::sync::Arc::<_>::clone(&entry)));
@@ -109,7 +131,16 @@ impl Logins {
         crate::util::lock(&self.list)
             .iter()
             .find(|(key, _)| key.address.matches(proxy) && &key.login == credentials)
-            .is_some_and(|(_, entry)| entry.lock().state == State::Refused)
+            .is_some_and(|(_, entry)| entry.usable().is_err())
+    }
+    /// What is known of the proxy's nonces, for a login that has no turn to use the
+    /// credentials yet, or needs none.
+    pub fn nonces(&self, proxy: &Proxy) -> Arc<Nonces> {
+        match self.entry(proxy) {
+            Ok(Some(entry)) => Arc::clone(&entry.nonces),
+            // If the table is full, the wait for a turn will say so.
+            _ => Arc::default(),
+        }
     }
     /// An attempt that began before this keeps its old entry, so a refusal it
     /// still receives cannot undo the clearing.
@@ -136,21 +167,18 @@ impl Logins {
     }
     async fn turn(&self, entry: &Arc<Entry>, max_backoff: Duration) -> Result<Permit> {
         let open = |gate| {
-            let login = entry.lock();
-            match login.state {
-                State::Refused => Err(REMEMBERED),
-                _ => Ok((
-                    login.state,
-                    login.not_before.clone(),
-                    Permit {
-                        entry: Arc::clone(entry),
-                        clock: Arc::clone(&self.clock),
-                        max_backoff,
-                        _gate: gate,
-                        pending: false,
-                    },
-                )),
-            }
+            let login = entry.usable()?;
+            Ok::<_, Error>((
+                login.state,
+                login.not_before.clone(),
+                Permit {
+                    entry: Arc::clone(entry),
+                    clock: Arc::clone(&self.clock),
+                    max_backoff,
+                    _gate: gate,
+                    pending: false,
+                },
+            ))
         };
         let (state, not_before, permit) = open(None)?;
         if state == State::Proven && not_before.is_none() {
@@ -184,10 +212,7 @@ impl Permit {
     /// Asked right before the password goes out, as another attempt may have
     /// been refused since this one was admitted.
     pub fn check(&self) -> Result<State> {
-        match self.entry.lock().state {
-            State::Refused => Err(REMEMBERED),
-            state => Ok(state),
-        }
+        Ok(self.entry.usable()?.state)
     }
     /// Count the first byte of a message carrying the password. TLS reports
     /// accepted plaintext even when pushing the record out stalls or fails.
@@ -216,25 +241,19 @@ impl Permit {
     pub fn not_sent(&mut self) {
         self.pending = false;
     }
-    /// The Digest nonce of a challenge that says nothing about the password. One
-    /// that is known already stays, with its count and what is left of its renewal.
-    #[cfg(feature = "http-connector")]
-    pub fn offer(&self, session: Arc<Session>) {
-        let mut login = self.entry.lock();
-        if login.state != State::Refused {
-            login.digest.get_or_insert(session);
-        }
-    }
     /// The proxy returned a complete reply. Even a reply which leaves the
     /// password unknown ends the wait for that particular request.
     pub fn answered(&mut self) {
         self.pending = false;
     }
-    pub fn record(&self, verdict: &LoginVerdict) {
+    pub fn record(&self, verdict: LoginVerdict) {
         match verdict {
             LoginVerdict::Accepted => self.accepted(),
             LoginVerdict::Refused => self.refused(),
-            LoginVerdict::Retry(session) => self.keep(Arc::clone(session)),
+            // The nonces know it already.
+            LoginVerdict::Exhausted => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordRefused);
+            }
             LoginVerdict::Unknown => {}
         }
     }
@@ -247,21 +266,11 @@ impl Permit {
         login.not_before = None;
     }
     fn refused(&self) {
-        let mut login = self.entry.lock();
-        login.state = State::Refused;
-        login.digest = None;
-        drop(login);
+        self.entry.lock().state = State::Refused;
         straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordRefused);
     }
-    /// The Digest nonce to answer with before the proxy asks.
-    pub fn session(&self) -> Option<Arc<Session>> {
-        self.entry.lock().digest.clone()
-    }
-    fn keep(&self, session: Arc<Session>) {
-        let mut login = self.entry.lock();
-        if login.state != State::Refused {
-            login.digest = Some(session);
-        }
+    pub fn nonces(&self) -> Arc<Nonces> {
+        Arc::clone(&self.entry.nonces)
     }
 }
 impl Drop for Permit {
@@ -398,7 +407,8 @@ mod tests {
                     send_byte(&mut permit);
                 }
                 permit.answered();
-                permit.record(&LoginVerdict::judge(
+                let nonces = permit.nonces();
+                let (verdict, _) = LoginVerdict::judge(
                     straumr_http_core::Status::new(status).unwrap(),
                     if sent {
                         crate::auth::Sent::Credentials
@@ -406,7 +416,10 @@ mod tests {
                         crate::auth::Sent::Anonymous
                     },
                     &crate::auth::Challenges::default(),
-                ));
+                    &nonces,
+                    &nonces.look(),
+                );
+                permit.record(verdict);
                 assert!(permit.entry.lock().not_before.is_none());
                 drop(permit);
                 let held = poll_once(logins.ask(&proxy))
@@ -526,6 +539,37 @@ mod tests {
             logins.clear();
             assert!(logins.ask(&proxy(LOGIN_CAPACITY)).await.unwrap().is_some());
         });
+    }
+
+    /// A renewal that was used up is never forgotten, and that a proxy wants Digest
+    /// only if there is no other way to make room.
+    #[test]
+    fn what_is_known_of_nonces_survives_a_sweep() {
+        use crate::auth::{Challenges, Sent};
+        let logins = system();
+        let proxy = |i| Proxy::parse(&format!("http://u:p{i}@p:1")).unwrap();
+        let challenge = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth, stale=true"[..]]);
+        let challenged = |nonces: &Nonces, sent: Sent<'_>| {
+            let status = straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED;
+            LoginVerdict::judge(status, sent, &challenge, nonces, &nonces.look())
+        };
+        let (wants, spent) = (proxy(0), proxy(1));
+        challenged(&logins.nonces(&wants), Sent::Anonymous);
+        let nonces = logins.nonces(&spent);
+        challenged(&nonces, Sent::Anonymous);
+        challenged(&nonces, Sent::Digest(&nonces.unasked().unwrap()));
+        drop(nonces);
+        for i in 2..4 * LOGIN_SWEEP {
+            logins.nonces(&proxy(i));
+        }
+        assert!(crate::util::lock(&logins.list).len() <= LOGIN_SWEEP);
+        assert!(logins.nonces(&wants).wants_digest());
+        assert!(logins.nonces(&spent).is_spent());
+        for i in 4 * LOGIN_SWEEP..4 * LOGIN_SWEEP + LOGIN_CAPACITY {
+            challenged(&logins.nonces(&proxy(i)), Sent::Anonymous);
+        }
+        assert!(logins.nonces(&spent).is_spent());
+        assert!(!logins.nonces(&wants).wants_digest());
     }
 
     #[test]

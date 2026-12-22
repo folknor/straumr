@@ -4,7 +4,7 @@ mod socks;
 
 use crate::{
     Error, Proxy, Result, Scheme, Target,
-    auth::{LoginProvider, LoginVerdict, Session},
+    auth::{LoginProvider, LoginVerdict, Nonces},
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 use straumr_http_core::Limits as HttpLimits;
@@ -178,7 +178,7 @@ impl Handshake {
             limits,
             provider,
             Arc::new(straumr_tls::rng::OsRng),
-            None,
+            Arc::default(),
         )
     }
 
@@ -188,13 +188,13 @@ impl Handshake {
         limits: Limits,
         provider: Option<Arc<dyn LoginProvider>>,
         entropy: Arc<dyn EntropySource>,
-        cached: Option<Arc<Session>>,
+        nonces: Arc<Nonces>,
     ) -> Result<Self> {
         let left = limits.total_bytes();
         let (protocol, phase) = match proxy.scheme {
             Scheme::Http | Scheme::Https => {
                 let (connect, phase) =
-                    connect::Connect::new(proxy, target, limits, provider, entropy, cached)?;
+                    connect::Connect::new(proxy, target, limits, provider, entropy, nonces)?;
                 (Protocol::Connect(Box::new(connect)), phase)
             }
             Scheme::Socks4 | Scheme::Socks4a => {
@@ -254,6 +254,13 @@ impl Handshake {
             _ => Err(Error::Misuse(crate::Misuse::OutOfOrder)),
         };
         self.settle(result)
+    }
+
+    /// The login has these nonces, from its turn to use the credentials on.
+    pub(crate) fn share(&mut self, nonces: Arc<Nonces>) {
+        if let Protocol::Connect(connect) = &mut self.protocol {
+            connect.share(nonces);
+        }
     }
 
     /// The stream is broken, and no other one takes its place.
@@ -341,19 +348,19 @@ impl Handshake {
     /// An HTTP proxy may open a tunnel without examining the credentials,
     /// which this cannot distinguish from a successful login.
     pub fn accepted(&self) -> bool {
-        matches!(self.verdict(), LoginVerdict::Accepted)
+        self.verdict() == LoginVerdict::Accepted
     }
 
-    fn verdict(&self) -> &LoginVerdict {
+    fn verdict(&self) -> LoginVerdict {
         match &self.protocol {
             Protocol::Connect(h) => h.news.verdict(),
-            Protocol::Socks4(_) => &LoginVerdict::Unknown,
+            Protocol::Socks4(_) => LoginVerdict::Unknown,
             Protocol::Socks5(h) => h.news.verdict(),
         }
     }
 
     /// What was learned about the credentials since this was last asked.
-    pub(crate) fn news(&mut self) -> Option<&LoginVerdict> {
+    pub(crate) fn news(&mut self) -> Option<LoginVerdict> {
         match &mut self.protocol {
             Protocol::Connect(h) => h.news.take(),
             Protocol::Socks4(_) => None,
