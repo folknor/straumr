@@ -1681,15 +1681,19 @@ fn a_mute_connection_is_not_kept_for_a_sink() {
 
 /// Takes what it is given, and its first flush lasts until it is let go. Then
 /// that fails.
-struct Clogged(std::sync::mpsc::Receiver<()>);
+struct Clogged {
+    flushing: std::sync::mpsc::Sender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+}
 
 impl io::Write for Clogged {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        // An error too: the test is over then.
-        let _released = self.0.recv();
+        // Errors too: the test is over then.
+        let _heard = self.flushing.send(());
+        let _released = self.released.recv();
         Err(io::ErrorKind::BrokenPipe.into())
     }
 }
@@ -1697,7 +1701,7 @@ impl io::Write for Clogged {
 impl Drop for Clogged {
     fn drop(&mut self) {
         // Until the session is over, which drops the other end.
-        let _over = self.0.recv();
+        let _over = self.released.recv();
     }
 }
 
@@ -1709,11 +1713,16 @@ fn a_blocking_writer_that_fails_says_what_it_did_not_send() {
     for close in [false, true] {
         let (read, mut server) = io::pipe().unwrap();
         io::Write::write_all(&mut server, &common::version(&[])).unwrap();
-        let (release, clog) = std::sync::mpsc::channel();
+        let (flushing, in_flush) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
         let held = release.clone();
         let interrupt = Box::new(move || drop(held));
-        let mut sftp =
-            straumr_sftp::Sftp::from_io(read, Clogged(clog), Some(interrupt), quick()).unwrap();
+        let writer = Clogged { flushing, released };
+        let mut sftp = straumr_sftp::Sftp::from_io(read, writer, Some(interrupt), quick()).unwrap();
+        // The server's first message is there from the start, so the session can
+        // be ready before the writer has begun. It would then take the request
+        // together with the opening message, and that is a request sent.
+        in_flush.recv().unwrap();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             release.send(()).unwrap();
@@ -1727,6 +1736,43 @@ fn a_blocking_writer_that_fails_says_what_it_did_not_send() {
         drop(server);
     }
     assert!(begun.elapsed() < Duration::from_secs(4), "a time limit");
+}
+
+/// A blocking writer took all of a request, and only the flush behind it failed.
+/// The server may have it, so its answer is waited for, and counts.
+#[test]
+fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
+    /// The flush fails that has a request behind it, with the opening message in
+    /// the same write or in one before.
+    struct Written(usize, std::sync::mpsc::Sender<()>);
+    impl io::Write for Written {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.0 <= straumr_sftp::proto::init().len() {
+                return Ok(());
+            }
+            self.1.send(()).map_err(io::Error::other)?;
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let (read, mut server) = io::pipe().unwrap();
+    io::Write::write_all(&mut server, &common::version(&[])).unwrap();
+    let (failing, failed) = std::sync::mpsc::channel();
+    let answer = std::thread::spawn(move || {
+        failed.recv().unwrap();
+        // Well after the failure is known.
+        std::thread::sleep(Duration::from_millis(50));
+        io::Write::write_all(&mut server, &status(0, 0)).unwrap();
+        server
+    });
+    let mut sftp = straumr_sftp::Sftp::from_io(read, Written(0, failing), None, quick()).unwrap();
+    sftp.remove_file(remote("/a")).unwrap();
+    let _server = answer.join().unwrap();
+    let result = sftp.close();
+    assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
 }
 
 /// The server says one thing more in the end and leaves out another. What it
