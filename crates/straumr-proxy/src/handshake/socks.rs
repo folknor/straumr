@@ -1,9 +1,12 @@
 //! SOCKS 4/4a and SOCKS 5 handshakes.
 use crate::{
-    Credentials, Error, Proxy, Result, Scheme, Target, auth::LoginVerdict, handshake::Phase,
+    Credentials, Error, Proxy, Result, Scheme, Target,
+    auth::{LoginVerdict, News},
+    handshake::Phase,
     host::bare,
 };
 use std::net::IpAddr;
+use straumr_http::SocksReply;
 use url::Host;
 
 pub(super) struct Socks4(Vec<u8>);
@@ -53,7 +56,7 @@ impl Socks4 {
         if let Some(&code) = self.0.get(1)
             && code != 90
         {
-            return Err(Error::Socks(code));
+            return Err(Error::Socks(SocksReply::V4(code.into())));
         }
         Ok(if self.needed() == 0 {
             Phase::Open
@@ -67,7 +70,7 @@ pub(super) struct Socks5 {
     state: State,
     request: Vec<u8>,
     buf: Vec<u8>,
-    pub verdict: LoginVerdict,
+    pub news: News,
 }
 enum State {
     Method(Option<Credentials>),
@@ -89,7 +92,7 @@ impl Socks5 {
             state: State::Method(proxy.credentials.clone()),
             request: Self::request(target),
             buf: Vec::new(),
-            verdict: LoginVerdict::Unknown,
+            news: News::none(),
         };
         Ok((this, Phase::send(methods)))
     }
@@ -179,15 +182,15 @@ impl Socks5 {
 
             State::Login => {
                 if code != 0 {
-                    self.verdict = LoginVerdict::Refused;
-                    return Err(Error::AuthenticationRejected);
+                    self.news.is(LoginVerdict::Refused);
+                    return Err(Error::AuthenticationRejected { remembered: false });
                 }
-                self.verdict = LoginVerdict::Accepted;
+                self.news.is(LoginVerdict::Accepted);
                 self.connect()
             }
             State::Reply => {
                 if code != 0 {
-                    return Err(Error::Socks(code));
+                    return Err(Error::Socks(SocksReply::V5(code.into())));
                 }
                 if self.buf.len() >= 4 && !matches!(self.buf[3], 1 | 3 | 4) {
                     return Err(Error::Protocol(crate::ProxyViolation::Socks(

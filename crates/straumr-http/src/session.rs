@@ -1221,6 +1221,8 @@ trait Engine: Send + 'static {
         Ok(())
     }
     fn consume(&mut self, n: usize, now: Instant);
+    /// A write of the output failed, and may have taken some of it all the same.
+    fn write_failed(&mut self) {}
 }
 
 pub(crate) fn request_path(url: &Url) -> &str {
@@ -1848,6 +1850,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                         Poll::Ready(Err(e)) => {
                             // A layered transport can accept plaintext and then
                             // fail flushing the record within this same call.
+                            s.wire.write_failed();
                             let offered = s.wire.output().len();
                             for x in s.active.values() {
                                 if x.span.ahead < offered {
@@ -3424,7 +3427,12 @@ mod tests {
             fn before_write(&mut self) -> Result<()> {
                 Ok(())
             }
-            fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
+            fn response(
+                &mut self,
+                _: straumr_http_core::Status,
+                _: &[&[u8]],
+                _: Dispatch,
+            ) -> Result<()> {
                 let progress = &self.0.get().unwrap().progress;
                 assert!(progress.is_answered(), "known before the hook runs");
                 Err(

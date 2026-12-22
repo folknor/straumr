@@ -5,8 +5,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use straumr_proxy::{
-    Error, Exchange, Handshake, Limits, LoginError, LoginProvider, LoginScheme, Progress, Proxy,
-    Result, Step, Target, drive,
+    Error, Exchange, Handshake, Limits, LoginError, LoginProvider, LoginScheme, Progress, Proof,
+    Proxy, Result, Socks4Reply, SocksReply, Step, Target, drive,
 };
 
 /// Hands out canned bytes in pieces of at most `piece`.
@@ -77,7 +77,10 @@ fn caller_authorization_cannot_settle_the_stored_login() {
         if accepted {
             assert!(result.is_ok());
         } else {
-            assert!(matches!(result, Err(Error::AuthenticationRejected)));
+            assert!(matches!(
+                result,
+                Err(Error::AuthenticationRejected { remembered: false })
+            ));
         }
         assert!(!handshake.accepted());
         assert!(io.sent().contains("Basic YTp6"));
@@ -85,7 +88,7 @@ fn caller_authorization_cannot_settle_the_stored_login() {
     }
     let mut handshake = Handshake::new(&stored, &target).unwrap();
     let mut io = Script::new("HTTP/1.1 200 OK\r\n\r\n");
-    drive(&mut io, &mut handshake).unwrap();
+    assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
     assert!(io.sent().contains("Basic dTpw"));
     assert!(handshake.accepted());
 }
@@ -149,7 +152,10 @@ fn every_truncation_is_a_closed_connection() {
 fn requests() {
     let sent = |proxy: &str, url: &str| {
         let mut io = Script::new("HTTP/1.1 200 OK\r\n\r\n");
-        drive(&mut io, &mut shake(proxy, url)).unwrap();
+        assert_eq!(
+            drive(&mut io, &mut shake(proxy, url)).unwrap(),
+            Progress::Open
+        );
         io.sent()
     };
     assert_eq!(
@@ -168,7 +174,10 @@ fn requests() {
     let target = Target::parse("https://o.x/").unwrap();
     let mut io = Script::new("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n");
     let result = drive(&mut io, &mut Handshake::new(&proxy, &target).unwrap());
-    assert!(matches!(result, Err(Error::AuthenticationRejected)));
+    assert!(matches!(
+        result,
+        Err(Error::AuthenticationRejected { remembered: false })
+    ));
     assert!(
         io.sent()
             .to_lowercase()
@@ -178,7 +187,10 @@ fn requests() {
 
     let bytes = |proxy: &str, url: &str, reply: &[u8]| {
         let mut io = Script::new(reply);
-        drive(&mut io, &mut shake(proxy, url)).unwrap();
+        assert_eq!(
+            drive(&mut io, &mut shake(proxy, url)).unwrap(),
+            Progress::Open
+        );
         io.written
     };
     let v4 = [0, 90, 0, 0, 0, 0, 0, 0];
@@ -271,16 +283,16 @@ fn refusals() {
     ));
     assert!(matches!(
         run("http://u:p@p", no).0,
-        Err(Error::AuthenticationRejected)
+        Err(Error::AuthenticationRejected { remembered: false })
     ));
     for code in [1, 2, 5, 8, 99] {
         // The rest of a refusal is often missing.
         let result = run("socks5h://p", [5, 0, 5, code]).0;
-        assert!(matches!(result, Err(Error::Socks(c)) if c == code));
+        assert!(matches!(result, Err(Error::Socks(c)) if c == SocksReply::V5(code.into())));
     }
     assert!(matches!(
         run("socks5h://u:p@p", [5, 2, 1, 1]).0,
-        Err(Error::AuthenticationRejected)
+        Err(Error::AuthenticationRejected { remembered: false })
     ));
     assert!(matches!(
         run("socks5h://u:p@p", [5, 0xff]).0,
@@ -288,7 +300,7 @@ fn refusals() {
     ));
     assert!(matches!(
         run("socks4a://p", [0, 91, 0, 0, 0, 0, 0, 0]).0,
-        Err(Error::Socks(91))
+        Err(Error::Socks(SocksReply::V4(Socks4Reply::Rejected)))
     ));
 }
 #[test]
@@ -346,6 +358,9 @@ impl Write for Endless {
 /// Answers every request with a token and no progress.
 struct Tokens;
 impl LoginProvider for Tokens {
+    fn uses_credentials(&self, _: &Proxy) -> bool {
+        true
+    }
     fn wants(&self, _: &Proxy) -> bool {
         true
     }
@@ -358,6 +373,9 @@ impl LoginProvider for Tokens {
     }
 }
 impl Exchange for Tokens {
+    fn proof(&self) -> Proof {
+        Proof::Partial
+    }
     fn step(&mut self, _: Option<&[u8]>) -> std::result::Result<Option<Vec<u8>>, LoginError> {
         Ok(Some(b"t".to_vec()))
     }
@@ -405,6 +423,9 @@ struct Ntlm(Mutex<Vec<Option<Vec<u8>>>>);
 struct NtlmClient(Arc<Ntlm>, u8);
 struct Provider(Arc<Ntlm>);
 impl LoginProvider for Provider {
+    fn uses_credentials(&self, _: &Proxy) -> bool {
+        true
+    }
     fn wants(&self, proxy: &Proxy) -> bool {
         proxy.host() == "p"
     }
@@ -418,6 +439,13 @@ impl LoginProvider for Provider {
     }
 }
 impl Exchange for NtlmClient {
+    fn proof(&self) -> Proof {
+        if self.1 >= 2 {
+            Proof::Complete
+        } else {
+            Proof::None
+        }
+    }
     #[expect(
         clippy::unwrap_in_result,
         reason = "Poisoning the fake authentication transcript indicates a test failure"
@@ -508,7 +536,10 @@ fn logins_that_fail() {
     };
     // The same bare challenge again means no.
     let (result, _) = go("http://p", format!("{first}{first}"));
-    assert!(matches!(result, Err(Error::AuthenticationRejected)));
+    assert!(matches!(
+        result,
+        Err(Error::AuthenticationRejected { remembered: false })
+    ));
     let (result, _) = go(
         "http://p",
         format!("{first}{}", first.replace("NTLM", "NTLM !")),
@@ -520,7 +551,10 @@ fn logins_that_fail() {
     assert_eq!(result.unwrap(), Progress::Open);
     assert_eq!(io.sent().matches("Basic dTpw").count(), 1);
     let (result, _) = go("http://u:p@p", format!("{basic}{basic}"));
-    assert!(matches!(result, Err(Error::AuthenticationRejected)));
+    assert!(matches!(
+        result,
+        Err(Error::AuthenticationRejected { remembered: false })
+    ));
     // Ambiguous framing would put the next reply in the wrong place.
     for framing in [
         "Content-Length: x",
@@ -550,6 +584,8 @@ fn misuse_is_an_error() {
         let n = bytes.len();
         handshake.sent(n);
     }
+    assert_eq!(handshake.step(), Step::Flush);
+    handshake.flushed();
     assert_eq!(handshake.step(), Step::Receive(4));
     assert!(handshake.received(b"HTTP/").is_err());
     assert!(handshake.received(b"H").is_err(), "an error is final");
@@ -736,7 +772,7 @@ fn active_schemes_do_not_fall_back_to_passwords_or_other_providers() {
         let mut io = Script::new(challenge(first) + &challenge(second));
         assert!(matches!(
             drive(&mut io, &mut handshake),
-            Err(Error::AuthenticationRejected)
+            Err(Error::AuthenticationRejected { remembered: false })
         ));
         assert_eq!(io.sent().matches("CONNECT ").count(), 2);
         assert!(!io.sent().contains("Basic "));
@@ -748,6 +784,9 @@ fn active_schemes_do_not_fall_back_to_passwords_or_other_providers() {
 fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
     struct HttpOnly;
     impl LoginProvider for HttpOnly {
+        fn uses_credentials(&self, _: &Proxy) -> bool {
+            panic!("HTTP identity queried for SOCKS")
+        }
         fn wants(&self, _: &Proxy) -> bool {
             panic!("HTTP policy queried for SOCKS")
         }
@@ -770,12 +809,14 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
         assert!(!handshake.holds_secret());
         if url.starts_with("socks5") {
             handshake.sent(4);
+            handshake.flushed();
             handshake.received(&[5, 2]).unwrap();
             assert!(handshake.holds_secret());
             handshake.sent(1);
             assert!(handshake.holds_secret());
             handshake.sent(4);
             assert!(!handshake.holds_secret());
+            handshake.flushed();
             handshake.received(&[1, 0]).unwrap();
             assert!(handshake.accepted());
             assert!(!handshake.holds_secret());
@@ -844,4 +885,161 @@ fn a_broken_challenge_body_prevents_the_next_request() {
     );
     assert_eq!(io.sent().matches("CONNECT ").count(), 1);
     assert!(!io.sent().contains("Proxy-Authorization"));
+}
+
+/// Takes and gives what the script says, one entry for each call.
+struct Slow {
+    events: std::collections::VecDeque<Event>,
+    /// What came through, and how much of it before the last flush.
+    written: Vec<u8>,
+    flushed: usize,
+    reply: Cursor<Vec<u8>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    Write(io::ErrorKind),
+    TakesNothing,
+    Flush(io::ErrorKind),
+    Read(io::ErrorKind),
+}
+impl Slow {
+    fn new(events: &[Event]) -> Self {
+        Self {
+            events: events.iter().copied().collect(),
+            written: Vec::new(),
+            flushed: 0,
+            reply: Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
+        }
+    }
+    fn next(
+        &mut self,
+        this: impl Fn(Event) -> Option<io::Result<usize>>,
+    ) -> Option<io::Result<usize>> {
+        let result = this(*self.events.front()?)?;
+        self.events.pop_front();
+        Some(result)
+    }
+}
+impl Read for Slow {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        assert_eq!(
+            self.flushed,
+            self.written.len(),
+            "read before the flush was done"
+        );
+        let event = self.next(|e| match e {
+            Event::Read(kind) => Some(Err(kind.into())),
+            _ => None,
+        });
+        event.unwrap_or_else(|| self.reply.read(buf))
+    }
+}
+impl Write for Slow {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let event = self.next(|e| match e {
+            Event::Write(kind) => Some(Err(kind.into())),
+            Event::TakesNothing => Some(Ok(0)),
+            _ => None,
+        });
+        event.unwrap_or_else(|| {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        })
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let event = self.next(|e| match e {
+            Event::Flush(kind) => Some(Err(kind.into())),
+            _ => None,
+        });
+        event.unwrap_or_else(|| {
+            self.flushed = self.written.len();
+            Ok(0)
+        })?;
+        Ok(())
+    }
+}
+
+/// What is only not ready can be done again, with the flush still owed. Anything
+/// else is the end, whatever kind of timeout it calls itself.
+#[test]
+fn a_driver_goes_on_where_the_stream_was_not_ready() {
+    use io::ErrorKind::{BrokenPipe, Interrupted, TimedOut, WouldBlock};
+    let waits = [
+        Event::Write(WouldBlock),
+        Event::Write(Interrupted),
+        Event::Flush(WouldBlock),
+        Event::Flush(Interrupted),
+        Event::Flush(WouldBlock),
+        Event::Read(WouldBlock),
+        Event::Read(TimedOut),
+    ];
+    let mut io = Slow::new(&waits);
+    let mut handshake = shake("http://p", "https://o.x/");
+    for _ in 0..5 {
+        assert!(matches!(
+            drive(&mut io, &mut handshake),
+            Err(Error::NotReady(_))
+        ));
+    }
+    assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+    assert_eq!(
+        io.written.windows(8).filter(|w| w == b"CONNECT ").count(),
+        1
+    );
+
+    for (event, kind) in [
+        (Event::Write(TimedOut), TimedOut),
+        (Event::Flush(TimedOut), TimedOut),
+        (Event::Flush(BrokenPipe), BrokenPipe),
+        (Event::Read(BrokenPipe), BrokenPipe),
+        (Event::TakesNothing, io::ErrorKind::WriteZero),
+    ] {
+        let mut io = Slow::new(&[event]);
+        let mut handshake = shake("http://p", "https://o.x/");
+        let error = drive(&mut io, &mut handshake).unwrap_err();
+        assert!(
+            matches!(&error, Error::Io(e) if e.kind() == kind),
+            "{error:?}"
+        );
+        assert_eq!(handshake.step(), Step::Failed);
+        assert!(matches!(
+            drive(&mut io, &mut handshake),
+            Err(Error::Misuse(_))
+        ));
+    }
+    // TLS that a timeout has ended says so by another kind.
+    struct Over;
+    impl Read for Over {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                io::Error::from(io::ErrorKind::TimedOut),
+            ))
+        }
+    }
+    impl Write for Over {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let error = drive(&mut Over, &mut shake("http://p", "https://o.x/")).unwrap_err();
+    assert!(matches!(error, Error::Io(_)), "{error:?}");
+}
+
+#[test]
+fn no_step_shows_what_it_sends() {
+    let mut handshake = shake("http://u:hunter2@p", "https://o.x/");
+    let Step::Send(bytes) = handshake.step() else {
+        panic!("nothing to send")
+    };
+    let n = bytes.len();
+    assert_eq!(
+        format!("{:?}", handshake.step()),
+        format!("Send({n} bytes)")
+    );
+    handshake.sent(n);
+    assert_eq!(format!("{:?}", handshake.step()), "Flush");
 }

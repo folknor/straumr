@@ -2,7 +2,7 @@
 //! must get it back at exactly the first byte of the tunnel.
 use crate::{
     Error, HttpViolation, Invariant, Limits, LoginProvider, Proxy, ProxyViolation, Result, Target,
-    auth::{Attempt, Challenges, LoginVerdict, Session},
+    auth::{Attempt, Challenges, LoginVerdict, News, Plan, Session},
     handshake::{HANDSHAKE_READ_SIZE, Phase},
 };
 use std::sync::Arc;
@@ -16,8 +16,25 @@ pub(super) struct Connect {
     requests_left: usize,
     pub entropy: Arc<dyn EntropySource>,
     pub login: Attempt,
-    pub verdict: LoginVerdict,
+    pub news: News,
+    due: Option<Due>,
     retry: Option<Retry>,
+}
+
+/// What `log_in` has to do.
+enum Due {
+    /// Answer the 407 whose head has come.
+    Answer {
+        plan: Plan,
+        reusable: bool,
+        remaining: Option<u64>,
+    },
+    /// Give the provider the token that came with a success, which counts once it
+    /// is content.
+    Finish {
+        token: Vec<u8>,
+        verdict: LoginVerdict,
+    },
 }
 
 /// The answer waits for ResponseEnd. The length is only a read-size hint:
@@ -59,7 +76,8 @@ impl Connect {
             requests_left: limits.login_requests() - 1,
             entropy,
             login,
-            verdict: LoginVerdict::Unknown,
+            news: News::none(),
+            due: None,
             retry: None,
         };
         let bytes = this.request(authorization.as_ref().map(http::HeaderValue::as_bytes))?;
@@ -103,6 +121,10 @@ impl Connect {
         if self.conn.feed(bytes) != bytes.len() {
             return Err(Error::Internal(Invariant::HttpInput));
         }
+        self.advance()
+    }
+
+    fn advance(&mut self) -> Result<Phase> {
         loop {
             let event = self.conn.poll().map_err(response_error)?;
             match event {
@@ -122,18 +144,24 @@ impl Connect {
                         let offers = Challenges::new(head.header_all("proxy-authenticate"));
                         let reusable = head.persistence().is_keep_alive();
                         let remaining = head.content_length();
-                        let bound = self.login.connection_bound();
-                        let answer = self.answer(&offers)?;
-                        if !reusable {
-                            if bound {
-                                return Err(Error::Protocol(ProxyViolation::Http(
-                                    HttpViolation::ClosedDuringLogin,
-                                )));
-                            }
-                            self.conn.reset();
-                            return self.request(Some(&answer)).map(Phase::Reconnect);
+                        // First, so that no limit of ours hides a refusal.
+                        let (verdict, plan) = self.login.judge(&self.proxy, &offers);
+                        self.news.is(verdict);
+                        let plan = plan?;
+                        let http = |v| Error::Protocol(ProxyViolation::Http(v));
+                        self.requests_left = self
+                            .requests_left
+                            .checked_sub(1)
+                            .ok_or(http(HttpViolation::TooManyLoginRequests))?;
+                        if !reusable && self.login.connection_bound() {
+                            return Err(http(HttpViolation::ClosedDuringLogin));
                         }
-                        self.retry = Some(Retry { answer, remaining });
+                        self.due = Some(Due::Answer {
+                            plan,
+                            reusable,
+                            remaining,
+                        });
+                        return Ok(Phase::Login { last: false });
                     }
                     _ => {
                         return Err(Error::Refused {
@@ -165,32 +193,80 @@ impl Connect {
                         .response()
                         .ok_or(Error::Internal(Invariant::HttpEvent))?;
                     let offers = Challenges::new(head.header_all("proxy-authenticate"));
-                    self.verdict = self.login.success(head.status(), &offers)?;
-                    return Ok(Phase::Open);
+                    let (verdict, token) = self.login.success(head.status(), &offers)?;
+                    let Some(token) = token else {
+                        self.news.is(verdict);
+                        return Ok(Phase::Open);
+                    };
+                    self.due = Some(Due::Finish { token, verdict });
+                    return Ok(Phase::Login { last: true });
                 }
                 _ => return Err(Error::Internal(Invariant::HttpEvent)),
             }
         }
     }
 
-    fn answer(&mut self, offers: &Challenges) -> Result<Vec<u8>> {
-        self.requests_left =
-            self.requests_left
-                .checked_sub(1)
-                .ok_or(Error::Protocol(ProxyViolation::Http(
-                    HttpViolation::TooManyLoginRequests,
-                )))?;
-        let answer = self.login.answer(
-            &self.proxy,
-            offers,
-            self.authority.view().as_str(),
-            self.entropy.as_ref(),
-        );
-        if matches!(answer, Err(Error::AuthenticationRejected))
-            && !matches!(self.login, Attempt::Custom)
-        {
-            self.verdict = LoginVerdict::Refused;
+    pub fn needs_credentials(&self) -> bool {
+        match &self.due {
+            Some(Due::Answer { plan, .. }) => self.login.needs_credentials(plan, &self.proxy),
+            // Nothing goes to the proxy any more, but the provider can still use them.
+            Some(Due::Finish { .. }) => self.login.is_configured(&self.proxy),
+            None => false,
         }
-        answer
+    }
+
+    pub fn log_in(&mut self) -> Result<Phase> {
+        match self.due.take() {
+            Some(Due::Answer {
+                plan,
+                reusable,
+                remaining,
+            }) => {
+                let sent = self.login.sends_credentials();
+                let answer = self.login.carry_out(
+                    plan,
+                    &self.proxy,
+                    self.authority.view().as_str(),
+                    self.entropy.as_ref(),
+                );
+                let Some(answer) = self.heed(sent, answer)? else {
+                    self.due = Some(Due::Answer {
+                        plan: Plan::Step(None),
+                        reusable,
+                        remaining,
+                    });
+                    return Ok(Phase::Login { last: false });
+                };
+                if !reusable {
+                    self.conn.reset();
+                    return self.request(Some(&answer)).map(Phase::Reconnect);
+                }
+                self.retry = Some(Retry { answer, remaining });
+                self.advance()
+            }
+            Some(Due::Finish { token, verdict }) => {
+                let sent = self.login.sends_credentials();
+                let finished = self.login.finish(&token);
+                self.heed(sent, finished)?;
+                self.news.is(verdict);
+                Ok(Phase::Open)
+            }
+            None => Err(Error::Internal(Invariant::LoginPlan)),
+        }
+    }
+
+    /// A provider can refuse the credentials as well, or say that the proxy has.
+    /// `sent`: the proxy had something of them that it could refuse.
+    fn heed<T>(&mut self, sent: bool, result: Result<T>) -> Result<T> {
+        result.inspect_err(|error| {
+            let refused = match error {
+                Error::AuthenticationRejected { .. } => sent,
+                Error::LoginDenied(_) => self.login.is_configured(&self.proxy),
+                _ => false,
+            };
+            if refused {
+                self.news.is(LoginVerdict::Refused);
+            }
+        })
     }
 }

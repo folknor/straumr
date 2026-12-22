@@ -43,8 +43,10 @@ the memory of refused logins and proxies that are down that given to
 `ProxyConnector::new_with_clock`, or else the resolver's. Without either both
 use the operating system's.
 A 407 from a forward proxy or CONNECT maps to `ProxyAuthenticationRequired`
-or `ProxyAuthenticationRejected`. The HTTP error exposes the original
-`straumr_proxy::Error` through `std::error::Error::source`. A failure of TLS keeps
+or `ProxyAuthenticationRejected`. With `HttpConnector::refusals_as_responses` one
+from a forward proxy reaches the caller as the response instead, and the login is
+judged all the same. The source of the HTTP error is a
+`straumr_proxy::ConnectError`, see below. A failure of TLS keeps
 its owner: `ProxyTls` for that with an `https` proxy, also while the tunnel is
 asked for and under a plain HTTP request, and `OriginTls` for that with the origin.
 Both have it in `tls()`. No request is replayed. The first use of
@@ -58,7 +60,7 @@ Other protocols take the stream itself.
 ```rust,no_run
 use straumr_proxy::{ProxyConnector, Target};
 
-# fn main() -> straumr_proxy::Result<()> {
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 let target = Target::new("imap", "mail.example.com", 143)?;
 let stream = ProxyConnector::default().connect_blocking(&target)?;
 # drop(stream);
@@ -68,6 +70,35 @@ let stream = ProxyConnector::default().connect_blocking(&target)?;
 
 `connect` gives the same as an async stream for any executor. With the
 `tokio` feature `connect_tokio` uses the sockets of the runtime.
+
+## Errors
+
+`connect`, its two variants, `check` and `on_failure` give a `ConnectError`. It has
+the `Error` that ended the attempt, the route that this is about, and the routes
+that were given up before with an error each. An open `Tunnel` says the same of
+itself with `route` and `earlier`. A `RouteTaken` names a proxy by scheme, host and
+port and never has a login. The sentence of an error is about itself alone. What
+is behind it is in `source()`:
+
+```rust
+# fn show(error: &straumr_proxy::ConnectError) {
+let mut next: Option<&dyn std::error::Error> = Some(error);
+while let Some(error) = next {
+    eprintln!("{error}");
+    next = error.source();
+}
+# }
+```
+
+`Error::Timeout` has the step in which the time ran out, whose limit it was, and
+whether only the route's part of it was over. `Error::Dial` says whether it was the
+lookup or the connection, and of whom. Under an HTTP client a lookup, a dial and the
+TLS of the origin have the stage in `connect_stage()` that they have without a
+proxy, and everything else is `ConnectStage::Connector`. Once the client has the
+stream, a failure of it is the client's error and says nothing of routes.
+
+`Error::Socks` keeps the version with the code, since the two versions of the
+protocol give the same numbers different meanings.
 
 ## Where a proxy comes from
 
@@ -187,7 +218,11 @@ the proxy only, never into the tunnel or to the origin, and no Debug output or
 error holds them.
 
 A refused password is remembered and not sent again until `clear_refusals`,
-so that retries do not lock the account. Until a password is known to work,
+so that retries do not lock the account. `AuthenticationRejected` has `remembered`
+to tell a refusal that the proxy has just given from one that is only recalled. To
+count refusals, count the fresh ones in `on_failure`. A forwarded
+request that is answered before all of its head had gone out proves and refuses
+nothing. Until a password is known to work,
 one connection at a time tries it. A 2xx reply after credentials were sent
 counts as success on both CONNECT and forwarded requests, even if the proxy
 never checked them. Other final replies apart from 407 leave the password
@@ -199,7 +234,11 @@ The first entry matching the exact scheme, host and port wins.
 Negotiate and NTLM take a `LoginProvider`. Its `LoginError` says something about
 the login only where a variant does. The error of anything else, a connection that
 the provider made itself included, is `LoginError::Other`, which is what `?` makes of an error of this crate, and
-reaches the caller as `Error::LoginProvider`. `Sspi` is the one for Windows.
+reaches the caller as `Error::LoginProvider`, which is not remembered.
+`LoginError::Denied` is for a login that the provider, or whom it asked, refused.
+It becomes `Error::LoginDenied`, and is remembered if the login was made with the
+credentials of the proxy, which `LoginProvider::uses_credentials` says.
+`Sspi` is the one for Windows.
 `Ntlm` computes NTLMv2 in Rust on every platform, from the proxy's
 credentials written `DOMAIN\user`; it never sends NTLMv1 or LM. Both log in
 only to the proxies their policy names, and over plain HTTP only if told to.
@@ -226,8 +265,12 @@ of routes has one.
 
 The handshake itself is `Handshake`, which does no IO. `drive` runs it on a
 stream of your own. A caller driving it directly must send the current
-request before supplying reply bytes and respect the maximum in
-`Step::Receive`. A handshake error is terminal (`Step::Failed`). The total
+request before supplying reply bytes, flush when `Step::Flush` says so, call
+`log_in` for `Step::Login`, and respect the maximum in
+`Step::Receive`. A handshake error is terminal (`Step::Failed`). `drive` gives
+`Error::NotReady` if the stream's own time limit for a read ran out or a non-blocking
+stream is not ready, and goes on where it was when it is called again. Only
+`Progress::Open` is a tunnel. The total
 reply budget includes all login rounds and reconnects. The HTTP/1 client
 limits each request to 16 interim responses whose combined size must fit
 the head budget.

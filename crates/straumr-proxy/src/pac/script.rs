@@ -1050,9 +1050,10 @@ fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
     let failed = FetchFailure::Failed;
     let own = error
         .source()
-        .and_then(|source| source.downcast_ref::<Error>());
+        .and_then(|source| source.downcast_ref::<crate::ConnectError>())
+        .map(crate::ConnectError::error);
     let silent = match own {
-        Some(Error::Timeout) => true,
+        Some(Error::Timeout { .. }) => true,
         // The system gave up on an address that did not answer.
         Some(Error::Dial { source, .. }) => matches!(source, DialError::Silent(_)),
         _ => error.kind() == ErrorKind::TotalTimeout,
@@ -1773,31 +1774,31 @@ mod tests {
         assert_eq!(block_on(heard.read(&mut [0])).unwrap(), 1);
         assert!(!line.hung_up());
 
-        let dial = |e| Http::with_source(ErrorKind::Connect, e);
+        let dial = |source| {
+            let error = Error::Dial {
+                target: crate::DialTarget::Origin,
+                step: crate::DialStep::Connect,
+                source,
+            };
+            // What an earlier route met does not count.
+            let earlier = vec![crate::FailedRoute {
+                route: crate::RouteTaken::Direct,
+                error: Error::Closed,
+            }];
+            let error = crate::ConnectError::new(error, None, Arc::new(earlier));
+            Http::with_source(ErrorKind::Connect, error)
+        };
         for (error, expected) in [
             (
-                dial(Error::origin_dial(DialError::Unreachable(
-                    ConnectionRefused.into(),
-                ))),
+                dial(DialError::Unreachable(ConnectionRefused.into())),
                 "absent",
             ),
-            (
-                dial(Error::origin_dial(DialError::NoRoute(
-                    AddrNotAvailable.into(),
-                ))),
-                "absent",
-            ),
+            (dial(DialError::NoRoute(AddrNotAvailable.into())), "absent"),
             // By the system, in a lookup with more time than that has patience.
-            (
-                dial(Error::origin_dial(DialError::Silent(TimedOut.into()))),
-                "Fetch(Deadline)",
-            ),
+            (dial(DialError::Silent(TimedOut.into())), "Fetch(Deadline)"),
             // Also a local port that was taken, which says nothing about the
             // server.
-            (
-                dial(Error::origin_dial(DialError::Local(AddrInUse.into()))),
-                FAILED,
-            ),
+            (dial(DialError::Local(AddrInUse.into())), FAILED),
             (Http::new(ErrorKind::TotalTimeout), "Fetch(Deadline)"),
         ] {
             assert_eq!(verdict(&judge(&error, false).into()), expected, "{error:?}");

@@ -195,14 +195,15 @@ recorded at admission and not at reservation.
 **ERR-36, timeouts name step and budget.** HTTP's kinds name the budget.
 `ConnectStage` has `Pool` and `Dial`, for Unix sockets too, and a total timeout has the
 stage that it ended. The proxy
-has `Timeout { step, limit, shared_out }`: steps lookup, proxy dial, proxy TLS, login,
-handshake, origin dial, origin TLS; the limit is the connector's or the caller's; the
-flag says that a route's share of it ended the step. `judge`, `fallback` and
-`marks_down` keep deciding by their own state. The server has
+has `Timeout { step, limit, shared_out }`. The step is the last one that began in time:
+choosing a route, a lookup or a connect to either side, the proxy's TLS, a login, the
+handshake, the origin's TLS, which only `https` has. The limit is the connector's or the
+caller's. The flag says that a route's share of it ended the step, and is fixed when the
+share is made. `judge`, `fallback` and `marks_down` keep deciding by their own state. The server has
 `BodyError::Timeout(UploadLimit)`, total or progress, recorded where the minimum is
 taken, the total first if they are equal. Who finds the total over without having
 waited says so, and the first to notice counts. The WebSocket dialler keeps the connector's
-error behind its timeout.
+error behind its timeout, `Timeout { stage, source }`.
 
 **ERR-37, SFTP: `Error::Unconfirmed { change, source }`.** As built in landing 9. The
 client keeps a list of the changes asked for, each a `Mutation` with its operands.
@@ -254,13 +255,15 @@ started, since a panic may come after the connection has gone. So a worker's out
 that nobody asks for keeps the channel open, as an upgraded stream of the blocking
 server does, and no request does.
 
-**ERR-39, routes: `straumr_proxy::ConnectError`.** It holds the `Error`, the attempt it
-belongs to if one was chosen (`Direct` or `Proxy(ProxyAddress)`), and the earlier
-attempts with their errors. `ProxyAddress` is scheme, host and port. A `Proxy` still
+**ERR-39, routes: `straumr_proxy::ConnectError`.** It holds the `Error`, the route it
+belongs to if one was chosen (`RouteTaken`, `Direct` or `Proxy(ProxyAddress)`), and the
+earlier ones with their errors. `ProxyAddress` is scheme, host and port. A `Proxy` still
 holds credentials, whatever its `Debug` prints. The history travels with the opened
-stream, so a failure of the origin's TLS or of a forward exchange has it. `connect*`,
-`on_failure` and the HTTP adapter give it; `Handshake` and `drive`, which know no
-route, keep `Error`.
+stream, where it can be asked for, so a failure of the origin's TLS or a verdict on a
+forwarded request has it. Once the HTTP client has the stream, a failure of that is the
+client's error and has none. `connect*`, `check`, `on_failure` and the HTTP adapter give
+it; `Handshake` and `drive`, which know no route, keep `Error`. There is no conversion to
+`Error`, since `?` would drop the history.
 
 **ERR-40, messages.** Rule 5. HTTP has a sentence per kind and stage, without the
 origin: no other crate prints a host or URL, and `origin()` has it. No crate gets a
@@ -467,38 +470,46 @@ the plan, or was not in it:
   be the address of a socket is `Invalid`.
 - Left: STR-680.
 
-**7. The same event has the same name through a proxy.** Spar.
-- Closes ERR-21, ERR-22, ERR-36 for proxy and WebSocket, ERR-39, ERR-50,
-  ERR-52, ERR-57, ERR-63, ERR-66, and ERR-40 for both crates.
-- Changes: `SocksReply` holds the version, and only recognised version 5 replies try
-  another address. `drive` keeps the I/O error, tells a write of nothing from the peer's
-  end, and remembers in the `Handshake` that a flush is owed. A login refused from memory says so: in `admit`, in the later check of
-  the permit and in `ProxyConnector::check`. A provider that fails here has a cause and
-  a verdict of its own and is not remembered. `HttpConnector` can hand a forward 407 to
-  the caller as the response while the verdict is still recorded once. The adapter sets
-  the stage from the error. `DialError` goes by kind first and keeps the error behind a
-  timeout.
-- Paths: straumr-proxy `connector.rs`, `error.rs`, `http.rs`, `drive.rs`, `forward.rs`,
-  `logins.rs`, `auth/`, `handshake/`, `pac/script.rs`; straumr-http `error.rs`,
-  straumr-ws `dial.rs`, straumr-family-tests.
-- Tests: the same byte under both SOCKS versions, with the number of attempts; every
-  dial failure direct and proxied side by side, `test_untrusted_certificates_are_refused`
-  changed to expect one name; two routes that fail; a lookup that fails before a route
-  is chosen, and a direct route that fails; a share that ends before the budget, and the
-  proxy's health after it; a proxy that answers only after the second flush; a login
-  counted once; a provider that fails in its first and
-  in a later step.
-- From landing 6: `ConnectError` stands between the HTTP error and `Error::Dial`. Whether a
-  lookup or a dial failed has to be recorded where it runs, since `DialTarget` does not
-  say. `of_own_limit` has to follow from the timeout's `limit` and `shared_out`, no longer
-  from `Budget` in `http.rs`, which leaves every timeout under the caller's deadline
-  unknown. All of that deadline, not shared out, can then be said too: `of_deadline` is
-  private to straumr-http for now. ERR-22 comes before that, or a stream's `TimedOut` passes for
-  a limit of the connector's. `Error::Timeout` made of a `DialError::Expired` forgets the
-  target. `judge` in `pac/script.rs` expects `Error` as the direct source, and must look
-  at the current attempt only, never at earlier ones. straumr-ws gives a local failure two
-  names, `Connect` directly and `Connector` through a proxy.
-- Needs 6.
+**7. The same event has the same name through a proxy.** Done, as 1.3 now has it, with
+STR-670 and STR-680. What differs from the plan, or was not in it:
+- `SocksReply` is `V4` or `V5` with an enum for each, one type for straumr-http and
+  straumr-proxy. The diagnostics event has the version too.
+- The owed flush is a step of the handshake, `Step::Flush`, and so is work of the login
+  provider, `Step::Login`. So the connector looks at the time and at a refusal by others
+  before each call into a provider, and names it as the step that took the time.
+- `drive` gives `Error::NotReady` where the stream was not ready. Passed over: a third
+  `Progress`, which `drive(..)?` would drop, and then a request goes out into a
+  handshake that is not over. Every other error ends the handshake. The outer kind counts.
+- `AuthenticationRejected { remembered }` says that the decision came from memory, not
+  that nothing was sent: an attempt under way can have sent some. The HTTP client gives
+  one failure to all who waited, so `on_failure` is where to count.
+- **A refusal was lost at the last permitted request and at the last permitted byte**, and
+  the password sent again later. What a 407 says is now judged at its head, before any
+  budget. A Digest challenge is kept from there too, or Basic would go out once more.
+- An `Exchange` says what it has proved so far (`Proof`). A 407 after all of it is a
+  refusal, whatever token it has, and no answer to the first message of NTLM says anything
+  about a password, since that message is the same for everybody.
+- A login as somebody else takes no turn of the password's, unless the proxy then wants the
+  password.
+- After the time is up the TLS handshake with a proxy sends nothing more either.
+- **A provider that fails here is not remembered, with one exception.** `LoginError::Denied`,
+  which `Sspi` gives for `SEC_E_LOGON_DENIED`, is `Error::LoginDenied`, and is remembered if
+  the login was made with the proxy's credentials: whoever denied it may count towards a
+  lockout. `LoginProvider::uses_credentials` says so. A verdict on somebody else's login,
+  good or bad, is no longer kept for the configured password.
+- **A 407, or a success, that came before the request was out was held for or against the
+  password in it.** `ForwardProxy::response` is told what of the head had gone when the
+  response began. It counts only if that was all.
+- The option for a 407 as the response is `HttpConnector::refusals_as_responses`.
+  `on_failure` still hears it.
+- `check` orders the routes as a connection does, so that both look at the same proxy.
+- `straumr_ws::DialError` goes by kind alone. The TLS of a proxy stays with `Connector`, or
+  "the server is not trusted" would be said of the proxy.
+- STR-680: a socket connected to itself is tried again with another one, as a taken port
+  is, and is `Local` when the tries run out. Passed over: calling it refused at once. Two
+  equal addresses do not prove that nobody listens where the kernel rewrites addresses.
+- straumr-http alone did not compile on Unix since landing 6: it used a conversion of
+  socket2 that a test dependency of another crate turned on.
 
 **8. The server says whose body and whose failure.** Done, as 1.3 and 1.5 now have it,
 with `WalkError` in ERR-13 and with STR-620, which halves the writes of a small buffered
@@ -522,7 +533,13 @@ from the plan:
 - Left: STR-590.
 
 **10. The rest, and the durable text.** Mechanical.
-- Closes ERR-41 for whatever no landing touched, the rest of ERR-20 and of ERR-40.
+- Closes ERR-41 and ERR-40 for whatever no landing touched. In straumr-http,
+  straumr-proxy and straumr-ws nothing is left of either, but for the public enums that are
+  no errors and are exhaustive: `Route`, `ProxySlot`, `PacSource`, `PacFailure` and
+  `TargetScheme` in the proxy, `Endpoint`, `Scheme`, `Role`, `Received` and
+  `OpeningResponse` in ws. `Step` and `Progress` are closed on purpose.
+- In the test that sends the same causes through every adapter, the pairs that landing 7
+  has are in straumr-proxy's `tests/http.rs` and straumr-ws's `tests/dial.rs`.
 - Adds the compile-time checks, one test in straumr-family-tests that sends the same
   causes through every adapter and pins kind, evidence, cause and text, and
   `reference/error-model.md` with sections 1.1 and 1.2. Then `notes/errors.md` and this
@@ -557,27 +574,27 @@ names and lengths, and no value, target, reason phrase, payload or buffer.
 
 | Entry | Landing | Entry | Landing | Entry | Landing |
 |---|---|---|---|---|---|
-| 1 | done | 22 | 7 | 43 | done |
+| 1 | done | 22 | done | 43 | done |
 | 2 | done | 23 | done | 44 | done |
 | 3 | done | 24 | done | 45 | done |
 | 4 | done | 25 | done | 46 | done |
 | 5 | done | 26 | done | 47 | done |
 | 6 | done | 30 | done | 48 | done, in part refused |
 | 7 | done | 31 | done | 49 | done |
-| 8 | done | 32 | done | 50 | 7 |
+| 8 | done | 32 | done | 50 | done |
 | 9 | done | 33 | done | 51 | done |
-| 10 | done | 34 | done | 52 | 7 |
+| 10 | done | 34 | done | 52 | done |
 | 11 | done | 35 | done | 53 | done |
-| 12 | done | 36 | 7 | 54 | done |
+| 12 | done | 36 | done | 54 | done |
 | 13 | done | 37 | done | 55 | done |
 | 14 | done | 38 | done | 56 | done |
-| 15 | done | 39 | 7 | 57 | 7 |
-| 16 | done | 40 | 7, 10 | 58 | done |
-| 17 | done | 41 | each, 10 | 59 | done |
+| 15 | done | 39 | done | 57 | done |
+| 16 | done | 40 | 10 | 58 | done |
+| 17 | done | 41 | 10 | 59 | done |
 | 18 | done | 42 | done | 60 | refused, done |
-| 19 | done | 63 | 7 | 61 | done |
+| 19 | done | 63 | done | 61 | done |
 | 20 | done | 64 | done | 62 | done |
-| 21 | 7 | 65 | done | 66 | 7 |
+| 21 | done | 65 | done | 66 | done |
 | 67 | done | 68 | done | | |
 
 By the numbering of the reports. First report: 1 ERR-14; 2 ERR-9, 10; 3 ERR-31; 4
@@ -594,7 +611,8 @@ landing 1, both independent.
 ## 5. bifrost
 
 bifrost builds against this tree by path, so it breaks with each landing that changes a
-type it matches. One change after landing 7 is the least work. By reading, it does not
+type it matches. Landing 7 was the last that it has to wait for, so one change now takes
+all of them. By reading, it does not
 compile against this tree today: see `ChainOnly` below.
 
 - `crates/net/src/wire.rs`
@@ -618,9 +636,15 @@ compile against this tree today: see `ChainOnly` below.
     file only passes `target` on.
   - `timeout` goes, for `is_timeout()`. `tls_message` goes, for `tls()`, with the EMS
     case kept through `redact`.
-  - `Forward` goes, for the option of `HttpConnector`, and
+  - `Forward` goes, for `HttpConnector::refusals_as_responses`, and
     `forward_refusal_keeps_the_response_head` tests that option and the verdict. CONNECT
-    stays separate.
+    stays separate. `RejectingProxy` in the tests implements `ForwardProxy`, whose
+    `response` has a third parameter, the `Dispatch` of the request's head.
+  - The source of an error of the connector is a `straumr_proxy::ConnectError`, and the
+    `straumr_proxy::Error` is its `error()`. The test that wraps an
+    `Error::OriginTls` has to follow. `Socks` holds a version.
+    `connect_stage()` can now be `Resolve`, `Dial` or `Tls` through a proxy too, where it
+    was always `Connector`.
   - `response_limit_does_not_erase_a_possible_commit` names the interim limit, and
     `ems_refusal_survives_proxy_and_io_wrapping` builds its error with its TLS cause
     and can no longer read progress off an error that no client made.
@@ -639,10 +663,16 @@ compile against this tree today: see `ChainOnly` below.
     `Config::verify_server_path` too: it has to take the policy from the configuration
     and call that method on it, with a time.
 - `crates/net/src/proxy.rs`: `tunnel_error` drives `Handshake` itself and keeps
-  `straumr_proxy::Error`. `AuthenticationRejected` gains a field. `OriginTlsSetup` and
+  `straumr_proxy::Error`. Its loop over `Step` has two more: `Flush`, answered with
+  `flushed()` after the stream was flushed and before anything is read, and `Login`,
+  answered with `log_in()`. Tests that feed a reply by hand need both. `Error::NotReady`
+  comes from `drive` alone, which bifrost does not use. `AuthenticationRejected` has the
+  field `remembered`, always false from a handshake, and `LoginDenied` stands beside it
+  for a login provider's own refusal. `Timeout` has fields. `OriginTlsSetup` and
   `LoginProvider` are new there, and `Dial` stands for `OriginDial`, `ProxyDial`,
   `ProxyNoRoute` and `LocalSocket`. A login provider returns `LoginError`, and a settings
-  program is a `SettingsHelper`.
+  program is a `SettingsHelper`. `Dial` has a `step`. A provider or exchange of bifrost's
+  own would need `uses_credentials` and `proof`; it has none.
 - `crates/net/src/test_support.rs`: a foreign `io::Error` becomes `Io`, no longer
   `Transport`.
 - TLS policies: `TlsPolicy::client` returns a `TlsSession`, with `open` for the handshake,
@@ -651,6 +681,6 @@ compile against this tree today: see `ChainOnly` below.
   `tls()`. `Target::origin_session` and `OriginSession::open` stand for `Target::origin`.
 - `crates/jmap`: its tests build `straumr_ws::Error::Io` from an `io::Error`, which is in an
   `Arc` now. bifrost does not use `straumr_ws::DialError`, which has `TlsSetup`, an HTTP
-  error in `Io`, `tls()` and `tls_peer()`.
+  error in `Io`, `tls()`, `tls_peer()`, and a timeout with stage and source.
   `sync/error.rs` matches the WebSocket errors with wildcards. What a
   lost completion means in `client_ws.rs` does not change.

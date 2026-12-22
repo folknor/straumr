@@ -1907,7 +1907,12 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
                 Ok(())
             }
         }
-        fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
+        fn response(
+            &mut self,
+            _: straumr_http_core::Status,
+            _: &[&[u8]],
+            _: Dispatch,
+        ) -> Result<()> {
             Err(self.0.clone())
         }
     }
@@ -2064,7 +2069,7 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         ErrorKind::Proxy,
         ErrorKind::ProxyTls,
         ErrorKind::ProxyRefused(StatusCode::BAD_GATEWAY),
-        ErrorKind::Socks(SocksReply::GeneralFailure),
+        ErrorKind::Socks(SocksReply::V5(1.into())),
         ErrorKind::ProxyAuthenticationRequired,
         ErrorKind::ProxyAuthenticationRejected,
         ErrorKind::Local(LocalKind::Random),
@@ -2149,7 +2154,12 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             }
             Err(Error::new(ErrorKind::ProxyAuthenticationRejected))
         }
-        fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
+        fn response(
+            &mut self,
+            _: straumr_http_core::Status,
+            _: &[&[u8]],
+            _: Dispatch,
+        ) -> Result<()> {
             unreachable!()
         }
     }
@@ -2524,7 +2534,12 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
                 Ok(())
             }
         }
-        fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
+        fn response(
+            &mut self,
+            _: straumr_http_core::Status,
+            _: &[&[u8]],
+            _: Dispatch,
+        ) -> Result<()> {
             Ok(())
         }
     }

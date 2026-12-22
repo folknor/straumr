@@ -13,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_proxy::{
-    DialError, DialTarget, Error, Proxy, ProxyConnector, ProxyTlsFault, Resolver, Route, Target,
-    TlsPolicy,
+    ConnectError, ConnectStep, DialError, DialStep, DialTarget, Error, Proxy, ProxyConnector,
+    ProxyTlsFault, Resolver, Route, RouteTaken, SocksReply, Target, TimeLimit, TlsPolicy,
 };
 use straumr_test_support::ClosedPort;
 use support::*;
@@ -38,6 +38,13 @@ fn through_on(clock: Arc<Ahead>, routes: &[&str]) -> ProxyConnector {
 }
 fn at(addr: SocketAddr) -> Target {
     Target::new("smtp", "localhost", addr.port()).unwrap()
+}
+/// What ended it, without the route.
+fn why<T>(result: Result<T, ConnectError>) -> Error {
+    match result {
+        Ok(_) => panic!("it worked"),
+        Err(e) => e.into_error(),
+    }
 }
 fn talk(s: &mut (impl Read + Write)) {
     let mut hello = [0; 6];
@@ -126,28 +133,33 @@ fn logins() {
         let with = |user: &str| through(&[&format!("{scheme}://{user}{addr}"), "direct"]);
         talk(&mut with("u:p@").connect_blocking(&at(origin)).unwrap());
         assert!(matches!(
-            with("").connect_blocking(&at(origin)),
-            Err(Error::AuthenticationRequired)
+            why(with("").connect_blocking(&at(origin))),
+            Error::AuthenticationRequired
         ));
         let wrong = with("u:wrong@");
         block_on(wrong.check(&at(origin))).unwrap();
         log.lock().unwrap().clear();
         // Together or in turn, a wrong password is sent once.
+        let fresh = AtomicUsize::new(0);
         thread::scope(|s| {
             for _ in 0..6 {
-                s.spawn(|| {
-                    assert!(matches!(
-                        wrong.connect_blocking(&at(origin)),
-                        Err(Error::AuthenticationRejected)
-                    ));
+                s.spawn(|| match why(wrong.connect_blocking(&at(origin))) {
+                    Error::AuthenticationRejected { remembered } => {
+                        fresh.fetch_add(usize::from(!remembered), SeqCst);
+                    }
+                    e => panic!("{e:?}"),
                 });
             }
         });
         assert_eq!(log.lock().unwrap().len(), 1);
+        // And whoever counts refusals counts one.
+        assert_eq!(fresh.load(SeqCst), 1);
+        let e = block_on(wrong.check(&at(origin))).unwrap_err();
         assert!(matches!(
-            block_on(wrong.check(&at(origin))),
-            Err(Error::AuthenticationRejected)
+            e.error(),
+            Error::AuthenticationRejected { remembered: true }
         ));
+        assert!(matches!(e.route(), Some(RouteTaken::Proxy(p)) if p.port() == addr.port()));
         wrong.clone().clear_refusals();
         block_on(wrong.check(&at(origin))).unwrap();
         assert!(wrong.connect_blocking(&at(origin)).is_err());
@@ -169,7 +181,7 @@ fn proxy_certificates() {
     // direct route, and neither sends a request.
     for (route, trust) in [(&name, &other), (&address, &policy)] {
         let c = through(&[route, "direct"]).with_proxy_tls(trust.clone());
-        let e = c.connect_blocking(&at(origin)).unwrap_err();
+        let e = why(c.connect_blocking(&at(origin)));
         assert!(
             matches!(
                 e,
@@ -200,9 +212,9 @@ fn an_unusable_proxy_tls_policy_never_falls_through() {
     let broken = TlsPolicy::custom(|_, _| Err(std::io::Error::other("no roots")));
     let c = through(&[&format!("https://{addr}"), "direct"]).with_proxy_tls(broken);
     for _ in 0..2 {
-        let e = c.connect_blocking(&at(origin)).unwrap_err();
+        let e = why(c.connect_blocking(&at(origin)));
         assert!(matches!(e, Error::ProxyTlsSetup(_)), "{e:?}");
-        let e = block_on(c.connect(&at(origin))).unwrap_err();
+        let e = why(block_on(c.connect(&at(origin))));
         assert!(matches!(e, Error::ProxyTlsSetup(_)), "{e:?}");
     }
     listener.set_nonblocking(true).unwrap();
@@ -232,6 +244,7 @@ fn a_socket_option_that_fails_never_falls_through() {
             e,
             Error::Dial {
                 target: DialTarget::Proxy,
+                step: DialStep::Connect,
                 source: DialError::Local(_),
             }
         )
@@ -248,9 +261,9 @@ fn a_socket_option_that_fails_never_falls_through() {
                 .with_keepalive(Some(idle))
                 .with_timeout(Duration::from_secs(2));
             for _ in 0..2 {
-                let e = c.connect_blocking(&at(origin_addr)).unwrap_err();
+                let e = why(c.connect_blocking(&at(origin_addr)));
                 assert!(local(&e), "{e:?}");
-                let e = block_on(c.connect(&at(origin_addr))).unwrap_err();
+                let e = why(block_on(c.connect(&at(origin_addr))));
                 assert!(local(&e), "{e:?}");
             }
             for (who, listener) in [("origin", origin), ("proxy", proxy)] {
@@ -303,8 +316,8 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     let c = through(&[&route, "direct"])
         .with_proxy_tls(slow)
         .with_timeout(Duration::from_millis(600));
-    let e = c.connect_blocking(&at(origin)).unwrap_err();
-    assert!(matches!(e, Error::Timeout), "{e:?}");
+    let e = why(c.connect_blocking(&at(origin)));
+    assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
 
     let silent = serve(|_s| thread::sleep(LIMIT));
     let (_, policy) = identity(&[]);
@@ -336,8 +349,8 @@ fn connect_password_verdict_matches_the_blocking_handshake() {
     let proxy = Proxy::parse(&address).unwrap();
     let connector = through(&[&address]);
     assert!(matches!(
-        block_on(connector.connect(&target)),
-        Err(Error::AuthenticationRejected)
+        why(block_on(connector.connect(&target))),
+        Error::AuthenticationRejected { remembered: false }
     ));
 
     struct Script<'a>(&'a [u8]);
@@ -358,7 +371,7 @@ fn connect_password_verdict_matches_the_blocking_handshake() {
     let mut handshake = straumr_proxy::Handshake::new(&proxy, &target).unwrap();
     assert!(matches!(
         straumr_proxy::drive(&mut Script(reply), &mut handshake),
-        Err(Error::AuthenticationRejected)
+        Err(Error::AuthenticationRejected { remembered: false })
     ));
 }
 
@@ -387,11 +400,12 @@ fn failover() {
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
     assert_eq!(count.load(SeqCst), 1);
     assert!(matches!(
-        through(&[&down]).connect_blocking(&at(origin)),
-        Err(Error::Dial {
+        why(through(&[&down]).connect_blocking(&at(origin))),
+        Error::Dial {
             target: DialTarget::Proxy,
+            step: DialStep::Connect,
             source: DialError::Unreachable(_),
-        })
+        }
     ));
     // Any answer ends the search, even where a direct route is next.
     for reply in [
@@ -458,9 +472,12 @@ fn socks_tries_the_other_addresses() {
     });
     let c = through(&[&format!("socks5://u:p@{addr}"), "direct"])
         .with_timeout(Duration::from_millis(1500));
-    let e = c.connect_blocking(&at(origin)).unwrap_err();
+    let e = why(c.connect_blocking(&at(origin)));
     // The refusal survives the silence, and direct is never tried.
-    assert!(matches!(e, Error::Socks(4)), "{e:?}");
+    assert!(
+        matches!(e, Error::Socks(reply) if reply == SocksReply::V5(4.into())),
+        "{e:?}"
+    );
 }
 #[test]
 fn timeouts() {
@@ -479,23 +496,46 @@ fn timeouts() {
     // Roots of the test's own, so no host trust store (Windows has no root
     // bundle file) decides the outcome before the proxy is reached.
     let (_, policy) = identity(&[]);
-    for route in [
-        format!("http://{slow}"),
-        format!("http://{silent}"),
-        format!("socks5h://{silent}"),
-        format!("https://{silent}"),
+    for (route, expected) in [
+        (format!("http://{slow}"), ConnectStep::Handshake),
+        (format!("http://{silent}"), ConnectStep::Handshake),
+        (format!("socks5h://{silent}"), ConnectStep::Handshake),
+        (format!("https://{silent}"), ConnectStep::ProxyTls),
     ] {
         let start = Instant::now();
         let c = through(&[&route])
             .with_proxy_tls(policy.clone())
             .with_timeout(Duration::from_millis(400));
-        let e = c.connect_blocking(&at(origin)).unwrap_err();
-        assert!(matches!(e, Error::Timeout), "{route} {e:?}");
+        let e = why(c.connect_blocking(&at(origin)));
+        let expected = matches!(
+            e,
+            Error::Timeout {
+                step,
+                limit: TimeLimit::Connector,
+                shared_out: false,
+            } if step == expected
+        );
+        assert!(expected, "{route} {e:?}");
         assert!(start.elapsed() < Duration::from_secs(4));
     }
     // A silent proxy leaves time for the next route.
     let c = through(&[&format!("http://{silent}"), "direct"]).with_timeout(Duration::from_secs(2));
-    talk(&mut c.connect_blocking(&at(origin)).unwrap());
+    let mut tunnel = c.connect_blocking(&at(origin)).unwrap();
+    talk(&mut tunnel);
+    // Which was only given up for its part of the time.
+    assert_eq!(tunnel.route(), &RouteTaken::Direct);
+    let [first] = tunnel.earlier() else {
+        panic!("{:?}", tunnel.earlier())
+    };
+    assert!(matches!(&first.route, RouteTaken::Proxy(p) if p.port() == silent.port()));
+    assert!(matches!(
+        first.error,
+        Error::Timeout {
+            step: ConnectStep::Handshake,
+            shared_out: true,
+            ..
+        }
+    ));
 }
 /// The system's clock, moved ahead by hand, as for an executor held up.
 struct Ahead(std::sync::Mutex<Duration>);
@@ -537,8 +577,8 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
     let (third, log) = proxy(Rules::default());
     let routes = [first, second_addr, third].map(|a| format!("http://{a}"));
     let c = through_on(clock, &[&routes[0], &routes[1], &routes[2]]);
-    let e = c.connect_blocking(&at(origin)).unwrap_err();
-    assert!(matches!(e, Error::Timeout), "{e:?}");
+    let e = why(c.connect_blocking(&at(origin)));
+    assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     let dialled = second.accept().map(|(_, from)| from);
     assert_eq!(
         dialled.as_ref().map_err(std::io::Error::kind).unwrap_err(),
@@ -582,8 +622,8 @@ fn a_proxy_reached_too_late_is_not_blamed() {
     });
     let first = format!("https://localhost:{}", first.port());
     let c = through_on(clock, &[&first, &format!("http://{second}")]).with_proxy_tls(policy);
-    let e = c.connect_blocking(&at(origin)).unwrap_err();
-    assert!(matches!(e, Error::Timeout), "{e:?}");
+    let e = why(c.connect_blocking(&at(origin)));
+    assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
     assert!(passed_over.lock().unwrap().is_empty());
     assert!(seen.lock().unwrap().iter().any(|l| !l.is_empty()));
@@ -609,8 +649,8 @@ fn a_share_spent_before_the_dial_dials_nobody() {
     });
     let [proxy, origin] = quiet.each_ref().map(|l| l.local_addr().unwrap());
     let c = through_on(clock, &[&format!("https://{proxy}"), "direct"]).with_proxy_tls(policy);
-    let e = c.connect_blocking(&at(origin)).unwrap_err();
-    assert!(matches!(e, Error::Timeout), "{e:?}");
+    let e = why(c.connect_blocking(&at(origin)));
+    assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     for listener in quiet {
         let dialled = listener.accept().map(|(_, from)| from);
         assert!(dialled.is_err(), "{dialled:?}");
@@ -635,8 +675,8 @@ fn an_answer_that_comes_too_late_is_not_followed_up() {
     });
     let c = through_on(clock, &[&format!("socks5h://u:p@{addr}")]);
     let target = Target::new("x", "o.x", 1).unwrap();
-    let e = c.connect_blocking(&target).unwrap_err();
-    assert!(matches!(e, Error::Timeout), "{e:?}");
+    let e = why(c.connect_blocking(&target));
+    assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     assert_eq!(rest.recv().unwrap(), b"");
 }
 /// A settings read hangs without a limit, and every connection that asked for
@@ -655,8 +695,8 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
     }));
     let target = Target::new("smtp", "origin.example", 25).unwrap();
     for _ in 0..40 {
-        let e = hung.connect_blocking(&target).unwrap_err();
-        assert!(matches!(e, Error::Timeout), "{e:?}");
+        let e = why(hung.connect_blocking(&target));
+        assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     }
     let other = with(Resolver::builder().settings_reader(|_| Ok(None)));
     let (tx, found) = std::sync::mpsc::channel();
@@ -784,7 +824,7 @@ fn a_proxy_that_fails_tls_after_answering_is_final() {
             drop(s.write_all(reply));
         });
         let c = through(&[&format!("https://{addr}"), "direct"]).with_proxy_tls(policy.clone());
-        let e = c.connect_blocking(&at(origin)).unwrap_err();
+        let e = why(c.connect_blocking(&at(origin)));
         let expected = matches!(
             e,
             Error::ProxyTls { fault, .. } if fault != ProxyTlsFault::Certificate
@@ -803,8 +843,13 @@ fn half_a_reply_to_a_password_slows_the_next_attempt() {
     });
     let c = through(&[&format!("http://u:p@{addr}")]).with_timeout(Duration::from_millis(500));
     let target = Target::new("x", "o.x", 1).unwrap();
-    assert!(matches!(c.connect_blocking(&target), Err(Error::Closed)));
-    assert!(matches!(c.connect_blocking(&target), Err(Error::Timeout)));
+    assert!(matches!(why(c.connect_blocking(&target)), Error::Closed));
+    let e = why(c.connect_blocking(&target));
+    let login = ConnectStep::Login;
+    assert!(
+        matches!(e, Error::Timeout { step, .. } if step == login),
+        "{e:?}"
+    );
     assert_eq!(seen.load(SeqCst), 1);
 }
 #[test]
@@ -851,4 +896,443 @@ fn this_machine_can_be_read() {
     let clock = Arc::new(straumr_proxy::SystemClock);
     let end = straumr_proxy::Cutoff::after(clock, Duration::from_secs(5));
     straumr_proxy::SystemSettings::read(&end).unwrap();
+}
+
+/// Every route that was tried is told, the last one as what ended it.
+#[test]
+fn a_failure_names_its_route_and_those_before_it() {
+    let closed = ClosedPort::new();
+    let gone = ClosedPort::new();
+    let refusing = serve(|mut s| {
+        head(&mut s);
+        drop(s.write_all(b"HTTP/1.1 403 No\r\n\r\n"));
+    });
+    let first = format!("http://u:hunter2@{}", closed.address());
+    let target = at(gone.address());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let c = through(&[&first, "direct"]).on_failure(move |_, e| {
+        let tried = (e.route().cloned(), e.earlier().len());
+        log.lock().unwrap().push(tried);
+    });
+    let e = c.connect_blocking(&target).unwrap_err();
+    assert_eq!(e.route(), Some(&RouteTaken::Direct));
+    assert!(matches!(
+        e.error(),
+        Error::Dial {
+            target: DialTarget::Origin,
+            step: DialStep::Connect,
+            source: DialError::Unreachable(_),
+        }
+    ));
+    let [earlier] = e.earlier() else {
+        panic!("{e:?}")
+    };
+    let address = Proxy::parse(&first).unwrap().address();
+    assert_eq!(earlier.route, RouteTaken::Proxy(address));
+    assert!(matches!(
+        earlier.error,
+        Error::Dial {
+            target: DialTarget::Proxy,
+            ..
+        }
+    ));
+    assert_eq!(*seen.lock().unwrap(), [(Some(RouteTaken::Direct), 1)]);
+    // The sentence names nobody, and nothing has the login.
+    assert_eq!(
+        e.to_string(),
+        "the direct connection failed, and another one had failed before"
+    );
+    assert!(!format!("{e:?}").contains("hunter2"));
+    let own = std::error::Error::source(&e).unwrap();
+    assert!(own.is::<Error>());
+    let io = std::io::Error::from(e);
+    assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert!(io.get_ref().unwrap().is::<ConnectError>());
+
+    // A refusal is final, and tells of the one before.
+    let c = through(&[&first, &format!("http://{refusing}"), "direct"]);
+    let e = c.connect_blocking(&target).unwrap_err();
+    assert!(matches!(e.error(), Error::Refused { .. }));
+    assert!(matches!(e.route(), Some(RouteTaken::Proxy(p)) if p.port() == refusing.port()));
+    assert_eq!(e.earlier().len(), 1);
+
+    // Nothing was chosen.
+    let c = ProxyConnector::new(
+        Resolver::builder()
+            .environment([("HTTPS_PROXY", "http://p:0")])
+            .build(),
+    );
+    let e = c
+        .connect_blocking(&Target::parse("https://a.x/").unwrap())
+        .unwrap_err();
+    assert!(e.route().is_none() && e.earlier().is_empty(), "{e:?}");
+}
+
+/// The same byte is a reason to go on only where it means that the proxy could not
+/// get to this address.
+#[test]
+fn a_socks_code_is_read_by_its_version() {
+    for (scheme, greeting, code, reply, tries) in [
+        ("socks5", &[5, 0][..], 3, SocksReply::V5(3.into()), 2),
+        ("socks5", &[5, 0], 1, SocksReply::V5(1.into()), 1),
+        ("socks5", &[5, 0], 91, SocksReply::V5(91.into()), 1),
+        ("socks4", &[], 3, SocksReply::V4(3.into()), 1),
+        ("socks4", &[], 91, SocksReply::V4(91.into()), 1),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let addr = serve(move |mut s| {
+            seen.fetch_add(1, SeqCst);
+            let mut buf = [0; 64];
+            if !greeting.is_empty() {
+                drop(s.read(&mut buf));
+                drop(s.write_all(greeting));
+            }
+            drop(s.read(&mut buf));
+            let version = if greeting.is_empty() { 0 } else { 5 };
+            drop(s.write_all(&[version, code]));
+        });
+        // `localhost` has two addresses, one of which SOCKS 4 can take.
+        let c = through(&[&format!("{scheme}://{addr}")]);
+        let e = why(c.connect_blocking(&Target::new("x", "localhost", 9).unwrap()));
+        assert!(matches!(e, Error::Socks(r) if r == reply), "{e:?}");
+        assert_eq!(count.load(SeqCst), tries, "{scheme} {code}");
+    }
+}
+
+/// Whoever is refused is not sent the password again, whatever limit of ours the
+/// refusal met.
+#[test]
+fn a_refusal_counts_whatever_limit_it_meets() {
+    let refusal = |length: usize| {
+        format!(
+            "HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=p\r\nContent-Length: {length}\r\n\r\n"
+        )
+    };
+    let all = 1 << 17;
+    for (length, total, requests) in [
+        // The last request, the last byte, and more to come than is read.
+        (0, all, 1),
+        (0, refusal(0).len(), 6),
+        (all + 1, all, 6),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let reply = refusal(length);
+        let addr = serve(move |mut s| {
+            head(&mut s);
+            seen.fetch_add(1, SeqCst);
+            drop(s.write_all(reply.as_bytes()));
+        });
+        let limits = straumr_proxy::Limits::new(1024, total, requests).unwrap();
+        let c = through(&[&format!("http://u:p@{addr}")]).with_limits(limits);
+        for remembered in [false, true] {
+            let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
+            let expected = matches!(
+                e,
+                Error::AuthenticationRejected { remembered: r } if r == remembered
+            );
+            assert!(expected, "{length} {e:?}");
+        }
+        assert_eq!(count.load(SeqCst), 1);
+    }
+}
+
+/// The first message of NTLM is the same for everybody, so nothing that a proxy
+/// says to it is about the password.
+#[test]
+fn a_login_is_judged_only_by_answers_to_a_proof() {
+    use straumr_proxy::{LoginPolicy, Ntlm};
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let addr = serve(move |mut s| {
+        seen.fetch_add(1, SeqCst);
+        while !head(&mut s).is_empty() {
+            drop(s.write_all(
+                b"HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n",
+            ));
+        }
+    });
+    let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]));
+    let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(ntlm));
+    for _ in 0..2 {
+        let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
+        let fresh = matches!(e, Error::AuthenticationRejected { remembered: false });
+        assert!(fresh, "{e:?}");
+    }
+    assert_eq!(count.load(SeqCst), 2);
+}
+
+/// A provider that runs out of answers before it has proved anything leaves the
+/// credentials unjudged as well.
+#[test]
+fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
+    #[derive(Clone, Copy)]
+    struct Mute(Proof);
+    impl LoginProvider for Mute {
+        fn wants(&self, _: &Proxy) -> bool {
+            true
+        }
+        fn uses_credentials(&self, _: &Proxy) -> bool {
+            true
+        }
+        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
+            Ok(Box::new(*self))
+        }
+    }
+    impl Exchange for Mute {
+        fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>, LoginError> {
+            Ok(token.is_none().then(|| b"token".to_vec()))
+        }
+        fn proof(&self) -> Proof {
+            self.0
+        }
+    }
+    let addr = serve(|mut s| {
+        for challenge in ["NTLM", "NTLM dG9rZW4="] {
+            head(&mut s);
+            let reply = format!(
+                "HTTP/1.1 407 No\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n"
+            );
+            drop(s.write_all(reply.as_bytes()));
+        }
+    });
+    for (proof, kept) in [(Proof::None, false), (Proof::Partial, true)] {
+        let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(Mute(proof)));
+        for again in [false, true] {
+            let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
+            let expected = again && kept;
+            assert!(
+                matches!(e, Error::AuthenticationRejected { remembered } if remembered == expected),
+                "{proof:?} {e:?}"
+            );
+        }
+    }
+}
+
+/// Somebody else's login neither waits for the password's turn nor suffers from its
+/// refusal. If the proxy wants the password after all, both hold.
+#[test]
+fn a_login_as_somebody_else_leaves_the_password_alone() {
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
+    struct Other;
+    impl LoginProvider for Other {
+        fn wants(&self, _: &Proxy) -> bool {
+            true
+        }
+        fn uses_credentials(&self, _: &Proxy) -> bool {
+            false
+        }
+        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
+            Ok(Box::new(Self))
+        }
+    }
+    impl Exchange for Other {
+        fn step(&mut self, _: Option<&[u8]>) -> Result<Option<Vec<u8>>, LoginError> {
+            Ok(Some(b"token".to_vec()))
+        }
+        fn proof(&self) -> Proof {
+            Proof::Complete
+        }
+    }
+    // Takes any token, and no password.
+    let negotiates = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let offers = Arc::clone(&negotiates);
+    let heads = Log::default();
+    let log = Arc::clone(&heads);
+    let addr = serve(move |mut s| {
+        loop {
+            let request = head(&mut s);
+            if request.is_empty() {
+                return;
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            log.lock().unwrap().push(request);
+            let reply = if text.contains("Negotiate dG9rZW4=") {
+                "HTTP/1.1 200 OK\r\n\r\n".to_owned()
+            } else {
+                let scheme = if offers.load(SeqCst) {
+                    "Negotiate"
+                } else {
+                    "Basic realm=p"
+                };
+                format!(
+                    "HTTP/1.1 407 No\r\nProxy-Authenticate: {scheme}\r\nContent-Length: 0\r\n\r\n"
+                )
+            };
+            drop(s.write_all(reply.as_bytes()));
+        }
+    });
+    let target = Target::new("x", "o.x", 1).unwrap();
+    let plain = through(&[&format!("http://u:p@{addr}")]);
+    let other = plain.clone().with_login(Arc::new(Other));
+    negotiates.store(false, SeqCst);
+    assert!(matches!(
+        why(plain.connect_blocking(&target)),
+        Error::AuthenticationRejected { remembered: false }
+    ));
+    negotiates.store(true, SeqCst);
+    block_on(other.check(&target)).unwrap();
+    assert!(block_on(plain.check(&target)).is_err());
+    drop(other.connect_blocking(&target).unwrap());
+    negotiates.store(false, SeqCst);
+    heads.lock().unwrap().clear();
+    for c in [&other, &plain] {
+        assert!(matches!(
+            why(c.connect_blocking(&target)),
+            Error::AuthenticationRejected { remembered: true }
+        ));
+    }
+    let heads = heads.lock().unwrap();
+    assert!(
+        heads
+            .iter()
+            .all(|h| !String::from_utf8_lossy(h).contains("Basic"))
+    );
+}
+
+/// A proxy that asks for Digest is not sent Basic again, also if the login could
+/// not go on.
+#[test]
+fn a_challenge_is_kept_when_the_login_ends_behind_it() {
+    const CHALLENGE: &[u8] = b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 0\r\n\r\n";
+    let heads = Log::default();
+    let log = Arc::clone(&heads);
+    let addr = serve(move |mut s| {
+        log.lock().unwrap().push(head(&mut s));
+        drop(s.write_all(CHALLENGE));
+    });
+    // The last byte of the head is the last that is read.
+    let limits = straumr_proxy::Limits::new(1024, CHALLENGE.len(), 6).unwrap();
+    let c = through(&[&format!("http://u:p@{addr}")]).with_limits(limits);
+    let target = Target::new("x", "o.x", 1).unwrap();
+    assert!(matches!(
+        why(c.connect_blocking(&target)),
+        Error::Protocol(_)
+    ));
+    drop(c.connect_blocking(&target));
+    let heads = heads.lock().unwrap();
+    let sent: Vec<_> = heads.iter().map(|h| String::from_utf8_lossy(h)).collect();
+    assert!(sent[0].contains("Proxy-Authorization: Basic "));
+    assert!(sent[1].contains("Proxy-Authorization: Digest "));
+}
+
+/// What a provider says of its own login is remembered only for the credentials
+/// that it was made with, and only a denial is.
+#[test]
+fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fails {
+        Start,
+        First,
+        Later,
+        /// It has given its token, and the proxy asks again.
+        Done,
+    }
+    #[derive(Clone)]
+    struct Local {
+        at: Fails,
+        denied: bool,
+        own: bool,
+        asked: Arc<AtomicUsize>,
+    }
+    impl Local {
+        fn failure(&self) -> LoginError {
+            if self.denied {
+                LoginError::denied("the controller says no")
+            } else {
+                LoginError::other("no controller")
+            }
+        }
+    }
+    impl LoginProvider for Local {
+        fn wants(&self, _: &Proxy) -> bool {
+            true
+        }
+        fn uses_credentials(&self, _: &Proxy) -> bool {
+            self.own
+        }
+        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
+            self.asked.fetch_add(1, SeqCst);
+            if self.at == Fails::Start {
+                return Err(self.failure());
+            }
+            Ok(Box::new(self.clone()))
+        }
+    }
+    impl Exchange for Local {
+        fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>, LoginError> {
+            if self.at == Fails::First || token.is_some() {
+                return Err(self.failure());
+            }
+            Ok(Some(b"token".to_vec()))
+        }
+        fn proof(&self) -> Proof {
+            if self.at == Fails::Done {
+                Proof::Complete
+            } else {
+                Proof::Partial
+            }
+        }
+    }
+    let addr = serve(|mut s| {
+        for challenge in ["NTLM", "NTLM dG9rZW4="] {
+            if head(&mut s).is_empty() {
+                return;
+            }
+            let reply = format!(
+                "HTTP/1.1 407 No\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n"
+            );
+            drop(s.write_all(reply.as_bytes()));
+        }
+    });
+    let target = Target::new("x", "o.x", 1).unwrap();
+    for at in [Fails::Start, Fails::First, Fails::Later, Fails::Done] {
+        for denied in [false, true] {
+            for own in [false, true] {
+                let asked = Arc::new(AtomicUsize::new(0));
+                let provider = Local {
+                    at,
+                    denied,
+                    own,
+                    asked: Arc::clone(&asked),
+                };
+                let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(provider));
+                let fresh = |e: &Error| match e {
+                    Error::AuthenticationRejected { remembered: false } => at == Fails::Done,
+                    Error::LoginDenied(_) => denied && at != Fails::Done,
+                    Error::LoginProvider(_) => !denied && at != Fails::Done,
+                    _ => false,
+                };
+                let e = why(c.connect_blocking(&target));
+                assert!(fresh(&e), "{at:?} {denied} {e:?}");
+                let e = why(c.connect_blocking(&target));
+                let kept = own && (denied || at == Fails::Done);
+                let remembered = matches!(e, Error::AuthenticationRejected { remembered: true });
+                assert_eq!(remembered, kept, "{at:?} {denied} {own} {e:?}");
+                assert!(remembered || fresh(&e));
+                assert_eq!(asked.load(SeqCst), if kept { 1 } else { 2 });
+            }
+        }
+    }
+}
+
+/// The rest of a challenge is the proxy's to send, whatever was prepared meanwhile.
+#[test]
+fn the_step_goes_back_to_the_proxy_after_a_login() {
+    let challenge = serve(|mut s| {
+        head(&mut s);
+        drop(s.write_all(b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 1\r\n\r\n"));
+        thread::sleep(LIMIT);
+    });
+    let c = through(&[&format!("http://u:p@{challenge}")]).with_timeout(Duration::from_millis(400));
+    let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
+    let handshake = ConnectStep::Handshake;
+    assert!(
+        matches!(e, Error::Timeout { step, .. } if step == handshake),
+        "{e:?}"
+    );
 }

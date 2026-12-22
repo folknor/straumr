@@ -3,7 +3,9 @@
 mod support;
 use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
 use straumr_http::{BlockingClient, Config, Request};
-use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver, TlsPolicy, straumr_tls};
+use straumr_proxy::{
+    ConnectError, HttpConnector, ProxyConfig, ProxyConnector, Resolver, TlsPolicy, straumr_tls,
+};
 use support::*;
 
 fn client(c: ProxyConnector) -> BlockingClient {
@@ -18,6 +20,11 @@ fn explicit(proxy: &str) -> Resolver {
         ..Default::default()
     })
     .unwrap()
+}
+/// What the connector says ended it.
+fn own(error: &straumr_http::Error) -> Option<&straumr_proxy::Error> {
+    let source = std::error::Error::source(error)?;
+    Some(source.downcast_ref::<ConnectError>()?.error())
 }
 fn contains(log: &Log, text: &str) -> bool {
     let text = text.as_bytes();
@@ -105,7 +112,7 @@ fn errors_hold_no_secrets() {
         Some(e) if e.kind() == straumr_http::ErrorKind::ProxyAuthenticationRejected
     ));
     let seen = seen.lock().unwrap();
-    assert!(seen.len() >= 3 && seen[0].contains("refused the credentials"));
+    assert!(seen.len() >= 3 && seen[0].contains("remembered: false"));
     for text in seen.iter() {
         for secret in ["hunter2", "alice", "YWxpY2", "sesame", "secret", "token"] {
             assert!(!text.contains(secret), "{text}");
@@ -126,8 +133,7 @@ fn origin_certificates_and_address_overrides() {
         error
     };
     let cause = |error: &straumr_http::Error| {
-        let source =
-            std::error::Error::source(error).and_then(|e| e.downcast_ref::<straumr_proxy::Error>());
+        let source = own(error);
         let Some(straumr_proxy::Error::OriginTls(io) | straumr_proxy::Error::OriginTlsSetup(io)) =
             source
         else {
@@ -334,8 +340,7 @@ mod whose_tls {
             assert_eq!(error.kind(), ErrorKind::ProxyTls, "{error:?}");
             let expected = Some((TlsPeer::Proxy, &TlsError::BadRecordMac));
             assert_eq!(error.tls(), expected);
-            let own = std::error::Error::source(&error).unwrap();
-            if let Some(own) = own.downcast_ref::<Error>() {
+            if let Some(own) = own(&error) {
                 assert!(matches!(
                     own,
                     Error::ProxyTls {
@@ -407,7 +412,7 @@ mod whose_tls {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_socket_that_cannot_be_set_up_is_this_hosts_failure() {
-        use straumr_proxy::{DialError, DialTarget};
+        use straumr_proxy::{DialError, DialStep, DialTarget};
         let (listener, addr) = unasked();
         let c = ProxyConnector::new(explicit(&format!("http://{addr}")));
         let error = BlockingClient::new(Config {
@@ -420,11 +425,11 @@ mod whose_tls {
         .unwrap();
         let local = ErrorKind::Local(straumr_http::LocalKind::Socket);
         assert_eq!(error.kind(), local, "{error:?}");
-        let own = std::error::Error::source(&error).unwrap();
         assert!(matches!(
-            own.downcast_ref::<Error>(),
+            own(&error),
             Some(Error::Dial {
                 target: DialTarget::Proxy,
+                step: DialStep::Connect,
                 source: DialError::Local(_),
             })
         ));
@@ -437,7 +442,7 @@ mod whose_tls {
     impl Elsewhere {
         fn failure(proxy: &Proxy) -> Error {
             if proxy.host() == "localhost" {
-                return Error::AuthenticationRejected;
+                return Error::AuthenticationRejected { remembered: false };
             }
             Error::ProxyTls {
                 source: io::Error::other(TlsError::BadRecordMac),
@@ -447,6 +452,9 @@ mod whose_tls {
     }
     impl LoginProvider for Elsewhere {
         fn wants(&self, _: &Proxy) -> bool {
+            true
+        }
+        fn uses_credentials(&self, _: &Proxy) -> bool {
             true
         }
         fn start(&self, _: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
@@ -472,8 +480,7 @@ mod whose_tls {
                     .unwrap();
                 assert_eq!(error.kind(), ErrorKind::Proxy, "{error:?}");
                 assert_eq!(error.tls(), None);
-                let own = std::error::Error::source(&error).unwrap();
-                let own = own.downcast_ref::<Error>().unwrap();
+                let own = own(&error).unwrap();
                 let Error::LoginProvider(cause) = own else {
                     panic!("{own:?}")
                 };
@@ -572,12 +579,16 @@ mod clocks {
         });
         let error = c.send(Request::get("http://o.x/").unwrap()).err().unwrap();
         assert_eq!(error.kind(), straumr_http::ErrorKind::ConnectTimeout);
-        let source = std::error::Error::source(&error).unwrap();
+        use straumr_proxy::{ConnectStep, TimeLimit};
         assert!(matches!(
-            source.downcast_ref::<straumr_proxy::Error>(),
-            Some(straumr_proxy::Error::Timeout)
+            own(&error),
+            Some(straumr_proxy::Error::Timeout {
+                step: ConnectStep::Handshake,
+                limit: TimeLimit::Caller,
+                shared_out: false,
+            })
         ));
-        assert_eq!(*seen.lock().unwrap(), ["Timeout"]);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     /// Moved by hand, which wakes whoever waits for the time that has come.
@@ -929,7 +940,7 @@ fn forward_health_tracks_establishing_the_proxy_connection() {
 
 #[test]
 fn redirect_distinguishes_connect_and_forward_challenges() {
-    use std::{error::Error as _, io::Write};
+    use std::io::Write;
     use straumr_http::{ConnectStage, ErrorKind, Redirect};
 
     for scheme in ["http", "https"] {
@@ -957,10 +968,7 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
         assert_eq!(error.dispatch(), Some(straumr_http::Dispatch::Sent));
         assert!(error.redirected() && !error.unprocessed());
         assert!(matches!(
-            error
-                .source()
-                .unwrap()
-                .downcast_ref::<straumr_proxy::Error>(),
+            own(&error),
             Some(straumr_proxy::Error::AuthenticationRequired)
         ));
     }
@@ -1114,14 +1122,21 @@ fn forward_407_is_terminal_and_remembered() {
         let challenged = send().unwrap();
         assert_eq!(challenged.kind(), error);
         assert_eq!(challenged.connect_stage(), None);
-        let cause = std::error::Error::source(&challenged)
-            .and_then(|e| e.downcast_ref::<straumr_proxy::Error>());
+        let cause = own(&challenged);
         assert!(match login {
             "" => matches!(cause, Some(straumr_proxy::Error::AuthenticationRequired)),
-            _ => matches!(cause, Some(straumr_proxy::Error::AuthenticationRejected)),
+            _ => matches!(
+                cause,
+                Some(straumr_proxy::Error::AuthenticationRejected { remembered: false })
+            ),
         });
         if !login.is_empty() {
-            assert_eq!(send().unwrap().kind(), error);
+            let again = send().unwrap();
+            assert_eq!(again.kind(), error);
+            assert!(matches!(
+                own(&again),
+                Some(straumr_proxy::Error::AuthenticationRejected { remembered: true })
+            ));
             assert_eq!(log.lock().unwrap().len(), 1);
             route.clear_refusals();
             assert_eq!(send().unwrap().kind(), error);
@@ -1155,7 +1170,7 @@ fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
         Some(&url::Url::parse("https://example.invalid").unwrap().origin())
     );
     assert!(matches!(
-        std::error::Error::source(&error).and_then(|e| e.downcast_ref::<straumr_proxy::Error>()),
+        own(&error),
         Some(straumr_proxy::Error::Refused {
             status: straumr_http_core::status::FORBIDDEN
         })
@@ -1286,4 +1301,101 @@ process.stdin.on('end',()=>process.exit(0))
     drop(node.stdin.take());
     assert!(node.wait().unwrap().success());
     assert_eq!(log.lock().unwrap().len(), 4);
+}
+
+/// A 407 to a forwarded request can be had as it came. The login is judged as
+/// without that, once.
+#[test]
+fn a_forwarded_407_can_be_the_response() {
+    use std::io::Write;
+    let count = |log: &Log| log.lock().unwrap().len();
+    for login in ["", "u:p@", "a%3Ab:p@"] {
+        let heads = Log::default();
+        let log = Arc::clone(&heads);
+        let proxy = serve(move |mut s| {
+            log.lock().unwrap().push(head(&mut s));
+            s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\nX-Why: this\r\nContent-Length: 4\r\n\r\npage")
+                .unwrap();
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let routes = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")))
+            .on_failure(move |_, e| told.lock().unwrap().push(format!("{:?}", e.error())));
+        let connector = HttpConnector::new(routes).forward_http();
+        let c = BlockingClient::new(Config {
+            connector: Arc::new(connector.refusals_as_responses()),
+            ..Config::default()
+        });
+        let response = c.send(Request::get("http://o.test/").unwrap()).unwrap();
+        assert_eq!(response.status, 407);
+        assert_eq!(response.headers["x-why"], "this");
+        assert_eq!(response.text().unwrap(), "page");
+        assert_eq!((count(&heads), seen.lock().unwrap().len()), (1, 1));
+        let again = c.send(Request::get("http://o.test/").unwrap());
+        if login == "u:p@" {
+            // Refused, so it does not go out again, and there is no response.
+            let error = again.err().unwrap();
+            let remembered = matches!(
+                own(&error),
+                Some(straumr_proxy::Error::AuthenticationRejected { remembered: true })
+            );
+            assert!(remembered, "{error:?}");
+            assert_eq!(count(&heads), 1);
+        } else {
+            assert_eq!(again.unwrap().status, 407);
+            assert_eq!(count(&heads), 2);
+        }
+    }
+}
+
+/// The same trouble has the same name whether there is a proxy in between or not.
+#[test]
+fn a_dial_that_fails_is_named_as_without_a_proxy() {
+    use straumr_http::{ConnectStage, Direct, ErrorKind};
+    let closed = straumr_test_support::ClosedPort::new();
+    let url = format!("http://{}/", closed.address());
+    let through = |route: Option<String>| -> Arc<dyn straumr_http::Connector> {
+        match route {
+            None => Arc::new(Direct::default()),
+            Some(route) => Arc::new(HttpConnector::new(ProxyConnector::new(explicit(&route)))),
+        }
+    };
+    for connector in [
+        through(None),
+        // No proxy for this target, one that is down, and one that has to be asked
+        // for an address found here.
+        through(Some(String::new())),
+        through(Some(format!("http://{}", closed.address()))),
+        through(Some(format!("socks5://{}", closed.address()))),
+    ] {
+        let c = BlockingClient::new(Config {
+            connector,
+            ..Config::default()
+        });
+        let error = c.send(Request::get(&url).unwrap()).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Connect, "{error:?}");
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+    }
+}
+
+/// A connector without any time left has nothing to say of TLS where there is
+/// none.
+#[test]
+fn plain_http_never_runs_out_of_time_in_tls() {
+    use straumr_proxy::{ConnectStep, Error};
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(HttpConnector::new(
+            ProxyConnector::new(explicit("http://127.0.0.1:9"))
+                .with_timeout(std::time::Duration::ZERO),
+        )),
+        ..Config::default()
+    });
+    for (url, expected) in [
+        ("http://o.test/", ConnectStep::Routes),
+        ("https://o.test/", ConnectStep::OriginTls),
+    ] {
+        let error = c.send(Request::get(url).unwrap()).err().unwrap();
+        let named = matches!(own(&error), Some(Error::Timeout { step, .. }) if *step == expected);
+        assert!(named, "{url} {error:?}");
+    }
 }

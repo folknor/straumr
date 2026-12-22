@@ -13,7 +13,7 @@ mod verdict;
 use crate::{InvalidInput, Proxy, ProxyViolation, UnsupportedFeature};
 use std::{fmt, sync::Arc};
 
-pub(crate) use attempt::Attempt;
+pub(crate) use attempt::{Attempt, Plan};
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use challenge::Challenges;
 pub(crate) use credentials::ConfiguredLogins;
@@ -22,11 +22,12 @@ pub(crate) use digest::Session;
 pub use ntlm::Ntlm;
 pub use policy::LoginPolicy;
 #[cfg(windows)]
-pub use sspi::Sspi;
-pub(crate) use verdict::{LoginVerdict, Sent};
+pub use sspi::{Sspi, SspiFailure, SspiOperation};
+pub(crate) use verdict::{LoginVerdict, News, Sent};
 
 /// A scheme whose token exchange is bound to the connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LoginScheme {
     Negotiate,
     Ntlm,
@@ -54,6 +55,12 @@ pub enum LoginError {
     AuthenticationRequired,
     /// The proxy refused this login.
     AuthenticationRejected,
+    /// The provider refused it, or whom it asked, such as a domain controller, and
+    /// this is what they said. If the login is one with the credentials of the
+    /// proxy, it is remembered as refused and not tried again, so that it does not
+    /// lock an account. Anything else that keeps a provider from answering is
+    /// [`Other`](Self::Other), and is not remembered.
+    Denied(Box<dyn std::error::Error + Send + Sync>),
     /// The credentials cannot be used.
     Invalid(InvalidInput),
     Unsupported(UnsupportedFeature),
@@ -67,6 +74,7 @@ impl fmt::Debug for LoginError {
         match self {
             Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
             Self::AuthenticationRejected => f.write_str("AuthenticationRejected"),
+            Self::Denied(_) => f.write_str("Denied(..)"),
             Self::Invalid(what) => f.debug_tuple("Invalid").field(what).finish(),
             Self::Unsupported(what) => f.debug_tuple("Unsupported").field(what).finish(),
             Self::Protocol(what) => f.debug_tuple("Protocol").field(what).finish(),
@@ -80,6 +88,7 @@ impl fmt::Display for LoginError {
         match self {
             Self::AuthenticationRequired => f.write_str("there is no login for the proxy"),
             Self::AuthenticationRejected => f.write_str("the proxy refused the login"),
+            Self::Denied(_) => f.write_str("the login provider refused the login"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
@@ -92,7 +101,7 @@ impl std::error::Error for LoginError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Entropy(error) => Some(error),
-            Self::Other(error) => Some(&**error),
+            Self::Other(error) | Self::Denied(error) => Some(&**error),
             _ => None,
         }
     }
@@ -101,6 +110,15 @@ impl LoginError {
     /// A failure that says nothing about this login.
     pub fn other(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Other(cause.into())
+    }
+    /// [`Denied`](Self::Denied) for this reason.
+    pub fn denied(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Denied(cause.into())
+    }
+}
+impl From<crate::ConnectError> for LoginError {
+    fn from(error: crate::ConnectError) -> Self {
+        Self::other(error)
     }
 }
 impl From<crate::Error> for LoginError {
@@ -118,7 +136,10 @@ impl From<LoginError> for crate::Error {
     fn from(error: LoginError) -> Self {
         match error {
             LoginError::AuthenticationRequired => Self::AuthenticationRequired,
-            LoginError::AuthenticationRejected => Self::AuthenticationRejected,
+            LoginError::AuthenticationRejected => {
+                Self::AuthenticationRejected { remembered: false }
+            }
+            LoginError::Denied(error) => Self::LoginDenied(error),
             LoginError::Invalid(what) => Self::Invalid(what),
             LoginError::Unsupported(what) => Self::Unsupported(what),
             LoginError::Protocol(what) => Self::Protocol(what),
@@ -135,6 +156,23 @@ pub trait Exchange: Send {
     /// Take the proxy's token, or none at the start, and return what to send.
     /// An error for the token that comes with a 2xx keeps the tunnel shut.
     fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>, LoginError>;
+
+    /// What the tokens given out so far prove of the user.
+    fn proof(&self) -> Proof;
+}
+
+/// How far an [`Exchange`] has got with proving who the user is. It decides what the
+/// proxy's next answer says about the credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// Nothing that depends on the credentials has been given out, such as after the
+    /// first message of NTLM. The answer proves and refuses none.
+    None,
+    /// Something has, and there may be more to come.
+    Partial,
+    /// All of it has. A proxy that asks for a login once more has refused this one,
+    /// whatever token it sends along.
+    Complete,
 }
 /// Where Negotiate and NTLM tokens come from. On Windows `Sspi` asks the
 /// operating system. `Ntlm` computes NTLMv2 everywhere. An application can
@@ -147,6 +185,11 @@ pub trait LoginProvider: Send + Sync {
     fn schemes(&self) -> &[LoginScheme] {
         &[LoginScheme::Negotiate, LoginScheme::Ntlm]
     }
+    /// Whether the logins for this proxy are made with the credentials in `proxy`,
+    /// and not as somebody else, such as the user who is logged on. What becomes of
+    /// a login is remembered for the credentials it was made with, and for others
+    /// not at all.
+    fn uses_credentials(&self, proxy: &Proxy) -> bool;
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>, LoginError>;
 }
 
@@ -162,7 +205,37 @@ pub(crate) fn provider_for(
     provider.filter(|p| p.wants(proxy))
 }
 
+/// Whether a token has the first message of NTLM in it, bare or inside of
+/// Negotiate. That one is the same for every user.
+#[cfg(any(windows, test))]
+pub(crate) fn begins_ntlm(token: &[u8]) -> bool {
+    let first = b"NTLMSSP\0\x01\0\0\0";
+    token.windows(first.len()).any(|part| part == first)
+}
+
 pub(crate) fn windows_account(user: &str) -> (&str, &str) {
     // A UPN is passed intact with an empty domain.
     user.split_once('\\').unwrap_or(("", user))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_message_of_ntlm_is_found_in_what_wraps_it() {
+        let first = b"NTLMSSP\0\x01\0\0\0flags".to_vec();
+        let last = b"NTLMSSP\0\x03\0\0\0proof".to_vec();
+        let wrapped = |inner: &[u8]| [b"\x60\x40\x06\x06", inner].concat();
+        for (token, expected) in [
+            (first.clone(), true),
+            (wrapped(&first), true),
+            (last.clone(), false),
+            (wrapped(&last), false),
+            (b"a ticket".to_vec(), false),
+            (Vec::new(), false),
+        ] {
+            assert_eq!(begins_ntlm(&token), expected);
+        }
+    }
 }

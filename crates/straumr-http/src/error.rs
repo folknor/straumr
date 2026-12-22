@@ -1,4 +1,4 @@
-use crate::{StatusCode, shown::Known, socket::DialError, tls::TlsPeer};
+use crate::{SocksReply, StatusCode, shown::Known, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_http_core::h2::{self, frame::StreamId};
 use straumr_time::Deadline;
@@ -11,14 +11,17 @@ pub enum ConnectStage {
     /// Waiting for a place in the pool or for the dial of another request, or
     /// handing a new connection to the pool.
     Pool,
-    /// Resolving the origin address.
+    /// Looking up the host that is dialled: the origin, or a proxy on the way to
+    /// it.
     Resolve,
-    /// Opening a connection to an address or a Unix socket.
+    /// Opening a connection to an address of that host or to a Unix socket.
     Dial,
     /// Building the TLS session, negotiating TLS and authenticating the origin.
     Tls,
-    /// In a connector that did not say closer where, or was cut short before it
-    /// could. The built-in ones are cut short by the total timeout.
+    /// In what a connector does besides, such as choosing a proxy, TLS with that
+    /// and the way through it. Also in one that did not say closer where, or was
+    /// cut short before it could. The built-in ones are cut short by the total
+    /// timeout.
     Connector,
 }
 
@@ -135,7 +138,9 @@ pub enum ErrorKind {
     Proxy,
     /// The proxy asks for a login, and there is none for it.
     ProxyAuthenticationRequired,
-    /// The proxy refused the login.
+    /// The login for the proxy was refused: by the proxy, by whoever makes the
+    /// login, or here, because one of them had refused it earlier. The source says
+    /// which of the three.
     ProxyAuthenticationRejected,
     /// The proxy answered `CONNECT` with this status.
     ProxyRefused(StatusCode),
@@ -211,44 +216,6 @@ impl ErrorKind {
             (TlsPeer::Origin, false) => Self::OriginTls,
             (TlsPeer::Proxy, true) => Self::ProxyCertificate,
             (TlsPeer::Proxy, false) => Self::ProxyTls,
-        }
-    }
-}
-
-/// A SOCKS refusal code. The proxy adapter receives the reply byte from
-/// either SOCKS version, including unrecognised values.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SocksReply {
-    GeneralFailure,
-    NotAllowed,
-    NetworkUnreachable,
-    HostUnreachable,
-    ConnectionRefused,
-    TtlExpired,
-    CommandUnsupported,
-    AddressTypeUnsupported,
-    RequestRejected,
-    IdentUnavailable,
-    IdentMismatch,
-    Other(u8),
-}
-
-impl From<u8> for SocksReply {
-    fn from(value: u8) -> Self {
-        match value {
-            1 => Self::GeneralFailure,
-            2 => Self::NotAllowed,
-            3 => Self::NetworkUnreachable,
-            4 => Self::HostUnreachable,
-            5 => Self::ConnectionRefused,
-            6 => Self::TtlExpired,
-            7 => Self::CommandUnsupported,
-            8 => Self::AddressTypeUnsupported,
-            91 => Self::RequestRejected,
-            92 => Self::IdentUnavailable,
-            93 => Self::IdentMismatch,
-            other => Self::Other(other),
         }
     }
 }
@@ -529,8 +496,15 @@ impl Error {
             .of_deadline(end)
     }
 
-    /// Says of a connect timeout that this deadline ended it.
-    pub(crate) fn of_deadline(mut self, end: Deadline) -> Self {
+    /// Says of a [`ConnectTimeout`](ErrorKind::ConnectTimeout) that all the time up
+    /// to `end` was used up, which is
+    /// [`Target::deadline`](crate::Target::deadline). A connector that gave the
+    /// attempt only a part of that time must not say so.
+    ///
+    /// If it is the end of the total timeout as well, the request's error is
+    /// [`TotalTimeout`](ErrorKind::TotalTimeout) with this one's source, and
+    /// otherwise this error is the source.
+    pub fn of_deadline(mut self, end: Deadline) -> Self {
         self.limit = Some(Spent::Deadline(end));
         self
     }
@@ -737,7 +711,7 @@ impl fmt::Display for ErrorKind {
             Self::ProxyTls => "TLS with the proxy failed",
             Self::Proxy => "the proxy failed",
             Self::ProxyAuthenticationRequired => "the proxy requires a login",
-            Self::ProxyAuthenticationRejected => "the proxy refused the login",
+            Self::ProxyAuthenticationRejected => "the login for the proxy was refused",
             Self::ProxyRefused(status) => {
                 return write!(
                     f,
@@ -746,7 +720,7 @@ impl fmt::Display for ErrorKind {
                 );
             }
             Self::Socks(reply) => {
-                return write!(f, "the SOCKS proxy refused the connection ({reply:?})");
+                return write!(f, "the proxy refused the connection ({reply})");
             }
             Self::ConnectTimeout => "no connection was ready within the connect timeout",
             Self::IdleTimeout => "no body data moved within the idle timeout",

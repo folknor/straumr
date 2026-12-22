@@ -3,16 +3,58 @@
 use crate::system::wide;
 use crate::{
     Credentials, Proxy,
-    auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme},
+    auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
 };
-use std::ptr;
+use std::{fmt, ptr};
 use windows_sys::Win32::{
-    Foundation::{SEC_E_OK, SEC_I_CONTINUE_NEEDED},
+    Foundation::{SEC_E_LOGON_DENIED, SEC_E_OK, SEC_I_CONTINUE_NEEDED},
     Security::{Authentication::Identity::*, Credentials::SecHandle},
     System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_W},
 };
 
 type Result<T> = std::result::Result<T, Error>;
+
+/// What Windows was asked for when a login failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SspiOperation {
+    /// `AcquireCredentialsHandleW`.
+    Acquire,
+    /// `InitializeSecurityContextW`.
+    Step,
+}
+
+/// Why [`Sspi`] could not log in. It is the source of a
+/// [`LoginDenied`](crate::Error::LoginDenied) if Windows says that the logon was
+/// denied, and otherwise of a [`LoginProvider`](crate::Error::LoginProvider) error.
+/// Neither is something that the proxy said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SspiFailure {
+    pub operation: SspiOperation,
+    /// The `SECURITY_STATUS`.
+    pub status: i32,
+}
+impl fmt::Display for SspiFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match self.operation {
+            SspiOperation::Acquire => "gave no identity for the login",
+            SspiOperation::Step => "could not go on with the login",
+        };
+        write!(f, "Windows {what} (status {:#010x})", self.status)
+    }
+}
+impl std::error::Error for SspiFailure {}
+impl From<SspiFailure> for Error {
+    fn from(failure: SspiFailure) -> Self {
+        // It need not mean that anybody has looked at the password, but whoever
+        // did may count, and the next attempt would say no less.
+        if failure.status == SEC_E_LOGON_DENIED {
+            Self::denied(failure)
+        } else {
+            Self::other(failure)
+        }
+    }
+}
 
 /// Logs in to the proxies its policy names: with the credentials of the
 /// proxy when it has any, otherwise as the user who is logged on.
@@ -29,6 +71,9 @@ impl LoginProvider for Sspi {
     fn wants(&self, proxy: &Proxy) -> bool {
         self.policy.allows(proxy)
     }
+    fn uses_credentials(&self, proxy: &Proxy) -> bool {
+        proxy.credentials.is_some()
+    }
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
         Ok(Box::new(Client::new(
             scheme,
@@ -43,6 +88,8 @@ const EMPTY: SecHandle = SecHandle {
     dwUpper: 0,
 };
 struct Client {
+    /// Of the tokens given out. Which mechanism Negotiate has chosen only they tell.
+    proof: Proof,
     credential: SecHandle,
     context: Option<SecHandle>,
     target: Vec<u16>,
@@ -109,11 +156,11 @@ impl Client {
             )
         };
         if status != SEC_E_OK {
-            return Err(Error::Unsupported(
-                crate::UnsupportedFeature::NoWindowsIdentity(status),
-            ));
+            let operation = SspiOperation::Acquire;
+            return Err(SspiFailure { operation, status }.into());
         }
         Ok(Self {
+            proof: Proof::None,
             credential,
             context: None,
             target: wide(&format!("HTTP/{host}")),
@@ -122,6 +169,9 @@ impl Client {
     }
 }
 impl Exchange for Client {
+    fn proof(&self) -> Proof {
+        self.proof
+    }
     fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
         if self.done {
             return Ok(None);
@@ -190,7 +240,18 @@ impl Exchange for Client {
         match status {
             SEC_E_OK => self.done = true,
             SEC_I_CONTINUE_NEEDED => {}
-            _ => return Err(Error::AuthenticationRejected),
+            status => {
+                let operation = SspiOperation::Step;
+                return Err(SspiFailure { operation, status }.into());
+            }
+        }
+        if self.done {
+            self.proof = Proof::Complete;
+        } else if reply
+            .as_deref()
+            .is_some_and(|token| !crate::auth::begins_ntlm(token))
+        {
+            self.proof = Proof::Partial;
         }
         Ok(reply)
     }
@@ -203,6 +264,34 @@ impl Drop for Client {
                 DeleteSecurityContext(context);
             }
             FreeCredentialsHandle(&self.credential);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a denied logon is one. The rest is trouble here, and says nothing about
+    /// the credentials.
+    #[test]
+    fn a_failure_here_is_not_the_proxys() {
+        use windows_sys::Win32::Foundation::{SEC_E_INVALID_TOKEN, SEC_E_NO_CREDENTIALS};
+        for operation in [SspiOperation::Acquire, SspiOperation::Step] {
+            for (status, denied) in [
+                (SEC_E_LOGON_DENIED, true),
+                (SEC_E_INVALID_TOKEN, false),
+                (SEC_E_NO_CREDENTIALS, false),
+            ] {
+                let failure = SspiFailure { operation, status };
+                let error = crate::Error::from(Error::from(failure));
+                let cause = match &error {
+                    crate::Error::LoginDenied(cause) if denied => cause,
+                    crate::Error::LoginProvider(cause) if !denied => cause,
+                    _ => panic!("{error:?}"),
+                };
+                assert_eq!(cause.downcast_ref::<SspiFailure>(), Some(&failure));
+            }
         }
     }
 }

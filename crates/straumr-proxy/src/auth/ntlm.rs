@@ -2,7 +2,7 @@
 //! NTLMv1 or LM: a challenge that cannot be answered with v2 is refused.
 use crate::{
     Credentials, Proxy,
-    auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme},
+    auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
 };
 use straumr_tls::{
     Zeroizing,
@@ -63,6 +63,9 @@ impl std::fmt::Debug for Ntlm {
 impl LoginProvider for Ntlm {
     fn wants(&self, proxy: &Proxy) -> bool {
         proxy.credentials.is_some() && self.policy.allows(proxy)
+    }
+    fn uses_credentials(&self, _: &Proxy) -> bool {
+        true
     }
     fn schemes(&self) -> &[LoginScheme] {
         &[LoginScheme::Ntlm]
@@ -152,6 +155,14 @@ impl Client {
     }
 }
 impl Exchange for Client {
+    fn proof(&self) -> Proof {
+        // The first message is the same for every user.
+        if self.done {
+            Proof::Complete
+        } else {
+            Proof::None
+        }
+    }
     fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
         if self.done {
             return Ok(None);

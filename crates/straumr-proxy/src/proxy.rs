@@ -108,12 +108,38 @@ impl Scheme {
     }
 }
 
+/// Which proxy it is, and nothing of how to log in to it. Display is
+/// `scheme://host:port`.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ProxyAddr(Scheme, Host<String>, u16);
+pub struct ProxyAddress {
+    scheme: Scheme,
+    host: Host<String>,
+    port: u16,
+}
 
-impl ProxyAddr {
+impl ProxyAddress {
+    pub fn scheme(&self) -> Scheme {
+        self.scheme
+    }
+    /// The host without brackets.
+    pub fn host(&self) -> String {
+        bare(&self.host)
+    }
+    pub fn port(&self) -> u16 {
+        self.port
+    }
     pub(crate) fn matches(&self, proxy: &Proxy) -> bool {
-        (self.0, &self.1, self.2) == (proxy.scheme, &proxy.host, proxy.port)
+        (self.scheme, &self.host, self.port) == (proxy.scheme, &proxy.host, proxy.port)
+    }
+}
+impl fmt::Display for ProxyAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}:{}", self.scheme.as_str(), self.host, self.port)
+    }
+}
+impl fmt::Debug for ProxyAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ProxyAddress({self})")
     }
 }
 
@@ -129,8 +155,13 @@ pub struct Proxy {
     pub(crate) authorization: Option<http::HeaderValue>,
 }
 impl Proxy {
-    pub(crate) fn address(&self) -> ProxyAddr {
-        ProxyAddr(self.scheme(), self.host.clone(), self.port)
+    /// This proxy without its login and header fields.
+    pub fn address(&self) -> ProxyAddress {
+        ProxyAddress {
+            scheme: self.scheme,
+            host: self.host.clone(),
+            port: self.port,
+        }
     }
 
     pub fn new(scheme: Scheme, host: &str, port: u16) -> Result<Self> {
@@ -257,7 +288,7 @@ impl FromStr for Proxy {
 }
 impl fmt::Display for Proxy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}://{}:{}", self.scheme.as_str(), self.host, self.port)
+        self.address().fmt(f)
     }
 }
 impl fmt::Debug for Proxy {

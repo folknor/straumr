@@ -642,7 +642,9 @@ fn websocket_response_corpus_matches_http_client_heads() {
         let Step::Send(request) = tunnel.step() else {
             panic!()
         };
-        tunnel.sent(request.len());
+        let n = request.len();
+        tunnel.sent(n);
+        tunnel.flushed();
         let error = wire
             .iter()
             .try_for_each(|byte| tunnel.received(std::slice::from_ref(byte)))
@@ -822,9 +824,9 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
         let source = error
             .source()
             .unwrap()
-            .downcast_ref::<straumr_proxy::Error>()
+            .downcast_ref::<straumr_proxy::ConnectError>()
             .unwrap();
-        match source {
+        match source.error() {
             straumr_proxy::Error::AuthenticationRequired => assert_eq!(status, 407),
             straumr_proxy::Error::Refused { status: code } => assert_eq!(code.as_u16(), status),
             other => panic!("unexpected proxy cause {other:?}"),

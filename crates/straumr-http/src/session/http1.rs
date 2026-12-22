@@ -31,6 +31,14 @@ pub(super) struct H1Engine {
     forward: Option<Box<dyn ForwardProxy>>,
     /// Bytes of the request head that wait in `out`.
     head_left: usize,
+    /// How much of that head was handed to the transport.
+    head: Dispatch,
+    /// The same when the last bytes were read, and when those were with which the
+    /// response began that is not complete yet.
+    read_at: Dispatch,
+    began_at: Option<Dispatch>,
+    /// The response before was an interim one, and ended.
+    interim: bool,
     read_ahead: usize,
     /// A head was reported as the end, and the core still owes `ResponseEnd`.
     bare: bool,
@@ -45,6 +53,10 @@ impl H1Engine {
             forward,
             out: Output::default(),
             head_left: 0,
+            head: Dispatch::NotSent,
+            read_at: Dispatch::NotSent,
+            began_at: None,
+            interim: false,
             read_ahead: cfg.limits.h1_read_ahead,
             bare: false,
         }
@@ -110,6 +122,8 @@ impl Engine for H1Engine {
             }
             return Ok(0);
         }
+        self.read_at = self.head;
+        self.began_at.get_or_insert(self.head);
         Ok(self.conn.feed(bytes))
     }
 
@@ -128,8 +142,21 @@ impl Engine for H1Engine {
     }
 
     fn consume(&mut self, n: usize, _: Instant) {
+        if self.head_left > 0 && n > 0 {
+            self.head = if n < self.head_left {
+                Dispatch::MaybeSent
+            } else {
+                Dispatch::Sent
+            };
+        }
         self.head_left = self.head_left.saturating_sub(n);
         self.out.consume(n);
+    }
+
+    fn write_failed(&mut self) {
+        if self.head_left > 0 {
+            self.head = Dispatch::MaybeSent;
+        }
     }
 
     fn reset(&mut self, (): ()) {
@@ -193,6 +220,8 @@ impl Engine for H1Engine {
             .map_err(not_begun)?;
 
         self.head_left = self.output().len();
+        self.head = Dispatch::NotSent;
+        self.began_at = None;
         Ok(((), token))
     }
 
@@ -217,6 +246,12 @@ impl Engine for H1Engine {
         if idle {
             return Ok(Step::NeedInput);
         }
+        if std::mem::take(&mut self.interim) {
+            // Everything is polled for after each read, so what is left behind
+            // the interim response came with the read that completed it.
+            let more = !self.conn.remaining_input().is_empty();
+            self.began_at = more.then_some(self.read_at);
+        }
         let event = self.conn.poll().map_err(|e| {
             // Which rule was broken does not tell whether a head was understood
             // before that. Whatever came, the peer has spoken.
@@ -235,8 +270,14 @@ impl Engine for H1Engine {
         }
         let event = match event {
             h1::ClientEvent::NeedInput => return Ok(Step::NeedInput),
-            h1::ClientEvent::Continue => ExchangeEvent::Interim(h1::status::CONTINUE),
-            h1::ClientEvent::Informational(r) => ExchangeEvent::Interim(r.status()),
+            h1::ClientEvent::Continue => {
+                self.interim = true;
+                ExchangeEvent::Interim(h1::status::CONTINUE)
+            }
+            h1::ClientEvent::Informational(r) => {
+                self.interim = true;
+                ExchangeEvent::Interim(r.status())
+            }
             h1::ClientEvent::Response(r) => {
                 if let Some(mut proxy) = self.forward.take() {
                     let challenges: Vec<&[u8]> = r
@@ -244,8 +285,13 @@ impl Engine for H1Engine {
                         .filter(|(k, _)| k.eq_ignore_ascii_case("proxy-authenticate"))
                         .map(|(_, v)| v)
                         .collect();
+                    let asked = match (self.began_at, self.head) {
+                        (Some(Dispatch::Sent), _) => Dispatch::Sent,
+                        (_, Dispatch::NotSent) => Dispatch::NotSent,
+                        _ => Dispatch::MaybeSent,
+                    };
                     proxy
-                        .response(r.status(), &challenges)
+                        .response(r.status(), &challenges, asked)
                         .map_err(Error::connected)?;
                 }
 
@@ -308,6 +354,90 @@ mod tests {
         wire.poll(false, &mut |()| {}).unwrap();
         let declined = h1::UsageError::InvalidState(h1::InvalidState::UploadRefused);
         assert_eq!(refused(&mut wire, b"abc"), declined);
+    }
+
+    /// What a response can be an answer to is decided when it begins, however it is
+    /// cut into reads and whatever comes before it.
+    #[test]
+    fn a_proxys_answer_is_held_against_the_head_that_was_out_when_it_began() {
+        type Asked = Arc<std::sync::OnceLock<Dispatch>>;
+        struct Hook(Asked);
+        impl ForwardProxy for Hook {
+            fn authorization(&self, _: &http::Method, _: &str) -> Option<HeaderValue> {
+                None
+            }
+            fn before_write(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn response(&mut self, _: h1::Status, _: &[&[u8]], asked: Dispatch) -> Result<()> {
+                self.0.get_or_init(|| asked);
+                Ok(())
+            }
+        }
+        enum Do {
+            Read(&'static str),
+            Part,
+            Rest,
+            Fail,
+        }
+        use Do::*;
+        const FINAL: &str = "HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n";
+        const HINTS: &str = "HTTP/1.1 103 Early\r\n\r\n";
+        const BOTH: &str = "\r\nHTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n";
+        for (steps, expected) in [
+            (&[Read(FINAL)][..], Dispatch::NotSent),
+            (&[Part, Read(FINAL)], Dispatch::MaybeSent),
+            (&[Fail, Read(FINAL)], Dispatch::MaybeSent),
+            (&[Part, Rest, Read(FINAL)], Dispatch::Sent),
+            (&[Rest, Fail, Read(FINAL)], Dispatch::Sent),
+            // The status was chosen before the rest had come.
+            (
+                &[Part, Read("HTTP/1.1 407"), Rest, Read(&FINAL[12..])],
+                Dispatch::MaybeSent,
+            ),
+            // Only the interim response was.
+            (
+                &[Part, Read("HTTP/1.1 103 Early\r\n"), Rest, Read(BOTH)],
+                Dispatch::Sent,
+            ),
+            (&[Part, Read(HINTS), Rest, Read(FINAL)], Dispatch::Sent),
+            (
+                &[
+                    Part,
+                    Read("HTTP/1.1 103 Early\r\n\r\nHTTP/1.1"),
+                    Rest,
+                    Read(&FINAL[8..]),
+                ],
+                Dispatch::MaybeSent,
+            ),
+        ] {
+            let asked = Asked::default();
+            let hook: Box<dyn ForwardProxy> = Box::new(Hook(Arc::clone(&asked)));
+            let settings = Settings::new(Config::default()).unwrap();
+            let mut wire = H1Engine::new(&settings, Some(hook));
+            let request = Request::get("http://example.com/").unwrap();
+            let host = OriginHost::from_url(request.url.clone()).unwrap();
+            wire.begin(&request, host.authority()).unwrap();
+            let now = Instant::now();
+            for step in steps {
+                match step {
+                    Part => wire.consume(3, now),
+                    Rest => wire.consume(wire.output().len(), now),
+                    Fail => wire.write_failed(),
+                    Read(bytes) => {
+                        assert_eq!(
+                            wire.feed(bytes.as_bytes(), false, now).unwrap(),
+                            bytes.len()
+                        );
+                        while asked.get().is_none()
+                            && !matches!(wire.poll(false, &mut |()| {}).unwrap(), Step::NeedInput)
+                        {
+                        }
+                    }
+                }
+            }
+            assert_eq!(asked.get(), Some(&expected));
+        }
     }
 
     #[test]

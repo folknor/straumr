@@ -1,5 +1,5 @@
 //! Bounded, expiring memory of unreachable proxies.
-use crate::{Proxy, Route, proxy::ProxyAddr};
+use crate::{Proxy, Route, proxy::ProxyAddress};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -11,7 +11,7 @@ use straumr_http::Clock;
 /// attempts that report and ask need not be on the same one.
 pub(crate) struct DownList {
     clock: Arc<dyn Clock>,
-    since: Mutex<HashMap<ProxyAddr, Instant>>,
+    since: Mutex<HashMap<ProxyAddress, Instant>>,
 }
 
 impl DownList {

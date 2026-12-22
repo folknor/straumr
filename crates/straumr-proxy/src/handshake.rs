@@ -12,21 +12,43 @@ use straumr_tls::tls::EntropySource;
 
 pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
 
-/// What the driver has to do next.
-#[derive(Debug, PartialEq, Eq)]
+/// What the driver has to do next. `Debug` shows no bytes, since they can hold a
+/// password.
+#[derive(PartialEq, Eq)]
 pub enum Step<'a> {
     /// Write some of these bytes, then call `sent`.
     Send(&'a [u8]),
+    /// Flush the stream, then call `flushed`. The proxy may be waiting for what a
+    /// stream still holds, so nothing is read before that.
+    Flush,
     /// Read at least one and at most this many bytes, then call `received`,
     /// or `eof` at the end of the stream. No valid reply ends in fewer bytes
     /// than this, so the first byte of the tunnel is never read here.
     Receive(usize),
+    /// Call `log_in`. That can ask the `LoginProvider`, which may take its time and
+    /// may try the credentials, so whoever has a limit on either looks at it first.
+    /// Several can follow each other.
+    Login,
     /// Open a fresh connection to the same proxy, then call `reconnected`.
     Reconnect,
     /// The connection is the tunnel.
     Open,
     /// A prior error ended this handshake.
     Failed,
+}
+
+impl fmt::Debug for Step<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(bytes) => write!(f, "Send({} bytes)", bytes.len()),
+            Self::Flush => f.write_str("Flush"),
+            Self::Receive(max) => f.debug_tuple("Receive").field(max).finish(),
+            Self::Login => f.write_str("Login"),
+            Self::Reconnect => f.write_str("Reconnect"),
+            Self::Open => f.write_str("Open"),
+            Self::Failed => f.write_str("Failed"),
+        }
+    }
 }
 
 /// Bounds on what a proxy may send, apart from any time limit.
@@ -62,7 +84,9 @@ impl Limits {
             .and_then(|l| l.try_with_max_trailer_bytes(body.max_trailer_bytes()))
             .and_then(|l| l.try_with_max_trailer_fields(body.max_trailer_fields()))
             .map_err(Error::InvalidLimit)?
-            .with_max_body(straumr_http_core::BodyLimit(total.get() as u64));
+            // The total bounds what is read. As a limit on the declared length it
+            // would hide what the head says.
+            .with_max_body(straumr_http_core::BodyLimit(u64::MAX));
         Ok(Self {
             response,
             total,
@@ -106,8 +130,16 @@ enum Protocol {
 }
 
 enum Phase {
-    Send { bytes: Vec<u8>, offset: usize },
+    Send {
+        bytes: Vec<u8>,
+        offset: usize,
+    },
+    Flush,
     Read,
+    Login {
+        /// The proxy has said all it has to, so no budget for its replies matters.
+        last: bool,
+    },
     Reconnect(Vec<u8>),
     Open,
     Failed,
@@ -192,6 +224,8 @@ impl Handshake {
                 };
                 Step::Receive(needed.min(self.left))
             }
+            Phase::Flush => Step::Flush,
+            Phase::Login { .. } => Step::Login,
             Phase::Reconnect(_) => Step::Reconnect,
             Phase::Open => Step::Open,
             Phase::Failed => Step::Failed,
@@ -202,16 +236,41 @@ impl Handshake {
         if let Phase::Send { bytes, offset } = &mut self.phase {
             *offset = offset.saturating_add(n);
             if *offset >= bytes.len() {
-                self.phase = Phase::Read;
+                self.phase = Phase::Flush;
             }
         }
+    }
+
+    pub fn flushed(&mut self) {
+        if matches!(self.phase, Phase::Flush) {
+            self.phase = Phase::Read;
+        }
+    }
+
+    /// Prepare the answer to the proxy's challenge. An error is final.
+    pub fn log_in(&mut self) -> Result<()> {
+        let result = match (&self.phase, &mut self.protocol) {
+            (Phase::Login { .. }, Protocol::Connect(h)) => h.log_in(),
+            _ => Err(Error::Misuse(crate::Misuse::OutOfOrder)),
+        };
+        self.settle(result)
+    }
+
+    /// The stream is broken, and no other one takes its place.
+    pub(crate) fn fail(&mut self) {
+        self.phase = Phase::Failed;
     }
 
     /// An error is final. Do not start another request when the current
     /// reply has already used the last byte of the total budget.
     pub fn received(&mut self, bytes: &[u8]) -> Result<()> {
-        let result = self.accept(bytes).and_then(|phase| {
-            if self.left == 0 && !matches!(phase, Phase::Open) {
+        let result = self.accept(bytes);
+        self.settle(result)
+    }
+
+    fn settle(&mut self, result: Result<Phase>) -> Result<()> {
+        let result = result.and_then(|phase| {
+            if self.left == 0 && !matches!(phase, Phase::Open | Phase::Login { last: true }) {
                 return Err(Error::Protocol(crate::ProxyViolation::ReplyTooLong));
             }
             self.phase = phase;
@@ -262,24 +321,43 @@ impl Handshake {
             }
     }
 
+    /// The next step of the login is one with the proxy's credentials.
+    pub(crate) fn needs_credentials(&self) -> bool {
+        match (&self.phase, &self.protocol) {
+            (Phase::Login { .. }, Protocol::Connect(h)) => h.needs_credentials(),
+            _ => false,
+        }
+    }
+
+    /// The bytes to send next are made of the proxy's credentials.
+    pub(crate) fn sends_credentials(&self) -> bool {
+        self.holds_secret()
+            && match &self.protocol {
+                Protocol::Connect(h) => h.login.sends_credentials(),
+                _ => true,
+            }
+    }
+
     /// An HTTP proxy may open a tunnel without examining the credentials,
     /// which this cannot distinguish from a successful login.
     pub fn accepted(&self) -> bool {
         matches!(self.verdict(), LoginVerdict::Accepted)
     }
 
-    pub(crate) fn verdict(&self) -> &LoginVerdict {
+    fn verdict(&self) -> &LoginVerdict {
         match &self.protocol {
-            Protocol::Connect(h) => &h.verdict,
+            Protocol::Connect(h) => h.news.verdict(),
             Protocol::Socks4(_) => &LoginVerdict::Unknown,
-            Protocol::Socks5(h) => &h.verdict,
+            Protocol::Socks5(h) => h.news.verdict(),
         }
     }
 
-    pub(crate) fn session(&self) -> Option<Arc<Session>> {
-        match &self.protocol {
-            Protocol::Connect(h) => h.login.session(),
-            _ => None,
+    /// What was learned about the credentials since this was last asked.
+    pub(crate) fn news(&mut self) -> Option<&LoginVerdict> {
+        match &mut self.protocol {
+            Protocol::Connect(h) => h.news.take(),
+            Protocol::Socks4(_) => None,
+            Protocol::Socks5(h) => h.news.take(),
         }
     }
 }

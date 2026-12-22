@@ -1,12 +1,13 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
-    Error, ProxyConnector, Target, TargetScheme,
-    connector::{Budget, Plan},
+    ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TargetScheme, TimeLimit,
+    connector::Plan,
     forward::{Forward, Mode},
+    route::Way,
 };
 use straumr_http::{
-    ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Cutoff, Error as HttpError,
-    ErrorKind, ForwardProxy, LocalKind, Protocol, TlsPeer, Transport,
+    ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Cutoff, Deadline, Dispatch,
+    Error as HttpError, ErrorKind, ForwardProxy, LocalKind, Protocol, TlsPeer, Transport,
 };
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -14,12 +15,14 @@ use straumr_http::{
 pub struct HttpConnector {
     routes: ProxyConnector,
     forward: bool,
+    refusals: bool,
 }
 impl HttpConnector {
     pub fn new(routes: ProxyConnector) -> Self {
         Self {
             routes,
             forward: false,
+            refusals: false,
         }
     }
     /// Forward plain HTTP/1.1 through HTTP(S) proxies. Keep tunnels for
@@ -29,40 +32,64 @@ impl HttpConnector {
         self.forward = true;
         self
     }
+    /// Hand a 407 to the caller as the response, headers and body included, where
+    /// it answers a request that was [forwarded](Self::forward_http). Without this
+    /// such a request fails, as one always does after a 407 to a CONNECT: with
+    /// `ProxyAuthenticationRequired`, `ProxyAuthenticationRejected`, or what else
+    /// keeps the login from being made.
+    ///
+    /// The login is judged and a refusal is remembered all the same, and
+    /// [`ProxyConnector::on_failure`] hears the error that it would have been. The
+    /// client deals with the response as with any other: a download that is being
+    /// resumed accepts none but the rest of its file.
+    pub fn refusals_as_responses(mut self) -> Self {
+        self.refusals = true;
+        self
+    }
     async fn open(&self, request: straumr_http::Target) -> straumr_http::Result<Transport> {
-        let target = Target::from_url(request.origin.url()).map_err(connector_error)?;
-        let (end, budget) = self.routes.within(&request.deadline);
-        let opened = self.transport(&request, &target, end, budget).await;
-        self.routes.report(&target, opened).map_err(|error| {
-            let error = connector_error(error);
-            // Each share of the time is one of the limit that was first.
-            match budget {
-                Budget::Full => error.of_own_limit(),
-                Budget::Shared => error,
-            }
-        })
+        let end = request.deadline.end();
+        let failed = |error| connector_error(error, end);
+        let target = Target::from_url(request.origin.url())
+            .map_err(|e| failed(ConnectError::without_route(e)))?;
+        let (cutoff, limit) = self.routes.within(&request.deadline);
+        let opened = self.transport(&request, &target, cutoff, limit).await;
+        self.routes.report(&target, opened).map_err(failed)
     }
     async fn transport(
         &self,
         request: &straumr_http::Target,
         target: &Target,
         end: Cutoff,
-        budget: Budget,
-    ) -> crate::Result<Transport> {
+        limit: TimeLimit,
+    ) -> Result<Transport, ConnectError> {
         let plan = Plan {
             end: end.clone(),
-            budget,
+            limit,
+            shared_out: false,
             mode: Mode::for_request(self.forward, request, target),
         };
-        if !matches!(request.origin.url().scheme(), "http" | "https") {
-            return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
-        }
+        let secure = match request.origin.url().scheme() {
+            "http" => false,
+            "https" => true,
+            _ => {
+                let error = Error::Invalid(crate::InvalidInput::TargetScheme);
+                return Err(ConnectError::without_route(error));
+            }
+        };
+        // Without TLS its two steps do nothing that the time could run out on.
+        let late = || plan.timeout(ConnectStep::OriginTls);
+        let (early, spent) = (late(), late());
         // First, so that a policy that cannot be used reaches nobody.
         let session = async {
             let session = request.origin_session(&self.routes.origin_tls).await;
             session.map_err(Error::OriginTlsSetup)
         };
-        let session = end.race(session, Error::Timeout).await?;
+        let session = if secure {
+            end.race(session, early).await
+        } else {
+            session.await
+        };
+        let session = session.map_err(ConnectError::without_route)?;
         let (tunnel, forward) = self
             .routes
             .open(
@@ -73,6 +100,7 @@ impl HttpConnector {
                 plan,
             )
             .await?;
+        let way = tunnel.way().clone();
         let tls_peer = tunnel.is_tls().then_some(TlsPeer::Proxy);
         if let Some(login) = forward {
             return Ok(Transport {
@@ -83,11 +111,18 @@ impl HttpConnector {
                     login,
                     routes: self.routes.clone(),
                     target: target.clone(),
+                    way,
+                    refusals: self.refusals,
                 })),
             });
         }
         let ready = async { session.open(tunnel).await.map_err(Error::OriginTls) };
-        let transport = end.race(ready, Error::Timeout).await?;
+        let transport = if secure {
+            end.race(ready, spent).await
+        } else {
+            ready.await
+        };
+        let transport = transport.map_err(|e| way.failed(e))?;
         Ok(Transport {
             // Without TLS of the origin's own, its errors are the tunnel's.
             tls_peer: transport.tls_peer.or(tls_peer),
@@ -99,6 +134,13 @@ struct Exchange {
     login: Forward,
     routes: ProxyConnector,
     target: Target,
+    way: Way,
+    refusals: bool,
+}
+impl Exchange {
+    fn failed(&self, error: Error) -> ConnectError {
+        self.way.clone().failed(error)
+    }
 }
 impl ForwardProxy for Exchange {
     fn authorization(&self, method: &http::Method, uri: &str) -> Option<http::HeaderValue> {
@@ -111,19 +153,24 @@ impl ForwardProxy for Exchange {
     ) -> straumr_http::Result<Option<http::HeaderValue>> {
         self.login
             .authorization(method, uri, self.routes.entropy.as_ref())
-            .map_err(http_error)
+            .map_err(|e| http_error(self.failed(e)))
     }
     fn before_write(&mut self) -> straumr_http::Result<()> {
-        self.login.before_write().map_err(http_error)
+        let ready = self.login.before_write();
+        ready.map_err(|e| http_error(self.failed(e)))
     }
     fn response(
         &mut self,
         status: straumr_http_core::Status,
         challenges: &[&[u8]],
+        asked: Dispatch,
     ) -> straumr_http::Result<()> {
-        self.routes
-            .report(&self.target, self.login.response(status, challenges))
-            .map_err(http_error)
+        let verdict = self.login.response(status, challenges, asked);
+        let verdict = verdict.map_err(|e| self.failed(e));
+        match self.routes.report(&self.target, verdict) {
+            Err(_) if self.refusals && status == 407 => Ok(()),
+            verdict => verdict.map_err(http_error),
+        }
     }
 }
 impl Connector for HttpConnector {
@@ -149,16 +196,49 @@ impl Connector for HttpConnector {
         Box::pin(self.open(target))
     }
 }
-/// A failure while opening the connection, before any request on it: it
-/// carries the connector stage.
-fn connector_error(error: Error) -> HttpError {
-    http_error(error).at_stage(ConnectStage::Connector)
+/// A failure while opening the connection, before any request on it, with the
+/// stage it was in. `end` is that of the client.
+fn connector_error(error: ConnectError, end: Deadline) -> HttpError {
+    let stage = stage(error.error());
+    let spent = match *error.error() {
+        Error::Timeout {
+            limit, shared_out, ..
+        } => Some((limit, shared_out)),
+        _ => None,
+    };
+    let error = http_error(error).at_stage(stage);
+    match spent {
+        // Each part of its time is one of the same limit.
+        Some((TimeLimit::Connector, _)) => error.of_own_limit(),
+        Some((TimeLimit::Caller, false)) => error.of_deadline(end),
+        _ => error,
+    }
+}
+/// Named as on a direct connection for whatever that has too.
+fn stage(error: &Error) -> ConnectStage {
+    match error {
+        Error::Dial { step, .. }
+        | Error::Timeout {
+            step: ConnectStep::Dial(_, step),
+            ..
+        } => match step {
+            DialStep::Lookup => ConnectStage::Resolve,
+            DialStep::Connect => ConnectStage::Dial,
+        },
+        Error::Timeout {
+            step: ConnectStep::OriginTls,
+            ..
+        }
+        | Error::OriginTls(_)
+        | Error::OriginTlsSetup(_) => ConnectStage::Tls,
+        _ => ConnectStage::Connector,
+    }
 }
 /// A failure on the forward path, where the HTTP client owns the request.
-fn http_error(error: Error) -> HttpError {
-    let kind = http_kind(&error);
+fn http_error(error: ConnectError) -> HttpError {
+    let kind = http_kind(error.error());
     let tls = error.tls().map(|(peer, tls)| (peer, tls.clone()));
-    // The `Debug` of this crate's error quotes nobody.
+    // The `Debug` of this crate's errors quotes nobody.
     let failure = HttpError::with_plain_source(kind, error);
     match tls {
         Some((peer, tls)) => failure.with_tls(peer, tls),
@@ -172,7 +252,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::Entropy(_) => ErrorKind::Local(LocalKind::Random),
         Error::Misuse(_) | Error::Internal(_) => ErrorKind::Local(LocalKind::Invariant),
         Error::ProxyTlsSetup(_) | Error::OriginTlsSetup(_) => ErrorKind::TlsSetup,
-        Error::Timeout => ErrorKind::ConnectTimeout,
+        Error::Timeout { .. } => ErrorKind::ConnectTimeout,
         Error::Invalid(_)
         | Error::InvalidConnect(_)
         | Error::InvalidLimit(_)
@@ -182,13 +262,16 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::OriginTls(source) => ErrorKind::of_tls(TlsPeer::Origin, source),
         Error::ProxyTls { source, .. } => ErrorKind::of_tls(TlsPeer::Proxy, source),
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
-        Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
+        Error::AuthenticationRejected { .. } | Error::LoginDenied(_) => {
+            ErrorKind::ProxyAuthenticationRejected
+        }
         Error::Refused { status } => ErrorKind::ProxyRefused((*status).into()),
-        Error::Socks(code) => ErrorKind::Socks((*code).into()),
+        Error::Socks(reply) => ErrorKind::Socks(*reply),
         Error::Dial { source, .. } => ErrorKind::of_dial(source),
         // The proxy broke, went over a limit, or its settings or script
         // failed: all before the request, all the proxy's business.
         Error::Io(_)
+        | Error::NotReady(_)
         | Error::Closed
         | Error::Protocol(_)
         | Error::LoginProvider(_)
@@ -207,7 +290,6 @@ fn http_kind(error: &Error) -> ErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_http::SocksReply;
 
     #[test]
     fn only_plain_http_uses_path_dependent_pooling() {
@@ -241,19 +323,38 @@ mod tests {
     }
 
     #[test]
-    fn socks_refusals_keep_the_reply_and_proxy_cause() {
-        for (byte, reply) in [
-            (5, SocksReply::ConnectionRefused),
-            (91, SocksReply::RequestRejected),
-            (254, SocksReply::Other(254)),
+    fn a_failure_has_the_stage_of_its_step() {
+        use crate::{DialTarget, SocksReply};
+        for (step, stage) in [
+            (
+                ConnectStep::Dial(DialTarget::Proxy, DialStep::Lookup),
+                ConnectStage::Resolve,
+            ),
+            (
+                ConnectStep::Dial(DialTarget::Origin, DialStep::Connect),
+                ConnectStage::Dial,
+            ),
+            (ConnectStep::OriginTls, ConnectStage::Tls),
+            (ConnectStep::ProxyTls, ConnectStage::Connector),
+            (ConnectStep::Routes, ConnectStage::Connector),
         ] {
-            let error = connector_error(Error::Socks(byte));
+            let error = ConnectError::without_route(Error::Timeout {
+                step,
+                limit: TimeLimit::Caller,
+                shared_out: true,
+            });
+            let error = connector_error(error, Deadline::NEVER);
+            assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+            assert_eq!(error.connect_stage(), Some(stage), "{step:?}");
+        }
+        for reply in [SocksReply::V4(91.into()), SocksReply::V5(5.into())] {
+            let error = ConnectError::without_route(Error::Socks(reply));
+            let error = connector_error(error, Deadline::NEVER);
             assert_eq!(error.kind(), ErrorKind::Socks(reply));
             assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
-            assert!(matches!(
-                std::error::Error::source(&error).and_then(|e| e.downcast_ref::<Error>()),
-                Some(Error::Socks(code)) if *code == byte
-            ));
+            let own = std::error::Error::source(&error).unwrap();
+            let own = own.downcast_ref::<ConnectError>().unwrap();
+            assert!(matches!(own.error(), Error::Socks(same) if *same == reply));
         }
     }
 }

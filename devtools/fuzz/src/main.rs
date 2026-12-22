@@ -301,6 +301,12 @@ fn proxy_reply(data: &[u8]) {
                 let n = bytes.len();
                 h.sent(n);
             }
+            Step::Flush => h.flushed(),
+            Step::Login => {
+                if h.log_in().is_err() {
+                    return;
+                }
+            }
             Step::Receive(max) => {
                 assert!(max > 0);
                 if reply.is_empty() {

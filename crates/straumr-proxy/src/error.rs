@@ -1,5 +1,5 @@
 use std::{fmt, io};
-use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
+use straumr_http::{SafeDebug, SocksReply, TlsPeer, socket::DialError};
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 
 /// Why a lookup or a connection failed. A message never quotes a URL, a
@@ -11,6 +11,8 @@ use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 /// function of it. The variant names whose fault it was: the origin, the
 /// proxy (`ProxyTls`, `Io`, `Closed`, `Protocol`, refusals), local settings,
 /// the caller (`Misuse`) or a PAC script. For a failed dial its source does.
+/// Which proxy it was, and what went wrong on earlier routes, is in the
+/// [`ConnectError`](crate::ConnectError) around it.
 #[non_exhaustive]
 pub enum Error {
     /// A setting, a target or a credential that cannot be used.
@@ -28,6 +30,7 @@ pub enum Error {
     /// about a proxy, which is not marked down for it. A dial that the time cut short is [`Error::Timeout`].
     Dial {
         target: DialTarget,
+        step: DialStep,
         source: DialError,
     },
     /// A named environment setting could not be read as a proxy.
@@ -45,9 +48,22 @@ pub enum Error {
     SystemRead(std::sync::Arc<Error>),
     /// WinHTTP could not return the current user's proxy configuration.
     WinHttpSettings(u32),
-    /// The connection broke after it was made.
+    /// The connection broke after it was made. Whatever kind of error that is, it
+    /// is the end of this connection.
     Io(io::Error),
-    Timeout,
+    /// The stream given to [`drive`](crate::drive) is not ready, or its own time
+    /// limit for one call ran out. Nothing has failed: call `drive` again with the
+    /// same stream and handshake. Until then there is no tunnel.
+    NotReady(io::Error),
+    /// The time ran out in `step`, the last one that began in time.
+    Timeout {
+        step: ConnectStep,
+        /// Whose limit it was.
+        limit: TimeLimit,
+        /// Only the part of that time was over that this route had, since there
+        /// were others to try after it.
+        shared_out: bool,
+    },
     /// The TLS policy for an `https://` proxy could not build a session: its
     /// roots failed to load, or its factory or the session setup failed. A
     /// setting that cannot be used, so the dial it was for is not made and
@@ -69,9 +85,26 @@ pub enum Error {
     AuthenticationRequired,
     /// Could not obtain entropy for proxy authentication.
     Entropy(straumr_tls::rng::RngError),
-    /// The proxy refused the credentials. Also returned without dialling
-    /// while the refusal is remembered. See `ProxyConnector::clear_refusals`.
-    AuthenticationRejected,
+    /// The login was refused.
+    ///
+    /// Fresh, it was the proxy that refused, and no other route is tried. Each fresh
+    /// refusal is heard once by
+    /// [`ProxyConnector::on_failure`](crate::ProxyConnector::on_failure), so that is
+    /// where to count them: an HTTP client gives one failure to every request that
+    /// waited for the connection.
+    AuthenticationRejected {
+        /// This connector decided it, because these credentials were refused before,
+        /// by the proxy or as [`Error::LoginDenied`], and they are not sent again.
+        /// Bytes of an attempt that was under way when that came to be known can
+        /// have gone out all the same. See
+        /// [`ProxyConnector::clear_refusals`](crate::ProxyConnector::clear_refusals).
+        remembered: bool,
+    },
+    /// A `LoginProvider`, or whom it asked, such as a domain controller, refused the
+    /// login. The proxy did not. It is remembered like a refusal by the proxy if the
+    /// provider [uses](crate::LoginProvider::uses_credentials) the credentials
+    /// of the proxy.
+    LoginDenied(Box<dyn std::error::Error + Send + Sync>),
     /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What
     /// that says of a proxy or of TLS is not about this connection.
     LoginProvider(Box<dyn std::error::Error + Send + Sync>),
@@ -81,8 +114,8 @@ pub enum Error {
     Refused {
         status: straumr_http_core::Status,
     },
-    /// The reply code of a SOCKS proxy that did not connect.
-    Socks(u8),
+    /// The answer of a SOCKS proxy that did not connect.
+    Socks(SocksReply),
     /// What the proxy sent broke its protocol or went over a limit.
     Protocol(ProxyViolation),
     /// A sans-IO `Handshake` was driven in a way its contract forbids.
@@ -104,19 +137,6 @@ pub enum Error {
     MissingEngine,
 }
 impl Error {
-    pub(crate) fn origin_dial(e: DialError) -> Self {
-        Self::dial(DialTarget::Origin, e)
-    }
-    pub(crate) fn proxy_dial(e: DialError) -> Self {
-        Self::dial(DialTarget::Proxy, e)
-    }
-    fn dial(target: DialTarget, source: DialError) -> Self {
-        match source {
-            DialError::Expired => Self::Timeout,
-            source => Self::Dial { target, source },
-        }
-    }
-
     /// The TLS error behind this one, and whose TLS it is. `None` also if the
     /// connection under it failed, and for an [`Error::Io`], since the stream it
     /// comes from can be anybody's.
@@ -132,7 +152,7 @@ impl Error {
     /// Whether the connection failed without a definitive peer or local error.
     pub(crate) fn unreachable(&self) -> bool {
         match self {
-            Self::Timeout | Self::Closed | Self::Io(_) => true,
+            Self::Timeout { .. } | Self::Closed | Self::Io(_) => true,
             // What is not known to be the peer's or the network's is final.
             Self::Dial { source, .. } => matches!(
                 source,
@@ -140,6 +160,7 @@ impl Error {
             ),
             Self::ProxyTls { fault, .. } => *fault == ProxyTlsFault::Transport,
             Self::ProxyTlsSetup(_)
+            | Self::NotReady(_)
             | Self::Invalid(_)
             | Self::InvalidConnect(_)
             | Self::InvalidLimit(_)
@@ -155,7 +176,8 @@ impl Error {
             | Self::LoginProvider(_)
             | Self::AuthenticationRequired
             | Self::Entropy(_)
-            | Self::AuthenticationRejected
+            | Self::AuthenticationRejected { .. }
+            | Self::LoginDenied(_)
             | Self::LoginCapacity
             | Self::Refused { .. }
             | Self::Socks(_)
@@ -177,6 +199,61 @@ impl Error {
 pub enum DialTarget {
     Origin,
     Proxy,
+}
+
+/// What a dial was doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DialStep {
+    /// Finding the addresses of a name.
+    Lookup,
+    /// Connecting to one of them.
+    Connect,
+}
+
+/// A step on the way to an open stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConnectStep {
+    /// Finding out which routes there are, or going on to the next.
+    Routes,
+    Dial(DialTarget, DialStep),
+    /// Loading the trust for an `https` proxy, or the handshake with it.
+    ProxyTls,
+    /// Waiting for a turn to send a password, or for a `LoginProvider`.
+    Login,
+    /// Asking the proxy for the tunnel, logins included as far as it is the proxy
+    /// that is waited for.
+    Handshake,
+    /// The same as [`Self::ProxyTls`] for an `https` origin.
+    OriginTls,
+}
+impl fmt::Display for ConnectStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Routes => "choosing a route",
+            Self::Dial(DialTarget::Origin, DialStep::Lookup) => "looking up the origin",
+            Self::Dial(DialTarget::Origin, DialStep::Connect) => "connecting to the origin",
+            Self::Dial(DialTarget::Proxy, DialStep::Lookup) => "looking up the proxy",
+            Self::Dial(DialTarget::Proxy, DialStep::Connect) => "connecting to the proxy",
+            Self::ProxyTls => "setting up TLS with the proxy",
+            Self::Login => "preparing the login",
+            Self::Handshake => "asking the proxy for the tunnel",
+            Self::OriginTls => "setting up TLS with the origin",
+        })
+    }
+}
+
+/// Whose time limit ended an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TimeLimit {
+    /// [`ProxyConnector::with_timeout`](crate::ProxyConnector::with_timeout), also
+    /// if both would have ended at once.
+    Connector,
+    /// An earlier deadline of whoever asked for the connection, such as an HTTP
+    /// client.
+    Caller,
 }
 
 /// Why TLS to a proxy failed, by where the failure came from.
@@ -284,21 +361,16 @@ pub enum UnsupportedFeature {
     /// A `LoginProvider` was asked for a scheme it does not offer.
     ProviderScheme,
     NtlmWithoutUnicode,
-    /// `AcquireCredentialsHandleW` failed with this `SECURITY_STATUS`.
-    NoWindowsIdentity(i32),
 }
 impl fmt::Display for UnsupportedFeature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Socks4Password => f.write_str("a password for a SOCKS 4 proxy"),
-            Self::SocksPath => f.write_str("a SOCKS proxy with a path"),
-            Self::Ipv6ThroughSocks4 => f.write_str("an IPv6 target through SOCKS 4"),
-            Self::ProviderScheme => f.write_str("a login scheme the provider does not offer"),
-            Self::NtlmWithoutUnicode => f.write_str("an NTLM proxy without Unicode"),
-            Self::NoWindowsIdentity(status) => {
-                write!(f, "no Windows identity for this login (status {status:#x})")
-            }
-        }
+        f.write_str(match self {
+            Self::Socks4Password => "a password for a SOCKS 4 proxy",
+            Self::SocksPath => "a SOCKS proxy with a path",
+            Self::Ipv6ThroughSocks4 => "an IPv6 target through SOCKS 4",
+            Self::ProviderScheme => "a login scheme the provider does not offer",
+            Self::NtlmWithoutUnicode => "an NTLM proxy without Unicode",
+        })
     }
 }
 
@@ -318,7 +390,8 @@ impl fmt::Display for ProxyViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReplyTooLong => f.write_str("reply too long"),
-            Self::HttpResponse(why) => why.fmt(f),
+            // The rule it broke is the `source()` of the error.
+            Self::HttpResponse(_) => f.write_str("not an HTTP response to CONNECT"),
             Self::Http(why) => why.fmt(f),
             Self::Socks(why) => why.fmt(f),
             Self::Ntlm(why) => why.fmt(f),
@@ -365,6 +438,7 @@ reasons! {
     Invariant {
         HttpEvent => "unexpected HTTP client event",
         HttpInput => "HTTP client did not accept the requested input",
+        LoginPlan => "a login step without its login",
     }
 }
 
@@ -573,9 +647,14 @@ impl fmt::Debug for Error {
             Self::InvalidConnect(why) => one(f, "InvalidConnect", why),
             Self::InvalidLimit(why) => one(f, "InvalidLimit", why),
             Self::Unsupported(what) => one(f, "Unsupported", what),
-            Self::Dial { target, source } => f
+            Self::Dial {
+                target,
+                step,
+                source,
+            } => f
                 .debug_struct("Dial")
                 .field("target", target)
+                .field("step", step)
                 .field("source", source)
                 .finish(),
             Self::InvalidEnvironment(variable) => one(f, "InvalidEnvironment", variable),
@@ -589,7 +668,17 @@ impl fmt::Debug for Error {
             Self::SystemRead(e) => one(f, "SystemRead", e),
             Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
             Self::Io(e) => one(f, "Io", &SafeDebug(e)),
-            Self::Timeout => f.write_str("Timeout"),
+            Self::NotReady(e) => one(f, "NotReady", &SafeDebug(e)),
+            Self::Timeout {
+                step,
+                limit,
+                shared_out,
+            } => f
+                .debug_struct("Timeout")
+                .field("step", step)
+                .field("limit", limit)
+                .field("shared_out", shared_out)
+                .finish(),
             Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", &SafeDebug(e)),
             Self::ProxyTls { source, fault } => f
                 .debug_struct("ProxyTls")
@@ -600,7 +689,11 @@ impl fmt::Debug for Error {
             Self::OriginTls(e) => one(f, "OriginTls", &SafeDebug(e)),
             Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
             Self::Entropy(e) => one(f, "Entropy", e),
-            Self::AuthenticationRejected => f.write_str("AuthenticationRejected"),
+            Self::AuthenticationRejected { remembered } => f
+                .debug_struct("AuthenticationRejected")
+                .field("remembered", remembered)
+                .finish(),
+            Self::LoginDenied(_) => f.write_str("LoginDenied(..)"),
             Self::LoginProvider(_) => f.write_str("LoginProvider(..)"),
             Self::LoginCapacity => f.write_str("LoginCapacity"),
             Self::Refused { status } => f.debug_struct("Refused").field("status", status).finish(),
@@ -625,7 +718,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SettingsProgram { program, cause } => write!(f, "{program}: {cause}"),
-            Self::SystemRead(error) => error.fmt(f),
+            Self::SystemRead(_) => {
+                f.write_str("the proxy settings of the system could not be read")
+            }
             Self::KdeSettings(_) => f.write_str("could not read kioslaverc"),
             Self::WinHttpSettings(code) => write!(
                 f,
@@ -634,19 +729,26 @@ impl fmt::Display for Error {
             Self::InvalidSystemSettings(origin) => {
                 write!(f, "invalid system proxy settings ({origin:?})")
             }
-            Self::InvalidLimit(why) => why.fmt(f),
-            Self::InvalidConnect(why) => write!(f, "invalid CONNECT request: {why}"),
+            Self::InvalidLimit(_) => f.write_str("a limit on the proxy's replies cannot be used"),
+            Self::InvalidConnect(_) => f.write_str("the CONNECT request cannot be written"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
-            Self::Dial { target, .. } => f.write_str(match target {
-                DialTarget::Origin => "no connection to the origin could be made",
-                DialTarget::Proxy => "no connection to the proxy could be made",
+            Self::Dial { target, step, .. } => f.write_str(match (target, step) {
+                (DialTarget::Origin, DialStep::Lookup) => "the origin could not be looked up",
+                (DialTarget::Origin, DialStep::Connect) => {
+                    "no connection to the origin could be made"
+                }
+                (DialTarget::Proxy, DialStep::Lookup) => "the proxy could not be looked up",
+                (DialTarget::Proxy, DialStep::Connect) => {
+                    "no connection to the proxy could be made"
+                }
             }),
             Self::InvalidEnvironment(variable) => {
                 write!(f, "invalid proxy environment variable {variable}")
             }
             Self::Io(_) => f.write_str("connection to the proxy broke"),
-            Self::Timeout => f.write_str("connection setup timed out"),
+            Self::NotReady(_) => f.write_str("the stream to the proxy is not ready"),
+            Self::Timeout { step, .. } => write!(f, "the time ran out {step}"),
             Self::ProxyTlsSetup(_) => f.write_str("the TLS settings for the proxy cannot be used"),
             Self::ProxyTls { .. } => f.write_str("TLS to the proxy failed"),
             Self::OriginTlsSetup(_) => {
@@ -654,21 +756,29 @@ impl fmt::Display for Error {
             }
             Self::OriginTls(_) => f.write_str("TLS to the origin failed"),
             Self::LoginProvider(_) => f.write_str("the login provider failed"),
-            Self::Entropy(error) => error.fmt(f),
+            Self::Entropy(_) => f.write_str("there are no random numbers for the login"),
             Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
             Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
-            Self::AuthenticationRejected => f.write_str("the proxy refused the credentials"),
+            Self::AuthenticationRejected { remembered: false } => {
+                f.write_str("the proxy refused the credentials")
+            }
+            Self::AuthenticationRejected { remembered: true } => {
+                f.write_str("these credentials were refused before, and are not sent again")
+            }
+            Self::LoginDenied(_) => f.write_str("the login provider refused the login"),
             Self::Refused { status } => {
                 write!(f, "the proxy refused the tunnel with HTTP {status}")
             }
-            Self::Socks(code) => write!(f, "the SOCKS proxy refused the tunnel with code {code}"),
+            Self::Socks(reply) => write!(f, "the proxy refused the tunnel ({reply})"),
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
             Self::Misuse(what) => write!(f, "proxy handshake misuse: {what}"),
             Self::Internal(what) => write!(f, "proxy handshake bug: {what}"),
             Self::Closed => f.write_str("the proxy closed the connection during setup"),
-            Self::PacLookup { discovery, cause } => {
-                write!(f, "proxy auto-configuration ({discovery:?}): {cause}")
-            }
+            Self::PacLookup { discovery, .. } => f.write_str(match discovery {
+                PacDiscovery::Named => "the named PAC script gave no route",
+                PacDiscovery::Inline => "the given PAC script gave no route",
+                PacDiscovery::Wpad => "discovery of a PAC script gave no route",
+            }),
             Self::Script(what) => write!(f, "proxy auto-configuration failed: {what}"),
             Self::NativePac(what) => write!(f, "proxy auto-configuration failed: {what}"),
             Self::MissingEngine => {
@@ -685,7 +795,7 @@ impl std::error::Error for Error {
             Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),
             Self::SystemRead(error) => Some(error.as_ref()),
             Self::Entropy(error) => Some(error),
-            Self::LoginProvider(error) => Some(&**error),
+            Self::LoginProvider(error) | Self::LoginDenied(error) => Some(&**error),
             Self::PacLookup { cause, .. } => Some(cause),
             Self::SettingsProgram {
                 cause: SettingsProgramFailure::Spawn(error),
@@ -694,6 +804,7 @@ impl std::error::Error for Error {
             | Self::KdeSettings(error) => Some(error),
             Self::Dial { source, .. } => Some(source),
             Self::Io(e)
+            | Self::NotReady(e)
             | Self::OriginTls(e)
             | Self::OriginTlsSetup(e)
             | Self::ProxyTlsSetup(e)
@@ -704,9 +815,9 @@ impl std::error::Error for Error {
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_)
             | Self::WinHttpSettings(_)
-            | Self::Timeout
+            | Self::Timeout { .. }
             | Self::AuthenticationRequired
-            | Self::AuthenticationRejected
+            | Self::AuthenticationRejected { .. }
             | Self::LoginCapacity
             | Self::Refused { .. }
             | Self::Socks(_)
@@ -720,47 +831,49 @@ impl std::error::Error for Error {
         }
     }
 }
+impl Error {
+    pub(crate) fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Dial { source, .. } => {
+                source.io().map_or(io::ErrorKind::TimedOut, io::Error::kind)
+            }
+            Self::Io(e) | Self::NotReady(e) => e.kind(),
+            Self::Timeout { .. } => io::ErrorKind::TimedOut,
+            Self::Closed => io::ErrorKind::UnexpectedEof,
+            Self::Invalid(_)
+            | Self::InvalidConnect(_)
+            | Self::InvalidLimit(_)
+            | Self::InvalidEnvironment(_)
+            | Self::InvalidSystemSettings(_)
+            | Self::Misuse(_) => io::ErrorKind::InvalidInput,
+            Self::Unsupported(_) | Self::MissingEngine => io::ErrorKind::Unsupported,
+            Self::Protocol(_) => io::ErrorKind::InvalidData,
+            Self::AuthenticationRequired
+            | Self::AuthenticationRejected { .. }
+            | Self::LoginDenied(_) => io::ErrorKind::PermissionDenied,
+            Self::Refused { .. } | Self::Socks(_) => io::ErrorKind::ConnectionRefused,
+            Self::LoginCapacity => io::ErrorKind::QuotaExceeded,
+            // The detail is in the wrapped error; io has no kind for these.
+            Self::SettingsProgram { .. }
+            | Self::KdeSettings(_)
+            | Self::SystemRead(_)
+            | Self::WinHttpSettings(_)
+            | Self::ProxyTls { .. }
+            | Self::ProxyTlsSetup(_)
+            | Self::OriginTls(_)
+            | Self::OriginTlsSetup(_)
+            | Self::LoginProvider(_)
+            | Self::Entropy(_)
+            | Self::Internal(_)
+            | Self::Script(_)
+            | Self::NativePac(_)
+            | Self::PacLookup { .. } => io::ErrorKind::Other,
+        }
+    }
+}
 impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
-        let kind = match &e {
-            Error::Dial {
-                source: DialError::Expired,
-                ..
-            } => io::ErrorKind::TimedOut,
-            Error::Dial { source, .. } => source.io().map_or(io::ErrorKind::Other, io::Error::kind),
-            Error::Io(e) => e.kind(),
-            Error::Timeout => io::ErrorKind::TimedOut,
-            Error::Closed => io::ErrorKind::UnexpectedEof,
-            Error::Invalid(_)
-            | Error::InvalidConnect(_)
-            | Error::InvalidLimit(_)
-            | Error::InvalidEnvironment(_)
-            | Error::InvalidSystemSettings(_)
-            | Error::Misuse(_) => io::ErrorKind::InvalidInput,
-            Error::Unsupported(_) | Error::MissingEngine => io::ErrorKind::Unsupported,
-            Error::Protocol(_) => io::ErrorKind::InvalidData,
-            Error::AuthenticationRequired | Error::AuthenticationRejected => {
-                io::ErrorKind::PermissionDenied
-            }
-            Error::Refused { .. } | Error::Socks(_) => io::ErrorKind::ConnectionRefused,
-            Error::LoginCapacity => io::ErrorKind::QuotaExceeded,
-            // The detail is in the wrapped error; io has no kind for these.
-            Error::SettingsProgram { .. }
-            | Error::KdeSettings(_)
-            | Error::SystemRead(_)
-            | Error::WinHttpSettings(_)
-            | Error::ProxyTls { .. }
-            | Error::ProxyTlsSetup(_)
-            | Error::OriginTls(_)
-            | Error::OriginTlsSetup(_)
-            | Error::LoginProvider(_)
-            | Error::Entropy(_)
-            | Error::Internal(_)
-            | Error::Script(_)
-            | Error::NativePac(_)
-            | Error::PacLookup { .. } => io::ErrorKind::Other,
-        };
-        io::Error::new(kind, e)
+        Self::new(e.io_kind(), e)
     }
 }
 
@@ -771,16 +884,31 @@ mod tests {
     #[test]
     fn reachability_for_route_selection_and_pac_fetches() {
         let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
+        let dial = |target| {
+            move |source| Error::Dial {
+                target,
+                step: DialStep::Connect,
+                source,
+            }
+        };
+        let (origin_dial, proxy_dial) = (dial(DialTarget::Origin), dial(DialTarget::Proxy));
         for (error, unreachable) in [
-            (Error::origin_dial(DialError::Unreachable(broken())), true),
-            (Error::proxy_dial(DialError::Unreachable(broken())), true),
-            (Error::proxy_dial(DialError::Silent(broken())), true),
-            (Error::proxy_dial(DialError::NoRoute(broken())), true),
-            (Error::origin_dial(DialError::NoRoute(broken())), true),
-            (Error::proxy_dial(DialError::Local(broken())), false),
-            (Error::origin_dial(DialError::Local(broken())), false),
+            (origin_dial(DialError::Unreachable(broken())), true),
+            (proxy_dial(DialError::Unreachable(broken())), true),
+            (proxy_dial(DialError::Silent(broken())), true),
+            (proxy_dial(DialError::NoRoute(broken())), true),
+            (origin_dial(DialError::NoRoute(broken())), true),
+            (proxy_dial(DialError::Local(broken())), false),
+            (origin_dial(DialError::Local(broken())), false),
             (Error::Io(broken()), true),
-            (Error::Timeout, true),
+            (
+                Error::Timeout {
+                    step: ConnectStep::Handshake,
+                    limit: TimeLimit::Connector,
+                    shared_out: false,
+                },
+                true,
+            ),
             (Error::Closed, true),
             (
                 Error::ProxyTls {
@@ -808,14 +936,16 @@ mod tests {
             (Error::OriginTlsSetup(broken()), false),
             (Error::LoginProvider(Error::Io(broken()).into()), false),
             (Error::AuthenticationRequired, false),
-            (Error::AuthenticationRejected, false),
+            (Error::AuthenticationRejected { remembered: false }, false),
+            (Error::LoginDenied(broken().into()), false),
+            (Error::NotReady(broken()), false),
             (
                 Error::Refused {
                     status: straumr_http_core::status::BAD_GATEWAY,
                 },
                 false,
             ),
-            (Error::Socks(3), false),
+            (Error::Socks(SocksReply::V5(3.into())), false),
             (Error::Protocol(ProxyViolation::ReplyTooLong), false),
             (Error::InvalidConnect(UsageError::ReservedHeader), false),
             (Error::InvalidEnvironment(crate::ProxyVariable::Http), false),
@@ -838,8 +968,14 @@ mod tests {
                 fault: ProxyTlsFault::Handshake,
             },
             Error::Io(foreign()),
-            Error::proxy_dial(DialError::Local(foreign())),
+            Error::Dial {
+                target: DialTarget::Proxy,
+                step: DialStep::Connect,
+                source: DialError::Local(foreign()),
+            },
             Error::LoginProvider(foreign().into()),
+            Error::LoginDenied(foreign().into()),
+            Error::NotReady(foreign()),
             Error::SystemRead(std::sync::Arc::new(Error::SettingsProgram {
                 program: SettingsHelper::Nmcli,
                 cause: SettingsProgramFailure::Spawn(foreign()),
@@ -859,5 +995,25 @@ mod tests {
         assert!(format!("{known:?}").contains("BadRecordMac"));
         let unowned = Error::Io(io::Error::other(straumr_tls::tls::Error::BadRecordMac));
         assert_eq!(unowned.tls(), None);
+    }
+
+    /// Whoever prints the chain reads nothing twice.
+    #[test]
+    fn a_message_does_not_repeat_its_source() {
+        use straumr_http_core::PeerError;
+        for error in [
+            Error::InvalidConnect(UsageError::ReservedHeader),
+            Error::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
+            Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(5))),
+            Error::Entropy(straumr_tls::rng::RngError::Unavailable),
+            Error::PacLookup {
+                discovery: PacDiscovery::Wpad,
+                cause: PacFailureCause::Unreachable,
+            },
+            Error::Io(io::ErrorKind::BrokenPipe.into()),
+        ] {
+            let source = std::error::Error::source(&error).unwrap().to_string();
+            assert!(!error.to_string().contains(&source), "{error} / {source}");
+        }
     }
 }

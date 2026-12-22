@@ -1,4 +1,4 @@
-use crate::{Error, Proxy, Result, Route, Scheme, proxy::ProxyAddr};
+use crate::{Error, Proxy, Result, Route, Scheme, proxy::ProxyAddress};
 use std::fmt;
 
 /// A user name and password as raw bytes. Debug shows neither.
@@ -62,7 +62,7 @@ impl fmt::Debug for Credentials {
 /// including an explicit entry without credentials. A discovered login
 /// always takes precedence over a default.
 #[derive(Default)]
-pub(crate) struct ConfiguredLogins(Vec<(ProxyAddr, Option<Credentials>)>);
+pub(crate) struct ConfiguredLogins(Vec<(ProxyAddress, Option<Credentials>)>);
 
 impl ConfiguredLogins {
     pub fn add(&mut self, proxy: Proxy) {

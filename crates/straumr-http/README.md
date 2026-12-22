@@ -19,6 +19,8 @@ connection of the default policy fails as well. Enabled root sources combine acr
 and set `Config::connector` to `Arc::new(Direct(TlsPolicy::with_roots(roots)))`.
 With the `system-trust` feature, `TlsPolicy::with_system_trust` lets the system
 decide on Windows and macOS and uses the installed root bundle elsewhere.
+`TlsPolicy::with_issuer_policy` sets which keys the authorities above a certificate
+may have, for any policy.
 `TlsPolicy::custom` supplies the complete config for a name and ALPN offer. It may
 offer less than it was asked to, and offering more is a setting that cannot be used.
 Whatever built the policy, a verifier whose `CertificateVerifier::blocks` is
@@ -229,8 +231,8 @@ identifies the failing hop without credentials, path or query. On HTTP/2,
 socket or a lookup of this host's, and `Connect` any other. For the built-in connectors the source of both is a
 `socket::DialError`, which tells a refusal from silence and from a host that has no
 route. `connect_stage()` says what a request without a connection was doing, also
-when it ran out of time: waiting in the pool, looking up the host, dialling, setting
-up TLS, or something in a connector. A total timeout that came with another failure
+when it ran out of time: waiting in the pool, looking up the host or a proxy, dialling,
+setting up TLS, or something in a connector. A total timeout that came with another failure
 has that as its source.
 
 The message of an error is about that error alone. The cause is in `source()`:
@@ -316,6 +318,12 @@ attempt at `Target::deadline`. That is a `Cutoff`, a deadline with the clock
 it is judged by. A connector with a limit of its own adds it with `Cutoff::cap`, so
 that one clock judges both, and is told which of them ends first. If that is its
 own, `Limit::Added`, it marks the timeout with `Error::of_own_limit`, and then that counts
-for the other requests too that wait for the same dial.
+for the other requests too that wait for the same dial. One that used up all the time
+until the target's deadline is marked with `Error::of_deadline`.
+
+A `ForwardProxy` hears of the final response with how much of the request's head had gone
+out when that began. Only an answer to all of it says anything about the credentials
+that were in it.
+
 Use separate clients for different trust or proxy policies. Address
 overrides affect dialing only. The URL retains the logical authority.

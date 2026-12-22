@@ -110,32 +110,52 @@ impl Forward {
         Ok(())
     }
 
-    pub fn response(&mut self, status: straumr_http_core::Status, fields: &[&[u8]]) -> Result<()> {
+    pub fn response(
+        &mut self,
+        status: straumr_http_core::Status,
+        fields: &[&[u8]],
+        asked: straumr_http::Dispatch,
+    ) -> Result<()> {
+        use straumr_http::Dispatch;
+        const REFUSED: Error = Error::AuthenticationRejected { remembered: false };
+        // A proxy that did not wait for the whole request says nothing about the
+        // login in it.
+        let whole = asked == Dispatch::Sent;
         use crate::auth::{Challenges, LoginVerdict, Sent};
         let Some(mut permit) = self.permit.take() else {
-            let sent = !matches!(self.authorization, Authorization::Absent(_));
+            let sent = whole && !matches!(self.authorization, Authorization::Absent(_));
             // Application-supplied authorization has no cached login.
             return match (status.as_u16(), sent) {
-                (407, true) => Err(Error::AuthenticationRejected),
+                (407, true) => Err(REFUSED),
                 (407, false) => Err(Error::AuthenticationRequired),
                 _ => Ok(()),
             };
         };
-        permit.answered();
+        // With only a part of the request out, whether it had the password is not
+        // known. Then the next attempt has to wait, as after silence.
+        match asked {
+            Dispatch::NotSent => permit.not_sent(),
+            Dispatch::MaybeSent => {}
+            Dispatch::Sent => permit.answered(),
+        }
         let offers = if status == 407 {
             Challenges::new(fields.iter().copied())
         } else {
             Challenges::default()
         };
         let sent = match &self.authorization {
+            _ if !whole => Sent::Anonymous,
             Authorization::Digest(session, _) => Sent::Digest(session),
             Authorization::Absent(_) => Sent::Anonymous,
             Authorization::Header(_) => Sent::Credentials,
         };
         let verdict = LoginVerdict::judge(status, sent, &offers);
-        permit.record(&verdict);
+        match &verdict {
+            LoginVerdict::Retry(session) if !whole => permit.offer(Arc::clone(session)),
+            verdict => permit.record(verdict),
+        }
         match (status.as_u16(), verdict) {
-            (407, LoginVerdict::Refused) => Err(Error::AuthenticationRejected),
+            (407, LoginVerdict::Refused) => Err(REFUSED),
             (407, LoginVerdict::Unknown)
                 if offers.basic()
                     && let Authorization::Absent(error) = &mut self.authorization =>
@@ -204,7 +224,8 @@ mod tests {
             assert!(matches!(
                 login.response(
                     straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
-                    &[b"Basic, NTLM !"]
+                    &[b"Basic, NTLM !"],
+                    straumr_http::Dispatch::Sent
                 ),
                 Err(Error::AuthenticationRequired)
             ));
@@ -216,7 +237,8 @@ mod tests {
             assert!(matches!(
                 login.response(
                     straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
-                    &[b"NTLM !", b"Basic"]
+                    &[b"NTLM !", b"Basic"],
+                    straumr_http::Dispatch::Sent
                 ),
                 Err(Error::Invalid(crate::InvalidInput::BasicCredentials))
             ));

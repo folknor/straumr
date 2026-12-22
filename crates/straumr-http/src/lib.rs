@@ -13,7 +13,11 @@ mod offload;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod shown;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
+mod socks;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub use shown::SafeDebug;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 pub use tls::{TlsPeer, TlsPolicy, TlsSession, TlsStream};
 
@@ -105,7 +109,7 @@ mod error;
     any(feature = "blocking", feature = "tokio")
 ))]
 pub use error::{
-    ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, Result, SocksReply,
+    ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, Result,
 };
 #[cfg(all(
     feature = "high-level-client",

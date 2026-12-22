@@ -2,7 +2,7 @@
 use crate::{
     Credentials, Error, Proxy, Result,
     auth::{LoginVerdict, Session},
-    proxy::ProxyAddr,
+    proxy::ProxyAddress,
 };
 use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
@@ -14,11 +14,14 @@ use straumr_http::{Clock, Cutoff};
 
 #[derive(PartialEq, Eq)]
 struct Key {
-    address: ProxyAddr,
+    address: ProxyAddress,
     login: Credentials,
 }
+/// Decided here, from memory.
+const REMEMBERED: Error = Error::AuthenticationRejected { remembered: true };
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     /// Never seen to work. Attempts go one at a time.
     Unknown,
     Proven,
@@ -116,18 +119,31 @@ impl Logins {
     /// Wait for permission to send the credentials of a proxy. None when it
     /// has no credentials.
     pub async fn admit(&self, proxy: &Proxy, max_backoff: Duration) -> Result<Option<Permit>> {
-        let Some(entry) = self.entry(proxy)? else {
-            return Ok(None);
-        };
+        loop {
+            let Some(entry) = self.entry(proxy)? else {
+                return Ok(None);
+            };
+            let permit = self.turn(&entry, max_backoff).await?;
+            // The refusals can have been cleared meanwhile. What was learned since is
+            // in another entry, and another attempt may have its turn there.
+            if self
+                .entry(proxy)?
+                .is_some_and(|now| Arc::ptr_eq(&now, &entry))
+            {
+                return Ok(Some(permit));
+            }
+        }
+    }
+    async fn turn(&self, entry: &Arc<Entry>, max_backoff: Duration) -> Result<Permit> {
         let open = |gate| {
             let login = entry.lock();
             match login.state {
-                State::Refused => Err(Error::AuthenticationRejected),
+                State::Refused => Err(REMEMBERED),
                 _ => Ok((
                     login.state,
                     login.not_before.clone(),
                     Permit {
-                        entry: Arc::clone(&entry),
+                        entry: Arc::clone(entry),
                         clock: Arc::clone(&self.clock),
                         max_backoff,
                         _gate: gate,
@@ -138,7 +154,7 @@ impl Logins {
         };
         let (state, not_before, permit) = open(None)?;
         if state == State::Proven && not_before.is_none() {
-            return Ok(Some(permit));
+            return Ok(permit);
         }
         drop(permit);
         // The async gate admits one unproven password attempt at a time,
@@ -148,7 +164,7 @@ impl Logins {
         if let Some(end) = not_before {
             end.wait().await;
         }
-        Ok(Some(permit))
+        Ok(permit)
     }
 }
 
@@ -167,9 +183,9 @@ pub(crate) struct Permit {
 impl Permit {
     /// Asked right before the password goes out, as another attempt may have
     /// been refused since this one was admitted.
-    fn check(&self) -> Result<State> {
+    pub fn check(&self) -> Result<State> {
         match self.entry.lock().state {
-            State::Refused => Err(Error::AuthenticationRejected),
+            State::Refused => Err(REMEMBERED),
             state => Ok(state),
         }
     }
@@ -194,6 +210,20 @@ impl Permit {
         // Silence after a proven login may just mean a slow origin.
         self.pending = self.check()? == State::Unknown && sends_credentials;
         Ok(())
+    }
+    /// Nothing of a message with the password was handed to the transport.
+    #[cfg(feature = "http-connector")]
+    pub fn not_sent(&mut self) {
+        self.pending = false;
+    }
+    /// The Digest nonce of a challenge that says nothing about the password. One
+    /// that is known already stays, with its count and what is left of its renewal.
+    #[cfg(feature = "http-connector")]
+    pub fn offer(&self, session: Arc<Session>) {
+        let mut login = self.entry.lock();
+        if login.state != State::Refused {
+            login.digest.get_or_insert(session);
+        }
     }
     /// The proxy returned a complete reply. Even a reply which leaves the
     /// password unknown ends the wait for that particular request.
@@ -227,7 +257,7 @@ impl Permit {
     pub fn session(&self) -> Option<Arc<Session>> {
         self.entry.lock().digest.clone()
     }
-    pub fn keep(&self, session: Arc<Session>) {
+    fn keep(&self, session: Arc<Session>) {
         let mut login = self.entry.lock();
         if login.state != State::Refused {
             login.digest = Some(session);
@@ -318,7 +348,10 @@ mod tests {
             assert!(logins.ask(&other).await.unwrap().is_some());
             first.refused();
             drop(first);
-            assert!(matches!(second.await, Err(Error::AuthenticationRejected)));
+            assert!(matches!(
+                second.await,
+                Err(Error::AuthenticationRejected { remembered: true })
+            ));
             assert!(logins.refused(&proxy) && !logins.refused(&other));
 
             logins.clear();
@@ -326,6 +359,19 @@ mod tests {
             logins.clear();
             before.refused();
             assert!(!logins.refused(&proxy), "the refusal came too late");
+
+            // Whoever waited for its turn from before that is told of what came later.
+            let old = logins.ask(&proxy).await.unwrap().unwrap();
+            let mut waiting = Box::pin(logins.ask(&proxy));
+            assert!(poll_once(&mut waiting).await.is_none());
+            logins.clear();
+            logins.ask(&proxy).await.unwrap().unwrap().refused();
+            drop(old);
+            assert!(matches!(
+                waiting.await,
+                Err(Error::AuthenticationRejected { remembered: true })
+            ));
+            logins.clear();
 
             let a = logins.ask(&proxy).await.unwrap().unwrap();
             a.accepted();
@@ -335,7 +381,7 @@ mod tests {
             assert!(c.check().is_err(), "refused between admission and sending");
             assert!(matches!(
                 c.poll_send(|| panic!("a refused password reached the transport")),
-                Poll::Ready(Err(Error::AuthenticationRejected))
+                Poll::Ready(Err(Error::AuthenticationRejected { remembered: true }))
             ));
             drop((b, c));
             assert!(logins.refused(&proxy));
@@ -382,7 +428,7 @@ mod tests {
             for result in [
                 Poll::Pending,
                 Poll::Ready(Ok(0)),
-                Poll::Ready(Err(Error::Timeout)),
+                Poll::Ready(Err(Error::Closed)),
             ] {
                 let mut permit = logins.ask(&proxy).await.unwrap().unwrap();
                 let entry = Arc::clone(&permit.entry);

@@ -255,7 +255,11 @@ pub enum ProxyRouteFailure {
     },
     Authentication,
     HttpRefusal(u16),
-    SocksRefusal(u8),
+    /// The reply code of a SOCKS proxy, whose meaning depends on the version.
+    SocksRefusal {
+        version: u8,
+        code: u8,
+    },
     Closed,
     Protocol,
     /// A target, a setting or a credential that cannot be used.

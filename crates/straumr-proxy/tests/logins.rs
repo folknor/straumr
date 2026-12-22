@@ -184,10 +184,10 @@ fn digest_tunnels_resume_and_renew_stale_nonces() {
 fn a_refused_digest_password_is_not_sent_again() {
     let (addr, proxy) = DigestProxy::start("right", false);
     let c = through(&format!("http://u:wrong@{addr}"));
-    for _ in 0..3 {
+    for i in 0..3 {
         assert!(matches!(
-            c.connect_blocking(&at(25)),
-            Err(Error::AuthenticationRejected)
+            c.connect_blocking(&at(25)).unwrap_err().error(),
+            Error::AuthenticationRejected { remembered } if *remembered == (i > 0)
         ));
     }
     let heads = proxy.heads();
@@ -272,7 +272,8 @@ fn forwarding_reports_a_login_basic_cannot_encode() {
             .unwrap();
         assert!(matches!(
             err.source()
-                .and_then(|source| source.downcast_ref::<Error>()),
+                .and_then(|source| source.downcast_ref::<straumr_proxy::ConnectError>())
+                .map(straumr_proxy::ConnectError::error),
             Some(Error::Invalid(InvalidInput::BasicCredentials))
         ));
     }

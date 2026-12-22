@@ -498,6 +498,14 @@ fn test_bad_switch_and_broken_streams() {
             "{e:?}"
         );
     });
+    // And so is a proxy that is down.
+    let dialer = through(gone.address(), TlsPolicy::default());
+    fails("ws://a.test/", &request(), &dialer, |e| {
+        assert!(
+            matches!(e, DialError::Connect(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Dial)),
+            "{e:?}"
+        );
+    });
 }
 
 #[test]
@@ -521,7 +529,10 @@ fn test_untrusted_certificates_are_refused() {
     let (proxy, _) = proxy();
     fails(&named, &request(), &through(proxy, other), |e| {
         // The same refusal as without the proxy.
-        assert!(matches!(e, DialError::Certificate(_)), "{e:?}");
+        assert!(
+            matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls)),
+            "{e:?}"
+        );
         assert!(matches!(e.tls(), Some((TlsPeer::Origin, _))), "{e:?}");
     });
     let anyone = TlsPolicy::dangerously_accept_invalid_certificates();
@@ -659,18 +670,32 @@ fn test_deadline_at_each_stage() {
         // The proxy never answers the CONNECT.
         (&local, through(silent, policy.clone()), Stage::Connector),
         // The tunnel is there and the server behind it says nothing.
-        (&secure, through(proxy, policy.clone()), Stage::Connector),
+        (&secure, through(proxy, policy.clone()), Stage::Tls),
         (&local, through(proxy, policy), Stage::Upgrade),
     ] {
         fails(url, &request(), &short(dialer), |e| {
-            let timeout = matches!(e, DialError::Timeout(s) if *s == stage);
+            let DialError::Timeout { stage: s, source } = e else {
+                panic!("{e:?}")
+            };
+            // The upgrade is no connector's.
+            assert_eq!(source.is_none(), stage == Stage::Upgrade);
+            let timeout = *s == stage;
             assert!(timeout, "{url} {stage:?} {e:?}");
         });
     }
     // No time at all: the first thing that has to wait is what ran out.
     let none = Dialer::new().with_timeout(Duration::ZERO);
     fails("ws://localhost:9/", &request(), &none, |e| {
-        assert!(matches!(e, DialError::Timeout(Stage::Resolve)), "{e:?}");
+        assert!(
+            matches!(
+                e,
+                DialError::Timeout {
+                    stage: Stage::Resolve,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
     });
 }
 
@@ -821,7 +846,16 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
         &request(),
         &dialer,
         |e| {
-            assert!(matches!(e, DialError::Timeout(Stage::Upgrade)), "{e:?}");
+            assert!(
+                matches!(
+                    e,
+                    DialError::Timeout {
+                        stage: Stage::Upgrade,
+                        ..
+                    }
+                ),
+                "{e:?}"
+            );
         },
     );
 }
@@ -844,7 +878,16 @@ fn test_deadline_while_connecting() {
     filler.join().unwrap();
     let dialer = Dialer::new().with_timeout(SHORT);
     fails(&format!("ws://{addr}/"), &request(), &dialer, |e| {
-        assert!(matches!(e, DialError::Timeout(Stage::Connect)), "{e:?}");
+        assert!(
+            matches!(
+                e,
+                DialError::Timeout {
+                    stage: Stage::Connect,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
     });
     drop((held, listener));
 }
@@ -964,4 +1007,40 @@ fn test_every_dial_sends_a_fresh_nonce() {
     });
     let (a, b) = (sent.recv().unwrap(), sent.recv().unwrap());
     assert!(a != b && a != own && b != own);
+}
+
+/// A setting that this host does not take is this host's failure on either way:
+/// Linux has no keepalive of so many seconds.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_local_failure_has_one_name() {
+    let (proxy, log) = proxy();
+    let (_, policy) = identity(&[]);
+    for dialer in [Dialer::new(), through(proxy, policy)] {
+        let dialer = dialer.with_tcp_keepalive(Some(Duration::from_secs(40_000)));
+        fails("ws://127.0.0.1:9/", &request(), &dialer, |e| {
+            let local = straumr_http::ErrorKind::Local(straumr_http::LocalKind::Socket);
+            assert!(
+                matches!(e, DialError::Connect(error) if error.kind() == local),
+                "{e:?}"
+            );
+        });
+    }
+    assert!(log.lock().unwrap().is_empty());
+}
+
+/// Each says something of its own, and the rest is in the source.
+#[test]
+fn test_a_dial_error_does_not_repeat_its_source() {
+    use std::error::Error as _;
+    let gone = ClosedPort::new();
+    let down = format!("ws://{}/", gone.address());
+    for url in ["http://a.test/", &down, "wss://localhost:9/"] {
+        let unusable = TlsPolicy::custom(|_, _| Err(io::Error::other("no roots")));
+        let dialer = Dialer::new().with_tls(unusable);
+        fails(url, &request(), &dialer, |e| {
+            let source = e.source().unwrap().to_string();
+            assert!(!e.to_string().contains(&source), "{e} / {source}");
+        });
+    }
 }

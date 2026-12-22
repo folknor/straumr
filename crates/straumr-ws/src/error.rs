@@ -6,6 +6,7 @@ use std::{fmt, io, sync::Arc};
 use crate::{close::CloseCode, message::MessageKind};
 
 /// Why a WebSocket operation was refused without changing the connection.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CallRefusal {
     /// Control frame payload over 125 bytes.
@@ -494,13 +495,13 @@ pub enum HeadReadError<E> {
     Rejected(E),
 }
 
-impl<E: fmt::Display> fmt::Display for HeadReadError<E> {
+impl<E> fmt::Display for HeadReadError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BufferShrank => {
                 f.write_str("handshake buffer is shorter than the bytes already scanned")
             }
-            Self::Rejected(e) => e.fmt(f),
+            Self::Rejected(_) => f.write_str("the handshake was rejected"),
         }
     }
 }
@@ -519,10 +520,12 @@ impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
 /// # Examples
 ///
 /// ```
+/// use std::error::Error as _;
 /// use straumr_ws::{Error, RequestRefusal, WsError};
 ///
 /// let e = Error::from(WsError::InvalidUtf8);
-/// assert_eq!(e.to_string(), "protocol: text is not valid UTF-8");
+/// assert_eq!(e.to_string(), "the WebSocket connection failed");
+/// assert_eq!(e.source().unwrap().to_string(), "text is not valid UTF-8");
 /// assert!(matches!(Error::from(RequestRefusal::OriginRefused), Error::Request(_)));
 /// assert!(Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).is_timeout());
 /// ```
@@ -647,11 +650,14 @@ pub(crate) fn is_timeout(e: &io::Error) -> bool {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "i/o: {e}"),
-            Self::Protocol(e) => write!(f, "protocol: {e}"),
-            Self::Request(e) => write!(f, "request refused: {e}"),
-            Self::Response(e) => write!(f, "response rejected: {e}"),
-            Self::Config(e) => write!(f, "configuration: {e}"),
+            Self::Io(_) => f.write_str("the stream of the WebSocket failed"),
+            Self::Protocol(e) if e.close_code().is_none() => {
+                f.write_str("the WebSocket refused the call")
+            }
+            Self::Protocol(_) => f.write_str("the WebSocket connection failed"),
+            Self::Request(_) => f.write_str("the opening request was refused"),
+            Self::Response(_) => f.write_str("the server's answer breaks the rules"),
+            Self::Config(_) => f.write_str("the handshake cannot be sent as configured"),
             Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
             Self::Closed => f.write_str("the connection is closed"),
         }
@@ -737,6 +743,23 @@ mod tests {
         );
         let error = Error::from(io::Error::from(io::ErrorKind::BrokenPipe));
         assert_eq!(std::format!("{error:?}"), "Io(Kind(BrokenPipe))");
+    }
+
+    /// What a message leaves out is its source, and whoever prints both reads
+    /// nothing twice.
+    #[test]
+    fn a_message_does_not_repeat_its_source() {
+        for error in [
+            Error::from(io::Error::from(io::ErrorKind::BrokenPipe)),
+            Error::from(WsError::InvalidUtf8),
+            Error::from(WsError::OutputFull),
+            Error::from(RequestRefusal::NotGet),
+            Error::from(ResponseRejected::AcceptMismatch),
+            Error::from(ConfigError::InvalidHost),
+        ] {
+            let source = std::error::Error::source(&error).unwrap().to_string();
+            assert!(!error.to_string().contains(&source), "{error} / {source}");
+        }
     }
 
     #[test]

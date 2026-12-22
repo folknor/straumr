@@ -125,8 +125,20 @@ pub trait ForwardProxy: Send {
         Ok(self.authorization(method, uri))
     }
     fn before_write(&mut self) -> Result<()>;
-    /// `challenges` are the response's `Proxy-Authenticate` values.
-    fn response(&mut self, status: straumr_http_core::Status, challenges: &[&[u8]]) -> Result<()>;
+    /// The head of the final response, with its `Proxy-Authenticate` values in
+    /// `challenges`. After an error the caller gets that and not the response.
+    ///
+    /// `asked` says what of the request's head the response can be an answer to.
+    /// [`Dispatch::Sent`]: all of it had gone before the first byte of this response
+    /// came. [`Dispatch::NotSent`]: none of it was handed to the transport.
+    /// [`Dispatch::MaybeSent`]: anything else. A response to a request that was not
+    /// all there says nothing about the credentials in it.
+    fn response(
+        &mut self,
+        status: straumr_http_core::Status,
+        challenges: &[&[u8]],
+        asked: Dispatch,
+    ) -> Result<()>;
 }
 pub struct Transport {
     pub forward: Option<Box<dyn ForwardProxy>>,
@@ -173,7 +185,8 @@ pub trait Connector: Send + Sync {
     /// the connector, so an override must end the wait itself. The request's
     /// total timeout can still cancel the dial before it reports anything. A
     /// timeout of a limit that the connector has itself says so with
-    /// [`Error::of_own_limit`].
+    /// [`Error::of_own_limit`], and one that used up the target's deadline with
+    /// [`Error::of_deadline`].
     fn connect_until<'a>(
         &'a self,
         target: Target,

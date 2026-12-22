@@ -10,11 +10,39 @@ pub(crate) enum Sent<'a> {
 }
 
 /// What one complete HTTP reply says about the credentials on the request.
+#[derive(Clone)]
 pub(crate) enum LoginVerdict {
     Accepted,
     Refused,
     Retry(Arc<Session>),
     Unknown,
+}
+
+/// The last verdict of a handshake, and whether it was told since.
+pub(crate) struct News {
+    verdict: LoginVerdict,
+    fresh: bool,
+}
+impl News {
+    pub fn none() -> Self {
+        Self {
+            verdict: LoginVerdict::Unknown,
+            fresh: false,
+        }
+    }
+    /// A reply that says nothing changes nothing.
+    pub fn is(&mut self, verdict: LoginVerdict) {
+        if !matches!(verdict, LoginVerdict::Unknown) {
+            self.verdict = verdict;
+            self.fresh = true;
+        }
+    }
+    pub fn verdict(&self) -> &LoginVerdict {
+        &self.verdict
+    }
+    pub fn take(&mut self) -> Option<&LoginVerdict> {
+        std::mem::take(&mut self.fresh).then_some(&self.verdict)
+    }
 }
 
 impl LoginVerdict {
