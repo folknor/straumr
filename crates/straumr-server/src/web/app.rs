@@ -14,7 +14,7 @@ impl Next {
     pub fn run(mut self, req: Request) -> impl Future<Output = Reply> + Send {
         // The request moves into the boxed task now, so the returned future
         // holds a pointer rather than a second copy of the request.
-        let failure = Arc::clone(&req.body.failure);
+        let upload = Arc::clone(&req.body.state);
         let task = match self.layers.next() {
             Some(layer) => layer(req, self),
             None => (self.handler)(req),
@@ -22,7 +22,7 @@ impl Next {
         async move {
             let mut reply = task.await;
             // Logging middleware runs before App::call makes its final override.
-            if let Some(error) = failure.get() {
+            if let Some(error) = upload.failure() {
                 reply.failure = Some(super::RequestFailure::Upload(error.cause()));
             }
             reply
@@ -82,7 +82,7 @@ impl App {
         {
             return reply.into();
         }
-        let failure = std::sync::Arc::<_>::clone(&req.body.failure);
+        let upload = Arc::clone(&req.body.state);
         let next = match refusal.map_or_else(|| self.dispatch(&mut req), |r| Err(Box::new(r))) {
             Ok(next) => next,
             Err(response) => {
@@ -101,7 +101,10 @@ impl App {
         let info = req.info.clone();
         let threads = req.threads.clone();
         let mut reply = next.run(req).await;
-        if let Some(failure) = failure.get() {
+        // Everything below, and the driver after it, sees the upload as it is
+        // now, whoever still holds the body.
+        upload.close();
+        if let Some(failure) = upload.failure() {
             // Preserve only deliberate buffered error replies. An upload
             // failure always rules out reuse, streaming and handoff.
             match (&reply.body, reply.response.status().as_u16(), &reply.error) {
@@ -118,11 +121,11 @@ impl App {
         if let ReplyBody::Stream(source) = &reply.body
             && !matches!(source, Source::Async(_))
         {
-            reply.offload = Some((
-                std::sync::Arc::<_>::clone(&self.workers),
-                threads.unwrap_or_else(Threads::shared),
+            reply.offload = Some(sync::Offload {
+                workers: Arc::clone(&self.workers),
+                threads: threads.unwrap_or_else(Threads::shared),
                 info,
-            ));
+            });
         }
         self.decorate(reply)
     }

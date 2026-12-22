@@ -8,6 +8,7 @@ use crate::{BodyLimit, Response};
 use futures_lite::{future::block_on, io::Cursor};
 use std::{
     io::{self, Write},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -31,7 +32,7 @@ impl Default for Workers {
         Self::new(256)
     }
 }
-struct Permit(Arc<Workers>);
+pub(crate) struct Permit(Arc<Workers>);
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.used.fetch_sub(1, Ordering::Release);
@@ -178,6 +179,32 @@ impl Threads {
     }
 }
 
+/// Where a reply's synchronous body runs when the wire cannot run it in
+/// place: under the app's permits, on the serving driver's threads.
+#[derive(Clone, Default)]
+pub(crate) struct Offload {
+    pub workers: Arc<Workers>,
+    pub threads: Threads,
+    pub info: ContextInfo,
+}
+impl Offload {
+    /// Reserve the worker before the head is sent. A 200 cannot be taken back
+    /// once its body turns out to have nobody to write it.
+    pub fn admit(self) -> Option<Admitted> {
+        Some(Admitted {
+            permit: self.workers.permit()?,
+            threads: self.threads,
+            info: self.info,
+        })
+    }
+}
+/// An offload with its worker reserved, not started yet.
+pub(crate) struct Admitted {
+    permit: Permit,
+    threads: Threads,
+    info: ContextInfo,
+}
+
 /// A worker keeps its permit until the call returns, even if nobody waits.
 fn launch(
     permit: Option<Permit>,
@@ -197,10 +224,25 @@ fn launch(
             #[cfg(feature = "tokio")]
             let _entered = runtime.as_ref().map(|r| r.enter());
             if !tx.is_closed() {
-                let reply = job(req);
+                let reply = catch_unwind(AssertUnwindSafe(|| job(req)));
                 // A keep-alive peer may issue its next request immediately.
                 drop(permit);
-                drop(tx.try_send(reply));
+                let panicked = reply.is_err();
+                let sent = tx.try_send(reply);
+                if panicked {
+                    if sent.is_err() {
+                        // The exchange went on without it, after a request
+                        // timeout for one, so nobody else can report this.
+                        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPanicked {
+                            id,
+                            listener,
+                            phase: straumr_diagnostics::ServerPhase::Handler,
+                        });
+                    }
+                    // Whatever the handler left in this thread's locals goes
+                    // with the thread. The panic itself has been handed on.
+                    resume_unwind(Box::new(()));
+                }
             }
         })) {
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
@@ -212,9 +254,14 @@ fn launch(
         }
     }
     Box::pin(async move {
-        rx.recv()
-            .await
-            .unwrap_or_else(|_| Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into())
+        match rx.recv().await {
+            Ok(Ok(reply)) => reply,
+            // As if it had run in place, or been async: the panic belongs to
+            // the connection, which reports it and ends.
+            Ok(Err(panic)) => resume_unwind(panic),
+            // No worker ever ran it.
+            Err(_) => Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into(),
+        }
     })
 }
 
@@ -400,20 +447,17 @@ impl Write for PipeWriter {
     }
 }
 /// Run a producer on a pooled thread, one block ahead of the reader.
-pub(super) fn pipe(
-    producer: Producer,
-    workers: &Arc<Workers>,
-    threads: &Threads,
-    info: &ContextInfo,
-) -> io::Result<Reader> {
-    let Some(permit) = workers.permit() else {
-        return Err(io::ErrorKind::WouldBlock.into());
-    };
+pub(super) fn pipe(producer: Producer, admitted: Admitted) -> io::Result<Reader> {
+    let Admitted {
+        permit,
+        threads,
+        info,
+    } = admitted;
     let (tx, rx) = async_channel::bounded(1);
     // Room for every block in flight, so a spent one is never dropped.
     let (back_tx, back) = async_channel::bounded(3);
     let spawned = threads.submit(Box::new(move || {
-        let _permit = permit;
+        let permit = permit;
         let mut out = PipeWriter {
             tx,
             back,
@@ -421,6 +465,9 @@ pub(super) fn pipe(
         };
         // Only this last packet makes a clean end. A panic leaves it out.
         let end = producer(&mut out).and_then(|()| out.flush());
+        // A keep-alive peer may need the worker again as soon as it sees the
+        // end of this body.
+        drop(permit);
         drop(out.tx.send_blocking(end.map(|()| Vec::new())));
     }));
     if let Err((_, error)) = spawned {

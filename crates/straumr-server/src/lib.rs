@@ -52,7 +52,7 @@ pub use time::NonZeroDuration;
 
 pub mod blocking;
 mod exchange;
-pub use exchange::HeadErrors;
+pub use exchange::{HandoffRefused, HeadErrors};
 pub mod router;
 
 /// Compiles the examples of the README.
@@ -91,6 +91,10 @@ pub struct TransportConfig {
     pub clocks: Clocks,
     pub connection_timeout: Option<Duration>,
     pub read_slice: NonZeroDuration,
+    /// The blocking server and the stub allow this for a whole final
+    /// response, an interim one included in the time to collect the body. The
+    /// web servers, whose bodies have no bounded size, allow it for the head
+    /// and again for each block.
     pub write_timeout: Duration,
     pub linger_timeout: Duration,
     pub linger_bytes: usize,

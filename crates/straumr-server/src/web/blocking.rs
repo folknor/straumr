@@ -54,14 +54,14 @@ use super::{
     park::{Poller, Reason},
 };
 use crate::{
-    BodyFraming, ServerConn,
+    ServerConn,
     blocking::{
         BodyError, ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
         endpoint::{self, Endpoint, Security},
         listener::{Events, Listen, Origin, Slot},
         transport::{Socket, Transport},
     },
-    exchange::{UploadFailure, UploadPump, UploadStep},
+    exchange::{UploadPump, UploadState, UploadStep},
     time::Deadline,
 };
 use futures_lite::AsyncRead;
@@ -595,20 +595,12 @@ impl Wire for Direct<'_> {
         }
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
-        self.slot().phase(Phase::Response);
         self.link().write(b, d)
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         self.link().close(unread)
     }
-    async fn source(
-        &mut self,
-        r: &mut Source,
-        b: &mut [u8],
-        workers: &Arc<super::sync::Workers>,
-        threads: &super::Threads,
-        info: &ContextInfo,
-    ) -> io::Result<usize> {
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
         if let Source::Blocking(reader) = r {
             loop {
                 match reader.read(b) {
@@ -624,7 +616,7 @@ impl Wire for Direct<'_> {
         });
         let waker = Waker::from(std::sync::Arc::<_>::clone(&signal));
         let mut cx = Context::from_waker(&waker);
-        let reader = r.reader(workers, threads, info);
+        let reader = r.reader();
         loop {
             let link = self.link();
             let left = deadline.left(link.now())?.min(link.remaining()?);
@@ -642,19 +634,14 @@ impl Wire for Direct<'_> {
         app: &App,
         cfg: Config,
         mut req: Request,
+        state: Arc<UploadState>,
     ) -> io::Result<Reply> {
-        self.slot().phase(Phase::Handler);
-        req.inline = true;
-        let head = req.head.view();
-        if head.framing() == BodyFraming::None {
-            return Ok(prepare_reply(c, app, app.call(req).await));
-        }
+        let expect = req.head.view().expects_continue();
         let upload = Upload {
             link: self.link.take().expect("returned by the exchange"),
             conn: std::mem::take(c),
-            pump: cfg.pump(head.expects_continue()),
-            read_slice: self.read_slice,
-            failure: std::sync::Arc::<_>::clone(&req.body.failure),
+            pump: cfg.pump(&state, expect),
+            state: Arc::clone(&state),
             rest: Vec::new(),
             at: 0,
             ended: false,
@@ -664,10 +651,9 @@ impl Wire for Direct<'_> {
             upload: Mutex::new(Some(upload)),
             recalled: AtomicBool::new(false),
         }));
-        let failure = std::sync::Arc::<_>::clone(&req.body.failure);
         req.body = Body::new(
             Box::new(Borrowed(std::sync::Arc::<_>::clone(&lease.0))),
-            failure,
+            state,
         );
         let reply = app.call(req).await;
         let upload = lease.recall().expect("lent above");
@@ -675,7 +661,7 @@ impl Wire for Direct<'_> {
         *c = upload.conn;
         match upload.broken {
             Some(error) => Err(error),
-            None => Ok(prepare_reply(c, app, reply)),
+            None => Ok(reply),
         }
     }
     fn inline(&self) -> bool {
@@ -684,20 +670,20 @@ impl Wire for Direct<'_> {
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::Takeover(_) | Upgrade::Session(_))
     }
-    fn upload_failure(&self, error: &BodyError) {
+    fn upload_failure(&self, _: &ContextInfo, error: &BodyError) {
         self.slot().upload_failure(error);
     }
-    fn failure(&self, phase: Phase, error: io::Error) {
+    fn failure(&self, _: &ContextInfo, phase: Phase, error: io::Error) {
         self.slot().failure(phase, error);
+    }
+    fn phase(&mut self, phase: Phase) {
+        self.slot().phase(phase);
     }
     fn stopping(&self) -> bool {
         self.slot().woken()
     }
     fn head(&mut self, head: bool) -> bool {
         self.head = head;
-        if head {
-            self.slot().phase(Phase::Head);
-        }
         self.slot().transition(head)
     }
     fn idle(&mut self, idle: bool) {
@@ -705,37 +691,12 @@ impl Wire for Direct<'_> {
     }
 }
 
-// Start a compressed writer before the driver sends its headers. Bodyless
-// responses must never start the producer or take an offload permit.
-#[cfg(feature = "compression")]
-fn prepare_reply(conn: &ServerConn, app: &App, mut reply: Reply) -> Reply {
-    if conn.response_carries_content(reply.response.status())
-        && let super::ReplyBody::Stream(Source::Transform(transform)) = reply.body
-    {
-        let (workers, threads, info) = reply.offload.take().expect("set by App::call");
-        match transform(&workers, &threads, &info) {
-            Ok(reader) => reply.body = super::ReplyBody::Stream(Source::Async(reader)),
-            Err(_) => {
-                reply = app
-                    .decorate(crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into());
-            }
-        }
-    }
-    reply
-}
-
-#[cfg(not(feature = "compression"))]
-fn prepare_reply(_: &ServerConn, _: &App, reply: Reply) -> Reply {
-    reply
-}
-
 /// A connection in the middle of a request body.
 struct Upload {
     link: Socket<Transport>,
     conn: ServerConn,
     pump: UploadPump,
-    read_slice: Duration,
-    failure: UploadFailure,
+    state: Arc<UploadState>,
     /// What the last read had no room for.
     rest: Vec<u8>,
     at: usize,
@@ -745,10 +706,14 @@ struct Upload {
 }
 impl Upload {
     fn fail(&self, failure: BodyError) -> io::Error {
-        self.failure.get_or_init(|| failure).error()
+        self.state.fail(failure)
     }
-    fn lost(&mut self, error: io::Error) -> io::Error {
+    fn lost(&mut self, phase: Phase, error: io::Error) -> io::Error {
         let kind = error.kind();
+        // A cancellation has named its own phase already.
+        if !crate::exchange::cancelled(&error) {
+            self.link.slot().phase(phase);
+        }
         self.broken = Some(error);
         kind.into()
     }
@@ -758,9 +723,6 @@ impl Upload {
         }
         if let Some(error) = &self.broken {
             return Err(error.kind().into());
-        }
-        if let Some(e) = self.failure.get() {
-            return Err(e.error());
         }
         if self.at < self.rest.len() {
             let n = out.len().min(self.rest.len() - self.at);
@@ -789,31 +751,30 @@ impl Upload {
                 Ok(UploadStep::Continue(d)) => {
                     UploadPump::interim(&mut self.conn)
                         .and_then(|out| self.link.write(&out, d))
-                        .map_err(|e| self.lost(e))?;
+                        .map_err(|e| self.lost(Phase::Continue, e))?;
                 }
             }
         }
     }
     fn receive(&mut self, recalled: &AtomicBool, start: Instant, end: Deadline) -> io::Result<()> {
-        let result = loop {
-            if recalled.load(Ordering::Acquire) {
+        let buf = self.conn.read_buf();
+        let result = if buf.is_empty() {
+            Err(io::Error::other("parser input full"))
+        } else {
+            let given_up = std::cell::Cell::new(false);
+            let gone = || {
+                recalled.load(Ordering::Acquire).then(|| {
+                    given_up.set(true);
+                    ErrorKind::UnexpectedEof.into()
+                })
+            };
+            let result = self.link.read_unless(buf, end, &gone);
+            if given_up.get() {
+                // The handler is done. The connection is not, unlike after an
+                // error of the socket's own at the same moment.
                 return Err(ErrorKind::UnexpectedEof.into());
             }
-            let left = match end.left(self.link.now()) {
-                Ok(left) => left,
-                Err(e) => break Err(e),
-            };
-            let buf = self.conn.read_buf();
-            if buf.is_empty() {
-                break Err(io::Error::other("parser input full"));
-            }
-            match self.link.read(
-                buf,
-                Deadline::new(self.link.now(), left.min(self.read_slice)),
-            ) {
-                Err(e) if crate::exchange::phase_timeout(&e) => {}
-                result => break result,
-            }
+            result
         };
         self.pump
             .waited(self.link.now().saturating_duration_since(start));
@@ -825,7 +786,7 @@ impl Upload {
             Err(e) if crate::exchange::phase_timeout(&e) => {
                 return Err(self.fail(BodyError::read(e)));
             }
-            Err(e) => return Err(self.lost(e)),
+            Err(e) => return Err(self.lost(Phase::Body, e)),
         }
         Ok(())
     }

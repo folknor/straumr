@@ -1,0 +1,1140 @@
+//! What one exchange looks like must not depend on the driver that serves it.
+//!
+//! Each row is a conversation with one small application: what the peer sends,
+//! the exact bytes it gets back, how often the application ran, the failures
+//! the driver reported, and the error that ended the connection, if any. Every
+//! driver runs every row it can. A row says what it needs where that is not
+//! all of them, and why a driver lacks it is said at [`Needs`].
+//!
+//! One test, because the diagnostics observer belongs to the whole process.
+#![cfg(all(
+    feature = "web",
+    feature = "tokio",
+    feature = "stub",
+    feature = "compression"
+))]
+use futures_lite::{AsyncReadExt as _, future::block_on};
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    task::{Context, Poll, ready},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+use straumr_diagnostics::Event;
+use straumr_server::{
+    BodyLimit, Clocks, ExchangeConfig, FinalStatus, HeadErrors, HeadTimeouts, Method, RequestHead,
+    Response, TransportConfig,
+    blocking::{self, BodyError, Decision, FailureCause, ListenerEvent, Phase, Stream},
+    router::Router,
+    stub::{self, Rule, Stub},
+    web::{self, App, ContextInfo, Reply, runtime},
+};
+
+const WATCHDOG: Duration = Duration::from_secs(10);
+/// The budget that runs out in a row about running out.
+const SHORT: Duration = Duration::from_millis(200);
+/// The upload budget that `/late` jumps past, on a clock it moves itself.
+const JUMPED: Duration = Duration::from_secs(5);
+const PANIC: &str = "the row asks for it";
+static SKEW: AtomicU64 = AtomicU64::new(0);
+/// What the application collects at most.
+const LIMIT: u64 = 8;
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Driver {
+    Callback,
+    CallbackServer,
+    Stub,
+    Web,
+    WebServer,
+    Tokio,
+    TokioServer,
+    Memory,
+}
+use Driver::*;
+
+/// How the input reaches the driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delivery {
+    /// Each segment in one read.
+    Whole,
+    /// One byte per read.
+    Drip,
+    /// Over a real socket, in reads nobody controls.
+    Tcp,
+}
+use Delivery::*;
+
+const RUNS: [(Driver, Delivery); 11] = [
+    (Callback, Whole),
+    (Callback, Drip),
+    (CallbackServer, Tcp),
+    (Stub, Tcp),
+    (Web, Whole),
+    (Web, Drip),
+    (WebServer, Tcp),
+    (Tokio, Whole),
+    (Tokio, Drip),
+    (TokioServer, Tcp),
+    (Memory, Whole),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Needs {
+    Nothing,
+    /// To answer, or route, before the body is read. The stub always collects.
+    HeadDecision,
+    /// To send a body in pieces. The callback driver only buffers.
+    Streaming,
+    /// To leave the body to the driver, which hands over what it collected.
+    Collector,
+    /// To choose the reply after a failed collection.
+    Callback,
+    /// To read the body itself, which only a web handler does.
+    WebBody,
+    /// To hand the connection over, with the bytes that came along.
+    Taker,
+    /// A real socket under a listener that reports what ends it.
+    Listener,
+    /// To have no taker for a handoff. The standalone web drivers return one.
+    NoTaker,
+    /// Content in the same read as the head. TCP does not promise it.
+    Together,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Eof,
+    /// The peer stays, silent, until the budget for this phase runs out
+    /// (setup stands for the wait between two requests). An
+    /// in-memory driver has no such peer.
+    Stall(Phase),
+    /// The peer resets the connection.
+    Reset,
+}
+
+enum Want {
+    Wire(&'static str),
+    /// The reply stops short of this one. How much of it left is up to the
+    /// driver's blocks, but the peer can tell that it is not all.
+    Cut(&'static str),
+}
+
+type Failure = (Phase, ErrorKind);
+
+struct Row {
+    name: &'static str,
+    needs: Needs,
+    /// Each segment after the first waits for a 100. `\n` stands for CRLF.
+    send: &'static [&'static str],
+    end: End,
+    head_errors: HeadErrors,
+    route_expect: bool,
+    max_body: u64,
+    /// Budget for the whole upload, and for its next piece.
+    upload: Option<Duration>,
+    max_workers: usize,
+    want: Want,
+    /// Requests that reached the application.
+    calls: usize,
+    /// Failures the driver answered.
+    failures: &'static [Failure],
+    /// The error that ended the connection: returned by a standalone driver,
+    /// reported by a listener.
+    ends: Option<Failure>,
+    /// The application panics in this phase, which ends the connection.
+    panics: Option<Phase>,
+    write_timeout: Duration,
+    /// Bytes handed over with the connection.
+    leftover: Option<&'static str>,
+}
+
+const fn row(
+    name: &'static str,
+    send: &'static [&'static str],
+    want: &'static str,
+    calls: usize,
+) -> Row {
+    Row {
+        name,
+        needs: Needs::Nothing,
+        send,
+        end: End::Eof,
+        head_errors: HeadErrors::Detailed,
+        route_expect: false,
+        max_body: u64::MAX,
+        upload: None,
+        max_workers: 8,
+        want: Want::Wire(want),
+        calls,
+        failures: &[],
+        ends: None,
+        panics: None,
+        write_timeout: WATCHDOG,
+        leftover: None,
+    }
+}
+
+const INVALID: &str = "HTTP/1.1 500 Internal Server Error\ncontent-length: 16\nconnection: close\nDATE\ncontent-type: text/plain; charset=utf-8\n\nInvalid response";
+
+#[rustfmt::skip]
+const ROWS: &[Row] = &[
+    row("one request, then the peer is done",
+        &["GET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1),
+    row("nothing at all", &[""], "", 0),
+    row("pipelined requests are answered in order",
+        &["GET /text HTTP/1.1\nHost: a\n\nPOST /echo HTTP/1.1\nHost: a\nContent-Length: 2\n\nabHEAD /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhelloHTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nabHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\n", 3),
+    row("a peer that asks for close gets nothing more",
+        &["GET /text HTTP/1.1\nHost: a\nConnection: close\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nconnection: close\nDATE\n\nhello", 1),
+    row("HTTP/1.0 closes",
+        &["GET /text HTTP/1.0\n\nGET /text HTTP/1.0\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nconnection: close\nDATE\n\nhello", 1),
+    row("HTTP/1.0 may ask to stay",
+        &["GET /text HTTP/1.0\nConnection: keep-alive\n\nGET /text HTTP/1.0\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nconnection: keep-alive\nDATE\n\nhelloHTTP/1.1 200 OK\ncontent-length: 5\nconnection: close\nDATE\n\nhello", 2),
+    row("chunks and trailers are decoded, and the connection stays",
+        &["POST /echo HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n2\nab\n1;x=y\nc\n0\nT: 1\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabcHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2),
+    Row { needs: Needs::HeadDecision, ..row("an unknown path keeps the connection",
+        &["GET /missing HTTP/1.1\nHost: a\n\nPOST /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 404 Not Found\ncontent-length: 0\nDATE\n\nHTTP/1.1 405 Method Not Allowed\ncontent-length: 0\nDATE\nallow: GET, HEAD\n\n", 0) },
+
+    // Bodies that fail. Three limits answer 413, each at its own place.
+    Row { failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("chunks over the application's limit",
+        &["POST /echo HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n9\n123456789\n0\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { needs: Needs::Collector, failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("a declared length over the collection limit is a failed body",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 9\nExpect: 100-continue\n\n"],
+        "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { needs: Needs::WebBody, ..row("a declared length over the route's limit is no route",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 9\nExpect: 100-continue\n\n"],
+        "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\nDATE\n\n", 0) },
+    Row { max_body: 4, failures: &[(Phase::Head, ErrorKind::InvalidData)], head_errors: HeadErrors::Empty,
+        ..row("a declared length over the parser's limit never reaches the application",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 5\nExpect: 100-continue\n\n"],
+        "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\nDATE\n\n", 0) },
+    Row { max_body: 4, failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("chunks over the parser's limit",
+        &["POST /echo HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n5\n12345\n0\n\n"],
+        "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("a malformed chunk",
+        &["POST /echo HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\nZ\n"],
+        "HTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { failures: &[(Phase::Body, ErrorKind::InvalidData)], ..row("an upload cut off by the peer",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 5\n\nab"],
+        "HTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Handler, ErrorKind::InvalidData), (Phase::Body, ErrorKind::InvalidData)],
+        ..row("a handler that passes a failed upload on failed as well",
+        &["POST /pass HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\nZ\n"],
+        "HTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { needs: Needs::Listener, write_timeout: Duration::ZERO, ends: Some((Phase::Continue, ErrorKind::TimedOut)),
+        ..row("an interim that cannot be written ends the connection",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 5\nExpect: 100-continue\n\n"], "", 1) },
+    Row { needs: Needs::Listener, end: End::Reset, ends: Some((Phase::Body, ErrorKind::ConnectionReset)),
+        ..row("an upload that is reset has nobody to answer",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 5\nExpect: 100-continue\n\n", "ab"],
+        "HTTP/1.1 100 Continue\n\n", 1) },
+    Row { end: End::Stall(Phase::Body), upload: Some(SHORT), failures: &[(Phase::Body, ErrorKind::TimedOut)], ..row("an upload that stalls",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 5\n\nab"],
+        "HTTP/1.1 408 Request Timeout\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { upload: Some(Duration::ZERO), ..row("a request without a body has no upload to time",
+        &["POST /echo HTTP/1.1\nHost: a\n\nPOST /echo HTTP/1.1\nHost: a\nContent-Length: 0\nExpect: 100-continue\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 0\nDATE\n\n", 2) },
+
+    // 100 Continue.
+    row("the interim goes out once the body is wanted",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 2\nExpect: 100-continue\n\n", "abGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nabHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2),
+    Row { needs: Needs::Together, ..row("content that came along needs no interim",
+        &["POST /echo HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\nExpect: 100-continue\n\n2\nab\n0\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nab", 1) },
+    Row { needs: Needs::HeadDecision, ..row("a refusal at the head sends no interim",
+        &["POST /early HTTP/1.1\nHost: a\nContent-Length: 2\nExpect: 100-continue\n\n"],
+        "HTTP/1.1 403 Forbidden\ncontent-length: 2\nconnection: close\nDATE\n\nno", 1) },
+    row("an unknown expectation is refused",
+        &["GET /text HTTP/1.1\nHost: a\nExpect: odd\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 417 Expectation Failed\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1),
+    Row { route_expect: true, ..row("an unknown expectation is routed on request",
+        &["GET /text HTTP/1.1\nHost: a\nExpect: odd\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1) },
+
+    // Heads that fail.
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], head_errors: HeadErrors::Empty, ..row("a malformed head after a good one",
+        &["GET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhelloHTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("a malformed head in detail",
+        &["GET /text HTTP/1.1\n\n"], "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("a malformed HEAD gets no content",
+        &["HEAD /text HTTP/1.1\n\n"], "HTTP/1.1 400 Bad Request\nDETAIL HEAD", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("two hosts",
+        &["GET /text HTTP/1.1\nHost: a\nHost: b\n\n"], "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("two framings",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 4\nTransfer-Encoding: chunked\n\n"], "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("a head cut off by the peer",
+        &["GET /te"], "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], head_errors: HeadErrors::Empty, ..row("a head cut off, in silence",
+        &["GET /te"], "", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("an HTTP/2 preface",
+        &["PRI * HTTP/2.0\n\nSM\n\n"], "HTTP/1.1 505 HTTP Version Not Supported\nDETAIL", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], head_errors: HeadErrors::Empty, ..row("an HTTP/2 preface, in silence",
+        &["PRI * HTTP/2.0\n\nSM\n\n"], "", 0) },
+    Row { end: End::Stall(Phase::Head), failures: &[(Phase::Head, ErrorKind::TimedOut)], ..row("a head that stalls",
+        &["GET /te"], "HTTP/1.1 408 Request Timeout\ncontent-length: 0\nconnection: close\nDATE\n\n", 0) },
+    Row { end: End::Stall(Phase::Head), failures: &[(Phase::Head, ErrorKind::TimedOut)], head_errors: HeadErrors::Empty, ..row("a head that stalls, in silence",
+        &["GET /te"], "", 0) },
+    Row { end: End::Stall(Phase::Setup), failures: &[(Phase::Head, ErrorKind::TimedOut)], ..row("an idle connection ends in silence",
+        &["GET /text HTTP/1.1\nHost: a\n\n"], "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 1) },
+
+    // Replies the driver cannot send.
+    Row { failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("an invalid header",
+        &["GET /invalid HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("a 204 with content",
+        &["GET /full204 HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("a tunnel without a taker",
+        &["CONNECT ok.test:443 HTTP/1.1\nHost: ok.test:443\n\n"], INVALID, 1) },
+    Row { failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("a 204 opens a tunnel too, also after an ordinary request",
+        &["GET /text HTTP/1.1\nHost: a\n\nCONNECT nc.test:443 HTTP/1.1\nHost: nc.test:443\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhelloHTTP/1.1 500 Internal Server Error\ncontent-length: 16\nconnection: close\nDATE\ncontent-type: text/plain; charset=utf-8\n\nInvalid response", 2) },
+    Row { needs: Needs::HeadDecision, ..row("a refused tunnel leaves nothing behind",
+        &["CONNECT no.test:443 HTTP/1.1\nHost: no.test:443\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 403 Forbidden\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
+    Row { needs: Needs::Callback, failures: &[(Phase::Body, ErrorKind::InvalidData), (Phase::Response, ErrorKind::InvalidInput)],
+        ..row("a CONNECT stays one after its body went wrong",
+        &["CONNECT any.test:443 HTTP/1.1\nHost: any.test:443\nTransfer-Encoding: chunked\n\nZ\n"], INVALID, 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Handler, ErrorKind::NotFound)], ..row("a handler's own error keeps the connection",
+        &["GET /fail HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 500 Internal Server Error\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
+    Row { needs: Needs::WebBody, panics: Some(Phase::Handler), ..row("a handler that panics", &["GET /panic HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, panics: Some(Phase::Response), ..row("a body declared empty that panics before the head",
+        &["GET /zero-panic HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::NoTaker, failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("a switch without a taker",
+        &["GET /switch HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\n\n"], INVALID, 1) },
+
+    Row { needs: Needs::Taker, leftover: Some("LEFT"), ..row("a switch once the upload is read",
+        &["POST /switch-read HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\nTransfer-Encoding: chunked\n\n1\nx\n0\n\nLEFT"],
+        "HTTP/1.1 101 Switching Protocols\nDATE\nconnection: upgrade\nupgrade: demo\n\n", 1) },
+
+    // Streamed replies.
+    Row { needs: Needs::Streaming, ..row("a stream of unknown length is chunked",
+        &["GET /stream HTTP/1.1\nHost: a\n\nHEAD /stream HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nabc\n3\ndef\n0\n\nHTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n", 2) },
+    Row { needs: Needs::Streaming, ..row("a stream of unknown length ends with an HTTP/1.0 connection",
+        &["GET /stream HTTP/1.0\nConnection: keep-alive\n\n"],
+        "HTTP/1.1 200 OK\nconnection: close\nDATE\n\nabcdef", 1) },
+    Row { needs: Needs::Streaming, ..row("a stream of known length keeps the connection",
+        &["GET /stream6 HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\nabcdefHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
+        want: Want::Cut("HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nabc\n0\n\n"),
+        ..row("a stream that fails", &["GET /cut HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
+        ..row("a stream that fails after its last byte", &["GET /full HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ..row("a stream declared empty",
+        &["GET /zero HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], ..row("a writer declared empty that is not",
+        &["GET /zero-writer HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], ..row("a reader declared empty that is not, asked once",
+        &["GET /zero-reader HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\nabcdef"),
+        ..row("a stream that falls short", &["GET /short HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, max_workers: 0, ..row("no worker for the body is a 503, not a broken 200",
+        &["GET /packed HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\nHEAD /packed HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n"],
+        "HTTP/1.1 503 Service Unavailable\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\nvary: Accept-Encoding\ncontent-encoding: gzip\n\n", 2) },
+    Row { needs: Needs::WebBody, max_workers: 1, ..row("a finished body has given its worker back",
+        &["GET /piped HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\nGET /piped HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\nHEAD /text HTTP/1.1\nHost: a\n\n"],
+        "TWICE GZIP", 3) },
+
+    // What a handler leaves of its upload decides the rest of the connection,
+    // however much of it had arrived.
+    Row { needs: Needs::WebBody, ..row("every declared byte read is a finished upload",
+        &["POST /exact HTTP/1.1\nHost: a\nContent-Length: 1\n\nxGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 1\nDATE\n\nxHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
+    Row { needs: Needs::WebBody, ..row("chunks are finished only at their end",
+        &["POST /exact HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n1\nx\n0\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 1\nconnection: close\nDATE\n\nx", 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("an unread upload is not handed over",
+        &["POST /switch-early HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\nTransfer-Encoding: chunked\n\n1\nx\n0\n\n"],
+        INVALID, 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::UnexpectedEof)),
+        want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 1\nconnection: close\nDATE\n\nb"),
+        ..row("a body does not outlive its handler", &["POST /relay HTTP/1.1\nHost: a\nContent-Length: 2\n\nab"], "", 1) },
+    Row { needs: Needs::WebBody, upload: Some(JUMPED), failures: &[(Phase::Body, ErrorKind::TimedOut)],
+        ..row("the total budget covers what had arrived in time",
+        &["POST /late HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n1\nx\n0\n\n"],
+        "HTTP/1.1 408 Request Timeout\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+];
+
+fn crlf(text: &str) -> Vec<u8> {
+    text.replace("DATE", "date: Thu, 01 Jan 1970 00:00:00 GMT")
+        .replace('\n', "\r\n")
+        .into_bytes()
+}
+
+impl Row {
+    fn runs_on(&self, driver: Driver, delivery: Delivery) -> bool {
+        let web = !matches!(driver, Callback | CallbackServer | Stub);
+        let able = match self.needs {
+            Needs::Nothing => true,
+            Needs::HeadDecision => driver != Stub,
+            Needs::Streaming => web || driver == Stub,
+            Needs::Collector => !web,
+            Needs::Callback => matches!(driver, Callback | CallbackServer),
+            Needs::WebBody => web,
+            Needs::Taker => matches!(driver, Web | Tokio) && delivery == Whole,
+            Needs::Listener => matches!(driver, CallbackServer | WebServer | TokioServer),
+            Needs::NoTaker => !matches!(driver, Web | Tokio),
+            Needs::Together => delivery == Whole,
+        };
+        let interactive = self.end != End::Eof || self.send.len() > 1;
+        // A stall costs its budget in real time. Fragments are not its subject.
+        let slow = matches!(self.end, End::Stall(_)) && delivery == Drip;
+        able && !slow && !(driver == Memory && interactive)
+    }
+    fn segments(&self) -> Vec<Vec<u8>> {
+        self.send.iter().map(|s| crlf(s)).collect()
+    }
+    fn exchange(&self) -> ExchangeConfig {
+        let wait = |phase| {
+            if self.end == End::Stall(phase) {
+                SHORT
+            } else {
+                WATCHDOG
+            }
+        };
+        let mut cfg = ExchangeConfig {
+            head_errors: self.head_errors,
+            route_unknown_expectations: self.route_expect,
+            head_timeouts: HeadTimeouts {
+                head: wait(Phase::Head),
+                idle: Some(wait(Phase::Setup)),
+            },
+            ..ExchangeConfig::streaming()
+        };
+        cfg.limits = cfg.limits.with_max_body(BodyLimit(self.max_body));
+        cfg
+    }
+    fn callback(&self) -> blocking::Config {
+        blocking::Config {
+            transport: transport(self),
+            exchange: self.exchange(),
+            collection_limit: BodyLimit(LIMIT),
+            body_timeout: self.upload.unwrap_or(WATCHDOG),
+            ..blocking::Config::default()
+        }
+    }
+    fn web(&self) -> web::Config {
+        web::Config {
+            transport: transport(self),
+            exchange: self.exchange(),
+            upload_timeout: self.upload.unwrap_or(WATCHDOG),
+            upload_total: self.upload,
+            // Buffers go at once, so rows that wait also cover starting over.
+            idle_buffer_timeout: Duration::ZERO,
+            ..web::Config::default()
+        }
+    }
+    fn check(&self, at: &str, driver: Driver, out: &[u8]) {
+        let text = String::from_utf8_lossy(out);
+        match self.want {
+            Want::Cut(full) => {
+                let full = crlf(full);
+                assert!(
+                    full.starts_with(out) && out.len() < full.len(),
+                    "{at}\n{text}"
+                );
+                // The in-memory driver returns the error in place of its bytes.
+                assert!(
+                    driver == Memory || text.contains("\r\n\r\n"),
+                    "{at}\n{text}"
+                );
+            }
+            // The wording is the engine's, and this is not its test.
+            Want::Wire(want) if want.contains("\nDETAIL") => {
+                let (status, rest) = want.split_once('\n').unwrap();
+                let (head, body) = text.split_once("\r\n\r\n").expect(at);
+                assert!(head.starts_with(&format!("{status}\r\n")), "{at}\n{text}");
+                assert!(head.contains("\r\nconnection: close"), "{at}\n{text}");
+                assert_eq!(body.is_empty(), rest.ends_with("HEAD"), "{at}\n{text}");
+            }
+            Want::Wire("TWICE GZIP") => {
+                assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 3, "{at}\n{text}");
+                assert_eq!(
+                    text.matches("\r\n0\r\n\r\nHTTP/1.1 ").count(),
+                    2,
+                    "{at}\n{text}"
+                );
+            }
+            Want::Wire(want) => {
+                assert_eq!(text, String::from_utf8(crlf(want)).unwrap(), "{at}");
+            }
+        }
+    }
+}
+
+fn transport(row: &Row) -> TransportConfig {
+    TransportConfig {
+        clocks: Clocks {
+            wall: || SystemTime::UNIX_EPOCH,
+            monotonic: || Instant::now() + Duration::from_secs(SKEW.load(Ordering::SeqCst)),
+        },
+        write_timeout: row.write_timeout,
+        ..TransportConfig::default()
+    }
+}
+
+type Calls = Arc<AtomicUsize>;
+const TEXT: &[u8] = b"hello";
+
+/// The replies that need no more than the head, for every kind of driver.
+fn plain(head: &RequestHead<'_>) -> Option<Response> {
+    let ok = Response::new(FinalStatus::OK);
+    Some(match (head.method_str(), head.target()) {
+        ("CONNECT", "ok.test:443") => ok,
+        ("CONNECT", "nc.test:443") => Response::new(FinalStatus::NO_CONTENT),
+        ("CONNECT", "no.test:443") => Response::new(FinalStatus::FORBIDDEN),
+        (_, "/text") => ok.body(TEXT),
+        (_, "/invalid") => ok.header("bad name", "x"),
+        (_, "/full204") => Response::new(FinalStatus::NO_CONTENT).body(&b"x"[..]),
+        (_, "/early") => Response::new(FinalStatus::FORBIDDEN).body(&b"no"[..]),
+        _ => return None,
+    })
+}
+
+type Complete = fn(Result<Vec<u8>, BodyError>) -> Response;
+fn callback(calls: Calls) -> impl Fn(&RequestHead<'_>) -> Decision<Complete> + Send + Sync {
+    let mut routes = Router::default();
+    for path in ["/text", "/invalid", "/full204", "/switch"] {
+        routes.insert(Method::GET, path, ());
+    }
+    for path in ["/echo", "/early"] {
+        routes.insert(Method::POST, path, ());
+    }
+    move |head| {
+        if head.method() != Method::CONNECT
+            && let Err(refusal) = routes.resolve(head)
+        {
+            return Decision::Respond(refusal);
+        }
+        calls.fetch_add(1, Ordering::SeqCst);
+        if head.path() == "/switch" {
+            return Decision::Respond(Response::switching_protocols("demo"));
+        }
+        match plain(head) {
+            Some(response) => Decision::Respond(response),
+            None if head.method() == Method::CONNECT => {
+                Decision::ReadBody(|_| Response::new(FinalStatus::OK))
+            }
+            None => Decision::ReadBody(|body| match body {
+                Ok(bytes) => Response::new(FinalStatus::OK).body(bytes),
+                Err(error) => Response::new(error.status()),
+            }),
+        }
+    }
+}
+
+fn scripted(call: &stub::Call) -> stub::Reply {
+    let head = call.head.view();
+    let ok = || Response::new(FinalStatus::OK);
+    let parts = || [b"abc".to_vec(), b"def".to_vec()];
+    match head.path() {
+        "/stream" => stub::Reply::new(ok()).stream(None, parts()),
+        "/stream6" => stub::Reply::new(ok()).stream(Some(6), parts()),
+        "/switch" => stub::Reply::new(Response::switching_protocols("demo")),
+        _ => stub::Reply::new(plain(&head).unwrap_or_else(|| ok().body(call.body.clone()))),
+    }
+}
+
+fn app(row: &Row, calls: &Calls) -> App {
+    let ok = || Response::new(FinalStatus::OK);
+    let mut app = App::default();
+    app.max_workers(row.max_workers);
+    let tunnels = Arc::clone(calls);
+    app.layer(move |req, next| {
+        let tunnel = (req.head.view().method() == Method::CONNECT).then(|| {
+            tunnels.fetch_add(1, Ordering::SeqCst);
+            plain(&req.head.view()).unwrap()
+        });
+        async move {
+            match tunnel {
+                Some(response) => response.into(),
+                None => next.run(req).await,
+            }
+        }
+    });
+    let mut get = |path: &'static str, reply: fn(&web::Request) -> Reply| {
+        let calls = Arc::clone(calls);
+        app.route(Method::GET, path, BodyLimit(0), move |req| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = reply(&req);
+            async move { reply }
+        });
+    };
+    for path in ["/text", "/invalid", "/full204"] {
+        get(path, |req| plain(&req.head.view()).unwrap().into());
+    }
+    get("/switch", |_| {
+        Reply::upgrade(Response::switching_protocols("demo"), ())
+    });
+    fn parts(out: &mut dyn Write) -> io::Result<()> {
+        out.write_all(b"abc")?;
+        out.flush()?;
+        out.write_all(b"def")
+    }
+    get("/stream", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), None, parts)
+    });
+    get("/stream6", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(6), parts)
+    });
+    get("/cut", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), None, |out| {
+            out.write_all(b"abc")?;
+            out.flush()?;
+            Err(ErrorKind::Other.into())
+        })
+    });
+    get("/full", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(3), |out| {
+            out.write_all(b"abc")?;
+            out.flush()?;
+            Err(ErrorKind::Other.into())
+        })
+    });
+    get("/zero", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| Ok(()))
+    });
+    get("/zero-writer", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(0), |out| {
+            out.write_all(b"x")?;
+            Err(ErrorKind::PermissionDenied.into())
+        })
+    });
+    get("/zero-reader", |_| {
+        struct Once(bool);
+        impl Read for Once {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(!std::mem::replace(&mut self.0, true), "asked again");
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        Reply::reader(Response::new(FinalStatus::OK), Some(0), Once(false))
+    });
+    get("/zero-panic", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| {
+            panic!("{}", PANIC)
+        })
+    });
+    get("/fail", |_| io::Error::from(ErrorKind::NotFound).into());
+    get("/short", |_| {
+        Reply::writer(Response::new(FinalStatus::OK), Some(6), |out| {
+            out.write_all(b"abc")
+        })
+    });
+    get("/packed", |req| {
+        Reply::writer(Response::new(FinalStatus::OK), None, |_| {
+            panic!("there is no worker to run this")
+        })
+        .compress(&req.head.view())
+    });
+    get("/piped", |req| {
+        Reply::writer(Response::new(FinalStatus::OK), None, parts).compress(&req.head.view())
+    });
+
+    let panicked = Arc::clone(calls);
+    app.blocking_route(Method::GET, "/panic", BodyLimit(0), move |_| -> Response {
+        panicked.fetch_add(1, Ordering::SeqCst);
+        panic!("{}", PANIC)
+    });
+    let mut post = |path: &'static str, reply: fn(web::Request) -> Reply| {
+        let calls = Arc::clone(calls);
+        app.blocking_route(Method::POST, path, BodyLimit(LIMIT), move |req| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            reply(req)
+        });
+    };
+    post("/pass", |req| {
+        let body = req.body.blocking().collect(BodyLimit(u64::MAX));
+        body.map(|bytes| Response::new(FinalStatus::OK).body(bytes))
+            .into()
+    });
+    post("/switch-read", |req| {
+        let body = req.body.blocking().collect(BodyLimit(u64::MAX));
+        assert_eq!(body.unwrap(), b"x");
+        Reply::upgrade(Response::switching_protocols("demo"), ())
+    });
+    // The driver answers for a failed upload, whatever the handler says.
+    post("/echo", |req| {
+        let body = req.body.blocking().collect(BodyLimit(u64::MAX));
+        Response::new(FinalStatus::OK)
+            .body(body.unwrap_or_default())
+            .into()
+    });
+    post("/early", |req| plain(&req.head.view()).unwrap().into());
+    post("/exact", |req| {
+        let mut byte = [0];
+        req.body.blocking().read_exact(&mut byte).unwrap();
+        Response::new(FinalStatus::OK).body(byte.to_vec()).into()
+    });
+    post("/switch-early", |req| {
+        req.body.blocking().read_exact(&mut [0]).unwrap();
+        Reply::upgrade(Response::switching_protocols("demo"), ())
+    });
+    post("/late", |req| {
+        let mut body = req.body.blocking();
+        body.read_exact(&mut [0]).unwrap();
+        SKEW.fetch_add(JUMPED.as_secs() + 1, Ordering::SeqCst);
+        assert!(body.read(&mut [0]).is_err());
+        Response::new(FinalStatus::OK).into()
+    });
+    let relayed = Arc::clone(calls);
+    app.route(Method::POST, "/relay", BodyLimit(LIMIT), move |mut req| {
+        relayed.fetch_add(1, Ordering::SeqCst);
+        async move {
+            req.body.read_exact(&mut [0]).await.unwrap();
+            Reply::stream(ok(), Some(1), req.body.take(1))
+        }
+    });
+    app
+}
+
+/// A peer without a socket, under the control of the row.
+struct Script {
+    segments: std::collections::VecDeque<Vec<u8>>,
+    drip: bool,
+    end: End,
+    budget: Duration,
+    finished: bool,
+    out: Arc<Mutex<Vec<u8>>>,
+}
+impl Script {
+    fn output(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+        self.out.lock().unwrap()
+    }
+}
+impl Read for Script {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.segments.front().is_some_and(Vec::is_empty) {
+            self.segments.pop_front();
+            if !self.segments.is_empty() && !self.finished {
+                assert!(self.output().ends_with(CONTINUE));
+            }
+        }
+        let Some(next) = self.segments.front_mut() else {
+            // A stalled peer leaves once it has its answer.
+            if self.end == End::Eof || self.finished {
+                return Ok(0);
+            }
+            thread::sleep(self.budget);
+            return Err(ErrorKind::WouldBlock.into());
+        };
+        let n = next
+            .len()
+            .min(if self.drip { 1 } else { usize::MAX })
+            .min(buf.len());
+        buf[..n].copy_from_slice(&next[..n]);
+        next.drain(..n);
+        Ok(n)
+    }
+}
+impl Write for Script {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.output().extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Stream for Script {
+    fn read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.budget = timeout;
+        Ok(())
+    }
+    fn write_timeout(&mut self, _: Duration) -> io::Result<()> {
+        Ok(())
+    }
+    fn finish_writing(&mut self) -> io::Result<()> {
+        self.finished = true;
+        Ok(())
+    }
+}
+
+/// Hands its driver one byte per read, however much has arrived. A pipe that
+/// holds a single byte would do that too, and lock up as soon as both sides
+/// have something to say.
+struct ByByte(tokio::io::DuplexStream);
+impl tokio::io::AsyncRead for ByByte {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut byte = [0];
+        let mut one = tokio::io::ReadBuf::new(&mut byte);
+        ready!(Pin::new(&mut self.0).poll_read(cx, &mut one))?;
+        buf.put_slice(one.filled());
+        Poll::Ready(Ok(()))
+    }
+}
+impl tokio::io::AsyncWrite for ByByte {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// The same peer on a socket. A driver that gave up may reset it.
+fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End) -> Vec<u8> {
+    let mut peer = TcpStream::connect(addr).unwrap();
+    peer.set_read_timeout(Some(WATCHDOG)).unwrap();
+    let mut out = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        while i > 0 && !out.ends_with(CONTINUE) {
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            out.push(byte[0]);
+        }
+        peer.write_all(segment).unwrap();
+    }
+    match end {
+        End::Eof => peer.shutdown(Shutdown::Write).unwrap(),
+        End::Stall(_) => {}
+        End::Reset => {
+            socket2::SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            return out;
+        }
+    }
+    if let Err(error) = peer.read_to_end(&mut out) {
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+    }
+    out
+}
+
+static SEEN: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
+static PANICS: Mutex<Vec<Phase>> = Mutex::new(Vec::new());
+
+struct Outcome {
+    out: Vec<u8>,
+    /// From the standalone drivers.
+    result: io::Result<()>,
+    /// From the listeners that have a channel for it.
+    events: Option<Vec<(Failure, FailureCause)>>,
+    leftover: Option<Vec<u8>>,
+    /// Whether the stub's expectations were met.
+    verified: Option<bool>,
+}
+impl Outcome {
+    fn listener(out: Vec<u8>, events: Option<mpsc::Receiver<ListenerEvent>>) -> Self {
+        let events = events.map(|events| {
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    ListenerEvent::Failure {
+                        phase,
+                        error,
+                        cause,
+                        ..
+                    } => Some(((phase, error.kind()), cause)),
+                    _ => None,
+                })
+                .collect()
+        });
+        Self {
+            out,
+            result: Ok(()),
+            events,
+            leftover: None,
+            verified: None,
+        }
+    }
+}
+
+fn split<T>(result: io::Result<Option<T>>) -> (io::Result<()>, Option<T>) {
+    match result {
+        Ok(up) => (Ok(()), up),
+        Err(error) => (Err(error), None),
+    }
+}
+
+fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome {
+    let segments = row.segments();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let script = || Script {
+        segments: segments.clone().into(),
+        drip: delivery == Drip,
+        end: row.end,
+        budget: Duration::ZERO,
+        finished: false,
+        out: Arc::clone(&out),
+    };
+    let standalone = |result: io::Result<()>, out: Vec<u8>| Outcome {
+        out,
+        result,
+        events: None,
+        leftover: None,
+        verified: None,
+    };
+    let rt = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    match driver {
+        Callback => {
+            let result =
+                blocking::serve_connection(script(), row.callback(), callback(Arc::clone(calls)));
+            standalone(result, out.lock().unwrap().clone())
+        }
+        Web => {
+            let app = app(row, calls);
+            let result = web::serve_connection(script(), &app, row.web(), ContextInfo::default());
+            let (result, up) = split(result);
+            Outcome {
+                leftover: up.map(|up| up.leftover),
+                ..standalone(result, out.lock().unwrap().clone())
+            }
+        }
+        Memory => {
+            let result = block_on(app(row, calls).exchange(&segments.concat(), row.web()));
+            match result {
+                Ok(out) => standalone(Ok(()), out),
+                // The bytes before the error are not returned.
+                Err(error) => standalone(Err(error), Vec::new()),
+            }
+        }
+        CallbackServer => {
+            let (tx, events) = mpsc::sync_channel(16);
+            let server = blocking::Server::bind("127.0.0.1:0", row.callback())
+                .unwrap()
+                .with_events(tx);
+            let (addr, stop) = (server.local_addr().unwrap(), server.shutdown_handle());
+            let handler = callback(Arc::clone(calls));
+            let task = thread::spawn(move || server.serve(handler));
+            let out = talk(addr, &segments, row.end);
+            stop.shutdown();
+            assert_eq!(task.join().unwrap().unwrap(), 0);
+            Outcome::listener(out, Some(events))
+        }
+        WebServer => {
+            let (tx, events) = mpsc::sync_channel(16);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut server = web::blocking::Server::new(app(row, calls))
+                .tcp(listener)
+                .with_events(tx);
+            server.config = row.web();
+            let stop = server.shutdown_handle();
+            let task = thread::spawn(move || server.serve());
+            let out = talk(addr, &segments, row.end);
+            stop.shutdown();
+            assert_eq!(task.join().unwrap().unwrap(), 0);
+            Outcome::listener(out, Some(events))
+        }
+        Stub => {
+            // A failed upload never becomes a call the rules could match.
+            let incomplete = row.failures.iter().any(|f| f.0 == Phase::Body);
+            let times = row.calls - usize::from(incomplete);
+            let counter = Arc::clone(calls);
+            let stub = Stub::start_with_config(
+                vec![Rule::scripted(
+                    times,
+                    |_| true,
+                    move |call| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        scripted(call)
+                    },
+                )],
+                row.callback(),
+            )
+            .unwrap();
+            let out = talk(stub.addr, &segments, row.end);
+            let verified = stub.verified();
+            assert_eq!(verified, !incomplete, "{}", row.name);
+            // An unfinished call stays an error of the test that caused it.
+            let dropped = catch_unwind(AssertUnwindSafe(|| drop(stub)));
+            assert_eq!(dropped.is_ok(), verified);
+            Outcome {
+                verified: Some(verified),
+                ..Outcome::listener(out, None)
+            }
+        }
+        Tokio => {
+            let app = app(row, calls);
+            let config = row.web();
+            let end = row.end;
+            rt().block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (stream, mut peer) = tokio::io::duplex(1 << 16);
+                let client = async {
+                    let mut out = Vec::new();
+                    for (i, segment) in segments.iter().enumerate() {
+                        while i > 0 && !out.ends_with(CONTINUE) {
+                            out.push(peer.read_u8().await.unwrap());
+                        }
+                        // A refusal may come before the last byte is taken.
+                        drop(peer.write_all(segment).await);
+                    }
+                    if end == End::Eof {
+                        peer.shutdown().await.unwrap();
+                    }
+                    peer.read_to_end(&mut out).await.unwrap();
+                    drop(peer);
+                    out
+                };
+                let info = ContextInfo::default();
+                // The stream goes with the result, or the peer waits for more.
+                let server = async {
+                    if delivery == Drip {
+                        let served = runtime::serve_connection(ByByte(stream), &app, config, info);
+                        served.await.map(|up| up.map(|up| up.leftover))
+                    } else {
+                        let served = runtime::serve_connection(stream, &app, config, info);
+                        served.await.map(|up| up.map(|up| up.leftover))
+                    }
+                };
+                let (out, result) =
+                    tokio::time::timeout(WATCHDOG, async { tokio::join!(client, server) })
+                        .await
+                        .unwrap();
+                let (result, leftover) = split(result);
+                Outcome {
+                    leftover,
+                    ..standalone(result, out)
+                }
+            })
+        }
+        TokioServer => {
+            let mut server = runtime::Server::new(app(row, calls));
+            server.config = row.web();
+            let end = row.end;
+            let out = rt().block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let client = tokio::task::spawn_blocking(move || talk(addr, &segments, end));
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                server
+                    .tcp(listener, async { tx.send(client.await.unwrap()).unwrap() })
+                    .await
+                    .unwrap();
+                rx.await.unwrap()
+            });
+            Outcome::listener(out, None)
+        }
+    }
+}
+
+#[test]
+fn every_driver_serves_the_same_exchange() {
+    straumr_diagnostics::set_observer(|event| {
+        let failure = match event {
+            Event::ServerFailed { phase, kind, .. } => (phase, kind),
+            // The stub's own name for a reply it cannot send.
+            Event::ServerStubFailed { kind } => (Phase::Response, kind),
+            Event::ServerPanicked { phase, .. } => {
+                PANICS.lock().unwrap().push(phase);
+                return;
+            }
+            _ => return,
+        };
+        SEEN.lock().unwrap().push(failure);
+    })
+    .expect("the only observer in this binary");
+
+    for row in ROWS {
+        let mut ran = 0;
+        let mut causes: Option<Vec<FailureCause>> = None;
+        for (driver, delivery) in RUNS {
+            if !row.runs_on(driver, delivery) {
+                continue;
+            }
+            ran += 1;
+            let at = format!("{}: {driver:?}, {delivery:?}", row.name);
+            SEEN.lock().unwrap().clear();
+            let calls = Calls::default();
+            let listens = matches!(driver, CallbackServer | WebServer | TokioServer | Stub);
+            let ran = catch_unwind(AssertUnwindSafe(|| run(row, driver, delivery, &calls)));
+            let panics = std::mem::take(&mut *PANICS.lock().unwrap());
+            if row.panics.is_some() && !listens {
+                // A caller of its own driver gets the panic.
+                let payload = ran.err().expect(&at);
+                let text = payload.downcast_ref::<String>().map(String::as_str);
+                assert_eq!(text, Some(PANIC), "{at}");
+                assert_eq!(calls.load(Ordering::SeqCst), row.calls, "{at}");
+                continue;
+            }
+            let got = ran.unwrap_or_else(|_| panic!("{at}"));
+            let expected: Vec<_> = row.panics.into_iter().collect();
+            assert_eq!(panics, expected, "{at}");
+            row.check(&at, driver, &got.out);
+
+            let seen = std::mem::take(&mut *SEEN.lock().unwrap());
+            let mut failures = row.failures.to_vec();
+            if listens {
+                failures.extend(row.ends);
+            } else {
+                let ends = got.result.err().map(|error| error.kind());
+                assert_eq!(ends, row.ends.map(|(_, kind)| kind), "{at}");
+            }
+            assert_eq!(seen, failures, "{at}");
+            if let Some(events) = got.events {
+                let (events, why): (Vec<_>, Vec<_>) = events.into_iter().unzip();
+                assert_eq!(events, failures, "{at}: events");
+                // Both listeners blame the same side.
+                assert_eq!(*causes.get_or_insert(why.clone()), why, "{at}: causes");
+            }
+            let leftover = row.leftover.map(|bytes| bytes.as_bytes().to_vec());
+            assert_eq!(got.leftover, leftover, "{at}");
+            let missed = usize::from(got.verified == Some(false));
+            assert_eq!(calls.load(Ordering::SeqCst), row.calls - missed, "{at}");
+        }
+        // One driver alone shows nothing about the others.
+        assert!(ran > 1, "{}: nobody to compare", row.name);
+    }
+    the_stub_hands_off_only_on_purpose();
+}
+
+/// A marked handoff goes out as scripted and the tunnel dies with it. A mark
+/// on a reply that opens none is a mistake in the fixture.
+fn the_stub_hands_off_only_on_purpose() {
+    let rule = Rule::scripted(
+        2,
+        |_| true,
+        |_| stub::Reply::new(Response::new(FinalStatus::OK)).hand_off(),
+    );
+    let stub = Stub::start(vec![rule]).unwrap();
+    for (request, status) in [
+        ("CONNECT a:1 HTTP/1.1\nHost: a:1\n\n", "HTTP/1.1 200 OK\r\n"),
+        ("GET / HTTP/1.1\nHost: a\n\n", "HTTP/1.1 500 "),
+    ] {
+        let out = talk(stub.addr, &[crlf(request)], End::Eof);
+        assert!(out.starts_with(status.as_bytes()));
+    }
+    assert!(stub.verified());
+}

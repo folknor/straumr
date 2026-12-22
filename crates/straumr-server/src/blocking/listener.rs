@@ -48,12 +48,14 @@ impl FailureCause {
             .is_some()
             || error
                 .get_ref()
-                .and_then(|e| e.downcast_ref::<BufferedFinalRequired>())
-                .is_some()
+                .is_some_and(|e| e.is::<BufferedFinalRequired>() || e.is::<crate::HandoffRefused>())
         {
             return Self::Internal;
         }
-        if error.kind() == io::ErrorKind::TimedOut {
+        if phase == Phase::Handler {
+            // The application's own error, whatever its kind.
+            Self::Internal
+        } else if error.kind() == io::ErrorKind::TimedOut {
             Self::Timeout
         } else {
             Self::Transport

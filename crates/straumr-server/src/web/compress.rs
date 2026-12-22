@@ -365,9 +365,9 @@ impl Reply {
             source => Reply::body(
                 response,
                 None,
-                Source::Transform(Box::new(move |workers, threads, info| {
+                Source::Transform(Box::new(move |admitted| {
                     Ok(Box::new(Encoded {
-                        source: source.try_into_async(workers, threads, info)?,
+                        source: source.start(admitted)?,
                         codec,
                         left,
                         output,

@@ -9,6 +9,8 @@ pub(crate) struct Conn {
     pub(super) start: Instant,
     total: Deadline,
     slot: Option<std::sync::Arc<Slot>>,
+    /// Connection and listener numbers to report without a slot.
+    standalone: (u64, usize),
     discarded: Cell<bool>,
 }
 
@@ -18,6 +20,7 @@ impl Conn {
         drain: Duration,
         start: Instant,
         slot: Option<&std::sync::Arc<Slot>>,
+        standalone: (u64, usize),
     ) -> Self {
         let total = Deadline::optional(start, config.connection_timeout);
         Self {
@@ -26,6 +29,7 @@ impl Conn {
             start,
             total,
             slot: slot.cloned(),
+            standalone,
             discarded: Cell::new(false),
         }
     }
@@ -39,16 +43,31 @@ impl Conn {
     }
 
     pub(super) fn id(&self) -> u64 {
-        self.slot().map_or(0, |s| s.id)
+        self.slot().map_or(self.standalone.0, |s| s.id)
     }
     pub(super) fn phase(&self, phase: Phase) {
         if let Some(slot) = self.slot() {
             slot.phase(phase);
         }
     }
-    pub(super) fn failure(&self, phase: Phase, error: io::Error) {
+    /// Report a failure the driver answers itself. One that ends the
+    /// connection is returned instead, and reported once by whoever owns it.
+    pub(crate) fn failure(&self, phase: Phase, error: io::Error) {
         if let Some(slot) = self.slot() {
             slot.failure(phase, error);
+        } else {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
+                id: self.standalone.0,
+                listener: self.standalone.1,
+                phase,
+                kind: error.kind(),
+            });
+        }
+    }
+    pub(super) fn upload_failure(&self, error: &BodyError) {
+        match self.slot() {
+            Some(slot) => slot.upload_failure(error),
+            None => self.failure(Phase::Body, error.error()),
         }
     }
 
@@ -76,20 +95,40 @@ impl Conn {
         stream: &mut S,
         deadline: Deadline,
         reading: bool,
+        op: impl FnMut(&mut S) -> io::Result<T>,
+    ) -> io::Result<T> {
+        match self.slot().filter(|slot| reading && slot.reading_head()) {
+            Some(slot) => {
+                let woken = || {
+                    slot.woken()
+                        .then(|| io::ErrorKind::ConnectionAborted.into())
+                };
+                self.watched(stream, deadline, reading, Some(&woken), op)
+            }
+            None => self.watched(stream, deadline, reading, None, op),
+        }
+    }
+
+    /// An attempt that also ends when `stop` has an error for it, looked at
+    /// once per read slice. The slice bounds the wait alone: bytes a read has
+    /// taken from the socket are delivered however long it took.
+    fn watched<S: Stream, T>(
+        &self,
+        stream: &mut S,
+        deadline: Deadline,
+        reading: bool,
+        stop: Option<&dyn Fn() -> Option<io::Error>>,
         mut op: impl FnMut(&mut S) -> io::Result<T>,
     ) -> io::Result<T> {
-        let head_reader = self.slot().filter(|slot| reading && slot.reading_head());
         crate::time::socket_attempt(
-            || {
-                if head_reader.is_some_and(Slot::woken) {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                self.left(deadline)
+            || match stop.and_then(|stop| stop()) {
+                Some(error) => Err(error),
+                None => self.left(deadline),
             },
             |budget| {
                 if reading {
                     let slice = self.config.read_slice.get();
-                    let budget = if head_reader.is_some() {
+                    let budget = if stop.is_some() {
                         budget.min(slice)
                     } else {
                         budget
@@ -166,6 +205,10 @@ impl Conn {
         }
         if let Some(slot) = self.slot() {
             slot.emit(ListenerEvent::LingerLimit { id: self.id() });
+        } else {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerLingerLimit {
+                id: self.id()
+            });
         }
         Ok(())
     }
@@ -349,7 +392,7 @@ impl Socket<Transport> {
         admission: crate::Admission,
         start: Instant,
     ) -> io::Result<Self> {
-        let mut io = Conn::new(cfg, admission.drain_timeout, start, Some(slot));
+        let mut io = Conn::new(cfg, admission.drain_timeout, start, Some(slot), (0, 0));
         let stream = Transport::open(&mut io, slot, admission.handshake_timeout)?;
         Ok(Self { stream, io })
     }
@@ -377,6 +420,16 @@ impl Socket<Transport> {
     }
     pub fn read(&self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {
         self.io.attempt(&mut &self.stream, d, true, |s| s.read(buf))
+    }
+    /// A read that gives up once `stop` has an error for it.
+    pub fn read_unless(
+        &self,
+        buf: &mut [u8],
+        d: Deadline,
+        stop: &dyn Fn() -> Option<io::Error>,
+    ) -> io::Result<usize> {
+        self.io
+            .watched(&mut &self.stream, d, true, Some(stop), |s| s.read(buf))
     }
     pub fn write(&self, data: &[u8], d: Deadline) -> io::Result<()> {
         self.io.output(&mut &self.stream, d, &[data])

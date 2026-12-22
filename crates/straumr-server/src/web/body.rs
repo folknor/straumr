@@ -2,7 +2,7 @@ use super::{Reader, drive};
 use crate::{
     BodyLimit,
     blocking::BodyError,
-    exchange::{BodyBudget, UploadFailure},
+    exchange::{BodyBudget, UploadState},
 };
 use futures_lite::{AsyncRead, AsyncReadExt, Stream, future::block_on, io::Cursor};
 use std::{
@@ -74,7 +74,7 @@ pub struct Body {
     pub(super) source: Option<Reader>,
     pub(super) budget: BodyBudget,
     pub(super) known: Option<u64>,
-    pub(super) failure: UploadFailure,
+    pub(super) state: Arc<UploadState>,
 }
 impl AsyncRead for Body {
     fn poll_read(
@@ -82,8 +82,8 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(failure) = self.failure.get() {
-            return Poll::Ready(Err(failure.error()));
+        if !self.state.open(!buf.is_empty())? {
+            return Poll::Ready(Ok(0));
         }
         let cap = self.budget.read_size(buf.len());
         let n = ready!(
@@ -95,11 +95,9 @@ impl AsyncRead for Body {
             .poll_read(cx, &mut buf[..cap])
         )?;
         if self.budget.take(n).is_err() {
-            return Poll::Ready(Err(self
-                .failure
-                .get_or_init(|| BodyError::TooLarge)
-                .error()));
+            return Poll::Ready(Err(self.state.fail(BodyError::TooLarge)));
         }
+        self.state.delivered(n)?;
         Poll::Ready(Ok(n))
     }
 }
@@ -112,12 +110,12 @@ impl From<Vec<u8>> for Body {
     }
 }
 impl Body {
-    pub(super) fn new(source: Reader, failure: UploadFailure) -> Self {
+    pub(super) fn new(source: Reader, state: Arc<UploadState>) -> Self {
         Self {
             source: Some(source),
             budget: BodyBudget::streaming(BodyLimit(u64::MAX)),
             known: None,
-            failure,
+            state,
         }
     }
     /// Read synchronously, in a synchronous handler or layer, or on a thread

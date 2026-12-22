@@ -79,7 +79,6 @@ fn waiting_drop_preserves_claimed_jobs() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn reset_during_wait_releases_admission() {
     exercise(End::Reset, false);
@@ -129,21 +128,19 @@ fn exercise(end: End, claim: bool) {
         })
         .unwrap()
     });
-    // On Linux closing with an unread interim reply resets the socket.
-    if end == End::Reset {
-        c.write_all(
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\nx",
-        )
-        .unwrap();
-    } else {
-        c.write_all(POST).unwrap();
-    }
+    c.write_all(POST).unwrap();
     queued.recv_timeout(TIME).unwrap();
     let claimed = claim.then(|| queue.lock().unwrap().take().unwrap());
     match end {
         End::Abort => stop.abort(),
         End::Deadline => {}
-        End::Reset => drop(c),
+        End::Reset => {
+            // Without lingering, a close resets the connection.
+            socket2::SockRef::from(&c)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(c);
+        }
         End::Reply => {
             claimed.as_ref().unwrap().1.send(()).unwrap();
             let mut out = Vec::new();

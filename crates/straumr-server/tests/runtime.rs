@@ -699,7 +699,7 @@ async fn handler_panic_reports_connection_identity() {
         if let Event::ServerPanicked {
             id,
             listener: LISTENER,
-            phase: ServerPhase::Connection,
+            phase: ServerPhase::Handler,
         } = event
         {
             PANICKED.store(id, Ordering::Relaxed);

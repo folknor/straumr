@@ -37,6 +37,7 @@ use super::{
 };
 use crate::{
     admission::{AcceptBackoff, AdmissionQueue, idle_victims},
+    blocking::{Cancelled, Phase},
     time::Deadline,
 };
 use futures_lite::FutureExt as _;
@@ -156,6 +157,7 @@ struct Socket<'a, S> {
     head: bool,
     id: u64,
     listener: usize,
+    phase: &'a mut Phase,
 }
 impl<S> Socket<'_, S> {
     fn finish_read(&mut self, result: io::Result<usize>) -> io::Result<usize> {
@@ -181,15 +183,25 @@ async fn timed<T>(
 }
 // One outer timer includes queueing, handshake, exchanges and any upgrade.
 // A connection timeout aborts the operation even while a handler is pending.
+// The flag beside an error says that the timeout caused it, which the error
+// alone, possibly one of the application's, could not prove.
 async fn bounded<T>(
     cfg: crate::TransportConfig,
     start: Instant,
     task: impl Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-    match cfg.connection_timeout {
-        Some(total) => timed(cfg.clocks.monotonic, Deadline::new(start, total), task).await,
-        None => task.await,
-    }
+) -> Result<T, (bool, io::Error)> {
+    let Some(total) = cfg.connection_timeout else {
+        return task.await.map_err(|e| (false, e));
+    };
+    let expired = |_| (true, io::Error::from(Cancelled::ConnectionDeadline));
+    let clock = cfg.clocks.monotonic;
+    let end = Deadline::new(start, total);
+    let done = timeout(end.left(clock()).map_err(expired)?, task)
+        .await
+        .map_err(|_| (true, Cancelled::ConnectionDeadline.into()))?
+        .map_err(|e| (false, e))?;
+    end.left(clock()).map_err(expired)?;
+    Ok(done)
 }
 
 async fn stopped(stop: &mut watch::Receiver<bool>) {
@@ -232,7 +244,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         .await
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
-        use straumr_diagnostics::{Event, ServerPhase, report};
+        use straumr_diagnostics::{Event, report};
+        *self.phase = Phase::Linger;
         let start = (self.cfg.transport.clocks.monotonic)();
         let policy = crate::blocking::transport::Closing::new(
             self.cfg.transport,
@@ -266,7 +279,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
                     report!(Event::ServerFailed {
                         id: self.id,
                         listener: self.listener,
-                        phase: ServerPhase::Linger,
+                        phase: Phase::Linger,
                         kind: error.kind(),
                     });
                     return Ok(());
@@ -276,18 +289,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         report!(Event::ServerLingerLimit { id: self.id });
         Ok(())
     }
-    async fn source(
-        &mut self,
-        r: &mut Source,
-        b: &mut [u8],
-        workers: &Arc<super::sync::Workers>,
-        threads: &Threads,
-        info: &ContextInfo,
-    ) -> io::Result<usize> {
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
         timed(
             self.cfg.transport.clocks.monotonic,
             Deadline::new((self.cfg.transport.clocks.monotonic)(), self.cfg.silence),
-            futures_lite::AsyncReadExt::read(r.reader(workers, threads, info), b),
+            futures_lite::AsyncReadExt::read(r.reader(), b),
         )
         .await
     }
@@ -297,13 +303,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     fn runtime(&self) -> Option<tokio::runtime::Handle> {
         Some(tokio::runtime::Handle::current())
     }
-    fn failure(&self, phase: crate::blocking::Phase, error: io::Error) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
-            id: self.id,
-            listener: self.listener,
-            phase,
-            kind: error.kind()
-        });
+    fn phase(&mut self, phase: Phase) {
+        *self.phase = phase;
     }
     fn stopping(&self) -> bool {
         *self.stop.borrow()
@@ -320,28 +321,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         true
     }
 }
+/// What a connection borrows from whoever accepted it.
+struct Host<'a> {
+    idle: &'a IdleRegistration,
+    can_upgrade: bool,
+    threads: &'a Threads,
+    phase: &'a mut Phase,
+}
 async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     app: &App,
     cfg: Config,
     mut info: ContextInfo,
-    idle_registration: &IdleRegistration,
-    can_upgrade: bool,
-    threads: &Threads,
+    host: Host<'_>,
 ) -> io::Result<Option<Upgraded<S>>> {
     let (_hold, rx) = watch::channel(false);
     let mut wire = Socket {
         stream,
         cfg,
         stop: info.shutdown.clone().unwrap_or(rx),
-        idle_registration,
-        can_upgrade,
+        idle_registration: host.idle,
+        can_upgrade: host.can_upgrade,
         idle: false,
         head: true,
         id: info.id,
         listener: info.listener,
+        phase: host.phase,
     };
-    let result = drive::drive(&mut wire, app, cfg, &mut info, threads).await?;
+    let result = drive::drive(&mut wire, app, cfg, &mut info, host.threads).await?;
     Ok(result.map(|(leftover, upgrade)| Upgraded {
         stream: wire.stream,
         leftover,
@@ -359,9 +366,21 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     bounded(
         cfg.transport,
         (cfg.transport.clocks.monotonic)(),
-        connection(stream, app, cfg, info, &idle, true, &Threads::shared()),
+        connection(
+            stream,
+            app,
+            cfg,
+            info,
+            Host {
+                idle: &idle,
+                can_upgrade: true,
+                threads: &Threads::shared(),
+                phase: &mut Phase::Setup,
+            },
+        ),
     )
     .await
+    .map_err(|(_, error)| error)
 }
 
 impl App {
@@ -592,7 +611,7 @@ impl Server {
         U: Fn(Upgraded<S>) -> G + Send + Sync + 'static,
         G: Future<Output = io::Result<()>> + Send,
     {
-        use straumr_diagnostics::{Event as Diagnostic, ServerPhase, report};
+        use straumr_diagnostics::{Event as Diagnostic, report};
         let Listeners(listeners) = listeners;
         if listeners.is_empty() || self.listener.checked_add(listeners.len() - 1).is_none() {
             return Err(io::Error::new(
@@ -685,10 +704,10 @@ impl Server {
             tasks.spawn(async move {
                 let idle = IdleRegistration::new(evict, id);
                 let _permit = permit;
-                let mut phase = ServerPhase::Setup;
+                let mut phase = Phase::Setup;
                 let result = std::panic::AssertUnwindSafe(bounded(cfg.transport, start, async {
                     stream.setup(tcp, cfg.transport.write_timeout)?;
-                    phase = ServerPhase::Handshake;
+                    phase = Phase::Handshake;
                     let ready = tokio::select! {
                         _ = stopped(&mut rx) => return Ok(()),
                         r = timed(cfg.transport.clocks.monotonic, Deadline::new(start, handshake), (hooks.0)(stream)) => r?,
@@ -698,12 +717,14 @@ impl Server {
                         tls: ready.tls,
                         ..info
                     };
-                    phase = ServerPhase::Connection;
-                    if let Some(up) =
-                        connection(ready.stream, &app, cfg, info, &idle, hooks.1.is_some(), &threads)
-                            .await?
-                    {
-                        phase = ServerPhase::Upgrade;
+                    let host = Host {
+                        idle: &idle,
+                        can_upgrade: hooks.1.is_some(),
+                        threads: &threads,
+                        phase: &mut phase,
+                    };
+                    if let Some(up) = connection(ready.stream, &app, cfg, info, host).await? {
+                        phase = Phase::Upgrade;
                         let callback = hooks.1.as_ref().ok_or(io::ErrorKind::Unsupported)?;
                         callback(up).await?;
                     }
@@ -713,10 +734,10 @@ impl Server {
                 .await;
                 match result {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => report!(Diagnostic::ServerFailed {
+                    Ok(Err((expired, error))) => report!(Diagnostic::ServerFailed {
                         id,
                         listener,
-                        phase,
+                        phase: if expired { Phase::Connection } else { phase },
                         kind: error.kind(),
                     }),
                     Err(_) => report!(Diagnostic::ServerPanicked {

@@ -77,7 +77,7 @@
 
 use crate::time::Deadline;
 
-/// The blocking handler returned a streaming or informational response.
+/// The blocking handler returned a streaming response.
 #[derive(Debug)]
 pub struct BufferedFinalRequired;
 
@@ -269,6 +269,7 @@ pub(crate) trait Final<S>: From<Response> {
         driver: &Driver,
         stream: &mut S,
         conn: &mut ServerConn,
+        exchange: &Exchange,
     ) -> io::Result<std::ops::ControlFlow<()>>;
 }
 
@@ -278,8 +279,9 @@ impl<S: Stream> Final<S> for Response {
         driver: &Driver,
         stream: &mut S,
         conn: &mut ServerConn,
+        exchange: &Exchange,
     ) -> io::Result<std::ops::ControlFlow<()>> {
-        driver.send(stream, conn, self)?;
+        driver.send(stream, conn, exchange, self)?;
         Ok(std::ops::ControlFlow::Continue(()))
     }
 }
@@ -299,6 +301,7 @@ impl Driver {
                 config.admission.drain_timeout,
                 start,
                 slot,
+                (0, 0),
             ),
             transport: None,
         }
@@ -343,7 +346,6 @@ impl Driver {
             Duration::MAX,
             self.config.transport.write_timeout,
             expect,
-            true,
         );
         let mut body = Vec::new();
         loop {
@@ -380,12 +382,15 @@ impl Driver {
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
+        exchange: &Exchange,
         response: Response,
     ) -> io::Result<()> {
         let deadline = self.io.write_deadline();
         let mut out = Vec::new();
         let date = self.io.date();
-        let candidate = if response.body_bytes().is_none() || response.status() == 101 {
+        let candidate = if exchange.hands_off(response.status()) {
+            Err(crate::HandoffRefused.into())
+        } else if response.body_bytes().is_none() {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 BufferedFinalRequired,
@@ -408,6 +413,7 @@ impl Driver {
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
+        exchange: &Exchange,
         error: HeadFailure,
     ) -> io::Result<()> {
         self.io.remaining()?;
@@ -419,7 +425,7 @@ impl Driver {
             return self.io.close(stream, false);
         };
         self.io.phase(Phase::Response);
-        self.send(stream, conn, response)?;
+        self.send(stream, conn, exchange, response)?;
         self.io.close(stream, true)
     }
 
@@ -439,7 +445,10 @@ impl Driver {
         let deadline = Deadline::new(start, config.body_timeout);
         self.io.phase(Phase::Body);
         let budget = BodyBudget::collection(config.collection_limit);
-        let body = if budget.admit(framing, None).is_err() {
+        let body = if framing == BodyFraming::None {
+            // Nothing to wait for, so no budget can run out.
+            Ok(Vec::new())
+        } else if budget.admit(framing, None).is_err() {
             Err(BodyError::TooLarge)
         } else {
             self.collect(stream, conn, deadline, budget, expect)?
@@ -450,9 +459,7 @@ impl Driver {
                 return Err(e);
             }
             Err(ref e) => {
-                if let Some(slot) = self.io.slot() {
-                    slot.upload_failure(e);
-                }
+                self.io.upload_failure(e);
             }
             Ok(_) => {}
         }
@@ -519,13 +526,20 @@ impl Driver {
                             if !crate::exchange::phase_timeout(&e) {
                                 return Err(e);
                             }
-                            return self.head_error(stream, &mut conn, HeadFailure::Timeout);
+                            return self.head_error(
+                                stream,
+                                &mut conn,
+                                &exchange,
+                                HeadFailure::Timeout,
+                            );
                         }
                         exchange.received(self.io.now());
                     }
                     Head::Again => continue,
                     Head::Close => return self.io.close(stream, false),
-                    Head::Failed(error) => return self.head_error(stream, &mut conn, error),
+                    Head::Failed(error) => {
+                        return self.head_error(stream, &mut conn, &exchange, error);
+                    }
                 }
             };
             let (response, early) = match decision {
@@ -541,7 +555,10 @@ impl Driver {
             );
             self.io.remaining()?;
             self.io.phase(Phase::Response);
-            if response.send(self, stream, &mut conn)?.is_break() {
+            if response
+                .send(self, stream, &mut conn, &exchange)?
+                .is_break()
+            {
                 return Ok(());
             }
             if let Some(discard) = exchange.finish(&conn, unread, self.io.now(), || {

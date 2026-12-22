@@ -370,7 +370,7 @@ fn standalone_web_socket_uses_one_connection_deadline() {
     };
     let mut stream = Script::new(GET);
     stream.delay[0] = ms(6);
-    let mut wire = transport::Socket::new(stream, &cfg);
+    let mut wire = transport::Socket::new(stream, &cfg, &Default::default());
     let request_budget = Deadline::new(clock(), ms(100));
     assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
     let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();

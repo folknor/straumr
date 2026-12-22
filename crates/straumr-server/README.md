@@ -54,7 +54,10 @@ unread input while retaining the write budget for shutdown. Under `exchange`,
 the callback server defaults to a single request with parser body limits.
 Web servers use `ExchangeConfig::streaming()` for persistent connections with
 per-route limits. Set `exchange.route_unknown_expectations` to pass unknown
-expectations to the handler. Otherwise the server answers 417.
+expectations to the handler. Otherwise the server answers 417. An expected
+`100 Continue` is sent when the body is wanted and none of it has arrived.
+A 101, or a 2xx to CONNECT, from a server that has nobody to give the
+connection to becomes a 500.
 
 All three drivers use `HeadErrors::Detailed` by default. Set `exchange.head_errors` to
 `HeadErrors::Empty` for empty error bodies and silent close on partial head
@@ -142,7 +145,15 @@ HTTP/1.1 and end at connection close on HTTP/1.0.
 `Reply::reader` streams from any `Read`, `Reply::writer` from a closure, and
 `Reply::events` does the same for server-sent events. When the driver must
 offload these sources, they share the application's `App::max_workers`
-limit with synchronous handlers and middleware.
+limit with synchronous handlers and middleware. The worker is reserved before
+the head goes out, so a reply that finds none is a 503 rather than a 200
+without its body.
+
+An upload counts as read once the handler has every byte of its declared
+length, or has read a chunked body to EOF. A reply sent before that closes the
+connection, cannot upgrade it, and takes the rest of the body away from
+whoever still holds it. How much of the upload had already arrived makes no
+difference.
 
 ```rust
 use std::time::Duration;

@@ -1,6 +1,6 @@
 //! Per-request decisions shared by the server drivers.
 use crate::{
-    BodyFraming, BodyLimit, BodyPlan, HttpDate, PeerError, Progress, Response, ServerConn,
+    BodyFraming, BodyLimit, BodyPlan, HttpDate, Method, PeerError, Progress, Response, ServerConn,
 };
 use crate::{
     ExchangeConfig, RequestHead, ServerEvent,
@@ -15,8 +15,29 @@ use std::{
 /// A connection cancellation must escape the exchange. Only local
 /// timeouts are eligible for a retry slice or a 408 response.
 pub(crate) fn phase_timeout(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::TimedOut
-        && !matches!(error.get_ref(), Some(cause) if cause.is::<crate::blocking::Cancelled>())
+    error.kind() == io::ErrorKind::TimedOut && !cancelled(error)
+}
+
+/// The connection itself is over, so there is nobody left to answer.
+pub(crate) fn cancelled(error: &io::Error) -> bool {
+    matches!(error.get_ref(), Some(cause) if cause.is::<crate::blocking::Cancelled>())
+}
+
+/// A handler answered with a 101, or a 2xx to CONNECT, that this driver
+/// cannot follow up. The client got a 500.
+#[derive(Debug)]
+pub struct HandoffRefused;
+
+impl std::fmt::Display for HandoffRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nobody can take the connection over from this driver")
+    }
+}
+impl std::error::Error for HandoffRefused {}
+impl From<HandoffRefused> for io::Error {
+    fn from(error: HandoffRefused) -> Self {
+        Self::new(io::ErrorKind::InvalidInput, error)
+    }
 }
 
 pub(crate) struct BodyBudget(u64);
@@ -148,6 +169,10 @@ pub(crate) struct Exchange {
     cfg: ExchangeConfig,
     deadline: Deadline,
     idle: bool,
+    /// The request being answered is a CONNECT. Kept here because the parser
+    /// forgets the method when the body of a request turns out malformed,
+    /// while a 2xx still tells the client that its tunnel is open.
+    connect: bool,
 }
 
 pub(crate) enum Head<'a> {
@@ -167,18 +192,26 @@ impl Exchange {
                 cfg,
                 deadline: Deadline::new(start, cfg.head_timeouts.head),
                 idle: false,
+                connect: false,
             },
             conn,
         )
     }
 
-    pub fn poll<'a>(&self, conn: &'a mut ServerConn, now: fn() -> Instant) -> io::Result<Head<'a>> {
+    pub fn poll<'a>(
+        &mut self,
+        conn: &'a mut ServerConn,
+        now: fn() -> Instant,
+    ) -> io::Result<Head<'a>> {
         let event = conn.poll();
         if self.deadline.left(now()).is_err() {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
-            Ok(ServerEvent::Request(head)) => Head::Call(head),
+            Ok(ServerEvent::Request(head)) => {
+                self.connect = head.method() == Method::CONNECT;
+                Head::Call(head)
+            }
             Ok(ServerEvent::NeedInput) => Head::Read(self.deadline),
             Ok(ServerEvent::RequestEnd) => Head::Again,
             Ok(ServerEvent::Closed) => Head::Close,
@@ -199,6 +232,18 @@ impl Exchange {
         if std::mem::take(&mut self.idle) {
             self.deadline = Deadline::new(now, self.cfg.head_timeouts.head);
         }
+    }
+
+    /// Whether a response with this status gives the connection to another
+    /// protocol: a 101, or a 2xx to CONNECT. A driver that has no taker for
+    /// it must refuse before the head is written.
+    pub fn hands_off(&self, status: crate::FinalStatus) -> bool {
+        let method = if self.connect {
+            Method::CONNECT
+        } else {
+            Method::GET
+        };
+        status.as_status().hands_off(&method)
     }
 
     pub fn before_reply(conn: &mut ServerConn, failed: bool, stopping: bool) -> bool {
@@ -222,6 +267,7 @@ impl Exchange {
         if !conn.persistence().is_keep_alive() || conn.is_upgraded() || !transition() {
             return Some(unread || buffered);
         }
+        self.connect = false;
         let timeouts = self.cfg.head_timeouts;
         let idle = timeouts.idle.filter(|_| !buffered);
         self.idle = idle.is_some();
@@ -290,13 +336,119 @@ impl BodyError {
     }
 }
 
+/// What the application did with the body of one request, shared by the body
+/// it holds and the driver that feeds it.
+///
+/// The parser runs ahead of the application by whatever happened to arrive
+/// together, so its own progress must not decide whether a connection can be
+/// reused or handed over: the answer would depend on packet boundaries.
 #[cfg(feature = "web")]
-pub(crate) type UploadFailure = std::sync::Arc<std::sync::OnceLock<BodyError>>;
+#[derive(Default)]
+pub(crate) struct UploadState {
+    failure: std::sync::OnceLock<BodyError>,
+    flow: std::sync::Mutex<UploadFlow>,
+    /// The upload's total deadline, for bytes and an end the driver had
+    /// already read when it passed.
+    total: Option<(Deadline, fn() -> Instant)>,
+}
+#[cfg(feature = "web")]
+#[derive(Default)]
+struct UploadFlow {
+    /// Declared bytes not delivered yet. None without a declared length.
+    left: Option<u64>,
+    /// Every declared byte was delivered, or the end was seen.
+    read: bool,
+    /// The exchange has moved on to its reply. In-process bodies stay open.
+    closed: bool,
+}
+
+#[cfg(feature = "web")]
+impl UploadState {
+    pub fn wire(framing: BodyFraming, total: Deadline, now: fn() -> Instant) -> Self {
+        Self {
+            flow: std::sync::Mutex::new(UploadFlow {
+                left: match framing {
+                    BodyFraming::Length(n) => Some(n),
+                    _ => None,
+                },
+                read: framing == BodyFraming::None,
+                closed: false,
+            }),
+            total: Some((total, now)),
+            ..Self::default()
+        }
+    }
+    pub fn total(&self) -> Deadline {
+        self.total
+            .map_or_else(|| Deadline::optional(Instant::now(), None), |(d, _)| d)
+    }
+    fn flow(&self) -> std::sync::MutexGuard<'_, UploadFlow> {
+        self.flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub fn failure(&self) -> Option<&BodyError> {
+        self.failure.get()
+    }
+    /// Record the first failure, unless the exchange no longer waits for one.
+    pub fn fail(&self, failure: BodyError) -> io::Error {
+        let flow = self.flow();
+        if flow.closed {
+            return io::ErrorKind::UnexpectedEof.into();
+        }
+        self.failure.get_or_init(|| failure).error()
+    }
+    /// Before a read: false if there is nothing to ask the source for, since
+    /// the body has ended or the caller has no room (`wanted`).
+    pub fn open(&self, wanted: bool) -> io::Result<bool> {
+        let flow = self.flow();
+        if flow.closed {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(failure) = self.failure() {
+            return Err(failure.error());
+        }
+        if flow.read || !wanted {
+            return Ok(false);
+        }
+        drop(flow);
+        if let Some((total, now)) = self.total
+            && total.left(now()).is_err()
+        {
+            return Err(self.fail(BodyError::Timeout));
+        }
+        Ok(true)
+    }
+    /// After a read into a nonempty buffer. Bytes that lost the race against
+    /// the end of the exchange are not delivered.
+    pub fn delivered(&self, n: usize) -> io::Result<()> {
+        let mut flow = self.flow();
+        if flow.closed {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(left) = &mut flow.left {
+            *left = left.saturating_sub(n as u64);
+        }
+        flow.read |= n == 0 || flow.left == Some(0);
+        Ok(())
+    }
+    /// The application has answered. What it did not read, it cannot read
+    /// any more, and the state no longer changes.
+    pub fn close(&self) {
+        if self.total.is_some() {
+            self.flow().closed = true;
+        }
+    }
+    pub fn finished(&self) -> bool {
+        self.failure().is_none() && self.flow().read
+    }
+}
 
 pub(crate) const BLOCK: usize = 16384;
 
-/// The parser and the upload timer advance together. Streaming consumers
-/// request Continue only when they need input. Collectors commit at admission.
+/// The parser and the upload timer advance together. Continue is asked for
+/// only once input is needed: content that came with the head answers the
+/// expectation by itself (RFC 9110 section 10.1.1).
 pub(crate) struct UploadPump {
     progress: usize,
     window: Duration,
@@ -304,7 +456,6 @@ pub(crate) struct UploadPump {
     total: Deadline,
     write: Duration,
     expect: bool,
-    eager: bool,
 }
 pub(crate) enum UploadStep<'a> {
     Continue(Deadline),
@@ -314,13 +465,7 @@ pub(crate) enum UploadStep<'a> {
 }
 
 impl UploadPump {
-    pub fn new(
-        total: Deadline,
-        window: Duration,
-        write: Duration,
-        expect: bool,
-        eager: bool,
-    ) -> Self {
+    pub fn new(total: Deadline, window: Duration, write: Duration, expect: bool) -> Self {
         Self {
             progress: 0,
             window,
@@ -328,7 +473,6 @@ impl UploadPump {
             total,
             write,
             expect,
-            eager,
         }
     }
     pub fn poll<'a>(
@@ -337,10 +481,6 @@ impl UploadPump {
         now: Instant,
     ) -> Result<UploadStep<'a>, BodyError> {
         let left = self.total.left(now).map_err(|_| BodyError::Timeout)?;
-        let interim = UploadStep::Continue(Deadline::new(now, self.write.min(left)));
-        if self.eager && std::mem::take(&mut self.expect) {
-            return Ok(interim);
-        }
         match conn.poll().map_err(BodyError::Malformed)? {
             ServerEvent::Body(bytes) => {
                 self.expect = false;
@@ -351,7 +491,9 @@ impl UploadPump {
                 }
                 Ok(UploadStep::Data(bytes))
             }
-            ServerEvent::NeedInput if std::mem::take(&mut self.expect) => Ok(interim),
+            ServerEvent::NeedInput if std::mem::take(&mut self.expect) => Ok(UploadStep::Continue(
+                Deadline::new(now, self.write.min(left)),
+            )),
             ServerEvent::NeedInput => {
                 Ok(UploadStep::Read(Deadline::new(now, self.window.min(left))))
             }

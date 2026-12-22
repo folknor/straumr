@@ -112,9 +112,16 @@ fn streaming_and_admission() {
             415,
         ),
     ] {
+        // Refused at the head. Where the chunks decide, whether a 100 goes out
+        // first depends on how they arrive.
+        let expect = if fields.contains("chunked") {
+            ""
+        } else {
+            "Expect: 100-continue\r\n"
+        };
         let out = wire(
             &app,
-            &format!("POST /{path} HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n{fields}"),
+            &format!("POST /{path} HTTP/1.1\r\nHost: a\r\n{expect}{fields}"),
         );
         assert!(
             out.starts_with(&format!("HTTP/1.1 {code}")) && !out.contains("100 Continue"),

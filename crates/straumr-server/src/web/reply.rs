@@ -1,14 +1,19 @@
 use super::{ContextInfo, Threads, Upgraded, blocking, sync};
 use crate::Response;
 use futures_lite::{AsyncRead, io::Cursor};
-use std::{any::Any, io, sync::Arc};
+use std::{
+    any::Any,
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex, PoisonError},
+};
+use straumr_http_core::BodyLength;
 
 pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 pub(super) type SyncReader = Box<dyn io::Read + Send>;
 pub(super) type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 #[cfg(feature = "compression")]
-type SourceTransform =
-    Box<dyn FnOnce(&Arc<sync::Workers>, &Threads, &ContextInfo) -> io::Result<Reader> + Send>;
+type SourceTransform = Box<dyn FnOnce(sync::Admitted) -> io::Result<Reader> + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
 type Opening = Box<
     dyn FnOnce(
@@ -27,21 +32,18 @@ pub(crate) enum Source {
     Transform(SourceTransform),
 }
 impl Source {
-    pub(super) fn into_async(
-        self,
-        workers: &Arc<sync::Workers>,
-        threads: &Threads,
-        info: &ContextInfo,
-    ) -> Reader {
-        self.try_into_async(workers, threads, info)
-            .unwrap_or_else(|error| Box::new(sync::FailedReader(error.kind())))
+    /// Whether this body needs a worker on a driver that can (`inline`) or
+    /// cannot run synchronous code in place.
+    pub(super) fn offloads(&self, inline: bool) -> bool {
+        match self {
+            Self::Async(_) => false,
+            Self::Blocking(_) | Self::Push(_) => !inline,
+            #[cfg(feature = "compression")]
+            Self::Transform(_) => true,
+        }
     }
-    pub(super) fn try_into_async(
-        self,
-        workers: &Arc<sync::Workers>,
-        threads: &Threads,
-        info: &ContextInfo,
-    ) -> io::Result<Reader> {
+    /// Start the body on the worker reserved for it.
+    pub(super) fn start(self, admitted: sync::Admitted) -> io::Result<Reader> {
         let producer = match self {
             Self::Async(reader) => return Ok(reader),
             Self::Blocking(mut reader) => {
@@ -54,25 +56,87 @@ impl Source {
             }
             Self::Push(producer) => producer,
             #[cfg(feature = "compression")]
-            Self::Transform(transform) => return transform(workers, threads, info),
+            Self::Transform(transform) => return transform(admitted),
         };
-        sync::pipe(producer, workers, threads, info)
+        sync::pipe(producer, admitted)
     }
-    pub(super) fn reader(
-        &mut self,
-        workers: &Arc<sync::Workers>,
-        threads: &Threads,
-        info: &ContextInfo,
-    ) -> &mut Reader {
-        if !matches!(self, Self::Async(_)) {
-            let empty = Self::Async(Box::new(futures_lite::io::empty()));
-            *self = Self::Async(std::mem::replace(self, empty).into_async(workers, threads, info));
-        }
+    pub(super) fn into_async(self, admitted: Option<sync::Admitted>) -> Reader {
+        let started = match (self, admitted) {
+            (Self::Async(reader), _) => return reader,
+            (source, Some(admitted)) => source.start(admitted),
+            (_, None) => Err(io::ErrorKind::WouldBlock.into()),
+        };
+        started.unwrap_or_else(|error| Box::new(sync::FailedReader(error.kind())))
+    }
+    /// Swap an offloaded source for the reader of its running producer.
+    pub(super) fn launch(&mut self, admitted: sync::Admitted) {
+        let empty = Self::Async(Box::new(futures_lite::io::empty()));
+        *self = Self::Async(std::mem::replace(self, empty).into_async(Some(admitted)));
+    }
+    /// The same for a body declared empty, which is checked before the head.
+    /// The first byte settles it, so nothing may wait for a second. A panic
+    /// is left in the returned place: no head is out yet, so it ends the
+    /// connection as it would have in place.
+    pub(super) fn launch_empty(&mut self, admitted: sync::Admitted) -> Panicked {
+        let panicked = Panicked::default();
+        let empty = Self::Async(Box::new(futures_lite::io::empty()));
+        let check: Producer = match std::mem::replace(self, empty) {
+            Self::Blocking(mut reader) => Box::new(move |_| {
+                loop {
+                    match reader.read(&mut [0]) {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        read => {
+                            return BodyLength::new(0).consume(read?).map_err(io::Error::other);
+                        }
+                    }
+                }
+            }),
+            Self::Push(producer) => Box::new(move |_| run_empty(producer)),
+            other => {
+                *self = other;
+                self.launch(admitted);
+                return panicked;
+            }
+        };
+        let left = Arc::clone(&panicked);
+        *self = Self::Push(Box::new(move |out| {
+            catch_unwind(AssertUnwindSafe(|| check(out))).unwrap_or_else(|panic| {
+                *left.lock().unwrap_or_else(PoisonError::into_inner) = Some(panic);
+                Err(io::ErrorKind::Other.into())
+            })
+        }));
+        self.launch(admitted);
+        panicked
+    }
+    pub(super) fn reader(&mut self) -> &mut Reader {
         match self {
             Self::Async(reader) => reader,
-            _ => unreachable!("converted above"),
+            _ => unreachable!("launched on its worker with the head"),
         }
     }
+}
+/// What a producer on another thread panicked with.
+pub(super) type Panicked = Arc<Mutex<Option<Box<dyn Any + Send>>>>;
+/// Run a producer that announced an empty body.
+pub(super) fn run_empty(producer: Producer) -> io::Result<()> {
+    struct Nothing {
+        error: Option<crate::UsageError>,
+    }
+    impl io::Write for Nothing {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            BodyLength::new(0)
+                .consume(data.len())
+                .inspect_err(|e| self.error = Some(*e))
+                .map_err(io::Error::other)?;
+            Ok(0)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Nothing { error: None };
+    producer(&mut sink)?;
+    sink.error.map_or(Ok(()), |e| Err(io::Error::other(e)))
 }
 pub(crate) enum Upgrade {
     State(Box<dyn Any + Send>),
@@ -112,7 +176,7 @@ pub struct Reply {
     pub(super) body: ReplyBody,
     pub(super) error: Option<io::Error>,
     pub(super) failure: Option<RequestFailure>,
-    pub(super) offload: Option<(Arc<sync::Workers>, Threads, ContextInfo)>,
+    pub(super) offload: Option<sync::Offload>,
 }
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
@@ -209,14 +273,16 @@ impl Reply {
     ) -> Self {
         Self::body(head, len, Source::Blocking(Box::new(reader)))
     }
-    /// Write the body from a closure, which runs once the head is sent. Bytes
+    /// Write the body from a closure, which runs once the head is accepted. Bytes
     /// leave in blocks, or earlier with `flush`. If the closure fails, panics
     /// or writes another length than `len`, the client sees a cut-off body.
     /// HEAD requests never run it.
     ///
     /// On [`blocking::Server`] it runs on the connection's thread. Other
     /// drivers give it a thread, which learns from a failing write that the
-    /// peer has left, so write a heartbeat during quiet periods.
+    /// peer has left, so write a heartbeat during quiet periods. With every
+    /// one of [`App::max_workers`](super::App::max_workers) busy the client
+    /// gets a 503 instead.
     ///
     /// ```
     /// use std::io::Write;
@@ -338,14 +404,21 @@ impl Reply {
     pub fn into_reader(mut self) -> impl AsyncRead + Unpin + Send {
         static WORKERS: std::sync::LazyLock<Arc<sync::Workers>> =
             std::sync::LazyLock::new(Arc::default);
+        let own = || sync::Offload {
+            workers: Arc::clone(&WORKERS),
+            threads: Threads::shared(),
+            info: ContextInfo::default(),
+        };
         match self.body {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
                 Box::new(Cursor::new(self.response.take_body().unwrap())) as Reader
             }
-            ReplyBody::Stream(source) => match self.offload {
-                Some((workers, threads, info)) => source.into_async(&workers, &threads, &info),
-                None => source.into_async(&WORKERS, &Threads::shared(), &ContextInfo::default()),
-            },
+            ReplyBody::Stream(source) => {
+                let admitted = source
+                    .offloads(false)
+                    .then(|| self.offload.unwrap_or_else(own).admit());
+                source.into_async(admitted.flatten())
+            }
         }
     }
     #[cfg(feature = "json")]

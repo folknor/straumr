@@ -27,8 +27,9 @@
 //! [Reply::disconnect] to close the socket before the final response, and add
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
 use crate::{
-    BodyPlan, OwnedRequestHead, PeerError, Response, ServerConn,
+    BodyPlan, OwnedRequestHead, Response, ServerConn,
     blocking::{BodyError, Config, Context, Decision, Driver, Final, Server, ShutdownHandle},
+    exchange::Exchange,
 };
 use std::{
     io,
@@ -80,6 +81,7 @@ pub struct Reply {
     chunk_delay: Duration,
     cut_off: Option<usize>,
     reset: bool,
+    hand_off: bool,
 }
 
 impl Reply {
@@ -91,6 +93,7 @@ impl Reply {
             chunk_delay: Duration::ZERO,
             cut_off: None,
             reset: false,
+            hand_off: false,
         }
     }
 
@@ -149,11 +152,21 @@ impl Reply {
         self
     }
 
+    /// Send a scripted 101, or a 2xx to CONNECT, and close where the other
+    /// protocol would begin: a tunnel that dies as soon as it opens. Without
+    /// this, such a response is answered 500 like any other the stub cannot
+    /// honour, and so is a response marked with it that hands nothing off.
+    pub fn hand_off(mut self) -> Self {
+        self.hand_off = true;
+        self
+    }
+
     fn reply(
         self,
         driver: &Driver,
         stream: &mut &TcpStream,
         conn: &mut ServerConn,
+        exchange: &Exchange,
     ) -> io::Result<ControlFlow<()>> {
         let deadline = driver.io.write_deadline();
         let pause = |delay: Duration| -> io::Result<()> {
@@ -167,10 +180,15 @@ impl Reply {
         let Some(response) = self.response else {
             return Ok(ControlFlow::Break(()));
         };
+        let candidate = if self.hand_off == exchange.hands_off(response.status()) {
+            Ok(response)
+        } else {
+            Err(crate::HandoffRefused.into())
+        };
         let date = driver.io.date();
         let mut out = Vec::new();
         let (plan, response) =
-            crate::exchange::head_out(conn, Ok(response), &date, &mut out, |error| {
+            crate::exchange::head_out(conn, candidate, &date, &mut out, |error| {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
                     kind: error.kind(),
                 });
@@ -230,9 +248,10 @@ impl Final<&TcpStream> for Reply {
         driver: &Driver,
         stream: &mut &TcpStream,
         conn: &mut ServerConn,
+        exchange: &Exchange,
     ) -> io::Result<ControlFlow<()>> {
         let reset = self.reset;
-        let result = self.reply(driver, stream, conn);
+        let result = self.reply(driver, stream, conn, exchange);
         if reset {
             // A normal half-close would turn the intended reset into a FIN.
             rustix::net::sockopt::set_socket_linger(*stream, Some(Duration::ZERO))?;
@@ -437,11 +456,7 @@ impl<'a> Incomplete<'a> {
             Ok(body) => body,
             Err(error) => {
                 self.cause = error.io_kind();
-                return Reply::new(match error {
-                    BodyError::TooLarge => Response::from_error(&PeerError::BodyTooLarge),
-                    BodyError::Malformed(error) => Response::from_error(&error),
-                    other => Response::new(other.status()),
-                });
+                return Reply::new(Response::new(error.status()));
             }
         };
         let call = Call { head, body };
