@@ -1078,7 +1078,9 @@ fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, FetchFailure> {
     use FetchFailure::Failed;
-    use straumr_http::{BlockingClient, Config, ErrorKind, Redirect, Request, http::header};
+    use straumr_http::{
+        BlockingClient, Config, ErrorKind, LimitKind, Redirect, Request, http::header,
+    };
     if budget.expired() {
         return Err(Failed(crate::PacFetchFailure::Deadline));
     }
@@ -1158,7 +1160,7 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, Fetch
     let bytes = response.bytes().map_err(|error| {
         Failed(match error.kind() {
             ErrorKind::TotalTimeout => crate::PacFetchFailure::Deadline,
-            ErrorKind::Limit => crate::PacFetchFailure::TooLong,
+            ErrorKind::Limit(LimitKind::DecodedBody) => crate::PacFetchFailure::TooLong,
             _ => crate::PacFetchFailure::Failed,
         })
     })?;

@@ -6,6 +6,11 @@ use straumr_http_core::h2::{
     hpack::HeaderField,
 };
 
+/// The least that the encoded fields of one response may take. With the smallest
+/// list size a peer is still told of a list that is too long, by a reset of its
+/// stream and not of the connection.
+const FIELD_BLOCK: u32 = 64 * 1024;
+
 pub(super) struct H2Engine {
     conn: conn::ClientConn,
     limit: usize,
@@ -26,7 +31,10 @@ impl H2Engine {
                     .connection_window(cfg.limits.h2_connection_window)
                     .adaptive_window(true)
                     .max_interim(cfg.limits.interim)
-                    .max_header_list_size(cfg.limits.h2_response_header_list_size),
+                    .max_header_list_size(cfg.limits.h2_response_header_list_size)
+                    // The field blocks are bounded before they are decoded too.
+                    // That must not refuse what the setting allows.
+                    .max_header_block(FIELD_BLOCK.max(cfg.limits.h2_response_header_list_size)),
             ),
             limit: cfg.limits.h2_streams,
             quiet: now,
@@ -147,7 +155,8 @@ impl Engine for H2Engine {
                     conn::SendError::GoingAway | conn::SendError::Closed => {
                         ErrorKind::ConnectionClosed
                     }
-                    _ => ErrorKind::Invalid,
+                    conn::SendError::Field(_) => ErrorKind::Invalid,
+                    _ => ErrorKind::Local(LocalKind::Invariant),
                 };
                 Error::with_source(kind, e)
             })?;
@@ -156,9 +165,14 @@ impl Engine for H2Engine {
     }
 
     fn send(&mut self, stream: StreamId, bytes: &[u8], last: bool) -> Result<usize> {
-        self.conn
-            .send_data(stream, bytes, last)
-            .map_err(|_| Error::new(ErrorKind::Upload))
+        self.conn.send_data(stream, bytes, last).map_err(|e| {
+            let kind = match e {
+                conn::SendError::Closed | conn::SendError::UnknownStream => ErrorKind::Transport,
+                // The reader is held to the length.
+                _ => ErrorKind::Local(LocalKind::Invariant),
+            };
+            Error::with_source(kind, e)
+        })
     }
 
     fn poll<'a>(
@@ -166,10 +180,15 @@ impl Engine for H2Engine {
         _: bool,
         seen: &mut dyn FnMut(StreamId),
     ) -> Result<Step<'a, StreamId>> {
-        let Some(event) = self
-            .conn
-            .poll()
-            .map_err(|e| Error::with_source(ErrorKind::Protocol, e))?
+        let Some(event) = self.conn.poll().map_err(|e| {
+            let kind = match e.kind() {
+                conn::ConnErrorKind::HeaderBlockTooLarge => {
+                    ErrorKind::Limit(LimitKind::ResponseHeaderList)
+                }
+                _ => ErrorKind::Protocol,
+            };
+            Error::with_source(kind, e)
+        })?
         else {
             return Ok(Step::NeedInput);
         };
@@ -220,7 +239,12 @@ impl Engine for H2Engine {
             Event::Trailers { stream, .. } => Step::Exchange(stream, ExchangeEvent::End),
             Event::Rejected { stream, reason } => {
                 let kind = match reason {
-                    conn::Rejection::TooManyInterim => ErrorKind::Limit,
+                    conn::Rejection::TooManyInterim => {
+                        ErrorKind::Limit(LimitKind::InterimResponses)
+                    }
+                    conn::Rejection::HeadersTooLarge => {
+                        ErrorKind::Limit(LimitKind::ResponseHeaderList)
+                    }
                     _ => ErrorKind::Protocol,
                 };
                 Step::Exchange(
@@ -292,7 +316,7 @@ impl Engine for H2Engine {
             }
             conn::Probe::Finished => Ok(Deadline::NEVER),
             // A probe is only ever sent above, with its deadline.
-            conn::Probe::Outstanding => Err(Error::new(ErrorKind::Protocol)),
+            conn::Probe::Outstanding => Err(Error::invariant()),
         }
     }
 }
@@ -451,6 +475,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn what_send_refuses_is_never_the_readers_fault() {
+        let engine = || {
+            let mut engine = H2Engine::new(&Config::default(), Instant::now());
+            let request = Request::new(Method::POST, "https://example.com/").unwrap();
+            let request = request.body(Body::bytes(b"abc"));
+            let host = OriginHost::from_url(request.url.clone()).unwrap();
+            let upload = engine.begin(&request, host.authority()).unwrap().1.unwrap();
+            (engine, upload)
+        };
+        let invariant = ErrorKind::Local(LocalKind::Invariant);
+        let (mut long, upload) = engine();
+        let error = long.send(upload, b"abcd", true).unwrap_err();
+        assert_eq!(error.kind(), invariant);
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .is::<conn::SendError>()
+        );
+        long.send(upload, b"abc", true).unwrap();
+        assert_eq!(long.send(upload, b"", true).unwrap_err().kind(), invariant);
+        let (mut reset, upload) = engine();
+        reset.reset(upload);
+        let gone = reset.send(upload, b"abc", true).unwrap_err();
+        assert_eq!(gone.kind(), ErrorKind::Transport);
+        let (mut closed, upload) = engine();
+        closed.conn.close(ErrorCode::NO_ERROR);
+        let gone = closed.send(upload, b"abc", true).unwrap_err();
+        assert_eq!(gone.kind(), ErrorKind::Transport);
+    }
+
     /// A response that cannot be used fails its own stream only, and what its
     /// head put into the compression table is there for the next one.
     #[test]
@@ -458,10 +513,11 @@ mod tests {
         // Longer than a name can be in `HeaderMap`. With Huffman coding, in
         // which an `a` takes five bits, it is smaller on the wire.
         let long = vec![b'a'; 1 << 16];
-        for (name, value) in [
-            (&b"b"[..], &b"x\x01y"[..]),
-            (&b"b"[..], b"\x7f"),
-            (&long, b""),
+        let limit = ErrorKind::Limit(LimitKind::HeaderMap);
+        for (name, value, kind) in [
+            (&b"b"[..], &b"x\x01y"[..], ErrorKind::Protocol),
+            (&b"b"[..], b"\x7f", ErrorKind::Protocol),
+            (&long, b"", limit),
         ] {
             let now = Instant::now();
             let mut cfg = Config::default();
@@ -517,7 +573,7 @@ mod tests {
                         // The core's own reset, of an exchange that is over.
                         Step::Exchange(key, _) if seen.iter().any(|(k, _)| *k == key.value()) => {}
                         Step::Exchange(key, ExchangeEvent::Failed { error, .. }) => {
-                            assert_eq!(error.kind(), ErrorKind::Protocol, "{error:?}");
+                            assert_eq!(error.kind(), kind, "{error:?}");
                             seen.push((key.value(), None));
                         }
                         Step::Exchange(key, ExchangeEvent::Head { headers, .. }) => {

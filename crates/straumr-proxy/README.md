@@ -44,7 +44,10 @@ the memory of refused logins and proxies that are down that given to
 use the operating system's.
 A 407 from a forward proxy or CONNECT maps to `ProxyAuthenticationRequired`
 or `ProxyAuthenticationRejected`. The HTTP error exposes the original
-`straumr_proxy::Error` through `std::error::Error::source`. No request is replayed. The first use of
+`straumr_proxy::Error` through `std::error::Error::source`. A failure of TLS keeps
+its owner: `ProxyTls` for that with an `https` proxy, also while the tunnel is
+asked for and under a plain HTTP request, and `OriginTls` for that with the origin.
+Both have it in `tls()`. No request is replayed. The first use of
 a password serializes other attempts until the proxy returns a final head,
 which may wait on the origin. A 407 inside a tunnel is an origin response.
 The socket and TLS adapters come from straumr-http even when the `http-connector`
@@ -193,7 +196,10 @@ verdict unchanged.
 `ResolverBuilder::login` supplies a default for routes without credentials.
 The first entry matching the exact scheme, host and port wins.
 
-Negotiate and NTLM take a `LoginProvider`. `Sspi` is the one for Windows.
+Negotiate and NTLM take a `LoginProvider`. Its `LoginError` says something about
+the login only where a variant does. The error of anything else, a connection that
+the provider made itself included, is `LoginError::Other`, which is what `?` makes of an error of this crate, and
+reaches the caller as `Error::LoginProvider`. `Sspi` is the one for Windows.
 `Ntlm` computes NTLMv2 in Rust on every platform, from the proxy's
 credentials written `DOMAIN\user`; it never sends NTLMv1 or LM. Both log in
 only to the proxies their policy names, and over plain HTTP only if told to.
@@ -207,8 +213,9 @@ The next route is tried when a proxy never sends a byte: it could not be
 reached, or the connection failed or went silent before it answered. A
 refusal, a broken reply and a failed TLS handshake with a proxy that answered
 are final. So is every failure on this side: a TLS policy that cannot build a
-session (`Error::ProxyTlsSetup`, before the proxy is dialled, as when the
-roots fail to load), a TLS handshake that fails here before the proxy sends
+session (`Error::ProxyTlsSetup` and, under an HTTP client,
+`Error::OriginTlsSetup`, before the dial that it is for, as when the roots fail
+to load), a TLS handshake that fails here before the proxy sends
 anything, and a deadline that runs out while this side is still working, such
 as waiting for a login slot or verifying a certificate. An address that there
 was no time left to try counts for nothing: a dial that the time cut short

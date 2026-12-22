@@ -29,9 +29,14 @@ impl Body {
             source: Source::Bytes(bytes.into()),
         }
     }
+    /// Reads from `reader` as the connection takes it. That can happen in the task
+    /// that drives the connection, and so can the drop of a reader whose request
+    /// is over. Neither may block: least of all may it wait for another request of
+    /// the same client, which can need this very connection or its place. See
+    /// [`Self::reader`] for one that blocks as it reads.
     pub fn stream(reader: impl AsyncRead + Unpin + Send + 'static, length: Option<u64>) -> Self {
         Self {
-            source: Source::Stream(Box::new(reader)),
+            source: Source::Stream(Box::new(Guarded(Some(reader)))),
             length,
         }
     }
@@ -74,6 +79,42 @@ impl Body {
         matches!(&self.source,Source::Bytes(b) if b.is_empty())
     }
 }
+/// The caller's reader. It goes wherever its request is dropped: with an answer
+/// under way, beside other readers, in a task that is being taken down. A panic
+/// there would cost other requests their answers, and a second one the process.
+/// The panic hook has told of it by the time it is stopped here.
+struct Guarded<R>(Option<R>);
+impl<R> Drop for Guarded<R> {
+    fn drop(&mut self) {
+        let reader = self.0.take();
+        let go = std::panic::AssertUnwindSafe(|| drop(reader));
+        drop(std::panic::catch_unwind(go));
+    }
+}
+impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.0 {
+            Some(reader) => Pin::new(reader).poll_read(cx, buf),
+            None => Poll::Ready(Ok(0)),
+        }
+    }
+}
+
+/// Only [`Checked`] says this. The reader's own error can look like a
+/// [`BodyMismatch`] too, and is about something else.
+#[derive(Debug)]
+pub(crate) struct Missed(pub(crate) BodyMismatch);
+impl std::fmt::Display for Missed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Missed {}
+
 struct Checked {
     source: Reader,
     left: Option<u64>,
@@ -94,18 +135,27 @@ impl AsyncRead for Checked {
         let Some(left) = self.left else {
             return Pin::new(&mut self.source).poll_read(cx, buf);
         };
+        let missed = |mismatch| {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                Missed(mismatch),
+            )))
+        };
         if left == 0 && self.last.is_none() {
             let n = std::task::ready!(Pin::new(&mut self.source).poll_read(cx, &mut [0]))?;
-            return Poll::Ready(if n == 0 {
-                Ok(0)
+            return if n == 0 {
+                Poll::Ready(Ok(0))
             } else {
-                Err(io::Error::other(Error::new(ErrorKind::Upload)))
-            });
+                missed(BodyMismatch::Long)
+            };
         }
         if self.last.is_none() {
             let n = std::task::ready!(Pin::new(&mut self.source).poll_read(cx, buf))?;
-            if n == 0 || n as u64 > left {
-                return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Upload))));
+            if n == 0 {
+                return missed(BodyMismatch::Short);
+            }
+            if n as u64 > left {
+                return missed(BodyMismatch::Long);
             }
             self.left = Some(left - n as u64);
             if (n as u64) < left {
@@ -118,7 +168,7 @@ impl AsyncRead for Checked {
         }
         let n = std::task::ready!(Pin::new(&mut self.source).poll_read(cx, &mut [0]))?;
         if n != 0 {
-            return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Upload))));
+            return missed(BodyMismatch::Long);
         }
         buf[0] = self.last.take().unwrap();
         self.source = Box::new(futures_lite::io::empty());
@@ -154,11 +204,11 @@ impl Multipart {
     ) -> Result<Self> {
         fn quote(s: &str) -> Result<String> {
             if s.chars().any(char::is_control) {
-                return Err(Error::new(ErrorKind::Invalid));
+                return Err(Error::invalid(InvalidRequest::PartName));
             }
             Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
         }
-        HeaderValue::from_str(mime).map_err(|_| Error::new(ErrorKind::Invalid))?;
+        HeaderValue::from_str(mime).map_err(|_| Error::invalid(InvalidRequest::PartType))?;
         let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(name)?);
         if let Some(file) = filename {
             head.push_str(&format!("; filename=\"{}\"", quote(file)?));
@@ -178,7 +228,7 @@ impl Multipart {
                             straumr_diagnostics::Event::EntropyUnavailable
                         );
                     })
-                    .map_err(|_| Error::new(ErrorKind::RandomUnavailable))?;
+                    .map_err(|e| Error::with_source(ErrorKind::Local(LocalKind::Random), e))?;
                 salt
             }
         };

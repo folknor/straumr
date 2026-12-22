@@ -68,7 +68,7 @@ impl Home {
                 std::thread::Builder::new()
                     .name("straumr-http".into())
                     .spawn(move || futures_lite::future::block_on(task))
-                    .map_err(|e| Error::with_source(ErrorKind::Spawn, e))?;
+                    .map_err(|e| Error::with_source(ErrorKind::Local(LocalKind::Thread), e))?;
             }
             #[cfg(feature = "tokio")]
             Self::Runtime(runtime) => {

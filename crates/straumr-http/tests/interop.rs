@@ -148,7 +148,7 @@ fn interop_compression() {
             req.decoded_limit = Some(DecodedBytes(1024));
             assert_eq!(
                 c.send(req).unwrap().bytes().unwrap_err().kind(),
-                ErrorKind::Limit
+                ErrorKind::Limit(LimitKind::DecodedBody)
             );
         }
         assert_eq!(
@@ -159,7 +159,7 @@ fn interop_compression() {
         req.decoded_limit = Some(DecodedBytes(1024));
         assert_eq!(
             c.send(req).unwrap().bytes().unwrap_err().kind(),
-            ErrorKind::Limit
+            ErrorKind::Limit(LimitKind::DecodedBody)
         );
     });
 }
@@ -412,16 +412,18 @@ lines.on("close",()=>process.exit(0))
         let mozilla = TlsPolicy::with_roots(RootCertStore::mozilla());
         cfg.connector = Arc::new(Direct(mozilla));
         let refused = BlockingClient::new(cfg.clone()).send(peer.get("/"));
-        assert_eq!(
-            refused.err().map(|e| e.kind()),
-            Some(ErrorKind::OriginCertificate(AlertDescription::UnknownCa))
-        );
+        let alert = |error: Error| {
+            assert_eq!(error.kind(), ErrorKind::OriginCertificate);
+            error.tls().unwrap().1.certificate().unwrap().alert()
+        };
+        assert_eq!(refused.err().map(alert), Some(AlertDescription::UnknownCa));
         cfg.connector = Arc::new(Direct(TlsPolicy::with_roots(roots.clone())));
         let c = BlockingClient::new(cfg.clone());
-        assert!(matches!(
-            c.send(Request::get("https://wrong.invalid/").unwrap()),
-            Err(e) if e.kind() == ErrorKind::OriginCertificate(AlertDescription::BadCertificate)
-        ));
+        let wrong = c.send(Request::get("https://wrong.invalid/").unwrap());
+        assert_eq!(
+            wrong.err().map(alert),
+            Some(AlertDescription::BadCertificate)
+        );
         let r = c.send(peer.get("/")).unwrap();
         assert_eq!(r.protocol, protocol);
         assert_eq!(r.text().unwrap(), "hello");

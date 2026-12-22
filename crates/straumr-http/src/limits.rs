@@ -1,4 +1,5 @@
 //! Defaults and bounds for the HTTP client driver.
+use crate::{LimitKind, ResumeError};
 
 /// Upper bound on bytes moved by one body read or pump operation.
 pub(crate) const BODY_BLOCK: usize = 16 * 1024;
@@ -30,17 +31,20 @@ pub struct DecodedBytes(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferedBytes(pub u64);
 
+/// What a caller reads of a body went over a limit, or missed the length of the
+/// range it is.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BodyFailure {
-    Limit,
-    Short,
-    Over,
+    Limit(LimitKind),
+    Range(ResumeError),
 }
 
 /// One cursor against both the caller's ceiling and an exact range length.
 pub(crate) struct BodyBudget {
     read: u64,
-    limit: DecodedBytes,
+    /// The lower of the two limits in force, and which one it is.
+    limit: u64,
+    kind: LimitKind,
     exact: Option<u64>,
     buffered: BufferedBytes,
 }
@@ -49,37 +53,45 @@ impl BodyBudget {
     pub(crate) fn new(limit: DecodedBytes, exact: Option<u64>, buffered: BufferedBytes) -> Self {
         Self {
             read: 0,
-            limit,
+            limit: limit.0,
+            kind: LimitKind::DecodedBody,
             exact,
             buffered,
         }
     }
 
     pub(crate) fn collecting(&mut self) {
-        self.limit.0 = self.limit.0.min(self.read.saturating_add(self.buffered.0));
+        let end = self.read.saturating_add(self.buffered.0);
+        // If both end together it takes more than a larger buffer.
+        if end < self.limit {
+            (self.limit, self.kind) = (end, LimitKind::BufferedBody);
+        }
     }
 
+    /// One byte past the nearer end, to see that there is none.
     pub(crate) fn probe(&self) -> usize {
-        let end = self.limit.0.min(self.exact.unwrap_or(u64::MAX));
+        let end = self.limit.min(self.exact.unwrap_or(u64::MAX));
         usize::try_from((end - self.read).saturating_add(1))
             .unwrap_or(usize::MAX)
             .min(BODY_BLOCK)
     }
 
     pub(crate) fn accept(&mut self, n: usize) -> Result<(), BodyFailure> {
-        if n as u64 > self.limit.0 - self.read {
-            return Err(BodyFailure::Limit);
-        }
-        let read = self.read + n as u64;
-        if let Some(exact) = self.exact {
-            if read > exact {
-                return Err(BodyFailure::Over);
+        let n = n as u64;
+        // A body that goes on after its range is at fault itself, and no higher
+        // limit would help, unless the limit is below the range.
+        let over = |end: u64| n > end - self.read;
+        match self.exact {
+            Some(exact) if exact <= self.limit && over(exact) => {
+                return Err(BodyFailure::Range(ResumeError::TooLong));
             }
-            if n == 0 && read < exact {
-                return Err(BodyFailure::Short);
+            _ if over(self.limit) => return Err(BodyFailure::Limit(self.kind)),
+            Some(exact) if n == 0 && self.read < exact => {
+                return Err(BodyFailure::Range(ResumeError::TooShort));
             }
+            _ => {}
         }
-        self.read = read;
+        self.read += n;
         Ok(())
     }
 }
@@ -157,25 +169,46 @@ mod tests {
 
     #[test]
     fn budget_probes_eof_and_distinguishes_resume_failures() {
+        let short = || Err(BodyFailure::Range(ResumeError::TooShort));
+        let long = || Err(BodyFailure::Range(ResumeError::TooLong));
+        let limit = |kind| Err(BodyFailure::Limit(kind));
         let budget = |limit| BodyBudget::new(DecodedBytes(limit), Some(4), BufferedBytes(2));
-        let mut short = budget(3);
-        assert_eq!(short.probe(), 4);
-        short.accept(3).unwrap();
-        assert_eq!(short.probe(), 1);
-        assert_eq!(short.accept(0), Err(BodyFailure::Short));
+        let mut cut = budget(3);
+        assert_eq!(cut.probe(), 4);
+        cut.accept(3).unwrap();
+        assert_eq!(cut.probe(), 1);
+        assert_eq!(cut.accept(0), short());
 
         let mut exact = budget(u64::MAX);
         assert_eq!(exact.probe(), 5);
         exact.accept(4).unwrap();
         assert_eq!(exact.probe(), 1);
         exact.accept(0).unwrap();
-        assert_eq!(budget(5).accept(5), Err(BodyFailure::Over));
-        assert_eq!(budget(4).accept(5), Err(BodyFailure::Limit));
+        // The range is what it goes over, also where the limit is as long.
+        assert_eq!(budget(5).accept(5), long());
+        assert_eq!(budget(4).accept(5), long());
+        assert_eq!(budget(3).accept(4), limit(LimitKind::DecodedBody));
 
         let mut buffered = budget(9);
         buffered.accept(1).unwrap();
         buffered.collecting();
         assert_eq!(buffered.probe(), 3);
-        assert_eq!(buffered.accept(3), Err(BodyFailure::Limit));
+        assert_eq!(buffered.accept(3), limit(LimitKind::BufferedBody));
+
+        let whole = |limit, buffered| {
+            let mut budget = BodyBudget::new(DecodedBytes(limit), None, BufferedBytes(buffered));
+            budget.accept(1).unwrap();
+            budget.collecting();
+            budget
+        };
+        assert_eq!(whole(4, 2).accept(3), limit(LimitKind::BufferedBody));
+        // Both end at the same byte.
+        assert_eq!(whole(3, 2).accept(3), limit(LimitKind::DecodedBody));
+        assert_eq!(whole(2, 2).accept(3), limit(LimitKind::DecodedBody));
+        assert_eq!(whole(u64::MAX, u64::MAX).accept(3), Ok(()));
+        let mut none = BodyBudget::new(DecodedBytes(9), Some(0), BufferedBytes(9));
+        assert_eq!(none.probe(), 1);
+        none.accept(0).unwrap();
+        assert_eq!(none.accept(1), long());
     }
 }

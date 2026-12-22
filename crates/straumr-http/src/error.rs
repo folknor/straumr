@@ -1,8 +1,10 @@
-use crate::StatusCode;
-use std::{io, sync::Arc};
+use crate::{StatusCode, shown::Known, tls::TlsPeer};
+use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_http_core::h2::{self, frame::StreamId};
+use straumr_tls::tls;
 
 /// The phase in which a connection attempt failed.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectStage {
     /// Resolving the origin address.
@@ -33,26 +35,92 @@ pub enum PoolLimit {
     Streams,
 }
 
+/// The limit of this client that something was over, named after its setting in
+/// [`Config`](crate::Config) where it has one.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitKind {
+    /// [`ClientLimits::url_bytes`](crate::ClientLimits::url_bytes).
+    UrlBytes,
+    /// [`ClientLimits::request_fields`](crate::ClientLimits::request_fields).
+    RequestFields,
+    /// [`ClientLimits::request_field_bytes`](crate::ClientLimits::request_field_bytes).
+    RequestFieldBytes,
+    /// More fields than a [`HeaderMap`](crate::HeaderMap) holds, or a longer
+    /// name, in a request or a response. Not a setting.
+    HeaderMap,
+    /// [`ClientLimits::interim`](crate::ClientLimits::interim).
+    InterimResponses,
+    /// [`ClientLimits::h1_response_head_bytes`](crate::ClientLimits::h1_response_head_bytes).
+    /// It bounds as well the trailer section, all interim heads together and the
+    /// chunk extensions of an HTTP/1.1 response.
+    ResponseHeadBytes,
+    /// [`ClientLimits::h1_response_fields`](crate::ClientLimits::h1_response_fields),
+    /// in a head or in trailers.
+    ResponseFields,
+    /// The status line, one field line or one chunk-size line of an HTTP/1.1
+    /// response, 8 KiB each. Not a setting.
+    ResponseLine,
+    /// [`ClientLimits::h2_response_header_list_size`](crate::ClientLimits::h2_response_header_list_size).
+    /// If the source is a `ConnError`, a field block was too large before it was
+    /// decoded. That ends the connection, for requests it had nothing to do with
+    /// too.
+    ResponseHeaderList,
+    /// [`Config::wire_limit`](crate::Config::wire_limit).
+    WireBody,
+    /// [`Config::body_limit`](crate::Config::body_limit) or
+    /// [`Request::decoded_limit`](crate::Request::decoded_limit).
+    DecodedBody,
+    /// [`ClientLimits::buffered_body`](crate::ClientLimits::buffered_body).
+    BufferedBody,
+}
+
+/// What failed on this host, whatever the peer and the network did.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalKind {
+    /// The system gave no random numbers.
+    Random,
+    /// No thread could be started for the connection.
+    Thread,
+    /// What drives the connection is gone: its runtime was shut down, or a body's
+    /// reader, a forward proxy or a transport of the caller's panicked in it.
+    Task,
+    /// Something in this crate that cannot happen did. A bug here, which no
+    /// waiting repairs.
+    Invariant,
+}
+
 /// What happened. No kind says whether to retry: see [`Error::unprocessed`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ErrorKind {
-    /// The request or the configuration cannot be used.
+    /// The request or the configuration cannot be used. The source says why, an
+    /// [`InvalidRequest`](crate::InvalidRequest), an
+    /// [`InvalidSetting`](crate::InvalidSetting) or a
+    /// [`ReservedHeader`](crate::ReservedHeader) for most.
     Invalid,
-    /// The system gave no random numbers.
-    RandomUnavailable,
+    /// A limit of this client was reached.
+    Limit(LimitKind),
+    /// This host failed.
+    Local(LocalKind),
+    /// The TLS policy for the origin or the proxy gave no session: its roots do
+    /// not load, for one. It is built before each dial, so this one was not made.
+    TlsSetup,
     /// The lookup or the dial failed. See [`Error::connect_stage`].
     Connect,
-    /// No thread could be started for the connection.
-    Spawn,
-    /// The client refused the origin certificate with this TLS alert.
-    OriginCertificate(straumr_tls::tls::AlertDescription),
-    /// Another failure negotiating TLS with the origin.
+    /// The origin's certificate was refused here. [`Error::tls`] has the reason.
+    OriginCertificate,
+    /// TLS with the origin failed otherwise, in the handshake or later. A server
+    /// that refuses this client's certificate over TLS 1.3 says so only after
+    /// the handshake. [`Error::tls`] is `None` if the connection under it broke.
     OriginTls,
-    /// The proxy failed in another way than those below, or its settings did.
-    Proxy,
-    /// TLS with the proxy failed.
+    /// The certificate of an `https` proxy was refused here.
+    ProxyCertificate,
+    /// TLS with the proxy failed otherwise.
     ProxyTls,
+    /// The proxy failed in another way than those here, or its settings did.
+    Proxy,
     /// The proxy asks for a login, and there is none for it.
     ProxyAuthenticationRequired,
     /// The proxy refused the login.
@@ -74,27 +142,32 @@ pub enum ErrorKind {
     /// There was no place for the request.
     PoolFull(PoolLimit),
     /// The connection that the request was given stopped taking requests
-    /// before this one began on it.
+    /// before this one began on it. The source says why if it failed.
     ConnectionClosed,
     /// The connection broke.
     Transport,
-    /// The peer broke the rules of HTTP, or its response head is over a limit of
-    /// this client. The source says how, if it is known, also when this side
+    /// The peer broke the rules of HTTP. The source says how, also when this side
     /// reset the stream for it.
     Protocol,
-    /// The response ended early.
+    /// The connection ended before the answer did, or before it began. Over TLS
+    /// that is an end without the `close_notify` as well.
     Truncated,
-    /// The body of the request failed or had another length than declared, or a
-    /// successful response was complete before the upload was.
-    Upload,
-    /// A limit of the client was reached.
-    Limit,
-    /// The body of the response cannot be decoded.
+    /// The reader of the request's body failed, and its error is the source, or
+    /// it did not have the declared length, which is a
+    /// [`BodyMismatch`](crate::BodyMismatch).
+    RequestBody,
+    /// A successful answer was complete before this side had handed over all of
+    /// the request's body. It says nothing about how much the server took. The
+    /// source is the failure that stopped the upload, if one did.
+    UploadCutShort,
+    /// The body of the response cannot be decoded, for a
+    /// [`DecodeError`](crate::DecodeError).
     Decode,
     /// The response does not continue the download as asked, or a resumable
-    /// upload has no usable offset.
+    /// upload has no usable offset, for a [`ResumeError`](crate::ResumeError).
     Resume,
-    /// JSON could not be written or read.
+    /// The JSON of the response cannot be read, for an
+    /// [`InvalidJson`](crate::InvalidJson).
     Json,
     /// The peer reset the HTTP/2 stream with this code. A reset of this side is
     /// [`Self::Protocol`].
@@ -106,15 +179,23 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    /// Classify a failure from [crate::Target::origin] before attaching
-    /// its source, including when the connection runs through a tunnel.
-    pub fn origin_tls(source: &io::Error) -> Self {
-        crate::tls::certificate_rejection(source).map_or(Self::OriginTls, Self::OriginCertificate)
+    /// The kind of a TLS stream's `error` in the handshake or later, by whose TLS
+    /// it is. For a connector whose error has another source than this one:
+    /// otherwise [`Error::from_tls`] does it all.
+    pub fn of_tls(peer: TlsPeer, error: &io::Error) -> Self {
+        let certificate = tls::Error::of(error).is_some_and(|e| e.certificate().is_some());
+        match (peer, certificate) {
+            (TlsPeer::Origin, true) => Self::OriginCertificate,
+            (TlsPeer::Origin, false) => Self::OriginTls,
+            (TlsPeer::Proxy, true) => Self::ProxyCertificate,
+            (TlsPeer::Proxy, false) => Self::ProxyTls,
+        }
     }
 }
 
 /// A SOCKS refusal code. The proxy adapter receives the reply byte from
 /// either SOCKS version, including unrecognised values.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SocksReply {
     GeneralFailure,
@@ -174,12 +255,41 @@ pub(crate) struct Evidence {
     pub redirected: bool,
 }
 
+#[derive(Clone)]
+struct Cause {
+    /// Taken only by the drop.
+    error: Option<Arc<dyn StdError + Send + Sync>>,
+    /// Whoever attached it says that its `Debug` quotes nobody.
+    plain: bool,
+}
+impl Cause {
+    fn error(&self) -> Option<&(dyn StdError + Send + Sync + 'static)> {
+        self.error.as_deref()
+    }
+}
+impl Drop for Cause {
+    /// The last copy can go in the task of a connection, because a caller gave up,
+    /// for one. If somebody else's error panics there, that must not cost the
+    /// others on the connection their answers.
+    fn drop(&mut self) {
+        let error = self.error.take();
+        let go = std::panic::AssertUnwindSafe(|| drop(error));
+        drop(std::panic::catch_unwind(go));
+    }
+}
+
 /// A client failure. Compare [Self::kind] for classification. The same
 /// kind can describe failures on different hops, streams or dispatch paths.
-#[derive(Debug, Clone)]
+///
+/// `Display` is a sentence about this error alone, and the cause is in
+/// `source()`. `Debug` prints that cause if it is known to quote nobody, and
+/// otherwise at most its [`io::ErrorKind`]: the error of a TLS factory, a
+/// resolver or a body's reader can hold anything.
+#[derive(Clone)]
 pub struct Error {
     kind: ErrorKind,
-    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    source: Option<Cause>,
+    tls: Option<Arc<(TlsPeer, tls::Error)>>,
     origin: Option<Arc<url::Origin>>,
     stream: Option<StreamId>,
     connect_stage: Option<ConnectStage>,
@@ -192,6 +302,7 @@ impl Error {
         Self {
             kind,
             source: None,
+            tls: None,
             origin: None,
             stream: None,
             connect_stage: None,
@@ -200,25 +311,131 @@ impl Error {
     }
 
     /// As [`Self::new`], with a cause.
-    pub fn with_source(
+    pub fn with_source(kind: ErrorKind, source: impl StdError + Send + Sync + 'static) -> Self {
+        Self::caused(kind, Arc::new(source), false)
+    }
+
+    /// As [`Self::with_source`], for a cause whose `Debug` quotes nothing that
+    /// somebody else made, such as a URL, a credential or a foreign error. This
+    /// error's `Debug` prints it.
+    pub fn with_plain_source(
         kind: ErrorKind,
-        source: impl std::error::Error + Send + Sync + 'static,
+        source: impl StdError + Send + Sync + 'static,
     ) -> Self {
+        Self::caused(kind, Arc::new(source), true)
+    }
+
+    fn caused(kind: ErrorKind, error: Arc<dyn StdError + Send + Sync>, plain: bool) -> Self {
         Self {
-            source: Some(Arc::new(source)),
+            source: Some(Cause {
+                error: Some(error),
+                plain,
+            }),
             ..Self::new(kind)
         }
     }
 
-    /// Attaches a cause and the phase in which connection establishment failed.
-    pub fn with_connect_source(
-        kind: ErrorKind,
-        stage: ConnectStage,
-        source: impl std::error::Error + Send + Sync + 'static,
+    /// The failure of a TLS stream with `peer`, in the handshake or later, with
+    /// the stream's own `error` as its cause.
+    ///
+    /// Only whoever runs that TLS knows whose it is, so use this right there.
+    /// Never around code of others: a factory can fail with the TLS error of
+    /// another connection.
+    pub fn from_tls(peer: TlsPeer, error: impl Into<Arc<io::Error>>) -> Self {
+        let error: Arc<io::Error> = error.into();
+        let kind = ErrorKind::of_tls(peer, &error);
+        let known = tls::Error::of(&error).cloned();
+        let failure = Self::caused(kind, error, false);
+        match known {
+            Some(known) => failure.with_tls(peer, known),
+            None => failure,
+        }
+    }
+
+    /// Records the TLS error behind this one, and whose TLS it is. For an error
+    /// with another source than the TLS stream's own, see [`Self::from_tls`].
+    pub fn with_tls(mut self, peer: TlsPeer, error: tls::Error) -> Self {
+        self.tls = Some(Arc::new((peer, error)));
+        self
+    }
+
+    /// The same failure in this phase of establishing a connection.
+    pub fn at_stage(mut self, stage: ConnectStage) -> Self {
+        self.connect_stage = Some(stage);
+        self
+    }
+
+    pub(crate) fn invalid(why: crate::InvalidRequest) -> Self {
+        Self::with_source(ErrorKind::Invalid, why)
+    }
+
+    pub(crate) fn limit(limit: LimitKind) -> Self {
+        Self::new(ErrorKind::Limit(limit))
+    }
+
+    /// What broke in this crate, without a caller or a peer at fault.
+    pub(crate) fn invariant() -> Self {
+        Self::new(ErrorKind::Local(LocalKind::Invariant))
+    }
+
+    /// What the stream of a [`Transport`](crate::Transport) reported while an
+    /// answer was waited for, by its
+    /// [`tls_peer`](crate::Transport::tls_peer). An end where none may be is
+    /// [`ErrorKind::Truncated`], an error of TLS is that of its peer, and
+    /// anything else is [`ErrorKind::Transport`]. For a driver of another protocol
+    /// over the connectors here.
+    pub fn from_stream(peer: Option<TlsPeer>, error: impl Into<Arc<io::Error>>) -> Self {
+        Self::broken(peer, true, error)
+    }
+
+    /// The connection failed under a request. A read that finds an end where none
+    /// may be has found the answer cut off. It is that also if an earlier write
+    /// heard of it first.
+    pub(crate) fn broken(
+        peer: Option<TlsPeer>,
+        reading: bool,
+        error: impl Into<Arc<io::Error>>,
     ) -> Self {
-        Self {
-            connect_stage: Some(stage),
-            ..Self::with_source(kind, source)
+        let error: Arc<io::Error> = error.into();
+        let cut_off = reading && error.kind() == io::ErrorKind::UnexpectedEof;
+        let mut broken = match peer {
+            Some(peer) if tls::Error::of(&error).is_some() => Self::from_tls(peer, error),
+            _ => Self::caused(ErrorKind::Transport, error, false),
+        };
+        if cut_off {
+            broken.kind = ErrorKind::Truncated;
+        }
+        broken
+    }
+
+    /// The peer said over TLS why it goes away.
+    pub(crate) fn is_peer_alert(&self) -> bool {
+        matches!(self.tls(), Some((_, tls::Error::AlertReceived(_))))
+    }
+
+    /// The upload stopped at `failure`, whose TLS is that of this connection.
+    pub(crate) fn cut_short(failure: Option<&Self>) -> Self {
+        let kind = ErrorKind::UploadCutShort;
+        match failure {
+            None => Self::new(kind),
+            Some(failure) => Self {
+                tls: failure.tls.clone(),
+                ..Self::caused(kind, Arc::new(failure.clone()), true)
+            },
+        }
+    }
+
+    /// The reader of a request's body failed. What its error says of TLS or of a
+    /// request is about another one.
+    pub(crate) fn request_body(error: io::Error) -> Self {
+        let mismatch = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::body::Missed>());
+        match mismatch {
+            Some(&crate::body::Missed(mismatch)) => {
+                Self::with_source(ErrorKind::RequestBody, mismatch)
+            }
+            None => Self::with_source(ErrorKind::RequestBody, error),
         }
     }
 
@@ -264,6 +481,19 @@ impl Error {
     /// The connection phase, when the producer recorded one.
     pub fn connect_stage(&self) -> Option<ConnectStage> {
         self.connect_stage
+    }
+
+    /// The TLS error behind this one, and whether it is of the TLS with the origin
+    /// or with a proxy. `None` if there is none or if it is not known whose it is,
+    /// as for a custom connector that does not say so in
+    /// [`Transport::tls_peer`](crate::Transport::tls_peer).
+    ///
+    /// The TLS of a proxy under that of the origin is no such error either, but a
+    /// failure of the connection to the origin's. For it, give the `io::Error` in
+    /// `source()` to [`transport_error`](straumr_tls::transport_error) and what
+    /// comes out to [`tls::Error::of`].
+    pub fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
+        self.tls.as_deref().map(|(peer, error)| (*peer, error))
     }
 
     /// The failing hop's origin, excluding credentials, path and query.
@@ -326,30 +556,190 @@ impl Error {
     }
 }
 
-/// The setting a client was refused for, named by its path in
-/// [`Config`](crate::Config), such as `limits.h2_streams`. It is the source
-/// of the [`ErrorKind::Invalid`] that
-/// [`Config::validate`](crate::Config::validate) and the client constructors
-/// give.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidSetting(pub &'static str);
-impl std::fmt::Display for InvalidSetting {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the client setting {} is out of range", self.0)
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("Error");
+        out.field("kind", &self.kind);
+        if let Some(stage) = &self.connect_stage {
+            out.field("connect_stage", stage);
+        }
+        if let Some(tls) = &self.tls {
+            out.field("tls", tls);
+        }
+        if let Some(stream) = &self.stream {
+            out.field("stream", stream);
+        }
+        if let Some(evidence) = &self.evidence {
+            out.field("evidence", evidence);
+        }
+        if let Some(cause) = &self.source
+            && let Some(error) = cause.error()
+        {
+            if cause.plain {
+                out.field("source", &error);
+            } else if let Some(known) = Known::find(error) {
+                out.field("source", &known);
+            } else {
+                out.field("source", &format_args!("(not shown)"));
+            }
+        }
+        out.finish_non_exhaustive()
     }
 }
-impl std::error::Error for InvalidSetting {}
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HTTP {:?}", self.kind())
+impl fmt::Display for ConnectStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Resolve => "looking up the host",
+            Self::Tcp => "connecting",
+            Self::Tls => "in the TLS handshake",
+            Self::Connector => "in the connector",
+        })
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_deref().map(|cause| cause as _)
+
+impl fmt::Display for LimitKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UrlBytes => "the URL is longer than the client allows",
+            Self::RequestFields => "the request has more header fields than the client allows",
+            Self::RequestFieldBytes => "the header fields of the request are over the byte limit",
+            Self::HeaderMap => "a header map cannot hold the fields",
+            Self::InterimResponses => "too many interim responses came before the final one",
+            Self::ResponseHeadBytes => "the head of the response is over the byte limit",
+            Self::ResponseFields => "the response has more header fields than the client allows",
+            Self::ResponseLine => "a line in the head of the response is too long",
+            Self::ResponseHeaderList => {
+                "the header fields of an HTTP/2 response are over the limit"
+            }
+            Self::WireBody => "the encoded body of the response is over the limit",
+            Self::DecodedBody => "the body of the response is over the limit",
+            Self::BufferedBody => "the body of the response is over the limit for collecting it",
+        })
     }
 }
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "the request or the client's configuration cannot be used",
+            Self::Limit(limit) => return limit.fmt(f),
+            Self::Local(LocalKind::Random) => "the system gave no random numbers",
+            Self::Local(LocalKind::Thread) => "no thread could be started for the connection",
+            Self::Local(LocalKind::Task) => "the task that drives the connection is gone",
+            Self::Local(LocalKind::Invariant) => "the HTTP client broke an invariant of its own",
+            Self::TlsSetup => "the TLS policy cannot be used",
+            Self::Connect => "no connection could be made",
+            Self::OriginCertificate => "the certificate of the origin was refused",
+            Self::OriginTls => "TLS with the origin failed",
+            Self::ProxyCertificate => "the certificate of the proxy was refused",
+            Self::ProxyTls => "TLS with the proxy failed",
+            Self::Proxy => "the proxy failed",
+            Self::ProxyAuthenticationRequired => "the proxy requires a login",
+            Self::ProxyAuthenticationRejected => "the proxy refused the login",
+            Self::ProxyRefused(status) => {
+                return write!(
+                    f,
+                    "the proxy refused the tunnel with status {}",
+                    status.as_u16()
+                );
+            }
+            Self::Socks(reply) => {
+                return write!(f, "the SOCKS proxy refused the connection ({reply:?})");
+            }
+            Self::ConnectTimeout => "no connection was ready within the connect timeout",
+            Self::IdleTimeout => "no body data moved within the idle timeout",
+            Self::TotalTimeout => "the request did not end within the total timeout",
+            Self::HeadTimeout => "no response came within the head timeout",
+            Self::PingTimeout => "the server did not answer an HTTP/2 ping in time",
+            Self::PoolFull(limit) => match limit {
+                PoolLimit::Origins => "the pool has connections to too many origins",
+                PoolLimit::ConnectionsPerHost => "the pool has no free connection for the origin",
+                PoolLimit::Connections => "the pool has too many connections",
+                PoolLimit::Streams => "the server allows no further stream on the connection",
+            },
+            Self::ConnectionClosed => "the connection closed before the request began on it",
+            Self::Transport => "the connection broke",
+            Self::Protocol => "the server broke the HTTP protocol",
+            Self::Truncated => "the connection ended before the response did",
+            Self::RequestBody => "the body of the request could not be read",
+            Self::UploadCutShort => "the server answered before the request body was sent",
+            Self::Decode => "the body of the response cannot be decoded",
+            Self::Resume => "the response does not fit the transfer being resumed",
+            Self::Json => "the JSON of the response cannot be read",
+            Self::Reset(code) => return write!(f, "the server reset the stream ({code})"),
+            Self::GoAway(code) => {
+                return write!(
+                    f,
+                    "the server ended the connection without the request ({code})"
+                );
+            }
+            Self::Io => "input or output outside the HTTP client failed",
+        })
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind.fmt(f)?;
+        match (self.kind, self.connect_stage) {
+            (ErrorKind::Connect | ErrorKind::ConnectTimeout, Some(stage)) => write!(f, ", {stage}"),
+            _ => Ok(()),
+        }
+    }
+}
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.source.as_ref()?.error().map(|error| error as _)
+    }
+}
+
+/// For the readers here, with this error as the payload. `From` in the other
+/// direction gets it back.
+///
+/// A failure of the client is final, so none is `TimedOut`, `WouldBlock` or
+/// `Interrupted`, which tell a reader to go on: a timeout is
+/// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted). Ask
+/// [`Error::is_timeout`] for it.
+impl From<Error> for io::Error {
+    fn from(error: Error) -> Self {
+        use io::ErrorKind as Io;
+        let below = || {
+            let source = error.source.as_ref()?.error()?;
+            let source = source.downcast_ref::<io::Error>()?;
+            Some(source.kind())
+        };
+        let kind = match error.kind {
+            ErrorKind::Truncated => Io::UnexpectedEof,
+            ErrorKind::Invalid | ErrorKind::TlsSetup => Io::InvalidInput,
+            ErrorKind::Limit(_) | ErrorKind::PoolFull(_) => Io::QuotaExceeded,
+            ErrorKind::Protocol | ErrorKind::Decode | ErrorKind::Json | ErrorKind::Resume => {
+                Io::InvalidData
+            }
+            ErrorKind::Reset(_) => Io::ConnectionReset,
+            ErrorKind::ConnectionClosed
+            | ErrorKind::GoAway(_)
+            | ErrorKind::ConnectTimeout
+            | ErrorKind::HeadTimeout
+            | ErrorKind::IdleTimeout
+            | ErrorKind::TotalTimeout
+            | ErrorKind::PingTimeout => Io::ConnectionAborted,
+            ErrorKind::Transport
+            | ErrorKind::Connect
+            | ErrorKind::OriginTls
+            | ErrorKind::OriginCertificate
+            | ErrorKind::ProxyTls
+            | ErrorKind::ProxyCertificate
+            | ErrorKind::Io => match below().unwrap_or(Io::Other) {
+                Io::TimedOut | Io::WouldBlock | Io::Interrupted => Io::ConnectionAborted,
+                kind => kind,
+            },
+            _ => Io::Other,
+        };
+        Self::new(kind, error)
+    }
+}
+
 /// Gives back the client's own error if a reader of this crate wrapped one.
 /// Anything else came from outside the client, such as from where a response was
 /// copied to, and says nothing about a request: [`ErrorKind::Io`].
@@ -367,8 +757,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
     use super::*;
     use straumr_tls::tls::{
-        AlertDescription as Alert, CertificateError, CertificateReason as Reason,
-        Error as TlsError, VerifierUnavailable,
+        AlertDescription as Alert, CertificateReason as Reason, Error as TlsError,
+        VerifierUnavailable,
     };
 
     #[test]
@@ -394,35 +784,151 @@ mod tests {
     }
 
     #[test]
-    fn only_local_certificate_refusals_classify_as_origin_certificates() {
-        for (cause, expected) in [
-            (
-                TlsError::Certificate(Reason::Expired.into()),
-                ErrorKind::OriginCertificate(Alert::CertificateExpired),
-            ),
-            (
-                TlsError::Certificate(
-                    CertificateError::new(Reason::Verifier { code: None })
-                        .with_alert(Alert::AccessDenied),
-                ),
-                ErrorKind::OriginCertificate(Alert::AccessDenied),
-            ),
-            (
-                TlsError::AlertReceived(Alert::UnknownCa),
-                ErrorKind::OriginTls,
-            ),
+    fn a_tls_failure_is_named_by_its_owner() {
+        use TlsPeer::{Origin, Proxy};
+        for (cause, refused) in [
+            (TlsError::Certificate(Reason::Expired.into()), true),
+            (TlsError::AlertReceived(Alert::UnknownCa), false),
             (
                 TlsError::VerifierUnavailable(VerifierUnavailable::new("no clock")),
-                ErrorKind::OriginTls,
+                false,
             ),
-            (TlsError::HandshakeFailure, ErrorKind::OriginTls),
+            (TlsError::HandshakeFailure, false),
         ] {
-            let source = io::Error::new(io::ErrorKind::InvalidData, cause);
-            assert_eq!(ErrorKind::origin_tls(&source), expected);
+            for (peer, kind) in [
+                (Origin, [ErrorKind::OriginTls, ErrorKind::OriginCertificate]),
+                (Proxy, [ErrorKind::ProxyTls, ErrorKind::ProxyCertificate]),
+            ] {
+                let source = io::Error::new(io::ErrorKind::InvalidData, cause.clone());
+                let error = Error::from_tls(peer, source);
+                assert_eq!(error.kind(), kind[usize::from(refused)]);
+                assert_eq!(error.tls(), Some((peer, &cause)));
+                assert!(error.source().unwrap().is::<io::Error>());
+            }
         }
-        assert_eq!(
-            ErrorKind::origin_tls(&io::Error::from(io::ErrorKind::BrokenPipe)),
-            ErrorKind::OriginTls
+        // The connection under it, and what TLS under the TLS said.
+        let error = Error::from_tls(Origin, io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!((error.kind(), error.tls()), (ErrorKind::OriginTls, None));
+    }
+
+    #[test]
+    fn an_answer_that_is_cut_off_is_that_over_any_stream() {
+        let cut = || io::Error::new(io::ErrorKind::UnexpectedEof, TlsError::Truncated);
+        let mac = || io::Error::new(io::ErrorKind::InvalidData, TlsError::BadRecordMac);
+        let origin = Some(TlsPeer::Origin);
+        for (peer, reading, error, kind, recorded) in [
+            (origin, true, cut(), ErrorKind::Truncated, true),
+            (None, true, cut(), ErrorKind::Truncated, false),
+            // Reported by a proxy's TLS to that of the origin.
+            (
+                origin,
+                true,
+                io::ErrorKind::UnexpectedEof.into(),
+                ErrorKind::Truncated,
+                false,
+            ),
+            (origin, false, cut(), ErrorKind::OriginTls, true),
+            (origin, true, mac(), ErrorKind::OriginTls, true),
+            (
+                Some(TlsPeer::Proxy),
+                false,
+                mac(),
+                ErrorKind::ProxyTls,
+                true,
+            ),
+            (None, true, mac(), ErrorKind::Transport, false),
+        ] {
+            let error = Error::broken(peer, reading, error);
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.tls().map(|(peer, _)| peer), peer.filter(|_| recorded));
+        }
+    }
+
+    /// The reader can be the response of another request.
+    #[test]
+    fn the_reader_of_a_body_says_nothing_about_this_connection() {
+        let other = Error::from_tls(
+            TlsPeer::Origin,
+            io::Error::new(io::ErrorKind::InvalidData, TlsError::BadRecordMac),
         );
+        let error = Error::request_body(other.into());
+        assert_eq!((error.kind(), error.tls()), (ErrorKind::RequestBody, None));
+        let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert!(source.get_ref().unwrap().is::<Error>());
+        let short = crate::BodyMismatch::Short;
+        let ours = io::Error::other(crate::body::Missed(short));
+        let error = Error::request_body(ours);
+        assert!(error.source().unwrap().is::<crate::BodyMismatch>());
+        // One that a reader took from elsewhere says nothing of this length.
+        let error = Error::request_body(io::Error::other(short));
+        assert!(error.source().unwrap().is::<io::Error>());
+    }
+
+    /// Whoever attached it finds it in `source()`.
+    #[test]
+    fn foreign_text_is_in_no_debug_and_no_display() {
+        const MARKER: &str = "hunter2";
+        let foreign = || io::Error::other(MARKER);
+        let nested = |error| Error::with_source(ErrorKind::Transport, error);
+        for error in [
+            nested(foreign()),
+            Error::from_tls(TlsPeer::Origin, foreign()),
+            Error::with_source(ErrorKind::Proxy, io::Error::other(nested(foreign()))),
+            Error::cut_short(Some(&nested(foreign()))),
+            Error::request_body(foreign()),
+        ] {
+            let shown = format!("{error:?} {error:#?} {error}");
+            assert!(!shown.contains(MARKER), "{shown}");
+        }
+        #[derive(Debug)]
+        struct Named;
+        impl fmt::Display for Named {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(MARKER)
+            }
+        }
+        impl StdError for Named {}
+        let hidden = Error::with_source(ErrorKind::Proxy, Named);
+        assert!(!format!("{hidden:?}").contains("Named"));
+        let vouched = Error::with_plain_source(ErrorKind::Proxy, Named);
+        assert!(format!("{vouched:?}").contains("Named"));
+        assert!(!vouched.to_string().contains(MARKER));
+    }
+
+    /// A reader of `std` goes on after each of the three.
+    #[test]
+    fn no_failure_tells_a_reader_to_go_on() {
+        for (kind, below, expected) in [
+            (
+                ErrorKind::IdleTimeout,
+                None,
+                io::ErrorKind::ConnectionAborted,
+            ),
+            (ErrorKind::Truncated, None, io::ErrorKind::UnexpectedEof),
+            (ErrorKind::Decode, None, io::ErrorKind::InvalidData),
+            (
+                ErrorKind::Transport,
+                Some(io::ErrorKind::Interrupted),
+                io::ErrorKind::ConnectionAborted,
+            ),
+            (
+                ErrorKind::Transport,
+                Some(io::ErrorKind::TimedOut),
+                io::ErrorKind::ConnectionAborted,
+            ),
+            (
+                ErrorKind::Transport,
+                Some(io::ErrorKind::ConnectionReset),
+                io::ErrorKind::ConnectionReset,
+            ),
+        ] {
+            let error = match below {
+                Some(below) => Error::with_source(kind, io::Error::from(below)),
+                None => Error::new(kind),
+            };
+            let error = io::Error::from(error);
+            assert_eq!(error.kind(), expected);
+            assert_eq!(Error::from(error).kind(), kind);
+        }
     }
 }

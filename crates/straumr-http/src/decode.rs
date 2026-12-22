@@ -53,7 +53,7 @@ impl Plan {
         if missing {
             headers
                 .try_insert(ACCEPT_ENCODING, HeaderValue::from_static(offer))
-                .map_err(|_| Error::new(ErrorKind::Limit))?;
+                .map_err(|_| Error::limit(LimitKind::HeaderMap))?;
         }
         Ok(plan)
     }
@@ -127,7 +127,7 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
         ContentCoding::Zstd => {
             let limits = DecodeLimits::default()
                 .with_max_window_log(24)
-                .map_err(|_| Error::new(ErrorKind::Decode))?;
+                .map_err(|_| Error::invariant())?;
             Box::new(Zstd {
                 input,
                 session: Decompressor::new(DecoderConfig::default().with_limits(limits))
@@ -140,25 +140,34 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
     };
     headers.remove(CONTENT_LENGTH);
     headers.remove(CONTENT_ENCODING);
-    Ok(Box::new(Decoded(decoded)))
+    Ok(Box::new(Decoded { coding, decoded }))
 }
-struct Decoded(Reader);
+fn fault(reason: DecodeError) -> io::Error {
+    Error::with_source(ErrorKind::Decode, reason).into()
+}
+/// What a decoder says is replaced: its text is not ours to pass on.
+struct Decoded {
+    coding: ContentCoding,
+    decoded: Reader,
+}
 impl AsyncRead for Decoded {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_read(cx, out).map_err(|e| {
-            if e.get_ref().is_some_and(
-                <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
-                    Error,
-                >,
-            ) {
-                e
-            } else {
-                io::Error::other(Error::new(ErrorKind::Decode))
+        let coding = self.coding;
+        Pin::new(&mut self.decoded).poll_read(cx, out).map_err(|e| {
+            if e.get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Error>)
+            {
+                return e;
             }
+            fault(if e.kind() == io::ErrorKind::UnexpectedEof {
+                DecodeError::EndsEarly(coding)
+            } else {
+                DecodeError::Corrupt(coding)
+            })
         })
     }
 }
@@ -173,7 +182,7 @@ impl AsyncRead for Brotli {
         // Decoder EOF cannot hide a missing HTTP terminator or trailing data.
         if n == 0 && !ready!(Pin::new(self.0.get_mut()).poll_fill_buf(cx))?.is_empty() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
-            return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Decode))));
+            return Poll::Ready(Err(fault(DecodeError::TrailingData(ContentCoding::Br))));
         }
         Poll::Ready(Ok(n))
     }
@@ -195,28 +204,30 @@ impl AsyncRead for Zstd {
             if s.finished {
                 if !ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?.is_empty() {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
-                    return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Decode))));
+                    return Poll::Ready(Err(fault(DecodeError::TrailingData(ContentCoding::Zstd))));
                 }
                 return Poll::Ready(Ok(0));
             }
             let flushing = s.flush;
+            let mut reason = DecodeError::Corrupt(ContentCoding::Zstd);
             let p = if s.flush {
                 s.session.flush(out)
             } else {
                 let bytes = ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?;
                 if bytes.is_empty() {
+                    reason = DecodeError::EndsEarly(ContentCoding::Zstd);
                     s.session.finish(out)
                 } else {
                     s.session.process(bytes, out, DecodeOperation::Process)
                 }
             }
-            .map_err(|_| io::Error::other(Error::new(ErrorKind::Decode)))?;
+            .map_err(|_| fault(reason))?;
             Pin::new(&mut s.input).consume(p.consumed);
             s.flush = p.status == DecoderStatus::NeedsOutput;
             s.finished = p.status == DecoderStatus::Finished;
             if p.consumed == 0 && p.produced == 0 && !s.finished && flushing == s.flush {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
-                return Poll::Ready(Err(io::Error::other(Error::new(ErrorKind::Decode))));
+                return Poll::Ready(Err(fault(reason)));
             }
             if p.produced > 0 {
                 return Poll::Ready(Ok(p.produced));
@@ -259,7 +270,7 @@ impl AsyncRead for Bounded {
         s.left = s
             .left
             .checked_sub(n as u64)
-            .ok_or_else(|| io::Error::other(Error::new(ErrorKind::Limit)))?;
+            .ok_or_else(|| Error::limit(LimitKind::WireBody))?;
         Poll::Ready(Ok(n))
     }
 }

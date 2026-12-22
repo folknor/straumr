@@ -1,8 +1,8 @@
 //! NTLMv2 in Rust, for every platform, from the proxy's credentials. Never
 //! NTLMv1 or LM: a challenge that cannot be answered with v2 is refused.
 use crate::{
-    Credentials, Error, Proxy, Result,
-    auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme},
+    Credentials, Proxy,
+    auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme},
 };
 use straumr_tls::{
     Zeroizing,
@@ -13,6 +13,8 @@ use straumr_tls::{
     rng::OsRng,
     tls::EntropySource,
 };
+
+type Result<T> = std::result::Result<T, Error>;
 
 fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
     let mut mac = Hmac::<Md5>::new(HmacKey::new(key));

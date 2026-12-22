@@ -23,6 +23,9 @@ impl Protocol {
             Self::Http2 => &[Self::Http2, Self::Http1],
         }
     }
+    fn alpn_offer(self) -> Vec<&'static [u8]> {
+        self.offers().iter().copied().map(Self::alpn).collect()
+    }
     fn negotiated(self, selection: Option<&[u8]>) -> io::Result<Self> {
         let Some(selected) = selection else {
             return Ok(Self::Http1);
@@ -129,6 +132,12 @@ pub struct Transport {
     pub forward: Option<Box<dyn ForwardProxy>>,
     pub io: Box<dyn Duplex>,
     pub protocol: Protocol,
+    /// Whose TLS it is that `io` runs itself, so that an error with a
+    /// [`tls::Error`](straumr_tls::tls::Error) as its payload is about that peer:
+    /// the proxy's, if a plain HTTP connection goes through an `https` proxy.
+    /// `None` without TLS, or if it is not known, and then such an error is only
+    /// [`ErrorKind::Transport`].
+    pub tls_peer: Option<TlsPeer>,
 }
 /// A lookup used by the built-in direct connectors for unpinned hosts.
 pub type Resolve = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
@@ -193,7 +202,7 @@ impl Connector for Tcp {
     ) -> ConnectUntil<'a> {
         Box::pin(async move {
             if target.origin.url().scheme() != "http" {
-                return Err(Error::new(ErrorKind::Connect));
+                return Err(Error::invalid(InvalidRequest::Scheme));
             }
             let io = target.dial(resolver, limits).await?;
             Ok(Transport::origin(io, target.protocol))
@@ -221,16 +230,10 @@ impl Connector for Direct {
         limits: &'a ClientLimits,
     ) -> ConnectUntil<'a> {
         Box::pin(async move {
-            target
-                .validate_origin_scheme()
-                .map_err(|e| Error::with_source(ErrorKind::Invalid, e))?;
+            // First, so that a policy that cannot be used reaches nobody.
+            let session = target.session(&self.0).await?;
             let io = target.dial(resolver, limits).await?;
-            if target.origin.url().scheme() == "http" {
-                return Ok(Transport::origin(io, target.protocol));
-            }
-            target
-                .phase(ConnectStage::Tls, target.origin(io, &self.0))
-                .await
+            target.start(session, io).await
         })
     }
 }
@@ -263,9 +266,7 @@ impl Connector for Unix {
     fn connect(&self, target: Target) -> Connect {
         let (path, tls) = (self.path.clone(), self.tls.clone());
         Box::pin(async move {
-            target
-                .validate_origin_scheme()
-                .map_err(|e| Error::with_source(ErrorKind::Invalid, e))?;
+            let session = target.session(&tls).await?;
             let io: Box<dyn Duplex> = match target.driver {
                 #[cfg(feature = "blocking")]
                 Driver::Blocking => Box::new(
@@ -282,18 +283,20 @@ impl Connector for Unix {
                     Box::new(s.compat())
                 }
             };
-            target.origin(io, &tls).await.map_err(|e| {
-                Error::with_connect_source(ErrorKind::origin_tls(&e), ConnectStage::Tls, e)
-            })
+            target.start(session, io).await
         })
     }
 }
 impl Transport {
+    /// A stream to the origin that says nothing about TLS. One that runs it
+    /// itself comes from [`Target::origin_session`], or has to set
+    /// [`tls_peer`](Self::tls_peer).
     pub fn origin(io: impl Duplex + 'static, protocol: Protocol) -> Self {
         Self {
             io: Box::new(io),
             protocol,
             forward: None,
+            tls_peer: None,
         }
     }
 }
@@ -322,84 +325,128 @@ impl Target {
         resolver: Option<&dyn Resolver>,
         limits: &ClientLimits,
     ) -> Result<socket::Socket> {
+        let failed = |e| Error::with_source(ErrorKind::Connect, e);
         let list = match self.address {
             Some(addr) => vec![addr],
             None => {
-                self.phase(ConnectStage::Resolve, self.resolve(resolver, &limits.dns))
-                    .await?
+                let lookup = async { self.resolve(resolver, &limits.dns).await.map_err(failed) };
+                self.phase(ConnectStage::Resolve, lookup).await?
             }
         };
-        let mut expired = false;
-        let dialled = self
-            .phase(ConnectStage::Tcp, async {
-                let waits = socket::Waits::default();
-                let socket = socket::dial_with_delay(
-                    list,
-                    self.driver,
-                    self.keepalive,
-                    limits.attempt_delay,
-                    &self.deadline,
-                    &waits,
-                )
-                .await;
-                expired = matches!(socket, Err(socket::DialError::Expired));
-                Ok(socket?)
-            })
+        self.phase(ConnectStage::Tcp, async {
+            let waits = socket::Waits::default();
+            let socket = socket::dial_with_delay(
+                list,
+                self.driver,
+                self.keepalive,
+                limits.attempt_delay,
+                &self.deadline,
+                &waits,
+            )
             .await;
-        if expired {
-            return Err(Error::timeout(ConnectStage::Tcp));
-        }
-        dialled
+            socket.map_err(|e| match e {
+                socket::DialError::Expired => Error::timeout(ConnectStage::Tcp),
+                e => failed(e.into()),
+            })
+        })
+        .await
     }
 
     async fn phase<T>(
         &self,
         stage: ConnectStage,
-        work: impl Future<Output = io::Result<T>>,
+        work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        self.deadline
-            .race(
-                async {
-                    work.await.map_err(|e| {
-                        let kind = match stage {
-                            ConnectStage::Tls => ErrorKind::origin_tls(&e),
-                            _ => ErrorKind::Connect,
-                        };
-                        Error::with_connect_source(kind, stage, e)
-                    })
-                },
-                Error::timeout(stage),
-            )
-            .await
+        let work = async { work.await.map_err(|e| e.at_stage(stage)) };
+        self.deadline.race(work, Error::timeout(stage)).await
     }
 
-    fn validate_origin_scheme(&self) -> io::Result<()> {
+    /// As [`Self::origin_session`], with its failures told apart.
+    async fn session(&self, policy: &TlsPolicy) -> Result<OriginSession> {
         match self.origin.url().scheme() {
-            "http" | "https" => Ok(()),
-            _ => Err(io::ErrorKind::InvalidInput.into()),
+            "https" => {}
+            // Nothing to do here, and so nothing that the time can run out on.
+            "http" => {
+                return Ok(OriginSession {
+                    tls: None,
+                    protocol: self.protocol,
+                });
+            }
+            _ => return Err(Error::invalid(InvalidRequest::Scheme)),
         }
+        self.phase(ConnectStage::Tls, async {
+            let session = self.origin_session(policy).await;
+            session.map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
+        })
+        .await
     }
 
-    /// Apply the same origin authentication and ALPN to direct and tunneled IO.
-    pub async fn origin(
-        &self,
-        io: impl Duplex + 'static,
-        policy: &TlsPolicy,
-    ) -> io::Result<Transport> {
-        self.validate_origin_scheme()?;
-        if self.origin.url().scheme() == "http" {
-            return Ok(Transport::origin(io, self.protocol));
+    async fn start(&self, session: OriginSession, io: impl Duplex + 'static) -> Result<Transport> {
+        // The stream is there, and nothing is left that could be late.
+        if session.tls.is_none() {
+            return Ok(Transport::origin(io, session.protocol));
         }
-        let offer: Vec<_> = self
-            .protocol
-            .offers()
-            .iter()
-            .copied()
-            .map(Protocol::alpn)
-            .collect();
-        let tls = policy.connect(io, self.origin.tls_name(), &offer).await?;
+        self.phase(ConnectStage::Tls, async {
+            let open = session.open(io).await;
+            open.map_err(|e| Error::from_tls(TlsPeer::Origin, e))
+        })
+        .await
+    }
+
+    /// What an `https` origin is authenticated with, and the ALPN protocols it is
+    /// offered: nothing at all for `http`. The same for a direct and a tunnelled
+    /// stream.
+    ///
+    /// Call it before anything is dialled, since it fails for a policy that
+    /// cannot be used, and reaches nobody. That is
+    /// [`ErrorKind::TlsSetup`], whatever TLS error its cause has. Apply the
+    /// deadline to the whole future.
+    pub async fn origin_session(&self, policy: &TlsPolicy) -> io::Result<OriginSession> {
+        let protocol = self.protocol;
+        let tls = match self.origin.url().scheme() {
+            "http" => None,
+            "https" => {
+                let offer = protocol.alpn_offer();
+                let session = policy.client(self.origin.tls_name(), &offer).await?;
+                Some(Box::new(session))
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    InvalidRequest::Scheme,
+                ));
+            }
+        };
+        Ok(OriginSession { tls, protocol })
+    }
+}
+
+/// The TLS session for one connection to an origin, before its handshake, or
+/// that it needs none. From [`Target::origin_session`].
+pub struct OriginSession {
+    tls: Option<Box<straumr_tls::tls::Connection>>,
+    protocol: Protocol,
+}
+
+impl std::fmt::Debug for OriginSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OriginSession(..)")
+    }
+}
+
+impl OriginSession {
+    /// Runs the handshake over a stream that reaches the origin. An error is
+    /// about TLS with the origin: see [`Error::from_tls`].
+    pub async fn open(self, io: impl Duplex + 'static) -> io::Result<Transport> {
+        let Some(session) = self.tls else {
+            return Ok(Transport::origin(io, self.protocol));
+        };
+        let tls = TlsPolicy::handshake(io, *session, &self.protocol.alpn_offer()).await?;
         let protocol = self.protocol.negotiated(tls.protocol())?;
-        Ok(Transport::origin(tls, protocol))
+        Ok(Transport {
+            tls_peer: Some(TlsPeer::Origin),
+            ..Transport::origin(tls, protocol)
+        })
     }
 }
 
@@ -520,20 +567,16 @@ mod tests {
         let Err(error) = open("https://[2001:db8::2]/") else {
             panic!("wrong IP accepted")
         };
-        assert_eq!(
-            error.kind(),
-            ErrorKind::OriginCertificate(AlertDescription::BadCertificate)
-        );
+        assert_eq!(error.kind(), ErrorKind::OriginCertificate);
         assert_eq!(error.connect_stage(), Some(ConnectStage::Tls));
-        let source = std::error::Error::source(&error)
-            .unwrap()
-            .downcast_ref::<io::Error>()
-            .unwrap();
+        assert!(std::error::Error::source(&error).unwrap().is::<io::Error>());
+        let (owner, cause) = error.tls().unwrap();
+        assert_eq!(owner, TlsPeer::Origin);
+        let refusal = cause.certificate().unwrap();
+        assert_eq!(refusal.alert(), AlertDescription::BadCertificate);
         assert_eq!(
-            TlsError::of(source)
-                .and_then(TlsError::certificate)
-                .map(straumr_tls::tls::CertificateError::reason),
-            Some(&straumr_tls::tls::CertificateReason::NameMismatch)
+            refusal.reason(),
+            &straumr_tls::tls::CertificateReason::NameMismatch
         );
         peer.join().unwrap();
     }
@@ -547,7 +590,7 @@ mod tests {
                 ConnectStage::Connector,
             ),
             (
-                Error::with_connect_source(ErrorKind::ConnectTimeout, ConnectStage::Tls, source()),
+                Error::with_source(ErrorKind::ConnectTimeout, source()).at_stage(ConnectStage::Tls),
                 ConnectStage::Tls,
             ),
         ] {
@@ -602,7 +645,34 @@ mod tests {
         ));
         assert!(matches!(
             run(&Direct::default(), target),
-            Err(error) if error.kind() == ErrorKind::Invalid && std::error::Error::source(&error).and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput)
+            Err(error) if error.kind() == ErrorKind::Invalid
+                && std::error::Error::source(&error).unwrap().is::<InvalidRequest>()
         ));
+    }
+
+    /// The factory fails with what looks like the origin's certificate, from
+    /// a connection of its own.
+    #[test]
+    fn a_policy_that_cannot_be_used_reaches_nobody() {
+        use straumr_tls::tls::{CertificateReason, Error as TlsError};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let elsewhere = TlsPolicy::custom(|_, _| {
+            let error = TlsError::Certificate(CertificateReason::Expired.into());
+            Err(io::Error::new(io::ErrorKind::InvalidData, error))
+        });
+        let mut request = target("https://example.test/");
+        request.address = Some(listener.local_addr().unwrap());
+        let error = run(&Direct(elsewhere), request).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::TlsSetup);
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Tls));
+        assert_eq!(error.tls(), None);
+        let cause = std::error::Error::source(&error).unwrap();
+        let cause = cause.downcast_ref::<io::Error>().unwrap();
+        assert!(TlsError::of(cause).is_some());
+        assert_eq!(
+            listener.accept().err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
     }
 }

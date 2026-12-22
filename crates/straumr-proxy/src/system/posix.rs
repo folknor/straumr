@@ -225,7 +225,11 @@ pub(crate) fn read(
 ) -> Result<Option<SystemSettings>> {
     use super::process::run;
     let gnome = |schema: &str, origin| {
-        let output = run("gsettings", &["list-recursively", schema], end)?;
+        let output = run(
+            crate::SettingsHelper::Gsettings,
+            &["list-recursively", schema],
+            end,
+        )?;
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out), schema, origin)))
     };
     let kioslaverc = || {
@@ -240,14 +244,14 @@ pub(crate) fn read(
     };
     let network = || {
         let active = ["-g", "UUID", "connection", "show", "--active"];
-        let Some(uuids) = run("nmcli", &active, end)? else {
+        let Some(uuids) = run(crate::SettingsHelper::Nmcli, &active, end)? else {
             return Ok(None);
         };
         // A VPN often carries the proxy, so every connection is asked.
         for uuid in uuids.lines().map(str::trim).filter(|u| !u.is_empty()) {
             let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
             let args = ["-g", fields, "connection", "show", uuid];
-            let found = run("nmcli", &args, end)?;
+            let found = run(crate::SettingsHelper::Nmcli, &args, end)?;
             if let Some(settings) = found.and_then(|out| network_manager(&out)) {
                 return Ok(Some(settings));
             }

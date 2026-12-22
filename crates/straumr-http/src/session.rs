@@ -25,7 +25,7 @@ mod slots;
 
 pub(crate) use home::Home;
 
-use pipe::{Capacity, Expiry, IdleSince, Job, Line, Next};
+use pipe::{Bin, Capacity, Ending, Expiry, IdleSince, Job, Line, Next};
 pub(crate) use pipe::{Entry, Head, Progress, Reservation};
 pub(crate) use slots::{Slot, Slots};
 
@@ -38,7 +38,7 @@ mod pipe {
     use futures_util::task::AtomicWaker;
     use std::{
         collections::VecDeque,
-        sync::{Mutex, PoisonError, atomic::AtomicUsize},
+        sync::{Mutex, PoisonError, Weak, atomic::AtomicUsize},
     };
 
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -77,6 +77,9 @@ mod pipe {
         /// count it began at, so one that ended and began again between two
         /// looks is not taken for the first.
         made: u64,
+        /// The connection failed before any request began on it, and the pump
+        /// still looks whether the peer said why. Requests wait for that.
+        settling: bool,
     }
     impl Shared {
         /// Returns what stage the place was at.
@@ -123,10 +126,40 @@ mod pipe {
         Expired,
     }
 
+    /// What a request is told that can no longer begin on the connection, if
+    /// there is more to say than that it is closed.
+    ///
+    /// The cause in it can be anybody's, and can do anything when it is dropped,
+    /// or hold a response of this very connection. So only the pump and the
+    /// requests that have not begun own it. The capacity, which the pool has too,
+    /// knows of it while one of those is there.
+    #[derive(Default)]
+    struct LastWord(Mutex<Option<Error>>);
+    impl LastWord {
+        fn set(&self, error: Error) -> Option<Error> {
+            let mut word = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            word.replace(error)
+        }
+        fn get(&self) -> Error {
+            let word = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            word.clone()
+                .unwrap_or_else(|| Error::new(ErrorKind::ConnectionClosed))
+        }
+    }
+
+    /// How a connection ended for the requests that are still waiting.
+    pub(super) struct Ending {
+        pub(super) refusal: Error,
+        /// The peer said why, which is worth more than a failure of our own to
+        /// write to it.
+        pub(super) explained: bool,
+    }
+
     #[derive(Default)]
     pub(super) struct Capacity {
         shared: Mutex<Shared>,
         pub(super) wake: AtomicWaker,
+        last_word: Weak<LastWord>,
     }
     impl Capacity {
         fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
@@ -145,13 +178,16 @@ mod pipe {
             if shared.reap {
                 return Next::Reap;
             }
+            if shared.settling {
+                return Next::Idle;
+            }
             let Some(first) = shared.queue.front() else {
                 return Next::Idle;
             };
             let refusal = if first.end.passed(now) {
-                Some(ErrorKind::TotalTimeout)
+                Some(Error::new(ErrorKind::TotalTimeout))
             } else if !shared.state.admits() {
-                Some(ErrorKind::ConnectionClosed)
+                Some(self.last_word().get())
             } else {
                 None
             };
@@ -164,9 +200,9 @@ mod pipe {
             if let ConnState::SingleUse(reason) = shared.state {
                 shared.state = ConnState::Draining(reason);
             }
-            if let Some(kind) = refusal {
+            if let Some(error) = refusal {
                 shared.refuse(&job);
-                return Next::Refused(job, Error::new(kind));
+                return Next::Refused(job, error);
             }
             shared.settle(job.place(), Stage::Admitted);
             Next::Admitted(job)
@@ -179,7 +215,7 @@ mod pipe {
         /// Gives the request back if it can no longer go out.
         fn push(&self, job: Job) -> Option<Job> {
             let mut shared = self.lock();
-            if !shared.state.admits() {
+            if !shared.state.admits() && !shared.settling {
                 shared.refuse(&job);
                 return Some(job);
             }
@@ -194,10 +230,30 @@ mod pipe {
         pub(super) fn drain(&self, reason: Retirement) {
             self.lock().state.drain(reason);
         }
+        fn last_word(&self) -> Arc<LastWord> {
+            self.last_word.upgrade().unwrap_or_default()
+        }
+        /// The connection failed, and whoever has not begun is told `refusal`. If
+        /// something else had closed it to them before, that stays the reason.
+        /// With `settle` nobody is told yet: see [`Shared::settling`].
+        pub(super) fn fail(&self, refusal: Error, settle: bool) {
+            let mut shared = self.lock();
+            let mut displaced = None;
+            if shared.state.admits() {
+                displaced = self.last_word().set(refusal);
+                shared.settling = settle;
+            }
+            shared.state.drain(Retirement::Failure);
+            drop(shared);
+            drop(displaced);
+        }
         /// Whether the pump is done once no exchange is active. Unlike for
         /// `leaving`, requests may be queued: they are refused.
         pub(super) fn drained(&self) -> bool {
             let shared = self.lock();
+            if shared.settling && shared.leases > 0 {
+                return false;
+            }
             match shared.state {
                 ConnState::Open => false,
                 ConnState::SingleUse(_) => shared.leases == 0,
@@ -231,20 +287,68 @@ mod pipe {
             shared.state.drain(Retirement::IdleTimeout);
             Expiry::Expired
         }
-        /// The reason, the first time only, and the requests that are left.
-        pub(super) fn close(&self, fallback: Retirement) -> (Option<Retirement>, VecDeque<Job>) {
+        /// Something the first time only.
+        pub(super) fn close(&self, fallback: Retirement, ending: Option<Ending>) -> Option<Closed> {
             let mut shared = self.lock();
             let reason = match shared.state {
                 ConnState::Open => fallback,
                 ConnState::SingleUse(reason) | ConnState::Draining(reason) => reason,
-                ConnState::Closed(_) => return (None, VecDeque::new()),
+                ConnState::Closed(_) => return None,
             };
+            let admitted = shared.state.admits();
+            let settling = std::mem::take(&mut shared.settling);
             shared.state = ConnState::Closed(reason);
+            let word = self.last_word();
+            // What first closed the connection to new requests is what they are
+            // told.
+            let displaced = ending
+                .filter(|ending| admitted || settling && ending.explained)
+                .and_then(|ending| word.set(ending.refusal));
             let left = std::mem::take(&mut shared.queue);
             for job in &left {
                 shared.refuse(job);
             }
-            (Some(reason), left)
+            Some(Closed {
+                reason,
+                left,
+                refusal: word.get(),
+                displaced,
+            })
+        }
+    }
+    pub(super) struct Closed {
+        pub(super) reason: Retirement,
+        left: VecDeque<Job>,
+        refusal: Error,
+        displaced: Option<Error>,
+    }
+
+    /// What the pump is done with and somebody else made: the readers of requests
+    /// and the causes of failures. Dropping one can panic, or wait for a place in
+    /// the pool. So it comes last, when everybody has an answer and the
+    /// connection's own place is free.
+    #[derive(Default)]
+    pub(super) struct Bin(Mutex<Vec<Box<dyn Send>>>);
+    impl Bin {
+        pub(super) fn keep(&self, spent: impl Send + 'static) {
+            let mut bin = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            bin.push(Box::new(spent));
+        }
+    }
+    impl Drop for Bin {
+        /// One by one: two that panic together would end the process.
+        fn drop(&mut self) {
+            let bin = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let mut panic = None;
+            for spent in std::mem::take(bin) {
+                let drop = std::panic::AssertUnwindSafe(|| drop(spent));
+                panic = panic.or(std::panic::catch_unwind(drop).err());
+            }
+            if let Some(panic) = panic
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(panic);
+            }
         }
     }
     impl ConnState {
@@ -355,12 +459,20 @@ mod pipe {
             single: Option<Retirement>,
             abandoned: Option<Retirement>,
         ) -> (Self, Reservation, Line) {
-            let cap = Arc::new(Capacity::default());
+            let last_word = Arc::default();
+            let bin = Arc::<Bin>::default();
+            bin.keep(Arc::clone(&last_word));
+            let cap = Arc::new(Capacity {
+                last_word: Arc::downgrade(&last_word),
+                ..Capacity::default()
+            });
             cap.set_max(limit);
             cap.lock().abandoned = abandoned;
             let entry = Entry { cap };
             let line = Line {
                 cap: entry.capacity(),
+                _last_word: last_word,
+                bin,
             };
             // The request it was opened for, whatever the limit.
             let reservation = entry.place(&mut entry.cap.lock());
@@ -401,11 +513,15 @@ mod pipe {
             shared.used += 1;
             shared.leases += 1;
             shared.made = shared.made.wrapping_add(1);
-            Reservation(Hold(Arc::new(Place {
-                cap: self.capacity(),
-                pipe: Arc::default(),
-                stage: Mutex::new(Stage::Waiting),
-            })))
+            Reservation {
+                hold: Hold(Arc::new(Place {
+                    cap: self.capacity(),
+                    pipe: Arc::default(),
+                    stage: Mutex::new(Stage::Waiting),
+                })),
+                // The line is there: the connection still takes requests.
+                last_word: self.cap.last_word(),
+            }
         }
     }
     impl Drop for Entry {
@@ -418,33 +534,44 @@ mod pipe {
     /// The pump's end of the job queue.
     pub(super) struct Line {
         cap: Arc<Capacity>,
+        _last_word: Arc<LastWord>,
+        bin: Arc<Bin>,
     }
     impl Line {
         /// Admit no more, then answer what is still queued.
-        pub(super) fn close(&mut self, fallback: Retirement) {
-            let (reason, left) = self.cap.close(fallback);
-            if let Some(reason) = reason {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired {
-                    reason
-                });
+        pub(super) fn close(&mut self, fallback: Retirement, ending: Option<Ending>) {
+            let Some(closed) = self.cap.close(fallback, ending) else {
+                return;
+            };
+            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired {
+                reason: closed.reason
+            });
+            self.bin.keep(closed.displaced);
+            for job in closed.left {
+                self.bin.keep(job.reject(closed.refusal.clone()));
             }
-            // The requests own readers of the caller's, whose drop can panic.
-            // Nobody may be left without an answer then.
-            let requests: Vec<Request> = left
-                .into_iter()
-                .map(|job| job.reject(Error::new(ErrorKind::ConnectionClosed)))
-                .collect();
-            drop(requests);
+        }
+        pub(super) fn bin(&self) -> Arc<Bin> {
+            Arc::clone(&self.bin)
         }
     }
     impl Drop for Line {
         fn drop(&mut self) {
             // The task can disappear during runtime shutdown or an unwinding reader.
-            self.close(Retirement::Failure);
+            let gone = Error::new(ErrorKind::Local(LocalKind::Task));
+            let ending = Ending {
+                refusal: Error::with_source(ErrorKind::ConnectionClosed, gone),
+                explained: false,
+            };
+            self.close(Retirement::Failure, Some(ending));
         }
     }
 
-    pub(crate) struct Reservation(Hold);
+    /// A place, and what to say if it comes to nothing.
+    pub(crate) struct Reservation {
+        hold: Hold,
+        last_word: Arc<LastWord>,
+    }
     pub(crate) struct Head {
         pub status: straumr_http_core::Status,
         pub headers: HeaderMap,
@@ -454,15 +581,15 @@ mod pipe {
     impl Reservation {
         #[cfg(test)]
         pub(super) fn place(&self) -> Arc<Place> {
-            Arc::clone(&self.0.0)
+            Arc::clone(&self.hold.0)
         }
         /// What tells the caller how far the request came if it fails.
         pub fn progress(&self) -> Arc<Progress> {
-            Arc::clone(&self.0.0.pipe.progress)
+            Arc::clone(&self.hold.0.pipe.progress)
         }
         #[cfg(test)]
         pub(super) fn pipe(&self) -> Arc<Pipe> {
-            Arc::clone(&self.0.0.pipe)
+            Arc::clone(&self.hold.0.pipe)
         }
         pub async fn start(
             self,
@@ -470,7 +597,7 @@ mod pipe {
             host: OriginHost,
             end: Deadline,
         ) -> Result<(Head, Reader)> {
-            let Self(hold) = self;
+            let Self { hold, last_word } = self;
             let (tx, rx) = async_channel::bounded(1);
             let place = Arc::clone(&hold.0);
             let job = Job {
@@ -486,12 +613,14 @@ mod pipe {
                 end,
             };
             if hold.0.cap.push(job).is_some() {
-                return Err(Error::new(ErrorKind::ConnectionClosed));
+                return Err(last_word.get());
             }
+            // The pump answers from here on.
+            drop(last_word);
             let head = rx
                 .recv()
                 .await
-                .map_err(|_| Error::new(ErrorKind::Transport))??;
+                .map_err(|_| Error::new(ErrorKind::Local(LocalKind::Task)))??;
             Ok((head, Box::new(hold)))
         }
     }
@@ -552,7 +681,7 @@ mod pipe {
                 return;
             };
             if data.done.is_none() {
-                data.done = Some(Err(Error::new(ErrorKind::Transport)));
+                data.done = Some(Err(Error::new(ErrorKind::Local(LocalKind::Task))));
                 drop(data);
                 self.pipe.reader.wake();
             }
@@ -690,13 +819,10 @@ mod pipe {
             }
             let Place { cap, pipe: p, .. } = &*self.0;
             p.reader.register(cx.waker());
-            let mut b = p
-                .data
-                .lock()
-                .map_err(|_| io::Error::other(Error::new(ErrorKind::Transport)))?;
+            let mut b = p.data.lock().map_err(|_| Error::invariant())?;
             if b.bytes.is_empty() {
                 return match b.done.clone() {
-                    Some(r) => Poll::Ready(r.map(|_| 0).map_err(io::Error::other)),
+                    Some(r) => Poll::Ready(r.map(|()| 0).map_err(io::Error::from)),
                     None => Poll::Pending,
                 };
             }
@@ -729,7 +855,7 @@ mod pipe {
                     .as_ref()
                     .err()
                     .cloned()
-                    .unwrap_or_else(|| Error::new(ErrorKind::Protocol)))),
+                    .unwrap_or_else(Error::invariant))),
             };
             if let Ok(mut data) = reply.pipe.data.lock() {
                 data.done = Some(result);
@@ -745,10 +871,7 @@ mod pipe {
         }
         pub(super) fn data(&self, bytes: &[u8]) -> Result<()> {
             let pipe = &self.reply.pipe;
-            let mut data = pipe
-                .data
-                .lock()
-                .map_err(|_| Error::new(ErrorKind::Transport))?;
+            let mut data = pipe.data.lock().map_err(|_| Error::invariant())?;
             data.bytes.extend(bytes);
             pipe.buffered.store(data.bytes.len(), SeqCst);
             drop(data);
@@ -781,6 +904,18 @@ impl WriteSpan {
     }
 }
 
+/// What an upload with `Expect: 100-continue` has come to. Both engines go by
+/// this, since HTTP/2 has no notion of its own of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expectation {
+    /// The upload is held back until this passes or the peer says to go on.
+    Waiting(Deadline),
+    /// That time is over, and nothing of the body is on its way yet.
+    Overdue,
+    /// There was none, the peer said to go on, or the upload has begun.
+    Released,
+}
+
 struct Exchange<Upload> {
     span: WriteSpan,
     job: Job,
@@ -794,13 +929,13 @@ struct Exchange<Upload> {
     pos: usize,
     /// The reader has given its end, and is not asked again.
     read: bool,
-    /// The upload is held back until this passes or the peer says to go on.
-    waiting: Option<Deadline>,
+    expect: Expectation,
     head_end: Deadline,
     idle_end: Deadline,
     answered: bool,
     stopped: bool,
-    /// The upload was going on when the connection stopped taking bytes.
+    /// The upload was not over when the connection stopped taking bytes, which
+    /// is why it never will be.
     cut: bool,
 }
 impl<Upload: Copy> Exchange<Upload> {
@@ -826,8 +961,11 @@ impl<Upload: Copy> Exchange<Upload> {
                 std::mem::replace(&mut job.req.body, Body::empty()).open(),
             )
         });
-        let waiting = (upload.is_some() && job.req.expect_continue)
-            .then(|| Deadline::after(now, cfg.continue_timeout));
+        let expect = if upload.is_some() && job.req.expect_continue {
+            Expectation::Waiting(Deadline::after(now, cfg.continue_timeout))
+        } else {
+            Expectation::Released
+        };
         let head_end = Deadline::after(now, job.req.head_timeout.unwrap_or(cfg.head_timeout));
         Self {
             job,
@@ -839,7 +977,7 @@ impl<Upload: Copy> Exchange<Upload> {
             chunk: Vec::new(),
             pos: 0,
             read: false,
-            waiting,
+            expect,
             head_end,
             idle_end: Deadline::after(now, cfg.idle_timeout),
             answered: false,
@@ -868,7 +1006,7 @@ impl<Upload: Copy> Exchange<Upload> {
         let Some((upload, reader)) = &mut self.upload else {
             return Poll::Pending;
         };
-        if self.waiting.is_some() || wire.output().len() >= BODY_BLOCK {
+        if matches!(self.expect, Expectation::Waiting(_)) || wire.output().len() >= BODY_BLOCK {
             return Poll::Pending;
         }
         let end = if self.answered {
@@ -895,7 +1033,7 @@ impl<Upload: Copy> Exchange<Upload> {
                     self.chunk.clear();
                     return Poll::Pending;
                 }
-                Poll::Ready(Err(_)) => return Poll::Ready(Err(Error::new(ErrorKind::Upload))),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(Error::request_body(e))),
             }
             if too_late(wire) {
                 return Poll::Pending;
@@ -912,6 +1050,7 @@ impl<Upload: Copy> Exchange<Upload> {
         if n == 0 && len != 0 {
             return Poll::Pending;
         }
+        self.expect = Expectation::Released;
         self.pos += n;
         if let Some(left) = &mut self.left {
             *left -= n as u64;
@@ -945,16 +1084,20 @@ impl<Upload: Copy> Exchange<Upload> {
     ) -> Result<Head> {
         // At most one head per exchange, so its channel always has room.
         if status.is_informational() || self.answered {
-            return Err(Error::new(ErrorKind::Protocol));
+            return Err(Error::invariant());
         }
         self.answered = true;
         self.success = status.class() == straumr_http_core::StatusClass::Success;
+        // The peer has decided without the body, and is not sent one that it did
+        // not ask for, however late the reader is with it.
+        let unasked = self.expect != Expectation::Released;
         // A request that is answered before its head is out stays unsent, body
         // and all.
-        if head_waits || self.uploading() && (self.waiting.is_some() || !self.success) {
+        if head_waits || self.uploading() && (unasked || !self.success) {
             self.upload = None;
             self.stopped = true;
-            self.waiting = None;
+            self.cut &= !unasked;
+            self.expect = Expectation::Released;
         }
         Ok(Head {
             status,
@@ -1086,10 +1229,12 @@ pub(crate) fn request_path(url: &Url) -> &str {
 
 fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
     use straumr_http_core::HeaderMapError;
+    let full = ErrorKind::Limit(LimitKind::HeaderMap);
     match error {
-        HeaderMapError::Name(e) => Error::with_source(ErrorKind::Protocol, e),
+        // The engines have checked the characters, so it can only be too long.
+        HeaderMapError::Name(e) => Error::with_source(full, e),
         HeaderMapError::Value(e) => Error::with_source(ErrorKind::Protocol, e),
-        HeaderMapError::Capacity => Error::new(ErrorKind::Limit),
+        HeaderMapError::Capacity => Error::new(full),
     }
 }
 
@@ -1109,6 +1254,9 @@ struct Session<E: Engine> {
     /// before that: a server may refuse an upload and close. So what lies ready
     /// is still read, and nothing is written any more.
     dead: Option<Error>,
+    /// Whose TLS the errors are that come directly from the transport.
+    tls_peer: Option<TlsPeer>,
+    bin: Arc<Bin>,
 }
 
 impl<E: Engine> Session<E> {
@@ -1123,7 +1271,20 @@ impl<E: Engine> Session<E> {
             served: false,
             departed: Vec::new(),
             dead: None,
+            tls_peer: None,
+            bin: Arc::default(),
         }
+    }
+    /// What a request is told that can no longer begin here because of `error`.
+    ///
+    /// The peer checks our side of a TLS 1.3 handshake after we are done with it,
+    /// and may refuse the certificate then. On a connection that nothing has begun
+    /// on, a failure of TLS is one of the handshake still.
+    fn refusal(&self, error: &Error) -> Error {
+        if !self.served && error.tls().is_some() && error.kind() != ErrorKind::Truncated {
+            return error.clone();
+        }
+        Error::with_source(ErrorKind::ConnectionClosed, error.clone())
     }
     fn update_capacity(&self) {
         self.cap.set_max(self.wire.limit());
@@ -1177,7 +1338,9 @@ impl<E: Engine> Session<E> {
                 Ok(())
             }
             Err(e) => {
-                self.cap.drain(Retirement::Failure);
+                // After a failed write that is the failure to tell.
+                let e = self.dead.clone().unwrap_or(e);
+                self.cap.fail(self.refusal(&e), false);
                 self.end(key, head, Err(e.clone()));
                 Err(e)
             }
@@ -1191,10 +1354,7 @@ impl<E: Engine> Session<E> {
                 && x.success
                 && !x.job.pipe().progress.upload_complete.load(SeqCst)
             {
-                Err(match &self.dead {
-                    Some(dead) if x.cut => Error::with_source(ErrorKind::Upload, dead.clone()),
-                    _ => Error::new(ErrorKind::Upload),
-                })
+                Err(Error::cut_short(self.dead.as_ref().filter(|_| x.cut)))
             } else {
                 result
             };
@@ -1228,7 +1388,7 @@ impl<E: Engine> Session<E> {
                 return Ok(());
             }
             if n == 0 {
-                return Err(Error::new(ErrorKind::Protocol));
+                return Err(Error::invariant());
             }
             bytes = &bytes[n..];
         }
@@ -1261,7 +1421,7 @@ impl<E: Engine> Session<E> {
             let head = match event {
                 ExchangeEvent::Interim(status) => {
                     if status == 100 {
-                        x.waiting = None;
+                        x.expect = Expectation::Released;
                     }
                     continue;
                 }
@@ -1319,6 +1479,7 @@ impl<E: Engine> Session<E> {
             };
             let given_up: Vec<E::Key> = self.active.iter().filter_map(given_up).collect();
             for key in given_up {
+                // Nobody is left to hear it.
                 self.end(key, None, Err(Error::new(ErrorKind::Transport)));
             }
         }
@@ -1334,9 +1495,9 @@ impl<E: Engine> Session<E> {
                 continue;
             }
             next = next.min(x.job.end);
-            if let Some(wait) = x.waiting {
+            if let Expectation::Waiting(wait) = x.expect {
                 if wait.passed(now) {
-                    x.waiting = None;
+                    x.expect = Expectation::Overdue;
                 } else {
                     next = next.min(wait);
                 }
@@ -1480,10 +1641,12 @@ impl<E: Engine> Session<E> {
 
     fn die(&mut self, error: io::Error) {
         for x in self.active.values_mut() {
-            x.cut = x.uploading() && !x.stopped && x.waiting.is_none();
+            x.cut = x.uploading() && !x.stopped;
         }
-        self.cap.drain(Retirement::Failure);
-        self.dead = Some(Error::with_source(ErrorKind::Transport, error));
+        let error = Error::broken(self.tls_peer, false, error);
+        self.bin.keep(error.clone());
+        self.cap.fail(self.refusal(&error), !self.served);
+        self.dead = Some(error);
     }
 
     /// The peer sends no more: an idle close, the end of a body that goes on
@@ -1493,12 +1656,11 @@ impl<E: Engine> Session<E> {
         if fed.is_ok() {
             self.cap.drain(Retirement::PeerClosed);
         }
-        match (fed, self.dead.take()) {
-            (Err(e), Some(_)) if e.kind() != ErrorKind::Truncated => Err(e),
-            (_, Some(_)) | (Ok(()), None) if self.active.is_empty() => Ok(()),
-            (_, Some(dead)) => Err(dead),
-            (Ok(()), None) => Err(Error::new(ErrorKind::Truncated)),
-            (Err(e), None) => Err(e),
+        match (self.dead.take(), fed) {
+            (Some(dead), _) => Err(dead),
+            (None, Ok(())) if self.active.is_empty() => Ok(()),
+            (None, Ok(())) => Err(Error::new(ErrorKind::Truncated)),
+            (None, Err(e)) => Err(e),
         }
     }
 
@@ -1538,12 +1700,30 @@ pub(super) fn spawn(
     match transport.protocol {
         Protocol::Http1 => {
             let wire = http1::H1Engine::new(&cfg, transport.forward);
-            launch(slot, wire, transport.io, cfg, home, clock, single)
+            launch(
+                slot,
+                wire,
+                (transport.io, transport.tls_peer),
+                cfg,
+                home,
+                clock,
+                single,
+            )
         }
-        Protocol::Http2 if transport.forward.is_some() => Err(Error::new(ErrorKind::Invalid)),
+        Protocol::Http2 if transport.forward.is_some() => {
+            Err(Error::invalid(InvalidRequest::Route))
+        }
         Protocol::Http2 => {
             let wire = http2::H2Engine::new(&cfg, clock.now());
-            launch(slot, wire, transport.io, cfg, home, clock, single)
+            launch(
+                slot,
+                wire,
+                (transport.io, transport.tls_peer),
+                cfg,
+                home,
+                clock,
+                single,
+            )
         }
     }
 }
@@ -1551,7 +1731,7 @@ pub(super) fn spawn(
 fn launch<E: Engine>(
     slot: Slot,
     wire: E,
-    io: Box<dyn Duplex>,
+    (io, tls_peer): (Box<dyn Duplex>, Option<TlsPeer>),
     cfg: Arc<Settings>,
     home: &Home,
     clock: Arc<dyn Clock>,
@@ -1559,25 +1739,35 @@ fn launch<E: Engine>(
 ) -> Result<(Entry, Reservation)> {
     let (entry, reservation, line) = Entry::open(wire.limit(), single, E::RESET);
     slot.serve(entry.capacity());
-    let session = Session::new(wire, cfg, entry.capacity());
-    let work = Pump {
-        line,
-        session,
-        io,
-        _slot: slot,
-    };
+    let mut session = Session::new(wire, cfg, entry.capacity());
+    session.tls_peer = tls_peer;
+    let work = Pump::new(line, session, io, slot);
     home.spawn(pump(work, clock))?;
     Ok((entry, reservation))
 }
 
 /// Dropped as one when the task goes away: the line closes the connection to
 /// new requests before the session gives up the exchanges under way, and the
-/// slot goes back once the socket is gone.
+/// slot goes back once the socket is gone. What others made comes after that.
 struct Pump<E: Engine> {
     line: Line,
     session: Session<E>,
     io: Box<dyn Duplex>,
     _slot: Slot,
+    bin: Arc<Bin>,
+}
+impl<E: Engine> Pump<E> {
+    fn new(line: Line, mut session: Session<E>, io: Box<dyn Duplex>, slot: Slot) -> Self {
+        let bin = line.bin();
+        session.bin = Arc::clone(&bin);
+        Self {
+            line,
+            session,
+            io,
+            _slot: slot,
+            bin,
+        }
+    }
 }
 
 /// `clock` is that of every request it is given, whose ends it judges.
@@ -1586,6 +1776,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         line,
         session: s,
         io,
+        bin,
         ..
     } = &mut work;
     let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
@@ -1612,14 +1803,23 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             match read {
                 Some(Poll::Ready(Ok(0))) => return Poll::Ready(s.ended(now)),
                 Some(Poll::Ready(Ok(n))) => {
-                    s.received(&buf[..n], now)?;
+                    if let Err(error) = s.received(&buf[..n], now) {
+                        // What failed first is what the exchanges are told, and
+                        // the other can be from a hook of a forward proxy.
+                        bin.keep(error.clone());
+                        return Poll::Ready(Err(s.dead.take().unwrap_or(error)));
+                    }
                     progress = true;
                 }
                 Some(Poll::Ready(Err(e))) => {
-                    let broken = s.dead.take();
-                    return Poll::Ready(Err(
-                        broken.unwrap_or_else(|| Error::with_source(ErrorKind::Transport, e))
-                    ));
+                    let error = Error::broken(s.tls_peer, true, e);
+                    bin.keep(error.clone());
+                    // A failed write came of the end that the alert explains.
+                    let first = s
+                        .dead
+                        .take()
+                        .filter(|dead| !error.is_peer_alert() || dead.tls().is_some());
+                    return Poll::Ready(Err(first.unwrap_or(error)));
                 }
                 Some(Poll::Pending) => {
                     if let Some(dead) = s.dead.take() {
@@ -1698,16 +1898,26 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         Poll::Pending
     })
     .await;
-    line.close(if result.is_err() {
-        Retirement::Failure
-    } else {
-        Retirement::PoolDropped
-    });
+    // It can be from a hook of a forward proxy.
+    bin.keep(result.clone());
+    let (reason, ending) = match &result {
+        Ok(()) => (Retirement::PoolDropped, None),
+        Err(error) => {
+            let ending = Ending {
+                refusal: s.refusal(error),
+                explained: error.is_peer_alert(),
+            };
+            (Retirement::Failure, Some(ending))
+        }
+    };
+    line.close(reason, ending);
     for x in std::mem::take(&mut s.active).into_values() {
         if !x.span.started {
             x.job.pipe().progress.finish(Dispatch::NotSent);
         }
+        // One reader that panics as it goes must not cost the next its answer.
         x.job.delivery.finish(None, x.answered, result.clone());
+        bin.keep((x.upload, x.job.req));
     }
 }
 
@@ -1718,6 +1928,7 @@ mod tests {
         *,
     };
     use crate::error::Evidence;
+    use straumr_tls::tls::{AlertDescription, Error as TlsError};
 
     #[test]
     fn retirement_blocks_reservations_and_preserves_the_first_reason() {
@@ -1732,8 +1943,9 @@ mod tests {
             assert!(cap.drained() && cap.leaving() && !entry.busy());
             assert!(entry.reserve().is_none());
             cap.drain(Retirement::Http1NonPersistent);
-            assert_eq!(cap.close(Retirement::Failure).0, Some(reason));
-            assert_eq!(cap.close(Retirement::Failure).0, None);
+            let closed = cap.close(Retirement::Failure, None).unwrap();
+            assert_eq!(closed.reason, reason);
+            assert!(cap.close(Retirement::Failure, None).is_none());
         }
         let (entry, reservation, _line) = Entry::open(2, None, None);
         let cap = entry.capacity();
@@ -1743,8 +1955,8 @@ mod tests {
         assert!(cap.drained() && !cap.leaving(), "a request is on its way");
         drop(reservation);
         assert!(cap.leaving());
-        let reason = cap.close(Retirement::PeerClosed).0;
-        assert_eq!(reason, Some(Retirement::GoAway));
+        let closed = cap.close(Retirement::PeerClosed, None).unwrap();
+        assert_eq!(closed.reason, Retirement::GoAway);
     }
 
     #[derive(Default)]
@@ -1773,12 +1985,8 @@ mod tests {
         let session = Session::new(wire, Arc::new(cfg), entry.capacity());
         let slot = Slots::new(1).claim().unwrap();
         slot.serve(entry.capacity());
-        let work = Pump {
-            line,
-            session,
-            io: Box::new(futures_lite::io::Cursor::new(Vec::new())),
-            _slot: slot,
-        };
+        let io = Box::new(futures_lite::io::Cursor::new(Vec::new()));
+        let work = Pump::new(line, session, io, slot);
         (Wired { entry, work, now }, first)
     }
     fn h1(cfg: &Settings, _: Instant) -> http1::H1Engine {
@@ -1835,8 +2043,12 @@ mod tests {
         (out, end)
     }
     fn queued(r: Reservation, end: Deadline, body: Body) -> Call {
+        queued_as(r, end, body, false)
+    }
+    fn queued_as(r: Reservation, end: Deadline, body: Body, expect: bool) -> Call {
         let url = "http://example.test/";
-        let request = Request::new(Method::POST, url).unwrap().body(body);
+        let mut request = Request::new(Method::POST, url).unwrap().body(body);
+        request.expect_continue = expect;
         let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
         let (pipe, place) = (r.pipe(), r.place());
         let mut sending: Sending = Box::pin(r.start(request, host, end));
@@ -2154,8 +2366,14 @@ mod tests {
         assert!(w.released_first(&mut call, |w| {
             drop(std::mem::replace(&mut w.work, spare.work));
         }));
-        assert_eq!(call.refusal(), ErrorKind::Transport);
-        assert_eq!(w.entry.capacity().close(Retirement::GoAway).0, None);
+        assert_eq!(call.refusal(), ErrorKind::Local(LocalKind::Task));
+        assert_eq!(
+            w.entry
+                .capacity()
+                .close(Retirement::GoAway, None)
+                .map(|c| c.reason),
+            None
+        );
     }
 
     /// Bytes behind the end condemn the connection, also when the core had no
@@ -2193,7 +2411,11 @@ mod tests {
             assert_eq!(body.len(), n);
             assert_eq!(Error::from(end.unwrap_err()).kind(), ErrorKind::Protocol);
             assert!(w.entry.reserve().is_none());
-            let retired = w.entry.capacity().close(Retirement::PoolDropped).0;
+            let retired = w
+                .entry
+                .capacity()
+                .close(Retirement::PoolDropped, None)
+                .map(|c| c.reason);
             assert_eq!(retired, Some(Retirement::Failure));
         }
     }
@@ -2210,13 +2432,19 @@ mod tests {
             waiting.push(w.queue(r, Deadline::NEVER, Body::empty()));
         }
         let Wired { entry, work, .. } = w;
-        let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(work)));
-        assert!(lost.is_err());
+        // The first of the readers panics, which stays with it.
+        drop(work);
         for mut call in waiting {
             assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
             assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
         }
-        assert_eq!(entry.capacity().close(Retirement::GoAway).0, None);
+        assert_eq!(
+            entry
+                .capacity()
+                .close(Retirement::GoAway, None)
+                .map(|c| c.reason),
+            None
+        );
         assert_eq!(entry.counts(), (0, 0));
         // Reserved in time and sent too late: nobody would ever answer it.
         let (w, first) = wired(h1);
@@ -2237,23 +2465,32 @@ mod tests {
         assert_eq!(pipe.progress.dispatch(), Dispatch::NotSent);
     }
 
-    /// Otherwise a reader that panics as it drops would free the place while
-    /// the connection still looks open.
+    /// The reader can take its time as it drops, or send again from there.
     #[test]
     fn a_withdrawn_request_drops_after_its_place_is_free() {
-        struct Calm(std::sync::OnceLock<bool>);
-        impl std::task::Wake for Calm {
-            fn wake(self: Arc<Self>) {
-                self.0.get_or_init(|| !std::thread::panicking());
+        struct Notes(Arc<Woken>, Arc<AtomicBool>);
+        impl AsyncRead for Notes {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+        }
+        impl Drop for Notes {
+            fn drop(&mut self) {
+                // The pump is woken once the place is free.
+                self.1.store(self.0.0.load(SeqCst), SeqCst);
             }
         }
         let (w, first) = wired(h1);
-        let call = w.queue(first, Deadline::NEVER, body_bomb());
-        let calm = Arc::new(Calm(std::sync::OnceLock::new()));
-        w.work.session.cap.wake.register(&Arc::clone(&calm).into());
-        let drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(call)));
-        assert!(drop.is_err());
-        assert_eq!(calm.0.get(), Some(&true));
+        let (woken, free) = (Arc::<Woken>::default(), Arc::<AtomicBool>::default());
+        let body = Body::stream(Notes(Arc::clone(&woken), Arc::clone(&free)), None);
+        let call = w.queue(first, Deadline::NEVER, body);
+        w.work.session.cap.wake.register(&Arc::clone(&woken).into());
+        drop(call);
+        assert!(free.load(SeqCst));
         assert!(w.entry.idle());
     }
 
@@ -2294,7 +2531,11 @@ mod tests {
             assert!(w.entry.leaving());
             assert_eq!(pipe.progress.dispatch(), Dispatch::Sent);
             assert_eq!(w.work.session.tick(w.now).unwrap(), None);
-            let reason = w.entry.capacity().close(Retirement::PoolDropped).0;
+            let reason = w
+                .entry
+                .capacity()
+                .close(Retirement::PoolDropped, None)
+                .map(|c| c.reason);
             assert_eq!(reason, Some(Retirement::Http1Reset));
         }
         // Told in time that this was all, the caller costs nobody anything.
@@ -2337,24 +2578,19 @@ mod tests {
     }
 
     /// The reader of the exchange that is given up panics as it drops. The
-    /// request that has its place is still in the queue then.
+    /// request that has its place goes out all the same.
     #[test]
     fn a_panic_ending_an_abandoned_exchange_loses_no_queued_request() {
         let (mut w, first) = wired(h2);
         drop(w.sent(first, body_bomb()));
         let second = w.entry.reserve().unwrap();
-        let mut call = w.queue(second, Deadline::NEVER, Body::empty());
-        let Wired { entry, work, now } = w;
-        let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            // All of it, so that the unwinding drops the line too.
-            let mut work = { work };
-            assert!(work.session.take(now));
-            drop(work.session.tick(now));
-        }));
-        assert!(lost.is_err());
-        assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
-        assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
-        assert!(entry.leaving());
+        let call = w.queue(second, Deadline::NEVER, Body::empty());
+        let s = &mut w.work.session;
+        assert!(s.take(w.now));
+        s.tick(w.now).unwrap();
+        assert!(s.active.is_empty());
+        assert!(s.take(w.now));
+        assert_eq!(call.place.stage(), Stage::Admitted);
     }
 
     /// The connection still has an exchange, and a peer that does not read.
@@ -2388,7 +2624,11 @@ mod tests {
         assert!(w.released_first(&mut call, |w| assert!(w.work.session.take(w.now))));
         assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
         assert!(w.entry.leaving());
-        let reason = w.entry.capacity().close(Retirement::PoolDropped).0;
+        let reason = w
+            .entry
+            .capacity()
+            .close(Retirement::PoolDropped, None)
+            .map(|c| c.reason);
         assert_eq!(reason, Some(Retirement::StreamsExhausted));
 
         // The last request that can go out does, and is the last.
@@ -2517,7 +2757,12 @@ mod tests {
         behind_flush: Option<Vec<u8>>,
         /// The next write or flush fails for good, and these are input by then.
         breaks: Option<Vec<Vec<u8>>>,
+        /// What it fails with, if not with a broken pipe.
+        breaks_with: Option<TlsError>,
         broke: bool,
+        /// What a read gives behind the input, and after the failure above if there
+        /// is to be one.
+        ends: Option<TlsError>,
     }
     impl Scripted {
         fn broken(&mut self) -> io::Result<()> {
@@ -2527,7 +2772,10 @@ mod tests {
             };
             self.input.extend(parts);
             self.broke = true;
-            Err(io::ErrorKind::BrokenPipe.into())
+            Err(match self.breaks_with.take() {
+                Some(error) => io::Error::new(io::ErrorKind::InvalidData, error),
+                None => io::ErrorKind::BrokenPipe.into(),
+            })
         }
     }
     impl Clock for Script {
@@ -2555,7 +2803,13 @@ mod tests {
             let stall = Duration::from_secs(std::mem::take(&mut s.stall));
             s.now += stall;
             let Some(mut part) = s.input.pop_front() else {
-                return Poll::Pending;
+                let broken = s.breaks.is_none();
+                return match s.ends.take_if(|_| broken) {
+                    Some(error) => {
+                        Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)))
+                    }
+                    None => Poll::Pending,
+                };
             };
             let n = part.len().min(out.len());
             out[..n].copy_from_slice(&part[..n]);
@@ -2638,6 +2892,9 @@ mod tests {
     ) -> (Pumped, Call) {
         let (w, first) = wired(engine);
         let call = w.queue(first, Deadline::after(w.now, total), body);
+        (pump_of(w), call)
+    }
+    fn pump_of<E: Engine>(w: Wired<E>) -> Pumped {
         let Wired {
             entry,
             mut work,
@@ -2653,18 +2910,20 @@ mod tests {
             flushes: true,
             behind_flush: None,
             breaks: None,
+            breaks_with: None,
             broke: false,
+            ends: None,
         })));
         work.io = Box::new(script.clone());
+        work.session.tls_peer = Some(TlsPeer::Origin);
         let pump = Box::pin(pump(work, Arc::new(script.clone())));
-        let pumped = Pumped {
+        Pumped {
             entry,
             pump,
             script,
             done: false,
             woken: Arc::default(),
-        };
-        (pumped, call)
+        }
     }
     const HEAD: u64 = 120;
     const IDLE: u64 = 30;
@@ -3096,7 +3355,7 @@ mod tests {
         p.run();
         let (_, reader) = first.answer().unwrap();
         let error = Error::from(read(reader).1.unwrap_err());
-        assert_eq!(error.kind(), ErrorKind::Upload);
+        assert_eq!(error.kind(), ErrorKind::UploadCutShort);
         let cause = std::error::Error::source(&error).unwrap();
         let cause = cause.downcast_ref::<Error>().unwrap();
         assert_eq!(cause.kind(), ErrorKind::Transport);
@@ -3168,11 +3427,10 @@ mod tests {
             fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
                 let progress = &self.0.get().unwrap().progress;
                 assert!(progress.is_answered(), "known before the hook runs");
-                Err(Error::with_connect_source(
-                    ErrorKind::Proxy,
-                    ConnectStage::Resolve,
-                    io::Error::other("elsewhere"),
-                ))
+                Err(
+                    Error::with_source(ErrorKind::Proxy, io::Error::other("elsewhere"))
+                        .at_stage(ConnectStage::Resolve),
+                )
             }
         }
         // Answers to a request that has not gone out: a final one, an interim one
@@ -3304,6 +3562,474 @@ mod tests {
                 Deadline::NEVER,
             );
             assert_eq!(x.job.pipe().progress.dispatch(), Dispatch::Sent);
+        }
+    }
+
+    const REFUSED: TlsError = TlsError::AlertReceived(AlertDescription::CertificateRequired);
+
+    fn source(error: &Error) -> Option<&Error> {
+        std::error::Error::source(error)?.downcast_ref()
+    }
+    #[track_caller]
+    fn refused_by_the_peer(error: &Error) {
+        assert_eq!(error.kind(), ErrorKind::OriginTls, "{error:?}");
+        assert_eq!(error.tls(), Some((TlsPeer::Origin, &REFUSED)));
+    }
+
+    /// Submitted once the connection is gone.
+    fn told_late(reservation: Reservation) -> Error {
+        let url = Url::parse("http://example.test/").unwrap();
+        let request = Request::get(url.as_str()).unwrap();
+        let host = OriginHost::from_url(url).unwrap();
+        let late = reservation.start(request, host, Deadline::NEVER);
+        futures_lite::future::block_on(late).err().unwrap()
+    }
+
+    /// A server checks our certificate after our side of a TLS 1.3 handshake is
+    /// done, so its refusal can lie there before the first request does.
+    #[test]
+    fn an_alert_on_a_fresh_connection_is_told_to_its_request() {
+        for submitted in [true, false] {
+            let (w, first) = wired(h1);
+            let (mut call, late) = if submitted {
+                (Some(queued(first, Deadline::NEVER, Body::empty())), None)
+            } else {
+                (None, Some(first))
+            };
+            let mut p = pump_of(w);
+            p.script.0.lock().unwrap().ends = Some(REFUSED);
+            p.run();
+            assert!(p.done);
+            // The pool may have let go of it as well.
+            drop(p);
+            if let Some(call) = &mut call {
+                refused_by_the_peer(&call.answer().err().unwrap());
+                assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
+                assert!(evidence(call).unprocessed);
+            }
+            if let Some(late) = late {
+                refused_by_the_peer(&told_late(late));
+            }
+        }
+    }
+
+    /// It has nothing to do with a request that never began on it.
+    #[test]
+    fn a_pooled_connection_that_fails_is_closed_to_the_next_request() {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.run();
+        p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
+        p.run();
+        drop(call.answer().unwrap());
+        let next = p.entry.reserve().unwrap();
+        p.script.0.lock().unwrap().ends = Some(REFUSED);
+        let mut next = queued(next, Deadline::NEVER, Body::empty());
+        p.run();
+        let error = next.answer().err().unwrap();
+        assert_eq!(
+            (error.kind(), error.tls()),
+            (ErrorKind::ConnectionClosed, None)
+        );
+        refused_by_the_peer(source(&error).unwrap());
+    }
+
+    /// The HTTP/2 preface goes out before any request. If that fails, the peer
+    /// may have said why, behind other frames. Nothing else it does is worth more
+    /// than the failure.
+    #[test]
+    fn a_failed_preface_waits_for_what_the_peer_said() {
+        const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mac = TlsError::BadRecordMac;
+        for (input, ours, end) in [
+            (&[][..], None, Some(REFUSED)),
+            (&[&SETTINGS[..]], None, Some(REFUSED)),
+            (&[], None, None),
+            (&[&SETTINGS], None, None),
+            // An end, a peer that breaks the rules, and another failure.
+            (&[&[]], None, None),
+            (&[&PING], None, None),
+            (&[], None, Some(mac.clone())),
+            // TLS itself failed first, and the alert is no better than that.
+            (&[&[]], Some(mac.clone()), None),
+            (&[], Some(mac.clone()), Some(REFUSED)),
+        ] {
+            for busy in [false, true] {
+                let (w, first) = wired(h2);
+                let mut p = pump_of(w);
+                let mut parts = Vec::new();
+                if busy {
+                    // More than one poll of the pump looks at.
+                    parts.push(SETTINGS.to_vec());
+                    parts.resize(PUMP_STEPS_PER_POLL + 2, PING.to_vec());
+                }
+                parts.extend(input.iter().map(|part| part.to_vec()));
+                {
+                    let mut script = p.script.0.lock().unwrap();
+                    script.breaks = Some(parts);
+                    script.breaks_with = ours.clone();
+                    script.ends = end.clone();
+                }
+                let error = if busy {
+                    assert!(p.turn());
+                    let mut call = queued(first, Deadline::NEVER, Body::empty());
+                    assert!(p.entry.reserve().is_none());
+                    p.run();
+                    call.answer().err().unwrap()
+                } else {
+                    p.run();
+                    told_late(first)
+                };
+                assert!(p.done);
+                if let Some(ours) = &ours {
+                    assert_eq!(error.kind(), ErrorKind::OriginTls);
+                    assert_eq!(error.tls(), Some((TlsPeer::Origin, ours)));
+                } else if end == Some(REFUSED) {
+                    refused_by_the_peer(&error);
+                } else {
+                    assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
+                    assert_eq!(source(&error).unwrap().kind(), ErrorKind::Transport);
+                }
+            }
+        }
+    }
+
+    /// The first reason that they cannot begin is the reason of them all.
+    #[test]
+    fn a_failure_behind_a_goaway_is_nobodys_reason() {
+        const GOAWAY: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (w, first) = wired(h2);
+        w.entry.capacity().set_max(3);
+        let others = [(); 2].map(|()| w.entry.reserve().unwrap());
+        let mut p = pump_of(w);
+        let [second, late] = others;
+        let calls = [first, second].map(|r| queued(r, Deadline::NEVER, Body::empty()));
+        p.push(&[&SETTINGS[..], &GOAWAY].concat());
+        {
+            let mut script = p.script.0.lock().unwrap();
+            script.breaks = Some(Vec::new());
+            script.breaks_with = Some(TlsError::BadRecordMac);
+        }
+        p.run();
+        assert!(p.done);
+        let told = calls.map(|mut call| call.answer().err().unwrap());
+        for error in told.into_iter().chain([told_late(late)]) {
+            assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
+            assert!(source(&error).is_none());
+        }
+    }
+
+    /// The runtime can go away with the pump, or something of the caller's panic
+    /// in it.
+    #[test]
+    fn requests_are_told_that_the_task_is_gone() {
+        let (w, first) = wired(h1);
+        let mut call = queued(first, Deadline::NEVER, Body::empty());
+        drop(pump_of(w).pump);
+        let error = call.answer().err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
+        let task = ErrorKind::Local(LocalKind::Task);
+        assert_eq!(source(&error).unwrap().kind(), task);
+
+        // One that had begun, and one behind a failure that is known already.
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.run();
+        drop(p.pump);
+        assert_eq!(call.refusal(), task);
+        let (w, first) = wired(h2);
+        let mut p = pump_of(w);
+        let mut parts = vec![SETTINGS.to_vec()];
+        parts.resize(
+            PUMP_STEPS_PER_POLL + 2,
+            vec![0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        p.script.0.lock().unwrap().breaks = Some(parts);
+        assert!(p.turn());
+        drop(p.pump);
+        let error = told_late(first);
+        assert_eq!(source(&error).unwrap().kind(), ErrorKind::Transport);
+    }
+
+    /// Our write fails because the server is gone, and the alert says why it is.
+    #[test]
+    fn an_alert_explains_a_write_that_failed() {
+        for (ours, end, explained) in [
+            (None, REFUSED, true),
+            (None, TlsError::BadRecordMac, false),
+            (Some(TlsError::BadRecordMac), REFUSED, false),
+        ] {
+            let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+            {
+                let mut script = p.script.0.lock().unwrap();
+                script.breaks = Some(Vec::new());
+                script.breaks_with = ours.clone();
+                script.ends = Some(end);
+            }
+            p.run();
+            let error = call.answer().err().unwrap();
+            if explained {
+                refused_by_the_peer(&error);
+            } else {
+                let expected = ours.map_or(ErrorKind::Transport, |_| ErrorKind::OriginTls);
+                assert_eq!(error.kind(), expected);
+                assert_ne!(error.tls().map(|(_, tls)| tls), Some(&REFUSED));
+            }
+        }
+    }
+
+    /// Gives its bytes once it is told to.
+    struct Gated(Arc<AtomicBool>, &'static [u8]);
+    impl AsyncRead for Gated {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            out: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.0.load(SeqCst) {
+                return Poll::Pending;
+            }
+            Poll::Ready(io::Read::read(&mut self.1, out))
+        }
+    }
+    fn expecting<E: Engine>(
+        engine: impl FnOnce(&Settings, Instant) -> E,
+        body: Body,
+    ) -> (Pumped, Call) {
+        let (w, first) = wired(engine);
+        let call = queued_as(first, Deadline::NEVER, body, true);
+        (pump_of(w), call)
+    }
+    /// Nobody asked for the body, and the server has decided without it. That the
+    /// reader is ready at last changes nothing about the answer.
+    #[test]
+    fn an_answer_instead_of_a_100_is_not_lost_to_a_late_reader() {
+        const H2_BODY: [&[u8]; 3] = [
+            &H2_HEAD,
+            &[0, 0, 1, 0, 0, 0, 0, 0, 1, b'o'],
+            &[0, 0, 1, 0, 1, 0, 0, 0, 1, b'k'],
+        ];
+        let h1_body: [&[u8]; 3] = [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", b"o", b"k"];
+        let open = || Arc::new(AtomicBool::new(false));
+        for overdue in [false, true] {
+            let gates = [open(), open()];
+            let body = |gate: &Arc<AtomicBool>| Body::stream(Gated(Arc::clone(gate), b"~~~"), None);
+            let first = expecting(h1, body(&gates[0]));
+            let second = expecting(h2, body(&gates[1]));
+            for (((mut p, mut call), gate), parts) in [first, second]
+                .into_iter()
+                .zip(&gates)
+                .zip([h1_body, H2_BODY])
+            {
+                if parts == H2_BODY {
+                    p.push(&SETTINGS);
+                }
+                p.run();
+                p.pass(u64::from(overdue));
+                p.run();
+                p.push(parts[0]);
+                p.push(parts[1]);
+                p.run();
+                gate.store(true, SeqCst);
+                p.run();
+                p.push(parts[2]);
+                p.run();
+                let (head, reader) = call.answer().unwrap();
+                assert_eq!(head.status.as_u16(), 200);
+                let (body, end) = read(reader);
+                assert_eq!(body, b"ok");
+                let error = Error::from(end.unwrap_err());
+                assert_eq!(error.kind(), ErrorKind::UploadCutShort);
+                assert!(source(&error).is_none());
+                assert!(!p.output().contains(&b'~'));
+            }
+        }
+    }
+
+    /// The time for a 100 is over and the body goes out. An early success after
+    /// that does not stop it.
+    #[test]
+    fn an_upload_that_began_without_a_100_goes_on_beside_the_answer() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let body = Body::stream(Gated(Arc::clone(&gate), b"~~~"), Some(3));
+        let (mut p, mut call) = expecting(h2, body);
+        p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1]);
+        p.run();
+        p.pass(1);
+        gate.store(true, SeqCst);
+        p.run();
+        let sent = |p: &Pumped| p.output().iter().filter(|b| **b == b'~').count();
+        assert_eq!(sent(&p), 1);
+        p.push(&H2_HEAD);
+        // A larger window, and the end of the answer.
+        p.push(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 9]);
+        p.run();
+        assert_eq!(sent(&p), 3);
+        p.push(&[0, 0, 0, 0, 1, 0, 0, 0, 1]);
+        p.run();
+        assert!(read(call.answer().unwrap().1).1.is_ok());
+    }
+
+    /// Which failure an upload that is cut short has to show for it.
+    #[test]
+    fn an_upload_cut_short_by_a_dead_writer_says_so() {
+        const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        for (parts, caused) in [
+            (vec![CONTINUE.to_vec(), ANSWER.to_vec()], true),
+            // It was never asked for.
+            (vec![ANSWER.to_vec()], false),
+        ] {
+            let (mut p, mut call) = expecting(h1, Body::bytes(b"~~~"));
+            {
+                // The head goes out and its flush fails.
+                let mut script = p.script.0.lock().unwrap();
+                script.flushes = false;
+            }
+            p.run();
+            {
+                let mut script = p.script.0.lock().unwrap();
+                script.flushes = true;
+                script.breaks = Some(parts);
+                script.breaks_with = Some(TlsError::BadRecordMac);
+            }
+            p.run();
+            let (_, reader) = call.answer().unwrap();
+            let error = Error::from(read(reader).1.unwrap_err());
+            assert_eq!(error.kind(), ErrorKind::UploadCutShort);
+            let cause = source(&error).map(Error::kind);
+            assert_eq!(cause, caused.then_some(ErrorKind::OriginTls));
+            assert_eq!(error.tls().is_some(), caused);
+        }
+    }
+
+    /// Whatever the readers do as they go, and whether the pump ends by itself or
+    /// is taken down. What the exchanges are told is the first failure there was.
+    #[test]
+    fn readers_that_panic_cost_nobody_an_answer() {
+        const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let bombs = || {
+            let form = Multipart::new()
+                .part("a", None, "text/plain", body_bomb())
+                .and_then(|form| form.part("b", None, "text/plain", body_bomb()));
+            form.unwrap().finish().unwrap().0
+        };
+        // The peer breaks the rules after our write failed, or does not.
+        for frame in [&PING[..], &SETTINGS] {
+            let (w, first) = wired(h2);
+            w.entry.capacity().set_max(3);
+            let others = [(); 2].map(|()| w.entry.reserve().unwrap());
+            let mut calls = vec![queued(first, Deadline::NEVER, bombs())];
+            calls.extend(others.map(|r| queued(r, Deadline::NEVER, bombs())));
+            let mut p = pump_of(w);
+            p.script.0.lock().unwrap().breaks = Some(vec![frame.to_vec()]);
+            p.run();
+            assert!(p.done);
+            for call in &mut calls {
+                let error = call.answer().err().unwrap();
+                let begun = evidence(call).reused.is_some();
+                let first = if begun {
+                    &error
+                } else {
+                    source(&error).unwrap()
+                };
+                assert_eq!(first.kind(), ErrorKind::Transport, "{error:?}");
+            }
+        }
+        // Two under way when the runtime goes.
+        let (w, first) = wired(h2);
+        w.entry.capacity().set_max(2);
+        let second = w.entry.reserve().unwrap();
+        let calls = [first, second].map(|r| queued(r, Deadline::NEVER, bombs()));
+        let mut p = pump_of(w);
+        p.push(&SETTINGS);
+        p.run();
+        drop(p.pump);
+        for mut call in calls {
+            assert!(evidence(&call).reused.is_some());
+            assert_eq!(call.refusal(), ErrorKind::Local(LocalKind::Task));
+        }
+    }
+
+    /// Bytes behind the end of an answer are a fault too, but not the first.
+    #[test]
+    fn excess_after_a_failed_write_does_not_hide_it() {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.script.0.lock().unwrap().flushes = false;
+        p.run();
+        {
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nX";
+            let mut script = p.script.0.lock().unwrap();
+            script.flushes = true;
+            script.breaks = Some(vec![answer.to_vec()]);
+        }
+        p.run();
+        let (_, reader) = call.answer().unwrap();
+        let error = Error::from(read(reader).1.unwrap_err());
+        assert_eq!(error.kind(), ErrorKind::Transport);
+    }
+
+    /// A cause can wait for a place in the pool when it is dropped, and the one
+    /// of its own connection may be all there is.
+    #[test]
+    fn a_cause_is_dropped_when_the_place_is_free() {
+        struct Cause(Arc<Slots>, Arc<AtomicBool>);
+        impl std::fmt::Debug for Cause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Cause")
+            }
+        }
+        impl std::fmt::Display for Cause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("cause")
+            }
+        }
+        impl std::error::Error for Cause {}
+        impl Drop for Cause {
+            fn drop(&mut self) {
+                let free = self.0.claim().is_some_and(|slot| slot.granted());
+                self.1.store(free, SeqCst);
+            }
+        }
+        struct Fails(Option<io::Error>);
+        impl AsyncRead for Fails {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.take().map_or(Poll::Pending, |e| Poll::Ready(Err(e)))
+            }
+        }
+        impl AsyncWrite for Fails {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(out.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        for idle in [true, false] {
+            let slots = Slots::new(1);
+            let slot = slots.claim().unwrap();
+            let free = Arc::new(AtomicBool::new(false));
+            let cfg = Arc::new(Settings::new(Config::default()).unwrap());
+            let (entry, first, line) = Entry::open(1, None, None);
+            slot.serve(entry.capacity());
+            let call = (!idle).then(|| queued(first, Deadline::NEVER, Body::empty()));
+            let session = Session::new(h1(&cfg, Instant::now()), cfg, entry.capacity());
+            let cause = Cause(Arc::clone(&slots), Arc::clone(&free));
+            let io = Box::new(Fails(Some(io::Error::other(cause))));
+            let work = Pump::new(line, session, io, slot);
+            // The caller has given up.
+            drop(call);
+            futures_lite::future::block_on(pump(work, Driver::default().clock()));
+            assert!(free.load(SeqCst));
         }
     }
 }

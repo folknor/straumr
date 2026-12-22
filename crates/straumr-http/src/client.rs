@@ -159,7 +159,8 @@ impl Config {
 
     /// The core's limits, if every setting is valid.
     fn derive(&self) -> Result<h1::Limits> {
-        let invalid = |setting| Error::with_source(ErrorKind::Invalid, InvalidSetting(setting));
+        let invalid =
+            |setting| Error::with_source(ErrorKind::Invalid, InvalidSetting::new(setting));
         let limits = &self.limits;
         let windows = 65_535..=h2::frame::MAX_WINDOW;
         let pings = self
@@ -431,7 +432,7 @@ impl Client {
             // Connections are pooled on the client's clock, and are given the
             // end of the request without one.
             Some(outer) if Arc::ptr_eq(outer.clock(), &clock) => outer.within(timeout),
-            Some(_) => return Err(hop.failure(Error::new(ErrorKind::Invalid))),
+            Some(_) => return Err(hop.failure(Error::invalid(InvalidRequest::Clock))),
         };
         total
             .race(
@@ -461,10 +462,7 @@ impl Client {
                     return Err(Error::new(ErrorKind::TotalTimeout));
                 }
                 let mut reader = std::mem::replace(&mut request.body, Body::empty()).open();
-                reader
-                    .read(&mut [0])
-                    .await
-                    .map_err(|_| Error::new(ErrorKind::Upload))?;
+                reader.read(&mut [0]).await.map_err(Error::request_body)?;
                 request.expect_continue = false;
             }
             if total.expired() {
@@ -498,7 +496,13 @@ impl Client {
                     continue;
                 }
             };
-            let reader = decode::bounded(reader, cfg.wire_limit);
+            // A pinned range is not decoded, so its length bounds the wire too, and
+            // says better what is wrong with a body that goes on after it.
+            let reader = if expected.is_some_and(|range| range <= cfg.wire_limit.0) {
+                reader
+            } else {
+                decode::bounded(reader, cfg.wire_limit)
+            };
             let reader = if sent.decode(head.status) {
                 decode::reader(&mut head.headers, reader)?
             } else {
@@ -552,17 +556,22 @@ impl Reading {
             Poll::Pending if self.total.poll(cx).is_ready() => return late(),
             Poll::Pending => return Poll::Pending,
         };
-        Poll::Ready(self.budget.accept(n).map(|()| n).map_err(|failure| {
-            Error::new(match failure {
-                BodyFailure::Limit => ErrorKind::Limit,
-                BodyFailure::Short | BodyFailure::Over => ErrorKind::Resume,
-            })
-        }))
+        Poll::Ready(
+            self.budget
+                .accept(n)
+                .map(|()| n)
+                .map_err(|failure| match failure {
+                    BodyFailure::Limit(limit) => Error::limit(limit),
+                    BodyFailure::Range(reason) => Error::with_source(ErrorKind::Resume, reason),
+                }),
+        )
     }
 }
 
 /// Read the body with the methods here or as a reader. A failure that a read
 /// reports is final: every later read gives the same one, and never a clean end.
+/// A reader's `io::Error` has the [`Error`] as its payload, which `?` gets back,
+/// and is never `TimedOut`, since reading on would not help.
 pub struct Response {
     hop: Hop,
     pub status: StatusCode,
@@ -626,12 +635,19 @@ impl Response {
         Ok(data)
     }
     pub async fn text(mut self) -> Result<String> {
-        String::from_utf8(self.buffer().await?)
-            .map_err(|_| self.hop.failure(Error::new(ErrorKind::Decode)))
+        String::from_utf8(self.buffer().await?).map_err(|e| {
+            let valid_up_to = e.utf8_error().valid_up_to();
+            let reason = DecodeError::NotUtf8 { valid_up_to };
+            self.hop
+                .failure(Error::with_source(ErrorKind::Decode, reason))
+        })
     }
     pub async fn json<T: serde::de::DeserializeOwned>(mut self) -> Result<T> {
-        serde_json::from_slice(&self.buffer().await?)
-            .map_err(|_| self.hop.failure(Error::new(ErrorKind::Json)))
+        serde_json::from_slice(&self.buffer().await?).map_err(|e| {
+            let reason = InvalidJson::new(&e);
+            self.hop
+                .failure(Error::with_source(ErrorKind::Json, reason))
+        })
     }
 }
 impl AsyncRead for Response {
@@ -659,7 +675,7 @@ impl AsyncRead for Response {
                 })
             }
         };
-        Poll::Ready(read.map_err(io::Error::other))
+        Poll::Ready(read.map_err(io::Error::from))
     }
 }
 
@@ -782,11 +798,11 @@ mod body_tests {
             }),
         };
         let first = block_on(response.chunk()).unwrap_err();
-        assert_eq!(first.kind(), ErrorKind::Limit);
+        assert_eq!(first.kind(), ErrorKind::Limit(LimitKind::DecodedBody));
         assert_eq!(first.dispatch(), Some(Dispatch::MaybeSent));
         progress.finish(Dispatch::Sent);
         let again = block_on(response.chunk()).unwrap_err();
-        assert_eq!(again.kind(), ErrorKind::Limit);
+        assert_eq!(again.kind(), ErrorKind::Limit(LimitKind::DecodedBody));
         assert_eq!(again.dispatch(), Some(Dispatch::MaybeSent));
     }
 }

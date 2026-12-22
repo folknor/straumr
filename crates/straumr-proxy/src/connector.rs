@@ -7,7 +7,7 @@ use crate::{
     host::bare,
     logins::{Logins, Permit},
     socket::{Driver, Socket, Wait, Waits, dial, resolve},
-    tls::{TlsStream, certificate_rejection},
+    tls::TlsStream,
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use std::{
@@ -717,6 +717,17 @@ async fn negotiate(
     permit: &mut Option<Permit>,
 ) -> Result<Progress> {
     let mut flushed = true;
+    // Only this stream's own errors are of the proxy's TLS. An error of a login
+    // provider can look the same and is about something else.
+    let over_tls = io.is_tls();
+    let failed = |error: io::Error| match straumr_tls::tls::Error::of(&error) {
+        // An end that is only not announced is that of the connection.
+        Some(tls) if over_tls && *tls != straumr_tls::tls::Error::Truncated => Error::ProxyTls {
+            source: error,
+            fault: crate::ProxyTlsFault::Handshake,
+        },
+        _ => handshake_io_error(error),
+    };
     // Whether the message to write was begun.
     let started = AtomicBool::new(false);
     std::future::poll_fn(|cx| {
@@ -725,6 +736,7 @@ async fn negotiate(
         poll_drive(
             handshake,
             &mut flushed,
+            failed,
             |bytes, secret| {
                 if started.swap(true, Relaxed) {
                     seen.attempt.go_on()?;
@@ -732,11 +744,7 @@ async fn negotiate(
                     seen.attempt.start_message()?;
                 }
                 let (io, cx) = &mut *io.borrow_mut();
-                let mut write = || {
-                    Pin::new(&mut **io)
-                        .poll_write(cx, bytes)
-                        .map_err(handshake_io_error)
-                };
+                let mut write = || Pin::new(&mut **io).poll_write(cx, bytes).map_err(failed);
                 if secret && let Some(permit) = permit.borrow_mut().as_mut() {
                     return permit.poll_send(write);
                 }
@@ -764,8 +772,12 @@ async fn negotiate(
 
 /// An error the proxy socket returned during the TLS handshake. Display and
 /// source are the socket's own.
-#[derive(Debug)]
 struct Wire(io::Error);
+impl fmt::Debug for Wire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        straumr_http::SafeDebug(&self.0).fmt(f)
+    }
+}
 impl fmt::Display for Wire {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -783,14 +795,15 @@ impl std::error::Error for Wire {
 /// A handshake that fails returns the socket's error as it was, mark and all.
 fn fault(e: &io::Error) -> crate::ProxyTlsFault {
     use crate::ProxyTlsFault;
-    if certificate_rejection(e).is_some() {
+    let tls = straumr_tls::tls::Error::of(e);
+    if tls.is_some_and(|tls| tls.certificate().is_some()) {
         return ProxyTlsFault::Certificate;
     }
-    let payload = e.get_ref();
-    let truncated = payload
-        .and_then(|p| p.downcast_ref::<straumr_tls::tls::Error>())
-        .is_some_and(|tls| *tls == straumr_tls::tls::Error::Truncated);
-    if truncated || payload.is_some_and(<dyn std::error::Error + Send + Sync>::is::<Wire>) {
+    let truncated = tls.is_some_and(|tls| *tls == straumr_tls::tls::Error::Truncated);
+    if truncated
+        || e.get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Wire>)
+    {
         ProxyTlsFault::Transport
     } else {
         ProxyTlsFault::Handshake
@@ -895,6 +908,10 @@ impl fmt::Debug for Tunnel {
     }
 }
 impl Tunnel {
+    /// Whether TLS with the proxy is what its errors come from.
+    pub(crate) fn is_tls(&self) -> bool {
+        matches!(self.0, Inner::Tls(_))
+    }
     /// Hand an idle stream to blocking code.
     pub fn into_blocking(self) -> io::Result<BlockingTunnel> {
         Ok(BlockingTunnel(match self.0 {
@@ -1049,8 +1066,10 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         Error::ProxyTls { fault, .. } => Cause::ProxyTls {
             certificate: *fault == crate::ProxyTlsFault::Certificate,
         },
-        Error::ProxyTlsSetup(_) => Cause::Invalid,
-        Error::AuthenticationRequired | Error::AuthenticationRejected => Cause::Authentication,
+        Error::ProxyTlsSetup(_) | Error::OriginTlsSetup(_) => Cause::Invalid,
+        Error::AuthenticationRequired | Error::AuthenticationRejected | Error::LoginProvider(_) => {
+            Cause::Authentication
+        }
         Error::Refused { status } => Cause::HttpRefusal(status.as_u16()),
         Error::Socks(code) => Cause::SocksRefusal(*code),
         Error::Closed => Cause::Closed,

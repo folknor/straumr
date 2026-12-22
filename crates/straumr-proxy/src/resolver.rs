@@ -298,6 +298,9 @@ impl Resolver {
         if system.given.is_some() {
             return Ok(system.given.clone());
         }
+        // The last read may have the error of an application's reader, which can do
+        // anything when it is dropped: ask for these settings, for one.
+        let mut expired = None;
         let entry = {
             let now = self.0.clock.now();
             let mut read = crate::util::lock(&system.read);
@@ -313,10 +316,11 @@ impl Resolver {
                 };
                 ttl.is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
             }) {
-                *read = Arc::default();
+                expired = Some(std::mem::take(&mut *read));
             }
             Arc::clone(&read)
         };
+        drop(expired);
         let reader = Arc::clone(&system.reader);
         let read = entry.join(runner, time, move |end| {
             let result = reader(end).map_err(Arc::new);

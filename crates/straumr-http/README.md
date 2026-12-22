@@ -23,10 +23,14 @@ decide on Windows and macOS and uses the installed root bundle elsewhere.
 Whatever built the policy, a verifier whose `CertificateVerifier::blocks` is
 true runs on the blocking pool, off the executor.
 
-A local refusal of the origin certificate gives
-`ErrorKind::OriginCertificate(alert)` on direct and tunneled connections.
-Other origin TLS failures give `ErrorKind::OriginTls`. The original cause
-remains available through the error source chain.
+A policy that cannot be used, for example because its roots do not load, fails
+with `ErrorKind::TlsSetup`, and the dial it was for is not made. A refusal of the origin's
+certificate is `ErrorKind::OriginCertificate`, on direct and tunneled connections,
+and any other failure of TLS with the origin is `ErrorKind::OriginTls`, also if it
+comes after the handshake: over TLS 1.3 a server that wants another client
+certificate says so only then. `ProxyCertificate` and `ProxyTls` are the same for
+an `https` proxy. `Error::tls()` gives the TLS error with whose it is, and with the
+reason and the alert of a refused certificate.
 
 `require_extended_master_secret(false)` lets any policy reach TLS 1.2 servers
 that predate RFC 7627; straumr-ws `Dialer::with_tls` and straumr-proxy's
@@ -111,7 +115,7 @@ callers can reuse a buffer with `chunk_into`.
 
 `Config::limits` sets request, response and connection limits.
 `BlockingClient::try_new` and `Client::try_tokio` report invalid settings at
-construction, each named by an `InvalidSetting` in the error's source. That
+construction, each named by the `InvalidSetting` in the error's source. That
 covers the limits of both protocols, whichever is selected. The convenience
 constructors panic on invalid settings.
 `Config::resolver` supplies DNS for built-in direct connections with no
@@ -163,7 +167,10 @@ unread response can hold up to its grown window in memory.
 A server can finish its response before the upload. Check
 `Response::upload_complete()` to see whether the transport accepted the body.
 An early success with missing upload bytes preserves the response status and
-reports `Upload` at body end. Only the server can confirm persistence.
+reports `UploadCutShort` at body end. Only the server can confirm persistence.
+A server that gives its final answer instead of the 100 that the client asked for
+does not get the body any more, even if the wait for the 100 was over, unless
+some of it was already on its way.
 A server can also answer and close while the request is still being written.
 After a failed write the client therefore still reads what the transport has
 ready, and an answer found there counts. Some systems discard it when the server
@@ -184,7 +191,8 @@ overrides.
 The client owns framing, hop-by-hop fields, Host, Expect and
 Proxy-Authorization. Supplying one of these headers fails admission with
 `ErrorKind::Invalid`. Its error source is a `ReservedHeader` describing the
-field's role.
+field's role. For most other requests that cannot be sent it is an
+`InvalidRequest`, which says what of them breaks which rule.
 
 Redirects default to manual. Follow mode strips credentials and custom headers
 across origins. A redirect with a `Location` that it does not follow is returned
@@ -209,6 +217,33 @@ redirect. For a failed request, `origin()`
 identifies the failing hop without credentials, path or query. On HTTP/2,
 `stream()` identifies the stream once assigned, including on body errors.
 `is_timeout()` is true for each of the client's own time limits.
+`Limit` names the limit after its setting, and `Local` is a failure of this host.
+
+The message of an error is about that error alone. The cause is in `source()`:
+
+```rust
+fn report(error: &straumr_http::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = std::error::Error::source(error);
+    while let Some(cause) = next {
+        text.push_str(&format!(": {cause}"));
+        next = cause.source();
+    }
+    text
+}
+```
+
+An error made by this crate quotes no URL, header or body, nor what a parser said of
+one: a `DecodeError`, `InvalidJson` or `ResumeError` has the position and the
+rule. A cause that somebody else made, such as the body's reader, a TLS factory or
+a resolver, can quote anything. It is in `source()`, and `Debug` leaves it out.
+A connector that knows its own errors to be harmless attaches them with
+`Error::with_plain_source`.
+
+As a reader a response gives an `io::Error` with the client's error as its payload,
+which `?` turns back. Reading on after it gives the same failure, so its kind is
+never `TimedOut`: a timeout is `ConnectionAborted`, and an answer that was cut off
+`UnexpectedEof`.
 
 No kind says whether to retry. `Error::unprocessed()` is true if it is certain
 that nobody acted on the HTTP request: nothing of it was sent, or an HTTP/2
@@ -242,7 +277,8 @@ requires a matching 206, ETag, Content-Range and byte count.
 Setting `If-Range` manually leaves response handling to you, including
 a possible 200 with the entire representation.
 Pass the complete URL including signed query parameters. Changing it after
-construction invalidates the request. Prefer `resume::download_sized` to
+construction invalidates the request, which is `Invalid`; `Resume` is always about
+the server's answer. Prefer `resume::download_sized` to
 also pin the original total length. Stage bytes until EOF confirms the size. On a resume
 error do not append further. Start over if the representation changed.
 For uploads pass a reader restricted to one chunk to `resume::upload`.
@@ -254,7 +290,12 @@ for Graph. Never advance on the basis of local read progress.
 
 `straumr_http_core::ClientConn` and `straumr_http_core::h2::conn::ClientConn` are the sans-IO protocol engines.
 A custom `Connector` establishes the route and returns a `Transport` with an
-origin stream implementing futures-io and the negotiated protocol.
+origin stream implementing futures-io and the negotiated protocol. If that stream
+runs TLS itself, `Transport::tls_peer` says with whom, or its TLS errors are only
+`Transport`. `Target::origin_session` builds the session for an `https` origin, best
+before anything is dialled, and `OriginSession::open` runs its handshake.
+`Error::from_tls` makes the error of a TLS stream. Use it where that TLS runs, never
+around a factory, which can fail with the error of another connection.
 HTTP and WebSocket drivers call `Connector::connect_until`, which ends the
 attempt at `Target::deadline`. That is a `Cutoff`, a deadline with the clock
 it is judged by. A connector with limits of its own takes them from it with

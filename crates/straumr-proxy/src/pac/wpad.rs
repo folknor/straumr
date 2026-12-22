@@ -1,6 +1,8 @@
 //! Where WPAD looks: the URL in the DHCP lease, then `wpad` in the domains
 //! this machine is in.
-use crate::{Error, SettingsProgramFailure, WpadFailure, system::process::run_unless};
+use crate::{
+    Error, SettingsHelper, SettingsProgramFailure, WpadFailure, system::process::run_unless,
+};
 use std::io;
 
 /// Whether the search must stop at `domain`. Anyone could register
@@ -78,7 +80,9 @@ fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
     // 8 is a NetworkManager that does not run. 1 can be any failure, but it is
     // also what a machine without a message bus gives, which has no lease to
     // read there and never will. Taken for an error it would fail every lookup.
-    let output = run_unless("nmcli", &args, end, |code| matches!(code, 1 | 8));
+    let output = run_unless(SettingsHelper::Nmcli, &args, end, |code| {
+        matches!(code, 1 | 8)
+    });
     match output {
         Ok(output) => Ok(output.map_or_else(Vec::new, |out| leased(&out))),
         Err(Error::SettingsProgram {

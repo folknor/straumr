@@ -86,9 +86,9 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn read(end: &straumr_http::Cutoff) -> crate::Result<Option<SystemSettings>> {
-    let dump = super::process::run("/usr/sbin/scutil", &["--proxy"], end)?.ok_or(
+    let dump = super::process::run(crate::SettingsHelper::Scutil, &["--proxy"], end)?.ok_or(
         crate::Error::SettingsProgram {
-            program: "scutil",
+            program: crate::SettingsHelper::Scutil,
             cause: crate::SettingsProgramFailure::Unavailable,
         },
     )?;

@@ -15,7 +15,7 @@ use std::{
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
     ClientLimits, ConnectStage, Connector, Direct, Driver, Duplex, Error as HttpError, ErrorKind,
-    Protocol, Target, TlsPolicy,
+    InvalidRequest, Protocol, Target, TlsPeer, TlsPolicy, straumr_tls::tls::Error as TlsError,
 };
 use straumr_time::{Clock, Cutoff};
 
@@ -272,20 +272,23 @@ impl Dialer {
             .connect_until(target, None, &ClientLimits::default())
             .await?;
         if transport.forward.is_some() || transport.protocol != Protocol::Http1 {
-            return Err(DialError::Connector(HttpError::new(
-                straumr_http::ErrorKind::Protocol,
+            return Err(DialError::Connector(HttpError::with_source(
+                ErrorKind::Invalid,
+                InvalidRequest::Route,
             )));
         }
+        let tls_peer = transport.tls_peer;
         let mut io = DialIo(transport.io);
         let upgrade = async {
             opening::drive_client(&mut io, client)
                 .await
-                .map_err(opening_error)
+                .map_err(|error| upgrade_error(tls_peer, error))
         };
         let late = DialError::Timeout(Stage::Upgrade);
         let (connection, protocol) = deadline.race(upgrade, late).await?;
         Ok(Opened {
             io: io.0,
+            tls_peer,
             clock: Arc::clone(deadline.clock()),
             connection,
             protocol,
@@ -301,16 +304,18 @@ impl From<HttpError> for DialError {
                 ConnectStage::Resolve => Stage::Resolve,
                 ConnectStage::Tcp => Stage::Connect,
                 ConnectStage::Tls => Stage::Tls,
-                ConnectStage::Connector => Stage::Connector,
+                _ => Stage::Connector,
             });
         }
-        match stage {
-            ConnectStage::Resolve | ConnectStage::Tcp => Self::Connect(error),
-            ConnectStage::Tls if matches!(error.kind(), ErrorKind::OriginCertificate(_)) => {
-                Self::Certificate(error)
-            }
-            ConnectStage::Tls => Self::Tls(error),
-            ConnectStage::Connector => Self::Connector(error),
+        // Whoever failed is the same through a proxy, which has one stage for all.
+        match error.kind() {
+            ErrorKind::OriginCertificate => Self::Certificate(error),
+            ErrorKind::OriginTls => Self::Tls(error),
+            ErrorKind::TlsSetup => Self::TlsSetup(error),
+            _ => match stage {
+                ConnectStage::Resolve | ConnectStage::Tcp => Self::Connect(error),
+                _ => Self::Connector(error),
+            },
         }
     }
 }
@@ -338,9 +343,22 @@ impl OpeningIo for DialIo {
     }
 }
 
+/// A server checks our side of a TLS 1.3 handshake only after we are done with it.
+/// So what it says then is a failure of TLS too, unlike an end of the stream.
+fn upgrade_error(peer: Option<TlsPeer>, error: Error) -> DialError {
+    let Error::Io(e) = error else {
+        return opening_error(error);
+    };
+    let error = HttpError::from_stream(peer, e);
+    match error.kind() {
+        ErrorKind::Truncated | ErrorKind::Transport => DialError::Io(error),
+        _ => error.into(),
+    }
+}
+
 fn opening_error(error: Error) -> DialError {
     match error {
-        Error::Io(e) => DialError::Io(e),
+        Error::Io(e) => DialError::Io(HttpError::from_stream(None, e)),
         Error::Refused(r) => DialError::Refused(r),
         Error::Response(e) => DialError::Response(e),
         Error::Protocol(e) => DialError::ConnectionSetup(e),
@@ -353,6 +371,7 @@ fn opening_error(error: Error) -> DialError {
 
 struct Opened {
     io: Box<dyn Duplex>,
+    tls_peer: Option<TlsPeer>,
     /// The one it was opened on.
     clock: Arc<dyn Clock>,
     connection: Connection,
@@ -395,8 +414,9 @@ pub enum Stage {
 ///     other => println!("{other:?}"),
 /// }
 /// ```
+///
+/// `Debug` quotes no foreign error, see [`Error`].
 #[non_exhaustive]
-#[derive(Debug)]
 pub enum DialError {
     /// The URL cannot be used. Nothing was dialled.
     Url(UrlError),
@@ -408,8 +428,12 @@ pub enum DialError {
     Connect(HttpError),
     /// The server certificate could not be authenticated.
     Certificate(HttpError),
-    /// TLS with the server failed for another reason.
+    /// TLS with the server failed for another reason. It can have refused the
+    /// certificate of this client, which it may say only after the handshake.
     Tls(HttpError),
+    /// The TLS policy for the server or a proxy cannot be used, for example
+    /// because its roots do not load. The dial it was for was not made.
+    TlsSetup(HttpError),
     /// The connector failed, in its own words. `ProxyConnector::on_failure`
     /// hears more than fits here.
     Connector(straumr_http::Error),
@@ -418,10 +442,51 @@ pub enum DialError {
     Refused(Refusal),
     /// The server's answer is not HTTP/1.1, or a `101` that breaks the rules.
     Response(ResponseRejected),
-    /// The stream broke during the upgrade.
-    Io(Arc<io::Error>),
+    /// The stream broke during the upgrade, or ended.
+    Io(HttpError),
     /// [`Dialer::with_timeout`] passed, or a shorter limit of the connector.
     Timeout(Stage),
+}
+
+impl DialError {
+    /// The TLS error behind this one, and whether it is of the TLS with the
+    /// server or with a proxy, if that is known.
+    #[must_use]
+    pub fn tls(&self) -> Option<(TlsPeer, &TlsError)> {
+        self.http()?.tls()
+    }
+
+    fn http(&self) -> Option<&HttpError> {
+        match self {
+            Self::Connect(e)
+            | Self::Certificate(e)
+            | Self::Tls(e)
+            | Self::TlsSetup(e)
+            | Self::Connector(e)
+            | Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for DialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, field): (_, &dyn fmt::Debug) = match self {
+            Self::Url(e) => ("Url", e),
+            Self::Config(e) => ("Config", e),
+            Self::ConnectionSetup(e) => ("ConnectionSetup", e),
+            Self::Connect(e) => ("Connect", e),
+            Self::Certificate(e) => ("Certificate", e),
+            Self::Tls(e) => ("Tls", e),
+            Self::TlsSetup(e) => ("TlsSetup", e),
+            Self::Connector(e) => ("Connector", e),
+            Self::Refused(e) => ("Refused", e),
+            Self::Response(e) => ("Response", e),
+            Self::Io(e) => ("Io", e),
+            Self::Timeout(stage) => ("Timeout", stage),
+        };
+        f.debug_tuple(name).field(field).finish()
+    }
 }
 
 impl fmt::Display for DialError {
@@ -433,6 +498,7 @@ impl fmt::Display for DialError {
             Self::Connect(e) => write!(f, "connection failed: {e}"),
             Self::Certificate(source) => write!(f, "the server is not trusted: {source}"),
             Self::Tls(source) => write!(f, "TLS failed: {source}"),
+            Self::TlsSetup(e) => write!(f, "TLS cannot be used: {e}"),
             Self::Connector(e) => write!(f, "connector: {e}"),
             Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
             Self::Response(e) => write!(f, "handshake: {e}"),
@@ -454,8 +520,12 @@ impl std::error::Error for DialError {
             Self::Url(e) => Some(e),
             Self::Config(e) => Some(e),
             Self::Response(e) => Some(e),
-            Self::Io(e) => Some(&**e),
-            Self::Connect(e) | Self::Tls(e) | Self::Certificate(e) | Self::Connector(e) => Some(e),
+            Self::Connect(e)
+            | Self::Io(e)
+            | Self::Tls(e)
+            | Self::TlsSetup(e)
+            | Self::Certificate(e)
+            | Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
             Self::Refused(_) | Self::Timeout(_) => None,
         }
@@ -507,6 +577,7 @@ pub(crate) mod blocking {
         let opened = dialer.open_blocking(url, handshake)?;
         let stream = Stream {
             io: opened.io,
+            tls_peer: opened.tls_peer,
             clock: Arc::clone(&opened.clock),
             read_timeout: None,
             write_timeout: None,
@@ -537,6 +608,7 @@ pub(crate) mod blocking {
     /// ```
     pub struct Stream {
         io: Box<dyn Duplex>,
+        tls_peer: Option<TlsPeer>,
         clock: Arc<dyn Clock>,
         read_timeout: Option<Duration>,
         write_timeout: Option<Duration>,
@@ -555,6 +627,14 @@ pub(crate) mod blocking {
     }
 
     impl Stream {
+        /// Whose TLS [`Error::tls`] is about for this stream: the server's for
+        /// `wss`, that of the proxy for `ws` through an `https` proxy. `None`
+        /// without TLS, or if the connector did not say.
+        #[must_use]
+        pub fn tls_peer(&self) -> Option<TlsPeer> {
+            self.tls_peer
+        }
+
         /// The longest one read waits on the clock of the
         /// [`Dialer`](Dialer::with_clock), after which it is
         /// [`TimedOut`](io::ErrorKind::TimedOut) and can be made again.
@@ -730,6 +810,7 @@ pub(crate) mod blocking {
             // budget: fixed: one error kind in a box
             let mut stream = Stream {
                 io: Box::new(Says(says)),
+                tls_peer: None,
                 clock: Driver::Blocking.clock(),
                 read_timeout: Some(Duration::from_millis(1)),
                 write_timeout: Some(Duration::from_millis(1)),
@@ -750,6 +831,7 @@ pub(crate) mod blocking {
         // budget: fixed: a boxed cursor over one byte, with one byte appended
         let mut stream = Stream {
             io: Box::new(futures_lite::io::Cursor::new(vec![42])),
+            tls_peer: None,
             clock: Driver::Blocking.clock(),
             read_timeout: Some(Duration::ZERO),
             write_timeout: Some(Duration::ZERO),
@@ -810,7 +892,11 @@ pub(crate) mod tokio {
         dialer: &Dialer,
     ) -> Result<(WebSocket<Stream>, Option<String>), DialError> {
         let opened = dialer.open(url, handshake).await?;
-        let (stream, clock) = (Stream(opened.io), opened.clock);
+        let clock = opened.clock;
+        let stream = Stream {
+            io: opened.io,
+            tls_peer: opened.tls_peer,
+        };
         let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, clock);
         Ok((ws, opened.protocol))
     }
@@ -826,7 +912,20 @@ pub(crate) mod tokio {
     ///     socket: WebSocket<Stream>,
     /// }
     /// ```
-    pub struct Stream(Box<dyn Duplex>);
+    pub struct Stream {
+        io: Box<dyn Duplex>,
+        tls_peer: Option<TlsPeer>,
+    }
+
+    impl Stream {
+        /// Whose TLS [`Error::tls`] is about for this stream: the server's for
+        /// `wss`, that of the proxy for `ws` through an `https` proxy. `None`
+        /// without TLS, or if the connector did not say.
+        #[must_use]
+        pub fn tls_peer(&self) -> Option<TlsPeer> {
+            self.tls_peer
+        }
+    }
 
     impl fmt::Debug for Stream {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -840,7 +939,7 @@ pub(crate) mod tokio {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            let n = ready!(Pin::new(&mut self.0).poll_read(cx, buf.initialize_unfilled()))?;
+            let n = ready!(Pin::new(&mut self.io).poll_read(cx, buf.initialize_unfilled()))?;
             buf.advance(n);
             Poll::Ready(Ok(()))
         }
@@ -852,15 +951,15 @@ pub(crate) mod tokio {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
+            Pin::new(&mut self.io).poll_write(cx, buf)
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_flush(cx)
+            Pin::new(&mut self.io).poll_flush(cx)
         }
 
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_close(cx)
+            Pin::new(&mut self.io).poll_close(cx)
         }
     }
 }

@@ -209,9 +209,7 @@ impl Pool {
 
     // A poisoned topology cannot safely admit more work.
     fn lock(&self) -> Result<MutexGuard<'_, Origins>> {
-        self.origins
-            .lock()
-            .map_err(|_| Error::new(ErrorKind::Transport))
+        self.origins.lock().map_err(|_| Error::invariant())
     }
 
     /// The lock is held, so the order of the numbers is that of the events.

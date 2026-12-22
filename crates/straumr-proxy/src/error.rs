@@ -1,17 +1,17 @@
 use std::{fmt, io};
-use straumr_http::socket::DialError;
+use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 
 /// Why a lookup or a connection failed. A message never quotes a URL, a
 /// credential, a script or anything a proxy sent. A source is the error of
-/// the layer below, including whatever a custom `TlsPolicy` puts in its own.
+/// the layer below, including whatever a custom `TlsPolicy` or `LoginProvider`
+/// puts in its own. `Debug` shows of such an error only its `io::ErrorKind`.
 ///
 /// Every reason is a closed type, so callers branch on it and `Display` is a
 /// function of it. The variant names whose fault it was: the origin, the
 /// proxy (`ProxyDial`, `ProxyTls`, `Io`, `Closed`, `Protocol`, refusals),
 /// this host (`LocalSocket`, `ProxyNoRoute`), local settings, the caller
 /// (`Misuse`) or a PAC script.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// A setting, a target or a credential that cannot be used.
@@ -38,7 +38,7 @@ pub enum Error {
     InvalidSystemSettings(crate::Origin),
     /// A system settings helper failed to provide readable settings.
     SettingsProgram {
-        program: &'static str,
+        program: SettingsHelper,
         cause: SettingsProgramFailure,
     },
     /// Reading KDE's proxy configuration failed.
@@ -52,15 +52,19 @@ pub enum Error {
     Timeout,
     /// The TLS policy for an `https://` proxy could not build a session: its
     /// roots failed to load, or its factory or the session setup failed. A
-    /// setting that cannot be used, so the proxy is never dialled and no
-    /// other route is tried.
+    /// setting that cannot be used, so the dial it was for is not made and
+    /// no other route is tried.
     ProxyTlsSetup(io::Error),
-    /// TLS to an `https://` proxy failed, for the reason in `fault`. Only a
+    /// TLS to an `https://` proxy failed, for the reason in `fault`: in the
+    /// handshake, or while the tunnel was asked for. Only a
     /// [`ProxyTlsFault::Transport`] failure can fall through to another route.
     ProxyTls {
         source: io::Error,
         fault: ProxyTlsFault,
     },
+    /// The TLS policy for the origin could not build a session, for the same
+    /// reasons. No route was tried.
+    OriginTlsSetup(io::Error),
     /// TLS to the origin failed, over a tunnel or a direct connection.
     OriginTls(io::Error),
     /// The proxy wants a login and none is configured that it accepts.
@@ -70,6 +74,9 @@ pub enum Error {
     /// The proxy refused the credentials. Also returned without dialling
     /// while the refusal is remembered. See `ProxyConnector::clear_refusals`.
     AuthenticationRejected,
+    /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What
+    /// that says of a proxy or of TLS is not about this connection.
+    LoginProvider(Box<dyn std::error::Error + Send + Sync>),
     /// All tracked proxy login slots are occupied.
     LoginCapacity,
     /// CONNECT was answered with this status.
@@ -115,6 +122,18 @@ impl Error {
         }
     }
 
+    /// The TLS error behind this one, and whose TLS it is. `None` also if the
+    /// connection under it failed, and for an [`Error::Io`], since the stream it
+    /// comes from can be anybody's.
+    pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
+        let (peer, error) = match self {
+            Self::OriginTls(error) => (TlsPeer::Origin, error),
+            Self::ProxyTls { source, .. } => (TlsPeer::Proxy, source),
+            _ => return None,
+        };
+        Some((peer, straumr_tls::tls::Error::of(error)?))
+    }
+
     /// Whether the connection failed without a definitive peer or local error.
     pub(crate) fn unreachable(&self) -> bool {
         match self {
@@ -138,6 +157,8 @@ impl Error {
             | Self::SystemRead(_)
             | Self::WinHttpSettings(_)
             | Self::OriginTls(_)
+            | Self::OriginTlsSetup(_)
+            | Self::LoginProvider(_)
             | Self::AuthenticationRequired
             | Self::Entropy(_)
             | Self::AuthenticationRejected
@@ -450,8 +471,43 @@ impl fmt::Display for NativePacFailure {
     }
 }
 
+/// A program of the system that knows its proxy settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SettingsHelper {
+    Gsettings,
+    Nmcli,
+    Scutil,
+    #[cfg(test)]
+    #[doc(hidden)]
+    Test(&'static str),
+}
+impl SettingsHelper {
+    /// The program that is run.
+    #[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+    pub(crate) fn command(self) -> &'static str {
+        match self {
+            Self::Gsettings => "gsettings",
+            Self::Nmcli => "nmcli",
+            Self::Scutil => "/usr/sbin/scutil",
+            #[cfg(test)]
+            Self::Test(program) => program,
+        }
+    }
+}
+impl fmt::Display for SettingsHelper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Gsettings => "gsettings",
+            Self::Nmcli => "nmcli",
+            Self::Scutil => "scutil",
+            #[cfg(test)]
+            Self::Test(program) => program,
+        })
+    }
+}
+
 /// Why a system proxy helper did not provide settings.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum SettingsProgramFailure {
     Spawn(io::Error),
@@ -465,6 +521,23 @@ pub enum SettingsProgramFailure {
     /// It ended with this exit code, or by a signal if there is none.
     Exit(Option<i32>),
     Unavailable,
+}
+
+impl fmt::Debug for SettingsProgramFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Spawn(e) => return f.debug_tuple("Spawn").field(&SafeDebug(e)).finish(),
+            Self::Exit(code) => return f.debug_tuple("Exit").field(code).finish(),
+            Self::MissingOutput => "MissingOutput",
+            Self::ReaderCapacity => "ReaderCapacity",
+            Self::ReadOutput => "ReadOutput",
+            Self::Wait => "Wait",
+            Self::Deadline => "Deadline",
+            Self::OutputLimit => "OutputLimit",
+            Self::InvalidUtf8 => "InvalidUtf8",
+            Self::Unavailable => "Unavailable",
+        })
+    }
 }
 
 impl fmt::Display for SettingsProgramFailure {
@@ -486,6 +559,63 @@ impl fmt::Display for SettingsProgramFailure {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let one = |f: &mut fmt::Formatter<'_>, name, field: &dyn fmt::Debug| {
+            f.debug_tuple(name).field(field).finish()
+        };
+        match self {
+            Self::Invalid(what) => one(f, "Invalid", what),
+            Self::InvalidConnect(why) => one(f, "InvalidConnect", why),
+            Self::InvalidLimit(why) => one(f, "InvalidLimit", why),
+            Self::Unsupported(what) => one(f, "Unsupported", what),
+            Self::OriginDial(e) => one(f, "OriginDial", &SafeDebug(e)),
+            Self::ProxyDial(e) => one(f, "ProxyDial", &SafeDebug(e)),
+            Self::ProxyNoRoute(e) => one(f, "ProxyNoRoute", &SafeDebug(e)),
+            Self::LocalSocket(e) => one(f, "LocalSocket", &SafeDebug(e)),
+            Self::InvalidEnvironment(variable) => one(f, "InvalidEnvironment", variable),
+            Self::InvalidSystemSettings(origin) => one(f, "InvalidSystemSettings", origin),
+            Self::SettingsProgram { program, cause } => f
+                .debug_struct("SettingsProgram")
+                .field("program", program)
+                .field("cause", cause)
+                .finish(),
+            Self::KdeSettings(e) => one(f, "KdeSettings", &SafeDebug(e)),
+            Self::SystemRead(e) => one(f, "SystemRead", e),
+            Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
+            Self::Io(e) => one(f, "Io", &SafeDebug(e)),
+            Self::Timeout => f.write_str("Timeout"),
+            Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", &SafeDebug(e)),
+            Self::ProxyTls { source, fault } => f
+                .debug_struct("ProxyTls")
+                .field("source", &SafeDebug(source))
+                .field("fault", fault)
+                .finish(),
+            Self::OriginTlsSetup(e) => one(f, "OriginTlsSetup", &SafeDebug(e)),
+            Self::OriginTls(e) => one(f, "OriginTls", &SafeDebug(e)),
+            Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
+            Self::Entropy(e) => one(f, "Entropy", e),
+            Self::AuthenticationRejected => f.write_str("AuthenticationRejected"),
+            Self::LoginProvider(_) => f.write_str("LoginProvider(..)"),
+            Self::LoginCapacity => f.write_str("LoginCapacity"),
+            Self::Refused { status } => f.debug_struct("Refused").field("status", status).finish(),
+            Self::Socks(code) => one(f, "Socks", code),
+            Self::Protocol(what) => one(f, "Protocol", what),
+            Self::Misuse(what) => one(f, "Misuse", what),
+            Self::Internal(what) => one(f, "Internal", what),
+            Self::Closed => f.write_str("Closed"),
+            Self::Script(what) => one(f, "Script", what),
+            Self::NativePac(what) => one(f, "NativePac", what),
+            Self::PacLookup { discovery, cause } => f
+                .debug_struct("PacLookup")
+                .field("discovery", discovery)
+                .field("cause", cause)
+                .finish(),
+            Self::MissingEngine => f.write_str("MissingEngine"),
+        }
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -517,7 +647,11 @@ impl fmt::Display for Error {
             Self::Timeout => f.write_str("connection setup timed out"),
             Self::ProxyTlsSetup(_) => f.write_str("the TLS settings for the proxy cannot be used"),
             Self::ProxyTls { .. } => f.write_str("TLS to the proxy failed"),
+            Self::OriginTlsSetup(_) => {
+                f.write_str("the TLS settings for the origin cannot be used")
+            }
             Self::OriginTls(_) => f.write_str("TLS to the origin failed"),
+            Self::LoginProvider(_) => f.write_str("the login provider failed"),
             Self::Entropy(error) => error.fmt(f),
             Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
             Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
@@ -549,6 +683,7 @@ impl std::error::Error for Error {
             Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),
             Self::SystemRead(error) => Some(error.as_ref()),
             Self::Entropy(error) => Some(error),
+            Self::LoginProvider(error) => Some(&**error),
             Self::PacLookup { cause, .. } => Some(cause),
             Self::SettingsProgram {
                 cause: SettingsProgramFailure::Spawn(error),
@@ -561,6 +696,7 @@ impl std::error::Error for Error {
             | Self::LocalSocket(e)
             | Self::Io(e)
             | Self::OriginTls(e)
+            | Self::OriginTlsSetup(e)
             | Self::ProxyTlsSetup(e)
             | Self::ProxyTls { source: e, .. } => Some(e),
             Self::SettingsProgram { .. }
@@ -616,6 +752,8 @@ impl From<Error> for io::Error {
             | Error::ProxyTls { .. }
             | Error::ProxyTlsSetup(_)
             | Error::OriginTls(_)
+            | Error::OriginTlsSetup(_)
+            | Error::LoginProvider(_)
             | Error::Entropy(_)
             | Error::Internal(_)
             | Error::Script(_)
@@ -664,6 +802,8 @@ mod tests {
             ),
             (Error::ProxyTlsSetup(broken()), false),
             (Error::OriginTls(broken()), false),
+            (Error::OriginTlsSetup(broken()), false),
+            (Error::LoginProvider(Error::Io(broken()).into()), false),
             (Error::AuthenticationRequired, false),
             (Error::AuthenticationRejected, false),
             (
@@ -679,5 +819,42 @@ mod tests {
         ] {
             assert_eq!(error.unreachable(), unreachable, "{error:?}");
         }
+    }
+
+    /// What a factory, a resolver or a provider says is for whoever asks.
+    #[test]
+    fn foreign_text_is_in_no_debug_and_no_display() {
+        const MARKER: &str = "hunter2";
+        let foreign = || io::Error::other(MARKER);
+        for error in [
+            Error::ProxyTlsSetup(foreign()),
+            Error::OriginTlsSetup(foreign()),
+            Error::OriginTls(foreign()),
+            Error::ProxyTls {
+                source: foreign(),
+                fault: ProxyTlsFault::Handshake,
+            },
+            Error::Io(foreign()),
+            Error::LocalSocket(foreign()),
+            Error::LoginProvider(foreign().into()),
+            Error::SystemRead(std::sync::Arc::new(Error::SettingsProgram {
+                program: SettingsHelper::Nmcli,
+                cause: SettingsProgramFailure::Spawn(foreign()),
+            })),
+        ] {
+            let shown = format!("{error:?} {error:#?} {error}");
+            assert!(!shown.contains(MARKER), "{shown}");
+            assert!(std::error::Error::source(&error).is_some());
+            let wrapped = io::Error::from(error);
+            assert!(!format!("{wrapped:?}").contains(MARKER));
+        }
+        let known = Error::OriginTls(io::Error::other(straumr_tls::tls::Error::BadRecordMac));
+        assert_eq!(
+            known.tls(),
+            Some((TlsPeer::Origin, &straumr_tls::tls::Error::BadRecordMac))
+        );
+        assert!(format!("{known:?}").contains("BadRecordMac"));
+        let unowned = Error::Io(io::Error::other(straumr_tls::tls::Error::BadRecordMac));
+        assert_eq!(unowned.tls(), None);
     }
 }

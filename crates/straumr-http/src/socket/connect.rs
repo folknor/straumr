@@ -6,7 +6,6 @@ use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 /// Why a lookup or a dial gave no connection, by whose failure it was. A
 /// caller that chooses between routes needs the difference: only a peer or a
 /// path that cannot be reached is a reason to try another one.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum DialError {
     /// This side failed: a socket could not be made or set up, a local policy
@@ -89,6 +88,19 @@ impl DialError {
     }
 }
 
+/// An I/O error made around some other one is shown by its kind alone.
+impl fmt::Debug for DialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, error) = match self {
+            Self::Local(e) => ("Local", e),
+            Self::NoRoute(e) => ("NoRoute", e),
+            Self::Unreachable(e) => ("Unreachable", e),
+            Self::Silent(e) => ("Silent", e),
+            Self::Expired => return f.write_str("Expired"),
+        };
+        f.debug_tuple(name).field(&crate::SafeDebug(error)).finish()
+    }
+}
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.io() {

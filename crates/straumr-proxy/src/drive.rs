@@ -21,6 +21,8 @@ pub(crate) fn handshake_io_error(error: io::Error) -> Error {
 pub(crate) fn poll_drive(
     handshake: &mut Handshake,
     flushed: &mut bool,
+    // What the stream's own error is. `write` says it of its own.
+    failed: impl Fn(io::Error) -> Error,
     mut write: impl FnMut(&[u8], bool) -> std::task::Poll<Result<usize>>,
     mut flush: impl FnMut() -> std::task::Poll<io::Result<()>>,
     mut read: impl FnMut(&mut [u8]) -> std::task::Poll<io::Result<usize>>,
@@ -47,7 +49,7 @@ pub(crate) fn poll_drive(
                     match ready!(flush()) {
                         Ok(()) => *flushed = true,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => return Poll::Ready(Err(handshake_io_error(e))),
+                        Err(e) => return Poll::Ready(Err(failed(e))),
                     }
                     continue;
                 }
@@ -68,7 +70,7 @@ pub(crate) fn poll_drive(
                         result?;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Poll::Ready(Err(handshake_io_error(e))),
+                    Err(e) => return Poll::Ready(Err(failed(e))),
                 }
             }
         }
@@ -84,6 +86,7 @@ pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<
     match poll_drive(
         handshake,
         &mut flushed,
+        handshake_io_error,
         |bytes, _| Poll::Ready(io.borrow_mut().write(bytes).map_err(handshake_io_error)),
         || Poll::Ready(io.borrow_mut().flush()),
         |buf| Poll::Ready(io.borrow_mut().read(buf)),

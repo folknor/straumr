@@ -49,7 +49,7 @@ impl std::fmt::Debug for Request {
 
 impl Request {
     pub fn new(method: Method, url: &str) -> Result<Self> {
-        let url = Url::parse(url).map_err(|_| Error::new(ErrorKind::Invalid))?;
+        let url = Url::parse(url).map_err(|_| Error::invalid(InvalidRequest::Url))?;
         Ok(Self {
             method,
             url,
@@ -68,14 +68,22 @@ impl Request {
         Self::new(Method::GET, url)
     }
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
-        let name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::new(ErrorKind::Invalid))?;
-        let mut value =
-            HeaderValue::from_bytes(value.as_ref()).map_err(|_| Error::new(ErrorKind::Invalid))?;
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            // The longest that one can be, if nothing else is wrong with it.
+            let long = name.len() > usize::from(u16::MAX)
+                && straumr_http_core::grammar::is_token(name.as_bytes());
+            if long {
+                Error::limit(LimitKind::HeaderMap)
+            } else {
+                Error::invalid(InvalidRequest::HeaderName)
+            }
+        })?;
+        let mut value = HeaderValue::from_bytes(value.as_ref())
+            .map_err(|_| Error::invalid(InvalidRequest::HeaderValue))?;
         value.set_sensitive(straumr_http_core::fields::is_credential(&name));
         self.headers
             .try_insert(name, value)
-            .map_err(|_| Error::new(ErrorKind::Limit))?;
+            .map_err(|_| Error::limit(LimitKind::HeaderMap))?;
         Ok(self)
     }
     pub fn bearer(self, token: &str) -> Result<Self> {
@@ -88,7 +96,7 @@ impl Request {
                 .chain(password.bytes())
                 .any(|b| b.is_ascii_control())
         {
-            return Err(Error::new(ErrorKind::Invalid));
+            return Err(Error::invalid(InvalidRequest::BasicCredentials));
         }
         use base64::{Engine, engine::general_purpose::STANDARD};
         self.header(
@@ -97,7 +105,8 @@ impl Request {
         )
     }
     pub fn query(mut self, fields: &impl Serialize) -> Result<Self> {
-        let q = serde_urlencoded::to_string(fields).map_err(|_| Error::new(ErrorKind::Invalid))?;
+        let q = serde_urlencoded::to_string(fields)
+            .map_err(|_| Error::invalid(InvalidRequest::Query))?;
         if !q.is_empty() {
             let q = self
                 .url
@@ -113,13 +122,13 @@ impl Request {
     }
     pub fn json(self, value: &impl Serialize) -> Result<Self> {
         self.body(Body::bytes(
-            serde_json::to_vec(value).map_err(|_| Error::new(ErrorKind::Json))?,
+            serde_json::to_vec(value).map_err(|_| Error::invalid(InvalidRequest::Json))?,
         ))
         .header("content-type", "application/json")
     }
     pub fn form(self, value: &impl Serialize) -> Result<Self> {
         self.body(Body::bytes(
-            serde_urlencoded::to_string(value).map_err(|_| Error::new(ErrorKind::Invalid))?,
+            serde_urlencoded::to_string(value).map_err(|_| Error::invalid(InvalidRequest::Form))?,
         ))
         .header("content-type", "application/x-www-form-urlencoded")
     }
@@ -129,7 +138,7 @@ impl Request {
     }
     pub fn range(self, start: u64, end: Option<u64>) -> Result<Self> {
         if end.is_some_and(|n| n < start) {
-            return Err(Error::new(ErrorKind::Invalid));
+            return Err(Error::invalid(InvalidRequest::Range));
         }
         self.header(
             "range",

@@ -37,8 +37,9 @@ pub(super) struct RequestPolicy;
 impl RequestPolicy {
     fn route(endpoint: &OriginHost, cfg: &Config) -> Result<Route> {
         let url = endpoint.url();
-        let invalid = Error::new(ErrorKind::Invalid);
-        let host = url.host_str().ok_or_else(|| invalid.clone())?;
+        let refused = || Error::invalid(InvalidRequest::SchemePolicy);
+        let no_host = || Error::invalid(InvalidRequest::Host);
+        let host = url.host_str().ok_or_else(no_host)?;
         let pin = cfg.addresses.get(host).copied();
         match (url.scheme(), cfg.scheme_policy) {
             ("https", _) | ("http", SchemePolicy::Any) => Ok(Route::Configured(pin)),
@@ -47,39 +48,40 @@ impl RequestPolicy {
                 let literal = match endpoint.loopback() {
                     Some(Loopback::Localhost) => None,
                     Some(Loopback::Literal(ip)) => Some(ip),
-                    None => return Err(invalid),
+                    None => return Err(refused()),
                 };
                 if pin.is_some_and(|addr| !addr.ip().to_canonical().is_loopback()) {
-                    return Err(invalid);
+                    return Err(Error::invalid(InvalidRequest::PinnedAddress));
                 }
-                let port = url.port_or_known_default().ok_or(invalid)?;
+                let port = url.port_or_known_default().ok_or_else(no_host)?;
                 Ok(Route::Loopback(
                     pin.or_else(|| literal.map(|ip| SocketAddr::new(ip, port))),
                 ))
             }
-            _ => Err(invalid),
+            ("http", SchemePolicy::HttpsOnly) => Err(refused()),
+            _ => Err(Error::invalid(InvalidRequest::Scheme)),
         }
     }
 
     pub fn admit(mut request: Request, cfg: &Config, left_origin: bool) -> Result<Admitted> {
         request.url.set_fragment(None);
         if !well_formed(&request.url) {
-            return Err(Error::new(ErrorKind::Invalid));
+            return Err(Error::invalid(InvalidRequest::Target));
         }
-        if !request.url.username().is_empty()
-            || request.url.password().is_some()
-            || request.method == Method::CONNECT
-        {
-            return Err(Error::new(ErrorKind::Invalid));
+        if !request.url.username().is_empty() || request.url.password().is_some() {
+            return Err(Error::invalid(InvalidRequest::UrlCredentials));
+        }
+        if request.method == Method::CONNECT {
+            return Err(Error::invalid(InvalidRequest::Method));
         }
         if let Some(reason) = request.headers.keys().find_map(ReservedHeader::classify) {
             return Err(Error::with_source(ErrorKind::Invalid, reason));
         }
         if request.url.as_str().len() > cfg.limits.url_bytes {
-            return Err(Error::new(ErrorKind::Limit));
+            return Err(Error::limit(LimitKind::UrlBytes));
         }
         let host = OriginHost::from_url(request.url.clone())
-            .ok_or_else(|| Error::new(ErrorKind::Invalid))?;
+            .ok_or_else(|| Error::invalid(InvalidRequest::Host))?;
         let route = Self::route(&host, cfg)?;
         let decode = decode::Plan::prepare(&mut request, cfg.decode)?;
         let headers = &mut request.headers;
@@ -89,19 +91,20 @@ impl RequestPolicy {
         {
             headers
                 .try_insert(USER_AGENT, agent.clone())
-                .map_err(|_| Error::new(ErrorKind::Limit))?;
+                .map_err(|_| Error::limit(LimitKind::HeaderMap))?;
         }
-        if headers.len() > cfg.limits.request_fields
-            || headers
-                .iter()
-                .try_fold(cfg.limits.request_field_bytes, |left, (k, v)| {
-                    left.checked_sub(k.as_str().len())?
-                        .checked_sub(v.len())?
-                        .checked_sub(32)
-                })
-                .is_none()
-        {
-            return Err(Error::new(ErrorKind::Limit));
+        if headers.len() > cfg.limits.request_fields {
+            return Err(Error::limit(LimitKind::RequestFields));
+        }
+        let left = headers
+            .iter()
+            .try_fold(cfg.limits.request_field_bytes, |left, (k, v)| {
+                left.checked_sub(k.as_str().len())?
+                    .checked_sub(v.len())?
+                    .checked_sub(32)
+            });
+        if left.is_none() {
+            return Err(Error::limit(LimitKind::RequestFieldBytes));
         }
         Ok(Admitted {
             host,
@@ -312,14 +315,26 @@ mod tests {
     #[test]
     fn admission_rejects_credentials_connect_and_managed_fields() {
         let cfg = Config::default();
-        for request in [
-            Request::get("ftp://example.test").unwrap(),
-            Request::get("https://user@example.test").unwrap(),
-            Request::get("https://:pass@example.test").unwrap(),
-            Request::new(Method::CONNECT, URL).unwrap(),
-            Request::get("https://example.test/%zz").unwrap(),
+        for (request, reason) in [
+            (Request::get("ftp://example.test"), InvalidRequest::Scheme),
+            (
+                Request::get("https://user@example.test"),
+                InvalidRequest::UrlCredentials,
+            ),
+            (
+                Request::get("https://:pass@example.test"),
+                InvalidRequest::UrlCredentials,
+            ),
+            (Request::new(Method::CONNECT, URL), InvalidRequest::Method),
+            (
+                Request::get("https://example.test/%zz"),
+                InvalidRequest::Target,
+            ),
         ] {
-            assert_eq!(reject(request, &cfg).kind(), ErrorKind::Invalid);
+            let error = reject(request.unwrap(), &cfg);
+            assert_eq!(error.kind(), ErrorKind::Invalid);
+            let source = error.source().unwrap().downcast_ref::<InvalidRequest>();
+            assert_eq!(source, Some(&reason));
         }
         use ReservedHeader::*;
         for (name, reason) in [
@@ -426,20 +441,24 @@ mod tests {
         assert_eq!(admitted.request.url.as_str(), URL);
         assert_eq!(admitted.request.headers[USER_AGENT], "agent");
         cfg.limits.request_field_bytes -= 1;
-        assert_eq!(reject(get(), &cfg).kind(), ErrorKind::Limit);
+        let limit = |cfg: &Config| match reject(get(), cfg).kind() {
+            ErrorKind::Limit(limit) => limit,
+            kind => panic!("{kind:?}"),
+        };
+        assert_eq!(limit(&cfg), LimitKind::RequestFieldBytes);
         cfg.limits.request_field_bytes += 1;
         cfg.limits.request_fields -= 1;
-        assert_eq!(reject(get(), &cfg).kind(), ErrorKind::Limit);
+        assert_eq!(limit(&cfg), LimitKind::RequestFields);
         cfg.limits.request_fields += 1;
         cfg.limits.url_bytes -= 1;
-        assert_eq!(reject(get(), &cfg).kind(), ErrorKind::Limit);
+        assert_eq!(limit(&cfg), LimitKind::UrlBytes);
 
         let mut download = resume::download(URL, 4, "\"tag\"").unwrap();
         download.headers.remove(IF_RANGE);
-        assert_eq!(
-            reject(download, &Config::default()).kind(),
-            ErrorKind::Resume
-        );
+        let error = reject(download, &Config::default());
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        let source = error.source().unwrap().downcast_ref::<InvalidRequest>();
+        assert_eq!(source, Some(&InvalidRequest::ResumedDownload));
     }
 
     #[test]

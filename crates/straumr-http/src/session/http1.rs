@@ -51,6 +51,40 @@ impl H1Engine {
     }
 }
 
+fn unsolicited() -> Error {
+    Error::with_source(ErrorKind::Protocol, h1::PeerError::UnexpectedData)
+}
+
+/// Why the core does not take a request.
+fn not_begun(e: h1::UsageError) -> Error {
+    use h1::{InvalidState as State, UsageError as Usage};
+    let kind = match e {
+        // The connection ended, or the peer spoke out of turn, before it.
+        Usage::UnexpectedData | Usage::InvalidState(State::ConnectionGone | State::ReachedEof) => {
+            ErrorKind::ConnectionClosed
+        }
+        Usage::InvalidState(_) | Usage::MissingHost => ErrorKind::Local(LocalKind::Invariant),
+        _ => ErrorKind::Invalid,
+    };
+    Error::with_source(kind, e)
+}
+
+/// The limits are those that `Config::derive` gives the core. What it does not
+/// set follows them, or is a default that no setting changes.
+fn peer_kind(e: h1::PeerError) -> ErrorKind {
+    use h1::PeerError as Peer;
+    ErrorKind::Limit(match e {
+        Peer::UnexpectedEof => return ErrorKind::Truncated,
+        Peer::TooManyInterim => LimitKind::InterimResponses,
+        Peer::HeadersTooLarge | Peer::ChunkExtensionsTooLarge => LimitKind::ResponseHeadBytes,
+        Peer::TooManyHeaders => LimitKind::ResponseFields,
+        Peer::StartLineTooLong | Peer::FieldLineTooLong | Peer::ChunkLineTooLong => {
+            LimitKind::ResponseLine
+        }
+        _ => return ErrorKind::Protocol,
+    })
+}
+
 impl Engine for H1Engine {
     type Key = ();
     type Upload = h1::BodyToken;
@@ -68,7 +102,7 @@ impl Engine for H1Engine {
         // A keep-alive peer may close between requests, but it cannot send
         // unsolicited responses.
         if idle && !bytes.is_empty() {
-            return Err(Error::new(ErrorKind::Protocol));
+            return Err(unsolicited());
         }
         if bytes.is_empty() {
             if !idle {
@@ -115,7 +149,7 @@ impl Engine for H1Engine {
         host: straumr_http_core::Authority<'_>,
     ) -> Result<((), Option<h1::BodyToken>)> {
         if self.forward.is_some() && r.url.scheme() != "http" {
-            return Err(Error::new(ErrorKind::Invalid));
+            return Err(Error::invalid(InvalidRequest::Route));
         }
         let path = request_path(&r.url);
         let empty = r.body.is_empty();
@@ -156,14 +190,16 @@ impl Engine for H1Engine {
         let token = self
             .conn
             .send_request(&head, &mut self.out.bytes)
-            .map_err(|e| Error::with_source(crate::ErrorKind::Invalid, e))?;
+            .map_err(not_begun)?;
 
         self.head_left = self.output().len();
         Ok(((), token))
     }
 
     fn send(&mut self, token: h1::BodyToken, bytes: &[u8], last: bool) -> Result<usize> {
-        let upload = |_| Error::new(ErrorKind::Upload);
+        // The reader is held to the length, and the upload ends with an answer
+        // that did not wait for it.
+        let upload = |e| Error::with_source(ErrorKind::Local(LocalKind::Invariant), e);
         if !bytes.is_empty() {
             self.conn
                 .send_body(token, bytes, &mut self.out.bytes)
@@ -187,12 +223,7 @@ impl Engine for H1Engine {
             if e != h1::PeerError::UnexpectedEof {
                 seen(());
             }
-            let kind = match e {
-                h1::PeerError::UnexpectedEof => ErrorKind::Truncated,
-                h1::PeerError::TooManyInterim => ErrorKind::Limit,
-                _ => ErrorKind::Protocol,
-            };
-            Error::with_source(kind, e)
+            Error::with_source(peer_kind(e), e)
         })?;
         if matches!(
             event,
@@ -230,7 +261,7 @@ impl Engine for H1Engine {
             }
             h1::ClientEvent::Body(bytes) => ExchangeEvent::Data { bytes, end: false },
             h1::ClientEvent::ResponseEnd => ExchangeEvent::End,
-            _ => return Err(Error::new(ErrorKind::Protocol)),
+            _ => return Err(Error::invariant()),
         };
         Ok(Step::Exchange((), event))
     }
@@ -240,12 +271,12 @@ impl Engine for H1Engine {
         if std::mem::take(&mut self.bare)
             && !matches!(self.conn.poll(), Ok(h1::ClientEvent::ResponseEnd))
         {
-            return Err(Error::new(ErrorKind::Protocol));
+            return Err(Error::invariant());
         }
         // The core may take less than it is offered, so what it holds is not
         // always all that has arrived.
         if excess || !self.conn.remaining_input().is_empty() {
-            return Err(Error::new(ErrorKind::Protocol));
+            return Err(unsolicited());
         }
         Ok((!self.conn.is_reusable() || !self.output().is_empty())
             .then_some(Retirement::Http1NonPersistent))
@@ -254,6 +285,30 @@ impl Engine for H1Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_send_refuses_is_never_the_readers_fault() {
+        let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
+        let mut request = Request::new(Method::POST, "http://example.com/")
+            .unwrap()
+            .body(Body::bytes(b"abc"));
+        request.expect_continue = true;
+        let host = OriginHost::from_url(request.url.clone()).unwrap();
+        let token = wire.begin(&request, host.authority()).unwrap().1.unwrap();
+        let refused = |wire: &mut H1Engine, bytes| {
+            let error = wire.send(token, bytes, true).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Invariant));
+            let source = std::error::Error::source(&error).unwrap();
+            *source.downcast_ref::<h1::UsageError>().unwrap()
+        };
+        let long = refused(&mut wire, b"abcd");
+        assert_eq!(long, h1::UsageError::BodyLengthMismatch);
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
+        wire.feed(answer, false, Instant::now()).unwrap();
+        wire.poll(false, &mut |()| {}).unwrap();
+        let declined = h1::UsageError::InvalidState(h1::InvalidState::UploadRefused);
+        assert_eq!(refused(&mut wire, b"abc"), declined);
+    }
 
     #[test]
     fn idle_http1_accepts_eof_but_rejects_unsolicited_bytes() {

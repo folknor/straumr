@@ -6,7 +6,7 @@ use crate::{
 };
 use straumr_http::{
     ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Error as HttpError, ErrorKind,
-    ForwardProxy, Protocol, Transport,
+    ForwardProxy, LocalKind, Protocol, TlsPeer, Transport,
 };
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -46,6 +46,15 @@ impl HttpConnector {
             budget,
             mode: Mode::for_request(self.forward, request, target),
         };
+        if !matches!(request.origin.url().scheme(), "http" | "https") {
+            return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
+        }
+        // First, so that a policy that cannot be used reaches nobody.
+        let session = async {
+            let session = request.origin_session(&self.routes.origin_tls).await;
+            session.map_err(Error::OriginTlsSetup)
+        };
+        let session = end.race(session, Error::Timeout).await?;
         let (tunnel, forward) = self
             .routes
             .open(
@@ -56,10 +65,12 @@ impl HttpConnector {
                 plan,
             )
             .await?;
+        let tls_peer = tunnel.is_tls().then_some(TlsPeer::Proxy);
         if let Some(login) = forward {
             return Ok(Transport {
                 io: Box::new(tunnel),
                 protocol: Protocol::Http1,
+                tls_peer,
                 forward: Some(Box::new(Exchange {
                     login,
                     routes: self.routes.clone(),
@@ -67,13 +78,13 @@ impl HttpConnector {
                 })),
             });
         }
-        let ready = async {
-            request
-                .origin(tunnel, &self.routes.origin_tls)
-                .await
-                .map_err(Error::OriginTls)
-        };
-        end.race(ready, Error::Timeout).await
+        let ready = async { session.open(tunnel).await.map_err(Error::OriginTls) };
+        let transport = end.race(ready, Error::Timeout).await?;
+        Ok(Transport {
+            // Without TLS of the origin's own, its errors are the tunnel's.
+            tls_peer: transport.tls_peer.or(tls_peer),
+            ..transport
+        })
     }
 }
 struct Exchange {
@@ -133,28 +144,35 @@ impl Connector for HttpConnector {
 /// A failure while opening the connection, before any request on it: it
 /// carries the connector stage.
 fn connector_error(error: Error) -> HttpError {
-    HttpError::with_connect_source(http_kind(&error), ConnectStage::Connector, error)
+    http_error(error).at_stage(ConnectStage::Connector)
 }
 /// A failure on the forward path, where the HTTP client owns the request.
 fn http_error(error: Error) -> HttpError {
-    HttpError::with_source(http_kind(&error), error)
+    let kind = http_kind(&error);
+    let tls = error.tls().map(|(peer, tls)| (peer, tls.clone()));
+    // The `Debug` of this crate's error quotes nobody.
+    let failure = HttpError::with_plain_source(kind, error);
+    match tls {
+        Some((peer, tls)) => failure.with_tls(peer, tls),
+        None => failure,
+    }
 }
 /// The HTTP kind of a proxy error. The kinds are the HTTP client's; anything
 /// finer is in the typed `straumr_proxy::Error` source.
 fn http_kind(error: &Error) -> ErrorKind {
     match error {
-        Error::Entropy(_) => ErrorKind::RandomUnavailable,
+        Error::Entropy(_) => ErrorKind::Local(LocalKind::Random),
+        Error::Misuse(_) | Error::Internal(_) => ErrorKind::Local(LocalKind::Invariant),
+        Error::ProxyTlsSetup(_) | Error::OriginTlsSetup(_) => ErrorKind::TlsSetup,
         Error::Timeout => ErrorKind::ConnectTimeout,
         Error::Invalid(_)
         | Error::InvalidConnect(_)
         | Error::InvalidLimit(_)
         | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)
-        | Error::Unsupported(_)
-        | Error::ProxyTlsSetup(_)
-        | Error::Misuse(_) => ErrorKind::Invalid,
-        Error::OriginTls(source) => ErrorKind::origin_tls(source),
-        Error::ProxyTls { .. } => ErrorKind::ProxyTls,
+        | Error::Unsupported(_) => ErrorKind::Invalid,
+        Error::OriginTls(source) => ErrorKind::of_tls(TlsPeer::Origin, source),
+        Error::ProxyTls { source, .. } => ErrorKind::of_tls(TlsPeer::Proxy, source),
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
         Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
         Error::Refused { status } => ErrorKind::ProxyRefused((*status).into()),
@@ -168,7 +186,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::Io(_)
         | Error::Closed
         | Error::Protocol(_)
-        | Error::Internal(_)
+        | Error::LoginProvider(_)
         | Error::LoginCapacity
         | Error::SettingsProgram { .. }
         | Error::KdeSettings(_)

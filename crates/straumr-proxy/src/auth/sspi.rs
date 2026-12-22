@@ -2,8 +2,8 @@
 #![allow(unsafe_code)]
 use crate::system::wide;
 use crate::{
-    Credentials, Error, Proxy, Result,
-    auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme},
+    Credentials, Proxy,
+    auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme},
 };
 use std::ptr;
 use windows_sys::Win32::{
@@ -11,6 +11,8 @@ use windows_sys::Win32::{
     Security::{Authentication::Identity::*, Credentials::SecHandle},
     System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_W},
 };
+
+type Result<T> = std::result::Result<T, Error>;
 
 /// Logs in to the proxies its policy names: with the credentials of the
 /// proxy when it has any, otherwise as the user who is logged on.

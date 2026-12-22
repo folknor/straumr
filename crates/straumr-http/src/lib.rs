@@ -11,7 +11,11 @@ pub use socket::Driver;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod offload;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
-pub use tls::{TlsPolicy, TlsStream};
+mod shown;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub use shown::SafeDebug;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub use tls::{TlsPeer, TlsPolicy, TlsStream};
 
 #[cfg(all(
     feature = "high-level-client",
@@ -83,8 +87,8 @@ pub use transport::Unix;
     any(feature = "blocking", feature = "tokio")
 ))]
 pub use transport::{
-    Connect, ConnectUntil, Connector, Direct, Duplex, ForwardProxy, OriginHost, Protocol, Resolve,
-    Resolver, RouteRequirement, Target, Tcp, Transport,
+    Connect, ConnectUntil, Connector, Direct, Duplex, ForwardProxy, OriginHost, OriginSession,
+    Protocol, Resolve, Resolver, RouteRequirement, Target, Tcp, Transport,
 };
 #[cfg(all(
     feature = "high-level-client",
@@ -101,7 +105,19 @@ mod error;
     any(feature = "blocking", feature = "tokio")
 ))]
 pub use error::{
-    ConnectStage, Dispatch, Error, ErrorKind, InvalidSetting, PoolLimit, Result, SocksReply,
+    ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, Result, SocksReply,
+};
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+mod reason;
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+pub use reason::{
+    BodyMismatch, DecodeError, InvalidJson, InvalidRequest, InvalidSetting, JsonFault, ResumeError,
 };
 #[cfg(all(
     feature = "high-level-client",

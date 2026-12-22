@@ -10,6 +10,15 @@ use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;
 use straumr_tls::tls::{Config, Connection, RootCertStore};
 
+/// Whose TLS an error is about. A connection can have both: TLS with an `https`
+/// proxy, and inside of it that with the origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsPeer {
+    Origin,
+    Proxy,
+}
+
 type ConfiguredRoots = Result<RootCertStore, Arc<io::Error>>;
 
 type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync;
@@ -108,7 +117,7 @@ impl TlsPolicy {
         self
     }
 
-    /// Overrides the TLS certificate and ticket clock for any trust policy.
+    /// Overrides the TLS certificate clock for any trust policy.
     pub fn with_clock(mut self, clock: Arc<dyn straumr_tls::tls::Clock>) -> Self {
         self.clock = Some(clock);
         self
@@ -120,10 +129,12 @@ impl TlsPolicy {
     ///
     /// [`connect`]: Self::connect
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<Connection> {
-        let config = self.config(name, offer).await.inspect_err(report_failure)?;
+        // A factory can fail with an error about the certificate of somebody else.
+        let report = |error: &io::Error| report_failure(false, error);
+        let config = self.config(name, offer).await.inspect_err(report)?;
         Connection::client(&config)
             .map_err(invalid)
-            .inspect_err(report_failure)
+            .inspect_err(report)
     }
     /// Run the client handshake over a futures-io stream. A verifier that
     /// blocks runs off the executor. Apply the deadline to the whole future.
@@ -150,7 +161,11 @@ impl TlsPolicy {
     ) -> io::Result<TlsStream<S>> {
         let stream = TlsStream::new_futures(io, conn)
             .await
-            .inspect_err(report_failure)?;
+            .inspect_err(|error| {
+                let refused = straumr_tls::tls::Error::of(error)
+                    .is_some_and(|error| error.certificate().is_some());
+                report_failure(refused, error);
+            })?;
         if stream.protocol().is_some_and(|p| !offer.contains(&p)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -198,9 +213,9 @@ impl TlsPolicy {
         builder.build().map_err(unusable)
     }
 }
-fn report_failure(error: &io::Error) {
+fn report_failure(certificate: bool, error: &io::Error) {
     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsFailed {
-        certificate: certificate_rejection(error).is_some(),
+        certificate,
         kind: error.kind(),
     });
 }
@@ -211,12 +226,6 @@ fn unusable(e: straumr_tls::tls::ConfigError) -> io::Error {
 
 fn invalid(e: straumr_tls::tls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
-}
-/// The local certificate refusal reported by a TLS handshake, if any.
-pub fn certificate_rejection(e: &io::Error) -> Option<straumr_tls::tls::AlertDescription> {
-    straumr_tls::tls::Error::of(e)?
-        .certificate()
-        .map(straumr_tls::tls::CertificateError::alert)
 }
 
 #[cfg(all(test, feature = "blocking"))]
@@ -235,6 +244,10 @@ mod tests {
         },
         x509::{Certificate, Time, Validity},
     };
+
+    fn refusal(e: &io::Error) -> Option<AlertDescription> {
+        Some(Error::of(e)?.certificate()?.alert())
+    }
 
     /// Takes as long as it takes the executor to notice.
     struct Slow {
@@ -348,7 +361,7 @@ mod tests {
                 }
                 Err(alert) => {
                     let e = client.unwrap_err();
-                    assert_eq!(certificate_rejection(&e), Some(alert), "{e:?}");
+                    assert_eq!(refusal(&e), Some(alert), "{e:?}");
                     let told = server.unwrap_err();
                     let told = told.get_ref().unwrap().downcast_ref::<Error>();
                     assert_eq!(told, Some(&Error::AlertReceived(alert)));
@@ -391,6 +404,6 @@ mod tests {
         let trust = straumr_tls::SystemTrust::new().unwrap();
         let (client, _) = connect(&TlsPolicy::with_system_trust(trust), &[], async {});
         let e = client.unwrap_err();
-        assert_eq!(certificate_rejection(&e), Some(AlertDescription::UnknownCa));
+        assert_eq!(refusal(&e), Some(AlertDescription::UnknownCa));
     }
 }

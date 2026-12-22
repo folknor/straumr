@@ -576,7 +576,7 @@ fn driver_a_failed_body_never_reads_as_complete() {
             "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab",
             ErrorKind::Truncated,
         ),
-        (2, get, whole, ErrorKind::Limit),
+        (2, get, whole, ErrorKind::Limit(LimitKind::WireBody)),
         (
             u64::MAX,
             |url| {
@@ -585,7 +585,7 @@ fn driver_a_failed_body_never_reads_as_complete() {
                 request
             },
             whole,
-            ErrorKind::Limit,
+            ErrorKind::Limit(LimitKind::DecodedBody),
         ),
         (
             u64::MAX,
@@ -797,17 +797,17 @@ fn driver_deadlines() {
 }
 #[test]
 fn driver_bad_upload() {
-    for length in [3, 5] {
+    for (length, mismatch) in [(3, BodyMismatch::Long), (5, BodyMismatch::Short)] {
         let (url, t) = server(|mut s| {
             drop(io::copy(&mut s, &mut io::sink()));
         });
         let r = Request::new(Method::PUT, &url)
             .unwrap()
             .body(Body::reader(io::Cursor::new(*b"abcd"), Some(length)));
-        assert!(matches!(
-            BlockingClient::new(setup()).send(r),
-            Err(e) if e.kind() == ErrorKind::Upload
-        ));
+        let error = BlockingClient::new(setup()).send(r).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::RequestBody);
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(source.downcast_ref::<BodyMismatch>(), Some(&mismatch));
         t.join().unwrap();
     }
 }
@@ -988,7 +988,7 @@ fn driver_h2_framing_floods_and_refusal() {
     let hints = frame(1, 4, 1, b"\x48\x03\x31\x30\x33");
     assert_eq!(
         h2_result(hints.repeat(20)).unwrap_err().kind(),
-        ErrorKind::Limit
+        ErrorKind::Limit(LimitKind::InterimResponses)
     );
     // Without a head both say that nothing was done with the request.
     for (head, unprocessed) in [
@@ -1056,7 +1056,7 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
             assert_eq!(error.kind(), refused);
             assert_eq!(error.connection_reused(), Some(true));
         } else {
-            assert_eq!(error.kind(), ErrorKind::Limit);
+            assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::InterimResponses));
         }
         // Refused or not, the first request was answered.
         assert!(error.redirected() && !error.unprocessed());
@@ -1509,7 +1509,7 @@ fn driver_continue_exact_length_and_late_excess() {
             .unwrap()
             .body(Body::stream(reader, Some(4))),
     );
-    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::Upload));
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::RequestBody));
     t.join().unwrap();
 }
 
@@ -1787,7 +1787,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         .unwrap()
         .body(Body::chunks(failing, None));
     let error = BlockingClient::new(setup()).send(request).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::Upload);
+    assert_eq!(error.kind(), ErrorKind::RequestBody);
     assert_eq!(error.dispatch(), Some(Dispatch::MaybeSent));
     assert!(!error.unprocessed());
     t.join().unwrap();
@@ -1884,16 +1884,16 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         ErrorKind::Socks(SocksReply::GeneralFailure),
         ErrorKind::ProxyAuthenticationRequired,
         ErrorKind::ProxyAuthenticationRejected,
-        ErrorKind::RandomUnavailable,
+        ErrorKind::Local(LocalKind::Random),
     ] {
         let staged = matches!(
             kind,
             ErrorKind::ProxyAuthenticationRequired
                 | ErrorKind::ProxyAuthenticationRejected
-                | ErrorKind::RandomUnavailable
+                | ErrorKind::Local(_)
         );
         let failure = if staged {
-            Error::with_connect_source(kind, ConnectStage::Connector, io::Error::other("setup"))
+            Error::with_source(kind, io::Error::other("setup")).at_stage(ConnectStage::Connector)
         } else {
             Error::new(kind)
         };
@@ -1952,7 +1952,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             _: &str,
         ) -> Result<Option<http::HeaderValue>> {
             if matches!(self, Self::Authorization) {
-                return Err(Error::new(ErrorKind::RandomUnavailable));
+                return Err(Error::new(ErrorKind::Local(LocalKind::Random)));
             }
             Ok(None)
         }
@@ -2027,7 +2027,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         assert_eq!(
             error.kind(),
             match fail {
-                Fail::Authorization => ErrorKind::RandomUnavailable,
+                Fail::Authorization => ErrorKind::Local(LocalKind::Random),
                 Fail::FirstWrite => ErrorKind::ProxyAuthenticationRejected,
                 Fail::AfterOneByte | Fail::DuringWrite => ErrorKind::Transport,
             }
@@ -2137,7 +2137,7 @@ fn driver_wire_limit_and_no_content_framing() {
         )
         .unwrap_err()
         .kind(),
-        ErrorKind::Limit
+        ErrorKind::Limit(LimitKind::WireBody)
     );
     for &length in b"09" {
         let body = exchange(setup(), move |s| {
@@ -2253,7 +2253,7 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
         futures_lite::future::block_on(response.bytes())
             .unwrap_err()
             .kind(),
-        ErrorKind::Transport
+        ErrorKind::Local(LocalKind::Task)
     );
     t.join().unwrap();
 }
@@ -2286,7 +2286,10 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
         .unwrap();
         assert_eq!(response.status, 204);
         assert!(!response.upload_complete());
-        assert_eq!(response.bytes().unwrap_err().kind(), ErrorKind::Upload);
+        assert_eq!(
+            response.bytes().unwrap_err().kind(),
+            ErrorKind::UploadCutShort
+        );
         t.join().unwrap();
     }
 }
@@ -2303,7 +2306,7 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
         .body(Body::reader(io::Cursor::new(b"extra"), Some(0)));
     assert_eq!(
         c.send(request).err().map(|e| e.kind()),
-        Some(ErrorKind::Upload)
+        Some(ErrorKind::RequestBody)
     );
     for i in 0..5 {
         let mut request = resume::download("http://a/a#fragment", 123, "\"tag\"").unwrap();
@@ -2318,7 +2321,7 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
         }
         assert_eq!(
             c.send(request).err().map(|e| e.kind()),
-            Some(ErrorKind::Resume)
+            Some(ErrorKind::Invalid)
         );
     }
     assert_eq!(never.0.load(Ordering::SeqCst), 0);
@@ -2500,7 +2503,7 @@ fn buffered_helpers_have_a_separate_limit() {
     };
     assert_eq!(
         exchange(cfg.clone(), reply).unwrap_err().kind(),
-        ErrorKind::Limit
+        ErrorKind::Limit(LimitKind::BufferedBody)
     );
 
     let (url, peer) = server(move |mut s| {
@@ -2647,10 +2650,8 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
                 let error = BlockingClient::try_new(with(n)).err().unwrap();
                 assert_eq!(error.kind(), ErrorKind::Invalid);
                 let source = std::error::Error::source(&error).unwrap();
-                assert_eq!(
-                    source.downcast_ref::<InvalidSetting>(),
-                    Some(&InvalidSetting(name))
-                );
+                let setting = source.downcast_ref::<InvalidSetting>().unwrap();
+                assert_eq!(setting.setting(), *name);
             }
             for &n in *accepted {
                 with(n).validate().unwrap();
@@ -2662,18 +2663,18 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
         let error = cfg.validate().unwrap_err();
         std::error::Error::source(&error)
             .and_then(|e| e.downcast_ref::<InvalidSetting>())
-            .copied()
+            .map(|setting| setting.setting())
     };
     let mut cfg = setup();
     cfg.ping_timeout = Duration::ZERO;
-    assert_eq!(name(&cfg), Some(InvalidSetting("ping_timeout")));
+    assert_eq!(name(&cfg), Some("ping_timeout"));
     #[cfg(target_pointer_width = "64")]
     {
         let mut cfg = setup();
         cfg.limits.h2_streams = u32::MAX as usize;
         cfg.validate().unwrap();
         cfg.limits.h2_streams += 1;
-        assert_eq!(name(&cfg), Some(InvalidSetting("limits.h2_streams")));
+        assert_eq!(name(&cfg), Some("limits.h2_streams"));
     }
 }
 
@@ -2716,7 +2717,7 @@ fn driver_checks_combined_field_limits_before_dialing() {
         .send(Request::get("http://a/").unwrap())
         .err()
         .unwrap();
-    assert_eq!(error.kind(), ErrorKind::Limit);
+    assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::RequestFields));
     assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
     assert_eq!(never.0.load(Ordering::SeqCst), 0);
 }
@@ -2775,4 +2776,145 @@ fn driver_smallest_response_heads_fit() {
         drop(client);
         peer.join().unwrap();
     }
+}
+
+/// The name is that of the setting that has to be larger.
+#[test]
+fn driver_each_limit_of_a_response_head_has_its_name() {
+    let many = "a: b\r\n".repeat(101);
+    let wide = "a: 0123456789\r\n".repeat(90);
+    let line = format!("a: {}\r\n", "b".repeat(9000));
+    let answer = |fields: &str| format!("HTTP/1.1 200 OK\r\n{fields}Content-Length: 0\r\n\r\n");
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (head_bytes, reply, limit) in [
+        (1 << 16, answer(&many), LimitKind::ResponseFields),
+        (512, answer(&wide), LimitKind::ResponseHeadBytes),
+        (1 << 16, answer(&line), LimitKind::ResponseLine),
+        // Trailers are held to the same two settings.
+        (
+            1 << 16,
+            format!("{chunked}0\r\n{many}\r\n"),
+            LimitKind::ResponseFields,
+        ),
+        (
+            1 << 16,
+            format!("{chunked}1;{}\r\nx\r\n", "a".repeat(9000)),
+            LimitKind::ResponseLine,
+        ),
+        (
+            512,
+            format!("{chunked}{}", "1;aaaaaaaa\r\nx\r\n".repeat(99)),
+            LimitKind::ResponseHeadBytes,
+        ),
+    ] {
+        let mut cfg = setup();
+        cfg.limits.h1_response_head_bytes = head_bytes;
+        let error = exchange(cfg, move |s| {
+            drop(s.write_all(reply.as_bytes()));
+            until_closed(s);
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Limit(limit), "{error:?}");
+        assert!(std::error::Error::source(&error).is_some());
+    }
+    // `:status: 200` and a field that is indexed as often as it takes.
+    let block = |n: usize| {
+        let mut block = b"\x88\x40\x01a\x7f\x01".to_vec();
+        block.extend_from_slice(&[b'b'; 128]);
+        block.resize(block.len() + n, 0xbe);
+        block
+    };
+    let error = h2_result(frame(1, 5, 1, &block(500))).unwrap_err();
+    let list = ErrorKind::Limit(LimitKind::ResponseHeaderList);
+    assert_eq!(error.kind(), list);
+    let source = std::error::Error::source(&error).unwrap();
+    assert!(source.is::<h2::conn::Rejection>());
+    // Too large before it is decoded, which ends the connection.
+    let mut blocks = frame(1, 1, 1, &block(16_000));
+    for _ in 0..4 {
+        blocks.extend(frame(9, 0, 1, &[0xbe; 16_000]));
+    }
+    let error = h2_result(blocks).unwrap_err();
+    assert_eq!(error.kind(), list);
+    let source = std::error::Error::source(&error).unwrap();
+    assert!(source.is::<h2::conn::ConnError>());
+}
+
+/// A download that goes on after its range is the server's fault, and no larger
+/// limit would help it.
+#[test]
+fn driver_a_range_that_goes_on_is_no_limit() {
+    let reply = "HTTP/1.1 206 Partial\r\nETag: \"one\"\r\nContent-Range: bytes 3-5/6\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n";
+    for (wire, decoded, kind, reason) in [
+        (3, 3, ErrorKind::Resume, Some(ResumeError::TooLong)),
+        (9, 3, ErrorKind::Resume, Some(ResumeError::TooLong)),
+        (2, 3, ErrorKind::Limit(LimitKind::WireBody), None),
+        (3, 2, ErrorKind::Limit(LimitKind::DecodedBody), None),
+    ] {
+        let (url, t) = server(move |mut s| {
+            head(&mut s);
+            s.write_all(reply.as_bytes()).unwrap();
+        });
+        let client = BlockingClient::new(Config {
+            wire_limit: WireBytes(wire),
+            body_limit: decoded,
+            ..setup()
+        });
+        let request = resume::download(&url, 3, "\"one\"").unwrap();
+        let error = client.send(request).unwrap().bytes().unwrap_err();
+        assert_eq!(error.kind(), kind);
+        let source = std::error::Error::source(&error);
+        let given = source
+            .and_then(|e| e.downcast_ref::<ResumeError>())
+            .copied();
+        assert_eq!(given, reason);
+        t.join().unwrap();
+    }
+}
+
+/// Where the fault is, and nothing of what is there.
+#[test]
+fn driver_a_body_that_cannot_be_read_says_where() {
+    let reply = |body: &'static [u8]| {
+        server(move |mut s| {
+            head(&mut s);
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            s.write_all(body).unwrap();
+        })
+    };
+    let get = |url: &str| {
+        let client = BlockingClient::new(setup());
+        client.send(Request::get(url).unwrap()).unwrap()
+    };
+    for (body, fault, line, column) in [
+        (&b"[1,\n hunter2]"[..], JsonFault::Syntax, 2, 2),
+        (b"[\"hunter2\"]", JsonFault::Shape, 1, 10),
+        (b"[1", JsonFault::EndsEarly, 1, 2),
+    ] {
+        let (url, t) = reply(body);
+        let error = get(&url).json::<Vec<u8>>().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Json);
+        assert!(!format!("{error:?}").contains("hunter2"));
+        let source = std::error::Error::source(&error).unwrap();
+        let json = source.downcast_ref::<InvalidJson>().unwrap();
+        assert_eq!(
+            (json.fault(), json.line(), json.column()),
+            (fault, line, column)
+        );
+        t.join().unwrap();
+    }
+    let (url, t) = reply(b"ab\xffcd");
+    let error = get(&url).text().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Decode);
+    let source = std::error::Error::source(&error).unwrap();
+    assert_eq!(
+        source.downcast_ref::<DecodeError>(),
+        Some(&DecodeError::NotUtf8 { valid_up_to: 2 })
+    );
+    t.join().unwrap();
 }

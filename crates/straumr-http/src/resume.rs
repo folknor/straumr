@@ -10,16 +10,25 @@ fn tag(value: &[u8]) -> bool {
             .iter()
             .all(|b| *b > 32 && *b != 127 && *b != b'"')
 }
-fn decimal(s: &str) -> Result<u64> {
-    straumr_http_core::grammar::parse_decimal(s.as_bytes()).ok_or(Error::new(ErrorKind::Resume))
+fn failed(reason: ResumeError) -> Error {
+    Error::with_source(ErrorKind::Resume, reason)
 }
-fn single(headers: &HeaderMap, name: HeaderName) -> Result<&str> {
+fn decimal(s: &str) -> Option<u64> {
+    straumr_http_core::grammar::parse_decimal(s.as_bytes())
+}
+/// The value of a field that is there once. An entity tag can have bytes that are
+/// no text, so nothing is said of them here.
+fn single(headers: &HeaderMap, name: HeaderName) -> Option<&[u8]> {
     let mut values = headers.get_all(name).iter();
-    let v = values.next().ok_or(Error::new(ErrorKind::Resume))?;
-    if values.next().is_some() {
-        return Err(Error::new(ErrorKind::Resume));
-    }
-    v.to_str().map_err(|_| Error::new(ErrorKind::Resume))
+    let v = values.next()?;
+    values.next().is_none().then(|| v.as_bytes())
+}
+fn text(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    std::str::from_utf8(single(headers, name)?).ok()
+}
+fn is_identity(headers: &HeaderMap, name: HeaderName) -> bool {
+    let identity = straumr_http_core::ContentCoding::Identity.token();
+    text(headers, name).is_some_and(|coding| coding.eq_ignore_ascii_case(identity))
 }
 #[derive(Clone)]
 pub(crate) struct Download {
@@ -31,7 +40,7 @@ pub(crate) struct Download {
 /// Also pin the complete length learned from the original response.
 pub fn download_sized(url: &str, offset: u64, etag: &str, total: u64) -> Result<Request> {
     if offset >= total {
-        return Err(Error::new(ErrorKind::Resume));
+        return Err(Error::invalid(InvalidRequest::ResumeOffset));
     }
     let mut req = download(url, offset, etag)?;
     req.resume.as_mut().unwrap().total = Some(total);
@@ -40,7 +49,7 @@ pub fn download_sized(url: &str, offset: u64, etag: &str, total: u64) -> Result<
 /// Reject a 200 restart before returning any bytes to an appending caller.
 pub fn download(url: &str, offset: u64, etag: &str) -> Result<Request> {
     if !tag(etag.as_bytes()) {
-        return Err(Error::new(ErrorKind::Resume));
+        return Err(Error::invalid(InvalidRequest::EntityTag));
     }
     let mut r = Request::get(url)?
         .range(offset, None)?
@@ -61,51 +70,60 @@ pub fn download(url: &str, offset: u64, etag: &str) -> Result<Request> {
 }
 impl Download {
     pub(super) fn validate(&self, req: &Request) -> Result<()> {
-        if req.url != self.url
-            || req.method != Method::GET
-            || !req.body.is_empty()
-            || !matches!(req.redirects, Some(Redirect::Manual))
-            || single(&req.headers, IF_RANGE)? != self.etag
-            || single(&req.headers, RANGE)? != format!("bytes={}-", self.offset)
-            || !single(&req.headers, ACCEPT_ENCODING)?
-                .eq_ignore_ascii_case(straumr_http_core::ContentCoding::Identity.token())
-        {
-            return Err(Error::new(ErrorKind::Resume));
+        let range = format!("bytes={}-", self.offset);
+        let pinned = req.url == self.url
+            && req.method == Method::GET
+            && req.body.is_empty()
+            && matches!(req.redirects, Some(Redirect::Manual))
+            && single(&req.headers, IF_RANGE) == Some(self.etag.as_bytes())
+            && single(&req.headers, RANGE) == Some(range.as_bytes())
+            && is_identity(&req.headers, ACCEPT_ENCODING);
+        if !pinned {
+            return Err(Error::invalid(InvalidRequest::ResumedDownload));
         }
         Ok(())
     }
     pub(super) fn expected(&self, status: straumr_http_core::Status, h: &HeaderMap) -> Result<u64> {
-        if status != 206
-            || single(h, ETAG)? != self.etag
-            || h.contains_key(CONTENT_ENCODING)
-                && !single(h, CONTENT_ENCODING)?
-                    .eq_ignore_ascii_case(straumr_http_core::ContentCoding::Identity.token())
-        {
-            return Err(Error::new(ErrorKind::Resume));
+        self.length(status, h).map_err(failed)
+    }
+    fn length(
+        &self,
+        status: straumr_http_core::Status,
+        h: &HeaderMap,
+    ) -> std::result::Result<u64, ResumeError> {
+        if status != 206 {
+            return Err(ResumeError::Status);
         }
-        let (range, total) = single(h, CONTENT_RANGE)?
-            .strip_prefix("bytes ")
-            .and_then(|s| s.split_once('/'))
-            .ok_or(Error::new(ErrorKind::Resume))?;
-        let (a, b) = range.split_once('-').ok_or(Error::new(ErrorKind::Resume))?;
-        let (a, b, total) = (decimal(a)?, decimal(b)?, decimal(total)?);
+        if single(h, ETAG) != Some(self.etag.as_bytes()) {
+            return Err(ResumeError::EntityTag);
+        }
+        if h.contains_key(CONTENT_ENCODING) && !is_identity(h, CONTENT_ENCODING) {
+            return Err(ResumeError::ContentEncoding);
+        }
+        if h.get_all(CONTENT_TYPE).iter().any(|value| {
+            let kind = value.as_bytes().split(|b| *b == b';').next();
+            let kind = kind.unwrap_or_default().trim_ascii();
+            kind.eq_ignore_ascii_case(b"multipart/byteranges")
+        }) {
+            return Err(ResumeError::Multipart);
+        }
+        let (a, b, total) = text(h, CONTENT_RANGE)
+            .and_then(|range| {
+                let (range, total) = range.strip_prefix("bytes ")?.split_once('/')?;
+                let (a, b) = range.split_once('-')?;
+                Some((decimal(a)?, decimal(b)?, decimal(total)?))
+            })
+            .ok_or(ResumeError::ContentRange)?;
         if a != self.offset || a > b || b.checked_add(1) != Some(total) {
-            return Err(Error::new(ErrorKind::Resume));
+            return Err(ResumeError::ContentRange);
         }
-        if self.total.is_some_and(|n| n != total)
-            || h.contains_key(CONTENT_TYPE)
-                && single(h, CONTENT_TYPE)?
-                    .split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .eq_ignore_ascii_case("multipart/byteranges")
-        {
-            return Err(Error::new(ErrorKind::Resume));
+        if self.total.is_some_and(|n| n != total) {
+            return Err(ResumeError::CompleteLength);
         }
         let len = total - a;
-        if h.contains_key(CONTENT_LENGTH) && decimal(single(h, CONTENT_LENGTH)?)? != len {
-            return Err(Error::new(ErrorKind::Resume));
+        if h.contains_key(CONTENT_LENGTH) && text(h, CONTENT_LENGTH).and_then(decimal) != Some(len)
+        {
+            return Err(ResumeError::ContentLength);
         }
         Ok(len)
     }
@@ -119,11 +137,11 @@ fn put(url: &str, range: String, body: Body) -> Result<Request> {
     Ok(r)
 }
 pub fn upload(url: &str, offset: u64, total: u64, chunk: Body) -> Result<Request> {
-    let size = chunk.length.ok_or(Error::new(ErrorKind::Resume))?;
-    let next = offset
-        .checked_add(size)
+    let next = chunk
+        .length
+        .and_then(|size| offset.checked_add(size))
         .filter(|n| *n <= total && *n > offset)
-        .ok_or(Error::new(ErrorKind::Resume))?;
+        .ok_or_else(|| Error::invalid(InvalidRequest::UploadChunk))?;
     put(url, format!("bytes {offset}-{}/{total}", next - 1), chunk)
 }
 pub fn probe(url: &str, total: u64) -> Result<Request> {
@@ -132,41 +150,33 @@ pub fn probe(url: &str, total: u64) -> Result<Request> {
 /// Google Drive style 308. A missing Range means no bytes persisted.
 pub fn acknowledged(headers: &HeaderMap, total: u64) -> Result<u64> {
     if headers.contains_key(LOCATION) {
-        return Err(Error::new(ErrorKind::Resume));
+        return Err(failed(ResumeError::Location));
     }
     if !headers.contains_key(RANGE) {
         return Ok(0);
     }
-    let end = decimal(
-        single(headers, RANGE)?
-            .strip_prefix("bytes=0-")
-            .ok_or(Error::new(ErrorKind::Resume))?,
-    )?;
-    end.checked_add(1)
+    text(headers, RANGE)
+        .and_then(|range| decimal(range.strip_prefix("bytes=0-")?)?.checked_add(1))
         .filter(|n| *n <= total)
-        .ok_or(Error::new(ErrorKind::Resume))
+        .ok_or_else(|| failed(ResumeError::Offset))
 }
 /// Graph can report multiple gaps. Resume at the earliest one.
 pub fn next_expected(json: &serde_json::Value, total: u64) -> Result<u64> {
-    let mut next = total;
-    for v in json["nextExpectedRanges"]
-        .as_array()
-        .ok_or(Error::new(ErrorKind::Resume))?
-    {
-        let (a, b) = v
-            .as_str()
-            .and_then(|s| s.split_once('-'))
-            .ok_or(Error::new(ErrorKind::Resume))?;
+    let gaps = json["nextExpectedRanges"].as_array();
+    let start = |gap: &serde_json::Value| {
+        let (a, b) = gap.as_str()?.split_once('-')?;
         let start = decimal(a)?;
-        if start >= total || !b.is_empty() && !(start..total).contains(&decimal(b)?) {
-            return Err(Error::new(ErrorKind::Resume));
-        }
-        next = next.min(start);
-    }
-    if next == total {
-        return Err(Error::new(ErrorKind::Resume));
-    }
-    Ok(next)
+        let ends = b.is_empty() || (start..total).contains(&decimal(b)?);
+        (start < total && ends).then_some(start)
+    };
+    gaps.and_then(|gaps| {
+        gaps.iter().try_fold(None, |next: Option<u64>, gap| {
+            let start = start(gap)?;
+            Some(Some(next.map_or(start, |next| next.min(start))))
+        })
+    })
+    .flatten()
+    .ok_or_else(|| failed(ResumeError::Offset))
 }
 
 #[cfg(test)]
@@ -187,5 +197,71 @@ mod tests {
             h.insert(CONTENT_RANGE,format!("bytes {offset}-{offset}/{end}").parse().unwrap());
             proptest::prop_assert_eq!(pin.expected(straumr_http_core::status::PARTIAL_CONTENT,&h).is_ok(),offset<u64::MAX);
         }
+    }
+
+    #[test]
+    fn a_response_that_does_not_continue_says_why() {
+        // The tag has a byte that is no ASCII text.
+        let pin = download_sized("https://a/", 3, "\"\u{e9}\"", 6).unwrap();
+        let pin = {
+            pin.resume.as_ref().unwrap().validate(&pin).unwrap();
+            pin.resume.unwrap()
+        };
+        let good: &[(HeaderName, &[u8])] = &[
+            (ETAG, "\"\u{e9}\"".as_bytes()),
+            (CONTENT_RANGE, b"bytes 3-5/6"),
+            (CONTENT_LENGTH, b"3"),
+        ];
+        let with = |name: HeaderName, value: &'static [u8]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in good {
+                map.insert(name, HeaderValue::from_bytes(value).unwrap());
+            }
+            map.insert(name, HeaderValue::from_bytes(value).unwrap());
+            map
+        };
+        let partial = straumr_http_core::status::PARTIAL_CONTENT;
+        assert_eq!(pin.length(partial, &with(CONTENT_LENGTH, b"3")), Ok(3));
+        for (name, value, reason) in [
+            (ETAG, &b"\"e\""[..], ResumeError::EntityTag),
+            (CONTENT_ENCODING, b"gzip", ResumeError::ContentEncoding),
+            (CONTENT_RANGE, b"bytes 2-5/6", ResumeError::ContentRange),
+            (CONTENT_RANGE, b"3-5", ResumeError::ContentRange),
+            (CONTENT_RANGE, b"bytes 3-6/7", ResumeError::CompleteLength),
+            (
+                CONTENT_TYPE,
+                b"multipart/byteranges; boundary=x",
+                ResumeError::Multipart,
+            ),
+            (CONTENT_LENGTH, b"4", ResumeError::ContentLength),
+        ] {
+            assert_eq!(pin.length(partial, &with(name, value)), Err(reason));
+        }
+        let whole = with(CONTENT_LENGTH, b"3");
+        assert_eq!(
+            pin.length(straumr_http_core::status::OK, &whole),
+            Err(ResumeError::Status)
+        );
+    }
+
+    #[test]
+    fn unusable_offsets_are_the_servers_fault() {
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        for ranges in [
+            "{}",
+            "[]",
+            "[\"9-\"]",
+            "[\"1\"]",
+            "[\"2-1\"]",
+            "[\"0-\", 3]",
+        ] {
+            let answer = json(&format!("{{\"nextExpectedRanges\": {ranges}}}"));
+            let error = next_expected(&answer, 5).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Resume, "{ranges}");
+        }
+        let answer = json("{\"nextExpectedRanges\": [\"3-\", \"1-2\"]}");
+        assert_eq!(next_expected(&answer, 5).unwrap(), 1);
+        let error = upload("https://a/", 0, 5, Body::empty()).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
     }
 }

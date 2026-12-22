@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use straumr_http::{Clock, Connect, Protocol, Sleep, Target, Transport};
+use straumr_http::{Clock, Connect, Protocol, Sleep, Target, TlsPeer, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_test_support::ClosedPort;
 use straumr_tls::{
@@ -486,7 +486,8 @@ fn test_bad_switch_and_broken_streams() {
         &request(),
         &Dialer::new(),
         |e| {
-            assert!(matches!(e, DialError::Io(_)), "{e:?}");
+            let DialError::Io(e) = e else { panic!("{e:?}") };
+            assert_eq!(e.kind(), straumr_http::ErrorKind::Truncated);
         },
     );
     let gone = ClosedPort::new();
@@ -519,14 +520,99 @@ fn test_untrusted_certificates_are_refused() {
     }
     let (proxy, _) = proxy();
     fails(&named, &request(), &through(proxy, other), |e| {
-        assert!(
-            matches!(e, DialError::Connector(e) if matches!(e.kind(), straumr_http::ErrorKind::OriginCertificate(_))),
-            "{e:?}"
-        );
+        // The same refusal as without the proxy.
+        assert!(matches!(e, DialError::Certificate(_)), "{e:?}");
+        assert!(matches!(e.tls(), Some((TlsPeer::Origin, _))), "{e:?}");
     });
     let anyone = TlsPolicy::dangerously_accept_invalid_certificates();
     let dialer = Dialer::new().with_tls(anyone);
     assert!(blocking::dial(&named, &request(), &dialer).is_ok());
+}
+
+/// The server looks for our certificate after we are done with the handshake.
+#[test]
+fn test_a_missing_client_certificate_is_a_failure_of_tls() {
+    use straumr_tls::tls::{ClientAuth, Error as TlsError};
+    let (server, _) = identity(&[b"http/1.1"]);
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2045, 1, 1, 0, 0, 0),
+    );
+    let (other, _) = Certificate::loopback_server(&validity, &[]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(other.to_der().to_vec()).unwrap();
+    // Every client needs a certificate, and these have none.
+    let strict = server
+        .to_builder()
+        .client_auth(ClientAuth::new(roots, true))
+        .build()
+        .unwrap();
+    let addr = serve(move |s| {
+        let mut open = s.try_clone().unwrap();
+        assert!(TlsStream::new(s, Connection::server(&strict).unwrap()).is_err());
+        drop(io::copy(&mut open, &mut io::sink()));
+    });
+    let anyone = TlsPolicy::dangerously_accept_invalid_certificates;
+    let (proxy, _) = proxy();
+    let url = format!("wss://localhost:{}/", addr.port());
+    for dialer in [Dialer::new().with_tls(anyone()), through(proxy, anyone())] {
+        fails(&url, &request(), &dialer, |e| {
+            assert!(matches!(e, DialError::Tls(_)), "{e:?}");
+            let (peer, cause) = e.tls().unwrap();
+            assert_eq!(peer, TlsPeer::Origin);
+            assert!(matches!(cause, TlsError::AlertReceived(_)), "{cause:?}");
+        });
+    }
+}
+
+#[test]
+fn test_a_tls_policy_that_cannot_be_used_is_named_the_same_through_a_proxy() {
+    let unusable = || TlsPolicy::custom(|_, _| Err(io::Error::other("hunter2")));
+    let (proxy, log) = proxy();
+    for dialer in [
+        Dialer::new().with_tls(unusable()),
+        through(proxy, unusable()),
+    ] {
+        fails("wss://localhost:9/", &request(), &dialer, |e| {
+            assert!(matches!(e, DialError::TlsSetup(_)), "{e:?}");
+            assert!(e.tls().is_none() && !format!("{e:?}").contains("hunter2"));
+        });
+    }
+    assert!(log.lock().unwrap().is_empty());
+}
+
+/// TLS knows that the end was not meant, and says it of the server.
+#[test]
+fn test_an_upgrade_cut_off_over_tls_keeps_its_owner() {
+    use straumr_tls::tls::Error as TlsError;
+    let (server, policy) = identity(&[b"http/1.1"]);
+    let addr = serve(move |s| {
+        let mut s = TlsStream::new(s, Connection::server(&server).unwrap()).unwrap();
+        read_head(&mut s);
+    });
+    let url = format!("wss://localhost:{}/", addr.port());
+    fails(&url, &request(), &Dialer::new().with_tls(policy), |e| {
+        assert!(matches!(e, DialError::Io(_)), "{e:?}");
+        assert_eq!(e.tls(), Some((TlsPeer::Origin, &TlsError::Truncated)));
+    });
+}
+
+#[test]
+fn test_a_dialled_stream_says_whose_tls_it_runs() {
+    let plain = serve(echo);
+    let (secure, policy) = secure_echo();
+    for (url, peer) in [
+        (format!("ws://{plain}/"), None),
+        (
+            format!("wss://localhost:{}/", secure.port()),
+            Some(TlsPeer::Origin),
+        ),
+    ] {
+        let dialer = Dialer::new().with_tls(policy.clone());
+        let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
+        assert_eq!(ws.get_mut().tls_peer(), peer);
+        assert!(Error::Closed.tls().is_none());
+    }
 }
 
 /// The forwarded `system-trust` feature: the machine does not know the test
@@ -785,7 +871,7 @@ fn test_connector_contract() {
     let asked = std::sync::Arc::<_>::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
     fails(&format!("ws://{addr}/a?b"), &request(), &dialer, |e| {
-        let protocol = straumr_http::ErrorKind::Protocol;
+        let protocol = straumr_http::ErrorKind::Invalid;
         assert!(
             matches!(e, DialError::Connector(e) if e.kind() == protocol),
             "{e:?}"

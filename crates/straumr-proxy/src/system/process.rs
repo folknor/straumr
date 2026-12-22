@@ -1,6 +1,6 @@
 //! The programs that Unix systems keep their settings behind.
 use crate::{
-    Error, Result, SettingsProgramFailure as Failure,
+    Error, Result, SettingsHelper, SettingsProgramFailure as Failure,
     tuning::{HELPER_OUTPUT, HELPER_POLL, NoAnswer, answer},
 };
 use std::{
@@ -21,7 +21,7 @@ static READERS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning
 /// something unreadable.
 #[cfg(unix)]
 pub(crate) fn run(
-    program: &'static str,
+    program: SettingsHelper,
     args: &[&str],
     end: &Cutoff,
 ) -> Result<Option<Zeroizing<String>>> {
@@ -31,7 +31,7 @@ pub(crate) fn run(
 /// The same where only some exit codes say that there is nothing to read. Any
 /// other one is an error.
 pub(crate) fn run_unless(
-    program: &'static str,
+    program: SettingsHelper,
     args: &[&str],
     end: &Cutoff,
     nothing: impl FnOnce(i32) -> bool,
@@ -43,7 +43,7 @@ pub(crate) fn run_unless(
     let slot = READERS
         .try_acquire()
         .ok_or_else(|| fail(Failure::ReaderCapacity))?;
-    let child = Command::new(program)
+    let child = Command::new(program.command())
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -145,7 +145,7 @@ mod tests {
             let clock = Arc::new(Ticking(Mutex::new(start)));
             let end = Cutoff::after(clock, Duration::from_secs(600));
             assert!(matches!(
-                super::run("sh", &["-c", script], &end),
+                super::run(SettingsHelper::Test("sh"), &["-c", script], &end),
                 Err(Error::SettingsProgram {
                     cause: Failure::Deadline,
                     ..
@@ -160,7 +160,11 @@ mod tests {
         args: &[&str],
         time: Duration,
     ) -> Result<Option<Zeroizing<String>>> {
-        super::run(program, args, &Cutoff::after(Arc::new(SystemClock), time))
+        super::run(
+            SettingsHelper::Test(program),
+            args,
+            &Cutoff::after(Arc::new(SystemClock), time),
+        )
     }
     #[test]
     fn programs_are_bounded() {
@@ -184,7 +188,10 @@ mod tests {
         assert!(run("straumr-no-such-program", &[], long).unwrap().is_none());
         for (script, code) in [("exit 3", Some(3)), ("kill -9 $$", None)] {
             let end = Cutoff::after(Arc::new(SystemClock), long);
-            let result = super::run_unless("sh", &["-c", script], &end, |code| code == 1);
+            let result =
+                super::run_unless(SettingsHelper::Test("sh"), &["-c", script], &end, |code| {
+                    code == 1
+                });
             assert!(matches!(
                 result,
                 Err(Error::SettingsProgram { cause: Failure::Exit(c), .. }) if c == code

@@ -526,12 +526,15 @@ impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
 /// assert!(matches!(Error::from(RequestRefusal::OriginRefused), Error::Request(_)));
 /// assert!(Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).is_timeout());
 /// ```
+///
+/// `Debug` shows of a stream's error only the [`io::ErrorKind`] if it was made
+/// around some other error, since what that quotes is not known here. It is all
+/// there in `source()`.
 #[non_exhaustive]
-#[derive(Debug)]
 pub enum Error {
     /// The stream failed. Every report of one failure holds the same error,
     /// so its cause is there each time. For one of `straumr_tls::TlsStream` ask
-    /// `tls::Error::of`.
+    /// `tls::Error::of`, or with the `dial` feature `Error::tls`.
     Io(Arc<io::Error>),
     /// The connection failed, with its Close frame sent if one could be; or
     /// a call was refused.
@@ -568,6 +571,18 @@ impl Error {
         }
     }
 
+    /// The TLS error that the stream itself reported, for a stream that runs TLS.
+    /// Whose TLS that is only the stream knows: a dialled one says so in
+    /// `tls_peer`, such as the proxy's for `ws` through an `https` proxy.
+    #[cfg(feature = "dial")]
+    #[must_use]
+    pub fn tls(&self) -> Option<&straumr_http::straumr_tls::tls::Error> {
+        match self {
+            Self::Io(e) => straumr_http::straumr_tls::tls::Error::of(e),
+            _ => None,
+        }
+    }
+
     /// Whether the stream timed out or would have blocked. The blocking driver
     /// can go on then: call a read, a flush or a finish again. A message being
     /// sent was accepted, so go on with
@@ -585,6 +600,38 @@ impl Error {
     #[must_use]
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Io(e) if is_timeout(e))
+    }
+}
+
+/// An I/O error without anything that somebody else wrote into it.
+pub(crate) struct Shown<'a>(pub(crate) &'a io::Error);
+
+impl fmt::Debug for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(feature = "dial")]
+        return straumr_http::SafeDebug(self.0).fmt(f);
+        #[cfg(not(feature = "dial"))]
+        if self.0.get_ref().is_none() {
+            self.0.fmt(f)
+        } else {
+            f.debug_struct("Custom")
+                .field("kind", &self.0.kind())
+                .finish_non_exhaustive()
+        }
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => f.debug_tuple("Io").field(&Shown(e)).finish(),
+            Self::Protocol(e) => f.debug_tuple("Protocol").field(e).finish(),
+            Self::Request(e) => f.debug_tuple("Request").field(e).finish(),
+            Self::Response(e) => f.debug_tuple("Response").field(e).finish(),
+            Self::Config(e) => f.debug_tuple("Config").field(e).finish(),
+            Self::Refused(e) => f.debug_tuple("Refused").field(e).finish(),
+            Self::Closed => f.write_str("Closed"),
+        }
     }
 }
 
@@ -679,6 +726,17 @@ mod tests {
             WsError::Refused(CallRefusal::ReasonTooLong).close_code(),
             None
         );
+    }
+
+    #[test]
+    fn what_a_stream_quotes_is_in_no_debug() {
+        let error = Error::from(io::Error::new(io::ErrorKind::BrokenPipe, "hunter2"));
+        assert_eq!(
+            std::format!("{error:?}"),
+            "Io(Custom { kind: BrokenPipe, .. })"
+        );
+        let error = Error::from(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!(std::format!("{error:?}"), "Io(Kind(BrokenPipe))");
     }
 
     #[test]

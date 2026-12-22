@@ -5,8 +5,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use straumr_proxy::{
-    Error, Exchange, Handshake, Limits, LoginProvider, LoginScheme, Progress, Proxy, Result, Step,
-    Target, drive,
+    Error, Exchange, Handshake, Limits, LoginError, LoginProvider, LoginScheme, Progress, Proxy,
+    Result, Step, Target, drive,
 };
 
 /// Hands out canned bytes in pieces of at most `piece`.
@@ -349,12 +349,16 @@ impl LoginProvider for Tokens {
     fn wants(&self, _: &Proxy) -> bool {
         true
     }
-    fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>> {
+    fn start(
+        &self,
+        _: LoginScheme,
+        _: &Proxy,
+    ) -> std::result::Result<Box<dyn Exchange>, LoginError> {
         Ok(Box::new(Tokens))
     }
 }
 impl Exchange for Tokens {
-    fn step(&mut self, _: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    fn step(&mut self, _: Option<&[u8]>) -> std::result::Result<Option<Vec<u8>>, LoginError> {
         Ok(Some(b"t".to_vec()))
     }
 }
@@ -404,7 +408,11 @@ impl LoginProvider for Provider {
     fn wants(&self, proxy: &Proxy) -> bool {
         proxy.host() == "p"
     }
-    fn start(&self, scheme: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>> {
+    fn start(
+        &self,
+        scheme: LoginScheme,
+        _: &Proxy,
+    ) -> std::result::Result<Box<dyn Exchange>, LoginError> {
         assert_eq!(scheme, LoginScheme::Ntlm);
         Ok(Box::new(NtlmClient(std::sync::Arc::<_>::clone(&self.0), 0)))
     }
@@ -414,7 +422,7 @@ impl Exchange for NtlmClient {
         clippy::unwrap_in_result,
         reason = "Poisoning the fake authentication transcript indicates a test failure"
     )]
-    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    fn step(&mut self, token: Option<&[u8]>) -> std::result::Result<Option<Vec<u8>>, LoginError> {
         self.0.0.lock().unwrap().push(token.map(Into::into));
         self.1 += 1;
         Ok((self.1 < 3).then(|| format!("type{}", self.1 * 2 - 1).into_bytes()))
@@ -743,7 +751,11 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
         fn wants(&self, _: &Proxy) -> bool {
             panic!("HTTP policy queried for SOCKS")
         }
-        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>> {
+        fn start(
+            &self,
+            _: LoginScheme,
+            _: &Proxy,
+        ) -> std::result::Result<Box<dyn Exchange>, LoginError> {
             panic!("HTTP exchange started for SOCKS")
         }
     }
