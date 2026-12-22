@@ -10,14 +10,14 @@ use alloc::vec::Vec;
 /// collection by the application. Reading must not reset the empty count.
 /// The other quiet-peer bounds, and how they relate, are in `tls::limits`.
 #[derive(Default)]
-pub(super) struct ReceiveBudget {
+pub(crate) struct ReceiveBudget {
     empty: u8,
     quiet: u16,
 }
 
 impl ReceiveBudget {
     // Count messages, not fragments, so a fragmented certificate counts once.
-    pub(super) fn control(&mut self) -> Result<(), Error> {
+    pub(crate) fn control(&mut self) -> Result<(), Error> {
         if self.quiet >= MAX_QUIET_MESSAGES {
             return Err(Error::PeerFlood);
         }

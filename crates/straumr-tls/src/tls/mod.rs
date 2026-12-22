@@ -53,5 +53,5 @@ pub use pki::{
 pub use policy::{ClientPolicy, Offer, PolicySetting, ServerPolicy};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::LocalSigner;
-pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress};
+pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};
 pub use version::{ContentType, ProtocolVersion};

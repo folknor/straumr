@@ -360,6 +360,19 @@ pub enum Error {
     MissingServerName,
     /// The configured entropy source could not fulfill a request.
     Entropy(crate::rng::RngError),
+    /// The [`HandshakeSigner`](super::HandshakeSigner) of this side did not sign. The cause
+    /// is the `source()`, and what it says is about the signer: a TLS error in there is not
+    /// this connection's. Maps to `internal_error`.
+    SignerFailed(super::SignerFailure),
+    /// What this side was to sign the handshake with is no signature by the key of its own
+    /// leaf certificate, and was not sent. The signer has another key or a fault. Maps to
+    /// `internal_error`.
+    OwnSignatureInvalid,
+    /// [`Connection::drive`](super::Connection::drive) cannot go on by itself: the identity
+    /// has a [`SigningKey::External`](super::SigningKey::External), and the caller has to
+    /// answer [`signature_request`](super::Connection::signature_request). The connection
+    /// goes on after that. A [`TlsStream`](crate::TlsStream) has nobody to ask and ends.
+    ManualSignatureRequired,
     /// The signing key cannot produce a handshake signature for this version.
     UnsupportedKeyType,
     /// The local signer cannot sign under the requested IANA scheme.
@@ -429,6 +442,13 @@ impl core::fmt::Display for Error {
                 f.write_str("the client configuration has no server name to verify")
             }
             Error::Entropy(_) => f.write_str("no entropy for the TLS connection"),
+            Error::SignerFailed(failure) => failure.fmt(f),
+            Error::OwnSignatureInvalid => {
+                f.write_str("the signature for our own certificate is not by its key")
+            }
+            Error::ManualSignatureRequired => {
+                f.write_str("the handshake waits for a signature that the caller has to provide")
+            }
             Error::UnsupportedSignatureScheme(scheme) => {
                 write!(f, "signing key cannot sign under scheme {scheme:#06x}")
             }
@@ -450,6 +470,7 @@ impl core::error::Error for Error {
         match self {
             Self::Certificate(refusal) => refusal.source(),
             Self::VerifierUnavailable(cause) => cause.source(),
+            Self::SignerFailed(failure) => failure.source(),
             Self::Entropy(cause) => Some(cause),
             _ => None,
         }
@@ -538,6 +559,9 @@ impl Error {
             | Self::VerifierUnavailable(_)
             | Self::MissingServerName
             | Self::Entropy(_)
+            | Self::SignerFailed(_)
+            | Self::OwnSignatureInvalid
+            | Self::ManualSignatureRequired
             | Self::UnsupportedSignatureScheme(_)
             | Self::UnsupportedKeyType
             | Self::PlaintextBufferFull
@@ -569,6 +593,8 @@ mod tests {
             (Error::NoVerificationTime, 80),
             (Error::OutputBufferFull, 80),
             (Error::UnsupportedKeyType, 80),
+            (Error::OwnSignatureInvalid, 80),
+            (Error::ManualSignatureRequired, 80),
             (Error::UnsupportedSignatureScheme(0xffff), 80),
             (Error::InappropriateFallback, 86),
             (Error::MissingExtension, 109),

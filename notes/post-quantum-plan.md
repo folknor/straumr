@@ -56,8 +56,8 @@ what real peers need, and say plainly what that does not guarantee.**
   `require_extended_master_secret(false)` for an old TLS 1.2 server. It is never
   available in PRIVATE.
 - No automatic retry with weaker settings.
-- Every choice we advertise must have a permitted way to complete. A combination
-  that cannot be expressed on the wire is an error when the configuration is
+- Every choice we advertise must have a permitted way to complete. What cannot be
+  said on the wire is not offered, and if nothing is left the configuration cannot be
   built.
 - Every connection authenticates afresh. There is no session resumption.
 - The application can always see which group was negotiated.
@@ -383,12 +383,31 @@ Done when:
 - No setting outside the policy can change a cryptographic decision, apart from
   the Extended Master Secret switch.
 
-**State: under way**, a chain with its design in `notes/W4-design.md`. The policies and the
-configurations of both roles are in, in every crate. The exact tests per profile are next. It
-differs from the text above in one thing: what cannot be said on
-the wire is not offered, and it is an error only if nothing is left. So a public client without
-256-bit authentication offers no ECDSA in TLS 1.2 as long as P-256 is among its groups. The
-default offer of a client is that of W1, so the survey was not repeated.
+**State: done.** `tls::{ClientPolicy, ServerPolicy}` start from a profile, and
+`ClientConfig` and `ServerConfig` are built from them, in every crate. What it all means is in
+`straumr-tls/HANDSHAKE.md`, under "Negotiation". The refusals, by profile, version, role and
+place, are in `straumr-tls/src/tls/tests/profiles.rs`. The default offer of a client is that of
+W1, so the survey was not repeated.
+
+It differs from the text above in this:
+
+- What cannot be said on the wire is not offered, and is an error only if nothing is left. So a
+  public client without 256-bit authentication offers no ECDSA in TLS 1.2 as long as P-256 is
+  among its groups.
+- "No setting outside the policy can change a cryptographic decision" means that none can permit
+  more, or put another policy in the place of the one that was given. An identity can take away:
+  an external key turns TLS 1.2 off, and a server has the suites of its own key. The rule for
+  issuers can be set on the builder too, as the one part of a policy that goes both ways. Which
+  trust was chosen decides who judges a certificate chain, and PRIVATE always has the built-in
+  check. A verifier beside that one can only refuse.
+- With verification switched off, or a `platform_verifier` in its place, nobody holds the
+  issuers to the policy. The key of the leaf and the handshake signature always are.
+- The bans on 256-bit authentication and on 256-bit key exchange are two. With one alone P-256
+  still has its other use, and `hybrid_only` too says nothing of signatures.
+
+For W6 and W7: the groups and the signatures of each profile are listed one by one, so one that
+is added changes no profile. Suites are not: a profile has every suite of its versions. The
+tables of `profiles.rs` have to name what is added.
 
 ### W5. Use PRIVATE on our own connections
 
@@ -401,10 +420,10 @@ reports a hybrid key exchange and a permitted certificate on both sides.
 
 ### W6. ML-DSA
 
-Do:
+Remaining links in `notes/W6-design.md`:
 
-- Port ML-DSA-44, -65 and -87 from purecrypto, with `NOTICE` updated. Then keys
-  (PKCS#8, SPKI), X.509, `CertificateVerify` in both directions, client
+- Join `mldsa` and its PKCS#8 and SPKI codecs to the key and signature
+  registries, X.509, `CertificateVerify` in both directions, client
   certificates, external signers, generated identities and private issuing.
 - TLS 1.3 only. It must stay refused in TLS 1.2.
 - PRIVATE gains two modes: P-384 *or* ML-DSA, for the transition, and ML-DSA only.
@@ -412,25 +431,27 @@ Do:
 
 Done when:
 
-- NIST ACVP, Wycheproof and RFC 9881 vectors pass, negative cases included.
-  `research/rscrypto` has all three; check the terms of each set first.
-- Results match an independent implementation.
 - It interoperates with OpenSSL both ways, with and without client certificates.
 - In the x509-limbo suite, the three plain ML-DSA cases validate. The other three
   (bad signature, key encipherment, key agreement) are refused *for the right
   reason*, not as unsupported.
-- Decoders are fuzzed, and signing is checked for constant time.
+- Decoders are fuzzed, including the standalone key and signature decoders.
 - It runs on Sandy Bridge, and on a CPU with AVX2 but no AES-NI. One of our
   servers is such a machine.
 
 There are no public ML-DSA authorities yet, and Mozilla favours Merkle Tree
 Certificates for the web. This is for private connections first.
 
-### W7. ML-KEM-1024 and SecP384r1MLKEM1024
+### W7. SecP384r1MLKEM1024 in TLS 1.3
 
-Port both from purecrypto. Same standard of evidence as W6. Adding it must not
-change any profile's offer by itself: whether PRIVATE should require it is a
-separate decision. Strict CNSA 2.0 may want ML-KEM-1024 alone; read
+Wire the ML-KEM-1024 types in `src/mlkem` into the handshake with P-384.
+Start with `src/tls/codec/primitives.rs` and `src/tls/groups.rs`, then the
+shares, retry and shared secret in `src/tls/conn/{client,server}.rs`.
+Check the P-384 point through `src/ec` and test both roles against OpenSSL,
+including malformed shares and a retry. Apply the same evidence standard as W6.
+Keep every profile's offer unchanged and cover this in `profiles.rs`.
+Whether PRIVATE should require the group is a separate decision.
+Strict CNSA 2.0 may want ML-KEM-1024 alone. Read
 `draft-becker-cnsa2-tls-profile` before deciding.
 
 ## The March deadline
@@ -464,12 +485,16 @@ This does not wait for W3 to W7.
 
 ## Measurements to run alongside
 
-- What the P-384 share costs on Sandy Bridge. On a Ryzen 9 9950X3D2 a first ClientHello
-  takes 18 us with the hybrid's share alone, 30 us with X25519 and P-256 beside it, which
-  is what we shared before, and 240 us with P-384 beside it. A whole handshake, both sides
-  together, takes 0.41 ms with the hybrid, 1.03 ms with P-384 and 0.39 ms with X25519 after
-  a retry. There is no precomputed table for the
-  P-384 base point; the finding is in `notes/structural.md`. On the Xeon:
+- What the P-384 share costs on Sandy Bridge. Before precomputation, the W1 measurements
+  on a Ryzen 9 9950X3D2 were 18 us for a first ClientHello with the hybrid alone, 30 us
+  with X25519 and P-256 beside it, and 240 us with P-384 beside it. Whole handshakes took
+  0.41 ms with the hybrid, 1.03 ms with P-384 and 0.39 ms with X25519 after a retry.
+  In a separate comparison on the Ryzen with both the Sandy Bridge build and mask,
+  the 24 KiB P-384 comb reduced the extra share from 239 to 50 us (difference of
+  medians, three rounds of 4,000 hellos, brokkr invocations
+  `ffb4a8f9da5948abb50f3211c1379e5f` and `e0a1dae4979b4bb4b2af4f9b91cd5e41`).
+  The two peer-point multiplications in a P-384 handshake still use the general ladder.
+  The physical Xeon remains to be measured with
   `brokkr bench --rounds 3 --versus shares tls-key-exchange --shares hybrid,hybrid-p384`,
   whose difference is the P-384 share, and for whole handshakes
   `brokkr bench --rounds 3 --versus server tls-key-exchange --work handshake --server hybrid,p384,x25519`.

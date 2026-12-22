@@ -48,6 +48,8 @@ What a narrowed policy offers, and what it cannot, is in `HANDSHAKE.md`.
 For virtual hosting, call `tls::ClientHelloPeeker::default()` once per
 connection. Pass the entire growing buffer to `feed` until it returns
 `Some(info)`, then feed the original bytes to the selected server connection.
+A client that sends an alert in place of its hello is `Error::AlertReceived` there too,
+and gets no answer.
 Use `tls::RecordSizeLimit::new(bytes)` to validate a limit before passing it to
 the configuration builder.
 

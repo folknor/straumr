@@ -22,7 +22,11 @@ use super::version::ProtocolVersion;
 use alloc::sync::Arc;
 
 mod engine;
+#[cfg(test)]
+mod opening_tests;
 mod select;
+#[cfg(test)]
+mod signer_tests;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
@@ -258,6 +262,15 @@ impl Connection {
     /// Service peer I/O on `WantRead` or `WantWrite`. On `WantSigner`, wait
     /// for device readiness when available, then call `drive` again.
     ///
+    /// With a [`SigningKey::External`](super::SigningKey::External) nobody signs in here. This
+    /// then fails with [`Error::ManualSignatureRequired`] as often as it is called, until
+    /// the caller has answered [`signature_request`](Self::signature_request) with
+    /// [`provide_signature`](Self::provide_signature). That error alone leaves the connection
+    /// as it was. Output can be waiting for [`pop`](Self::pop) at the same time.
+    ///
+    /// If the signer fails, or what it signed is no signature by the key of the leaf, the
+    /// connection is over. The peer is told `internal_error`, which waits for `pop`.
+    ///
     /// ```no_run
     /// # use straumr_tls::tls::{Connection, Step};
     /// # fn run(conn: &mut Connection, sock: &mut std::net::TcpStream) -> std::io::Result<()> {
@@ -290,13 +303,18 @@ impl Connection {
                 Err(Error::InappropriateState)
             };
         }
+        // Decided by what this connection has and not by an error, which a signer could
+        // return as well.
+        if self.signer.is_none() && self.signature_request().is_some() {
+            return Err(Error::ManualSignatureRequired);
+        }
         match self.drive_signer() {
             Ok(Some(step)) => return Ok(step),
             Ok(None) => {}
             // A signature that could not be started, produced or applied
             // leaves no flight to resume.
             Err(e) => {
-                self.fail();
+                self.give_up_signing();
                 return Err(e);
             }
         }
@@ -321,6 +339,13 @@ impl Connection {
         self.active_sign = None;
     }
 
+    /// There will be no signature, so the handshake is over. The peer hears of a fault here
+    /// and not what it was.
+    fn give_up_signing(&mut self) {
+        self.engine.abort(AlertDescription::InternalError);
+        self.fail();
+    }
+
     /// Brokers the identity signature the engine is parked on, if any:
     /// `Some(step)` while the signer is still working.
     fn drive_signer(&mut self) -> Result<Option<Step>, Error> {
@@ -331,19 +356,21 @@ impl Connection {
         {
             let op = {
                 let signer = self.signer.as_ref().ok_or(Error::InappropriateState)?;
-                signer.start_sign(req.scheme, &req.message, &*self.signer_entropy)?
+                signer
+                    .start_sign(req.scheme, &req.message, &*self.signer_entropy)
+                    .map_err(super::SignerFailure::of)?
             };
             self.active_sign = Some(op);
         }
         if let Some(op) = self.active_sign.as_mut() {
-            match op.resume()? {
+            match op.resume().map_err(super::SignerFailure::of)? {
                 super::signer::SignProgress::Pending => {
                     return Ok(Some(Step::WantSigner(op.readiness())));
                 }
                 super::signer::SignProgress::Done(sig) => {
                     self.active_sign = None;
-                    self.provide_signature(sig)?;
-                    // provide_signature drove the engine, so the
+                    self.engine.provide_signature(&sig)?;
+                    // That drove the engine, so the
                     // CertificateVerify + Finished records are now pending.
                 }
             }
@@ -375,8 +402,9 @@ impl Connection {
     ///
     /// # Errors
     /// Returns [`Error::InappropriateState`] if the handshake is not currently
-    /// awaiting an external signature. Any other error consumed the
-    /// suspended flight, and the connection is failed.
+    /// awaiting an external signature, which changes nothing. Any other error consumed the
+    /// suspended flight, and the connection is failed. The peer is told `internal_error`,
+    /// which waits for [`pop`](Self::pop).
     #[expect(
         clippy::needless_pass_by_value,
         reason = "The public signing API takes ownership of the signature supplied by the caller"
@@ -387,7 +415,7 @@ impl Connection {
         }
         let r = self.engine.provide_signature(&signature);
         if r.is_err() {
-            self.fail();
+            self.give_up_signing();
         }
         // A brokered signing operation for this flight has nothing left to
         // deliver.
@@ -535,10 +563,14 @@ impl Connection {
     /// answering close_notify above all - are still read. On a failed or
     /// aborted connection there is nothing left to close gracefully: it
     /// queues nothing and succeeds.
+    ///
+    /// A signature that the handshake waits for is not needed any more: the request for it
+    /// is withdrawn, and an operation of the signer is dropped.
     pub fn close(&mut self) -> Result<(), Error> {
         if self.lifecycle != Lifecycle::Open {
             return Ok(());
         }
+        self.active_sign = None;
         self.engine.close_notify()
     }
 

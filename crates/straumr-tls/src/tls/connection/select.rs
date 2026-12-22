@@ -61,17 +61,26 @@ impl ServerSelector {
         }
     }
 
-    /// Once enough of the first ClientHello is buffered, select the version,
-    /// build the one matching engine, and replay the buffered bytes into it.
-    /// The engine is installed even when the replay fails: it owns the
-    /// alert it queued.
-    fn try_resolve(&mut self) -> Result<(), Error> {
-        let offers13 = match self.peeker.decode(&self.buffered)? {
-            None => return Ok(()), // need more bytes; nothing to emit yet
-            Some(ch) => super::super::peek::client_hello_offers_tls13(&ch)?,
-        };
-        let PendingServer { tls13, tls12, rng } =
-            self.pending.take().ok_or(Error::InappropriateState)?;
+    /// Whether the client offers TLS 1.3, or `None` as long as its hello is incomplete.
+    ///
+    /// The bound on what is kept comes after the attempt: one `feed`
+    /// carrying a complete ClientHello followed by a lot of early data
+    /// is legitimate and decides on the spot (the peeker copies no more
+    /// than the ClientHello itself), so it must only apply to
+    /// bytes still held for a later replay.
+    fn decide(&mut self) -> Result<Option<bool>, Error> {
+        match self.peeker.decode(&self.buffered)? {
+            Some(ch) => super::super::peek::client_hello_offers_tls13(&ch).map(Some),
+            None if self.buffered.len() > MAX_HS_PEEK => Err(Error::Decode),
+            None => Ok(None),
+        }
+    }
+
+    /// Builds the one matching engine and replays the buffered bytes into it.
+    /// The engine is installed even when the replay fails: from here on it owns
+    /// every failure and the alert it queued.
+    fn resolve_to(&mut self, pending: PendingServer, offers13: bool) -> Result<(), Error> {
+        let PendingServer { tls13, tls12, rng } = pending;
         let buffered = core::mem::take(&mut self.buffered);
         let mut engine: Box<dyn SessionEngine> = if offers13 {
             Box::new(ServerConnection::new(tls13, rng))
@@ -83,11 +92,16 @@ impl ServerSelector {
         r
     }
 
-    /// Queues `record` as a plaintext alert and ends the selection: no
-    /// engine is ever built and nothing further is processed.
-    fn end_unresolved(&mut self, alert: &super::super::Alert) {
+    /// Ends the selection: no engine is ever built and nothing further is processed.
+    fn end(&mut self) {
         self.pending = None;
         self.buffered = Vec::new();
+        self.peeker = super::super::peek::ClientHelloPeeker::default();
+    }
+
+    /// The same, with `alert` queued as a plaintext record.
+    fn end_with(&mut self, alert: &super::super::Alert) {
+        self.end();
         drop(super::super::codec::write_record(
             &mut self.early_out,
             super::super::ContentType::Alert,
@@ -99,17 +113,27 @@ impl ServerSelector {
 
 impl SessionEngine for ServerSelector {
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
-        // Resolve first, bound what is retained afterwards: one `feed`
-        // carrying a complete ClientHello followed by a lot of early data
-        // is legitimate and resolves on the spot (the peeker copies no more
-        // than the ClientHello itself), so the bound must only apply to
-        // bytes still held for a later replay.
-        self.buffered.extend_from_slice(wire);
-        let r = self.try_resolve();
-        if r.is_ok() && self.resolved.is_none() && self.buffered.len() > MAX_HS_PEEK {
-            return Err(Error::Decode);
+        // Ended before, by a goodbye of ours, which nothing may follow.
+        if self.pending.is_none() {
+            return Err(Error::InappropriateState);
         }
-        r
+        self.buffered.extend_from_slice(wire);
+        match self.decide() {
+            Ok(None) => Ok(()),
+            Ok(Some(offers13)) => {
+                let pending = self.pending.take().ok_or(Error::InappropriateState)?;
+                self.resolve_to(pending, offers13)
+            }
+            // The client has ended it, and an alert is not answered.
+            Err(error @ Error::AlertReceived(_)) => {
+                self.end();
+                Err(error)
+            }
+            Err(error) => {
+                self.abort(error.alert());
+                Err(error)
+            }
+        }
     }
     fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
         super::super::conn::drain_into(&mut self.early_out, out)
@@ -130,14 +154,14 @@ impl SessionEngine for ServerSelector {
     /// to carry on, so none is ever built.
     fn close_notify(&mut self) -> Result<(), Error> {
         if self.pending.is_some() {
-            self.end_unresolved(&super::super::Alert::warning(AlertDescription::CloseNotify));
+            self.end_with(&super::super::Alert::warning(AlertDescription::CloseNotify));
         }
         Ok(())
     }
     /// Before the ClientHello resolved the version there is no engine (and
     /// no key): the alert goes out as a plaintext record.
     fn abort(&mut self, description: AlertDescription) {
-        self.end_unresolved(&super::super::Alert::fatal(description));
+        self.end_with(&super::super::Alert::fatal(description));
     }
     /// Still handshaking: the buffering window is part of it.
     fn is_handshaking(&self) -> bool {
@@ -249,7 +273,8 @@ impl SessionEngine for ClientSelector {
             // ClientHello, then replay the full buffered server flight into
             // it. It is installed even if the replay fails, with its alert.
             let downgrade = self.downgrade.take().ok_or(Error::InappropriateState)?;
-            let mut t12 = Box::new(downgrade.adopt(&self.sent_ch, c.signing_seed.take())?);
+            let adopted = downgrade.adopt(&self.sent_ch, c.signing_seed.take());
+            let mut t12 = Box::new(adopted.inspect_err(|error| self.abort(error.alert()))?);
             let mut buffered = core::mem::take(&mut self.recv_buffer);
             buffered.extend_from_slice(wire);
             let r = t12.feed(&buffered);
@@ -269,6 +294,7 @@ impl SessionEngine for ClientSelector {
         // possible replay, bounded - a server that dribbles without ever
         // completing a ServerHello is cut off rather than buffered forever.
         if self.recv_buffer.len().saturating_add(wire.len()) > MAX_HS_PEEK {
+            self.abort(Error::Decode.alert());
             return Err(Error::Decode);
         }
         self.recv_buffer.extend_from_slice(wire);
@@ -294,8 +320,10 @@ impl SessionEngine for ClientSelector {
     }
     fn abort(&mut self, description: AlertDescription) {
         self.live_mut().abort(description);
-        // Nothing the server sends afterwards may reach a fresh engine.
-        self.keep_tls13();
+        // Nothing the server sends afterwards may reach a fresh engine. That ends the
+        // selection and decides nothing: no version was agreed on.
+        self.downgrade = None;
+        self.recv_buffer = Vec::new();
     }
     fn is_handshaking(&self) -> bool {
         self.live().is_handshaking()

@@ -27,6 +27,7 @@
 
 use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -40,6 +41,11 @@ use super::error::Error;
 /// [`Identity::with_signer`](super::Identity::with_signer). The engine
 /// calls [`start_sign`](Self::start_sign) when the handshake reaches the
 /// identity signature (the TLS 1.3 `CertificateVerify`) and pumps the returned [`SignOp`] to completion.
+///
+/// A signer that cannot sign says so with
+/// [`Error::SignerFailed`], made from a [`SignerFailure`] with any cause. Whatever other
+/// error it returns becomes the cause of one, since it is not about this connection. The peer
+/// gets `internal_error`.
 ///
 /// `&self` (not `&mut self`) so one key can be shared across connections behind
 /// an `Arc`; per-signature state lives in the [`SignOp`] returned by
@@ -96,6 +102,72 @@ pub trait SignOp: Send {
     /// keys return `None` and complete on the first `resume`.
     fn readiness(&self) -> Option<Readiness> {
         None
+    }
+}
+
+/// A [`HandshakeSigner`] that did not sign, and why.
+///
+/// Two of them are equal if they are the same failure, reported twice. `Debug` shows the
+/// cause only if it is known to quote nothing. `source()` gives it in any case.
+#[derive(Clone)]
+pub struct SignerFailure(Arc<dyn core::error::Error + Send + Sync>);
+
+impl SignerFailure {
+    /// The signer could not sign because of `cause`.
+    pub fn new(cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>) -> Self {
+        Self(Arc::from(cause.into()))
+    }
+
+    /// What a signer returned, as an event of its own.
+    pub(crate) fn of(error: Error) -> Error {
+        match error {
+            Error::SignerFailed(_) => error,
+            other => Self::new(other).into(),
+        }
+    }
+}
+
+impl From<SignerFailure> for Error {
+    fn from(failure: SignerFailure) -> Self {
+        Self::SignerFailed(failure)
+    }
+}
+
+impl PartialEq for SignerFailure {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SignerFailure {}
+
+impl core::fmt::Debug for SignerFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut out = f.debug_struct("SignerFailure");
+        if let Some(cause) = self.0.downcast_ref::<Error>() {
+            out.field("cause", cause);
+        } else if let Some(cause) = self.0.downcast_ref::<std::io::Error>() {
+            // The system's own text, or the kind of somebody else's error.
+            match cause.get_ref() {
+                None => out.field("cause", cause),
+                Some(_) => out.field("kind", &cause.kind()),
+            };
+        } else {
+            return out.finish_non_exhaustive();
+        }
+        out.finish()
+    }
+}
+
+impl core::fmt::Display for SignerFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the handshake signer did not sign")
+    }
+}
+
+impl core::error::Error for SignerFailure {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&*self.0)
     }
 }
 

@@ -700,6 +700,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     /// Queues a `close_notify`.
     pub fn send_close_notify(&mut self) {
         self.core.send_close_notify();
+        // The rest of a flight that waits for a signature could not follow it.
+        self.pending_flight = None;
         if self.core.received_close_notify() {
             self.close(CloseReason::Graceful);
         }

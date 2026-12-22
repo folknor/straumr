@@ -16,7 +16,7 @@ use crate::signature_registry::{SignaturePolicy, Use, find_by_id, find_by_tls_sc
 use crate::tls::Error;
 use crate::tls::codec::SignatureScheme;
 use crate::tls::{ProtocolVersion, SigningKey};
-use crate::x509::{AnyPublicKey, Certificate, Error as X509Error};
+use crate::x509::{AnyPublicKey, Certificate, Error as X509Error, PssRestriction};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
@@ -298,11 +298,24 @@ impl SigningKey {
         match self {
             Self::Rsa(key) => {
                 let rng = rng.ok_or(Error::InappropriateState)?;
-                if version == ProtocolVersion::TLSv1_2 {
+                let signature = if version == ProtocolVersion::TLSv1_2 {
                     sign_rsa_tls12(key, scheme, content, rng)
                 } else {
                     sign_rsa_pss(key, scheme, content, rng)
-                }
+                }?;
+                // A private operation that failed gives zero and no error, and one without
+                // the primes of the key is not looked at in there. A wrong result can tell
+                // a peer the key.
+                let public = if scheme.is_rsa_pss_pss() {
+                    AnyPublicKey::RsaPss(key.public_key(), PssRestriction::Unrestricted)
+                } else {
+                    AnyPublicKey::Rsa(key.public_key())
+                };
+                find_by_tls_scheme(version, Use::Handshake, scheme)
+                    .ok_or(Error::UnsupportedSignatureScheme(scheme.0))?
+                    .verify(&public, content, &signature)
+                    .map_err(|_| Error::OwnSignatureInvalid)?;
+                Ok(signature)
             }
             Self::Ecdsa(key) => {
                 let sig = key
@@ -392,6 +405,32 @@ mod tests {
 
     const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
     const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
+
+    /// A private operation without the primes of its key is not looked at where it is made,
+    /// and neither says that it went wrong.
+    #[test]
+    fn a_wrong_rsa_signature_is_not_handed_out() {
+        use crate::bignum::BoxedUint;
+        let good = crate::test_util::rsa_test_key_a();
+        let (n, e) = (
+            good.public_key().modulus().clone(),
+            BoxedUint::from_u64(65537),
+        );
+        let wrong = BoxedRsaPrivateKey::from_components(n, e, BoxedUint::from_u64(12345));
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"wrong", b"n", &[]);
+        for (version, scheme) in [
+            (TLS13, SignatureScheme::RSA_PSS_RSAE_SHA256),
+            (TLS13, SignatureScheme::RSA_PSS_PSS_SHA384),
+            (TLS12, SignatureScheme::RSA_PSS_RSAE_SHA512),
+            (TLS12, SignatureScheme::RSA_PKCS1_SHA256),
+        ] {
+            let mut sign = |key: &BoxedRsaPrivateKey| {
+                SigningKey::Rsa(key.clone()).sign(version, scheme, b"m", Some(&mut rng))
+            };
+            assert_eq!(sign(&wrong), Err(Error::OwnSignatureInvalid));
+            assert!(sign(&good).is_ok());
+        }
+    }
 
     /// Every in-process `SigningKey` type round-trips through
     /// `SigningKey::sign` -> `verify_signature`: the scheme the

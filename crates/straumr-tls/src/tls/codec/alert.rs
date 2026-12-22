@@ -66,6 +66,15 @@ impl InboundAlertPolicy {
             other => AlertAction::Fatal(other),
         }
     }
+
+    /// What an alert ahead of the first ClientHello means to a server that has yet to
+    /// choose a version: the alert, if it ends the connection. There are two rules and
+    /// nothing to tell which holds, so it goes on only where both do.
+    pub(crate) fn ends_unversioned(alert: Alert) -> Option<AlertDescription> {
+        let goes_on =
+            |version: Self| matches!(version.classify(alert, false), AlertAction::Continue);
+        (!(goes_on(Self::Tls12) && goes_on(Self::Tls13))).then_some(alert.description)
+    }
 }
 
 #[cfg(test)]
@@ -84,6 +93,19 @@ mod tests {
             for level in [1, 2] {
                 let body = [level, byte];
                 assert_eq!(Alert::decode(&body).unwrap().encode(), body);
+            }
+        }
+    }
+
+    /// Of all the alerts there are, one is nothing to both versions.
+    #[test]
+    fn only_a_cancellation_by_warning_precedes_a_hello() {
+        for code in 0..=255 {
+            let desc = crate::tls::AlertDescription::from_u8(code);
+            for alert in [Alert::warning(desc), Alert::fatal(desc)] {
+                let ends = super::InboundAlertPolicy::ends_unversioned(alert);
+                let goes_on = alert == Alert::warning(UserCanceled);
+                assert_eq!(ends, (!goes_on).then_some(desc), "{alert:?}");
             }
         }
     }

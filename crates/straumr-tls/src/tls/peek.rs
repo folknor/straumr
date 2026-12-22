@@ -15,9 +15,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::tls::codec::{
-    ClientHello, ExtensionType, could_start_tls, extension as ext, hs_type, read_record,
+    ClientHello, ExtensionType, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, could_start_tls,
+    extension as ext, hs_type, read_record_with_max,
 };
-use crate::tls::{ContentType, Error};
+use crate::tls::conn::ReceiveBudget;
+use crate::tls::{Alert, ContentType, Error};
 
 /// SNI and offered ALPN extracted from a ClientHello by [`peek_client_hello`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +44,11 @@ pub struct ClientHelloInfo {
 ///   [`Connection::server`](crate::tls::Connection::server) of the chosen
 ///   [`ServerConfig`](crate::tls::ServerConfig).
 /// - `Err(Error::NotTls)` - the first byte already rules out TLS.
+/// - `Err(Error::AlertReceived(_))` - the client sent an alert in place of a hello, and
+///   wants no answer. A `user_canceled` at warning level is passed over, and nothing else:
+///   the versions differ about the level of that one and about `no_renegotiation`, and
+///   nobody knows yet which is spoken. A server for one version alone can be more lenient.
+/// - `Err(Error::PeerFlood)` - it sent too many of those.
 /// - `Err(_)` - the bytes are not a well-formed TLS client handshake (e.g. the
 ///   first record isn't a handshake record, or the first handshake message
 ///   isn't a ClientHello).
@@ -105,6 +112,9 @@ pub struct ClientHelloPeeker {
     /// Total length of the first handshake message (header included), once
     /// its 4-byte header has been seen.
     needed: Option<usize>,
+    /// For the alerts passed over. The engine that reads the same bytes afterwards counts
+    /// them again, from the start.
+    budget: ReceiveBudget,
     /// Number of complete records parsed so far (work counter for tests).
     #[cfg(test)]
     records_parsed: usize,
@@ -127,9 +137,9 @@ impl ClientHelloPeeker {
     /// Continues scanning `buf` from where the previous call stopped. Returns
     /// `Ok(None)` while the first handshake message is incomplete,
     /// `Ok(Some(ch))` once it decodes, and `Err` if the leading bytes are not
-    /// a well-formed client first flight (a non-handshake record, a
+    /// a well-formed client first flight (a record of another kind, a
     /// zero-length handshake fragment - RFC 8446 §5.1 - or a first message
-    /// that isn't a ClientHello).
+    /// that isn't a ClientHello), or if they are an alert that ends the connection.
     pub(crate) fn decode(&mut self, buf: &[u8]) -> Result<Option<ClientHello>, Error> {
         loop {
             if let Some(n) = self.needed
@@ -138,12 +148,23 @@ impl ClientHelloPeeker {
                 return Ok(Some(ClientHello::decode(&self.handshake[4..n])?));
             }
             // Not enough bytes for another full record - need more from the
-            // wire. `read_record` only looks at the (at most) 5-byte header
-            // in this case, so an incomplete tail costs O(1) per call.
-            let Some(rec) = read_record(buf.get(self.scanned..).ok_or(Error::InappropriateState)?)?
-            else {
+            // wire. Only the (at most) 5-byte header is looked at in this
+            // case, so an incomplete tail costs O(1) per call. Nothing here is
+            // encrypted yet, so no record has room for a tag.
+            let rest = buf.get(self.scanned..).ok_or(Error::InappropriateState)?;
+            let Some(rec) = read_record_with_max(rest, MAX_PLAINTEXT_FRAGMENT)? else {
                 return Ok(None);
             };
+            // Inside of a handshake message no other record may come (RFC 8446 §5.1).
+            if rec.content_type == ContentType::Alert && self.handshake.is_empty() {
+                let alert = Alert::decode(rec.fragment)?;
+                if let Some(description) = InboundAlertPolicy::ends_unversioned(alert) {
+                    return Err(Error::AlertReceived(description));
+                }
+                self.budget.control()?;
+                self.scanned += rec.len;
+                continue;
+            }
             // The client's first flight is handshake records only.
             if rec.content_type != ContentType::Handshake {
                 return Err(Error::UnexpectedMessage);

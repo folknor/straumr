@@ -1,0 +1,219 @@
+//! Signatures from outside: who asks for them, who fails, and what the peer hears.
+
+use super::*;
+use crate::ec::BoxedEcdsaPrivateKey;
+use crate::hash::Sha384;
+use crate::tls::pair::drive_pair;
+use crate::tls::{
+    ClientAuth, ClientPolicy, EntropySource, HandshakeSigner, Identity, RootCertStore,
+    ServerPolicy, SignOp, SignProgress, SignerFailure, SigningKey,
+};
+use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+use alloc::{string::ToString, vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+const SCHEME: SignatureScheme = SignatureScheme::ECDSA_SECP384R1_SHA384;
+
+fn key() -> BoxedEcdsaPrivateKey {
+    crate::test_util::p384_key(b"signer")
+}
+
+fn leaf() -> Vec<u8> {
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    );
+    let name = DistinguishedName::common_name("signer.example");
+    let key = key();
+    let signer = CertSigner::Ecdsa(&key);
+    let cert = Certificate::self_signed_general(&signer, &name, &validity, 1, false, &[]).unwrap();
+    cert.to_der().to_vec()
+}
+
+/// What a device does when it is asked.
+#[derive(Clone)]
+enum Does {
+    Refuses(Error),
+    Waits,
+    FailsLater(Error),
+}
+
+struct Device {
+    does: Does,
+    asked: Arc<AtomicUsize>,
+}
+
+impl HandshakeSigner for Device {
+    fn schemes(&self) -> Vec<SignatureScheme> {
+        vec![SCHEME]
+    }
+    fn start_sign(
+        &self,
+        _: SignatureScheme,
+        _: &[u8],
+        _: &dyn EntropySource,
+    ) -> Result<Box<dyn SignOp>, Error> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        match &self.does {
+            Does::Refuses(error) => Err(error.clone()),
+            does => Ok(Box::new(Op(does.clone()))),
+        }
+    }
+}
+
+struct Op(Does);
+impl SignOp for Op {
+    fn resume(&mut self) -> Result<SignProgress, Error> {
+        match &self.0 {
+            Does::FailsLater(error) => Err(error.clone()),
+            _ => Ok(SignProgress::Pending),
+        }
+    }
+}
+
+/// An end with `identity` that waits for the signature, and the other one. The first is a
+/// server or a client that was asked for its certificate.
+fn suspended(identity: Identity, at_server: bool) -> (Connection, Connection) {
+    let local = Identity::new(vec![leaf()], SigningKey::Ecdsa(key())).unwrap();
+    let (own, other) = if at_server {
+        (identity, None)
+    } else {
+        (local, Some(identity))
+    };
+    let mut roots = RootCertStore::new();
+    roots.add_der(leaf()).unwrap();
+    let mut server = ServerConfig::builder(ServerPolicy::public().tls13_only(), own);
+    let mut client = ClientConfig::builder(ClientPolicy::public().tls13_only())
+        .server_name("signer.example")
+        .dangerously_accept_invalid_certificates();
+    if let Some(identity) = other {
+        server = server.client_auth(ClientAuth::new(roots, true));
+        client = client.identity(identity);
+    }
+    let mut server = Connection::server(&server.build().unwrap());
+    let mut client = Connection::client(&client.build().unwrap()).unwrap();
+    server.feed(&client.pop().unwrap()).unwrap();
+    if at_server {
+        return (server, client);
+    }
+    assert!(matches!(server.drive(), Ok(Step::WantWrite)));
+    client.feed(&server.pop().unwrap()).unwrap();
+    (client, server)
+}
+
+fn device(does: Does) -> (Identity, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let signer = Device {
+        does,
+        asked: Arc::clone(&asked),
+    };
+    (
+        Identity::with_signer(vec![leaf()], Arc::new(signer)).unwrap(),
+        asked,
+    )
+}
+
+fn manual() -> Identity {
+    let key = SigningKey::External {
+        schemes: vec![SCHEME],
+    };
+    Identity::new(vec![leaf()], key).unwrap()
+}
+
+/// The peer reads what is queued and hears of a fault that is not its own.
+fn told_internal_error(conn: &mut Connection, peer: &mut Connection) {
+    assert!(conn.signature_request().is_none());
+    assert!(matches!(conn.drive(), Ok(Step::WantWrite)));
+    let error = peer.feed(&conn.pop().unwrap()).unwrap_err();
+    assert_eq!(error, Error::AlertReceived(AlertDescription::InternalError));
+    assert!(!peer.is_handshake_complete() && !conn.is_handshake_complete());
+    // Once, and nothing revives it.
+    assert!(conn.drive().is_err() && conn.pop().unwrap().is_empty());
+    let late = conn.provide_signature(vec![0; 64]);
+    assert_eq!(late, Err(Error::InappropriateState));
+    assert!(conn.pop().unwrap().is_empty());
+}
+
+/// Whatever a signer says is no event of this connection.
+#[test]
+fn a_signer_that_fails_ends_the_handshake_as_itself() {
+    use core::error::Error as _;
+    let own = SignerFailure::new("hunter2");
+    for at_server in [true, false] {
+        for said in [
+            Error::AlertReceived(AlertDescription::BadCertificate),
+            Error::Certificate(crate::tls::CertificateReason::Revoked.into()),
+            Error::ManualSignatureRequired,
+            Error::from(own.clone()),
+        ] {
+            for does in [Does::Refuses(said.clone()), Does::FailsLater(said.clone())] {
+                let (identity, asked) = device(does);
+                let (mut conn, mut peer) = suspended(identity, at_server);
+                let error = conn.drive().err().unwrap();
+                assert!(error.peer_alert().is_none() && error.certificate().is_none());
+                assert_eq!(asked.load(Ordering::Relaxed), 1);
+                let Error::SignerFailed(failure) = &error else {
+                    panic!("{error:?}")
+                };
+                if said == Error::from(own.clone()) {
+                    assert_eq!(*failure, own);
+                    assert_eq!(error.source().unwrap().to_string(), "hunter2");
+                    let shown = alloc::format!("{error} {error:?}");
+                    assert!(!shown.contains("hunter2"), "{shown}");
+                } else {
+                    assert_eq!(error.source().unwrap().downcast_ref(), Some(&said));
+                }
+                told_internal_error(&mut conn, &mut peer);
+            }
+        }
+    }
+}
+
+/// `drive` cannot sign, says so, and leaves everything as it is until the caller has.
+#[test]
+fn a_manual_signature_can_be_given_after_drive_has_asked() {
+    for at_server in [true, false] {
+        let (mut conn, mut peer) = suspended(manual(), at_server);
+        let request = conn.signature_request().unwrap();
+        let queued = conn.pending_output();
+        for _ in 0..3 {
+            assert_eq!(conn.drive().err(), Some(Error::ManualSignatureRequired));
+            assert_eq!(conn.signature_request().as_ref(), Some(&request));
+            assert_eq!(conn.pending_output(), queued);
+        }
+        let signature = key().sign::<Sha384>(&request.message).unwrap();
+        conn.provide_signature(signature.to_der()).unwrap();
+        if at_server {
+            drive_pair(&mut peer, &mut conn);
+        } else {
+            drive_pair(&mut conn, &mut peer);
+        }
+        assert!(conn.is_handshake_complete() && peer.is_handshake_complete());
+        // Nobody asked for this one, and it harms nothing.
+        let stray = conn.provide_signature(vec![0; 64]);
+        assert_eq!(stray, Err(Error::InappropriateState));
+        conn.send(b"still here").unwrap();
+        peer.feed(&conn.pop().unwrap()).unwrap();
+        assert_eq!(peer.recv().unwrap(), b"still here");
+    }
+}
+
+/// Nobody asks a device for a signature that cannot be sent any more, or goes on asking.
+#[test]
+fn a_goodbye_withdraws_the_request() {
+    for started in [false, true] {
+        let (identity, asked) = device(Does::Waits);
+        let (mut conn, _) = suspended(identity, true);
+        if started {
+            assert!(matches!(conn.drive(), Ok(Step::WantSigner(None))));
+        }
+        conn.close().unwrap();
+        assert!(conn.signature_request().is_none());
+        conn.pop().unwrap();
+        assert!(matches!(conn.drive(), Ok(Step::WantRead)));
+        assert_eq!(asked.load(Ordering::Relaxed), usize::from(started));
+        let late = conn.provide_signature(vec![0; 64]);
+        assert_eq!(late, Err(Error::InappropriateState));
+        assert!(conn.pop().unwrap().is_empty());
+    }
+}
