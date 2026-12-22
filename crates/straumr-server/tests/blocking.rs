@@ -141,7 +141,9 @@ fn test_slow_head_and_body_use_total_deadlines() {
         let start = Instant::now();
         assert!(head(&mut stream).starts_with(b"HTTP/1.1 408 "));
         assert!(start.elapsed() < Duration::from_millis(600));
-        stream.shutdown(Shutdown::Both).unwrap();
+        // Its own side alone, which ends the drip. The server has closed the
+        // other, and macOS refuses to shut that once more.
+        stream.shutdown(Shutdown::Write).unwrap();
         drip_thread.join().unwrap();
     }
     stop.shutdown();
@@ -545,8 +547,10 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
     let addr = server.local_addr().unwrap();
     let stop = server.shutdown_handle();
     let (tx, rx) = mpsc::channel();
+    let (events, failures) = mpsc::sync_channel(8);
     let join = thread::spawn(move || {
         server
+            .with_events(events)
             .serve(move |_| -> Answer {
                 tx.send(()).unwrap();
                 Decision::Respond(Response::new(straumr_server::FinalStatus::OK))
@@ -566,6 +570,8 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
     assert_eq!(stop.wait(Duration::from_secs(2)), 0);
     assert_eq!(join.join().unwrap(), 0);
     assert_eq!(rx.iter().count(), 1);
+    // The server closed them itself, which is no failure of theirs.
+    assert_eq!(failures.iter().count(), 0);
 }
 
 #[test]

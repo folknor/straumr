@@ -264,6 +264,42 @@ impl Poller {
         }
     }
 
+    /// Have the watcher run whatever is registered under this key, soon. The
+    /// caller never holds the task: dropping one can run the application's
+    /// code, which may wait for the very thread that asks.
+    pub fn hurry(&self, key: u64) {
+        let now = (self.clock)();
+        let mut table = self.table();
+        let Some(parked) = table.parked.get_mut(&key) else {
+            return;
+        };
+        let old = parked.next();
+        parked.times.wake = Some(now);
+        // An end that has passed already comes before that.
+        let next = parked.next();
+        if let Some(at) = old {
+            table.timers.remove(&(at, key));
+        }
+        if let Some(at) = next {
+            table.timers.insert((at, key));
+        }
+        if table.next.is_some() {
+            self.wake();
+        }
+    }
+
+    /// Finish, and see that the watcher does.
+    #[cfg(test)]
+    pub fn end(&self, watcher: thread::JoinHandle<()>) {
+        self.finish();
+        let start = Instant::now();
+        while !watcher.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5), "it goes on");
+            thread::sleep(Duration::from_millis(1));
+        }
+        watcher.join().unwrap();
+    }
+
     #[cfg(test)]
     pub fn parked(&self) -> usize {
         self.table().parked.len()
@@ -372,6 +408,9 @@ impl Poller {
                 }
             }
             for &key in &keys {
+                // Somebody may have claimed the registration this came from,
+                // and there may be another by now. That is woken early then,
+                // which every task has to put up with anyway.
                 if let Some(parked) = self.take(key) {
                     self.dispatch(parked, Reason::Ready);
                 }
@@ -573,15 +612,20 @@ mod sys {
         fn change(&self, filter: EventFilter, flags: EventFlags, key: usize) -> io::Result<()> {
             let udata = std::ptr::without_provenance_mut(key);
             let change = [Event::new(filter, flags, udata)];
-            let mut none = Vec::new();
-            // SAFETY: kevent's contract is that the descriptors it watches
-            // stay open while they are registered. A parked connection's
-            // socket is owned by the table that registered it and is deleted
-            // from the queue before it is handed back, and the kernel drops
-            // the registration of a closed descriptor in any case.
+            // No room for events. With any, this would go on to take some, or
+            // wait for one, and an event of a oneshot registration comes only
+            // once. The error of the change is returned here as well then,
+            // rather than as an event.
+            let mut none: [Event; 0] = [];
+            // SAFETY: rustix asks for every descriptor to stay valid for as
+            // long as the queue. A socket here does not, and need not: the
+            // descriptor is borrowed from an open one for this call, and the
+            // kernel ends a registration when the socket is closed. An event
+            // that is on its way by then is used for its key alone, and never
+            // for a descriptor or a pointer.
             #[allow(unsafe_code)]
             unsafe {
-                kqueue::kevent(&self.kqueue, &change, spare_capacity(&mut none), None)?;
+                kqueue::kevent(&self.kqueue, &change, &mut none, None)?;
             }
             Ok(())
         }
@@ -644,8 +688,9 @@ mod sys {
 ))]
 mod fallback {
     use super::{Bell, Duration, Endpoint, HashMap, Interest, Mutex, PoisonError, io};
-    use crate::blocking::endpoint::{READABLE, timespec};
+    use crate::blocking::endpoint::{PACE, READABLE, no_room_yet, timespec};
     use rustix::event::{PollFd, PollFlags, poll};
+    use std::collections::HashSet;
 
     type Watched = (Endpoint, Interest);
 
@@ -709,28 +754,47 @@ mod fallback {
             keys: &mut Vec<u64>,
             timeout: Option<Duration>,
         ) -> io::Result<()> {
-            let mut fds = Vec::with_capacity(set.len() + 1);
-            fds.push(PollFd::new(&self.bell.0, PollFlags::IN));
-            for (_, (socket, interest)) in set {
-                fds.push(socket.poll_fd(match interest {
-                    Interest::Input => READABLE,
-                    Interest::Room | Interest::Later => PollFlags::OUT,
-                }));
-            }
-            let timeout = timeout.map(timespec);
-            match poll(&mut fds, timeout.as_ref()) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
-            }
-            if !fds[0].revents().is_empty() {
-                self.bell.drain();
-            }
-            for (fd, (key, _)) in fds[1..].iter().zip(set) {
-                if !fd.revents().is_empty() {
-                    keys.push(*key);
+            // Those that cannot be waited for. They are left out of one more
+            // poll, a short one that ends when this one would have at most.
+            let mut held = HashSet::new();
+            let start = std::time::Instant::now();
+            let (before, mut timeout) = (keys.len(), timeout);
+            loop {
+                let watched = || set.iter().filter(|(key, _)| !held.contains(key));
+                let mut fds = Vec::with_capacity(set.len() + 1);
+                fds.push(PollFd::new(&self.bell.0, PollFlags::IN));
+                for (_, (socket, interest)) in watched() {
+                    fds.push(socket.poll_fd(match interest {
+                        Interest::Input => READABLE,
+                        Interest::Room | Interest::Later => PollFlags::OUT,
+                    }));
                 }
+                let limit = timeout.map(timespec);
+                match poll(&mut fds, limit.as_ref()) {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                let rung = !fds[0].revents().is_empty();
+                if rung {
+                    self.bell.drain();
+                }
+                let mut waiting = Vec::new();
+                for (fd, (key, (_, interest))) in fds[1..].iter().zip(watched()) {
+                    let events = fd.revents();
+                    if *interest != Interest::Input && no_room_yet(events) {
+                        waiting.push(*key);
+                    } else if !events.is_empty() {
+                        keys.push(*key);
+                    }
+                }
+                if waiting.is_empty() || !held.is_empty() || rung || keys.len() > before {
+                    return Ok(());
+                }
+                drop(fds);
+                held.extend(waiting);
+                let left = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
+                timeout = Some(left.map_or(PACE, |left| left.min(PACE)));
             }
-            Ok(())
         }
     }
 }
@@ -749,12 +813,23 @@ use fallback as sys;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocking::endpoint::fill;
     use std::{
         io::Write,
         net::{TcpListener, TcpStream},
         sync::mpsc,
     };
 
+    /// A poller that goes wrong fails the test, and does not hold it up.
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn tcp(socket: &Endpoint) -> &TcpStream {
+        match socket {
+            Endpoint::Tcp(socket, _) => socket,
+            #[cfg(unix)]
+            Endpoint::Unix(_) => unreachable!("there are only TCP sockets here"),
+        }
+    }
     fn until(end: Instant) -> Times {
         Times {
             wake: None,
@@ -812,13 +887,9 @@ mod tests {
                 // A full socket is not reported for its unread input, nor for
                 // the end of it.
                 client.shutdown(std::net::Shutdown::Write).unwrap();
-                loop {
-                    while socket.try_write(&[0; 1 << 16]).unwrap().is_some() {}
-                    // The peer's system may go on taking some of it.
-                    if !socket.wait_for_room(Duration::from_millis(300)).unwrap() {
-                        break;
-                    }
-                }
+                client.set_read_timeout(Some(LIMIT)).unwrap();
+                fill(tcp(&socket));
+                let end = Instant::now() + LIMIT;
                 sys.add(&socket, 10, Interest::Room).unwrap();
                 sys.ring();
                 for _ in 0..2 {
@@ -839,6 +910,75 @@ mod tests {
             }
         };
     }
+    /// Registering takes no event from whoever waits, which would never see
+    /// it again: it comes once.
+    #[test]
+    fn a_change_takes_no_event_along() {
+        let sys = sys::Sys::new().unwrap();
+        let (mut client, ready) = pair();
+        let (_quiet, other) = pair();
+        sys.add(&ready, 7, Interest::Input).unwrap();
+        client.write_all(b"x").unwrap();
+        // Peeking leaves it there.
+        let socket = tcp(&ready);
+        let end = Instant::now() + Duration::from_secs(5);
+        while socket.peek(&mut [0]).is_err() {
+            assert!(Instant::now() < end, "it never arrives");
+            thread::yield_now();
+        }
+        for _ in 0..3 {
+            sys.add(&other, 8, Interest::Input).unwrap();
+            sys.delete(&other, 8, Interest::Input);
+        }
+        let mut keys = Vec::new();
+        while keys.is_empty() && Instant::now() < end {
+            sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+        }
+        assert_eq!(keys, [7]);
+    }
+
+    /// Also one whose own time has long passed, and one nobody watches.
+    #[test]
+    fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
+        let (poller, watcher) =
+            Poller::start(Instant::now, Threads::default(), Duration::from_secs(60)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        for interest in [Interest::Input, Interest::Room, Interest::Later] {
+            let (_peer, socket) = pair();
+            if interest == Interest::Room {
+                fill(tcp(&socket));
+            }
+            let tx = tx.clone();
+            let task = Box::new(move |_| tx.send(thread::current().id()).unwrap());
+            let end = until(Instant::now() + Duration::from_secs(60));
+            poller.park(1, socket, interest, end, task);
+            poller.hurry(1);
+            let ran = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_ne!(ran, thread::current().id());
+            assert!(poller.table().timers.is_empty());
+        }
+        poller.hurry(1);
+        poller.end(watcher);
+
+        // Without the watcher, to see what is left in the table.
+        let poller = Arc::new(Poller {
+            clock: Instant::now,
+            threads: Threads::default(),
+            retry: Duration::from_secs(60),
+            sys: sys::Sys::new().unwrap(),
+            table: Mutex::default(),
+            paused: Condvar::new(),
+        });
+        let (_peer, socket) = pair();
+        let past = Instant::now();
+        poller.park(1, socket, Interest::Later, until(past), Box::new(drop));
+        poller.hurry(1);
+        assert_eq!(poller.table().timers.first(), Some(&(past, 1)));
+        poller.forget(1);
+        assert!(poller.table().timers.is_empty());
+        poller.finish();
+    }
+
     backend!(native_backend, sys::Sys);
     backend!(poll_backend, fallback::Sys);
 
@@ -879,8 +1019,7 @@ mod tests {
             received.recv_timeout(Duration::from_secs(2)).unwrap(),
             Reason::Ready
         );
-        poller.finish();
-        watcher.join().unwrap();
+        poller.end(watcher);
     }
 
     #[test]
@@ -917,12 +1056,15 @@ mod tests {
             task(tx.clone(), 3),
         );
         client.write_all(b"x").unwrap();
-        let mut got = [rx.recv().unwrap(), rx.recv().unwrap()];
+        let mut got = [
+            rx.recv_timeout(LIMIT).unwrap(),
+            rx.recv_timeout(LIMIT).unwrap(),
+        ];
         got.sort_by_key(|g| g.0);
         assert_eq!(got, [(1, Reason::Ready), (2, Reason::Expired)]);
         assert!(Instant::now() >= soon);
         assert!(poller.notify(3));
-        assert_eq!(rx.recv().unwrap(), (3, Reason::Notified));
+        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (3, Reason::Notified));
         assert!(!poller.notify(3));
         poller.park(
             4,
@@ -932,13 +1074,13 @@ mod tests {
             task(tx.clone(), 4),
         );
         poller.stopping();
-        assert_eq!(rx.recv().unwrap(), (4, Reason::Stopping));
+        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (4, Reason::Stopping));
         // Parked after the end, a task is dropped.
-        poller.finish();
-        watcher.join().unwrap();
+        poller.end(watcher);
         let (_c5, gone) = pair();
         poller.park(5, gone, Interest::Input, Times::default(), task(tx, 5));
-        assert!(rx.recv().is_err());
+        let gone = Err(mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(rx.recv_timeout(LIMIT), gone);
     }
 
     /// A ring is for a connection that waits for input. The rest is for the
@@ -960,7 +1102,7 @@ mod tests {
         poller.recall(1, old + 1);
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
         poller.recall(1, old);
-        assert_eq!(rx.recv().unwrap(), Reason::Notified);
+        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), Reason::Notified);
         let new = park(Interest::Later);
         poller.recall(1, old);
         assert!(poller.table().parked[&1].serial == new);
@@ -970,8 +1112,7 @@ mod tests {
         poller.park(1, socket, Interest::Input, Times::default(), Box::new(drop));
         poller.forget(1);
         assert!(poller.notify(1));
-        poller.finish();
-        watcher.join().unwrap();
+        poller.end(watcher);
         assert!(rx.try_recv().is_err());
     }
 
@@ -990,8 +1131,7 @@ mod tests {
             thread::yield_now();
         };
         assert!(next <= Instant::now() + MAX_WAIT);
-        poller.finish();
-        watcher.join().unwrap();
+        poller.end(watcher);
     }
 
     /// The system refuses what cannot be polled. Such a connection is looked
@@ -1021,8 +1161,7 @@ mod tests {
         );
         let (why, after) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(why == Reason::Ready && after >= RETRY, "{why:?} {after:?}");
-        poller.finish();
-        watcher.join().unwrap();
+        poller.end(watcher);
 
         let (poller, watcher) =
             Poller::start(Instant::now, Threads::default(), Duration::from_secs(60)).unwrap();
@@ -1044,8 +1183,7 @@ mod tests {
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().0, reason);
             assert!(poller.table().timers.is_empty());
         }
-        poller.finish();
-        watcher.join().unwrap();
+        poller.end(watcher);
     }
 
     /// The wait in progress holds the sockets it began with.
@@ -1116,7 +1254,6 @@ mod tests {
             assert!(poller.notify(1));
             assert!(poller.table().timers.is_empty());
         }
-        poller.finish();
-        watcher.join().unwrap();
+        poller.end(watcher);
     }
 }

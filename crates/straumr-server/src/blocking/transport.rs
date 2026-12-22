@@ -205,7 +205,11 @@ impl Conn {
     // cap may still see a reset. Successful flush never proves delivery.
     pub(crate) fn close(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
         self.phase(Phase::Linger);
+        let shut = self.slot().is_some_and(Slot::closing);
         let outer = self.remaining()?;
+        if shut {
+            return Ok(());
+        }
         let now = self.now();
         let policy = Closing::new(
             self.config,
@@ -213,7 +217,9 @@ impl Conn {
             Deadline::after(now, outer),
             (unread || self.discarded.get()) && !self.ended.get(),
         );
-        stream.finish_writing(policy.end.left(now))?;
+        stream
+            .finish_writing(policy.end.left(now))
+            .map_err(|error| self.blame(error))?;
         let Some((deadline, mut left)) = policy.discard else {
             return Ok(());
         };

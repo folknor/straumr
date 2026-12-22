@@ -54,7 +54,7 @@ pub(crate) mod drive;
 #[cfg(unix)]
 mod local;
 pub(crate) mod outbox;
-mod park;
+pub(crate) mod park;
 mod sync;
 pub use crate::blocking::StopToken;
 pub use drive::{Config, Upgraded, serve_connection};

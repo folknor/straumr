@@ -12,9 +12,14 @@ use std::{
 
 struct Counting;
 
+/// A block of an upload, as `a_packet_goes_back_to_be_filled_again` sends it.
+const PACKET: usize = 512;
+
 struct Counters {
     measuring: Cell<bool>,
     allocations: Cell<usize>,
+    /// Those that could hold a [`PACKET`].
+    large: Cell<usize>,
     bytes: Cell<usize>,
     live: Cell<usize>,
     peak: Cell<usize>,
@@ -25,6 +30,7 @@ thread_local! {
         Counters {
             measuring: Cell::new(false),
             allocations: Cell::new(0),
+            large: Cell::new(0),
             bytes: Cell::new(0),
             live: Cell::new(0),
             peak: Cell::new(0),
@@ -39,6 +45,7 @@ fn record(new_allocation: bool, grown: usize, shrunk: usize) {
         }
         if new_allocation {
             c.allocations.set(c.allocations.get() + 1);
+            c.large.set(c.large.get() + usize::from(grown >= PACKET));
         }
         c.bytes.set(c.bytes.get() + grown);
         let live = (c.live.get() + grown).saturating_sub(shrunk);
@@ -81,6 +88,7 @@ static GLOBAL: Counting = Counting;
 #[derive(Debug)]
 struct Measured {
     allocations: usize,
+    large: usize,
     /// Every byte allocated or grown, freed or not.
     bytes: usize,
     #[cfg(feature = "compression")]
@@ -90,6 +98,7 @@ struct Measured {
 fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
     COUNTERS.with(|c| {
         c.allocations.set(0);
+        c.large.set(0);
         c.bytes.set(0);
         c.live.set(0);
         c.peak.set(0);
@@ -100,6 +109,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
         c.measuring.set(false);
         Measured {
             allocations: c.allocations.get(),
+            large: c.large.get(),
             bytes: c.bytes.get(),
             #[cfg(feature = "compression")]
             peak_bytes: c.peak.get(),
@@ -252,11 +262,14 @@ mod drive {
         }
     }
 
-    /// An upload of many chunks, echoed back as a streamed reply.
-    fn requests(n: usize) -> Vec<u8> {
+    /// Uploads of 64 bytes in chunks of this many, echoed back as a streamed
+    /// reply.
+    fn requests(n: usize, chunk: usize) -> Vec<u8> {
+        let body = "ab".repeat(32);
         let mut chunks = String::new();
-        for _ in 0..32 {
-            chunks.push_str("2\r\nab\r\n");
+        for part in body.as_bytes().chunks(chunk) {
+            let part = std::str::from_utf8(part).unwrap();
+            chunks.push_str(&format!("{chunk}\r\n{part}\r\n"));
         }
         let one = format!(
             "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}0\r\n\r\n"
@@ -266,17 +279,16 @@ mod drive {
 
     /// A connection keeps its response buffers (the wire bytes and the 16 KiB
     /// block a streamed reply is read through) from one request to the next,
-    /// and an upload's packets go back to the connection to be filled again
-    /// rather than being allocated for every chunk.
+    /// and the chunks of an upload that arrive together cost nothing each.
     #[test]
-    fn test_connection_reuses_response_and_upload_buffers() {
+    fn test_connection_reuses_response_buffers_and_joins_chunks() {
         let mut app = App::default();
         app.route(
             straumr_server::Method::POST,
             "/echo",
             BodyLimit(1 << 20),
             |r| async move {
-                let data = r.body.collect(BodyLimit(128)).await.unwrap_or_default();
+                let data = r.body.collect(BodyLimit(128)).await.unwrap();
                 Reply::stream(
                     Response::new(straumr_server::FinalStatus::OK),
                     None,
@@ -284,26 +296,139 @@ mod drive {
                 )
             },
         );
-        let run = |n: usize| {
-            let input = requests(n);
+        let run = |n: usize, chunk: usize| {
+            let input = requests(n, chunk);
             let (out, m) = measure(|| block_on(app.exchange(&input, Config::default())));
             let out = String::from_utf8(out.unwrap()).unwrap();
             assert_eq!(out.matches("HTTP/1.1 200").count(), n, "{out}");
             assert_eq!(out.matches(&"ab".repeat(32)).count(), n);
             m
         };
-        let few = run(10);
-        let many = run(40);
+        let few = run(10, 2);
+        let many = run(40, 2);
         let per_request = (many.bytes - few.bytes) / 30;
         let allocations = (many.allocations - few.allocations) / 30;
         assert!(
             per_request < 8 * 1024,
             "{per_request} bytes allocated per request ({few:?}, {many:?})"
         );
-        // 32 chunks per upload: one allocation per chunk would show here.
+        // On Apple's systems the standard library also allocates every mutex
+        // when it is first locked, which no change here can help.
+        let most = if cfg!(target_vendor = "apple") {
+            48
+        } else {
+            32
+        };
         assert!(
-            allocations < 32,
+            allocations < most,
             "{allocations} allocations per request ({few:?}, {many:?})"
+        );
+        // The same requests in twice as many chunks, 32 more for each.
+        let split = run(40, 1);
+        let more = split.allocations.saturating_sub(many.allocations) / 40;
+        assert!(
+            more < 4,
+            "{more} more allocations for 32 more chunks ({many:?}, {split:?})"
+        );
+    }
+
+    /// Hands its driver one chunk of an upload for each read, or what there is
+    /// room for.
+    struct Chunks {
+        input: std::collections::VecDeque<Vec<u8>>,
+        output: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    }
+    impl straumr_server::blocking::Stream for Chunks {
+        fn read_within(&mut self, buf: &mut [u8], _: Wait, _: Wait) -> std::io::Result<usize> {
+            let Some(next) = self.input.front_mut() else {
+                return Ok(0);
+            };
+            let n = std::io::Read::read(&mut next.as_slice(), buf)?;
+            next.drain(..n);
+            if next.is_empty() {
+                self.input.pop_front();
+            }
+            Ok(n)
+        }
+        fn write_within(&mut self, data: &[u8], _: Wait) -> std::io::Result<usize> {
+            self.output.borrow_mut().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush_within(&mut self, _: Wait) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn finish_writing(&mut self, _: Wait) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    type Wait = std::time::Duration;
+
+    /// An upload arrives in packets, and the one the handler has emptied
+    /// takes the next.
+    #[test]
+    fn a_packet_goes_back_to_be_filled_again() {
+        use super::PACKET;
+        use futures_lite::AsyncReadExt;
+        let mut app = App::default();
+        app.route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(1 << 20),
+            |mut r| async move {
+                let mut buf = [0; PACKET + 1];
+                let (mut total, mut whole) = (0, 0);
+                loop {
+                    let n = r.body.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    // Joined with the next, one packet would do for many.
+                    let chunk = total / PACKET;
+                    assert!(n <= PACKET - total % PACKET);
+                    whole += usize::from(n == PACKET);
+                    assert!(buf[..n].iter().all(|byte| usize::from(*byte) == chunk));
+                    total += n;
+                }
+                let chunks = format!("{:03} {whole:03}", total / PACKET);
+                assert_eq!(total % PACKET, 0);
+                Response::text(straumr_server::FinalStatus::OK, &chunks).into()
+            },
+        );
+        let run = |packets: u8| {
+            let head = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let mut input = std::collections::VecDeque::from([head.to_vec()]);
+            for packet in 0..packets {
+                let mut chunk = format!("{PACKET:x}\r\n").into_bytes();
+                chunk.extend([packet; PACKET]);
+                chunk.extend(b"\r\n");
+                input.push_back(chunk);
+            }
+            input.push_back(b"0\r\n\r\n".to_vec());
+            let output = std::rc::Rc::default();
+            let stream = Chunks {
+                input,
+                output: std::rc::Rc::clone(&output),
+            };
+            let (done, m) = measure(|| {
+                let info = straumr_server::web::ContextInfo::default();
+                let served =
+                    straumr_server::web::serve_connection(stream, &app, Config::default(), info);
+                served.map(|upgraded| upgraded.is_none())
+            });
+            assert!(done.unwrap());
+            let out = String::from_utf8(output.take()).unwrap();
+            let (_, body) = out.split_once("\r\n\r\n").unwrap();
+            let (chunks, whole) = body.split_once(' ').unwrap();
+            assert_eq!(chunks, format!("{packets:03}"));
+            (m, whole.parse::<usize>().unwrap())
+        };
+        let ((few, some), (many, whole)) = (run(32), run(64));
+        // Some are split, where the parser's buffer ends.
+        assert!(whole - some >= 16, "{some} and {whole} came whole");
+        let more = many.large.saturating_sub(few.large);
+        assert!(
+            more < 4,
+            "{more} more for 32 more packets ({few:?}, {many:?})"
         );
     }
 }

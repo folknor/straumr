@@ -122,6 +122,10 @@ impl Read for Wire {
         // which still has to say goodbye. Anybody else's end is the peer's,
         // unless the server has cut the connection off.
         if n == 0 {
+            #[cfg(feature = "web")]
+            if let Some(outbox) = &self.outbox {
+                outbox.check()?;
+            }
             self.remaining()?;
             if self.called_back() {
                 return Err(ErrorKind::ConnectionAborted.into());
@@ -151,13 +155,23 @@ impl Write for Wire {
         };
         // `TimedOut` is not the driver's own error for a budget: after this
         // one there is no stream left to answer on.
-        self.attempt(
+        let result = self.attempt(
             PollFlags::OUT,
             (self.write_end, ErrorKind::TimedOut),
             step,
             Self::given_up,
-            || (&*self.socket).write(buf),
-        )
+            || (&*self.socket).write(endpoint::first(buf)),
+        );
+        // The TLS stream keeps this to itself if it has taken the plaintext,
+        // and may never be called again. The system's own timeout has a code.
+        #[cfg(feature = "web")]
+        if let (Some(outbox), Err(error)) = (&self.outbox, &result)
+            && error.kind() == ErrorKind::TimedOut
+            && error.raw_os_error().is_none()
+        {
+            outbox.fail(error);
+        }
+        result
     }
     fn flush(&mut self) -> io::Result<()> {
         #[cfg(feature = "web")]
@@ -485,6 +499,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The TLS stream may keep it to itself, so the outbox hears of it here.
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_record_not_sent_in_time_fails_the_outbox() {
+        use crate::web::{Threads, outbox::Outbox, park::Poller};
+        let (_peer, mut wire) = wire(false);
+        let (poller, watcher) =
+            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+        let outbox = Outbox::new(
+            (Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain), 1),
+            &poller,
+            (blocking::ShutdownHandle::default(), DRAIN),
+            Deadline::NEVER,
+            Instant::now,
+            (1, DRAIN),
+        );
+        wire.outbox = Some(Arc::clone(&outbox));
+        // Full before the time begins. The peer's system may go on taking some.
+        endpoint::fill(&wire.socket);
+        // No call of a session goes on, so it waits for the socket itself.
+        wire.write_end = soon();
+        let error = wire.write(b"x").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(!crate::time::is_expired(&error), "found by the outbox");
+        assert_eq!(outbox.check().unwrap_err().kind(), ErrorKind::TimedOut);
+        poller.end(watcher);
+    }
+
+    /// The server ends the socket when the output of a parked session has
+    /// failed. That is not the peer cutting its records short.
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
+        use crate::web::{Threads, outbox::Outbox, park::Poller};
+        let (_peer, mut wire) = wire(false);
+        let (poller, watcher) =
+            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+        let security = Security::Plain;
+        let outbox = Outbox::new(
+            (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1),
+            &poller,
+            (blocking::ShutdownHandle::default(), DRAIN),
+            Deadline::NEVER,
+            Instant::now,
+            (1, DRAIN),
+        );
+        wire.outbox = Some(Arc::clone(&outbox));
+        outbox.fail(&expired());
+        for probe in [None, Some(1)] {
+            wire.probe = probe;
+            let error = wire.read(&mut [0; 4]).unwrap_err();
+            assert!(crate::time::is_expired(&error), "{error:?}");
+        }
+        poller.end(watcher);
     }
 
     /// The end of what a head reader reads is its own server's doing then,

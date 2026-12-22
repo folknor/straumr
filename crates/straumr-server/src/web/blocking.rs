@@ -182,8 +182,11 @@ impl Server {
         self.events.stop.clone()
     }
 
-    /// Serve until stopped, then drain. Returns the number of connections
-    /// whose handler was still running when the drain time ended.
+    /// Serve until stopped, then drain. Returns the number of connections that
+    /// were still registered when the server stopped waiting for them: none
+    /// are left, the drain time has ended, or it was aborted. One counts from
+    /// its handshake on until it is closed, with a request in progress or as
+    /// an upgraded session.
     pub fn serve(self) -> io::Result<usize> {
         if self.places.is_empty() {
             return Err(io::Error::new(
@@ -263,8 +266,8 @@ impl Worker {
             std::sync::Arc::<_>::clone(&cell),
         );
         let future = Box::pin(async move {
-            if let Err(error) = worker.run(&owned, origin, &inner).await {
-                let phase = owned.current();
+            if let Err(Ended(phase, error)) = worker.run(&owned, origin, &inner).await {
+                let phase = phase.unwrap_or_else(|| owned.current());
                 // Cutting a handshake short is part of stopping.
                 if phase != Phase::Handshake || !owned.woken() {
                     owned.failure(phase, error);
@@ -279,7 +282,7 @@ impl Worker {
         }
     }
 
-    async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> io::Result<()> {
+    async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> Result<(), Ended> {
         let link = Socket::open(
             slot,
             self.config.transport,
@@ -326,7 +329,7 @@ impl Worker {
             info,
         };
         match upgrade {
-            Upgrade::Takeover(session) => session(up(stream)),
+            Upgrade::Takeover(session) => Ok(session(up(stream))?),
             Upgrade::Session(open) => {
                 let clock = self.config.transport.clocks.monotonic;
                 let drain = self.admission.drain_timeout;
@@ -348,10 +351,32 @@ impl Worker {
                 };
                 let open = || open(up(stream), notify);
                 let times = (total, clock, drain);
-                parked(slot, open, rung, cell, Owner(outbox), times).await
+                let ended = parked(slot, open, rung, cell, Owner(outbox), times).await;
+                ended.map_err(Ended::session)
             }
             Upgrade::State(_) => unreachable!("refused before the 101"),
         }
+    }
+}
+
+/// Why a connection is over, and in which phase if that is not the current one.
+struct Ended(Option<Phase>, io::Error);
+impl Ended {
+    /// By what ended a parked session, whatever has run out since. The stream
+    /// may be in use on another thread still, and that changes the phase.
+    fn session(error: io::Error) -> Self {
+        let reason = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
+        let phase = if reason == Some(&Cancelled::ConnectionDeadline) {
+            Phase::Connection
+        } else {
+            Phase::Upgrade
+        };
+        Self(Some(phase), error)
+    }
+}
+impl<E: Into<io::Error>> From<E> for Ended {
+    fn from(error: E) -> Self {
+        Self(None, error.into())
     }
 }
 
@@ -380,7 +405,6 @@ async fn parked(
     let in_time = || {
         slot.remaining(drain)?;
         if end.passed(clock()) {
-            slot.phase(Phase::Connection);
             return Err(Cancelled::ConnectionDeadline);
         }
         Ok(())
@@ -402,13 +426,6 @@ async fn parked(
             Rest::Failed(error) => return Err(error),
         }
     };
-    let named = |error: io::Error| {
-        let reason = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
-        if reason == Some(&Cancelled::ConnectionDeadline) {
-            slot.phase(Phase::Connection);
-        }
-        error
-    };
     // The session's own error comes first, unless it only passes on that its
     // output cannot be sent. Asked before the session is dropped, which may
     // find out just then.
@@ -416,9 +433,9 @@ async fn parked(
     // What a session that is done with has sent goes out as well.
     let last = async |ended: io::Result<()>| {
         let sent = sent().await;
-        ended.and_then(|()| sent.map_err(named))
+        ended.and(sent)
     };
-    outbox.begin();
+    outbox.begin()?;
     let mut session = match open() {
         Ok(session) => session,
         Err(error) => return last(own(Err(error))).await,
@@ -428,7 +445,7 @@ async fn parked(
     // Whether the last call was only to go on with a read.
     let mut resumed = false;
     loop {
-        sent().await.map_err(named)?;
+        sent().await?;
         // The call took its time. No need to find another thread to say so.
         in_time()?;
         // A read that was refused for the sake of output goes on before
@@ -452,15 +469,17 @@ async fn parked(
                     wake: None,
                     end: end.instant(),
                 },
-                rung: Some(std::sync::Arc::<_>::clone(&rung)),
+                session: Some((Arc::clone(&rung), Arc::clone(outbox))),
                 told,
             };
             Parking(cell, Some(ask)).await;
+            // What ended it comes before what has run out since.
+            outbox.check()?;
             let event = due(&mut told).unwrap_or(Event::Readable);
             in_time()?;
             event
         };
-        outbox.begin();
+        outbox.begin()?;
         let ended = match session.on(event) {
             Ok(Next::Wait) => continue,
             Ok(Next::Close) => Ok(()),
@@ -542,10 +561,10 @@ enum Ask {
     /// To run again when there is input.
     Input {
         times: Times,
-        /// Whatever ended the wait before it began: this was rung, or the
-        /// connection was woken by a stop or an eviction it has not been
-        /// `told` of.
-        rung: Option<Arc<AtomicBool>>,
+        /// Whatever ended the wait before it began: the session was rung, its
+        /// output failed on another thread, or the connection was woken by a
+        /// stop or an eviction it has not been `told` of.
+        session: Option<(Arc<AtomicBool>, Arc<Outbox>)>,
         told: bool,
     },
     /// To run again when the peer has taken all there is, or will not.
@@ -636,7 +655,12 @@ impl Exec {
                 }
                 return;
             }
-            if let Some(Ask::Input { times, rung, told }) = ask {
+            if let Some(Ask::Input {
+                times,
+                session,
+                told,
+            }) = ask
+            {
                 let poller = std::sync::Arc::<_>::clone(&self.poller);
                 let (id, handle) = (self.slot.id, self.slot.handle());
                 poller.park(
@@ -649,9 +673,10 @@ impl Exec {
                 // Whoever came before the registration found nobody to wake.
                 // By now another thread may have the connection, and at worst
                 // it is woken once for nothing.
-                if rung.is_some_and(|rung| rung.load(Ordering::Acquire))
-                    || (!told && handle.woken(id))
-                {
+                let due = session.is_some_and(|(rung, outbox)| {
+                    rung.load(Ordering::Acquire) || outbox.check().is_err()
+                });
+                if due || (!told && handle.woken(id)) {
                     poller.notify(id);
                 }
                 return;
@@ -724,7 +749,7 @@ impl Wire for Direct<'_> {
                     wake: shrink_at.instant(),
                     end: d.min(self.link().total()).instant(),
                 },
-                rung: None,
+                session: None,
                 told: false,
             };
             Parking(self.cell, Some(ask)).await;
@@ -1051,7 +1076,9 @@ impl Feed for Borrowed {
 /// by `connection_timeout` for one, returns
 /// [`ErrorKind::ConnectionAborted`] or what the system says. It is over as
 /// well if TLS could not send a record in time, or if the peer of a parked
-/// session took nothing for the write timeout.
+/// session took nothing for the write timeout. A parked session is not called
+/// again after that, nor after a write that had no time left to begin with,
+/// whatever it returns, and wherever its stream is by then.
 ///
 /// Dropping it closes the socket without a TLS close_notify. Call
 /// [`close`](Self::close) first.
@@ -1073,7 +1100,8 @@ impl Stream {
     }
     /// Bound every later write and the close. In a parked session this is how
     /// long the peer may take none of what waits for it. What waits already
-    /// keeps the time it had. The default is the server's
+    /// keeps the time it had, but a write that has to wait for room behind it
+    /// has this one. The default is the server's
     /// `transport.write_timeout`.
     pub fn set_write_timeout(&mut self, timeout: Duration) {
         self.write = timeout;
@@ -1103,8 +1131,19 @@ impl Stream {
         })
     }
 }
-/// The error of a parked session, which nobody would call to try again.
-fn over(outbox: &Outbox, error: io::Error) -> io::Error {
+/// The error of a parked session, which nobody would call to try again. So a
+/// time that has run out is the end of the connection, also if the session
+/// makes nothing of the error. What the system says is for the session to
+/// judge: a peer that takes no more may still send.
+fn over(outbox: &Outbox, mut error: io::Error) -> io::Error {
+    let late = crate::time::is_expired(&error);
+    if late {
+        outbox.fail(&error);
+    }
+    if late || crate::exchange::cancelled(&error) {
+        // What came first counts, and that may have been something else.
+        error = outbox.check().err().unwrap_or(error);
+    }
     outbox.tell(&error);
     if crate::time::is_expired(&error) {
         return io::Error::new(ErrorKind::ConnectionAborted, error);
@@ -1122,6 +1161,11 @@ impl Read for Stream {
                 return Err(ErrorKind::WouldBlock.into());
             }
             let result = self.link.try_read(buf, Deadline::NEVER, self.write);
+            // This server's own end of the socket is not the peer's.
+            let result = match result {
+                Ok(Some(0)) => outbox.check().map(|()| Some(0)),
+                result => result,
+            };
             return result
                 .map_err(|error| over(outbox, error))?
                 .ok_or(ErrorKind::WouldBlock.into());
@@ -1152,14 +1196,13 @@ impl Read for Stream {
 }
 impl Write for Stream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let data = match &self.outbox {
-            Some(outbox) if !data.is_empty() => {
-                let room = outbox.room().map_err(|error| over(outbox, error))?;
-                &data[..data.len().min(room)]
-            }
-            _ => data,
-        };
-        self.output(|stream, left| stream.write_within(data, left))
+        self.output(|stream, left| {
+            let data = match &self.outbox {
+                Some(outbox) if !data.is_empty() => &data[..data.len().min(outbox.room()?)],
+                _ => data,
+            };
+            stream.write_within(data, left)
+        })
     }
     fn flush(&mut self) -> io::Result<()> {
         self.output(|stream, left| stream.flush_within(left))

@@ -21,6 +21,27 @@ pub(crate) const SAMPLE: Duration = Duration::from_millis(100);
 /// Windows, so whoever waits there has to look up now and then.
 const STEP: Duration = if cfg!(windows) { SAMPLE } else { MAX_WAIT };
 
+/// The most to hand the system in one write. Winsock can take a send whole, of
+/// whatever size, although there is little room. What it has taken is beyond
+/// every budget: no timeout sees that the peer takes none of it, and it is the
+/// system's memory.
+pub(crate) const MOST: usize = if cfg!(windows) { 1 << 16 } else { usize::MAX };
+
+/// As much of `data` as goes into one write.
+pub(crate) fn first(data: &[u8]) -> &[u8] {
+    data.chunks(MOST).next().unwrap_or(data)
+}
+
+/// How long to leave a socket alone that cannot be waited for.
+pub(crate) const PACE: Duration = Duration::from_millis(10);
+
+/// Whether a poll for room came back for the end of the peer's input alone.
+/// Winsock reports that whatever it is asked for, and at once every time, so
+/// nothing waits for room after it. Elsewhere a hangup is that of both sides.
+pub(crate) fn no_room_yet(events: PollFlags) -> bool {
+    cfg!(windows) && events == PollFlags::HUP
+}
+
 /// Input to read. Winsock counts urgent data in `POLLIN`, which no ordinary
 /// read takes, so a wait would end at once for as long as it is there.
 pub(crate) const READABLE: PollFlags = if cfg!(windows) {
@@ -39,7 +60,14 @@ pub(crate) fn timespec(timeout: Duration) -> Timespec {
 /// early. An error or a hangup counts as ready: the next call says which.
 pub(crate) fn wait(socket: &impl AsFd, flags: PollFlags, limit: Duration) -> io::Result<bool> {
     let timeout = timespec(limit.min(STEP));
-    Ok(poll(&mut [PollFd::new(socket, flags)], Some(&timeout))? != 0)
+    let mut fds = [PollFd::new(socket, flags)];
+    let start = std::time::Instant::now();
+    let ready = poll(&mut fds, Some(&timeout))? != 0;
+    if ready && flags == PollFlags::OUT && no_room_yet(fds[0].revents()) {
+        std::thread::sleep(limit.saturating_sub(start.elapsed()).min(PACE));
+        return Ok(false);
+    }
+    Ok(ready)
 }
 
 /// Do `op` on a non-blocking socket, and once more after a [`wait`] if it has
@@ -75,7 +103,7 @@ where
     for<'a> &'a S: Write,
 {
     let fd = socket;
-    once_ready(fd, PollFlags::OUT, limit, || socket.write(data))
+    once_ready(fd, PollFlags::OUT, limit, || socket.write(first(data)))
 }
 
 /// A socket that lingers makes whoever closes it wait, past every budget of the
@@ -225,9 +253,32 @@ impl Endpoint {
             Self::Unix(_) => &Security::Plain,
         }
     }
-    pub fn wake(&self, force: bool) {
-        if let Some(how) = self.security().wake(force) {
-            drop(self.shutdown(how));
+    /// End what the connection waits for. Whether both sides are shut now. If
+    /// not, there is still a goodbye to say.
+    pub fn wake(&self, force: bool) -> bool {
+        match self.security().wake(force) {
+            Some(Shutdown::Both) => self.end(),
+            Some(how) => {
+                drop(self.shutdown(how));
+                false
+            }
+            None => false,
+        }
+    }
+    /// Shut both sides. If the peer has closed its own, macOS refuses to shut
+    /// the two together and leaves the other one open, and with it whoever
+    /// waits for room. Whether both are shut now, by whomever.
+    pub fn end(&self) -> bool {
+        let shut = |result: io::Result<()>| match result {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::NotConnected,
+        };
+        match self.shutdown(Shutdown::Both) {
+            Ok(()) => true,
+            Err(error) => {
+                let write = shut(self.shutdown(Shutdown::Write));
+                shut(Err(error)) && write
+            }
         }
     }
 
@@ -373,6 +424,27 @@ pub(crate) fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStrea
     Ok((reader, writer))
 }
 
+/// Fill a socket whose peer reads nothing, until its system takes no more
+/// either.
+#[cfg(all(test, feature = "web"))]
+pub(crate) fn fill(mut socket: &TcpStream) {
+    use std::time::Instant;
+    let start = Instant::now();
+    let mut quiet = start;
+    while quiet.elapsed() < SAMPLE * 3 {
+        assert!(start.elapsed() < Duration::from_secs(5), "it never fills");
+        match socket.write(&[0; 1 << 16]) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => {
+                assert!(result.unwrap() > 0);
+                quiet = Instant::now();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,6 +529,50 @@ mod tests {
         let (socket, _) = source.accept().unwrap();
         let linger = each!(&socket, s => socket2::SockRef::from(s).linger()).unwrap();
         assert_eq!(linger, None);
+    }
+
+    /// Also of a writer whose peer has closed its own side, and takes nothing.
+    #[test]
+    fn a_forced_end_reaches_a_writer_after_the_peers_fin() {
+        let (peer, socket) = pair();
+        let socket = Endpoint::Tcp(Arc::new(socket.0), Security::Plain);
+        peer.shutdown(Shutdown::Write).unwrap();
+        let limit = Duration::from_secs(5);
+        let within = move || {
+            let end = crate::time::Deadline::after(Instant::now(), limit);
+            move || crate::time::left(end, Instant::now())
+        };
+        let read = |left| (&socket).read_within(&mut [0], left, left);
+        assert_eq!(crate::time::retry(within(), read).unwrap(), 0);
+        let writer = socket.clone();
+        let (full, blocked) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            let block = [0; 1 << 16];
+            // The peer's system may go on taking some of it.
+            loop {
+                let short = Duration::from_millis(90);
+                match (&writer).write_within(&block, short) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    result => assert!(result.unwrap() > 0),
+                }
+            }
+            full.send(()).unwrap();
+            let left = within();
+            loop {
+                let write = |left| (&writer).write_within(&block, left);
+                if let Err(error) = crate::time::retry(&left, write) {
+                    return error;
+                }
+            }
+        });
+        blocked.recv_timeout(limit).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(socket.wake(true));
+        let error = waiting.join().unwrap();
+        assert!(!crate::time::is_expired(&error), "{error:?}");
+        assert!((&socket).write_within(b"x", Duration::ZERO).is_err());
+        // Whoever comes second finds it done.
+        assert!(socket.wake(true));
     }
 
     #[test]

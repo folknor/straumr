@@ -109,6 +109,13 @@ struct Entry {
     /// Between two requests since then, so it may make room for another peer.
     idle: Option<Instant>,
     evicted: bool,
+    /// This server has shut both sides of the socket.
+    shut: bool,
+}
+impl Entry {
+    fn wake(&mut self, force: bool) {
+        self.shut |= self.socket.wake(force);
+    }
 }
 
 #[cfg(unix)]
@@ -203,9 +210,9 @@ impl ShutdownHandle {
         }
         let start = *state.stopped.get_or_insert_with(|| self.now());
         state.forced = force;
-        for entry in state.active.values() {
+        for entry in state.active.values_mut() {
             if force || entry.reading_head {
-                entry.socket.wake(force);
+                entry.wake(force);
             }
         }
         self.0.changed.notify_all();
@@ -262,7 +269,7 @@ impl ShutdownHandle {
                 .get_mut(id)
                 .expect("selected under registry lock");
             entry.evicted = true;
-            entry.socket.wake(false);
+            entry.wake(false);
         }
         drop(state);
         #[cfg(feature = "web")]
@@ -494,6 +501,18 @@ impl Slot {
         true
     }
 
+    /// The connection is about to close by itself, so from here on nobody
+    /// makes it do so but by force. Whether that has happened already: there
+    /// is nothing left to shut then, and macOS makes an error of trying.
+    pub fn closing(&self) -> bool {
+        let mut state = self.stop().lock();
+        state.active.get_mut(&self.id).is_some_and(|entry| {
+            entry.reading_head = false;
+            entry.idle = None;
+            entry.shut
+        })
+    }
+
     /// Between requests, `since` then, a connection can be evicted.
     pub fn idle(&self, since: Option<Instant>) {
         let mut state = self.stop().lock();
@@ -562,6 +581,7 @@ impl Slot {
             reading_head,
             idle: None,
             evicted: false,
+            shut: false,
         };
         events.stop.lock().active.insert(1, entry);
         Self {
@@ -583,8 +603,9 @@ impl Slot {
             Fate::Forced => self.stop().abort(),
             Fate::Evicted => {
                 let mut state = self.stop().lock();
-                state.active.get_mut(&self.id).unwrap().evicted = true;
-                self.socket.wake(false);
+                let entry = state.active.get_mut(&self.id).unwrap();
+                entry.evicted = true;
+                entry.wake(false);
             }
         }
     }
@@ -974,6 +995,7 @@ impl Listen {
                     reading_head: true,
                     idle: None,
                     evicted: false,
+                    shut: false,
                 },
             );
         }
@@ -996,9 +1018,12 @@ impl Listen {
         };
         let transport = &self.transport;
         if let Err(error) = slot.socket().setup(transport.tcp, transport.write_timeout) {
-            slot.failure(Phase::Setup, error);
-            drop(slot);
-            self.pause(self.admission.accept_retry, waiting);
+            // It fails on macOS once both sides are shut: the peer reset the
+            // connection, or a stop came first. That is no reason to keep
+            // everybody else waiting, and costs one accepted peer each time.
+            if !slot.closing() {
+                slot.failure(Phase::Setup, error);
+            }
             return None;
         }
         let peer = origin.peer;

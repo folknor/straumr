@@ -286,7 +286,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
         timed(self.cfg.transport.clocks.monotonic, d, async {
-            self.stream.write_all(b).await?;
+            for part in b.chunks(crate::blocking::endpoint::MOST) {
+                self.stream.write_all(part).await?;
+            }
             self.stream.flush().await
         })
         .await

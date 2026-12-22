@@ -853,7 +853,13 @@ fn demo<S: straumr_server::web::blocking::Session>(
     let mut server = Server::new(app);
     configure(&mut server);
     let connect = |server: &Running| {
-        let mut peer = server.connect();
+        // A small window that stays so, or there may be room for it all.
+        let peer = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+        let peer = peer.unwrap();
+        peer.set_recv_buffer_size(1 << 16).unwrap();
+        peer.connect(&server.addr.into()).unwrap();
+        let mut peer = TcpStream::from(peer);
+        peer.set_read_timeout(Some(TIME)).unwrap();
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
         )
@@ -891,13 +897,87 @@ fn a_parked_session_holds_no_thread_for_a_peer_that_takes_nothing() {
         let (sent, took) = ended.recv_timeout(TIME * 4).unwrap();
         assert!(sent && took < TIME, "sent {sent}, after {took:?}");
     }
-    for mut peer in peers {
-        peer.shutdown(Shutdown::Write).unwrap();
-        let mut got = Vec::new();
-        peer.read_to_end(&mut got).unwrap();
-        assert!(got.len() == FLOOD && got.iter().all(|b| *b == 7));
-    }
+    // Together: each has only so long until it has to take something.
+    thread::scope(|scope| {
+        for mut peer in peers {
+            scope.spawn(move || {
+                peer.shutdown(Shutdown::Write).unwrap();
+                let mut got = Vec::new();
+                peer.read_to_end(&mut got).unwrap();
+                assert!(got.len() == FLOOD && got.iter().all(|b| *b == 7));
+            });
+        }
+    });
     server.finish();
+}
+
+/// The time is up before the write begins. Whatever the session makes of that,
+/// it is not called again.
+#[test]
+fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
+    use straumr_server::blocking::FailureCause;
+    let spend = |stream: &mut Stream, how: &str| {
+        stream.set_write_timeout(Duration::ZERO);
+        let error = match how {
+            "write" => stream.write(b"x").unwrap_err(),
+            "flush" => stream.flush().unwrap_err(),
+            _ => stream.close().unwrap_err(),
+        };
+        assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+    };
+    for how in ["write", "flush", "close", "opening", "elsewhere"] {
+        let (tx, calls) = mpsc::channel();
+        let (failed, events) = mpsc::sync_channel(4);
+        let (lend, lent) = mpsc::channel();
+        let (server, connect) = demo(
+            |server| {
+                *server =
+                    std::mem::replace(server, Server::new(App::default())).with_events(failed);
+            },
+            move |up, _| {
+                let tx = tx.clone();
+                let mut stream = Some(up.stream);
+                if how == "opening" {
+                    spend(stream.as_mut().unwrap(), "write");
+                } else if how == "elsewhere" {
+                    lend.send(stream.take().unwrap()).unwrap();
+                }
+                Ok(move |_: Event| {
+                    tx.send(()).unwrap();
+                    if let Some(stream) = &mut stream {
+                        spend(stream, how);
+                    }
+                    Ok(Next::Wait)
+                })
+            },
+        );
+        let mut peer = connect(&server);
+        // Whoever holds it keeps its place, but not the peer waiting.
+        let held = (how == "elsewhere").then(|| {
+            let mut stream = lent.recv_timeout(TIME).unwrap();
+            calls.recv_timeout(TIME).unwrap();
+            // It is most likely parked by then, and ends the same if not.
+            thread::sleep(SHORT / 4);
+            spend(&mut stream, "write");
+            stream
+        });
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "{how}");
+        match events.recv_timeout(TIME).unwrap() {
+            ListenerEvent::Failure { phase, cause, .. } => {
+                assert_eq!(
+                    (phase, cause),
+                    (Phase::Upgrade, FailureCause::Timeout),
+                    "{how}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(held);
+        server.finish();
+        let called = usize::from(!matches!(how, "opening" | "elsewhere"));
+        assert_eq!(calls.try_iter().count(), called, "{how}");
+        assert!(events.try_recv().is_err(), "{how}");
+    }
 }
 
 /// It is not called while its output waits, whatever happens, and hears of it
