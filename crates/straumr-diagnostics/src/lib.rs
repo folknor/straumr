@@ -362,7 +362,8 @@ pub fn set_observer(observer: fn(Event)) -> Result<(), fn(Event)> {
     OBSERVER.set(observer)
 }
 
-/// Whether an observer or the configured logger can receive diagnostics.
+/// Whether an observer is installed or the logger accepts at least one
+/// diagnostic level for the `straumr` target.
 pub fn enabled() -> bool {
     #[cfg(feature = "observer")]
     let observer = OBSERVER.get().is_some();
@@ -370,7 +371,9 @@ pub fn enabled() -> bool {
     let observer = false;
 
     #[cfg(feature = "log")]
-    let logging = log::log_enabled!(target: "straumr", log::Level::Debug);
+    let logging = [log::Level::Debug, log::Level::Warn, log::Level::Error]
+        .into_iter()
+        .any(|level| log::log_enabled!(target: "straumr", level));
     #[cfg(not(feature = "log"))]
     let logging = false;
 

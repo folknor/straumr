@@ -157,11 +157,6 @@ the same refusal is `Certificate` directly and `Connector` through a proxy.
 `test_untrusted_certificates_are_refused` pins the difference without a reason.
 Both.
 
-### straumr-diagnostics
-
-**ERR-26 - `enabled()` can say no although an event would be logged.** It asks the
-logger about `Debug` only, while `emit` also logs at `Warn` and `Error`.
-
 ### Left out of the merge
 
 Smaller points of the two reports that had no entry, and eight found while the
