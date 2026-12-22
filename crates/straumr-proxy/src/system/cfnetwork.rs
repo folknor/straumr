@@ -1,6 +1,4 @@
 //! CFNetwork finds and runs PAC scripts on macOS, so no engine is needed.
-//!
-//! Set `--cfg straumr_check_macos` to type-check this file on another host.
 #![allow(unsafe_code)]
 use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac, proxy::Vocabulary};
 use std::{
@@ -22,7 +20,7 @@ struct ClientContext {
 }
 type Callback = extern "C" fn(*mut c_void, Ref, Ref);
 
-#[cfg_attr(target_os = "macos", link(name = "CoreFoundation", kind = "framework"))]
+#[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFRunLoopDefaultMode: Ref;
     fn CFRelease(value: Ref);
@@ -51,7 +49,7 @@ unsafe extern "C" {
     fn CFRunLoopSourceInvalidate(source: Ref);
     fn CFRunLoopRunInMode(mode: Ref, seconds: f64, once: u8) -> i32;
 }
-#[cfg_attr(target_os = "macos", link(name = "CFNetwork", kind = "framework"))]
+#[link(name = "CFNetwork", kind = "framework")]
 unsafe extern "C" {
     static kCFProxyTypeKey: Ref;
     static kCFProxyHostNameKey: Ref;

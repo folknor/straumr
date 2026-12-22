@@ -7,6 +7,7 @@ use crate::{
 use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
+    task::Poll,
     time::{Duration, Instant},
 };
 use straumr_http::Deadline;
@@ -171,10 +172,21 @@ impl Permit {
             state => Ok(state),
         }
     }
-    pub fn sending(&mut self) -> Result<()> {
+    /// Count the first byte of a message carrying the password. TLS reports
+    /// accepted plaintext even when pushing the record out stalls or fails.
+    pub fn poll_send(
+        &mut self,
+        write: impl FnOnce() -> Poll<Result<usize>>,
+    ) -> Poll<Result<usize>> {
         self.check()?;
-        self.pending = true;
-        Ok(())
+        // Stay conservative if the write unwinds. A poll that took nothing
+        // cannot undo an earlier short write.
+        let previous = std::mem::replace(&mut self.pending, true);
+        let written = write();
+        if !matches!(written, Poll::Ready(Ok(1..))) {
+            self.pending = previous;
+        }
+        written
     }
     #[cfg(feature = "http-connector")]
     pub fn forwarding(&mut self, sends_credentials: bool) -> Result<()> {
@@ -246,6 +258,13 @@ mod tests {
     use crate::tuning::{LOGIN_CAPACITY, LOGIN_SWEEP};
     use futures_lite::future::{block_on, poll_once};
 
+    fn send_byte(permit: &mut Permit) {
+        assert!(matches!(
+            permit.poll_send(|| Poll::Ready(Ok(1))),
+            Poll::Ready(Ok(1))
+        ));
+    }
+
     #[test]
     fn caller_authorization_bypasses_stored_password_admission_and_refusal() {
         let logins = Logins::default();
@@ -300,9 +319,13 @@ mod tests {
             let a = logins.admit(&proxy).await.unwrap().unwrap();
             a.accepted();
             let b = logins.admit(&proxy).await.unwrap().unwrap();
-            let c = logins.admit(&proxy).await.unwrap().unwrap();
+            let mut c = logins.admit(&proxy).await.unwrap().unwrap();
             b.refused();
             assert!(c.check().is_err(), "refused between admission and sending");
+            assert!(matches!(
+                c.poll_send(|| panic!("a refused password reached the transport")),
+                Poll::Ready(Err(Error::AuthenticationRejected))
+            ));
             drop((b, c));
             assert!(logins.refused(&proxy));
         });
@@ -315,7 +338,7 @@ mod tests {
             for (status, sent) in [(403, true), (502, true), (302, true), (200, false)] {
                 let mut permit = logins.admit(&proxy).await.unwrap().unwrap();
                 if sent {
-                    permit.sending().unwrap();
+                    send_byte(&mut permit);
                 }
                 permit.answered();
                 permit.record(&LoginVerdict::judge(
@@ -341,12 +364,32 @@ mod tests {
     }
 
     #[test]
+    fn no_backoff_when_the_transport_took_nothing() {
+        let logins = Logins::default();
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        block_on(async {
+            for result in [
+                Poll::Pending,
+                Poll::Ready(Ok(0)),
+                Poll::Ready(Err(Error::Timeout)),
+            ] {
+                let mut permit = logins.admit(&proxy).await.unwrap().unwrap();
+                let entry = Arc::clone(&permit.entry);
+                assert!(permit.poll_send(|| Poll::Pending).is_pending());
+                drop(permit.poll_send(|| result));
+                drop(permit);
+                assert!(entry.lock().not_before.is_none());
+            }
+        });
+    }
+    #[test]
     fn silence_after_a_password_slows_the_next() {
         let logins = Logins::default();
         let proxy = Proxy::parse("http://u:p@p:1").unwrap();
         block_on(async {
             let mut permit = logins.admit(&proxy).await.unwrap().unwrap();
-            permit.sending().unwrap();
+            send_byte(&mut permit);
+            assert!(permit.poll_send(|| Poll::Pending).is_pending());
             drop(permit);
             let mut next = Box::pin(logins.admit(&proxy));
             assert!(poll_once(&mut next).await.is_none());
@@ -369,7 +412,7 @@ mod tests {
                     .unwrap();
                 let entry = Arc::clone(&permit.entry);
                 entry.lock().doubts = doubts;
-                permit.sending().unwrap();
+                send_byte(&mut permit);
                 drop(permit);
                 let end = entry.lock().not_before.unwrap();
                 assert!(end < Deadline::NEVER);

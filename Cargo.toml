@@ -73,11 +73,9 @@ repository = "https://github.com/folknor/straumr"
 [workspace.lints.rust]
 # An `#[expect]` whose lint no longer fires is a stale exception.
 unfulfilled_lint_expectations = "deny"
-# Set by hand to type-check straumr-proxy's macOS module on another host.
 # `straumr_bench` is passed only by the script benches' rustflags
 # (devtools/bench): the CPU mask and kernel report.
 unexpected_cfgs = { level = "warn", check-cfg = [
-    "cfg(straumr_check_macos)",
     "cfg(straumr_bench)",
 ] }
 

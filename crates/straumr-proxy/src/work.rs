@@ -72,7 +72,7 @@ impl Runner {
         Self::Pool(Arc::new(Semaphore::new(LOOKUP_PLACES)))
     }
 
-    #[cfg(any(windows, target_os = "macos", straumr_check_macos))]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) async fn claim(&self) -> Claim {
         let places = match self {
             Self::Caller => None,

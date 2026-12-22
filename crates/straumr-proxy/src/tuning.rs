@@ -26,7 +26,7 @@ pub(crate) const LOOKUP_CAPACITY: usize = 16;
 pub(crate) const LOOKUP_PLACES: usize = 4;
 #[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
 pub(crate) const HELPER_READERS: usize = 16;
-#[cfg(any(target_os = "macos", straumr_check_macos))]
+#[cfg(target_os = "macos")]
 pub(crate) const CF_RUN_LOOP_SLICE: Duration = Duration::from_millis(50);
 pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);
 
@@ -42,7 +42,7 @@ pub(crate) mod pac {
     pub(crate) const LOOKUPS_PER_CALL: u32 = 32;
     pub(crate) const DNS_WORKERS: usize = 16;
     pub(crate) const SCRIPT_WORKERS: usize = 64;
-    #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
+    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(crate) const REDIRECTS: usize = 3;
 }
 
@@ -117,10 +117,7 @@ impl Budget {
         Self { clock, end }
     }
 
-    #[cfg(all(
-        feature = "pac",
-        any(test, not(any(windows, target_os = "macos", straumr_check_macos)))
-    ))]
+    #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
     pub(crate) fn clock(&self) -> Arc<dyn Clock> {
         Arc::clone(&self.clock)
     }

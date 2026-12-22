@@ -4,7 +4,7 @@ use crate::{Bypass, ManualProxies, Proxy, ProxySlot, Result, Route, Scheme, Targ
 use crate::{proxy::Vocabulary, target::RouteSlot};
 use std::time::Duration;
 
-#[cfg(any(target_os = "macos", straumr_check_macos))]
+#[cfg(target_os = "macos")]
 pub(crate) mod cfnetwork;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
@@ -135,7 +135,7 @@ impl SystemSettings {
     pub fn uses_pac(&self) -> bool {
         self.auto_detect || self.pac.is_some()
     }
-    #[cfg(any(unix, test))]
+    #[cfg(any(all(unix, not(target_os = "macos")), test))]
     pub(crate) fn configured(&self) -> bool {
         self.uses_pac() || !self.proxies.is_empty()
     }

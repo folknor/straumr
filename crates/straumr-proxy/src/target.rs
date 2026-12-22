@@ -114,13 +114,7 @@ impl Target {
 
     /// What a PAC script may see. Never userinfo, a query or a fragment, and
     /// only the origin of a secure URL.
-    #[cfg(any(
-        test,
-        windows,
-        target_os = "macos",
-        feature = "pac",
-        straumr_check_macos
-    ))]
+    #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
     pub(crate) fn pac_url(&self) -> String {
         let (path, default) = match self.scheme {
             TargetScheme::Web(scheme) => {

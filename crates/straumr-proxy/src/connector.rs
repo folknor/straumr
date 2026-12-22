@@ -741,13 +741,16 @@ async fn negotiate(
                 } else {
                     seen.attempt.start_message()?;
                 }
-                if secret && let Some(permit) = permit.borrow_mut().as_mut() {
-                    permit.sending()?;
-                }
                 let (io, cx) = &mut *io.borrow_mut();
-                Pin::new(&mut **io)
-                    .poll_write(cx, bytes)
-                    .map_err(handshake_io_error)
+                let mut write = || {
+                    Pin::new(&mut **io)
+                        .poll_write(cx, bytes)
+                        .map_err(handshake_io_error)
+                };
+                if secret && let Some(permit) = permit.borrow_mut().as_mut() {
+                    return permit.poll_send(write);
+                }
+                write()
             },
             || {
                 let (io, cx) = &mut *io.borrow_mut();
