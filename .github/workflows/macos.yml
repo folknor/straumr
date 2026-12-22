@@ -55,29 +55,24 @@ jobs:
       - name: Prepare interop peers
         if: ${{ !cancelled() }}
         timeout-minutes: 10
+        # openssl@3 is the long-term 3.5, too old for some of the TLS tests, which
+        # fail by themselves with it.
         run: |
           mkdir -p macos-logs
           {
-            for formula in openssl@3 zstd; do
+            for formula in openssl@4 zstd; do
               if ! brew list --versions "$formula"; then
                 brew install "$formula"
               fi
             done
-            openssl_bin="$(brew --prefix openssl@3)/bin"
+            openssl_bin="$(brew --prefix openssl@4)/bin"
             zstd_bin="$(brew --prefix zstd)/bin"
             printf '%s\n' "$openssl_bin" "$zstd_bin" >> "$GITHUB_PATH"
             export PATH="$openssl_bin:$zstd_bin:$PATH"
             command -v openssl curl node gzip zstd ssh ssh-keygen
             test -x /usr/sbin/sshd
             test -x /usr/libexec/sftp-server
-            openssl version | awk '
-              { print }
-              $1 == "OpenSSL" {
-                split($2, version, ".")
-                supported = version[1] > 3 || (version[1] == 3 && version[2] >= 5)
-              }
-              END { exit !supported }
-            '
+            openssl version
           } 2>&1 | tee macos-logs/peers.txt
       - name: Build the workspace and its tests
         id: build
@@ -95,16 +90,14 @@ jobs:
         run: |
           cargo nextest run --profile ci --locked --workspace --all-features 2>&1 |
             tee macos-logs/workspace.txt
-      - name: Require native poller test results
+      - name: Require the platform's test results
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
         timeout-minutes: 2
-        # The copy fails if the tests left no report. It comes before the next
-        # step, whose nextest run writes to the same place.
+        # The script names the tests. The copy fails if they left no report. It
+        # comes before the next step, whose nextest run writes to the same place.
         run: |
           cp target/nextest/ci/junit.xml macos-logs/junit.xml
-          python3 scripts/ci_required_tests.py macos-logs/junit.xml \
-            'straumr-server web::park::tests::native_backend' \
-            'straumr-server web::park::tests::parks_expires_notifies_and_stops'
+          python3 scripts/ci_required_tests.py macos-logs/junit.xml
       - name: Read macOS proxy settings
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
         timeout-minutes: 6

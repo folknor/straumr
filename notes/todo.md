@@ -1,32 +1,19 @@
 # Open code items
 
-## Windows CI failures still open after `2a861a1`
+## Windows and macOS code whose tests have not run there yet
 
-Run https://github.com/folknor/straumr/actions/runs/50748627772: 4 of the 11
-failing targets from the first run remain; the other 7 now pass. The two PAC
-glob timings among the four should be fixed: the glob matcher is linear for
-literal segments and meters its work at memcmp speed, and here the tests take
-0.20 s and 0.03 s against bounds of 4 s and 5 s. Unconfirmed until a Windows
-run passes. The other two, below, are open.
+`scripts/ci_required_tests.py` fails either workflow until these have passed.
 
-- straumr-proxy `tests/tunnel.rs`,
-  `a_proxy_that_fails_tls_after_answering_is_final`: `unwrap_err()` got
-  `Ok(BlockingTunnel(..))`. Probable cause, from reading only: the fixture
-  read at most 1024 bytes of a ClientHello whose default key shares alone
-  exceed that, then closed with data unread, which resets the connection on
-  Windows; the reset can reach the client before the reply, and a proxy that
-  never answered rightly falls through. The fixture now reads the whole
-  record. Unconfirmed until a Windows run passes.
-- Not a failure yet, but never run: straumr-sftp's Windows stderr worker in
-  `driver/blocking.rs` was restructured (cfg-gated beside the new Unix poll
-  path). It type-checks (`brokkr clippy --sweep windows-all`); no Windows run
-  has exercised it.
-- straumr-http's own connect sequence (`socket/connect.rs`) took a connect that
-  was still under way on Windows for one that had succeeded, because Windows
-  gives a peer address by then. The blocking driver now waits for the socket to
-  be writable first. Unconfirmed until a Windows run passes
-  `a_dead_address_gives_way` in straumr-http.
-- straumr-server `tests/blocking.rs`,
-  `test_tcp_backpressure_ends_the_response_write`: `unwrap()` on
-  `Err(Timeout)`. The CI-FIX change (fixed 64 KiB client receive buffer) did
-  not make Windows apply backpressure the way the test expects.
+- straumr-sftp's two stderr workers for Windows, the blocking one in
+  `driver/blocking.rs` and `ProcessStderr::read_async` for Tokio. No test that
+  started a process ran on Windows. `sftp_process` in straumr-family-tests now
+  does, on every platform, and passes on Linux. `verdict: open` from one of the
+  `stderr_is_let_go_...` tests on Windows means that a worker keeps its pipe after
+  the session is over.
+- The keepalive in straumr-http's `socket/connect.rs`. The runs so far show that
+  Windows and macOS take it before the connect. They did not show the values.
+  Windows was given no interval, which socket2 passes on as zero, and now gets one
+  second. `tests/keepalive.rs` reads the values back. That Windows reads back with
+  `TCP_KEEPIDLE` what `SIO_KEEPALIVE_VALS` set is documented nowhere. If only that
+  fails, set 37 and 3 seconds directly through socket2 and read those, to tell the
+  reading from the setting.

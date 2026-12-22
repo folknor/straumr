@@ -231,7 +231,15 @@ fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Soc
         socket.set_nonblocking(true)?;
         socket.set_tcp_nodelay(true)?;
         if let Some(time) = keepalive.and_then(straumr_time::limit) {
-            socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(time))?;
+            let keepalive = socket2::TcpKeepalive::new().with_time(time);
+            // Windows takes the time and the interval between probes together,
+            // and socket2 gives zero for one that is not named. Without a pause
+            // between the probes a distant peer's answer to the first can come
+            // too late to save the connection. One second is the system's
+            // default. Unix keeps its own.
+            #[cfg(windows)]
+            let keepalive = keepalive.with_interval(Duration::from_secs(1));
+            socket.set_tcp_keepalive(&keepalive)?;
         }
         Ok(())
     };

@@ -55,6 +55,12 @@ straumr-http-core = { workspace = true, features = ["client"] }
 straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["net"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
 [[example]]
 name = "straumr-fetch"
 required-features = ["blocking", "high-level-client"]

@@ -56,26 +56,23 @@ jobs:
       - name: Prepare interop peers
         if: ${{ !cancelled() }}
         timeout-minutes: 12
+        # OpenSSL and gzip are those of Git for Windows. The TLS tests fail by
+        # themselves with an OpenSSL that is too old for them.
         run: |
           New-Item -ItemType Directory -Force windows-logs | Out-Null
-          choco install openssl zstandard --yes --no-progress 2>&1 |
+          choco install zstandard --yes --no-progress 2>&1 |
             Tee-Object windows-logs/peers.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $git = (Get-Command git.exe).Source
           $gitTools = Join-Path (Split-Path (Split-Path $git)) 'usr\bin'
-          $openssl = Join-Path $env:ProgramFiles 'OpenSSL-Win64\bin'
-          $openssl, $gitTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $env:Path = "$openssl;$gitTools;$env:Path"
+          $gitTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:Path = "$gitTools;$env:Path"
           foreach ($peer in 'openssl', 'gzip', 'zstd', 'curl', 'node') {
             (Get-Command "$peer.exe" -ErrorAction Stop).Source |
               Tee-Object windows-logs/peers.txt -Append
           }
-          $version = openssl version
-          $version | Tee-Object windows-logs/peers.txt -Append
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^OpenSSL ([0-9]+\.[0-9]+\.[0-9]+)' -or
-              [version]$Matches[1] -lt [version]'3.5.0') {
-            throw 'OpenSSL 3.5 or later is required for TLS interop'
-          }
+          openssl version | Tee-Object windows-logs/peers.txt -Append
+          exit $LASTEXITCODE
           # The real OpenSSH peer suites are cfg(unix).
       - name: Build the workspace and its tests
         id: build
@@ -95,21 +92,14 @@ jobs:
           cargo nextest run --profile ci --locked --workspace --all-features 2>&1 |
             Tee-Object windows-logs/workspace.txt
           exit $LASTEXITCODE
-      - name: Require CryptoAPI test results
+      - name: Require the platform's test results
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
         timeout-minutes: 2
-        # The fixtures supply extra roots directly to SystemTrust.
-        # The copy fails if the tests left no report. It comes before the next
-        # step, whose nextest run writes to the same place.
+        # The script names the tests. The copy fails if they left no report. It
+        # comes before the next step, whose nextest run writes to the same place.
         run: |
           Copy-Item target/nextest/ci/junit.xml windows-logs/junit.xml
-          $required = @(
-            'straumr-tls system::tests::on_windows::system_many_checks'
-            'straumr-tls system::tests::on_windows::system_stapled_response'
-            'straumr-tls::system system_handshakes'
-            'straumr-tls::system http::system_ureq'
-          )
-          python scripts/ci_required_tests.py windows-logs/junit.xml @required
+          python scripts/ci_required_tests.py windows-logs/junit.xml
           exit $LASTEXITCODE
       - name: Read Windows proxy settings
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}

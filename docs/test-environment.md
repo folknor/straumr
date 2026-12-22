@@ -1,7 +1,8 @@
 # Test environment
 
-The all-feature gate on Unix requires OpenSSL 3.5 or later, curl, Node.js,
-gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. The OpenSSH
+The all-feature gate on Unix requires OpenSSL 3.6 or later, curl, Node.js,
+gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. OpenSSL 3.6 is
+the first whose `s_server` staples for a whole chain (`-status_all`). The OpenSSH
 tests also use the usual Unix utilities. The test support crate checks the peer
 paths in the full sweep. Its resolver searches PATH and the customary OpenSSH
 server directories. Tests that support standalone skips print a missing-peer
