@@ -75,15 +75,16 @@ impl Streamed {
         }
     }
     /// Start a synchronous source with its filters on the worker reserved for
-    /// it. From here on it is a reader.
-    pub(super) fn launch(&mut self, admitted: sync::Admitted) {
+    /// it. From here on it is a reader. The response is the one it belongs to.
+    pub(super) fn launch(&mut self, admitted: sync::Admitted, response: &Response) {
+        let length = self.length(response);
         let (source, chain) = self.take();
         let work = match source {
             Source::Blocking(reader) => Work::Read(reader),
             Source::Push(producer) => Work::Write(producer),
             Source::Async(_) | Source::Held(_) => unreachable!("nothing to offload"),
         };
-        self.source = Source::Async(sync::pipe(work, chain, admitted));
+        self.source = Source::Async(sync::pipe(work, chain, length, admitted));
     }
     /// Read any other source through its filters.
     pub(super) fn join(&mut self) {
@@ -316,6 +317,10 @@ impl Reply {
     }
     /// Stream from a synchronous reader. [`blocking::Server`] reads it on the
     /// connection's thread, other drivers on a thread pool.
+    /// What a read gives goes out while the next one waits, but for the last
+    /// bytes of a known length: they are held until EOF, as for a
+    /// [`stream`](Self::stream). A thread pool joins small pieces that come
+    /// faster than they are sent.
     /// A blocking read in progress must eventually return even on cancellation.
     pub fn reader(
         head: Response,
@@ -632,7 +637,8 @@ impl Reply {
         };
         let length = body.length(&self.response);
         if body.offloads(false) {
-            body.launch(self.offload.unwrap_or_else(own).admit()?);
+            let admitted = self.offload.unwrap_or_else(own).admit()?;
+            body.launch(admitted, &self.response);
         } else {
             body.join();
         }

@@ -49,6 +49,9 @@ rustix = { workspace = true, features = ["event", "net"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
 [[example]]
 name = "blocking_server"
 required-features = ["web"]

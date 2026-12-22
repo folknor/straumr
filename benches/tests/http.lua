@@ -154,3 +154,50 @@ test("http-idle fails with its instrument", function()
     }
     assert(r.outcome == "failed", r.outcome)
 end)
+
+local function reply(requests, driver, kind, extra)
+    return block({
+        "setup_ms=5.0", "window_ms=2000.5", "teardown_ms=1.0",
+        "driver=" .. driver, "reply=" .. (kind or "pieces"), "depth=4", "requests=" .. requests,
+        "warmup_requests=1000", "body_bytes=65536", "us_per_request=100.000", extra,
+    })
+end
+
+test("http-reply passes its params and keeps the block", function()
+    local r = run {
+        bench = "http-reply",
+        params = { "--driver", "tokio", "--reply", "pieces", "--depth", "4", "--requests", "20000" },
+        calls = { { exit = 0, stderr = reply(20000, "tokio") } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    local argv = r.calls[1].argv
+    assert(argv[1] == "http-reply", argv[1])
+    assert(argv[2] == "--depth" and argv[3] == "4", argv[2])
+    assert(argv[4] == "--driver" and argv[5] == "tokio", argv[4])
+    assert(argv[6] == "--reply" and argv[7] == "pieces", argv[6])
+    assert(argv[8] == "--requests" and argv[9] == "20000", argv[8])
+    assert(r.calls[1].measured == true, "the instrument is the measured call")
+    assert(r.record.child.window_ms == 2000.5, "window_ms")
+end)
+
+test("http-reply refuses a short run and another server", function()
+    for _, stderr in ipairs({ reply(10, "tokio"), reply(20000, "blocking") }) do
+        local r = run {
+            bench = "http-reply",
+            params = { "--driver", "tokio", "--reply", "pieces", "--depth", "4", "--requests", "20000" },
+            calls = { { exit = 0, stderr = stderr } },
+        }
+        assert(r.outcome == "failed", r.outcome)
+    end
+end)
+
+test("http-reply wants the chunks of a chunked kind", function()
+    for _, case in ipairs({ { "chunks_per_reply=1024.00", "completed" }, { "other=1", "failed" } }) do
+        local r = run {
+            bench = "http-reply",
+            params = { "--driver", "tokio", "--reply", "flushes", "--depth", "4" },
+            calls = { { exit = 0, stderr = reply(20000, "tokio", "flushes", case[1]) } },
+        }
+        assert(r.outcome == case[2], r.outcome)
+    end
+end)

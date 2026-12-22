@@ -37,18 +37,15 @@ better than either. From reading XNU and this crate, not run.
 
 ## Server
 
-## STR-560 - Keepalive probes of an accepted connection have no pause on Windows
+## STR-620 - A small buffered reply goes out in two writes
 
-`TcpOptions::apply` in `straumr-server/src/lib.rs` gives socket2 a keepalive time and no
-interval. On Windows socket2 0.6 passes the missing one on as zero
-(`SIO_KEEPALIVE_VALS`), so a peer that is quiet and far away can lose its connection
-before its answer to the first probe arrives. The Tokio listener asks for keepalive by
-default. A report on the same call with both values zero is valkey-glide issue 7783. Move:
-as `prepare` in straumr-http's `socket/connect.rs` does it, `with_interval` of one second
-under `cfg(windows)`, and a test that reads the values back from an accepted socket, as
-`straumr-http/tests/keepalive.rs` does. socket2's unreleased pull request 717 sets
-milliseconds where Windows takes seconds, which such a test also catches. From reading,
-not run.
+`answer` in `straumr-server/src/web/drive.rs` writes the head and then the body, and
+`Conn::output` in `blocking/transport.rs` does the same for the small blocking server.
+That is two system calls for a reply of a few bytes, and two TLS records over HTTPS. It
+was the same before `e25f99c`. Move: the first block of a buffered body goes into the head's
+buffer if both fit in one block. The write budget is then one for both, which the text
+of `TransportConfig::write_timeout` has to say. `brokkr bench http-reply --depth 1,32
+--requests 500000` measures it. The gain was not measured.
 
 ## TLS
 

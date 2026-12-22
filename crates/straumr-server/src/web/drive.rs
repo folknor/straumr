@@ -759,7 +759,7 @@ async fn answer(
                 unreachable!("only streamed replies declare a stream")
             };
             if let Some(admitted) = admitted.take() {
-                body.launch(admitted);
+                body.launch(admitted, &reply.response);
             }
             if !c.length_reached()
                 && w.inline()

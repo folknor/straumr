@@ -29,6 +29,7 @@ EVERYWHERE = [
     # Socket options and pipes, which each system has in its own way.
     "straumr-http::keepalive a_dialled_socket_has_the_keepalive_asked_for",
     "straumr-http::keepalive a_dialled_socket_has_the_keepalive_asked_for_on_tokio",
+    "straumr-server::keepalive an_accepted_socket_has_the_keepalive_asked_for",
     "straumr-family-tests::sftp_process a_process_that_fails_says_why",
     "straumr-family-tests::sftp_process stderr_is_let_go_while_a_descendant_holds_it",
     "straumr-family-tests::sftp_process stderr_is_let_go_while_a_descendant_holds_it_on_tokio",

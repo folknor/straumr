@@ -782,38 +782,84 @@ impl ContextInfo {
     }
 }
 
+/// The worker's side of a pipe. One block at most is on its way to the reader:
+/// from `free` giving its message until the reader gives that back. `ready`
+/// lets the reader take the block, and the lock decides what is in it by then.
 struct PipeWriter {
-    tx: async_channel::Sender<Vec<u8>>,
-    /// Blocks the reader has emptied, to be filled again here: a block
-    /// goes round between the two sides instead of being freed by the reader.
-    back: async_channel::Receiver<Vec<u8>>,
+    block: Arc<Mutex<Vec<u8>>>,
+    ready: async_channel::Sender<()>,
+    free: async_channel::Receiver<()>,
     buf: Vec<u8>,
+    /// Pieces may join a block the reader has not taken. So a reader's do, which
+    /// come as they please and must all be there for the taking before it is
+    /// asked again. What a writer flushes stays a block of its own.
+    joins: bool,
+    /// What is still to come of a body whose length is known.
+    left: Option<u64>,
+}
+impl PipeWriter {
+    /// Whether all of `buf` could go into the block that waits. The piece that
+    /// completes the body, or is too much for it, never does: the driver holds
+    /// it back until the source has ended, which may be waiting for somebody to
+    /// see what came before.
+    fn join(&mut self) -> bool {
+        let n = self.buf.len();
+        if !self.joins || n == BLOCK || self.left.is_some_and(|left| left <= n as u64) {
+            return false;
+        }
+        let mut block = lock(&self.block);
+        if block.is_empty() || block.len() + n > BLOCK {
+            return false;
+        }
+        block.append(&mut self.buf);
+        true
+    }
+    /// Wait until the last block has been taken, and make `buf` the next.
+    fn publish(&mut self) -> io::Result<()> {
+        let gone = |_| io::Error::from(io::ErrorKind::BrokenPipe);
+        self.free.recv_blocking().map_err(gone)?;
+        std::mem::swap(&mut *lock(&self.block), &mut self.buf);
+        // The message that there is room outlives the reader that sent it.
+        self.ready.try_send(()).map_err(|refused| {
+            debug_assert!(refused.is_closed(), "two blocks under way");
+            io::ErrorKind::BrokenPipe.into()
+        })
+    }
+}
+fn lock(block: &Mutex<Vec<u8>>) -> MutexGuard<'_, Vec<u8>> {
+    block.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Write for PipeWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.buf.len() == BLOCK {
             self.flush()?;
         }
+        if self.buf.capacity() < BLOCK {
+            self.buf.reserve_exact(BLOCK - self.buf.len());
+        }
         let n = data.len().min(BLOCK - self.buf.len());
         self.buf.extend_from_slice(&data[..n]);
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
+        let n = self.buf.len() as u64;
+        if n == 0 {
             return self.alive();
         }
-        let next = self
-            .back
-            .try_recv()
-            .unwrap_or_else(|_| Vec::with_capacity(BLOCK));
-        self.tx
-            .send_blocking(std::mem::replace(&mut self.buf, next))
-            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        let sent = if self.join() {
+            self.alive()
+        } else {
+            self.publish()
+        };
+        if let Some(left) = &mut self.left {
+            *left = left.saturating_sub(n);
+        }
+        sent
     }
 }
 impl BodySink for PipeWriter {
     fn alive(&self) -> io::Result<()> {
-        if self.tx.is_closed() {
+        if self.ready.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         Ok(())
@@ -821,8 +867,9 @@ impl BodySink for PipeWriter {
 }
 /// Reads the blocks of a [`PipeWriter`], and then how its producer ended.
 struct Piped {
-    data: Pin<Box<async_channel::Receiver<Vec<u8>>>>,
-    back: async_channel::Sender<Vec<u8>>,
+    block: Arc<Mutex<Vec<u8>>>,
+    ready: Pin<Box<async_channel::Receiver<()>>>,
+    free: async_channel::Sender<()>,
     current: Cursor<Vec<u8>>,
     end: Checked,
 }
@@ -840,39 +887,62 @@ impl AsyncRead for Piped {
             if n > 0 {
                 return Poll::Ready(Ok(n));
             }
-            // An empty one was never a block, or went back already.
-            if !self.current.get_ref().is_empty() {
-                let mut spent = std::mem::take(self.current.get_mut());
-                self.current.set_position(0);
-                spent.clear();
-                drop(self.back.try_send(spent));
+            if ready!(self.ready.as_mut().poll_next(cx)).is_none() {
+                return Pin::new(&mut self.end).poll_read(cx, out);
             }
-            match ready!(self.data.as_mut().poll_next(cx)) {
-                Some(block) => self.current = Cursor::new(block),
-                None => return Pin::new(&mut self.end).poll_read(cx, out),
-            }
+            // The spent block goes back to be filled again.
+            let mut spent = std::mem::take(self.current.get_mut());
+            spent.clear();
+            std::mem::swap(&mut *lock(&self.block), &mut spent);
+            self.current = Cursor::new(spent);
+            // A worker that is done wants no answer to its last block.
+            let told = self.free.try_send(());
+            debug_assert!(!told.is_err_and(|e| e.is_full()), "two blocks under way");
         }
     }
 }
+/// The two ends of a pipe for a body of `length`, if that is known.
+fn ends(joins: bool, length: Option<u64>, end: Checked) -> (PipeWriter, Piped) {
+    let block = Arc::<Mutex<_>>::default();
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let (free_tx, free_rx) = async_channel::bounded(1);
+    free_tx.try_send(()).expect("a new channel has room");
+    let writer = PipeWriter {
+        block: Arc::clone(&block),
+        ready: ready_tx,
+        free: free_rx,
+        buf: Vec::new(),
+        joins,
+        left: length,
+    };
+    let reader = Piped {
+        block,
+        ready: Box::pin(ready_rx),
+        free: free_tx,
+        current: Cursor::new(Vec::new()),
+        end,
+    };
+    (writer, reader)
+}
 /// Run a source on a pooled thread, one block ahead of the reader. Its filters
-/// belong to the job, whose panics are caught, also while it is dropped.
-pub(super) fn pipe(source: filter::Work, chain: Option<Box<Chain>>, admitted: Admitted) -> Reader {
+/// belong to the job, whose panics are caught, also while it is dropped. The
+/// `length` is that of what comes out of them.
+pub(super) fn pipe(
+    source: filter::Work,
+    chain: Option<Box<Chain>>,
+    length: Option<u64>,
+    admitted: Admitted,
+) -> Reader {
     let Admitted {
         thread,
         permit,
         whose,
         ambient,
     } = admitted;
-    let (tx, data) = async_channel::bounded(1);
+    let joins = matches!(source, filter::Work::Read(_));
     let (ended, end) = async_channel::bounded(1);
-    // Room for every block in flight, so a spent one is never dropped.
-    let (back_tx, back) = async_channel::bounded(3);
+    let (out, reader) = ends(joins, length, Checked::new(end));
     let job = move || {
-        let out = PipeWriter {
-            tx,
-            back,
-            buf: Vec::with_capacity(BLOCK),
-        };
         // The outcome is there before the writer goes, so whoever has read
         // the last block finds it.
         perform(
@@ -885,12 +955,208 @@ pub(super) fn pipe(source: filter::Work, chain: Option<Box<Chain>>, admitted: Ad
         );
     };
     thread.run(Box::new(move || ambient.run(job)));
-    Box::new(Piped {
-        data: Box::pin(data),
-        back: back_tx,
-        current: Cursor::new(Vec::new()),
-        end: Checked::new(end),
-    })
+    Box::new(reader)
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+    use crate::FinalStatus;
+    use futures_lite::{AsyncReadExt, future::or};
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    /// The ends of a pipe that nobody runs a job for.
+    fn bare(joins: bool, length: Option<u64>) -> (PipeWriter, Piped) {
+        let (_, end) = async_channel::bounded(1);
+        ends(joins, length, Checked::new(end))
+    }
+    fn next(reader: &mut Piped) -> Vec<u8> {
+        let mut out = vec![0; 2 * BLOCK];
+        let n = block_on(reader.read(&mut out)).unwrap();
+        out.truncate(n);
+        out
+    }
+
+    /// Those behind the first find it still there. Joined, they would be held
+    /// back together with the last byte, or refused together.
+    #[test]
+    fn pieces_join_short_of_the_end_of_a_body() {
+        for (joins, length, joined) in [
+            (true, None, true),
+            (true, Some(5), true),
+            (true, Some(4), false),
+            (true, Some(3), false),
+            (true, Some(0), false),
+            (false, None, false),
+        ] {
+            let (mut writer, mut reader) = bare(joins, length);
+            writer.write_all(b"ab").unwrap();
+            writer.flush().unwrap();
+            writer.write_all(b"cd").unwrap();
+            assert_eq!(writer.join(), joined, "{joins} {length:?}");
+            if joined {
+                assert_eq!(next(&mut reader), b"abcd");
+            } else {
+                assert_eq!(next(&mut reader), b"ab");
+                writer.publish().unwrap();
+                assert_eq!(next(&mut reader), b"cd");
+            }
+        }
+        // Those that have joined count as well.
+        let (mut writer, mut reader) = bare(true, Some(3));
+        for (piece, left) in [(b"A", 2), (b"B", 1)] {
+            writer.write_all(piece).unwrap();
+            writer.flush().unwrap();
+            assert_eq!(writer.left, Some(left));
+        }
+        writer.write_all(b"C").unwrap();
+        assert!(!writer.join());
+        assert_eq!(next(&mut reader), b"AB");
+    }
+
+    /// A worker is ahead by a block and what does not fit into it, and what
+    /// has gathered comes at once.
+    #[test]
+    fn small_pieces_gather_while_nobody_takes_them() {
+        const PIECE: usize = 64;
+        struct Pieces(mpsc::Sender<()>);
+        impl io::Read for Pieces {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let _counted = self.0.send(());
+                buf[..PIECE].fill(b'x');
+                Ok(PIECE)
+            }
+        }
+        let (tx, asked) = mpsc::channel();
+        let reply = Reply::reader(Response::new(FinalStatus::OK), None, Pieces(tx));
+        let mut reader = reply.into_reader().unwrap();
+        for _ in 0..=BLOCK / PIECE {
+            asked.recv_timeout(SOON).unwrap();
+        }
+        // Nobody has taken it, so there is no room for the last one.
+        assert_eq!(
+            asked.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let mut out = vec![0; 2 * BLOCK];
+        assert_eq!(block_on(reader.read(&mut out)).unwrap(), BLOCK);
+    }
+
+    /// Its last block outlives it, and what comes after that is how it ended.
+    #[test]
+    fn a_worker_that_is_done_waits_for_nobody() {
+        for case in 0..3 {
+            let (tx, end) = async_channel::bounded(1);
+            let (out, mut reader) = ends(false, None, Checked::new(end));
+            let permit = Arc::new(Workers::new(1)).permit().unwrap();
+            let worker = std::thread::spawn(move || {
+                let phase = ServerPhase::Response;
+                perform(tx, permit, Whose::default(), phase, out, |out| {
+                    out.write_all(b"last")?;
+                    out.flush()?;
+                    match case {
+                        0 => Ok(()),
+                        1 => Err(io::ErrorKind::InvalidData.into()),
+                        _ => std::panic::panic_any("test producer panic"),
+                    }
+                });
+            });
+            assert_eq!(worker.join().is_err(), case == 2);
+            assert!(reader.free.is_closed());
+            assert_eq!(next(&mut reader), b"last");
+            let end = catch_unwind(AssertUnwindSafe(|| block_on(reader.read(&mut [0]))));
+            match (case, end) {
+                (0, Ok(end)) => assert_eq!(end.unwrap(), 0),
+                (1, Ok(end)) => assert_eq!(end.unwrap_err().kind(), io::ErrorKind::InvalidData),
+                (2, Err(payload)) => {
+                    assert_eq!(payload.downcast_ref(), Some(&"test producer panic"));
+                }
+                (_, end) => panic!("{case}: {:?}", end.is_ok()),
+            }
+        }
+    }
+
+    /// Whether it waits for room by then or only gets there later.
+    #[test]
+    fn a_worker_that_waits_for_room_hears_that_its_reader_is_gone() {
+        for pause in [0, 20] {
+            let (mut writer, reader) = bare(false, None);
+            let (tx, ended) = mpsc::channel();
+            let (full, seen) = mpsc::channel();
+            std::thread::spawn(move || {
+                writer.write_all(b"x").unwrap();
+                writer.flush().unwrap();
+                writer.write_all(b"x").unwrap();
+                full.send(()).unwrap();
+                tx.send(writer.flush().map_err(|e| e.kind())).unwrap();
+            });
+            seen.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(pause));
+            drop(reader);
+            let ended = ended.recv_timeout(SOON).unwrap();
+            assert_eq!(ended, Err(io::ErrorKind::BrokenPipe));
+        }
+    }
+
+    /// There is room, in the pipe or in the block that nobody will take.
+    #[test]
+    fn room_is_no_sign_of_a_reader() {
+        for before in [0, 1] {
+            let (mut writer, reader) = bare(true, None);
+            for _ in 0..before {
+                writer.write_all(b"x").unwrap();
+                writer.flush().unwrap();
+            }
+            drop(reader);
+            writer.write_all(b"x").unwrap();
+            let gone = writer.flush().unwrap_err();
+            assert_eq!(gone.kind(), io::ErrorKind::BrokenPipe, "{before}");
+        }
+    }
+
+    /// Whoever comes first at each turn, no byte is lost, doubled or moved.
+    #[test]
+    fn a_pipe_keeps_every_byte_in_its_place() {
+        const LENGTH: usize = 1 << 20;
+        struct Count(usize);
+        impl io::Read for Count {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                // Of many sizes, up to all there is room for.
+                let n = (self.0 % 977 * 31 + 1).min(LENGTH - self.0).min(buf.len());
+                for byte in &mut buf[..n] {
+                    *byte = u8::try_from(self.0 % 251).map_err(io::Error::other)?;
+                    self.0 += 1;
+                }
+                Ok(n)
+            }
+        }
+        for length in [None, Some(LENGTH as u64)] {
+            let reply = Reply::reader(Response::new(FinalStatus::OK), length, Count(0));
+            let mut reader = reply.into_reader().unwrap();
+            let mut out = Vec::new();
+            block_on(or(
+                async { reader.read_to_end(&mut out).await.map(drop) },
+                async {
+                    // A body that hangs is one that failed.
+                    let (tx, rx) = async_channel::bounded::<()>(1);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(2 * SOON);
+                        drop(tx);
+                    });
+                    let _over = rx.recv().await;
+                    Err(io::ErrorKind::TimedOut.into())
+                },
+            ))
+            .unwrap();
+            assert_eq!(out.len(), LENGTH);
+            assert!(
+                out.iter()
+                    .enumerate()
+                    .all(|(i, b)| i % 251 == usize::from(*b))
+            );
+        }
+    }
 }
 
 #[cfg(all(test, feature = "tokio", feature = "compression"))]

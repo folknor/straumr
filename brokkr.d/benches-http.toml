@@ -1,8 +1,9 @@
-# -- http: the client's send path and idle connections
+# -- http: the client's send path and idle connections, the server's replies
 #
-# Both drive straumr_http::BlockingClient against a loopback peer the
+# http-send and http-idle drive straumr_http::BlockingClient against a loopback peer the
 # instrument starts as a process of its own, so every count they report is
-# the client's. What each measures and how to read it is in its script's
+# the client's. http-reply runs the web server and a plain client in the
+# instrument. What each measures and how to read it is in its script's
 # header comment.
 
 [bench.http-send]
@@ -41,3 +42,20 @@ params.protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1
 params.connections = { integer = "u32", min = 1, max = 4096, default = "100", help = "idle pooled connections held through the observation" }
 params.seconds = { integer = "u32", min = 1, max = 600, default = "60", help = "the observation, in seconds" }
 params.deadline = { choices = ["no", "yes"], default = "no", help = "yes: one more connection carries a request with a head timeout of half the observation" }
+
+[bench.http-reply]
+script_file = "../benches/http/http-reply.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Replies of one kind from the blocking or the Tokio web server over one loopback HTTP/1.1 connection"
+version = 1
+date = 2026-12-22
+changelog = [
+  { version = 1, date = 2026-12-22, note = "First version" },
+]
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "blocking: web::blocking::Server; tokio: web::runtime::Server on a current-thread runtime" }
+params.reply = { choices = ["buffered", "reader", "writer", "pieces", "chunked-pieces", "flushes"], default = "buffered", help = "buffered, reader (sized), writer (chunked): two bytes; pieces, chunked-pieces: 64 KiB from a reader that gives 64 bytes a read; flushes: 64 KiB from a writer that flushes every 64 bytes" }
+params.depth = { integer = "u32", min = 1, max = 64, default = "1", help = "requests sent at a time" }
+params.requests = { integer = "u64", min = 1, default = "20000", help = "requests in the window; enough for the 64 KiB kinds, take 500000 or so for the others" }

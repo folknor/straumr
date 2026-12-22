@@ -1,6 +1,6 @@
-//! The HTTP client's send path and idle connections.
+//! The HTTP client's send path and idle connections, and the server's replies.
 //!
-//! Both workloads drive `straumr_http::BlockingClient` against a loopback
+//! Two workloads drive `straumr_http::BlockingClient` against a loopback
 //! peer that runs in a process of its own (`http-peer`, this binary started
 //! again), so the instrument's process holds only the client: the timers it
 //! reports, and the CPU time and context switches the sidecar reads over
@@ -15,10 +15,16 @@
 //!   observation time, with the timers they arm counted through the
 //!   client's `Clock`.
 //! * `http-peer` (`peer`): the loopback server both drive; not a bench.
+//!
+//! The third is about the server and runs it in the instrument's process:
+//!
+//! * `http-reply` (`reply`): a fixed number of replies of one kind from a web
+//!   server over one connection.
 
 mod clock;
 mod idle;
 mod peer;
+mod reply;
 mod send;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report};
@@ -36,6 +42,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
     Some(match name {
         "http-send" => send::run(args, report, markers),
         "http-idle" => idle::run(args, report, markers),
+        "http-reply" => reply::run(args, report, markers),
         "http-peer" => peer::run(args),
         _ => return None,
     })
@@ -185,7 +192,7 @@ impl Connector for Dialer {
     }
 }
 
-/// The client settings both workloads start from: `wire`, dials counted
+/// The client settings both client workloads start from: `wire`, dials counted
 /// into `dialed`, no content decoding (the peer sends none, and the
 /// decoder's setup is not what either finding is about), and no HTTP/2
 /// keepalive ping, which would add frames and wakes neither finding names.

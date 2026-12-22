@@ -232,7 +232,8 @@ impl Default for HeadTimeouts {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpOptions {
     /// Enable keepalive after this much idle time. `None` and
-    /// [`Duration::MAX`] keep the socket default.
+    /// [`Duration::MAX`] keep the socket default. The probes follow each other
+    /// as the system has it by default, on Windows after a second.
     pub keepalive: Option<Duration>,
     /// On Linux, bound unacknowledged data using the larger of this floor
     /// and the HTTP write timeout, or 24 days, the longest the kernel takes,
@@ -252,7 +253,15 @@ impl TcpOptions {
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
         socket.set_tcp_nodelay(true)?;
         if let Some(idle) = self.keepalive.and_then(straumr_time::limit) {
-            socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))?;
+            let keepalive = socket2::TcpKeepalive::new().with_time(idle);
+            // Windows takes the time and the interval between probes together,
+            // and socket2 gives zero for one that is not named. Without a pause
+            // between the probes a distant peer's answer to the first can come
+            // too late to save the connection. One second is the system's
+            // default. Unix keeps its own.
+            #[cfg(windows)]
+            let keepalive = keepalive.with_interval(Duration::from_secs(1));
+            socket.set_tcp_keepalive(&keepalive)?;
         }
         #[cfg(target_os = "linux")]
         if let Some(floor) = self.user_timeout_floor.and_then(straumr_time::limit) {

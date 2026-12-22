@@ -209,7 +209,7 @@ impl Work {
         };
         // A reader cannot say when its bytes matter, and the next read may
         // wait for somebody to have seen them. So they go out at once, also
-        // before an error.
+        // before an error. A sink that others take them from may join them.
         let mut block = [0; BLOCK];
         loop {
             out.alive()?;

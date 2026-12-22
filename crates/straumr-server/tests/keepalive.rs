@@ -1,0 +1,91 @@
+//! What the system says about the keepalive of a connection the server has
+//! accepted. The options go through socket2, whose units and defaults differ by
+//! platform.
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "tokio",
+    feature = "web"
+))]
+
+use std::time::Duration;
+use straumr_server::web::{App, runtime::Server};
+use tokio::net::{TcpListener, TcpStream};
+
+#[cfg(unix)]
+fn idle(socket: &TcpStream) -> Duration {
+    rustix::net::sockopt::tcp_keepidle(socket).unwrap()
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "neither the standard library nor socket2 reads these options"
+)]
+fn seconds(socket: &TcpStream, option: i32) -> Duration {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, getsockopt};
+    let mut value = 0_u32;
+    let mut size = 4;
+    // SAFETY: the socket is open, and both pointers are to live values, of
+    // which `size` gives the length of the first.
+    let failed = unsafe {
+        getsockopt(
+            usize::try_from(socket.as_raw_socket()).unwrap(),
+            IPPROTO_TCP,
+            option,
+            (&raw mut value).cast(),
+            &raw mut size,
+        )
+    };
+    assert_eq!(failed, 0, "{}", std::io::Error::last_os_error());
+    assert_eq!(size, 4);
+    Duration::from_secs(value.into())
+}
+
+#[cfg(windows)]
+fn idle(socket: &TcpStream) -> Duration {
+    use windows_sys::Win32::Networking::WinSock::{TCP_KEEPIDLE, TCP_KEEPINTVL};
+    // Without one of its own the probes would follow each other at once.
+    assert_eq!(seconds(socket, TCP_KEEPINTVL), Duration::from_secs(1));
+    seconds(socket, TCP_KEEPIDLE)
+}
+
+#[tokio::test]
+async fn an_accepted_socket_has_the_keepalive_asked_for() {
+    let unusual = Some(Duration::from_secs(37));
+    for (asked, expected) in [
+        // As it comes.
+        (None, Some(Duration::from_secs(60))),
+        (Some(unusual), unusual),
+        (Some(None), None),
+        (Some(Some(Duration::MAX)), None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut server = Server::new(App::default());
+        if let Some(keepalive) = asked {
+            server.config.transport.tcp.keepalive = keepalive;
+        }
+        // The server catches a panic in the hook, so it only hands the socket
+        // over.
+        let (tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+        let serving = server.tcp_with(
+            listener,
+            std::future::pending(),
+            move |socket: TcpStream| {
+                let _taken = tx.send(socket);
+                async { Err::<TcpStream, _>(std::io::ErrorKind::Other.into()) }
+            },
+            |_| async { Ok(()) },
+        );
+        let socket = tokio::select! {
+            socket = accepted.recv() => socket.unwrap(),
+            ended = serving => panic!("{ended:?}"),
+            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("nothing accepted"),
+        };
+        let on = socket2::SockRef::from(&socket).keepalive().unwrap();
+        assert_eq!(on.then(|| idle(&socket)), expected, "{asked:?}");
+    }
+}

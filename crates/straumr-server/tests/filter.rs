@@ -596,6 +596,82 @@ fn what_a_reader_gives_goes_out_before_it_is_asked_again() {
     }
 }
 
+/// The last byte is held back until the source has ended well, and the one
+/// before it must not be.
+#[test]
+fn a_source_that_waits_after_its_last_byte_is_not_waited_for() {
+    /// How often it was asked, how many bytes it has, and whether it fails
+    /// once the first was seen.
+    struct Turns(mpsc::Receiver<()>, usize, usize, bool);
+    impl Read for Turns {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1 += 1;
+            if self.1 == 3 {
+                self.0
+                    .recv_timeout(TIME)
+                    .map_err(|_| io::Error::other("nobody saw it"))?;
+                if self.3 {
+                    return Err(io::Error::other("test failure"));
+                }
+            }
+            if self.1 > self.2 {
+                return Ok(0);
+            }
+            buf[0] = b"ABC"[self.1 - 1];
+            Ok(1)
+        }
+    }
+    /// Two bytes, whatever comes.
+    struct Two(usize);
+    impl BodyFilter for Two {
+        fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+            let n = data.len().min(self.0);
+            self.0 -= n;
+            out.extend_from_slice(&data[..n]);
+            Ok(())
+        }
+        fn length(&self, _: Option<u64>) -> Option<u64> {
+            Some(2)
+        }
+    }
+    for (filtered, fails) in [(false, false), (false, true), (true, false), (true, true)] {
+        // Whether the two come together is a matter of luck.
+        for _ in 0..20 {
+            let (seen, turn) = mpsc::channel();
+            let turn = Mutex::new(Some(turn));
+            let mut app = App::default();
+            app.route(Method::GET, "/", BodyLimit(0), move |_| {
+                let turn = turn.lock().unwrap().take().unwrap();
+                let reply = if filtered {
+                    Reply::reader(ok(), None, Turns(turn, 0, 3, fails)).filter_body(Two(2))
+                } else {
+                    Reply::reader(ok(), Some(2), Turns(turn, 0, 2, fails))
+                };
+                async { reply }
+            });
+            let (mut peer, finish) = serve(app, false, Config::default());
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut out = Vec::new();
+            while !out.ends_with(b"\r\n\r\nA") {
+                let mut byte = [0];
+                peer.read_exact(&mut byte).unwrap();
+                out.push(byte[0]);
+            }
+            seen.send(()).unwrap();
+            out.clear();
+            let ended = peer.read_to_end(&mut out);
+            // Cut off, and not merely silent.
+            assert!(match ended {
+                Ok(_) => true,
+                Err(error) => fails && error.kind() == io::ErrorKind::ConnectionReset,
+            });
+            assert_eq!(out, if fails { &b""[..] } else { b"B" });
+            finish();
+        }
+    }
+}
+
 /// It keeps its status and what the filters make of it, unless they fail.
 #[test]
 fn a_filtered_answer_to_a_failed_upload_is_complete() {
