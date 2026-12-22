@@ -15,9 +15,7 @@ use crate::rsa::BoxedRsaPrivateKey;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
-/// An RSA, ECDSA or X25519 private key - the value returned by
-/// [`AnyPrivateKey::from_pkcs8_der`]. Those of ML-DSA are read by
-/// [`mldsa::PrivateKey`](crate::mldsa::PrivateKey). Mirrors [`AnyPublicKey`](super::AnyPublicKey).
+/// A private key loaded by [`AnyPrivateKey::from_pkcs8_der`]. Mirrors [`AnyPublicKey`](super::AnyPublicKey).
 ///
 /// `#[non_exhaustive]`: new key algorithms are added over time. A `Debug` is
 /// provided but deliberately redacts the secret key material.
@@ -34,12 +32,15 @@ pub enum AnyPrivateKey {
     Ecdsa(BoxedEcdsaPrivateKey),
     /// An X25519 key-agreement private key.
     X25519(X25519PrivateKey),
+    /// An RFC 9881 ML-DSA signing key.
+    MlDsa(crate::mldsa::PrivateKey),
 }
 
 impl core::fmt::Debug for AnyPrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // Never print key material.
         let kind = match self {
+            AnyPrivateKey::MlDsa(_) => "MlDsa",
             AnyPrivateKey::Rsa(_) => "Rsa",
             AnyPrivateKey::Ecdsa(_) => "Ecdsa",
             AnyPrivateKey::X25519(_) => "X25519",
@@ -75,7 +76,7 @@ impl AnyPrivateKey {
     /// OCSP responses (e.g. via [`Certificate::self_signed_with_sans`] or
     /// [`Certificate::self_signed_general`]).
     ///
-    /// The signature variants (RSA, ECDSA) map directly; the
+    /// The signature variants (RSA, ECDSA, ML-DSA) map directly; the
     /// key-agreement variant (X25519) cannot produce signatures and
     /// returns [`Error::UnsupportedAlgorithm`].
     ///
@@ -85,6 +86,7 @@ impl AnyPrivateKey {
     pub fn cert_signer(&self) -> Result<super::CertSigner<'_>, Error> {
         use super::CertSigner;
         Ok(match self {
+            AnyPrivateKey::MlDsa(k) => CertSigner::MlDsa(k),
             AnyPrivateKey::Rsa(k) => CertSigner::Rsa(k),
             AnyPrivateKey::Ecdsa(k) => CertSigner::Ecdsa(k),
             AnyPrivateKey::X25519(_) => {
@@ -130,6 +132,12 @@ impl AnyPrivateKey {
             Ok(AnyPrivateKey::Ecdsa(
                 BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(Error::Ec)?,
             ))
+        } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
+            // The generic parser accepts attributes and explicit public fields.
+            // Give RFC 9881 the original encoding so neither can slip through.
+            Ok(Self::MlDsa(crate::mldsa::PrivateKey::from_pkcs8_der(
+                plain,
+            )?))
         } else if alg == oid::ID_X25519 {
             Ok(AnyPrivateKey::X25519(
                 X25519PrivateKey::from_pkcs8_info(&info).map_err(|_| Error::Malformed)?,

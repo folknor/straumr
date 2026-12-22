@@ -99,7 +99,8 @@ impl Identity {
     /// * there is a leaf and no certificate is empty
     ///   ([`ConfigError::IdentityChainEmpty`]), and all of them fit a message
     ///   ([`ConfigError::IdentityChainTooLarge`]);
-    /// * the leaf can be read, and of the others how they are signed
+    /// * the leaf and every signature identifier can be read, and ML-DSA
+    ///   subject keys carry no usage forbidden by RFC 9881
     ///   ([`ConfigError::IdentityCertificate`]);
     /// * the leaf lets its key sign, if it says what the key is for
     ///   ([`ConfigError::IdentityKeyUsage`]);
@@ -164,6 +165,15 @@ impl Identity {
         let shown = ShownChain::of(chain.as_slice());
         for (index, der) in chain.as_slice().iter().enumerate() {
             let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
+            if let Ok(key @ AnyPublicKey::MlDsa(_)) = certificate.subject_public_key() {
+                let usage = certificate.key_usage().map_err(unreadable(index))?;
+                if key.forbidden_usage(usage).is_some() {
+                    return Err(ConfigError::IdentityCertificate {
+                        index,
+                        cause: crate::x509::Error::Malformed,
+                    });
+                }
+            }
             let broken = certificate.signed_with_broken_hash();
             if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
                 return Err(ConfigError::IdentityWeakSignature { index });
@@ -239,10 +249,11 @@ impl Identity {
     }
 
     /// The suites of TLS 1.2 that the leaf goes with.
-    pub(crate) fn sig_kind(&self) -> SigKind {
+    pub(crate) fn sig_kind(&self) -> Option<SigKind> {
         match self.leaf {
-            AnyPublicKey::Ecdsa(_) => SigKind::Ecdsa,
-            _ => SigKind::Rsa,
+            AnyPublicKey::Ecdsa(_) => Some(SigKind::Ecdsa),
+            AnyPublicKey::Rsa(_) | AnyPublicKey::RsaPss(..) => Some(SigKind::Rsa),
+            AnyPublicKey::MlDsa(_) | AnyPublicKey::X25519(_) => None,
         }
     }
 
@@ -332,6 +343,32 @@ mod tests {
             .unwrap()
             .to_der()
             .to_vec()
+    }
+
+    #[test]
+    fn an_external_device_cannot_enable_mldsa() {
+        use crate::mldsa::{ParameterSet, PrivateKey};
+        use crate::tls::{ServerConfig, ServerPolicy};
+        let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[6; 32]);
+        let leaf = leaf_of(&CertSigner::MlDsa(&key));
+        let device = Identity::new(
+            vec![leaf],
+            SigningKey::External {
+                schemes: vec![
+                    SignatureScheme::ECDSA_SECP384R1_SHA384,
+                    SignatureScheme::RSA_PSS_RSAE_SHA256,
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(device.sig_kind(), None);
+        for policy in [ServerPolicy::public(), ServerPolicy::private()] {
+            let server = ServerConfig::builder(policy, device.clone());
+            assert_eq!(
+                server.build().err(),
+                Some(ConfigError::IdentityNotPermitted)
+            );
+        }
     }
 
     fn numbers(schemes: &[SignatureScheme]) -> Vec<u16> {
@@ -452,7 +489,7 @@ mod tests {
             assert_eq!(schemes(TLSv1_3, SignaturePolicy::modern()), new);
             assert_eq!(schemes(TLSv1_3, SignaturePolicy::private()), private);
             let floor = SignaturePolicy::modern().with_min_rsa_bits(3072);
-            let rsa = identity.sig_kind() == SigKind::Rsa;
+            let rsa = identity.sig_kind() == Some(SigKind::Rsa);
             assert_eq!(schemes(TLSv1_3, floor).is_empty(), rsa || new.is_empty());
         }
         // A device that lists what its key cannot do is not believed.

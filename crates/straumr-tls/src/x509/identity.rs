@@ -3,11 +3,12 @@ use super::{
     CertSigner, Certificate, DistinguishedName, Error, GeneralName, KeyUsageBits, Validity,
     extension, oid,
 };
+use crate::mldsa::{ParameterSet, PrivateKey};
 use crate::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{CryptoRng, OsRng, RngCore},
 };
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 
 impl Certificate {
     #[cfg(test)]
@@ -46,37 +47,83 @@ impl Certificate {
         extra_names: &[&str],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, BoxedEcdsaPrivateKey), Error> {
-        use crate::ident::ReferenceName;
-        use core::net::IpAddr;
-        if !validity.accepts(&validity.not_before) {
-            return Err(Error::Expired);
-        }
-        let mut names = vec![GeneralName::IpV4([127, 0, 0, 1])];
-        for name in extra_names {
-            let san = match ReferenceName::parse(name).ok_or(Error::NameMismatch)? {
-                ReferenceName::Ip(IpAddr::V4(v)) => GeneralName::IpV4(v.octets()),
-                ReferenceName::Ip(IpAddr::V6(v)) => GeneralName::IpV6(v.octets()),
-                ReferenceName::Dns(dns) => GeneralName::Dns(dns.into()),
-            };
-            if !names.contains(&san) {
-                names.push(san);
-            }
-        }
+        let extensions = loopback_extensions(validity, extra_names)?;
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
-        let mut serial = [0; 8];
-        rng.try_fill_bytes(&mut serial).map_err(Error::Entropy)?;
         let cert = Self::self_signed_with_extensions(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("127.0.0.1"),
             validity,
-            u64::from_be_bytes(serial).max(1),
-            &[
-                extension::basic_constraints(false, None),
-                extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                extension::subject_alt_name(&names),
-            ],
+            serial(rng)?,
+            &extensions,
         )?;
         Ok((Self::parse_der(cert.to_der())?, key))
     }
+
+    /// Creates an ML-DSA loopback certificate and key with the same SANs and
+    /// purpose as [`Self::loopback_server`]. TLS profiles do not enable ML-DSA.
+    pub fn loopback_mldsa(
+        set: ParameterSet,
+        validity: &Validity,
+        extra_names: &[&str],
+    ) -> Result<(Self, PrivateKey), Error> {
+        Self::loopback_mldsa_with_rng(set, validity, extra_names, &mut OsRng)
+    }
+
+    /// Uses the supplied RNG for key generation, serial number and signing.
+    pub fn loopback_mldsa_with_rng(
+        set: ParameterSet,
+        validity: &Validity,
+        extra_names: &[&str],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<(Self, PrivateKey), Error> {
+        let extensions = loopback_extensions(validity, extra_names)?;
+        let key = PrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
+        let name = DistinguishedName::common_name("127.0.0.1");
+        let prepared = Self::prepare(
+            super::SignatureAlgId::MlDsa(set),
+            &name,
+            &name,
+            &CertSigner::MlDsa(&key).public_key(),
+            validity,
+            serial(rng)?,
+            &extensions,
+        )?;
+        let signature = key.try_sign(rng, prepared.tbs()).map_err(Error::Entropy)?;
+        let cert = prepared.finish(&signature);
+        Ok((Self::parse_der(cert.to_der())?, key))
+    }
+}
+
+fn serial(rng: &mut (impl RngCore + CryptoRng)) -> Result<u64, Error> {
+    let mut serial = [0; 8];
+    rng.try_fill_bytes(&mut serial).map_err(Error::Entropy)?;
+    Ok(u64::from_be_bytes(serial).max(1))
+}
+
+fn loopback_extensions(
+    validity: &Validity,
+    extra_names: &[&str],
+) -> Result<Vec<super::Extension>, Error> {
+    use crate::ident::ReferenceName;
+    use core::net::IpAddr;
+    if !validity.accepts(&validity.not_before) {
+        return Err(Error::Expired);
+    }
+    let mut names = vec![GeneralName::IpV4([127, 0, 0, 1])];
+    for name in extra_names {
+        let san = match ReferenceName::parse(name).ok_or(Error::NameMismatch)? {
+            ReferenceName::Ip(IpAddr::V4(v)) => GeneralName::IpV4(v.octets()),
+            ReferenceName::Ip(IpAddr::V6(v)) => GeneralName::IpV6(v.octets()),
+            ReferenceName::Dns(dns) => GeneralName::Dns(dns.into()),
+        };
+        if !names.contains(&san) {
+            names.push(san);
+        }
+    }
+    Ok(vec![
+        extension::basic_constraints(false, None),
+        extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+        extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+        extension::subject_alt_name(&names),
+    ])
 }

@@ -137,6 +137,9 @@ impl RootCertStore {
 
     pub(crate) fn add_parsed(&mut self, parsed: ParsedCert<'_>) -> Result<(), StoreError> {
         let ParsedCert { fields: cert, key } = parsed;
+        if key.forbidden_usage(cert.usage).is_some() {
+            return Err(StoreError::Certificate(crate::x509::Error::Malformed));
+        }
         // An anchor may carry a smaller key than the default policy permits.
         // Verification applies the active signature policy before using it.
         CaRole::Anchor

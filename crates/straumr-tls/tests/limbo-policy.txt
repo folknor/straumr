@@ -12,9 +12,6 @@ accept rfc5280::ski::intermediate-missing-ski RFC 5280 4.2.1.2 binds issuing CAs
 accept rfc5280::validity::expired-root RFC 5280 6.1.1(d) makes the anchor a name and key without dates; Chromium and rustls-webpki ignore root expiry too
 accept rfc5280::root-non-critical-basic-constraints The anchor's basicConstraints are enforced whatever the critical bit; marking it critical binds the CA
 reject rfc5280::ca-as-leaf The leaf is a CA certificate; an unpinned CA leaf is refused, as rustls-webpki does
-reject rfc9881::ml-dsa-44 ML-DSA keys are outside the TLS profile, which has no signature scheme to use them
-reject rfc9881::ml-dsa-65 ML-DSA keys are outside the TLS profile, which has no signature scheme to use them
-reject rfc9881::ml-dsa-87 ML-DSA keys are outside the TLS profile, which has no signature scheme to use them
 accept webpki::aki::root-with-aki-missing-keyidentifier BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
 accept webpki::aki::root-with-aki-authoritycertissuer BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
 accept webpki::aki::root-with-aki-authoritycertserialnumber BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read

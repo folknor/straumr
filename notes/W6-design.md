@@ -47,21 +47,35 @@ no physical leakage claim. Key import and generation are separate. Rejection
 in eta sampling reveals acceptance positions, independent of the accepted
 values under uniform XOF output. Matrix sampling depends on public rho.
 
-## Links
+## Keys and X.509 after link 2
 
-1. **Standalone.** Primitive, raw encodings, RFC 9881 DER, differential,
-   timing and vector evidence. Keep large fixtures out of the published
-   package. See qualification below.
-2. **Keys and X.509.** Bind each OID to its exact set once in the signature
-   registry. Carry the set through AnyPrivateKey, AnyPublicKey, PEM and
-   encrypted containers. Reuse the primitive DER rules. Check certificate,
-   CRL and OCSP signatures on exact signed bytes, including issuer and
-   delegated responder policy. Key usage must allow the actual signature
-   purpose. Generate identities and issue private chains. Test mixed
-   leaf/issuer algorithms, parameter mismatch and all six limbo cases.
-   Three plain cases must validate. Bad signature, key encipherment and
-   key agreement must fail for their particular reasons.
-3. **TLS 1.3.** Verify current scheme assignments before binding the three
+The primitive owns the RFC 9881 OIDs. The registry has a separate AlgorithmId
+for each set. Raw verification and policy both require the exact set. PEM and
+PBES2 import pass the original PKCS#8 through the strict ML-DSA decoder.
+CertSigner uses OsRng for ML-DSA. External issuance takes the complete TBS
+and a raw signature. Certificate::loopback_mldsa_with_rng uses the caller's
+RNG for the seed, serial and signature.
+
+An offline CertificatePolicy can opt in through SignaturePolicy::permit.
+That enables both uses because an offline leaf is admitted under Handshake.
+The comparison against x509-limbo does this and pins all six RFC 9881
+verdicts, including the three leaf errors. The public and private profiles
+still exclude every set. ML-DSA has no TLS scheme or local SigningKey.
+An external device cannot change that. The profile tests exercise real
+ML-DSA keys as leaves, intermediate and root authorities and OCSP responders.
+
+Check forbidden bits on the subject even when a permitted bit is present.
+Role checks still require the relevant usage. A direct ML-DSA OCSP signer
+needs digitalSignature or nonRepudiation when usage is present. An issuer
+authorizing a delegate needs keyCertSign. The issuer's certificate decides
+this outside the signature cache, which identifies only the key. Bare issuer
+SPKI callers establish usage themselves. Classical direct issuer behavior
+is unchanged so existing platform revocation checks keep their coverage.
+
+## Remaining links
+
+3. **TLS 1.3 and profiles.** Start here with the handshake and profile
+   decisions below. Verify current scheme assignments before binding the three
    schemes in find_by_tls_scheme. Match the exact leaf and offered scheme.
    Carry CryptoRng through local signers and reserve entropy in SigningSeed
    for both roles (currently RSA only). External signers receive the complete
@@ -69,12 +83,12 @@ values under uniform XOF output. Matrix sampling depends on public rho.
    Use empty FIPS context. Support CertificateRequest, client authentication
    and fragmented ML-DSA-87 chains. Refuse in TLS 1.2 including mixed offers
    and chain checks. Keep chain advice separate from handshake permissions.
-4. **Profiles and proof of use.** Resolve the W4 policies for both roles.
+   **Profiles and proof of use.** Resolve the W4 policies for both roles.
    Add P-384 or ML-DSA and ML-DSA only to PRIVATE. Preserve narrowing,
    trust contracts and issuer constraints. Enforce restrictions on the
    chosen path and actual signature. Expose evidence of the negotiated
    authentication. Test PUBLIC, PRIVATE, mixed paths and refusal matrices.
-5. **Qualification.** Fuzz the raw, signature, DER and integrated decoders
+4. **Qualification.** Fuzz the raw, signature, DER and integrated decoders
    through devtools. Require OpenSSL peers with support in qualification,
    including Windows, and handshake both directions with and without client
    certificates. Run baseline hardware on real Sandy Bridge and AVX2 without

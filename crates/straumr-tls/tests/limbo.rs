@@ -3,11 +3,12 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use straumr_tls::{
     der::pem_decode,
+    signature_registry::{AlgorithmId, SignaturePolicy},
     tls::{
         CertificatePolicy, CertificateReason, CrlStore, Error, ReferenceName, RootCertStore,
         StoreError,
     },
-    x509::{Certificate, CrlError, Time},
+    x509::{Certificate, CrlError, KeyUsageBit, Time},
 };
 
 /// Every root and CRL of the corpus that a store refuses to load: the case,
@@ -75,36 +76,6 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "rfc5280::root-inconsistent-ca-extensions",
         "root 0",
         "Certificate(Malformed)",
-    ),
-    (
-        "rfc9881::ml-dsa-44",
-        "root 0",
-        "Certificate(UnsupportedAlgorithm)",
-    ),
-    (
-        "rfc9881::ml-dsa-65",
-        "root 0",
-        "Certificate(UnsupportedAlgorithm)",
-    ),
-    (
-        "rfc9881::ml-dsa-87",
-        "root 0",
-        "Certificate(UnsupportedAlgorithm)",
-    ),
-    (
-        "rfc9881::ml-dsa-44-bad-signature",
-        "root 0",
-        "Certificate(UnsupportedAlgorithm)",
-    ),
-    (
-        "rfc9881::ml-dsa-44-key-encipherment",
-        "root 0",
-        "Certificate(UnsupportedAlgorithm)",
-    ),
-    (
-        "rfc9881::ml-dsa-44-key-agreement",
-        "root 0",
-        "Certificate(UnsupportedAlgorithm)",
     ),
     (
         "webpki::crl::crl-duplicate-revoked-serial",
@@ -188,7 +159,14 @@ fn validate(t: &Value, refused: &mut Vec<(String, String, String)>) -> Result<()
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         Time::from_unix(now.unwrap().as_secs())
     });
-    let policy = CertificatePolicy::new(roots).with_crls(crls);
+    // Offline path validation also exercises RFC 9881. TLS profiles have their own lists.
+    let signatures = SignaturePolicy::modern()
+        .permit(AlgorithmId::MlDsa44)
+        .permit(AlgorithmId::MlDsa65)
+        .permit(AlgorithmId::MlDsa87);
+    let policy = CertificatePolicy::new(roots)
+        .with_crls(crls)
+        .with_signature_policy(signatures);
     let name = t["expected_peer_name"]["value"].as_str();
     if let Some(name) = name
         && (t["expected_peer_name"]["kind"] == "IP") != name.parse::<core::net::IpAddr>().is_ok()
@@ -223,8 +201,10 @@ fn validate(t: &Value, refused: &mut Vec<(String, String, String)>) -> Result<()
 #[test]
 #[ignore = "requires the external x509-limbo corpus"]
 fn compare_limbo() {
-    let data =
-        std::fs::read(std::env::var_os("LIMBO_JSON").expect("set LIMBO_JSON, see README")).unwrap();
+    let data = std::fs::read(
+        std::env::var_os("LIMBO_JSON").expect("set LIMBO_JSON, see docs/test-environment.md"),
+    )
+    .unwrap();
     let json: Value = serde_json::from_slice(&data).unwrap();
     // Pin every disagreement in both directions. A resolved discrepancy
     // also requires review, so stale exceptions cannot accumulate.
@@ -246,6 +226,21 @@ fn compare_limbo() {
             "duplicate case on limbo-policy.txt line {number}: {id}"
         );
     }
+    use CertificateReason::{ForbiddenKeyUsage, InvalidSignature};
+    let mut mldsa = BTreeMap::from([
+        ("rfc9881::ml-dsa-44", None),
+        ("rfc9881::ml-dsa-65", None),
+        ("rfc9881::ml-dsa-87", None),
+        ("rfc9881::ml-dsa-44-bad-signature", Some(InvalidSignature)),
+        (
+            "rfc9881::ml-dsa-44-key-encipherment",
+            Some(ForbiddenKeyUsage(KeyUsageBit::KeyEncipherment)),
+        ),
+        (
+            "rfc9881::ml-dsa-44-key-agreement",
+            Some(ForbiddenKeyUsage(KeyUsageBit::KeyAgreement)),
+        ),
+    ]);
     let mut unexpected = Vec::new();
     let mut refused = Vec::new();
     let mut accepted = 0;
@@ -254,6 +249,16 @@ fn compare_limbo() {
     for t in cases {
         let id = t["id"].as_str().unwrap();
         let got = validate(t, &mut refused);
+        if let Some(expected) = mldsa.remove(id) {
+            match expected {
+                None => assert_eq!(got, Ok(()), "{id}"),
+                Some(reason) => {
+                    let refusal = got.as_ref().unwrap_err().certificate().unwrap();
+                    assert_eq!(refusal.position(), Some(0), "{id}");
+                    assert_eq!(refusal.reason(), &reason, "{id}");
+                }
+            }
+        }
         if got.is_ok() != (t["expected_result"] == "SUCCESS") {
             let outcome = if got.is_ok() {
                 accepted += 1;
@@ -281,6 +286,7 @@ fn compare_limbo() {
     let mut gone = REFUSED.to_vec();
     gone.retain(|entry| !refused.contains(entry));
     assert!(unexpected.is_empty(), "{unexpected:?}");
+    assert!(mldsa.is_empty(), "missing cases: {mldsa:?}");
     assert!(known.is_empty(), "unobserved differences: {known:?}");
     assert!(new_refusals.is_empty(), "newly refused: {new_refusals:#?}");
     assert!(gone.is_empty(), "no longer refused: {gone:#?}");

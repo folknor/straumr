@@ -172,7 +172,7 @@ impl Certificate {
 
     /// Issues a self-signed certificate carrying a `subjectAltName` with the
     /// given dNSName entries, signed by any [`AnyPrivateKey`] capable of
-    /// signing (RSA, ECDSA). A key-agreement key (X25519) returns [`Error::UnsupportedAlgorithm`].
+    /// signing (RSA, ECDSA, ML-DSA). A key-agreement key (X25519) returns [`Error::UnsupportedAlgorithm`].
     pub fn self_signed_with_sans(
         key: &AnyPrivateKey,
         subject: &DistinguishedName,
@@ -195,7 +195,7 @@ impl Certificate {
         )
     }
 
-    /// Issues a certificate signed by `signer` (RSA or ECDSA), binding
+    /// Issues a certificate signed by `signer` (RSA, ECDSA or ML-DSA), binding
     /// `subject` to `subject_key`. This is the general form behind the RSA-only
     /// [`issue`](Self::issue): the subject key may be any [`AnyPublicKey`] and
     /// the CA key any [`CertSigner`].
@@ -300,7 +300,7 @@ impl Certificate {
     }
 
     /// Issues a self-signed certificate using `signer` for both the key and the
-    /// signature (RSA or ECDSA).
+    /// signature (RSA, ECDSA or ML-DSA).
     pub fn self_signed_general(
         signer: &CertSigner,
         subject: &DistinguishedName,

@@ -13,8 +13,7 @@
 //!   * the X.509 `AlgorithmIdentifier` OIDs it matches (a single algorithm
 //!     may match several),
 //!   * a `verify(key, message, signature)` method over an already-parsed
-//!     [`AnyPublicKey`]. The SPKI is walked once, by that type, and never by an
-//!     entry.
+//!     [`AnyPublicKey`]. Registry entries never parse SPKI.
 //!
 //! The slice is small (≈10-20 entries) and linear scans cost a few nanoseconds
 //! - dwarfed by the actual asymmetric verification. There is no `HashMap`, no
@@ -46,6 +45,7 @@
 
 mod ec;
 pub(crate) use ec::ecdsa_scheme;
+mod mldsa;
 mod rsa;
 
 use crate::ec::CurveId;
@@ -59,7 +59,7 @@ pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
 
 /// A signature algorithm straumr-tls can verify.
 ///
-/// Implementors are zero-sized types in this module's `rsa` and `ec`
+/// Implementors are zero-sized types in this module's `rsa`, `ec` and `mldsa`
 /// submodules that delegate to the primitive's `verify` method under an
 /// already-parsed key.
 pub trait SignatureAlgorithm: Sync + 'static {
@@ -74,7 +74,7 @@ pub trait SignatureAlgorithm: Sync + 'static {
     /// Verifies `signature` over `message` under `key`, with the entry's
     /// default parameters - for the RSA-PSS entries, the TLS 1.3 profile
     /// (MGF1 over the entry's digest, salt as long as the digest). A key of
-    /// another type, an ECDSA key on another curve, or an `id-RSASSA-PSS`
+    /// another type, a different ML-DSA set or ECDSA curve, or an `id-RSASSA-PSS`
     /// key whose restriction the entry cannot satisfy is
     /// [`Error::UnsupportedAlgorithm`].
     ///
@@ -175,6 +175,9 @@ registry! {
     ec::EcdsaP384Sha512 => "ecdsa-secp384r1-sha512",
     ec::EcdsaP521Sha256 => "ecdsa-secp521r1-sha256",
     ec::EcdsaP521Sha384 => "ecdsa-secp521r1-sha384",
+    mldsa::MlDsa44 => "ml-dsa-44",
+    mldsa::MlDsa65 => "ml-dsa-65",
+    mldsa::MlDsa87 => "ml-dsa-87",
 }
 
 /// Looks up a registry entry by X.509 `AlgorithmIdentifier` OID arcs.
@@ -347,6 +350,9 @@ pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Opti
         AnyPublicKey::RsaPss(_, restriction) => restriction.permits(hash),
         _ => false,
     };
+    if let Some(set) = mldsa::parameter_set(id) {
+        return matches!(key, AnyPublicKey::MlDsa(k) if k.parameter_set() == set).then_some(id);
+    }
     let fits = match id {
         Id::Pkcs1Sha1
         | Id::Pkcs1Sha256
@@ -608,7 +614,9 @@ mod policy {
         /// Whether this very [`operation`](super::operation) is permitted with
         /// some key.
         pub(crate) fn has(&self, usage: Use, operation: AlgorithmId) -> bool {
-            let possible = super::curve(operation).is_some() || !self.rsa_sizes().is_empty();
+            let possible = super::curve(operation).is_some()
+                || super::mldsa::parameter_set(operation).is_some()
+                || !self.rsa_sizes().is_empty();
             possible && self.contains(usage, operation)
         }
 

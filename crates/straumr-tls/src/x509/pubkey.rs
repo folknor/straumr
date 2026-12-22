@@ -270,9 +270,29 @@ pub enum AnyPublicKey {
     Ecdsa(BoxedEcPublicKey),
     /// An X25519 key-agreement public key.
     X25519(X25519PublicKey),
+    /// An RFC 9881 ML-DSA verification key.
+    MlDsa(crate::mldsa::PublicKey),
 }
 
 impl AnyPublicKey {
+    /// RFC 9881 §5. A present KeyUsage already has at least one known bit
+    /// by construction in the DER reader. Role checks still apply separately.
+    pub(crate) fn forbidden_usage(&self, usage: super::KeyUsage) -> Option<super::KeyUsageBit> {
+        use super::KeyUsageBit::*;
+        if !matches!(self, Self::MlDsa(_)) {
+            return None;
+        }
+        [
+            KeyEncipherment,
+            DataEncipherment,
+            KeyAgreement,
+            EncipherOnly,
+            DecipherOnly,
+        ]
+        .into_iter()
+        .find(|&bit| usage.is_set(bit))
+    }
+
     /// Encodes the key as a PKIX `SubjectPublicKeyInfo` DER structure.
     pub fn to_spki_der(&self) -> Vec<u8> {
         match self {
@@ -300,6 +320,7 @@ impl AnyPublicKey {
                 );
                 encode_sequence(&[algid, encode_bit_string(&k.to_sec1())].concat())
             }
+            Self::MlDsa(k) => k.to_spki_der(),
             AnyPublicKey::X25519(k) => {
                 // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
                 let algid = encode_sequence(&oid_tlv(oid::ID_X25519));
@@ -325,7 +346,7 @@ impl AnyPublicKey {
     ///   SHA-1 DER default, is [`Error::UnsupportedAlgorithm`]); yields
     ///   [`AnyPublicKey::RsaPss`] with the [`PssRestriction`] preserved.
     /// * `id-ecPublicKey` - named-curve OID, then no trailing junk.
-    /// * `id-X25519` - no parameters.
+    /// * `id-X25519` and ML-DSA (RFC 9881) - no parameters.
     ///
     /// Any other algorithm, `id-Ed25519` among them, is
     /// [`Error::UnsupportedAlgorithm`].
@@ -385,6 +406,8 @@ impl AnyPublicKey {
             Ok(AnyPublicKey::Ecdsa(
                 BoxedEcPublicKey::from_sec1(curve, key_bits).map_err(Error::Ec)?,
             ))
+        } else if crate::mldsa::ParameterSet::from_oid(&alg).is_some() {
+            Ok(Self::MlDsa(crate::mldsa::PublicKey::from_spki_der(der)?))
         } else if alg.as_slice() == oid::ID_X25519 {
             // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
             // parameters at all.
@@ -454,7 +477,8 @@ impl AnyPublicKey {
     /// dispatches to for a signature whose X.509 `AlgorithmIdentifier` is
     /// `sig_alg`, or `None` when no entry would ever accept the pair.
     ///
-    /// For every OID but `id-RSASSA-PSS` this is
+    /// ML-DSA requires the same parameter set in key and signature.
+    /// For other OIDs except `id-RSASSA-PSS` this is
     /// [`find_by_oid`](crate::signature_registry::find_by_oid) - except
     /// under an [`RsaPss`](Self::RsaPss) key, which maps every other OID
     /// (the PKCS#1 v1.5 family in particular) to `None` per RFC 4055 §1.2,
@@ -486,6 +510,13 @@ impl AnyPublicKey {
         sig_alg: &super::SignatureAlgorithmIdentifier,
     ) -> Option<&'static dyn crate::signature_registry::SignatureAlgorithm> {
         use crate::signature_registry::{find_by_id, find_by_oid};
+        match (self, crate::mldsa::ParameterSet::from_oid(sig_alg.oid())) {
+            (Self::MlDsa(key), Some(set)) if key.parameter_set() == set => {
+                return find_by_oid(sig_alg.oid());
+            }
+            (Self::MlDsa(_), _) | (_, Some(_)) => return None,
+            _ => {}
+        }
         if sig_alg.oid() == oid::ID_RSASSA_PSS {
             let p = sig_alg.pss_params()?;
             if p.trailer_field != 1 {

@@ -38,25 +38,29 @@ impl Poly {
 }
 
 impl ParameterSet {
-    fn oid(self) -> [u8; 9] {
-        let id = match self {
-            Self::MlDsa44 => 17,
-            Self::MlDsa65 => 18,
-            Self::MlDsa87 => 19,
-        };
-        [0x60, 0x86, 0x48, 1, 101, 3, 4, 3, id]
+    pub(crate) const fn oid(self) -> &'static [u64] {
+        match self {
+            Self::MlDsa44 => &[2, 16, 840, 1, 101, 3, 4, 3, 17],
+            Self::MlDsa65 => &[2, 16, 840, 1, 101, 3, 4, 3, 18],
+            Self::MlDsa87 => &[2, 16, 840, 1, 101, 3, 4, 3, 19],
+        }
     }
-    pub(super) fn algorithm(self) -> Vec<u8> {
-        der::encode_sequence(&der::encode_oid(&self.oid()))
-    }
-    fn read(seq: &mut Reader<'_>) -> Result<Self, der::Error> {
-        let mut alg = seq.read_sequence()?;
-        let oid = alg.read_oid()?;
-        alg.finish()?;
+
+    pub(crate) fn from_oid(oid: &[u64]) -> Option<Self> {
         [Self::MlDsa44, Self::MlDsa65, Self::MlDsa87]
             .into_iter()
             .find(|set| set.oid() == oid)
-            .ok_or(der::Error::Malformed)
+    }
+
+    pub(super) fn algorithm(self) -> Vec<u8> {
+        der::encode_sequence(&der::oid_tlv(self.oid()))
+    }
+
+    fn read(seq: &mut Reader<'_>) -> Result<Self, der::Error> {
+        let mut alg = seq.read_sequence()?;
+        let oid = der::parse_oid(alg.read_oid()?)?;
+        alg.finish()?;
+        Self::from_oid(&oid).ok_or(der::Error::Malformed)
     }
 }
 

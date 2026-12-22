@@ -3,7 +3,7 @@
 //!
 //! Supports generating self-signed certificates, issuing (signing)
 //! certificates from a CA key, and parsing + signature verification, using
-//! RSA with PKCS#1 v1.5 signatures.
+//! RSA, ECDSA and pure ML-DSA.
 
 // Issuance is part of the base X.509 API. The server's loopback
 // identity and the certificate builders share the same key types and
@@ -119,8 +119,12 @@ pub mod oid {
     pub(crate) const BRAINPOOL_P512R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 13];
     #[cfg(test)]
     pub(crate) const ID_ED448: &[u64] = &[1, 3, 101, 113];
-    #[cfg(test)]
-    pub(crate) const ID_ML_DSA_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
+    /// RFC 9881 ML-DSA-44 public keys and signatures.
+    pub const ID_ML_DSA_44: &[u64] = crate::mldsa::ParameterSet::MlDsa44.oid();
+    /// RFC 9881 ML-DSA-65 public keys and signatures.
+    pub const ID_ML_DSA_65: &[u64] = crate::mldsa::ParameterSet::MlDsa65.oid();
+    /// RFC 9881 ML-DSA-87 public keys and signatures.
+    pub const ID_ML_DSA_87: &[u64] = crate::mldsa::ParameterSet::MlDsa87.oid();
 
     /// `id-at-commonName` (2.5.4.3).
     pub const COMMON_NAME: &[u64] = &[2, 5, 4, 3];
@@ -232,7 +236,7 @@ pub enum Error {
     Rsa(crate::rsa::Error),
     /// Elliptic curve encoding or key validation failed.
     Ec(crate::ec::Error),
-    /// An identity could not obtain entropy.
+    /// Key generation or signing failed to obtain randomness or exhausted its retries.
     Entropy(crate::rng::RngError),
     /// The certificate uses an algorithm this implementation does not support.
     UnsupportedAlgorithm,
@@ -266,7 +270,9 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::Der(_) => f.write_str("the X.509 structure is not valid DER"),
-            Error::Entropy(_) => f.write_str("no entropy for the X.509 operation"),
+            Error::Entropy(_) => {
+                f.write_str("randomness or retries exhausted for the X.509 operation")
+            }
             Error::Ec(_) => f.write_str("an elliptic curve key or signature cannot be used"),
             Error::Rsa(_) => f.write_str("an RSA key or signature cannot be used"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
@@ -326,6 +332,8 @@ pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<
 }
 
 mod identity;
+#[cfg(test)]
+mod mldsa_tests;
 
 /// The extension a certificate or a CRL was refused for. In a certificate it
 /// is always a critical one; [`CrlError`] says which others a CRL is refused

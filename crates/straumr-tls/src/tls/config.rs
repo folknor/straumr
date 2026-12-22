@@ -852,8 +852,9 @@ pub enum ConfigError {
     IdentityChainEmpty,
     /// The certificates of the [`Identity`] do not fit into a message.
     IdentityChainTooLarge,
-    /// A certificate of the [`Identity`], counted from the leaf at zero, cannot be read. Of
-    /// the others than the leaf that is only about how they are signed.
+    /// A certificate of the [`Identity`], counted from the leaf at zero, cannot be read.
+    /// For issuers this covers the signature identifier and the key usage
+    /// of a recognized ML-DSA public key.
     IdentityCertificate {
         index: usize,
         cause: crate::x509::Error,

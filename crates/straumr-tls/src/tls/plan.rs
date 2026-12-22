@@ -249,9 +249,9 @@ impl ServerPlan {
     /// For a server whose key goes with suites of this `kind`. The versions wanted are
     /// those in which it can sign, so there is a permitted signature in each. That is also
     /// one that a client could make, if the server asks for certificates.
-    pub(crate) fn new(wanted: &Wanted<'_>, kind: SigKind) -> Result<Self, ConfigError> {
+    pub(crate) fn new(wanted: &Wanted<'_>, kind: Option<SigKind>) -> Result<Self, ConfigError> {
         let mut suites = wanted.suites();
-        suites.retain(|s| s.sig_kind.is_none_or(|needed| needed == kind));
+        suites.retain(|s| s.sig_kind.is_none_or(|needed| Some(needed) == kind));
         Ok(Self {
             versions: wanted.negotiable(&suites)?,
             groups: wanted.groups.to_vec(),
@@ -507,9 +507,9 @@ mod tests {
             Self {
                 accepted: signatures.map(|(_, s)| (s.1, s.2)).collect(),
                 pss: on(4),
-                groups: pick(5, &[0x11ec, 0x18, 0x1d, 0x17]),
-                suites: pick(9, &[NEW, ECDSA, RSA]),
-                tls13: on(12),
+                groups: pick(5, &[0x11ec, 0x11ed, 0x18, 0x1d, 0x17]),
+                suites: pick(10, &[NEW, ECDSA, RSA]),
+                tls13: on(13),
             }
         }
 
@@ -567,7 +567,7 @@ mod tests {
         fn has_a_witness(suites: &[u16], groups: &[u16], schemes: &[u16]) -> bool {
             let ecdsa = schemes.contains(&P256) || schemes.contains(&P384);
             let curve = groups.contains(&0x17) || groups.contains(&0x18);
-            let old_group = groups.iter().any(|g| *g != 0x11ec);
+            let old_group = groups.iter().any(|g| !matches!(*g, 0x11ec | 0x11ed));
             !groups.is_empty()
                 && suites.iter().all(|suite| match *suite {
                     ECDSA => ecdsa && curve,
@@ -621,7 +621,7 @@ mod tests {
             let (_, suites, schemes) = best?;
             let (new, old) = (suites.contains(&NEW), suites.iter().any(|s| *s != NEW));
             let mut groups = self.groups.clone();
-            groups.retain(|g| new || *g != 0x11ec);
+            groups.retain(|g| new || !matches!(*g, 0x11ec | 0x11ed));
             Some((Versions::from_flags(old, new)?, groups, suites, schemes))
         }
     }
@@ -631,14 +631,16 @@ mod tests {
     /// and both ranges of versions. The search knows nothing but numbers of the wire.
     #[test]
     fn every_choice_of_a_server_is_acceptable() {
-        let mut offers = 0;
-        for bits in 0..1_u32 << 13 {
+        let mut offers = [0, 0];
+        for bits in 0..1_u32 << 14 {
             let question = Question::new(bits);
             let answer = question.ask().ok();
             assert_eq!(answer, question.best(), "{question:?}");
-            offers += usize::from(answer.is_some());
+            offers[usize::from(question.groups.contains(&0x11ed))] += usize::from(answer.is_some());
         }
-        assert!((1000..8000).contains(&offers), "{offers}");
+        // Adding 0x11ed makes a new offer possible only with no other group,
+        // TLS 1.3 and its suite, 28 usable signature sets and any old suites.
+        assert_eq!(offers, [4172, 4172 + 28 * 4]);
     }
 
     /// A list for certificates cannot be empty, so there is none if nothing in a chain is

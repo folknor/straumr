@@ -1,0 +1,348 @@
+//! RFC 9881 through the algorithm-independent X.509 interfaces.
+use super::*;
+use crate::der::{
+    encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
+    pem_encode, pkcs8::pbes2,
+};
+use crate::mldsa::{ParameterSet, PrivateKey};
+use crate::rng::{CryptoRng, HmacDrbg, RngCore, RngError};
+use crate::signature_registry::{AlgorithmId, SignaturePolicy, Use, find_by_id, find_by_oid};
+use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
+use ocsp::OcspCheckError;
+
+const SETS: [(ParameterSet, AlgorithmId); 3] = [
+    (ParameterSet::MlDsa44, AlgorithmId::MlDsa44),
+    (ParameterSet::MlDsa65, AlgorithmId::MlDsa65),
+    (ParameterSet::MlDsa87, AlgorithmId::MlDsa87),
+];
+
+fn validity() -> Validity {
+    Validity::new(Time::from_unix(1), Time::from_unix(1000))
+}
+
+fn rng() -> HmacDrbg<crate::hash::Sha256> {
+    HmacDrbg::new(b"RFC 9881", b"keys", &[])
+}
+
+#[test]
+fn containers_preserve_the_set_and_the_strict_public_field() {
+    let mut source = rng();
+    for (set, id) in SETS {
+        let key = PrivateKey::try_generate(set, &mut source).unwrap();
+        let spki = key.public_key().to_spki_der();
+        let public = AnyPublicKey::from_spki_der(&spki).unwrap();
+        assert_eq!(public.to_spki_der(), spki);
+        assert_eq!(
+            AnyPublicKey::from_spki_pem(&public.to_spki_pem())
+                .unwrap()
+                .to_spki_der(),
+            spki
+        );
+        let encoded = key.to_pkcs8_der();
+        let load = |pem: &str| {
+            AnyPrivateKey::from_pkcs8_pem(pem, Pkcs8ReadOptions::new().password(b"password"))
+        };
+        let pem = pem_encode("PRIVATE KEY", &encoded);
+        let private = load(&pem).unwrap();
+        assert_eq!(
+            private.cert_signer().unwrap().public_key().to_spki_der(),
+            spki
+        );
+        let alg = SignatureAlgId::MlDsa(set).algorithm_identifier();
+        let expanded = encode_octet_string(key.expanded_bytes());
+        let container = |public| {
+            encode_sequence(
+                &[
+                    encode_integer(&[1]),
+                    alg.clone(),
+                    encode_octet_string(&expanded),
+                    public,
+                ]
+                .concat(),
+            )
+        };
+        let mut encrypt = |der: &[u8]| {
+            pbes2::encrypt_pem(
+                der,
+                b"password",
+                &pbes2::Pbes2Params {
+                    kdf: pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+                    cipher: pbes2::CipherChoice::Aes256Gcm,
+                    salt_len: 16,
+                },
+                &mut source,
+            )
+            .unwrap()
+        };
+        let bits = key.public_key().as_bytes();
+        let implicit = crate::der::encode_tlv(0x81, &[&[0][..], bits].concat());
+        let explicit = encode_context(1, &encode_bit_string(bits));
+        let AnyPrivateKey::MlDsa(read) = load(&encrypt(&container(implicit))).unwrap() else {
+            panic!()
+        };
+        assert_eq!(read.expanded_bytes(), key.expanded_bytes());
+        assert!(read.seed().is_none());
+        assert!(load(&encrypt(&container(explicit))).is_err());
+        assert_eq!(find_by_oid(set.oid()).unwrap().id(), id);
+    }
+}
+
+#[test]
+fn registry_checks_the_set_even_without_policy() {
+    for (set, id) in SETS {
+        let key = PrivateKey::from_seed(set, &[7; 32]);
+        let public = CertSigner::MlDsa(&key).public_key();
+        let sig = key.try_sign(&mut rng(), b"message").unwrap();
+        let policy = SignaturePolicy::empty()
+            .permit(id)
+            .with_min_rsa_bits(u32::MAX);
+        for (other, operation) in SETS {
+            let alg = SignatureAlgorithmIdentifier::from_oid(other.oid());
+            let entry = find_by_id(operation);
+            let only = SignaturePolicy::empty().permit(operation);
+            for usage in [Use::Chain, Use::Handshake] {
+                assert_eq!(only.admit_key(usage, &public).is_ok(), set == other);
+            }
+            assert_eq!(
+                entry.verify(&public, b"message", &sig).is_ok(),
+                set == other
+            );
+            assert_eq!(public.signature_algorithm(&alg).is_some(), set == other);
+            assert_eq!(policy.permits(Use::Chain, entry, &public), set == other);
+            assert!(entry.verify(&public, b"changed", &sig).is_err());
+            assert!(
+                SignatureAlgorithmIdentifier::from_der(&algorithm_identifier(other.oid(), true))
+                    .is_err()
+            );
+        }
+        assert!(policy.permits_some(Use::Chain, id));
+        for default in [SignaturePolicy::modern(), SignaturePolicy::private()] {
+            for usage in [Use::Chain, Use::Handshake] {
+                assert!(default.admit_key(usage, &public).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn loopback_draws_signing_randomness_from_the_supplied_rng() {
+    struct LastDraw(usize);
+    impl CryptoRng for LastDraw {}
+    impl RngCore for LastDraw {
+        fn fill_bytes(&mut self, _: &mut [u8]) {
+            panic!()
+        }
+        fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+            self.0 += 1;
+            if self.0 == 3 {
+                return Err(RngError::Unavailable);
+            }
+            out.fill(7);
+            Ok(())
+        }
+    }
+    for (set, _) in SETS {
+        let make = Certificate::loopback_mldsa_with_rng;
+        assert!(matches!(
+            make(set, &validity(), &[], &mut LastDraw(0)),
+            Err(Error::Entropy(RngError::Unavailable))
+        ));
+        let (cert, key) =
+            Certificate::loopback_mldsa_with_rng(set, &validity(), &["host.test"], &mut rng())
+                .unwrap();
+        cert.verify_signature_with(&AnyPublicKey::MlDsa(key.public_key().clone()))
+            .unwrap();
+        assert_eq!(cert.subject_alt_names().unwrap(), ["host.test"]);
+    }
+}
+
+#[test]
+fn mixed_issuance_and_revocation() {
+    let ca = DistinguishedName::common_name("authority");
+    let ee = DistinguishedName::common_name("host.test");
+    let ec = crate::test_util::p384_key(b"mixed");
+    let ec = CertSigner::Ecdsa(&ec);
+    let now = Time::from_unix(100);
+    for (set, id) in SETS {
+        let private = PrivateKey::from_seed(set, &[2; 32]);
+        let ml = CertSigner::MlDsa(&private);
+        let policy = SignaturePolicy::private().permit(id);
+        for (issuer, subject) in [(&ml, &ec), (&ec, &ml)] {
+            let root =
+                Certificate::self_signed_general(issuer, &ca, &validity(), 1, true, &[]).unwrap();
+            let csr = CertificationRequest::create(subject, &ee, &["host.test"]).unwrap();
+            let leaf =
+                Certificate::issue_from_csr(issuer, &ca, &csr, &validity(), 2, false).unwrap();
+            let mut roots = RootCertStore::new();
+            roots.add_der(root.to_der().to_vec()).unwrap();
+            let chain = [leaf.to_der().to_vec()];
+            let verifier = CertificatePolicy::new(roots);
+            assert!(verifier.verify_server_path(&chain, &now).is_err());
+            let verifier = verifier.with_signature_policy(policy.clone());
+            verifier.verify_server_path(&chain, &now).unwrap();
+            let mut builder = CrlBuilder::new(&ca, now.clone(), None);
+            builder.revoke(&[2], now.clone(), None);
+            let crl = builder.sign(issuer).unwrap();
+            crl.verify_signature_with(&issuer.public_key()).unwrap();
+            let mut lists = CrlStore::new();
+            lists.add(crl).unwrap();
+            let error = verifier
+                .with_crls(lists)
+                .verify_server_path(&chain, &now)
+                .unwrap_err();
+            assert_eq!(
+                error.certificate().unwrap().reason(),
+                &CertificateReason::Revoked
+            );
+            let options = OcspCheckOptions::new(&policy, &now);
+            let response = || OcspResponseBuilder::good(&leaf, &root, now.clone(), None).unwrap();
+            let good = response().sign(issuer).unwrap();
+            assert_eq!(
+                good.check_for_cert_with_options(&leaf, &root, &options),
+                Ok(OcspCertStatus::Good)
+            );
+            let responder = Certificate::issue_with_extensions(
+                issuer,
+                &ca,
+                &ee,
+                &subject.public_key(),
+                &validity(),
+                3,
+                &[
+                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+                    extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+                ],
+            )
+            .unwrap();
+            let delegated = response()
+                .delegated_responder_cert(responder.to_der().to_vec())
+                .sign(subject)
+                .unwrap();
+            assert_eq!(
+                delegated.check_for_cert_with_options(&leaf, &root, &options),
+                Ok(OcspCertStatus::Good)
+            );
+            assert!(delegated.check_for_cert(&leaf, &root, &now).is_err());
+            assert_eq!(
+                delegated
+                    .verify_signature_with_policy(&subject.public_key(), &SignaturePolicy::empty()),
+                Err(OcspCheckError::SignaturePolicy)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
+    use KeyUsageBit::*;
+    use KeyUsageBits as Ku;
+    let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[4; 32]);
+    let issuer = CertSigner::MlDsa(&key);
+    let name = DistinguishedName::common_name("issuer");
+    let certificate = |usage| {
+        Certificate::self_signed_with_extensions(
+            &issuer,
+            &name,
+            &validity(),
+            1,
+            &[
+                extension::basic_constraints(true, None),
+                extension::key_usage(usage),
+            ],
+        )
+        .unwrap()
+        .to_der()
+        .to_vec()
+    };
+    let legal = Ku::DIGITAL_SIGNATURE | Ku::KEY_CERT_SIGN;
+    let mut roots = RootCertStore::new();
+    roots.add_der(certificate(legal)).unwrap();
+    let policy = SignaturePolicy::empty().permit(AlgorithmId::MlDsa44);
+    let verify = CertificatePolicy::new(roots).with_signature_policy(policy);
+    for (bits, bit) in [
+        (Ku::KEY_ENCIPHERMENT, KeyEncipherment),
+        (Ku::DATA_ENCIPHERMENT, DataEncipherment),
+        (Ku::KEY_AGREEMENT, KeyAgreement),
+        (Ku::ENCIPHER_ONLY, EncipherOnly),
+        (Ku::DECIPHER_ONLY, DecipherOnly),
+    ] {
+        let bad = certificate(legal | bits);
+        assert!(RootCertStore::new().add_der(bad.clone()).is_err());
+        let error = verify
+            .verify_server_path(&[bad], &Time::from_unix(100))
+            .unwrap_err();
+        assert_eq!(
+            error.certificate().unwrap().reason(),
+            &CertificateReason::ForbiddenKeyUsage(bit)
+        );
+    }
+}
+
+#[test]
+fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
+    let key = PrivateKey::from_seed(ParameterSet::MlDsa65, &[3; 32]);
+    let signer = CertSigner::MlDsa(&key);
+    let public = signer.public_key();
+    let ca = DistinguishedName::common_name("authority");
+    let ee = DistinguishedName::common_name("leaf");
+    let root = Certificate::self_signed_general(&signer, &ca, &validity(), 1, true, &[]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(root.to_der().to_vec()).unwrap();
+    let policy = SignaturePolicy::empty()
+        .permit(AlgorithmId::MlDsa44)
+        .permit(AlgorithmId::MlDsa65);
+    let verifier = CertificatePolicy::new(roots).with_signature_policy(policy.clone());
+    let now = Time::from_unix(100);
+    let sign = |bytes: &[u8], change| {
+        let mut message = bytes.to_vec();
+        if change {
+            message.push(0);
+        }
+        key.try_sign(&mut rng(), &message).unwrap()
+    };
+    for (set, change, reason) in [
+        (ParameterSet::MlDsa65, false, None),
+        (
+            ParameterSet::MlDsa65,
+            true,
+            Some(CertificateReason::InvalidSignature),
+        ),
+        (
+            ParameterSet::MlDsa44,
+            false,
+            Some(CertificateReason::UnsupportedAlgorithm),
+        ),
+    ] {
+        let alg = SignatureAlgId::MlDsa(set);
+        let cert = Certificate::prepare(alg, &ca, &ee, &public, &validity(), 2, &[]).unwrap();
+        let sig = sign(cert.tbs(), change);
+        let leaf = cert.finish(&sig);
+        let result = verifier.verify_server_path(&[leaf.to_der().to_vec()], &now);
+        assert_eq!(
+            result
+                .err()
+                .map(|err| err.certificate().unwrap().reason().clone()),
+            reason
+        );
+
+        let list = CrlBuilder::new(&ca, now.clone(), None)
+            .prepare(alg)
+            .unwrap();
+        let sig = sign(list.tbs(), change);
+        let crl = list.finish(&sig).unwrap();
+        assert_eq!(crl.verify_signature_with(&public).is_ok(), reason.is_none());
+
+        let response = OcspResponseBuilder::good(&leaf, &root, now.clone(), None)
+            .unwrap()
+            .prepare(alg)
+            .unwrap();
+        let sig = sign(response.tbs(), change);
+        let response = response.finish(&sig);
+        assert_eq!(
+            response
+                .verify_signature_with_policy(&public, &policy)
+                .is_ok(),
+            reason.is_none()
+        );
+    }
+}

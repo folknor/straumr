@@ -1,5 +1,5 @@
 //! A signing key for issuing certificates and certification requests - RSA
-//! (PKCS#1 v1.5 or PSS) or ECDSA.
+//! (PKCS#1 v1.5 or PSS), ECDSA or pure ML-DSA.
 
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use alloc::vec::Vec;
@@ -19,16 +19,11 @@ use crate::rsa::BoxedRsaPrivateKey;
 /// signs `ecdsa-with-SHAxxx` with the hash matched to the curve (P-256 →
 /// SHA-256, P-384 → SHA-384, P-521 → SHA-512).
 ///
-/// Every variant signs **deterministically** through the public issuance
-/// APIs (`Certificate::self_signed_general`, `issue_general`, the CSR / CRL /
-/// OCSP builders): RSA PKCS#1 v1.5 is deterministic by
-/// construction, ECDSA derives its nonce per RFC 6979, and RSA-PSS derives
-/// its salt from the key's modulus and the message (the salt is public - a
-/// verifier recovers it - so it needs no fresh randomness). No RNG is
-/// threaded through certificate issuance; a caller that wants randomised
-/// signatures signs the TBS out-of-band (see
-/// [`SignatureAlgId`] and `Certificate::prepare`) and assembles the
-/// certificate with `Certificate::from_der`.
+/// RSA and ECDSA issuance is deterministic. ECDSA derives its nonce per
+/// RFC 6979 and PSS derives its public salt from the modulus and message.
+/// ML-DSA uses fresh randomness from [`crate::rng::OsRng`] for each signature.
+/// A failed draw or exhausted retries return [`Error::Entropy`]. For an
+/// external RNG, use [`SignatureAlgId`] with the two-phase issuance APIs.
 #[non_exhaustive]
 pub enum CertSigner<'a> {
     /// An RSA signing key, signing PKCS#1 v1.5 over SHA-256; the subject
@@ -47,6 +42,8 @@ pub enum CertSigner<'a> {
     RsaPss(&'a BoxedRsaPrivateKey, HashId),
     /// An ECDSA signing key.
     Ecdsa(&'a BoxedEcdsaPrivateKey),
+    /// An ML-DSA signing key with its own parameter set.
+    MlDsa(&'a crate::mldsa::PrivateKey),
 }
 
 /// The signature algorithm of an externally held (TPM/HSM) CA key.
@@ -92,6 +89,8 @@ pub enum SignatureAlgId {
     EcdsaSha384,
     /// `ecdsa-with-SHA512`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
     EcdsaSha512,
+    /// Pure ML-DSA over the TBS bytes with empty context. Supply the raw signature.
+    MlDsa(crate::mldsa::ParameterSet),
 }
 
 impl SignatureAlgId {
@@ -107,6 +106,7 @@ impl SignatureAlgId {
             SignatureAlgId::EcdsaSha256 => oid::ECDSA_WITH_SHA256,
             SignatureAlgId::EcdsaSha384 => oid::ECDSA_WITH_SHA384,
             SignatureAlgId::EcdsaSha512 => oid::ECDSA_WITH_SHA512,
+            Self::MlDsa(set) => set.oid(),
         }
     }
 
@@ -148,8 +148,7 @@ fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
 /// the digest. The salt is derived (HMAC-DRBG) from the public modulus and
 /// the message: PSS's security does not rest on salt secrecy or
 /// unpredictability - a verifier recovers the salt from the signature - so
-/// a public, message-bound derivation keeps issuance deterministic like
-/// every other [`CertSigner`] variant without weakening the signature.
+/// a public, message-bound derivation keeps PSS issuance deterministic.
 fn sign_pss_deterministic<D: Digest>(
     key: &BoxedRsaPrivateKey,
     tbs: &[u8],
@@ -171,6 +170,7 @@ impl CertSigner<'_> {
         match self {
             Self::Rsa(_) => SignatureAlgId::RsaPkcs1Sha256,
             Self::RsaPss(_, hash) => return rsassa_pss_algid(*hash),
+            Self::MlDsa(k) => SignatureAlgId::MlDsa(k.parameter_set()),
             Self::Ecdsa(k) => match k.curve().natural_hash() {
                 HashId::Sha256 => SignatureAlgId::EcdsaSha256,
                 HashId::Sha384 => SignatureAlgId::EcdsaSha384,
@@ -189,6 +189,9 @@ impl CertSigner<'_> {
                 HashId::Sha384 => sign_pss_deterministic::<Sha384>(k, tbs),
                 HashId::Sha512 => sign_pss_deterministic::<Sha512>(k, tbs),
             },
+            Self::MlDsa(k) => k
+                .try_sign(&mut crate::rng::OsRng, tbs)
+                .map_err(Error::Entropy),
             CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Ec)?.to_der()),
         }
     }
@@ -200,6 +203,7 @@ impl CertSigner<'_> {
             CertSigner::RsaPss(k, hash) => {
                 AnyPublicKey::RsaPss(k.public_key(), PssRestriction::for_hash(*hash))
             }
+            Self::MlDsa(k) => AnyPublicKey::MlDsa(k.public_key().clone()),
             CertSigner::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
         }
     }

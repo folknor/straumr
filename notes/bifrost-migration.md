@@ -157,7 +157,7 @@ them all. Its local lock file has tokio 1.54.1, socket2 0.6.5 and rustix 1.1.6, 
 
 For all projects. There is one policy for each role, which starts from a profile and can only be
 narrowed, but for its rule on issuers, and one configuration for each role. By default a client now
-offers the hybrid group, P-384, X25519 and P-256 in that order, with shares for the first two.
+offers X25519MLKEM768, P-384, X25519 and P-256 in that order, with shares for the first two.
 
 `Config` is `ClientConfig` or `ServerConfig`, and `ConfigBuilder` likewise:
 
@@ -296,8 +296,9 @@ What changed since, by the old name. The entries themselves are below.
   `HandshakeSigner` and `SignOp` have the signatures they had, but what they return as an error is
   wrapped in a `SignerFailure`, unless it is one already, and is no longer the connection's own. A signature from
   outside is checked before it is sent, and so is one by an RSA key of ours. A signer that fails
-  in `drive()`, or a wrong signature, queues `internal_error` for `pop()`; a `TlsStream` ends
-  without sending that.
+  in `drive()`, or a wrong signature, queues `internal_error` for `pop()`; a `TlsStream` sends
+  that at a server, and at a client ends without it. A signer that a `TlsStream` cannot wait for
+  is a `SignerFailed` as well, no longer a bare `io::Error`.
   `SignerFailure::new(cause)`
   converts into an `Error`, its `source()` is the cause, and two are equal only if they are the
   same failure. `drive()` with
@@ -343,11 +344,28 @@ What changed since, by the old name. The entries themselves are below.
 
 #### X.509 and keys
 
-- Certificates and `AnyPrivateKey` know nothing of ML-DSA.
+- `x509::AnyPrivateKey`, `AnyPublicKey`, `CertSigner` and `SignatureAlgId` gain
+  `MlDsa`. The descriptor takes a `mldsa::ParameterSet`. The key loaders accept
+  RFC 9881 SPKI and PKCS#8, including PEM and encrypted PKCS#8.
+  `x509::oid` adds `ID_ML_DSA_44`, `ID_ML_DSA_65` and `ID_ML_DSA_87`.
+- `Certificate::loopback_mldsa` and `loopback_mldsa_with_rng` take the set first.
+  The latter uses the supplied RNG throughout. ML-DSA issuance with `CertSigner`
+  uses OS randomness and can return `x509::Error::Entropy`.
+- `signature_registry::AlgorithmId` adds `MlDsa44`, `MlDsa65` and `MlDsa87`
+  (`ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`). Update exhaustive matches.
+  Opt in per set with `SignaturePolicy::permit` for offline chain checking.
+  TLS profiles still refuse all three. ML-DSA key usage is checked for each
+  role, including direct and delegated OCSP signatures.
 
 #### Groups and signatures of the handshake
 
-- ML-KEM-1024 is in no group, and no handshake is signed with ML-DSA.
+- TLS 1.3 adds `NamedGroup::Secp384r1MlKem1024` (`SecP384r1MLKEM1024`, `0x11ed`).
+  `NamedGroup::ALL` has five entries. No default changes. Select this group alone with
+  `ClientPolicy::private_p384_mlkem1024()` and `ServerPolicy::private_p384_mlkem1024()`.
+  `key_exchange_groups` cannot add it to another policy. Both ends must agree in advance.
+- A well-framed X25519MLKEM768 share of the wrong length now gives `IllegalParameter`
+  and alert 47, previously `Decode` and alert 50.
+- No handshake is signed with ML-DSA.
 
 ### straumr-http-core
 

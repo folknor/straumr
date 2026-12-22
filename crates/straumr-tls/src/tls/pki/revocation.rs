@@ -66,14 +66,23 @@ impl OcspResponse {
     /// [`OcspCheckError`] distinguishes signature and authorization
     /// failures from stale status, a missing row or a nonce mismatch.
     /// Policy gates both the response signature and any delegation.
+    /// For ML-DSA an issuer's key usage must allow signing responses
+    /// directly or signing the delegate's certificate, as applicable.
+    /// For classical issuers the caller establishes the issuer's key usage.
     pub fn check_for_cert_with_options(
         &self,
         leaf: &Certificate,
         issuer: &Certificate,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<OcspCertStatus, OcspCheckError> {
-        self.check_for_cert_with_issuer_info(leaf, issuer.subject_der()?, issuer.spki_der()?, opts)
-            .map(|verified| verified.status)
+        self.check_with_issuer(
+            leaf,
+            issuer.subject_der()?,
+            issuer.spki_der()?,
+            Some(issuer),
+            opts,
+        )
+        .map(|verified| verified.status)
     }
 
     /// [`check_for_cert_with_options`](Self::check_for_cert_with_options)
@@ -82,7 +91,8 @@ impl OcspResponse {
     /// DER TLV) and `issuer_spki_der` its `SubjectPublicKeyInfo` (full DER
     /// TLV), both byte-exact as encoded in the issuing certificate.
     ///
-    /// That is everything an OCSP check needs - the `CertID` hashes are
+    /// The caller must establish the issuer's key usage independently.
+    /// The `CertID` hashes are
     /// computed over the issuer Name TLV and the `subjectPublicKey` BIT STRING
     /// content (RFC 6960 §4.1.1), and the issuer key verifies the response
     /// (or a delegated responder certificate). It lets a relying party whose
@@ -100,10 +110,25 @@ impl OcspResponse {
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
+        self.check_with_issuer(leaf, issuer_name_der, issuer_spki_der, None, opts)
+    }
+
+    fn check_with_issuer(
+        &self,
+        leaf: &Certificate,
+        issuer_name_der: &[u8],
+        issuer_spki_der: &[u8],
+        issuer: Option<&Certificate>,
+        opts: &OcspCheckOptions<'_>,
+    ) -> Result<VerifiedStaple, OcspCheckError> {
         // Read and admitted by the same policy that judges the chain, so a
         // lowered RSA floor that verifies the chain also reads its issuer
         // here.
         let issuer_key = opts.policy.key_from_spki(Use::Chain, issuer_spki_der)?;
+        let usage = match (&issuer_key, issuer) {
+            (AnyPublicKey::MlDsa(_), Some(cert)) => cert.key_usage()?,
+            _ => KeyUsage::Absent,
+        };
         // The issuer's name as the certificate has it, for the `CertID` and beside
         // the other for the signer. A platform can pair two certificates whose
         // names are equal and encoded differently.
@@ -117,8 +142,10 @@ impl OcspResponse {
         };
         let mut signer = Err(OcspCheckError::ResponderId);
         for candidate in self.signers(&[issuer_name_der, issuer_name], issuer_spki_der)? {
-            signer = self
-                .authenticate(candidate, issuer_name_der, &issuer_key, opts, &mut charge)
+            signer = issuer_usage(&issuer_key, usage, candidate.is_some())
+                .and_then(|()| {
+                    self.authenticate(candidate, issuer_name_der, &issuer_key, opts, &mut charge)
+                })
                 .map(|cert| match cert {
                     None => OcspSigner::Issuer,
                     Some(cert) => OcspSigner::Delegated(cert.into_certificate()),
@@ -159,6 +186,9 @@ impl OcspResponse {
             fields: responder,
             key: responder_key,
         } = Certificate::decode_checked(embedded.der).map_err(OcspCheckError::from)?;
+        if responder_key.forbidden_usage(responder.usage).is_some() {
+            return Err(OcspCheckError::ResponderKeyUsage.into());
+        }
         check_responder(&responder, issuer_name_der, opts.now)?;
         // The responder cert chains back to the issuer (single hop - RFC 6960
         // §4.2.2.2 requires the delegation come from the same CA that issued
@@ -207,6 +237,26 @@ impl OcspResponse {
             &OcspCheckOptions::new(&policy, now).with_nonce(expected_nonce),
         )
     }
+}
+
+// An ML-DSA signature authorizing a responder is a certificate signature.
+// A response signed by the issuer itself has the responder's usage instead.
+fn issuer_usage(
+    key: &AnyPublicKey,
+    usage: KeyUsage,
+    delegated: bool,
+) -> Result<(), OcspCheckError> {
+    let role = if delegated {
+        CaRole::Intermediate
+    } else {
+        CaRole::OcspResponder
+    };
+    if matches!(key, AnyPublicKey::MlDsa(_))
+        && (key.forbidden_usage(usage).is_some() || !role.permits_usage(usage))
+    {
+        return Err(OcspCheckError::ResponderKeyUsage);
+    }
+    Ok(())
 }
 
 /// Whether a certificate has what a delegated responder of the CA named
@@ -324,6 +374,9 @@ pub(super) fn check_staple(
         .ok_or_else(|| check(OcspCheckError::InvalidTime))?;
     let opts = OcspCheckOptions::new(rules.policy, now).with_max_age(STAPLE_MAX_AGE);
     let judge = |signer: Option<Embedded<'_>>, work: &mut super::search::SignatureWork| {
+        // The memo is by key. Two certificates for that key may authorize
+        // different uses, so check this on every path outside the memo.
+        issuer_usage(issuer.key.key(), issuer.usage, signer.is_some()).map_err(check)?;
         let candidate = signer.map(|cert| cert.index);
         work.authenticate_staple(staple.entry, candidate, issuer.key.digest(), |charge| {
             response
@@ -525,6 +578,176 @@ mod ocsp_tests {
         .unwrap()
         .to_der()
         .to_vec()
+    }
+
+    #[test]
+    fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
+        use crate::mldsa::{ParameterSet, PrivateKey};
+        use crate::signature_registry::AlgorithmId;
+        use crate::x509::KeyUsageBits as Ku;
+        let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
+        let signer = CertSigner::MlDsa(&key);
+        let name = DistinguishedName::common_name("authority");
+        let authority = |usage| {
+            Certificate::self_signed_with_extensions(
+                &signer,
+                &name,
+                &validity(),
+                1,
+                &[
+                    extension::basic_constraints(true, None),
+                    extension::key_usage(usage),
+                ],
+            )
+            .unwrap()
+        };
+        let restricted = authority(Ku::KEY_CERT_SIGN);
+        let allowed = authority(Ku::KEY_CERT_SIGN | Ku::DIGITAL_SIGNATURE);
+        let leaf = Certificate::issue_general(
+            &signer,
+            &name,
+            &DistinguishedName::common_name("leaf"),
+            &signer.public_key(),
+            &validity(),
+            2,
+            false,
+            &[],
+        )
+        .unwrap();
+        let chain = [leaf.to_der().to_vec()];
+        let response = OcspResponseBuilder::good(&leaf, &allowed, now(), None)
+            .unwrap()
+            .sign(&signer)
+            .unwrap();
+        let policy = SignaturePolicy::empty().permit(AlgorithmId::MlDsa44);
+        let time = now();
+        let options = OcspCheckOptions::new(&policy, &time);
+        assert_eq!(
+            response.check_for_cert_with_options(&leaf, &restricted, &options),
+            Err(OcspCheckError::ResponderKeyUsage)
+        );
+        let roots = |certs: &[&Certificate]| {
+            let mut store = RootCertStore::new();
+            for cert in certs {
+                store.add_der(cert.to_der().to_vec()).unwrap();
+            }
+            store
+        };
+        let judge = |certs: &[&Certificate]| {
+            check_stapled_ocsp(&roots(certs), &chain, response.to_der(), &policy, &time)
+        };
+        assert!(judge(&[&restricted]).is_err());
+        judge(&[&restricted, &allowed]).unwrap();
+        judge(&[&allowed, &restricted]).unwrap();
+
+        // A successful path stops the search. Exercise a later restricted
+        // issuer explicitly against an already populated signature cache.
+        use super::super::search::{IssuerKey, SignatureWork};
+        let mut work = SignatureWork::new();
+        let issuer = IssuerKey::new(signer.public_key());
+        let leaf = Certificate::decode_fields(leaf.to_der()).unwrap();
+        let rules = Rules {
+            roots: &roots(&[&allowed, &restricted]),
+            crls: &CrlStore::new(),
+            time: CheckTime::At(&time),
+            policy: &policy,
+        };
+        let staple = Staple {
+            entry: 0,
+            response: Ok(response),
+        };
+        for cert in [&allowed, &restricted] {
+            let view = IssuerView {
+                name: cert.subject_der().unwrap(),
+                spki: cert.spki_der().unwrap(),
+                key: &issuer,
+                usage: cert.key_usage().unwrap(),
+                position: None,
+            };
+            let verdict = check_staple(&staple, &leaf, &view, &rules, &mut work);
+            assert_eq!(verdict.is_ok(), cert.to_der() == allowed.to_der());
+            assert_eq!(work.spent(), 1);
+        }
+    }
+
+    #[test]
+    fn mldsa_delegation_checks_both_certificates() {
+        use crate::mldsa::{ParameterSet, PrivateKey};
+        use crate::signature_registry::AlgorithmId;
+        use crate::x509::{KeyUsageBits as Ku, oid};
+        let ca = PrivateKey::from_seed(ParameterSet::MlDsa44, &[1; 32]);
+        let delegate = PrivateKey::from_seed(ParameterSet::MlDsa65, &[2; 32]);
+        let signer = CertSigner::MlDsa(&ca);
+        let responder = CertSigner::MlDsa(&delegate);
+        let name = DistinguishedName::common_name("authority");
+        let policy = SignaturePolicy::empty()
+            .permit(AlgorithmId::MlDsa44)
+            .permit(AlgorithmId::MlDsa65);
+        let time = now();
+        let options = OcspCheckOptions::new(&policy, &time);
+        let failure = Err(OcspCheckError::ResponderKeyUsage);
+        for (ca_usage, usage, expected) in [
+            (
+                Ku::KEY_CERT_SIGN,
+                Ku::DIGITAL_SIGNATURE,
+                Ok(OcspCertStatus::Good),
+            ),
+            (
+                Ku::DIGITAL_SIGNATURE,
+                Ku::DIGITAL_SIGNATURE,
+                failure.clone(),
+            ),
+            (
+                Ku::KEY_CERT_SIGN,
+                Ku::DIGITAL_SIGNATURE | Ku::KEY_AGREEMENT,
+                failure,
+            ),
+        ] {
+            let root = Certificate::self_signed_with_extensions(
+                &signer,
+                &name,
+                &validity(),
+                1,
+                &[
+                    extension::basic_constraints(true, None),
+                    extension::key_usage(ca_usage),
+                ],
+            )
+            .unwrap();
+            let leaf = Certificate::issue_general(
+                &signer,
+                &name,
+                &DistinguishedName::common_name("leaf"),
+                &signer.public_key(),
+                &validity(),
+                2,
+                false,
+                &[],
+            )
+            .unwrap();
+            let cert = Certificate::issue_with_extensions(
+                &signer,
+                &name,
+                &DistinguishedName::common_name("delegate"),
+                &responder.public_key(),
+                &validity(),
+                3,
+                &[
+                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+                    extension::key_usage(usage),
+                ],
+            )
+            .unwrap();
+            let response = OcspResponseBuilder::good(&leaf, &root, now(), None)
+                .unwrap()
+                .delegated_responder_cert(cert.to_der().to_vec())
+                .sign(&responder)
+                .unwrap();
+            assert_eq!(
+                response.check_for_cert_with_options(&leaf, &root, &options),
+                expected
+            );
+        }
     }
 
     struct Pki {

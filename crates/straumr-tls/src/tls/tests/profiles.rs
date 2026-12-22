@@ -10,8 +10,9 @@ use super::super::translate::{ClientEngines, ServerEngine, ServerEngines};
 use super::options::{HOST, now, roots_of, validity};
 use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
 use crate::hash::{Sha256, Sha384, Sha512};
+use crate::mldsa::{ParameterSet, PrivateKey};
 use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
-use crate::tls::NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+use crate::tls::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519MlKem768};
 use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
 use crate::tls::SupportedCipherSuite as Suite;
 use crate::tls::codec::{self, NamedGroup as Wire, hs_type};
@@ -44,6 +45,7 @@ enum Policy {
     NoCurve256,
     Hybrid,
     Private,
+    PrivateP384,
 }
 use Policy::*;
 
@@ -70,6 +72,7 @@ macro_rules! narrowed {
                 .no_256_bit_key_exchange(),
             Hybrid => public().hybrid_only(),
             Private => $policy::private(),
+            PrivateP384 => $policy::private_p384_mlkem1024(),
         }
     }};
 }
@@ -88,7 +91,7 @@ impl Policy {
     fn ways(self) -> &'static [(ProtocolVersion, &'static [ProtocolVersion])] {
         const NEW: (ProtocolVersion, &[ProtocolVersion]) = (TLSv1_3, &[TLSv1_3]);
         match self {
-            Hybrid | Private => &[NEW],
+            Hybrid | Private | PrivateP384 => &[NEW],
             _ => &[
                 NEW,
                 (TLSv1_3, &[TLSv1_2, TLSv1_3]),
@@ -103,7 +106,7 @@ impl Policy {
         match self {
             Public | StrictIssuers | NoExchange | Hybrid => &[P256, P384, Rsa],
             NoAuth | NoCurve256 => &[P384, Rsa],
-            Private => &[P384],
+            Private | PrivateP384 => &[P384],
         }
     }
 }
@@ -116,18 +119,31 @@ enum Kind {
     P521,
     Rsa,
     Ed25519,
+    MlDsa(ParameterSet),
     /// No key for signatures at all.
     X25519Key,
 }
 use Kind::*;
 
-const KINDS: [Kind; 6] = [P256, P384, P521, Rsa, Ed25519, X25519Key];
+const KINDS: [Kind; 9] = [
+    P256,
+    P384,
+    P521,
+    Rsa,
+    Ed25519,
+    X25519Key,
+    MlDsa(ParameterSet::MlDsa44),
+    MlDsa(ParameterSet::MlDsa65),
+    MlDsa(ParameterSet::MlDsa87),
+];
 
 /// Somebody with a name and a key.
 struct Party {
     name: DistinguishedName,
     kind: Kind,
-    /// `None` for what nothing here can sign with.
+    /// An offline signer without a handshake scheme.
+    mldsa: Option<PrivateKey>,
+    /// A handshake signing key, when available.
     key: Option<SigningKey>,
 }
 
@@ -142,6 +158,13 @@ impl Party {
         Self {
             name: DistinguishedName::common_name(name),
             kind,
+            mldsa: match kind {
+                MlDsa(set) => Some(PrivateKey::from_seed(
+                    set,
+                    &crate::hash::sha256(name.as_bytes()),
+                )),
+                _ => None,
+            },
             key: match kind {
                 P256 => ecdsa(CurveId::P256),
                 P384 => ecdsa(CurveId::P384),
@@ -150,7 +173,7 @@ impl Party {
                     Some(SigningKey::Rsa(crate::test_util::rsa_test_key_b()))
                 }
                 Rsa => Some(SigningKey::Rsa(crate::test_util::rsa_test_key_a())),
-                Ed25519 | X25519Key => None,
+                Ed25519 | X25519Key | MlDsa(_) => None,
             },
         }
     }
@@ -160,6 +183,9 @@ impl Party {
     }
 
     fn signer(&self) -> Option<CertSigner<'_>> {
+        if let Some(key) = &self.mldsa {
+            return Some(CertSigner::MlDsa(key));
+        }
         self.key.as_ref().map(|key| match key {
             SigningKey::Ecdsa(key) => CertSigner::Ecdsa(key),
             SigningKey::Rsa(key) => CertSigner::Rsa(key),
@@ -244,7 +270,7 @@ impl Party {
             P384 => 0x0503,
             P521 => 0x0603,
             Rsa => 0x0804,
-            Ed25519 | X25519Key => unreachable!(),
+            Ed25519 | X25519Key | MlDsa(_) => unreachable!(),
         }
     }
 }
@@ -689,8 +715,8 @@ fn judge_issuers(of_servers: bool) {
                 (StrictIssuers, P256) => Err(Fault::at(Reason::P256Issuer, at).into()),
                 (Public | StrictIssuers | NoAuth | NoCurve256, P521 | Rsa) => Ok(()),
                 // The anchor is not looked at before it is tried, and then the algorithm
-                // comes first. Nothing here has RSA. ECDSA is there, but not with that key.
-                (Private, Rsa) if !intermediate => {
+                // comes first. No profile has ML-DSA and PRIVATE has no RSA.
+                (_, MlDsa(_)) | (Private, Rsa) if !intermediate => {
                     Err(Fault::at(Reason::DisallowedAlgorithm, 0).into())
                 }
                 _ => refused(Reason::DisallowedKey),
@@ -1084,6 +1110,21 @@ fn a_signature_counts_by_scheme_key_and_version() {
         ("pss", pss(PssRestriction::Unrestricted), rsa.key.clone()),
         ("x25519", x25519, None),
         (
+            "ml-dsa-44",
+            public(&party(MlDsa(ParameterSet::MlDsa44))),
+            None,
+        ),
+        (
+            "ml-dsa-65",
+            public(&party(MlDsa(ParameterSet::MlDsa65))),
+            None,
+        ),
+        (
+            "ml-dsa-87",
+            public(&party(MlDsa(ParameterSet::MlDsa87))),
+            None,
+        ),
+        (
             "pss256",
             pss(PssRestriction::for_hash(HashId::Sha256)),
             rsa.key.clone(),
@@ -1098,7 +1139,7 @@ fn a_signature_counts_by_scheme_key_and_version() {
         "rsa" => RSAE.contains(&scheme) || version == TLSv1_2 && PKCS1.contains(&scheme),
         "pss" => PSS.contains(&scheme),
         "pss256" => scheme == 0x0809,
-        "x25519" => false,
+        "x25519" | "ml-dsa-44" | "ml-dsa-65" | "ml-dsa-87" => false,
         curve if version == TLSv1_3 => {
             [("p256", 0x0403), ("p384", 0x0503), ("p521", 0x0603)].contains(&(curve, scheme))
         }
@@ -1169,6 +1210,7 @@ fn a_signature_counts_by_scheme_key_and_version() {
 fn client_groups(policy: Policy, version: ProtocolVersion) -> &'static [NamedGroup] {
     match (policy, version) {
         (Hybrid | Private, _) => &[X25519MlKem768],
+        (PrivateP384, _) => &[Secp384r1MlKem1024],
         (NoExchange | NoCurve256, TLSv1_3) => &[X25519MlKem768, Secp384r1],
         (NoExchange | NoCurve256, _) => &[Secp384r1],
         (_, TLSv1_3) => &[X25519MlKem768, Secp384r1, X25519, Secp256r1],
@@ -1182,12 +1224,12 @@ fn client_groups(policy: Policy, version: ProtocolVersion) -> &'static [NamedGro
 fn a_key_exchange_has_a_group_of_the_profile() {
     let ca = Party::new("ca", P384);
     let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES {
+    for policy in POLICIES.into_iter().chain([PrivateP384]) {
         for &(version, versions) in policy.ways() {
             let kind = if version == TLSv1_2 { Rsa } else { P384 };
             let identity = Party::new("server", kind).under(&ca);
             for group in NamedGroup::ALL {
-                if group == X25519MlKem768 && version == TLSv1_2 {
+                if matches!(group, X25519MlKem768 | Secp384r1MlKem1024) && version == TLSv1_2 {
                     continue;
                 }
                 let what = format!("{policy:?} {version:?} of {versions:?}: {group:?}");
@@ -1213,7 +1255,7 @@ fn a_key_exchange_has_a_group_of_the_profile() {
                     .versions(&[version])
                     .with_groups(&[group]);
                 let one = server(one, identity.clone()).build().unwrap();
-                let shared = matches!(group, X25519MlKem768 | Secp384r1);
+                let shared = matches!(group, X25519MlKem768 | Secp384r1MlKem1024 | Secp384r1);
                 let taken = client_groups(policy, version).contains(&group);
                 judge(&ours, &one, taken, version == TLSv1_3 && !shared);
 
@@ -1245,23 +1287,23 @@ fn share(group: u16) -> Vec<u8> {
             let key = crate::ec::x25519::X25519PrivateKey::try_generate(&mut rng).unwrap();
             key.public_key().as_bytes().to_vec()
         }
-        // Nothing here has X448, and that of the hybrid is too long for the message.
+        // Nothing here has X448, and the hybrids are too long for the message.
         _ => vec![9; 56],
     }
 }
 
 /// A server that names a group which is not in the offer, in each message that names one.
-/// The numbers are those of P-256, P-384, P-521, X25519, X448 and the hybrid.
+/// The numbers are those of P-256, P-384, P-521, X25519, X448 and the hybrids.
 #[test]
 fn a_server_cannot_choose_another_group() {
     use crate::tls::codec::{CipherSuite, ExtensionType, HRR_RANDOM, ServerHello};
     let ca = Party::new("ca", P384);
     let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES {
+    for policy in POLICIES.into_iter().chain([PrivateP384]) {
         for &(version, versions) in policy.ways() {
             let ours = client(policy.client(versions), &roots).build().unwrap();
             let offered = client_groups(policy, version);
-            for group in [0x17, 0x18, 0x19, 0x1d, 0x1e, 0x11ec] {
+            for group in [0x17, 0x18, 0x19, 0x1d, 0x1e, 0x11ec, 0x11ed] {
                 if offered.iter().any(|g| g.codepoint() == group) {
                     continue;
                 }
@@ -1274,6 +1316,7 @@ fn a_server_cannot_choose_another_group() {
                         codec::extension::find(&hello.extensions, ExtensionType::SUPPORTED_GROUPS);
                     let said = codec::extension::parse_supported_groups(said.unwrap()).unwrap();
                     assert_eq!(said.contains(&Wire(0x11ec)), versions.len() > 1, "{what}");
+                    assert!(!said.contains(&Wire(0x11ed)), "{what}");
                     let kind = if policy == NoAuth { Rsa } else { P384 };
                     let party = Party::new("leaf", kind);
                     let public = ServerPolicy::public().versions(&[version]);
@@ -1325,20 +1368,20 @@ fn a_server_cannot_choose_another_group() {
 fn a_server_asks_for_the_best_group_of_its_profile() {
     let ca = Party::new("ca", P384);
     let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES {
+    for policy in POLICIES.into_iter().chain([PrivateP384]) {
         let own = Party::new("server", P384).under(&ca);
         let server = server(policy.server(&[TLSv1_3]), own).build().unwrap();
         for shares in [&[Secp384r1][..], &[]] {
-            let sparing = ClientPolicy::public().first_shares(shares);
+            let best = client_groups(policy, TLSv1_3)[0];
+            let mut sparing = ClientPolicy::public().first_shares(shares);
+            if policy == PrivateP384 {
+                sparing = sparing.with_groups(&[best, Secp384r1]);
+            }
             let mut client = Connection::client(&client(sparing, &roots).build().unwrap()).unwrap();
             let out = run(&mut client, &mut Connection::server(&server));
             assert_eq!((out.client, out.server), (Ok(()), Ok(())));
             let info = client.handshake_info().unwrap();
-            assert_eq!(
-                (info.group, info.retried),
-                (X25519MlKem768, true),
-                "{policy:?}"
-            );
+            assert_eq!((info.group, info.retried), (best, true), "{policy:?}");
         }
     }
 }
@@ -1375,7 +1418,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
                 P256 if !strict => Ok(()),
                 P521 | Rsa if policy != Private => Ok(()),
                 P256 | P521 | Rsa => outside.clone(),
-                X25519Key => outside.clone(),
+                X25519Key | MlDsa(_) => outside.clone(),
                 // Its certificate has no key that can be read.
                 Ed25519 => Err(OcspCheckError::X509(
                     crate::x509::Error::UnsupportedAlgorithm,
@@ -1463,7 +1506,12 @@ fn the_exact_terms_of_each_server_profile() {
             terms
         });
         // The same for TLS 1.3, where the client has to open it first.
-        let ours = peer(TLSv1_3, &roots).build().unwrap();
+        let peer = if new.groups == [Wire(0x11ed)] {
+            client(ClientPolicy::private_p384_mlkem1024(), &roots)
+        } else {
+            peer(TLSv1_3, &roots)
+        };
+        let ours = peer.build().unwrap();
         let mut ours = ours.engines.tls13(ours.server_name.clone()).unwrap();
         let rng = super::ConfigRng::new(&server.engines.rng);
         let mut connection = crate::tls::conn::ServerConnection::new(Arc::clone(new), rng);
@@ -1538,6 +1586,10 @@ fn the_exact_terms_of_each_server_profile() {
         of(ServerPolicy::private(), P384),
         ((vec![0x11ec], new(), vec![0x0503], vec![0x0503]), None)
     );
+    assert_eq!(
+        of(ServerPolicy::private_p384_mlkem1024(), P384),
+        ((vec![0x11ed], new(), vec![0x0503], vec![0x0503]), None)
+    );
 }
 
 /// What cannot be is found by `build`, in either role, in whichever order it was asked for.
@@ -1554,6 +1606,29 @@ fn an_impossible_narrowing_builds_nothing() {
             for (policy, expected) in [
                 (public(), None),
                 (private(), None),
+                (
+                    $policy::private_p384_mlkem1024()
+                        .hybrid_only()
+                        .no_256_bit_key_exchange()
+                        .key_exchange_groups(&[Secp384r1MlKem1024]),
+                    None,
+                ),
+                (
+                    $policy::private_p384_mlkem1024().versions(&[TLSv1_2]),
+                    beyond(PolicySetting::Versions),
+                ),
+                (
+                    $policy::private_p384_mlkem1024().key_exchange_groups(&[X25519MlKem768]),
+                    beyond(PolicySetting::KeyExchangeGroups),
+                ),
+                (
+                    private().key_exchange_groups(&[Secp384r1MlKem1024]),
+                    beyond(PolicySetting::KeyExchangeGroups),
+                ),
+                (
+                    public().key_exchange_groups(&[Secp384r1MlKem1024]),
+                    beyond(PolicySetting::KeyExchangeGroups),
+                ),
                 (
                     private().versions(&[TLSv1_3, TLSv1_2]),
                     beyond(PolicySetting::Versions),
@@ -1635,10 +1710,27 @@ fn an_impossible_narrowing_builds_nothing() {
         (ClientPolicy::public(), X25519),
         (ClientPolicy::public(), Secp256r1),
         (ClientPolicy::private(), Secp384r1),
+        (ClientPolicy::private(), Secp384r1MlKem1024),
+        (ClientPolicy::public(), Secp384r1MlKem1024),
+        (ClientPolicy::private_p384_mlkem1024(), Secp384r1MlKem1024),
     ] {
         let refused = build(policy.first_shares(&[X25519MlKem768, group]));
         assert_eq!(refused, beyond(PolicySetting::FirstShares));
     }
+
+    let private = ClientPolicy::private_p384_mlkem1024().first_shares(&[Secp384r1MlKem1024]);
+    assert_eq!(build(private.clone()), None);
+    let unsafe_client = ClientConfig::builder(private).dangerously_accept_invalid_certificates();
+    assert_eq!(
+        unsafe_client.build().err(),
+        beyond(PolicySetting::UncheckedCertificates)
+    );
+    let relaxed = ServerConfig::builder(ServerPolicy::private_p384_mlkem1024(), own())
+        .require_extended_master_secret(false);
+    assert_eq!(
+        relaxed.build().err(),
+        beyond(PolicySetting::ExtendedMasterSecret)
+    );
 
     // A key outside claims another curve than it has. In either role that is not believed.
     let chain = vec![ca.leaf(&Party::new("outside", P256))];

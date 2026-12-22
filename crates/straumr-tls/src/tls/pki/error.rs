@@ -96,7 +96,7 @@ pub enum CertificateReason {
     NotCa,
     /// Its key usage lacks this bit, which its place in the path needs.
     MissingKeyUsage(KeyUsageBit),
-    /// Its key usage has this bit, which its place in the path rules out.
+    /// Its key usage has this bit, which its key or place in the path rules out.
     ForbiddenKeyUsage(KeyUsageBit),
     /// It is not meant for what it is used for. The built-in verification goes by
     /// the extended key usage, and a system need not say what it went by.
@@ -212,7 +212,7 @@ impl core::fmt::Display for CertificateReason {
             Self::RejectedIssuerCandidate(_) => "an issuer certificate the peer sent is unusable",
             Self::NotCa => "the issuer is not a CA",
             Self::MissingKeyUsage(_) => "the key usage does not allow what the key is used for",
-            Self::ForbiddenKeyUsage(_) => "the key usage is one for CAs",
+            Self::ForbiddenKeyUsage(_) => "the certificate asserts a forbidden key usage",
             Self::Purpose => "the certificate is not meant for this use",
             Self::CaExtensionOnLeaf => "the peer's own certificate has an extension for CAs",
             Self::ExactAnchorRequired => "the certificate would have to be trusted as itself",

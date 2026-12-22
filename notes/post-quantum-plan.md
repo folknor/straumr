@@ -34,7 +34,7 @@ what real peers need, and say plainly what that does not guarantee.**
 |---|---|---|---|
 | For | Both TLS endpoints are ours | Web, APIs and mail | Listeners others connect to; the `straumr-server` default |
 | Versions | TLS 1.3 | 1.3 and 1.2 | 1.3 and 1.2 |
-| Key exchange, in order | X25519MLKEM768 only; SecP384r1MLKEM1024 by explicit choice later | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
+| Key exchange, in order | X25519MLKEM768 alone by default, SecP384r1MLKEM1024 alone by explicit choice | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
 | First key shares | The hybrid | X25519MLKEM768 and P-384 | n/a |
 | Peer authentication | P-384 now; then P-384 or ML-DSA; then ML-DSA only | RSA from 2048 bits, P-256, P-384; ML-DSA once we have it | Certificate we present: P-384 when we generate it |
 | P-256 CA keys | Refused | Accepted until the default flips, see "The March deadline" | n/a |
@@ -88,7 +88,7 @@ what real peers need, and say plainly what that does not guarantee.**
 ## Work items, in order
 
 W1 and W2 are independent of each other. W3 comes before W4, so that W4 covers
-less. W5 needs W4. W6 and W7 can be built earlier, but join the profiles after W4.
+less. W5 needs W4. W6 joins the profiles after W4.
 
 ### W1. Better key exchange by default
 
@@ -131,7 +131,7 @@ See "Measurements to run alongside".
 The defaults of both roles, and what a client shares, are in
 `straumr-tls/src/tls/groups.rs`. The engines get lists that are resolved there, so W4
 only has to replace where those come from. `NamedGroup::ALL` is what is implemented
-and sets no default, so a group that W7 adds changes no offer.
+and sets no default, so adding a group changes no offer.
 
 Settled with the sparring partner:
 
@@ -405,7 +405,7 @@ It differs from the text above in this:
 - The bans on 256-bit authentication and on 256-bit key exchange are two. With one alone P-256
   still has its other use, and `hybrid_only` too says nothing of signatures.
 
-For W6 and W7: the groups and the signatures of each profile are listed one by one, so one that
+The groups and the signatures of each profile are listed one by one, so one that
 is added changes no profile. Suites are not: a profile has every suite of its versions. The
 tables of `profiles.rs` have to name what is added.
 
@@ -422,9 +422,8 @@ reports a hybrid key exchange and a permitted certificate on both sides.
 
 Remaining links in `notes/W6-design.md`:
 
-- Join `mldsa` and its PKCS#8 and SPKI codecs to the key and signature
-  registries, X.509, `CertificateVerify` in both directions, client
-  certificates, external signers, generated identities and private issuing.
+- Wire ML-DSA into TLS `CertificateVerify` in both directions, client
+  certificates, external signers and local TLS identities.
 - TLS 1.3 only. It must stay refused in TLS 1.2.
 - PRIVATE gains two modes: P-384 *or* ML-DSA, for the transition, and ML-DSA only.
   Supporting ML-DSA does not prove that a connection used it.
@@ -432,27 +431,12 @@ Remaining links in `notes/W6-design.md`:
 Done when:
 
 - It interoperates with OpenSSL both ways, with and without client certificates.
-- In the x509-limbo suite, the three plain ML-DSA cases validate. The other three
-  (bad signature, key encipherment, key agreement) are refused *for the right
-  reason*, not as unsupported.
 - Decoders are fuzzed, including the standalone key and signature decoders.
 - It runs on Sandy Bridge, and on a CPU with AVX2 but no AES-NI. One of our
   servers is such a machine.
 
 There are no public ML-DSA authorities yet, and Mozilla favours Merkle Tree
 Certificates for the web. This is for private connections first.
-
-### W7. SecP384r1MLKEM1024 in TLS 1.3
-
-Wire the ML-KEM-1024 types in `src/mlkem` into the handshake with P-384.
-Start with `src/tls/codec/primitives.rs` and `src/tls/groups.rs`, then the
-shares, retry and shared secret in `src/tls/conn/{client,server}.rs`.
-Check the P-384 point through `src/ec` and test both roles against OpenSSL,
-including malformed shares and a retry. Apply the same evidence standard as W6.
-Keep every profile's offer unchanged and cover this in `profiles.rs`.
-Whether PRIVATE should require the group is a separate decision.
-Strict CNSA 2.0 may want ML-KEM-1024 alone. Read
-`draft-becker-cnsa2-tls-profile` before deciding.
 
 ## The March deadline
 
@@ -531,7 +515,9 @@ not skip.
 None of these blocks W1, W2 or W3.
 
 1. When should PRIVATE require ML-DSA, with P-384 no longer accepted?
-2. Should PRIVATE move to the P-384 hybrid once W7 is done?
+2. Should PRIVATE default to SecP384r1MLKEM1024? Both policies offer it alone through
+   `private_p384_mlkem1024()` under [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html).
+   Strict CNSA 2.0 may want ML-KEM-1024 alone. Read `draft-becker-cnsa2-tls-profile` before deciding.
 3. When does PUBLIC drop standalone 256-bit key exchange? A published attack would
    settle it.
 4. Should mail delivery between servers (opportunistic STARTTLS) ever accept less

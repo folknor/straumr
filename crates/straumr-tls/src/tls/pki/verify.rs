@@ -164,6 +164,9 @@ pub(crate) fn platform_leaf(
 pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReason> {
     let fields = Certificate::decode_fields(der).map_err(CertificateReason::of_fields)?;
     let key = fields.subject_key().map_err(CertificateReason::of_key)?;
+    if let Some(bit) = key.forbidden_usage(fields.usage) {
+        return Err(CertificateReason::ForbiddenKeyUsage(bit));
+    }
     Ok(ParsedCert { key, fields })
 }
 
