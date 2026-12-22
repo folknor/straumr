@@ -172,13 +172,14 @@ fn a_refused_request_leaves_no_trace() {
             );
             let body = [plain(b"x-a", b"1"), plain(b"content-length", b"3")];
             assert_eq!(conn.send_request(&get(&body), true), Err(SendError::Body));
+            let bad = [plain(b"x-a", b"1"), plain(b"a", b"\x01")];
             let marked = RequestParts {
                 marks: ALL,
                 ..get(&bad)
             };
             assert_eq!(
                 conn.send_request(&marked, true),
-                Err(SendError::Field(Malformed::FieldName))
+                Err(SendError::Field(Malformed::FieldValue))
             );
         },
         |conn, _| {
@@ -208,9 +209,10 @@ fn a_refused_response_leaves_no_trace() {
                 status: status::EARLY_HINTS,
                 sensitive: true,
             };
+            let bad = [plain(b"x-a", b"1"), plain(b"a", b"\x01")];
             assert_eq!(
                 conn.send_headers(sid(3), marked, &bad, false),
-                Err(SendError::Field(Malformed::FieldName))
+                Err(SendError::Field(Malformed::FieldValue))
             );
         },
         |conn, round| {
@@ -239,6 +241,11 @@ fn refused_trailers_leave_no_trace() {
             assert_eq!(
                 conn.send_trailers(sid(3), &bad),
                 Err(SendError::Field(Malformed::ForbiddenTrailer))
+            );
+            let bad = [plain(b"x-a", b"1"), plain(b"a", b"\x7f")];
+            assert_eq!(
+                conn.send_trailers(sid(3), &bad),
+                Err(SendError::Field(Malformed::FieldValue))
             );
         },
         |conn, round| {

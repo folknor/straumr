@@ -49,6 +49,7 @@ rustix = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "test-util"] }
 async-channel.workspace = true
+socket2.workspace = true
 straumr-test-support.workspace = true
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }

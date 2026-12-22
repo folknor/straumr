@@ -289,13 +289,17 @@ mod tests {
         Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(60))
     }
 
+    /// A connect that is still under way is not one that succeeded, which
+    /// Windows makes easy to confuse.
     #[test]
     fn a_dead_address_gives_way() {
         let live = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // Bound, so that nobody else gets the port, and not listening.
+        let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+        let held = held.unwrap();
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        held.bind(&any.into()).unwrap();
+        let dead = held.local_addr().unwrap().as_socket().unwrap();
         let live = live.local_addr().unwrap();
         futures_lite::future::block_on(async {
             let start = Instant::now();

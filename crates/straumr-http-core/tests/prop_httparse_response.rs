@@ -8,10 +8,10 @@
 //! accept the same head: the same length, status, version, reason, and
 //! field list. A client and an intermediary that disagree on any of those
 //! are a response smuggling (desync) setup, so every disagreement is either
-//! a documented place where `http-net` is stricter (it refused, `httparse`
+//! a documented place where this crate is stricter (it refused, `httparse`
 //! accepted) or a bug.
 //!
-//! The one documented place where `http-net` accepts and `httparse` does
+//! The one documented place where this crate accepts and `httparse` does
 //! not is `HTTP/1.2` to `HTTP/1.9`, which RFC 9110 section 2.5 says to
 //! process as HTTP/1.1 and `httparse` refuses. A status line without the
 //! space after the code (`HTTP/1.1 200` CRLF) is accepted by both.
@@ -39,7 +39,7 @@ enum Ours {
     Incomplete,
 }
 
-/// The head as http-net reports it, `len` bytes of input long.
+/// The head as this crate reports it, `len` bytes of input long.
 fn head_of(resp: &ResponseHead<'_>, len: usize) -> Head {
     let raw = resp.raw();
     let line = raw.start_line().get(raw.bytes());
@@ -123,7 +123,7 @@ fn theirs(input: &[u8]) -> Theirs {
                 .iter()
                 // httparse removes leading whitespace from values but keeps
                 // trailing SP / HTAB; RFC 9110 section 5.5 says OWS around a
-                // value is not part of it, and http-net trims both ends. The
+                // value is not part of it, and this crate trims both ends. The
                 // trailing trim is a representation difference (what the
                 // view hands out), not a disagreement about where the field
                 // or the head ends, so it is normalised here.
@@ -155,7 +155,7 @@ fn has_later_minor_version(input: &[u8]) -> bool {
         && input[8] == b' '
 }
 
-/// Refusals where http-net is stricter than httparse on purpose, each with
+/// Refusals where this crate is stricter than httparse on purpose, each with
 /// the rule it enforces. An httparse-accepted input refused for any other
 /// reason is a failure. Two variants are documented only for one shape
 /// each, so the input and the head httparse read are needed to tell.
@@ -194,9 +194,9 @@ fn stricter_reason(e: PeerError, input: &[u8], theirs: &Head) -> Option<&'static
 enum Outcome {
     /// Both accepted the same head.
     Agreed,
-    /// http-net refused a head httparse accepted, for a documented reason.
+    /// this crate refused a head httparse accepted, for a documented reason.
     Stricter(PeerError),
-    /// http-net processed HTTP/1.2..1.9 as 1.1; httparse refused it.
+    /// this crate processed HTTP/1.2..1.9 as 1.1; httparse refused it.
     LaterMinor,
     /// Neither accepted a complete head.
     Neither,
@@ -210,7 +210,7 @@ fn compare(input: &[u8]) -> Result<Outcome, String> {
                 Ok(Outcome::Agreed)
             } else {
                 Err(format!(
-                    "heads differ for {}:\n http-net {a:?}\n httparse {b:?}",
+                    "heads differ for {}:\n this crate {a:?}\n httparse {b:?}",
                     show()
                 ))
             }
@@ -221,7 +221,7 @@ fn compare(input: &[u8]) -> Result<Outcome, String> {
             Ok(Outcome::LaterMinor)
         }
         (Ours::Head(a), other) => Err(format!(
-            "http-net accepted a head httparse did not ({}) for {}: {a:?}",
+            "this crate accepted a head httparse did not ({}) for {}: {a:?}",
             match other {
                 Theirs::Partial => "partial".to_string(),
                 Theirs::Refused(e) => format!("{e:?}"),
@@ -232,7 +232,7 @@ fn compare(input: &[u8]) -> Result<Outcome, String> {
         (Ours::Refused(e), Theirs::Head(b)) => match stricter_reason(e, input, &b) {
             Some(_) => Ok(Outcome::Stricter(e)),
             None => Err(format!(
-                "http-net refused with {e:?} a head httparse accepts: {}\n httparse {b:?}",
+                "this crate refused with {e:?} a head httparse accepts: {}\n httparse {b:?}",
                 show()
             )),
         },
@@ -404,8 +404,8 @@ fn test_every_single_byte_mutation_agrees_or_is_a_documented_refusal() {
 
 #[test]
 fn test_stricter_refusals_are_counted_by_variant() {
-    // Where http-net refuses what httparse accepts, grouped by variant: the
-    // published "where http-net is stricter than httparse" numbers for
+    // Where this crate refuses what httparse accepts, grouped by variant: the
+    // published "where this crate is stricter than httparse" numbers for
     // responses.
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     for input in single_mutations() {
@@ -455,7 +455,7 @@ fn test_stricter_refusals_are_counted_by_variant() {
 #[test]
 fn test_targeted_smuggling_shapes_never_disagree() {
     // Shapes that split a client from an intermediary in the wild. Either
-    // both accept the same head, or http-net refuses for a documented
+    // both accept the same head, or this crate refuses for a documented
     // reason.
     let inputs: &[&[u8]] = &[
         // Line endings.

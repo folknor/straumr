@@ -4,10 +4,9 @@
 //!
 //! Each row is one MUST or SHOULD statement relevant to this layer
 //! (paraphrased, with its section), and a check that runs it against
-//! `ServerConn` or `ClientConn`. Where http-net deliberately goes further
+//! `ServerConn` or `ClientConn`. Where this crate deliberately goes further
 //! than the RFC allows it to (a MAY it declines, a lenient option it does
-//! not take), the row says so and checks the stricter behaviour; the full
-//! list of such choices is in the strictness table of the plan.
+//! not take), the row says so and checks the stricter behaviour.
 //!
 //! One test runs every row and reports each failing row by section.
 
@@ -103,12 +102,12 @@ const ROWS: &[Row] = &[
     // ---- RFC 9112 section 2: message format --------------------------------
     Row {
         section: "RFC 9112 2.2",
-        statement: "a recipient MAY recognize a single LF as a line terminator (http-net declines: a bare LF is refused so every hop agrees on line ends)",
+        statement: "a recipient MAY recognize a single LF as a line terminator (this crate declines: a bare LF is refused so every hop agrees on line ends)",
         check: || expect_error(b"GET / HTTP/1.1\nHost: a\r\n\r\n", PeerError::BareLf),
     },
     Row {
         section: "RFC 9112 2.2",
-        statement: "a bare CR in a protocol element MUST be treated as invalid or replaced by SP (http-net: invalid)",
+        statement: "a bare CR in a protocol element MUST be treated as invalid or replaced by SP (this crate: invalid)",
         check: || expect_error(b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", PeerError::BareCr),
     },
     Row {
@@ -123,7 +122,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         section: "RFC 9112 2.2",
-        statement: "whitespace between the start-line and the first field: the recipient MUST reject the message or consume the line without processing it (http-net: rejects)",
+        statement: "whitespace between the start-line and the first field: the recipient MUST reject the message or consume the line without processing it (this crate: rejects)",
         check: || expect_error(b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", PeerError::ObsFold),
     },
     Row {
@@ -282,7 +281,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         section: "RFC 9112 5.2",
-        statement: "a server that receives obs-fold MUST reject the message or replace each fold with SP (http-net: rejects)",
+        statement: "a server that receives obs-fold MUST reject the message or replace each fold with SP (this crate: rejects)",
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n 2\r\n\r\n",
@@ -292,7 +291,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         section: "RFC 9110 5.5",
-        statement: "field values containing CR, LF, or NUL are invalid and MUST be rejected or replaced (http-net: rejects)",
+        statement: "field values containing CR, LF, or NUL are invalid and MUST be rejected or replaced (this crate: rejects)",
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n",
@@ -322,7 +321,7 @@ const ROWS: &[Row] = &[
     // ---- RFC 9112 section 6: framing --------------------------------------
     Row {
         section: "RFC 9112 6.1",
-        statement: "Content-Length together with Transfer-Encoding: a server MAY reject it as a smuggling attempt, and MUST close the connection after responding (http-net: rejects)",
+        statement: "Content-Length together with Transfer-Encoding: a server MAY reject it as a smuggling attempt, and MUST close the connection after responding (this crate: rejects)",
         check: || {
             expect_error(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", PeerError::ConflictingFraming)
         },
@@ -339,7 +338,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         section: "RFC 9112 6.1",
-        statement: "a sender MUST NOT apply chunked more than once (http-net refuses a message that does)",
+        statement: "a sender MUST NOT apply chunked more than once (this crate refuses a message that does)",
         check: || {
             expect_error(
                 b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",

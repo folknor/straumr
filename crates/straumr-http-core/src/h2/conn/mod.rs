@@ -9,16 +9,17 @@
 //! comes out of [`output`](ServerConn::output). The connection answers
 //! `SETTINGS`, `PING`, and flow control itself.
 //!
-//! Requests arrive as http-net's [`OwnedRequestHead`]:
+//! Requests arrive as an [`OwnedRequestHead`]:
 //! the same type and accessors an HTTP/1.1 request has, built by writing the
-//! HTTP/2 request out as HTTP/1.1 and parsing it with http-net, so the same
+//! HTTP/2 request out as HTTP/1.1 and parsing it with
+//! [`parse_request_head`](crate::parse_request_head), so the same
 //! strictness applies to both. The section it was built from comes with it, as
 //! it does with every other head, for what that rendering loses: see
 //! [`Event::Request`].
 //!
 //! ## Budgets
 //!
-//! Every attack in the plan's threat table has a budget here, and none
+//! What a peer can make this side do has a budget, and none of them
 //! needs a clock: each weighs what the peer costs against the work it asked
 //! for. See [`Config`] for the defaults and what each one costs. The one
 //! clock is opt-in: the [adaptive window](Config::adaptive_window) reads the
@@ -378,7 +379,7 @@ pub enum Event<'a> {
     Request {
         /// The stream to answer on.
         stream: StreamId,
-        /// The head, as http-net's type. Its framing says whether a body
+        /// The head, as an HTTP/1.1 one. Its framing says whether a body
         /// follows: none, a `content-length`, or chunked (a body of unknown
         /// length; HTTP/2 itself has no chunked encoding).
         ///

@@ -1,4 +1,4 @@
-//! Sans-IO h2-net engine.
+//! Sans-IO HTTP/2 engine.
 
 pub mod conn;
 mod error;

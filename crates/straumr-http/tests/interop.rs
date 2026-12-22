@@ -407,10 +407,15 @@ lines.on("close",()=>process.exit(0))
             .into(),
             ..peer.config()
         };
-        assert!(matches!(
-            BlockingClient::new(cfg.clone()).send(peer.get("/")),
-            Err(e) if e.kind() == ErrorKind::OriginCertificate(AlertDescription::UnknownCa)
-        ));
+        // Not the default policy: with `native-roots` that needs a bundle of
+        // the system's, and Windows has none, which is another failure.
+        let mozilla = TlsPolicy::with_roots(RootCertStore::mozilla());
+        cfg.connector = Arc::new(Direct(mozilla));
+        let refused = BlockingClient::new(cfg.clone()).send(peer.get("/"));
+        assert_eq!(
+            refused.err().map(|e| e.kind()),
+            Some(ErrorKind::OriginCertificate(AlertDescription::UnknownCa))
+        );
         cfg.connector = Arc::new(Direct(TlsPolicy::with_roots(roots.clone())));
         let c = BlockingClient::new(cfg.clone());
         assert!(matches!(

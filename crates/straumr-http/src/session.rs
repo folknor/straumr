@@ -705,6 +705,8 @@ struct Exchange<Upload> {
     success: bool,
     chunk: Vec<u8>,
     pos: usize,
+    /// The reader has given its end, and is not asked again.
+    read: bool,
     /// The upload is held back until this passes or the peer says to go on.
     waiting: Option<Deadline>,
     head_end: Deadline,
@@ -747,6 +749,7 @@ impl<Upload: Copy> Exchange<Upload> {
             upload,
             chunk: Vec::new(),
             pos: 0,
+            read: false,
             waiting,
             head_end,
             idle_end: Deadline::after(now, cfg.idle_timeout),
@@ -761,11 +764,16 @@ impl<Upload: Copy> Exchange<Upload> {
         self.upload.is_some() || self.tail > 0
     }
 
-    // A blocked window is Pending.
+    // A blocked window is Pending, and so is a request that is about to fail:
+    // it does not get any further then, or even complete. Past the head
+    // timeout its answer can still lie ready, and past that of a ping the sign
+    // of life. The reader is the caller's and can take a while, so what it
+    // gives is held to the same.
     fn poll_upload<E: Engine<Upload = Upload>>(
         &mut self,
         cx: &mut Context<'_>,
         wire: &mut E,
+        time: &dyn Fn() -> Instant,
     ) -> Poll<Result<usize>> {
         let Some((upload, reader)) = &mut self.upload else {
             return Poll::Pending;
@@ -773,16 +781,34 @@ impl<Upload: Copy> Exchange<Upload> {
         if self.waiting.is_some() || wire.output().len() >= BODY_BLOCK {
             return Poll::Pending;
         }
-        if self.pos == self.chunk.len() {
+        let end = if self.answered {
+            self.job.end
+        } else {
+            self.job.end.min(self.head_end)
+        };
+        let too_late = |wire: &E| {
+            let now = time();
+            end.passed(now) || wire.overdue(now)
+        };
+        if too_late(wire) {
+            return Poll::Pending;
+        }
+        if self.pos == self.chunk.len() && !self.read {
             self.chunk.resize(BODY_BLOCK, 0);
             self.pos = 0;
             match Pin::new(reader).poll_read(cx, &mut self.chunk) {
-                Poll::Ready(Ok(n)) => self.chunk.truncate(n),
+                Poll::Ready(Ok(n)) => {
+                    self.chunk.truncate(n);
+                    self.read = n == 0;
+                }
                 Poll::Pending => {
                     self.chunk.clear();
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(_)) => return Poll::Ready(Err(Error::new(ErrorKind::Upload))),
+            }
+            if too_late(wire) {
+                return Poll::Pending;
             }
         }
         // The end goes with the last byte of a known length: a reader gives
@@ -847,19 +873,32 @@ impl<Upload: Copy> Exchange<Upload> {
             request_headers: std::mem::take(&mut self.job.req.headers),
         })
     }
-    fn deadline(&self) -> (Deadline, ErrorKind) {
-        let mut t = (self.job.end, ErrorKind::TotalTimeout);
-        if !self.answered && self.head_end < t.0 {
-            t = (self.head_end, ErrorKind::HeadTimeout);
+    /// How long the exchange may go on without progress.
+    fn patience(&self) -> (Deadline, ErrorKind) {
+        let mut t = (Deadline::NEVER, ErrorKind::HeadTimeout);
+        if !self.answered {
+            t.0 = self.head_end;
         }
+        // The reader counts what it took before it shows that nothing is
+        // left. What it took since the last tick starts the time again there.
+        let pipe = self.job.pipe();
         if (self.answered || self.uploading())
             && self.idle_end < t.0
-            && self.job.pipe().buffered.load(SeqCst) == 0
+            && pipe.buffered.load(SeqCst) == 0
+            && pipe.released.load(SeqCst) == 0
         {
             t = (self.idle_end, ErrorKind::IdleTimeout);
         }
         t
     }
+}
+
+/// What came of [`Session::judge`].
+struct Verdict {
+    /// The next deadline it looks at.
+    next: Deadline,
+    /// An exchange was failed, or there is something new to write.
+    acted: bool,
 }
 
 // An adapter owns protocol state and reports only exchange-level events.
@@ -921,8 +960,13 @@ trait Engine: Send + 'static {
     fn response_end(&mut self, _excess: bool) -> Result<Option<Retirement>> {
         Ok(None)
     }
-    fn tick(&mut self, _now: Instant) -> Result<Deadline> {
+    /// As [`Session::judge`].
+    fn tick(&mut self, _asked: Instant, _now: Instant) -> Result<Deadline> {
         Ok(Deadline::NEVER)
+    }
+    /// The peer owes a sign of life, and is about to be given up without it.
+    fn overdue(&self, _now: Instant) -> bool {
+        false
     }
     fn output(&self) -> &[u8];
     fn before_write(&mut self) -> Result<()> {
@@ -959,7 +1003,8 @@ impl<E: Engine> Session<E> {
     }
     /// Take one request from the queue. Returns whether anything was done.
     fn take(&mut self, now: Instant) -> bool {
-        let room = self.wire.output().len() < BODY_BLOCK;
+        // A request that waits here can still be sent elsewhere.
+        let room = self.wire.output().len() < BODY_BLOCK && !self.wire.overdue(now);
         match self.cap.next(now, room) {
             Next::Idle => return false,
             // `tick` does it, before the queue is looked at again.
@@ -1114,12 +1159,14 @@ impl<E: Engine> Session<E> {
         self.update_capacity();
         Ok(())
     }
-    /// None once the session is done; otherwise the next deadline. When that
-    /// is never, nothing wakes the pump but its wakers: every input read
-    /// here that changes from outside (cancel, release, capacity, jobs)
-    /// wakes it, and every time-driven one is a deadline below.
+    /// What comes before any I/O, with the limits that hold whatever the peer
+    /// does. None once the session is done; otherwise the next deadline. When
+    /// that and the one of [`Self::judge`] are never, nothing wakes the pump
+    /// but its wakers: every input read in either that changes from outside
+    /// (cancel, release, capacity, jobs) wakes it, and every time-driven one
+    /// is a deadline.
     fn tick(&mut self, now: Instant) -> Result<Option<Deadline>> {
-        let mut next = self.wire.tick(now)?;
+        let mut next = Deadline::NEVER;
         let mut failed = Vec::new();
         if self.cap.take_reap() {
             let given_up = |(&key, x): (&E::Key, &Exchange<E::Upload>)| {
@@ -1137,12 +1184,11 @@ impl<E: Engine> Session<E> {
                 self.wire.release(key, n);
                 x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
             }
-            let (deadline, error) = x.deadline();
-            if deadline.passed(now) {
-                failed.push((key, Error::new(error)));
+            if x.job.end.passed(now) {
+                failed.push(key);
                 continue;
             }
-            next = next.min(deadline);
+            next = next.min(x.job.end);
             if let Some(wait) = x.waiting {
                 if wait.passed(now) {
                     x.waiting = None;
@@ -1151,8 +1197,8 @@ impl<E: Engine> Session<E> {
                 }
             }
         }
-        for (k, e) in failed {
-            self.end(k, None, Err(e));
+        for key in failed {
+            self.end(key, None, Err(Error::new(ErrorKind::TotalTimeout)));
         }
         if self.active.is_empty() {
             if self.cap.drained() {
@@ -1173,7 +1219,34 @@ impl<E: Engine> Session<E> {
         Ok(Some(next))
     }
 
-    fn uploads(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+    /// The limits on a peer that makes no progress: the head timeout, the idle
+    /// timeout and the pings. A pump that was held up may find them over while
+    /// what the peer did lies in the socket. So this comes after the work that
+    /// was ready, and judges as of `asked`, from before the socket was asked.
+    /// What begins here begins `now`.
+    fn judge(&mut self, asked: Instant, now: Instant) -> Result<Verdict> {
+        let queued = self.wire.output().len();
+        let mut next = self.wire.tick(asked, now)?;
+        let mut failed = Vec::new();
+        for (&key, x) in &self.active {
+            let (end, kind) = x.patience();
+            if end.passed(asked) {
+                failed.push((key, kind));
+            } else {
+                next = next.min(end);
+            }
+        }
+        let acted = !failed.is_empty();
+        for (key, kind) in failed {
+            self.end(key, None, Err(Error::new(kind)));
+        }
+        Ok(Verdict {
+            next,
+            acted: acted || self.wire.output().len() != queued,
+        })
+    }
+
+    fn uploads(&mut self, cx: &mut Context<'_>, time: &dyn Fn() -> Instant) -> bool {
         let mut changed = false;
         let mut failed = Vec::new();
         // Start after the last writer. A continuously ready first stream
@@ -1185,12 +1258,12 @@ impl<E: Engine> Session<E> {
                 changed = true;
                 return;
             }
-            match x.poll_upload(cx, &mut *self.wire) {
+            match x.poll_upload(cx, &mut *self.wire, time) {
                 Poll::Ready(Ok(n)) => {
                     changed = true;
                     if n > 0 {
                         self.turn = Some(key);
-                        x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
+                        x.idle_end = Deadline::after(time(), self.cfg.idle_timeout);
                     }
                 }
                 Poll::Ready(Err(e)) => failed.push((key, e)),
@@ -1311,14 +1384,23 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     let result: Result<()> = std::future::poll_fn(|cx| {
         s.cap.wake.register(cx.waker());
         // Limit work per wake even when both ends are continuously ready.
-        for _ in 0..PUMP_STEPS_PER_POLL {
-            let now = clock.now();
+        for left in (0..PUMP_STEPS_PER_POLL).rev() {
+            // The verdict on the peer is as of here: what it did by now is
+            // there for the read. The transport and the caller's readers can
+            // each hold this step up, so whatever comes behind one of them
+            // reads the time again. Or a request could go out that is too
+            // late, or progress count from before it was made.
+            let begun = clock.now();
             let mut progress = false;
-            let Some(next) = s.tick(now)? else {
+            let Some(next) = s.tick(begun)? else {
                 return Poll::Ready(Ok(()));
             };
-            if s.readable() {
-                match Pin::new(&mut *io).poll_read(cx, &mut buf) {
+            let read = s
+                .readable()
+                .then(|| Pin::new(&mut *io).poll_read(cx, &mut buf));
+            let now = clock.now();
+            if let Some(read) = read {
+                match read {
                     Poll::Ready(Ok(n)) => {
                         s.received(&buf[..n], now)?;
                         if n == 0 {
@@ -1341,8 +1423,10 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                     Poll::Pending => {}
                 }
             }
-            progress |= s.take(now);
-            progress |= s.uploads(cx, now);
+            // An upload that was refused dropped its reader, which is one of
+            // the caller's too.
+            progress |= s.take(clock.now());
+            progress |= s.uploads(cx, &|| clock.now());
             if !s.wire.output().is_empty() {
                 s.wire.before_write().map_err(|e| {
                     if s.wire
@@ -1374,6 +1458,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                         )));
                     }
                     Poll::Ready(Ok(n)) => {
+                        let now = clock.now();
                         let idle_end = Deadline::after(now, s.cfg.idle_timeout);
                         for x in s.active.values_mut() {
                             x.written(n, idle_end);
@@ -1388,7 +1473,11 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             }
             if flush && s.wire.output().is_empty() {
                 match Pin::new(&mut *io).poll_flush(cx) {
-                    Poll::Ready(Ok(())) => flush = false,
+                    Poll::Ready(Ok(())) => {
+                        flush = false;
+                        // The answer to it can be ready to read.
+                        progress = true;
+                    }
                     Poll::Ready(Err(e)) => {
                         return Poll::Ready(Err(Error::with_source(
                             crate::ErrorKind::Transport,
@@ -1398,13 +1487,20 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                     Poll::Pending => {}
                 }
             }
-            if !progress {
+            // Not before everything that was ready is done, but once in every
+            // poll: others on the connection may always have more.
+            if !progress || left == 0 {
+                let verdict = s.judge(begun, clock.now())?;
+                if progress || verdict.acted {
+                    continue;
+                }
                 // Never arms no timer: the wakers registered above are all
                 // that can change anything.
-                alarm.set(next);
+                alarm.set(next.min(verdict.next));
                 std::task::ready!(alarm.poll(cx));
             }
         }
+        // Whatever was ready last has left no waker behind.
         cx.waker().wake_by_ref();
         Poll::Pending
     })
@@ -1551,25 +1647,29 @@ mod tests {
         let end = futures_lite::future::block_on(reader.read_to_end(&mut out));
         (out, end)
     }
+    fn queued(r: Reservation, end: Deadline, body: Body) -> Call {
+        let url = "http://example.test/";
+        let request = Request::new(Method::POST, url).unwrap().body(body);
+        let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
+        let (pipe, place) = (r.pipe(), r.place());
+        let mut sending: Sending = Box::pin(r.start(request, host, end));
+        assert!(poll(&mut sending).is_pending());
+        Call {
+            pipe,
+            sending,
+            place,
+        }
+    }
     impl<E: Engine> Wired<E> {
         fn queue(&self, r: Reservation, end: Deadline, body: Body) -> Call {
-            let url = "http://example.test/";
-            let request = Request::new(Method::POST, url).unwrap().body(body);
-            let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
-            let (pipe, place) = (r.pipe(), r.place());
-            let mut sending: Sending = Box::pin(r.start(request, host, end));
-            assert!(poll(&mut sending).is_pending());
-            Call {
-                pipe,
-                sending,
-                place,
-            }
+            queued(r, end, body)
         }
         /// One step of the pump, without the reading.
         fn step(&mut self) {
             let s = &mut self.work.session;
             assert!(s.take(self.now));
-            s.uploads(&mut Context::from_waker(std::task::Waker::noop()), self.now);
+            let now = self.now;
+            s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| now);
             let n = s.wire.output().len();
             for x in s.active.values_mut() {
                 x.written(n, Deadline::after(self.now, s.cfg.idle_timeout));
@@ -1735,7 +1835,9 @@ mod tests {
             let s = &mut w.work.session;
             assert!(s.take(w.now));
             let head = s.wire.output().len();
-            s.uploads(&mut Context::from_waker(std::task::Waker::noop()), w.now);
+            s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
+                w.now
+            });
             let x = s.active.get_mut(&()).unwrap();
             assert!(x.upload.is_none());
             x.written(head, Deadline::after(w.now, s.cfg.idle_timeout));
@@ -1746,7 +1848,7 @@ mod tests {
         };
         let (mut w, mut call) = stuck();
         let late = w.now + w.work.session.cfg.idle_timeout;
-        w.work.session.tick(late).unwrap();
+        assert!(w.work.session.judge(late, late).unwrap().acted);
         assert_eq!(call.refusal(), ErrorKind::IdleTimeout);
 
         let (mut w, mut call) = stuck();
@@ -1771,14 +1873,14 @@ mod tests {
         let s = &mut w.work.session;
         assert!(s.take(w.now));
         s.wire.consume(s.wire.output().len(), w.now);
-        assert!(s.uploads(&mut cx, w.now));
+        assert!(s.uploads(&mut cx, &|| w.now));
         assert_eq!(s.wire.output(), b"\0\0\x03\0\0\0\0\0\x01abc");
-        assert!(!s.uploads(&mut cx, w.now), "the window is used up");
+        assert!(!s.uploads(&mut cx, &|| w.now), "the window is used up");
         s.wire.consume(s.wire.output().len(), w.now);
         w.received(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 9])
             .unwrap();
         let s = &mut w.work.session;
-        assert!(s.uploads(&mut cx, w.now));
+        assert!(s.uploads(&mut cx, &|| w.now));
         assert_eq!(s.wire.output(), b"\0\0\x04\0\x01\0\0\0\x01defg");
         // One byte short of the end is not the end.
         let progress = Arc::clone(&call.pipe.dispatch);
@@ -1786,10 +1888,10 @@ mod tests {
         x.head_end = Deadline::NEVER;
         x.span.ahead = 0;
         let idle = s.cfg.idle_timeout;
-        assert_eq!(x.deadline().0, Deadline::after(w.now, idle));
+        assert_eq!(x.patience().0, Deadline::after(w.now, idle));
         let later = Deadline::after(w.now, idle * 2);
         x.written(12, later);
-        assert_eq!(x.deadline().0, later, "the write is progress");
+        assert_eq!(x.patience().0, later, "the write is progress");
         assert!(!progress.upload_complete.load(SeqCst));
         assert!(x.span.end.is_some());
         x.written(1, Deadline::NEVER);
@@ -1805,7 +1907,9 @@ mod tests {
         let call = w.queue(first, Deadline::NEVER, Body::bytes(b"abcdefg"));
         let s = &mut w.work.session;
         assert!(s.take(w.now));
-        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), w.now);
+        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
+            w.now
+        });
         // `:status: 413`, and a body to come.
         let refusal = b"\0\0\x05\x01\x04\0\0\0\x01\x08\x03413";
         w.received(refusal).unwrap();
@@ -1841,7 +1945,7 @@ mod tests {
         let mut call = w.sent(first, Body::empty());
         assert!(w.released_first(&mut call, |w| {
             let late = w.now + w.work.session.cfg.head_timeout;
-            w.work.session.tick(late).unwrap();
+            assert!(w.work.session.judge(late, late).unwrap().acted);
         }));
         assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
         assert!(w.entry.reserve().is_none());
@@ -2075,7 +2179,9 @@ mod tests {
         let second = w.entry.reserve().unwrap();
         let s = &mut w.work.session;
         assert!(s.take(w.now));
-        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), w.now);
+        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
+            w.now
+        });
         assert!(s.wire.output().len() >= BODY_BLOCK);
         let mut call = w.queue(second, Deadline::NEVER, Body::empty());
         let s = &mut w.work.session;
@@ -2213,6 +2319,480 @@ mod tests {
         assert!(entry.reserve().is_none());
     }
 
+    /// A socket and a clock moved by hand, for a whole pump on this thread.
+    #[derive(Clone)]
+    struct Script(Arc<std::sync::Mutex<Scripted>>);
+    struct Scripted {
+        now: Instant,
+        /// Each is one read, or more if it is larger than that.
+        input: std::collections::VecDeque<Vec<u8>>,
+        output: Vec<u8>,
+        /// How long the next read holds the pump up, in seconds.
+        stall: u64,
+        /// The same for the next write.
+        stall_write: u64,
+        writes: bool,
+        flushes: bool,
+        /// Becomes input with the next flush.
+        behind_flush: Option<Vec<u8>>,
+    }
+    impl Clock for Script {
+        fn now(&self) -> Instant {
+            self.0.lock().unwrap().now
+        }
+        /// Wakes nobody: the test runs the pump when the time has moved.
+        fn sleep_until(&self, at: Instant) -> Sleep {
+            let script = self.clone();
+            Box::pin(std::future::poll_fn(move |_| {
+                if script.now() < at {
+                    return Poll::Pending;
+                }
+                Poll::Ready(())
+            }))
+        }
+    }
+    impl AsyncRead for Script {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            out: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut s = self.0.lock().unwrap();
+            let stall = Duration::from_secs(std::mem::take(&mut s.stall));
+            s.now += stall;
+            let Some(mut part) = s.input.pop_front() else {
+                return Poll::Pending;
+            };
+            let n = part.len().min(out.len());
+            out[..n].copy_from_slice(&part[..n]);
+            part.drain(..n);
+            if !part.is_empty() {
+                s.input.push_front(part);
+            }
+            Poll::Ready(Ok(n))
+        }
+    }
+    impl AsyncWrite for Script {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut s = self.0.lock().unwrap();
+            let stall = Duration::from_secs(std::mem::take(&mut s.stall_write));
+            s.now += stall;
+            if !s.writes {
+                return Poll::Pending;
+            }
+            s.output.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut s = self.0.lock().unwrap();
+            if !s.flushes {
+                return Poll::Pending;
+            }
+            let behind = s.behind_flush.take();
+            s.input.extend(behind);
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    struct Pumped {
+        entry: Entry,
+        pump: Pin<Box<dyn Future<Output = ()> + Send>>,
+        script: Script,
+    }
+    impl Pumped {
+        /// One poll. Returns whether the pump asked for another by itself.
+        fn turn(&mut self) -> bool {
+            let woken = Arc::new(Woken::default());
+            let waker = Arc::clone(&woken).into();
+            let done = self.pump.as_mut().poll(&mut Context::from_waker(&waker));
+            done.is_pending() && woken.0.load(SeqCst)
+        }
+        fn run(&mut self) {
+            while self.turn() {}
+        }
+        fn push(&self, part: &[u8]) {
+            self.script.0.lock().unwrap().input.push_back(part.to_vec());
+        }
+        fn pass(&self, seconds: u64) {
+            self.script.0.lock().unwrap().now += Duration::from_secs(seconds);
+        }
+        fn output(&self) -> Vec<u8> {
+            self.script.0.lock().unwrap().output.clone()
+        }
+    }
+    /// A pump that has not run yet, with one request in its queue. The times
+    /// are those of the default configuration, in seconds.
+    fn pumped<E: Engine>(
+        engine: impl FnOnce(&Settings, Instant) -> E,
+        total: Duration,
+        body: Body,
+    ) -> (Pumped, Call) {
+        let (w, first) = wired(engine);
+        let call = w.queue(first, Deadline::after(w.now, total), body);
+        let Wired {
+            entry,
+            mut work,
+            now,
+        } = w;
+        let script = Script(Arc::new(std::sync::Mutex::new(Scripted {
+            now,
+            input: std::collections::VecDeque::new(),
+            output: Vec::new(),
+            stall: 0,
+            stall_write: 0,
+            writes: true,
+            flushes: true,
+            behind_flush: None,
+        })));
+        work.io = Box::new(script.clone());
+        let pump = Box::pin(pump(work, Arc::new(script.clone())));
+        let pumped = Pumped {
+            entry,
+            pump,
+            script,
+        };
+        (pumped, call)
+    }
+    const HEAD: u64 = 120;
+    const IDLE: u64 = 30;
+    const PING: u64 = 10;
+    const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+    const H2_HEAD: [u8; 10] = [0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
+    fn take(reader: &mut Reader, n: usize) -> Result<Vec<u8>> {
+        use futures_lite::AsyncReadExt;
+        let mut out = vec![0; n];
+        futures_lite::future::block_on(reader.read_exact(&mut out))
+            .map_err(Error::from)
+            .map(|()| out)
+    }
+
+    /// The pump was held up for as long as the peer may take, by a blocked
+    /// runtime for example. What the peer did in time counts.
+    #[test]
+    fn what_lies_ready_comes_before_the_verdict_on_the_peer() {
+        for ready in [true, false] {
+            let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+            p.run();
+            p.pass(HEAD);
+            if ready {
+                p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na");
+            }
+            p.run();
+            if !ready {
+                assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
+                continue;
+            }
+            let (_, mut reader) = call.answer().unwrap();
+            assert_eq!(take(&mut reader, 1).unwrap(), b"a");
+            p.run();
+            p.pass(IDLE);
+            p.push(b"b");
+            p.run();
+            assert_eq!(take(&mut reader, 1).unwrap(), b"b");
+            p.run();
+            p.pass(IDLE);
+            p.run();
+            let error = take(&mut reader, 1).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::IdleTimeout);
+        }
+    }
+
+    /// The time does not run while the caller has bytes to read. It takes the
+    /// last of them while the pump is between its tick and its verdict.
+    #[test]
+    fn a_read_during_a_step_starts_the_idle_time_again() {
+        let (mut w, first) = wired(h1);
+        let mut call = w.sent(first, Body::empty());
+        w.received(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+            .unwrap();
+        let (_, mut reader) = call.answer().unwrap();
+        let idle = Duration::from_secs(IDLE);
+        let late = w.now + idle * 2;
+        let s = &mut w.work.session;
+        s.tick(late).unwrap();
+        assert!(!s.judge(late, late).unwrap().acted, "not read yet");
+        assert_eq!(take(&mut reader, 1).unwrap(), b"a");
+        assert!(!s.judge(late, late).unwrap().acted, "read just now");
+        s.tick(late).unwrap();
+        let verdict = s.judge(late, late).unwrap();
+        assert_eq!(verdict.next, Deadline::after(late, idle));
+        assert!(!verdict.acted);
+        let late = late + idle;
+        assert!(s.judge(late, late).unwrap().acted);
+        let error = take(&mut reader, 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::IdleTimeout);
+    }
+
+    /// The total is no verdict on the peer.
+    #[test]
+    fn a_total_that_has_passed_is_the_reason_whatever_lies_ready() {
+        for ready in [true, false] {
+            let total = Duration::from_secs(HEAD * 2);
+            let (mut p, mut call) = pumped(h1, total, Body::empty());
+            p.run();
+            p.pass(HEAD * 2);
+            if ready {
+                p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
+            }
+            p.run();
+            assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+        }
+    }
+
+    /// The largest DATA frame every peer may send does not fit in one read.
+    #[test]
+    fn a_frame_that_takes_two_reads_is_ready_too() {
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        p.push(&H2_HEAD);
+        p.run();
+        let (_, mut reader) = call.answer().unwrap();
+        let mut frame = vec![0, 0x40, 0, 0, 0, 0, 0, 0, 1];
+        frame.resize(9 + 16_384, b'x');
+        assert!(frame.len() > BODY_BLOCK);
+        p.pass(IDLE);
+        p.push(&frame);
+        p.run();
+        assert_eq!(take(&mut reader, 16_384).unwrap(), frame[9..]);
+        p.run();
+        p.pass(IDLE);
+        p.run();
+        let error = take(&mut reader, 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::IdleTimeout);
+    }
+
+    #[test]
+    fn a_window_that_lies_ready_lets_the_upload_go_on() {
+        for ready in [true, false] {
+            let body = Body::bytes(b"abcdefg");
+            let (mut p, mut call) = pumped(h2, Duration::MAX, body);
+            // SETTINGS_INITIAL_WINDOW_SIZE = 3.
+            p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
+            p.run();
+            assert!(p.output().ends_with(b"abc"));
+            p.pass(IDLE);
+            if ready {
+                p.push(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 9]);
+            }
+            p.run();
+            assert_eq!(p.output().windows(4).any(|w| w == b"defg"), ready);
+            if ready {
+                assert!(!call.pipe.finished());
+            } else {
+                assert_eq!(call.refusal(), ErrorKind::IdleTimeout);
+            }
+        }
+    }
+
+    /// The request may not become complete, and be acted on, after its caller
+    /// is told that it took too long.
+    #[test]
+    fn a_request_without_an_answer_in_time_sends_no_more_of_its_body() {
+        let body = Body::bytes(b"abcdefg");
+        let (mut p, mut call) = pumped(h2, Duration::MAX, body);
+        p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
+        p.run();
+        p.pass(HEAD);
+        p.push(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 9]);
+        p.run();
+        assert!(!p.output().windows(4).any(|w| w == b"defg"));
+        assert!(call.answer().is_err());
+        assert_eq!(call.pipe.dispatch.failure(), Dispatch::MaybeSent);
+    }
+
+    #[test]
+    fn an_answer_to_a_ping_that_lies_ready_counts() {
+        for ready in [true, false] {
+            let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+            p.push(&SETTINGS);
+            p.run();
+            p.pass(IDLE);
+            p.run();
+            let output = p.output();
+            let mut ping = output[output.len() - 17..].to_vec();
+            assert_eq!(ping[..5], [0, 0, 8, 6, 0]);
+            ping[4] = 1;
+            p.pass(PING);
+            if ready {
+                p.push(&ping[..5]);
+                p.push(&ping[5..]);
+            }
+            p.run();
+            if ready {
+                assert!(!call.pipe.finished());
+            } else {
+                assert_eq!(call.refusal(), ErrorKind::PingTimeout);
+            }
+        }
+    }
+
+    /// The pump is held up in the very read that frees the window.
+    #[test]
+    fn an_upload_does_not_go_on_past_the_total() {
+        let body = Body::bytes(b"abcdefg");
+        let (mut p, mut call) = pumped(h2, Duration::from_secs(5), body);
+        p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
+        p.run();
+        assert!(p.output().ends_with(b"abc"));
+        p.push(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 9]);
+        p.script.0.lock().unwrap().stall = 6;
+        p.run();
+        assert!(!p.output().windows(4).any(|w| w == b"defg"));
+        assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+        assert_eq!(call.pipe.dispatch.failure(), Dispatch::MaybeSent);
+    }
+
+    /// The total runs out while the caller's own reader is asked.
+    #[test]
+    fn what_a_reader_gives_after_the_total_is_not_sent() {
+        struct Slow(Arc<std::sync::OnceLock<Script>>, bool);
+        impl AsyncRead for Slow {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                if std::mem::replace(&mut self.1, true) {
+                    return Poll::Ready(Ok(0));
+                }
+                self.0.get().unwrap().0.lock().unwrap().now += Duration::from_secs(6);
+                out[0] = b'~';
+                Poll::Ready(Ok(1))
+            }
+        }
+        let script = Arc::default();
+        let body = Body::stream(Slow(Arc::clone(&script), false), Some(1));
+        let (mut p, mut call) = pumped(h1, Duration::from_secs(5), body);
+        assert!(script.set(p.script.clone()).is_ok());
+        p.run();
+        assert!(!p.output().contains(&b'~'));
+        assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+    }
+
+    /// The time for the answer runs from when the ping is made, and again from
+    /// when it is written, also if the step that does it was held up.
+    #[test]
+    fn a_new_ping_has_all_of_its_time() {
+        for written in [false, true] {
+            let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+            p.push(&SETTINGS);
+            p.run();
+            p.pass(IDLE);
+            {
+                let mut script = p.script.0.lock().unwrap();
+                script.writes = written;
+                if written {
+                    script.stall_write = PING + 1;
+                } else {
+                    script.stall = PING + 1;
+                }
+            }
+            p.run();
+            p.pass(PING - 1);
+            p.run();
+            assert!(!call.pipe.finished());
+            p.pass(1);
+            p.run();
+            assert_eq!(call.refusal(), ErrorKind::PingTimeout);
+        }
+    }
+
+    /// Nobody knows yet whether the peer is still there. The request waits for
+    /// that, and stays unsent if it is not. The time can also run out during
+    /// the step that finds the request.
+    #[test]
+    fn no_request_goes_out_behind_an_overdue_ping() {
+        for (ready, stall) in [(true, 0), (false, 0), (true, 2), (false, 2)] {
+            let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+            p.push(&SETTINGS);
+            p.run();
+            // `:status: 204`, and the end of the stream.
+            p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
+            p.run();
+            drop(call.answer().unwrap());
+            p.pass(IDLE);
+            p.run();
+            let output = p.output();
+            let mut ping = output[output.len() - 17..].to_vec();
+            assert_eq!(ping[..5], [0, 0, 8, 6, 0]);
+            ping[4] = 1;
+            p.pass(PING - stall / 2);
+            p.script.0.lock().unwrap().stall = stall;
+            let second = p.entry.reserve().unwrap();
+            let mut call = queued(second, Deadline::NEVER, Body::empty());
+            if ready {
+                p.push(&ping);
+            }
+            p.run();
+            assert_eq!(p.output().len() > output.len(), ready);
+            if ready {
+                assert_eq!(call.place.stage(), Stage::Admitted);
+            } else {
+                assert_eq!(call.refusal(), ErrorKind::NotSent);
+                assert_eq!(call.pipe.dispatch.failure(), Dispatch::NotSent);
+            }
+        }
+    }
+
+    /// The flush was still owed when the pump was held up.
+    #[test]
+    fn what_a_flush_makes_ready_comes_before_the_verdict() {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.script.0.lock().unwrap().flushes = false;
+        p.run();
+        p.pass(HEAD);
+        {
+            let mut script = p.script.0.lock().unwrap();
+            script.flushes = true;
+            script.behind_flush = Some(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec());
+        }
+        p.run();
+        assert_eq!(call.answer().unwrap().0.status.as_u16(), 204);
+    }
+
+    /// Others on the connection cannot keep a stream that stands still.
+    #[test]
+    fn the_verdict_comes_even_if_there_is_always_more_to_read() {
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        p.push(&H2_HEAD);
+        p.run();
+        let (_, mut reader) = call.answer().unwrap();
+        p.pass(IDLE);
+        for _ in 0..=PUMP_STEPS_PER_POLL {
+            p.push(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        p.turn();
+        assert!(!p.script.0.lock().unwrap().input.is_empty());
+        let error = take(&mut reader, 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::IdleTimeout);
+    }
+
+    /// The last read was ready, so the socket will not wake the pump.
+    #[test]
+    fn a_pump_that_stops_with_work_left_comes_back_by_itself() {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.run();
+        let n = PUMP_STEPS_PER_POLL + 1;
+        p.push(format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n").as_bytes());
+        for _ in 0..n {
+            p.push(b"x");
+        }
+        assert!(p.turn());
+        assert!(!p.script.0.lock().unwrap().input.is_empty());
+        p.run();
+        let (_, mut reader) = call.answer().unwrap();
+        assert_eq!(take(&mut reader, n).unwrap(), vec![b'x'; n]);
+    }
+
     #[test]
     fn multiplexed_uploads_track_each_request_past_the_preface() {
         let now = Instant::now();
@@ -2248,8 +2828,8 @@ mod tests {
         }
         assert_eq!(pump.active.len(), 40);
         assert!(entry.reserve().is_none());
-        assert!(pump.uploads(&mut cx, now));
-        assert!(!pump.uploads(&mut cx, now));
+        assert!(pump.uploads(&mut cx, &|| now));
+        assert!(!pump.uploads(&mut cx, &|| now));
         assert!(pump.active.values().all(|x| x.upload.is_none()));
         for x in pump.active.values_mut() {
             x.written(prefix, Deadline::NEVER);

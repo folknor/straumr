@@ -9,13 +9,15 @@ Default features enable the `blocking` driver, `high-level-client`, and bundled
 Mozilla roots. For a Tokio-only client, disable default features and enable
 `high-level-client` and `tokio`, plus the roots you need. The blocking client
 and the synchronous upload reader adapter require `blocking`. The HTTP engines
-are available with neither driver. The Linux
-`native-roots` feature adds the system bundle. Enabled root sources combine
-across the dependency graph. For a fixed trust policy, build a
+are available with neither driver. The
+`native-roots` feature adds the system's root bundle, and where none is found
+the default policy fails every TLS connection. That is so on Windows, whose
+certificate store it does not read, unless `SSL_CERT_FILE` or `SSL_CERT_DIR`
+names one. Enabled root sources combine across the dependency graph. For a fixed trust policy, build a
 `straumr_tls::tls::RootCertStore`, add extra roots with `add_der` or `add_pem`
 and set `Config::connector` to `Arc::new(Direct(TlsPolicy::with_roots(roots)))`.
-With the `system-trust` feature, `TlsPolicy::with_system_trust` lets Windows
-decide on Windows and uses the installed root bundle elsewhere.
+With the `system-trust` feature, `TlsPolicy::with_system_trust` lets the system
+decide on Windows and macOS and uses the installed root bundle elsewhere.
 `TlsPolicy::custom` supplies the complete config for a name and ALPN offer.
 Whatever built the policy, a verifier whose `CertificateVerifier::blocks` is
 true runs on the blocking pool, off the executor.
@@ -116,12 +118,22 @@ Direct connections use `ClientLimits::attempt_delay` (250 ms by default)
 between address attempts. OS lookups share 16 permits by default. Assign
 a `socket::DnsPool` to `ClientLimits::dns` to give clients a separate budget.
 
-The connect timeout includes pool admission, DNS, route setup and TLS.
-The absolute head timer starts at dispatch. Set `Request::head_timeout` for
-long uploads. Idle time counts during upload and response body transfer,
-pausing while the application has buffered bytes. The total deadline covers
-the redirect chain and reads. The continue timer permits upload when a peer
-ignores the expectation.
+The connect timeout includes pool admission, DNS, route setup and TLS, also
+for a request that finds a connection in the pool.
+The head timer starts at dispatch, and no progress starts it again. Set
+`Request::head_timeout` for long uploads. Idle time counts during upload and
+response body transfer, pausing while the application has buffered bytes. The
+total deadline covers the redirect chain and reads. Once it has passed, it is
+reported before any other timeout, and no success counts. The continue timer permits upload when a peer ignores the
+expectation.
+
+A process or a runtime that stands still can find the head, idle or ping
+timeout over while the peer's answer lies in the socket. So before one of them
+ends a request, the connection does the work that is ready, up to a fixed
+amount. An answer that came late, but before the client got to look, is taken.
+Meanwhile a request past its head timeout reads no more of its body unless a
+successful answer is found, and no request starts on a connection whose ping is
+overdue. The total deadline has no such allowance.
 
 Every one of these can be `Duration::MAX`, which turns it off and arms no
 timer. What the timer would have done then never happens: with

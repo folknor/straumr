@@ -233,7 +233,9 @@ pub enum Malformed {
     /// A field name with an uppercase letter or a byte that is not a token
     /// character.
     FieldName,
-    /// A field value with NUL, CR, or LF, or with whitespace at either end.
+    /// A field value with a control byte other than a tab
+    /// ([`is_field_value`](crate::grammar::is_field_value)), or with
+    /// whitespace at either end.
     FieldValue,
     /// `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`,
     /// or `upgrade`.
@@ -267,7 +269,8 @@ pub enum Malformed {
     TrailersWithoutEnd,
     /// `content-length` is forbidden, invalid, repeated or inconsistent with the body.
     ContentLength,
-    /// The head, written as HTTP/1.1, was refused by http-net.
+    /// The head, written as HTTP/1.1, was refused by
+    /// [`parse_request_head`](crate::parse_request_head).
     Http(crate::PeerError),
     /// A response without one `:status` of three digits, `101`, or an
     /// informational head that ends the stream.

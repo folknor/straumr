@@ -376,28 +376,187 @@ impl Connector for Never {
         Box::pin(std::future::pending())
     }
 }
+/// Moved by hand, which wakes whoever waits for the time that has come.
+struct Manual {
+    now: std::sync::Mutex<std::time::Instant>,
+    waiting: Waiting,
+}
+type Waiting = Arc<std::sync::Mutex<Vec<(std::time::Instant, async_channel::Sender<()>)>>>;
+impl Manual {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: std::sync::Mutex::new(std::time::Instant::now()),
+            waiting: Arc::default(),
+        })
+    }
+    fn advance(&self, time: Duration) {
+        let now = {
+            let mut now = self.now.lock().unwrap();
+            *now += time;
+            *now
+        };
+        // Dropping the sender ends the sleep.
+        self.waiting.lock().unwrap().retain(|(at, _)| *at > now);
+    }
+    /// How many sleeps there are for this very time.
+    fn waiting_for(&self, end: std::time::Instant) -> usize {
+        let waiting = self.waiting.lock().unwrap();
+        waiting.iter().filter(|(at, _)| *at == end).count()
+    }
+}
+impl Clock for Manual {
+    fn now(&self) -> std::time::Instant {
+        *self.now.lock().unwrap()
+    }
+    fn sleep_until(&self, at: std::time::Instant) -> Sleep {
+        let (ends, ended) = async_channel::bounded::<()>(1);
+        // Not behind the back of `advance`, which takes the time first.
+        let now = self.now.lock().unwrap();
+        if at > *now {
+            self.waiting.lock().unwrap().push((at, ends));
+        }
+        drop(now);
+        Box::pin(async move { assert!(ended.recv().await.is_err()) })
+    }
+}
+/// All four count from one instant, which does not pass before each of them
+/// waits, for the dial or for whoever has it.
 #[test]
-fn driver_deadlines() {
+fn driver_callers_share_a_dial_and_its_timeout() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
+    let clock = Manual::new();
     let c = BlockingClient::new(Config {
         protocol: Protocol::Http2,
-        connector: std::sync::Arc::<Never>::clone(&never),
+        connector: Arc::<Never>::clone(&never),
         connect_timeout: T,
+        clock: Some(Arc::<Manual>::clone(&clock)),
         ..setup()
     });
-    let gate = std::sync::Barrier::new(4);
+    let end = clock.now() + T;
     thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                gate.wait();
                 assert!(matches!(
                     c.send(Request::get("http://dummy/").unwrap()),
                     Err(e) if e.kind() == ErrorKind::ConnectTimeout
                 ));
             });
         }
+        // The dial begins only after its own wait is armed.
+        while clock.waiting_for(end) < 4 || never.0.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        clock.advance(T);
     });
     assert_eq!(never.0.load(Ordering::SeqCst), 1);
+}
+/// Asking the connector about the path takes as long as `hold` says.
+struct Asked {
+    clock: Arc<Manual>,
+    hold: std::sync::Mutex<Duration>,
+    dials: AtomicUsize,
+}
+impl Connector for Asked {
+    fn path_dependent(&self, _: &Url) -> bool {
+        self.clock.advance(*self.hold.lock().unwrap());
+        false
+    }
+    fn connect(&self, target: Target) -> Connect {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        Tcp.connect(target)
+    }
+}
+/// A connection that waits in the pool is no way around the timeouts, and
+/// comes to no harm from a request that is out of time.
+#[test]
+fn driver_admission_to_the_pool_counts_against_the_deadlines() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let mut s = accept(&listener);
+        for _ in 0..2 {
+            head(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+    });
+    let clock = Manual::new();
+    let route = Arc::new(Asked {
+        clock: Arc::clone(&clock),
+        hold: std::sync::Mutex::default(),
+        dials: AtomicUsize::new(0),
+    });
+    let client = BlockingClient::new(Config {
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        connector: Arc::<Asked>::clone(&route),
+        addresses: [("a.test".into(), address)].into(),
+        connect_timeout: T,
+        ..setup()
+    });
+    let ask = |hold, total| {
+        *route.hold.lock().unwrap() = hold;
+        let mut request = Request::get("http://a.test/").unwrap();
+        request.timeout = Some(total);
+        client.send(request).map(|response| response.status)
+    };
+    let late = |total| {
+        let error = ask(T, total).unwrap_err();
+        assert_eq!(error.dispatch(), Dispatch::NotSent);
+        error.kind()
+    };
+    for dials in [0, 1] {
+        assert_eq!(late(T * 20), ErrorKind::ConnectTimeout);
+        // Both are over, and the connect timeout was never the limit.
+        assert_eq!(late(T / 2), ErrorKind::TotalTimeout);
+        assert_eq!(route.dials.load(Ordering::SeqCst), dials);
+        assert_eq!(ask(Duration::ZERO, T * 20).unwrap(), 200);
+    }
+    assert_eq!(route.dials.load(Ordering::SeqCst), 1);
+    drop(client);
+    peer.join().unwrap();
+}
+/// Each byte is within the idle timeout of the one before, all of them are
+/// not within the total. Nothing here depends on how long anything takes.
+#[test]
+fn driver_total_deadline_holds_while_the_peer_goes_on() {
+    let clock = Manual::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let peer = thread::spawn(move || {
+        let mut s = accept(&listener);
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
+            .unwrap();
+        s
+    });
+    let mut response = BlockingClient::new(Config {
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        total_timeout: T * 2,
+        idle_timeout: T,
+        ..setup()
+    })
+    .send(Request::get(&url).unwrap())
+    .unwrap();
+    let mut peer = peer.join().unwrap();
+    for _ in 0..5 {
+        clock.advance(T / 3);
+        peer.write_all(b".").unwrap();
+        let mut byte = [0];
+        response.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b".");
+    }
+    clock.advance(T);
+    let error = Error::from(response.read(&mut [0]).unwrap_err());
+    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+}
+/// Reads until the client has had enough. A peer that hung up after a while
+/// could be found gone before the timeout under test is judged.
+fn hold(s: &mut TcpStream) {
+    drop(io::copy(s, &mut io::sink()));
+}
+#[test]
+fn driver_deadlines() {
     assert_eq!(
         exchange(
             Config {
@@ -407,7 +566,7 @@ fn driver_deadlines() {
             |s| {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
                     .unwrap();
-                thread::sleep(T * 3);
+                hold(s);
             }
         )
         .unwrap_err()
@@ -420,33 +579,11 @@ fn driver_deadlines() {
                 head_timeout: T,
                 ..setup()
             },
-            |_| thread::sleep(T * 3)
+            hold
         )
         .unwrap_err()
         .kind(),
         ErrorKind::HeadTimeout
-    );
-    assert_eq!(
-        exchange(
-            Config {
-                total_timeout: T * 2,
-                idle_timeout: T,
-                ..setup()
-            },
-            |s| {
-                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
-                    .unwrap();
-                for _ in 0..12 {
-                    thread::sleep(T / 3);
-                    if s.write_all(b".").is_err() {
-                        break;
-                    }
-                }
-            }
-        )
-        .unwrap_err()
-        .kind(),
-        ErrorKind::TotalTimeout
     );
 }
 #[test]
@@ -541,10 +678,20 @@ fn driver_policy() {
             .part("file", Some("bad\r\nInjected"), "text/plain", Body::empty())
             .is_err()
     );
-    assert!(matches!(
-        BlockingClient::default().send(Request::get("https://localhost").unwrap()),
-        Err(e) if e.kind() == ErrorKind::Connect
-    ));
+    // Bound, so that nobody else gets the port, and not listening.
+    let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    let any = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    held.bind(&any.into()).unwrap();
+    let dead = held.local_addr().unwrap().as_socket().unwrap();
+    let error = BlockingClient::new(Config {
+        addresses: [("localhost".into(), dead)].into(),
+        ..Config::default()
+    })
+    .send(Request::get("https://localhost").unwrap())
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Connect, "{error:?}");
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Tcp));
     for name in [
         "content-length",
         "transfer-encoding",
@@ -742,7 +889,7 @@ fn driver_h2_ping_timeout() {
                 break;
             }
         }
-        thread::sleep(T * 3);
+        hold(s);
     });
     let c = BlockingClient::new(Config {
         protocol: Protocol::Http2,
@@ -1512,7 +1659,7 @@ fn driver_head_and_idle_are_separate() {
     assert_eq!(result.unwrap(), b"ok");
     let (url, t) = server(|mut s| {
         head(&mut s);
-        thread::sleep(T * 3);
+        hold(&mut s);
     });
     let mut req = Request::get(&url).unwrap();
     req.head_timeout = Some(T);
@@ -2112,7 +2259,10 @@ fn driver_accepts_immediate_request_timeouts() {
         ..setup()
     })
     .unwrap();
-    let error = client.send(Request::get("http://a/").unwrap()).err().unwrap();
+    let error = client
+        .send(Request::get("http://a/").unwrap())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), ErrorKind::TotalTimeout);
     assert_eq!(never.0.load(Ordering::SeqCst), 0);
 }
@@ -2130,7 +2280,10 @@ fn driver_checks_combined_field_limits_before_dialing() {
     };
     cfg.limits.request_fields = 0;
     let client = BlockingClient::try_new(cfg).unwrap();
-    let error = client.send(Request::get("http://a/").unwrap()).err().unwrap();
+    let error = client
+        .send(Request::get("http://a/").unwrap())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), ErrorKind::Limit);
     assert_eq!(error.dispatch(), Dispatch::NotSent);
     assert_eq!(never.0.load(Ordering::SeqCst), 0);

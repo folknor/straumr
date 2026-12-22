@@ -10,7 +10,7 @@ use crate::{
 };
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
-use futures_lite::{AsyncRead, AsyncReadExt, future::or};
+use futures_lite::{AsyncRead, AsyncReadExt};
 pub use policy::ReservedHeader;
 use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route};
 use pool::{Checkout, Pool, RoutePartition};
@@ -282,6 +282,35 @@ impl Hop {
     }
 }
 
+/// Which limit is over, the total first. `connect` is never later than it. From
+/// one reading, or the total could end between two and `connect`, which ends
+/// with it, be named.
+fn too_late(total: &Cutoff, connect: &Cutoff) -> Option<ErrorKind> {
+    if connect.end() == straumr_time::Deadline::NEVER {
+        return None;
+    }
+    let now = total.clock().now();
+    if total.end().passed(now) {
+        Some(ErrorKind::TotalTimeout)
+    } else {
+        connect
+            .end()
+            .passed(now)
+            .then_some(ErrorKind::ConnectTimeout)
+    }
+}
+
+/// What a step came to if it took no longer than it may. A failure that is not
+/// a matter of time stays, except behind the total.
+fn in_time<T>(total: &Cutoff, connect: &Cutoff, result: Result<T>) -> Result<T> {
+    let late = too_late(total, connect);
+    if late == Some(ErrorKind::TotalTimeout) {
+        return Err(Error::new(ErrorKind::TotalTimeout));
+    }
+    let value = result?;
+    late.map_or(Ok(value), |late| Err(Error::new(late)))
+}
+
 /// Pools its connections. One is used again only from the Tokio runtime it was
 /// opened in, since that has to run for the connection to go on. A runtime
 /// that is neither run nor shut down also keeps the places its connections
@@ -334,11 +363,8 @@ impl Client {
             } else {
                 RoutePartition::Shared
             };
-        let ticket = match self
-            .pool
-            .checkout(origin, partition, home, &deadline)
-            .await?
-        {
+        let checkout = self.pool.checkout(origin, partition, home, &deadline).await;
+        let ticket = match in_time(total, &deadline, checkout)? {
             Checkout::Reused(r) => return Ok(r),
             Checkout::Dial(ticket) => ticket,
         };
@@ -359,18 +385,21 @@ impl Client {
         };
         let dial = async { connector.connect_until(target, resolver, &cfg.limits).await };
         let transport = home.run(dial).await;
-        if total.expired() {
-            return Err(Error::new(ErrorKind::TotalTimeout));
-        }
-        let stream = match transport {
-            Ok(t) if !deadline.expired() => t,
-            Ok(_) => return Err(Error::new(ErrorKind::ConnectTimeout)),
-            Err(e) => {
+        // The connector's own failure answers for the callers that wait for
+        // this dial. That this request is out of time does not.
+        let stream = match (too_late(total, &deadline), transport) {
+            (Some(late @ ErrorKind::TotalTimeout), _) | (Some(late), Ok(_)) => {
+                return Err(Error::new(late));
+            }
+            (_, Err(e)) => {
                 ticket.failed(e.clone())?;
                 return Err(e);
             }
+            (None, Ok(stream)) => stream,
         };
-        ticket.connected(stream, cfg, total.clock())
+        // If this took too long, the connection is there for another request.
+        let connected = ticket.connected(stream, cfg, total.clock());
+        in_time(total, &deadline, connected)
     }
 
     pub async fn send(&self, req: Request) -> Result<Response> {
@@ -395,12 +424,13 @@ impl Client {
             pipe: None,
             redirects: RedirectPolicy::new(req.redirects.unwrap_or(self.cfg.redirects)),
         };
-        let result = or(self.follow(req, &total, &home, &mut hop), async {
-            total.wait().await;
-            Err(Error::new(ErrorKind::TotalTimeout))
-        })
-        .await;
-        result.map_err(|error| hop.failure(error))
+        total
+            .race(
+                self.follow(req, &total, &home, &mut hop),
+                Error::new(ErrorKind::TotalTimeout),
+            )
+            .await
+            .map_err(|error| hop.failure(error))
     }
     async fn follow(
         &self,
@@ -583,6 +613,11 @@ impl Response {
         let reader = self.reader.as_mut().unwrap();
         let max = self.budget.probe().min(out.len());
         let n = match Pin::new(reader).poll_read(cx, &mut out[..max]) {
+            // A decoder or a reader can take its time.
+            Poll::Ready(Ok(_)) if self.total.cutoff().expired() => {
+                self.reader = None;
+                return Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
+            }
             Poll::Ready(Ok(n)) => n,
             Poll::Pending if self.total.poll(cx).is_ready() => {
                 self.reader = None;
@@ -746,6 +781,41 @@ mod clock_tests {
                 .unwrap()
                 .contains(&(time + Duration::from_secs(2)))
         );
+    }
+
+    /// Time goes on between any two looks at the clock. When both limits end
+    /// together it is the total that is over.
+    #[test]
+    fn a_result_is_judged_at_one_moment() {
+        struct Ticking(Mutex<Instant>);
+        impl Clock for Ticking {
+            fn now(&self) -> Instant {
+                let mut now = self.0.lock().unwrap();
+                *now += Duration::from_secs(1);
+                *now
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let secs = Duration::from_secs;
+        let failed = || Err(Error::new(ErrorKind::Connect));
+        for (total, connect, value, failure) in [
+            // Each of the two results below is a second later than what is
+            // before it, and the first of them two seconds into the total.
+            (4, 9, None, ErrorKind::Connect),
+            (3, 9, None, ErrorKind::TotalTimeout),
+            (2, 9, Some(ErrorKind::TotalTimeout), ErrorKind::TotalTimeout),
+            (9, 1, Some(ErrorKind::ConnectTimeout), ErrorKind::Connect),
+        ] {
+            let clock = Arc::new(Ticking(Mutex::new(Instant::now())));
+            let total = Cutoff::after(clock, secs(total));
+            let connect = total.within(secs(connect));
+            let got = in_time(&total, &connect, Ok(())).err().map(|e| e.kind());
+            assert_eq!(got, value);
+            let got = in_time::<()>(&total, &connect, failed()).unwrap_err();
+            assert_eq!(got.kind(), failure);
+        }
     }
 
     /// The connector is given the caller's own end, not one that counts from

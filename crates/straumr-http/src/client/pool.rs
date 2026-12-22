@@ -216,7 +216,6 @@ impl Pool {
         key: &'a Arc<url::Origin>,
         partition: RoutePartition,
         home: &'a Home,
-        expired: bool,
         evicted: &mut Option<Box<Origin>>,
     ) -> Result<Entered<'a>> {
         let mut origins = self.lock()?;
@@ -240,9 +239,6 @@ impl Pool {
             .or_insert_with(|| Origin::new(number));
         origin.last_checkout = number;
         let guard = if self.prefer_h2 && !origin.negotiated_h1 {
-            if expired {
-                return Err(Error::new(ErrorKind::ConnectTimeout));
-            }
             let gate = Arc::clone(&origin.gate);
             match gate.try_lock_arc() {
                 Some(guard) => Some(guard),
@@ -255,6 +251,8 @@ impl Pool {
             .map(Entered::Ahead)
     }
 
+    /// Nothing starts and no wait ends well past `deadline`. The lock is no
+    /// such wait, so the caller judges what this returns once more.
     pub async fn checkout<'a>(
         &'a self,
         key: &'a Arc<url::Origin>,
@@ -262,11 +260,14 @@ impl Pool {
         home: &'a Home,
         deadline: &Cutoff,
     ) -> Result<Checkout<'a>> {
-        // Asked of the caller's clock before the lock.
-        let expired = self.prefer_h2 && deadline.expired();
         let timeout = || Error::new(ErrorKind::ConnectTimeout);
+        // The clock is the caller's own code, so it is not asked with the
+        // lock held.
+        if deadline.expired() {
+            return Err(timeout());
+        }
         let mut evicted = None;
-        let mut entered = self.enter(key, partition, home, expired, &mut evicted);
+        let mut entered = self.enter(key, partition, home, &mut evicted);
         if evicted.is_some() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginsEvicted {
                 count: 1
@@ -630,7 +631,10 @@ mod tests {
     #[tokio::test]
     async fn a_displaced_error_drops_when_the_gate_is_open() {
         #[derive(Debug)]
-        struct Late(Arc<Gate<()>>, Arc<std::sync::OnceLock<bool>>);
+        struct Late(
+            Arc<std::sync::OnceLock<Arc<Gate<()>>>>,
+            Arc<std::sync::OnceLock<bool>>,
+        );
         impl std::fmt::Display for Late {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("late")
@@ -639,7 +643,9 @@ mod tests {
         impl std::error::Error for Late {}
         impl Drop for Late {
             fn drop(&mut self) {
-                self.1.get_or_init(|| self.0.try_lock().is_some());
+                let gate = self.0.get();
+                self.1
+                    .get_or_init(|| gate.is_some_and(|gate| gate.try_lock().is_some()));
             }
         }
         for replaced in [true, false] {
@@ -659,12 +665,8 @@ mod tests {
                 panic!()
             };
             // The gate that matters is the one of the origin dialed next.
-            let gate = if replaced {
-                Arc::clone(&pool.lock().unwrap()[&a].gate)
-            } else {
-                Arc::default()
-            };
-            let late = Late(gate, Arc::clone(&open));
+            let gate = Arc::default();
+            let late = Late(Arc::clone(&gate), Arc::clone(&open));
             let error = Error::with_source(ErrorKind::Connect, late);
             ticket.failed(error).unwrap();
             let Checkout::Dial(ticket) = pool.checkout(next, Shared, &home, &end).await.unwrap()
@@ -672,6 +674,8 @@ mod tests {
                 panic!()
             };
             assert!(open.get().is_none(), "dropped with the gate held");
+            gate.set(Arc::clone(&pool.lock().unwrap()[next].gate))
+                .unwrap();
             ticket.failed(Error::new(ErrorKind::Connect)).unwrap();
             assert_eq!(open.get(), Some(&true));
         }

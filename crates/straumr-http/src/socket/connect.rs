@@ -174,10 +174,15 @@ fn pending(e: &io::Error) -> bool {
     e.raw_os_error().is_some_and(|n| os::PENDING.contains(&n))
 }
 
-/// Whether a connect in progress has ended. `WouldBlock` asks the reactor to
-/// wait for the socket again, and nothing else is an outer error: a socket
-/// can be reported writable with no error before it is connected, so only a
-/// peer address confirms it.
+/// Whether a connect in progress has ended, asked only of a socket that the
+/// reactor has reported writable. Both questions need the other. A Unix socket
+/// can be reported writable with no error before it is connected, and there
+/// only a peer address confirms it. Windows gives the peer address of a socket
+/// that is still connecting, to an address where nobody listens too, but
+/// reports a socket as writable only once the connect is over.
+///
+/// `WouldBlock` asks the reactor to wait for the socket again, and nothing
+/// else is an outer error.
 fn settled(socket: &socket2::SockRef<'_>) -> io::Result<Result<(), DialError>> {
     match socket.take_error() {
         Err(e) => return Ok(Err(DialError::Local(e))),
@@ -238,6 +243,9 @@ pub(super) async fn connect(
         #[cfg(feature = "blocking")]
         Driver::Blocking => {
             let s = async_io::Async::new_nonblocking(stream).map_err(DialError::Local)?;
+            // `write_with` asks first and waits after. Tokio's `async_io`
+            // waits first by itself.
+            s.writable().await.map_err(DialError::Local)?;
             s.write_with(|s| settled(&s.into()))
                 .await
                 .map_err(DialError::Local)??;

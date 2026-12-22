@@ -51,10 +51,10 @@ impl TlsPolicy {
                 .map_err(unusable)
         })
     }
-    /// Trust what this machine trusts: Windows itself decides on Windows, the
-    /// installed root bundle counts elsewhere. Windows may look for revocation
-    /// data, so there the handshake runs on the blocking pool. A timeout ends
-    /// the wait for it, not the lookup.
+    /// Trust what this machine trusts: the system itself decides on Windows and
+    /// macOS, the installed root bundle counts elsewhere. A system that decides
+    /// can take its time, so there the handshake runs on the blocking pool. A
+    /// timeout ends the wait for it, not the decision.
     #[cfg(feature = "system-trust")]
     pub fn with_system_trust(trust: straumr_tls::SystemTrust) -> Self {
         Self::custom(move |name, offer| {
@@ -226,7 +226,7 @@ mod tests {
         net::{TcpListener, TcpStream},
         sync::mpsc,
         thread,
-        time::Duration,
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
     use straumr_tls::{
         tls::{AlertDescription, CertificateVerifier, Error, PeerCertificates, SigningKey},
@@ -262,10 +262,12 @@ mod tests {
         io::Result<TlsStream<async_io::Async<TcpStream>>>,
         io::Result<()>,
     ) {
-        let valid = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2044, 1, 1, 0, 0, 0),
-        );
+        // Short-lived, or macOS has more against it than a root it does not
+        // know: a server certificate may last 825 days there.
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let [from, to] = [now - day, now + day * 90].map(|at| Time::from_unix(at.as_secs()));
+        let valid = Validity::new(from, to);
         let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
         let server = Config::builder()
             .os_rng()

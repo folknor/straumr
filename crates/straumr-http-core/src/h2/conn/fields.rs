@@ -1,13 +1,13 @@
 //! The HTTP layer of HTTP/2 (RFC 9113 section 8): checking a decoded field
-//! section, and mapping a request onto http-net's types.
+//! section, and mapping a request onto the HTTP/1.1 types.
 //!
 //! A request is written out as the HTTP/1.1 head a translating proxy would
 //! send (`:method :path HTTP/1.1`, `host` from `:authority`, the `cookie`
 //! fields joined with "; " as section 8.2.3 says, and `transfer-encoding:
 //! chunked` when a body follows without `content-length`) and parsed by
-//! http-net, so an HTTP/2 request gets the same accessors, the same type,
-//! and the same strictness as an HTTP/1.1 one. The head's framing then
-//! tells the truth about the body.
+//! [`parse_request_head`], so an HTTP/2 request gets the same accessors, the
+//! same type, and the same strictness as an HTTP/1.1 one. The head's framing
+//! then tells the truth about the body.
 //!
 //! The rendering has no place for what only HTTP/2 can say, such as which
 //! fields arrived never-indexed, so the event that carries the head lends the
@@ -59,7 +59,7 @@ pub(crate) struct Mapped {
     pub(crate) protocol: Option<alloc::boxed::Box<[u8]>>,
 }
 
-use crate::grammar::is_tchar;
+use crate::grammar::{field_text_run, is_tchar, trim_ows};
 
 /// A regular field name: a token of lowercase characters.
 pub(crate) fn check_name(name: &[u8]) -> Result<(), Malformed> {
@@ -70,17 +70,16 @@ pub(crate) fn check_name(name: &[u8]) -> Result<(), Malformed> {
     }
 }
 
-/// A field value: no NUL, CR, or LF, and no whitespace at either end
-/// (section 8.2.1). http-net refuses other control bytes afterwards.
+/// A field value: field text (RFC 9110 section 5.5) with no whitespace at
+/// either end. Section 8.2.1 requires NUL, CR and LF to be refused and says
+/// that the rest of that grammar should be checked too. HTTP/1.1 does check
+/// it, so a field accepted here can go on in either version. Most sections
+/// checked here never meet the HTTP/1.1 parser.
 pub(crate) fn check_value(value: &[u8]) -> Result<(), Malformed> {
-    let ws = |b: &u8| *b == b' ' || *b == b'\t';
-    if value.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n')
-        || value.first().is_some_and(ws)
-        || value.last().is_some_and(ws)
-    {
-        Err(Malformed::FieldValue)
-    } else {
+    if field_text_run(value) == value.len() && trim_ows(value).len() == value.len() {
         Ok(())
+    } else {
+        Err(Malformed::FieldValue)
     }
 }
 
@@ -136,9 +135,9 @@ struct Pseudo<'a> {
     protocol: Option<&'a [u8]>,
 }
 
-/// Checks a request's field section and maps it onto http-net's head.
-/// `synth` is scratch space for the HTTP/1.1 rendering; `slots` holds
-/// http-net's field records. `extended` accepts `:protocol` (this side
+/// Checks a request's field section and maps it onto an HTTP/1.1 head.
+/// `synth` is scratch space for the HTTP/1.1 rendering; `slots` holds the
+/// parser's field records. `extended` accepts `:protocol` (this side
 /// sent `SETTINGS_ENABLE_CONNECT_PROTOCOL`, RFC 8441): an extended
 /// `CONNECT` is written out as the `GET` it replaces (RFC 8441 section 5),
 /// since its target is a path, which HTTP/1.1 does not allow on `CONNECT`.
@@ -176,8 +175,8 @@ pub(crate) fn map_request(
         regular = true;
         check_regular(&f)?;
         if f.name == b"host" && host.replace(f.value).is_some() {
-            // http-net refuses a repeated host too; refuse it here so the
-            // authority check below sees one value.
+            // The HTTP/1.1 parser would find only the one `host` written for
+            // it, and the authority check below needs one value.
             return Err(Malformed::Authority);
         }
         if f.name == b"content-length" {
@@ -438,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_plain_request_maps_to_http_net() {
+    fn test_a_plain_request_maps_to_an_http1_head() {
         let m = map(&with(&[(b"accept", b"*/*")]), true).unwrap();
         let h = m.head.view();
         assert_eq!(h.method_str(), "GET");
@@ -670,13 +669,32 @@ mod tests {
         assert_eq!(m.head.view().header_all("host").count(), 1);
     }
 
+    /// What a value may hold is one rule, the HTTP/1.1 one, wherever a field
+    /// comes from or goes to.
     #[test]
-    fn test_http_net_strictness_applies() {
-        // A control byte other than NUL, CR, and LF in a value.
-        assert!(matches!(
-            map(&with(&[(b"a", b"x\x01y")]), true),
-            Err(Malformed::Http(_))
-        ));
+    fn test_a_value_holds_the_same_bytes_everywhere() {
+        const OK: (&[u8], &[u8]) = (b":status", b"200");
+        for b in 0..=u8::MAX {
+            for value in [&[b'x', b, b'y'][..], &[b], b""] {
+                let text = crate::grammar::is_field_value(value)
+                    && crate::grammar::trim_ows(value).len() == value.len();
+                let want = (!text).then_some(Malformed::FieldValue);
+                let field = HeaderField::new(b"a", value);
+                assert_eq!(check_value(value).err(), want, "{value:?}");
+                assert_eq!(check_regular(&field).err(), want);
+                assert_eq!(check_response_field(&field).err(), want);
+                assert_eq!(check_trailers(&list(&[(b"a", value)])).err(), want);
+                let response = list(&[OK, (b"a", value)]);
+                assert_eq!(check_response(&response, Kind::Get).err(), want);
+                let mut request = BASE.to_vec();
+                request.push((b"a", value));
+                assert_eq!(map(&request, true).err(), want);
+            }
+        }
+    }
+
+    #[test]
+    fn test_http1_strictness_applies() {
         // A bad content-length.
         assert!(matches!(
             map(&with(&[(b"content-length", b"x")]), false),

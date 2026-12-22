@@ -44,6 +44,9 @@ impl H2Engine {
     pub(super) fn use_up(&mut self) {
         self.conn.shutdown();
     }
+    fn tick_at(&mut self, now: Instant) -> Result<Deadline> {
+        self.tick(now, now)
+    }
 }
 
 impl Engine for H2Engine {
@@ -173,10 +176,16 @@ impl Engine for H2Engine {
                 end_stream,
             } => Step::Exchange(
                 stream,
-                ExchangeEvent::Head {
-                    status: status.status,
-                    headers: HeaderMap::try_from(fields).map_err(header_error)?,
-                    end: end_stream,
+                match HeaderMap::try_from(fields) {
+                    Ok(headers) => ExchangeEvent::Head {
+                        status: status.status,
+                        headers,
+                        end: end_stream,
+                    },
+                    // The core took it, so the connection is in order. A map
+                    // has limits of its own, on the length of a name and the
+                    // number of them.
+                    Err(e) => ExchangeEvent::Failed(header_error(e)),
                 },
             ),
             Event::Informational { stream, status, .. } => {
@@ -223,7 +232,12 @@ impl Engine for H2Engine {
         })
     }
 
-    fn tick(&mut self, now: Instant) -> Result<Deadline> {
+    fn overdue(&self, now: Instant) -> bool {
+        // An answer that was just read is known to the core only.
+        self.conn.awaiting_ping() && self.ping_end.is_some_and(|end| end.passed(now))
+    }
+
+    fn tick(&mut self, asked: Instant, now: Instant) -> Result<Deadline> {
         if !self.conn.awaiting_ping() {
             self.ping_end = None;
         }
@@ -231,14 +245,14 @@ impl Engine for H2Engine {
             return Ok(Deadline::NEVER);
         };
         if let Some(end) = self.ping_end {
-            if end.passed(now) {
+            if end.passed(asked) {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout);
                 return Err(Error::new(ErrorKind::PingTimeout));
             }
             return Ok(end);
         }
         let due = Deadline::after(self.quiet, interval.get());
-        if !due.passed(now) {
+        if !due.passed(asked) {
             return Ok(due);
         }
         // `due` has passed, so no arm may return it: the pump would find its
@@ -262,7 +276,7 @@ mod tests {
     use super::*;
     use straumr_http_core::h2::{
         frame::{self, Decoded, Frame},
-        hpack::{Decoder, HeaderList},
+        hpack::{Decoder, Encoder, HeaderList},
     };
 
     #[test]
@@ -302,15 +316,18 @@ mod tests {
         let start = Instant::now();
         let mut engine = H2Engine::new(&cfg, start);
         let due = start + interval;
-        assert_eq!(engine.tick(start).unwrap(), due.into());
+        assert_eq!(engine.tick_at(start).unwrap(), due.into());
         let end = due + cfg.ping_timeout;
-        assert_eq!(engine.tick(due).unwrap(), end.into());
-        assert_eq!(engine.tick(due).unwrap(), end.into());
-        assert_eq!(engine.tick(end).unwrap_err().kind(), ErrorKind::PingTimeout);
+        assert_eq!(engine.tick_at(due).unwrap(), end.into());
+        assert_eq!(engine.tick_at(due).unwrap(), end.into());
+        assert_eq!(
+            engine.tick_at(end).unwrap_err().kind(),
+            ErrorKind::PingTimeout
+        );
 
         let mut engine = H2Engine::new(&cfg, start);
         engine.conn.close(ErrorCode::NO_ERROR);
-        assert_eq!(engine.tick(due).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(due).unwrap(), Deadline::NEVER);
 
         // With forever to answer in, one probe is sent and none after it.
         let patient = Config {
@@ -319,10 +336,10 @@ mod tests {
         };
         let mut engine = H2Engine::new(&patient, start);
         let quiet = engine.output().len();
-        assert_eq!(engine.tick(due).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(due).unwrap(), Deadline::NEVER);
         let probe = engine.output()[quiet..].to_vec();
         assert_eq!((probe.len(), probe[3]), (17, 6), "one PING");
-        assert_eq!(engine.tick(due + interval).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(due + interval).unwrap(), Deadline::NEVER);
         assert_eq!(engine.output().len(), quiet + probe.len());
         // Its answer, after the peer's SETTINGS, lets the next one go.
         let mut answer = vec![0, 0, 0, 4, 0, 0, 0, 0, 0];
@@ -332,9 +349,9 @@ mod tests {
         assert_eq!(engine.feed(&answer, false, answered).unwrap(), answer.len());
         while !matches!(engine.poll(false).unwrap(), Step::NeedInput) {}
         let next = answered + interval;
-        assert_eq!(engine.tick(answered).unwrap(), next.into());
+        assert_eq!(engine.tick_at(answered).unwrap(), next.into());
         let quiet = engine.output().len();
-        assert_eq!(engine.tick(next).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(next).unwrap(), Deadline::NEVER);
         assert_eq!(engine.output()[quiet + 3], 6);
 
         // An interval that is off sends no probe, so its timeout is not used.
@@ -346,7 +363,7 @@ mod tests {
         off.validate().unwrap();
         let mut engine = H2Engine::new(&off, start);
         let quiet = engine.output().len();
-        assert_eq!(engine.tick(end).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(end).unwrap(), Deadline::NEVER);
         assert_eq!(engine.output().len(), quiet);
 
         // No time to answer in is refused for either protocol: a connector
@@ -406,6 +423,87 @@ mod tests {
                 HeaderField::new(b"x-custom", b"public"),
             ]
         );
+    }
+
+    /// A response that cannot be used fails its own stream only, and what its
+    /// head put into the compression table is there for the next one.
+    #[test]
+    fn an_unusable_head_fails_one_stream() {
+        // Longer than a name can be in `HeaderMap`. With Huffman coding, in
+        // which an `a` takes five bits, it is smaller on the wire.
+        let long = vec![b'a'; 1 << 16];
+        for (name, value) in [
+            (&b"b"[..], &b"x\x01y"[..]),
+            (&b"b"[..], b"\x7f"),
+            (&long, b""),
+        ] {
+            let now = Instant::now();
+            let mut cfg = Config::default();
+            cfg.limits.h2_response_header_list_size = 1 << 20;
+            let mut engine = H2Engine::new(&cfg, now);
+            for _ in 0..2 {
+                let request = Request::get("https://example.com/").unwrap();
+                let host = OriginHost::from_url(request.url.clone()).unwrap();
+                engine.begin(&request, host.authority()).unwrap();
+            }
+            let mut wire = Vec::new();
+            frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+            let mut encoder = Encoder::new(4096);
+            let kept = HeaderField::new(b"a", b"kept");
+            let status = HeaderField::new(b":status", b"200");
+            let mut sizes = Vec::new();
+            for (stream, last) in [(1, Some(HeaderField::sensitive(name, value))), (3, None)] {
+                let mut block = Vec::new();
+                encoder.encode([status, kept].into_iter().chain(last), &mut block);
+                sizes.push(block.len());
+                let parts: Vec<_> = block.chunks(16_384).collect();
+                for (at, fragment) in parts.iter().enumerate() {
+                    let end_headers = at + 1 == parts.len();
+                    let stream = StreamId::new(stream).unwrap();
+                    let frame = if at == 0 {
+                        Frame::Headers {
+                            stream,
+                            end_stream: true,
+                            end_headers,
+                            priority: None,
+                            fragment,
+                            padding: None,
+                        }
+                    } else {
+                        Frame::Continuation {
+                            stream,
+                            end_headers,
+                            fragment,
+                        }
+                    };
+                    frame::encode(&frame, 16_384, &mut wire).unwrap();
+                }
+            }
+            assert_eq!(sizes[1], 2, "an index for each field");
+            let mut seen = Vec::new();
+            let mut rest = &wire[..];
+            while !rest.is_empty() {
+                let n = engine.feed(rest, false, now).unwrap();
+                rest = &rest[n..];
+                loop {
+                    match engine.poll(false).unwrap() {
+                        Step::NeedInput => break,
+                        // The core's own reset, of an exchange that is over.
+                        Step::Exchange(key, _) if seen.iter().any(|(k, _)| *k == key.value()) => {}
+                        Step::Exchange(key, ExchangeEvent::Failed(error)) => {
+                            assert_eq!(error.kind(), ErrorKind::Protocol, "{error:?}");
+                            seen.push((key.value(), None));
+                        }
+                        Step::Exchange(key, ExchangeEvent::Head { headers, .. }) => {
+                            seen.push((key.value(), Some(headers["a"].clone())));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let kept = HeaderValue::from_static("kept");
+            assert_eq!(seen, [(1, None), (3, Some(kept))]);
+        }
     }
 
     #[test]
