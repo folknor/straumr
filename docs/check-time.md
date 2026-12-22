@@ -9,7 +9,12 @@ or a slow test in a library's unit tests.
 - **The test sweep enables every feature.** The workspace script compares
   the package and feature lists in the `all` sweep against the manifests.
   Separate clippy sweeps build defaults, no defaults, server web and stub,
-  and the ureq connector without bundled roots. The gate checks the host target.
+  and the ureq connector without bundled roots. In all of these a member can
+  lean on a feature of a dependency that another one turns on, so the `alone`
+  sweep resolves every published crate by itself, with all its features, and
+  `[member_check]` builds the library and binaries of every member with its
+  defaults and without its tests. Both are slow only after a change of
+  dependencies. The gate checks the host target.
   The TLS unit tests run their known answers at every CPU capability level
   themselves, once per distinct dispatch. Two filtered lanes check that the
   process-wide mask reaches the detector.

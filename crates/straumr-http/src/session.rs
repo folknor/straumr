@@ -1240,6 +1240,7 @@ fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
         HeaderMapError::Name(e) => Error::with_source(full, e),
         HeaderMapError::Value(e) => Error::with_source(ErrorKind::Protocol, e),
         HeaderMapError::Capacity => Error::new(full),
+        error => Error::with_source(full, error),
     }
 }
 

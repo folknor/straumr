@@ -22,19 +22,21 @@ impl TryFrom<http::StatusCode> for Status {
 
 /// A wire field cannot be represented in an owned header map.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HeaderMapError {
     Name(InvalidHeaderName),
     Value(InvalidHeaderValue),
+    /// There are more fields than a map holds.
     Capacity,
 }
 
 impl std::fmt::Display for HeaderMapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Name(error) => error.fmt(f),
-            Self::Value(error) => error.fmt(f),
-            Self::Capacity => f.write_str("HTTP header list exceeds capacity"),
-        }
+        f.write_str(match self {
+            Self::Name(_) => "a header map does not take the name of a field",
+            Self::Value(_) => "a header map does not take the value of a field",
+            Self::Capacity => "a header map does not hold so many fields",
+        })
     }
 }
 
@@ -92,6 +94,18 @@ impl TryFrom<&HeaderList> for HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Whoever prints the chain reads nothing twice.
+    #[test]
+    fn a_field_that_a_map_refuses_is_said_once() {
+        use std::error::Error;
+        for error in [
+            HeaderMapError::Name(HeaderName::from_bytes(b" ").unwrap_err()),
+            HeaderMapError::Value(HeaderValue::from_bytes(b"\n").unwrap_err()),
+        ] {
+            let source = error.source().unwrap().to_string();
+            assert!(!error.to_string().contains(&source), "{error} / {source}");
+        }
+    }
     #[test]
     fn regular_fields_keep_order_and_sensitivity_and_never_truncate() {
         let mut list = HeaderList::new(256);

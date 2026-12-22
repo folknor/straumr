@@ -42,6 +42,7 @@ pub enum BodyError {
 /// total if both did, and whatever finds the total over without having waited
 /// names that. The first to be noticed counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UploadLimit {
     /// The time for all of it.
     Total,
@@ -218,6 +219,7 @@ impl From<BodyError> for io::Error {
 /// The connection expired, was aborted, or lost its peer. Returning this
 /// abandons the exchange without claiming to have answered the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Cancelled {
     DrainExpired,
     Forced,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the full sweeps' package and feature inventory against Cargo manifests."""
+"""Check the package and feature inventory of the sweeps against Cargo manifests."""
 
 from pathlib import Path
 import re
@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 # The gate's sweep over everything, and its shape for the foreign targets.
 FULL_SWEEPS = ("all", "windows-all", "macos-all")
+# Every published crate alone, with all its features. brokkr gives each crate those of
+# the listed features that it has.
+ALONE_SWEEP = "alone"
 
 
 def read(path):
@@ -25,10 +28,12 @@ def main():
              for path in ROOT.glob(pattern) if path not in excluded}
     config = read(ROOT / "brokkr.toml")
     sweeps = [entry for entry in config["check"] + config["lint_sweep"]
-              if entry["name"] in FULL_SWEEPS]
+              if entry["name"] in (*FULL_SWEEPS, ALONE_SWEEP)]
 
     packages = set()
+    published = set()
     features = set()
+    names = set()
     errors = []
     for filename in ("LICENSE-APACHE", "LICENSE-MIT"):
         if not (ROOT / filename).is_file():
@@ -55,8 +60,11 @@ def main():
                 if re.match(r"Copyright (?:\([cC]\) )?\d", line) and line not in notice_text:
                     errors.append(f"{name}: NOTICE omits copyright from {filename}: {line}")
         packages.add(name)
-        features.update(f"{name}/{feature}" for feature in manifest.get("features", {})
-                        if feature != "default")
+        own = set(manifest.get("features", {})) - {"default"}
+        features.update(f"{name}/{feature}" for feature in own)
+        if package.get("publish") is not False:
+            published.add(name)
+            names.update(own)
         normal = set()
         development = set()
         for tables in (manifest, *manifest.get("target", {}).values()):
@@ -71,11 +79,13 @@ def main():
                 if (entry.startswith("dep:") or "/" in entry) and dependency in development - normal:
                     errors.append(f"{name}/{feature}: uses dev-only dependency {dependency}")
 
-    for name in sorted(set(FULL_SWEEPS) - {sweep["name"] for sweep in sweeps}):
+    for name in sorted({*FULL_SWEEPS, ALONE_SWEEP} - {sweep["name"] for sweep in sweeps}):
         errors.append(f"{name} sweep: missing")
     for sweep in sweeps:
         name = sweep["name"]
-        for field, expected in (("packages", packages), ("features", features)):
+        alone = name == ALONE_SWEEP
+        inventory = (published, names) if alone else (packages, features)
+        for field, expected in zip(("packages", "features"), inventory):
             entries = sweep.get(field, [])
             actual = set(entries)
             if len(entries) != len(actual):
@@ -85,6 +95,19 @@ def main():
                     errors.append(f"{name} sweep: {label} {field}: {', '.join(sorted(difference))}")
         if sweep.get("no_default_features"):
             errors.append(f"{name} sweep: defaults must be enabled")
+        if alone and sweep.get("feature_unification") != "package":
+            errors.append(f"{name} sweep: features must be unified per package")
+        if alone and (sweep not in config["lint_sweep"] or sweep.get("when", "always") != "always"):
+            errors.append(f"{name} sweep: must be a lint sweep of every check")
+
+    members = config.get("member_check", {})
+    if members.get("when") != "always":
+        errors.append("member_check: must run in every check")
+    if not {"lib", "bins"} <= set(members.get("targets", ("lib", "bins"))):
+        errors.append("member_check: must build libraries and binaries")
+    skipped = published & {entry["package"] for entry in members.get("skip", [])}
+    if skipped:
+        errors.append(f"member_check: skips {', '.join(sorted(skipped))}")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)

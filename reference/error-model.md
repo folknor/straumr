@@ -1,0 +1,200 @@
+# The error model
+
+How the crates say what went wrong, and why they say it that way. It binds every
+crate here. The rustdoc of a type says what the type does; this says which rules it
+follows and who may decide what.
+
+There is no error type for the whole family. The parties at fault differ from crate to
+crate, and an error travels from one crate into another only through a conversion that
+knows both. Most faults this model was made for were in such conversions.
+
+## Rules
+
+1. **A kind or variant names one event and whose it was.** Where two events ask for
+   different action, the error tells them apart, by its kind or by a typed cause:
+   with the built-in connectors `ErrorKind::Connect` has a `DialError`, which says whether
+   the peer refused or there was no route. What goes with many events, such as progress, origin, step or stream, is an
+   accessor and does not change the kind.
+2. **No kind says whether to retry.** `straumr_http::Error::unprocessed` says that nobody
+   acted on the HTTP request. Nothing says that repeating the operation is a good idea.
+3. **What is not known is `None`, or false with that meaning.** No error starts out with a
+   reassuring default.
+4. **"Could not check" is not "refused", and a wrong setting is not the peer's fault.** A
+   setting that is needed whatever the peer says is used before the dial it belongs to, so
+   one that cannot be used reaches nobody: a TLS policy, above all. One that only an answer
+   calls for, such as a login that Basic cannot carry, fails here when it is called for.
+5. **`Display` is a sentence about this layer. The cause is in `source()` and nowhere
+   else.** Whoever prints a chain of our errors reads nothing twice. The READMEs show the
+   loop, and no crate has a printer. An outer type that only passes an inner one on, as
+   `tls::Error::Certificate` does, takes its sentence and its source, and is no link of
+   its own.
+6. **Our errors neither print nor hold a rejected text, URL, credential or parser's
+   message.** They say which field broke which rule. The exceptions are numbers; the head
+   of a refusal, held for deliberate access and not printed; and in straumr-sftp the paths
+   an operation works on and what a server or `ssh` said, on one line and escaped, since
+   there is no other explanation. A path given as a setting is no exception: the name of the
+   setting says which it is. This is about what we write. An error of somebody else, such as
+   a TLS factory's, is kept as a cause, and `source()` gives it with whatever it says.
+7. **A cause survives until the caller has it.** Nothing rebuilds an error from its kind
+   and text. What is reported twice is the same error, names the original as its source, or
+   has the same code of the operating system, which says all that there was.
+8. **A stream says "go on" in one way**, see below.
+9. **An error type that can grow is `#[non_exhaustive]`, and every public one is `Send`
+   and `Sync`**, one with a parameter if that is. Two of straumr-tls, `RngError` and
+   `X25519Error`, still lack the attribute. `Dispatch`, `HeadReadError` and `VerifierError` are closed on purpose:
+   whoever matches them has to deal with every case. So are the steps a caller drives,
+   such as `straumr_proxy::Step`. Settings and other enums that are no errors are not
+   bound by this.
+
+## Who decides
+
+A fact is decided at one place, by whoever knows it first hand. Everybody else passes it
+on.
+
+| Fact | Decided by |
+|---|---|
+| How far an HTTP request came, and whether it was processed | the record of that very exchange (`Progress` in straumr-http). It replaces whatever an error from elsewhere claims, and no public constructor can claim it. |
+| Whose TLS an error is about | whoever runs that TLS, or declares it as `Transport::tls_peer`. Nobody finds it by searching a chain. |
+| Whether a call on a stream can be repeated | the stream that waited |
+| Whose limit ended an attempt | whoever ended it. No look at a clock afterwards can tell. |
+| Whose failure a dial was | the dial, as a `DialError` |
+| What became of a change over SFTP | one entry in the client, from before the request goes out until the call that asked has returned |
+| Whose failure ended a connection of the server | the operation that failed (`FailureCause`) |
+| What a certificate verifier's answer means | `run_certificate_verifier` in straumr-tls |
+
+## Streams
+
+For a write, a flush or a close only `WouldBlock` means that the same call can be made
+again. A write that gives it has taken nothing of its input, while a flush can have got
+further. Any other failure of the transport is the end of that direction. A
+`TimedOut` that ended a stream is therefore reported as `ConnectionAborted`, with the
+original as its source: `straumr_time::over` does that. A read that can be made again gives
+`WouldBlock` or `TimedOut`. `Interrupted` is dealt with inside. An answer to one call alone
+ends nothing: the rustdoc of `TlsStream` names the two it has.
+
+This is about calls on a stream and not about what an application sends with them. A
+WebSocket message whose sending timed out may have been accepted. `flush` goes on with it,
+and a second `send` can be a second message.
+
+`TlsStream` keeps the first failure of each direction and repeats it. A failed read of the
+transport ends reads only, a failure of TLS both. Data that was authenticated before a
+failure comes first. A reader that has failed never turns into a clean end.
+
+Readers of a body are not streams in this sense, and once failed they stay so. A response
+in straumr-http never says `TimedOut`. The server's request body does, and its payload, a
+`BodyError`, says that it is over.
+
+## TLS
+
+If what a `TlsStream` returns has a `tls::Error` as its direct payload, that very stream made
+it. `tls::Error::of` looks at that payload and never further. An error of the
+transport below that would look the same is wrapped first, and `transport_error` gives it
+back. So the TLS of a proxy under the TLS of an origin is never taken for the origin's. An
+`io::Error` from anywhere else can hold any TLS error and proves nothing.
+
+An HTTP error keeps the `tls::Error` and its `TlsPeer` beside its source, and `tls()` gives
+both, also on the errors of straumr-proxy and on the dial errors of straumr-ws. `None` means
+that it is not known. A login provider, a body's reader or a TLS factory can fail with the
+TLS error of another connection, which is why nothing searches for one.
+
+A refused certificate is one variant, `Error::Certificate`, whatever refused it. Its
+reason, its position in the chain and its alert are settled where the fault is found.
+Positions are evidence from one attempted path. A verifier that could not check gives
+`VerifierUnavailable`, which is no certificate error and is sent as `internal_error`. The
+alert alone does not tell the two apart: a refusal that chose a closure alert is sent as
+`internal_error` too, and stays a refusal.
+
+## Limits and time
+
+`Limit` and `PoolFull` name the limit that was reached, after its setting where it has one.
+A few are fixed, and a server can lower the number of streams. A connect timeout is shared with
+the requests that wait for the same dial only if the connector says that the limit was its
+own (`Error::of_own_limit`). Otherwise it is about the time of one request, and the others
+dial themselves. A total timeout is never shared. A failure that it came with is its source,
+except a connect timeout about the very same end, which becomes the total timeout itself.
+
+A timeout of straumr-proxy names the last step that began in time, whose limit it was, and
+whether only this route's share of it was over. None of the three decides by itself about the
+next route or about marking a proxy down. How far the proxy had answered does, and only a
+limit of the connector's own can mark one down.
+
+## What may be repeated
+
+`unprocessed()` is true if nothing of the request was sent, or if an HTTP/2 server gave its
+word that it did nothing with it. It is never true after a response of any kind, an interim
+one and a redirect included. It speaks of the HTTP request only: not of a `CONNECT` or a
+login before it, of what reading its body did, or of whether that can be read again.
+
+The record behind it is written before a failure is told and before code of others runs that
+can fail, under one lock, so that no two moments mix. What is uncertain counts as
+`MaybeSent`. After a redirect `dispatch()` is the furthest that any request of the call came,
+and at least `MaybeSent`. A dial that failed for several requests says nothing of any of them.
+
+Over SFTP, `Unconfirmed` and `CommitUnknown` say that a change was asked for and not
+answered. What decides is the last byte: a request that was not handed over in full cannot
+have been acted on, and answers that arrived before the end of the session count. What
+became of a call that was dropped is told by `take_dropped_changes`. An entry
+that can still get its answer stays there after that, and `close` fails with `Unsettled` as long as something is
+recorded that somebody has to know: a change not known to be made, an atomic upload that was
+neither published nor undone, or entries that were let go. The data of an upload has no
+entry, since its checkpoint is the account, and neither have the temporary files of an atomic
+one, which `interrupted_upload` tells of.
+
+A refused proxy login is remembered for the credentials it was made with. The proxy's
+answer counts only if it answers a proof of them. A provider that says the login was denied is
+remembered too, if it uses them, and one that fails otherwise is not. A Digest login is also
+over if the proxy calls a renewed nonce stale. That says less than a refusal, so a success
+that is under way lifts it. `AuthenticationRejected { remembered }` tells a new verdict from
+the memory of one, and not who gave it.
+
+## The server
+
+The cause of a failure is decided at the operation and travels beside the error, with no
+conversion from `io::Error`, so that no `?` decides it. Going by the kind of an error would
+blame the client for the application's database. What a handler returns is the application's
+failure, unless it is directly the `BodyError` of the request.
+
+A driver that serves one connection returns what ended it as a `ConnectionError`. What goes
+wrong besides, and everything in a listener, goes to one `EventSink`. Its channel never waits
+for the receiver: an event without room is dropped and counted. A request holds the channel
+weakly, and work that may outlive its connection strongly.
+
+A 408 is only for a budget of the driver itself that is marked as such. Any other `TimedOut`
+can be that of a dead connection. The reply to a failed upload belongs to that upload: each
+layer settles the status by the upload of the request it passed on, and the server once more
+by the original one. A reply that already answers another failed upload does not count as the
+answer to this one.
+
+## `Debug`
+
+`Debug` ends up in the panic messages of people who never saw the URL in it. It prints a
+source in full only if its type is known to follow rule 6 all the way down: our own types,
+and an `io::Error` without a payload. Of any other it shows at most the `io::ErrorKind`.
+`source()` always has the original. `straumr_http::SafeDebug` is this rule for an
+`io::Error`, and `Error::with_plain_source` vouches for a source that straumr-http cannot
+know. Requests, responses and heads show no header values, targets with their queries or
+bodies, only names or lengths of them.
+
+## Decided against
+
+- **A verdict on retrying**, as a kind or a method. "Not sent" and "refused unprocessed"
+  ask for the same action, and whether a second try is wanted depends on what only the
+  caller knows. No request or operation of the application is made again by itself. Other
+  routes and further connections for a login come before it.
+- **Finding the TLS error by a search through the chain.** It finds that of another
+  connection.
+- **The origin in the messages of straumr-http.** No error of the network crates has a
+  host in its `Display`. `origin()` has it.
+- **A `From` from `straumr_proxy::ConnectError` to `straumr_proxy::Error`.** With it, `?`
+  would drop the routes tried before. `into_error` does it for whoever means to.
+- **A callback for the server's failures.** It would run the application's code where
+  connections are accepted.
+
+## What holds it
+
+`tests/errors.rs` in straumr-family-tests sends the same failures through the direct
+connector, the proxy adapter and the WebSocket dialler, and pins kind, stage, evidence and
+cause. It reads every chain for text that is repeated or that quotes the URL, and has a TLS
+factory whose own words may be nowhere but in its error. It also lists the public error types
+of the family and requires `Send` and `Sync` of them: add new ones there. The network
+crates and straumr-sftp test that errors of others stay out of the `Debug` of theirs.

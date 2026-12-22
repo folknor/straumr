@@ -1,0 +1,417 @@
+//! One event has one name, one cause and the same evidence, whichever crate and
+//! whichever connector it comes through.
+use std::{
+    error::Error as StdError,
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    thread,
+    time::Duration,
+};
+use straumr_http::{
+    BlockingClient, Config, ConnectStage, Direct, Dispatch, Error, ErrorKind, Request, TlsPeer,
+    TlsPolicy, socket::DialError,
+};
+use straumr_http_core::PeerError;
+use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
+use straumr_server::tls::{Acceptor, Identity};
+use straumr_test_support::ClosedPort;
+use straumr_tls::tls::{CertificateReason, Error as TlsError, RootCertStore};
+use straumr_ws as ws;
+
+const LIMIT: Duration = Duration::from_secs(5);
+/// In the path of every URL, and so in no message and no `Debug`.
+const SECRET: &str = "hunter2";
+
+/// An error goes to whoever reports it, on whatever thread.
+#[test]
+fn every_public_error_can_be_sent_and_shared() {
+    const fn error<T: StdError + Send + Sync + 'static>() {}
+    error::<straumr_http_core::HeaderMapError>();
+    error::<straumr_http_core::InvalidLimit>();
+    error::<straumr_http_core::PeerError>();
+    error::<straumr_http_core::UsageError>();
+    error::<straumr_http_core::h2::FrameError>();
+    error::<straumr_http_core::h2::HpackError>();
+    error::<straumr_http_core::h2::conn::ConnError>();
+    error::<straumr_http_core::h2::conn::Malformed>();
+    error::<straumr_http_core::h2::conn::Rejection>();
+    error::<straumr_http_core::h2::conn::ResetCause>();
+    error::<straumr_http_core::h2::conn::SendError>();
+
+    error::<Error>();
+    error::<DialError>();
+    error::<straumr_http::BodyMismatch>();
+    error::<straumr_http::DecodeError>();
+    error::<straumr_http::InvalidJson>();
+    error::<straumr_http::InvalidRequest>();
+    error::<straumr_http::InvalidSetting>();
+    error::<straumr_http::ReservedHeader>();
+    error::<straumr_http::ResumeError>();
+    error::<straumr_http::tls::UnofferedProtocol>();
+
+    error::<straumr_proxy::Error>();
+    error::<straumr_proxy::ConnectError>();
+    error::<straumr_proxy::LoginError>();
+    error::<straumr_proxy::PacFailureCause>();
+    #[cfg(windows)]
+    error::<straumr_proxy::SspiFailure>();
+
+    error::<straumr_server::BodyError>();
+    error::<straumr_server::Cancelled>();
+    error::<straumr_server::ConnectionError>();
+    error::<straumr_server::ContentError>();
+    error::<straumr_server::HandoffRefused>();
+    error::<straumr_server::blocking::BufferedFinalRequired>();
+    error::<straumr_server::tls::IdentityError>();
+    error::<straumr_server::web::NoWorker>();
+    error::<straumr_server::web::forwarded::WalkError>();
+
+    error::<straumr_sftp::Error>();
+    error::<straumr_sftp::InvalidConfig>();
+
+    error::<TlsError>();
+    error::<CertificateReason>();
+    error::<straumr_tls::ExtraRootError>();
+    error::<straumr_tls::PlatformError>();
+    error::<straumr_tls::RootsError>();
+    error::<straumr_tls::SkipReason>();
+    error::<straumr_tls::der::Error>();
+    error::<straumr_tls::der::pkcs8::pbes2::Error>();
+    error::<straumr_tls::ec::Error>();
+    error::<straumr_tls::ec::x25519::X25519Error>();
+    error::<straumr_tls::kdf::HkdfError>();
+    error::<straumr_tls::kdf::Pbkdf2Error>();
+    error::<straumr_tls::mlkem::EncapsKeyCheckError>();
+    error::<straumr_tls::rng::RngError>();
+    error::<straumr_tls::rsa::Error>();
+    error::<straumr_tls::tls::CertificateError>();
+    error::<straumr_tls::tls::ConfigError>();
+    error::<straumr_tls::tls::OcspRefusal>();
+    error::<straumr_tls::tls::StoreError>();
+    error::<straumr_tls::tls::VerifierError>();
+    error::<straumr_tls::tls::VerifierUnavailable>();
+    error::<straumr_tls::x509::CrlError>();
+    error::<straumr_tls::x509::Error>();
+    error::<straumr_tls::x509::ocsp::OcspCheckError>();
+
+    error::<ws::ConfigError>();
+    error::<ws::DialError>();
+    error::<ws::Error>();
+    error::<ws::HeadReadError<ws::RequestRefusal>>();
+    error::<ws::HeadReadError<ws::ResponseRejected>>();
+    error::<ws::RequestRefusal>();
+    error::<ws::ResponseRejected>();
+    error::<ws::UrlError>();
+    error::<ws::WsError>();
+}
+
+fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let f = Arc::new(f);
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let (f, socket) = (Arc::clone(&f), socket.unwrap());
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            thread::spawn(move || f(socket));
+        }
+    });
+    address
+}
+/// Up to the empty line, or to the end of the stream.
+fn head(stream: &mut impl Read) -> Vec<u8> {
+    let (mut head, mut byte) = (Vec::new(), [0]);
+    while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+        head.push(byte[0]);
+    }
+    head
+}
+/// Takes CONNECT to anywhere, and counts.
+fn proxy() -> (SocketAddr, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let address = serve(move |mut client| {
+        let head = String::from_utf8(head(&mut client)).unwrap();
+        let place = head.strip_prefix("CONNECT ").unwrap();
+        seen.fetch_add(1, SeqCst);
+        let place = place.split(' ').next().unwrap();
+        let up = TcpStream::connect(place.replace("localhost", "127.0.0.1")).unwrap();
+        client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let copy = |mut from: TcpStream, mut to: TcpStream| {
+            drop(io::copy(&mut from, &mut to));
+            drop(to.shutdown(std::net::Shutdown::Write));
+        };
+        let back = (up.try_clone().unwrap(), client.try_clone().unwrap());
+        thread::spawn(move || copy(back.0, back.1));
+        copy(client, up);
+    });
+    (address, count)
+}
+
+/// How the connections are made.
+fn direct(tls: TlsPolicy) -> (&'static str, Arc<dyn straumr_http::Connector>) {
+    ("direct", Arc::new(Direct(tls)))
+}
+fn unproxied(tls: TlsPolicy) -> (&'static str, Arc<dyn straumr_http::Connector>) {
+    let routes = ProxyConnector::new(Resolver::direct()).with_origin_tls(tls);
+    ("no proxy", Arc::new(HttpConnector::new(routes)))
+}
+fn through(
+    proxy: SocketAddr,
+    tls: TlsPolicy,
+    forward: bool,
+) -> (&'static str, Arc<dyn straumr_http::Connector>) {
+    let resolver = Resolver::explicit(&ProxyConfig {
+        all: format!("http://{proxy}"),
+        ..ProxyConfig::default()
+    })
+    .unwrap();
+    let connector = HttpConnector::new(ProxyConnector::new(resolver).with_origin_tls(tls));
+    if forward {
+        ("forwarded", Arc::new(connector.forward_http()))
+    } else {
+        ("tunnel", Arc::new(connector))
+    }
+}
+
+/// The failure of a request, and that of a WebSocket to the same place.
+fn failures(connector: &Arc<dyn straumr_http::Connector>, http: &str) -> (Error, ws::DialError) {
+    let client = BlockingClient::new(Config {
+        connector: Arc::clone(connector),
+        total_timeout: LIMIT,
+        ..Config::default()
+    });
+    let request = Request::get(&format!("{http}/{SECRET}")).unwrap();
+    let failure = client.send(request).err().unwrap();
+    let dialer = ws::Dialer::new()
+        .with_timeout(LIMIT)
+        .with_connector(Arc::clone(connector));
+    let url = format!("{}/{SECRET}", http.replacen("http", "ws", 1));
+    let handshake = ws::ClientHandshake::template();
+    let dialled = ws::blocking::dial(&url, &handshake, &dialer).err().unwrap();
+    for error in [&failure as &(dyn StdError + 'static), &dialled] {
+        reads_well(error);
+    }
+    (failure, dialled)
+}
+
+/// Nobody is quoted, and whoever prints the whole chain reads nothing twice.
+fn reads_well(error: &(dyn StdError + 'static)) {
+    let (mut chain, mut all) = (Vec::new(), String::new());
+    let mut next = Some(error);
+    while let Some(cause) = next {
+        chain.push(cause.to_string());
+        all.push_str(&format!("{cause} {cause:?} {cause:#?} "));
+        next = cause.source();
+    }
+    for (i, message) in chain.iter().enumerate() {
+        assert!(!message.is_empty(), "{chain:?}");
+        for below in &chain[i + 1..] {
+            assert!(!message.contains(below.as_str()), "{chain:?}");
+        }
+    }
+    assert!(!all.contains(SECRET), "{all}");
+}
+
+fn cause<'a, T: StdError + 'static>(error: &'a (dyn StdError + 'static)) -> Option<&'a T> {
+    let mut next = Some(error);
+    while let Some(cause) = next {
+        if let Some(found) = cause.downcast_ref() {
+            return Some(found);
+        }
+        next = cause.source();
+    }
+    None
+}
+
+/// No I/O error made of a failure asks a reader to go on.
+fn is_final(error: Error) {
+    let kind = io::Error::from(error).kind();
+    let goes_on = [
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::Interrupted,
+    ];
+    assert!(!goes_on.contains(&kind), "{kind:?}");
+}
+
+#[test]
+fn a_refused_connection() {
+    let closed = ClosedPort::new();
+    let trust = TlsPolicy::default;
+    let origin = format!("http://{}", closed.address());
+    let dead = (
+        "http://origin.test".to_owned(),
+        through(closed.address(), trust(), false),
+    );
+    for (url, (way, connector)) in [
+        (origin.clone(), direct(trust())),
+        (origin, unproxied(trust())),
+        // The proxy refuses here, and so it is one of the same kind.
+        dead,
+    ] {
+        let (failure, dialled) = failures(&connector, &url);
+        assert_eq!(failure.kind(), ErrorKind::Connect, "{way}");
+        assert_eq!(failure.connect_stage(), Some(ConnectStage::Dial), "{way}");
+        assert_eq!(failure.dispatch(), Some(Dispatch::NotSent), "{way}");
+        assert!(failure.unprocessed() && !failure.is_timeout(), "{way}");
+        assert_eq!(failure.connection_reused(), None, "{way}");
+        let ws::DialError::Connect(inner) = &dialled else {
+            panic!("{way} {dialled:?}");
+        };
+        assert_eq!(inner.kind(), failure.kind(), "{way}");
+        assert_eq!(inner.connect_stage(), failure.connect_stage(), "{way}");
+        for error in [&failure as &(dyn StdError + 'static), &dialled] {
+            let dial = cause::<DialError>(error).unwrap();
+            assert!(matches!(dial, DialError::Unreachable(_)), "{way} {dial:?}");
+            let system = cause::<io::Error>(error).unwrap();
+            assert_eq!(system.kind(), io::ErrorKind::ConnectionRefused, "{way}");
+        }
+        is_final(failure);
+    }
+}
+
+#[test]
+fn a_certificate_that_is_not_trusted() {
+    let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
+    let origin = serve(move |socket| drop(acceptor.accept(socket, LIMIT)));
+    let mut roots = RootCertStore::new();
+    let other = Identity::self_signed(&["localhost"]).unwrap();
+    roots.add_pem(&other.certificate_pem()).unwrap();
+    let policy = || TlsPolicy::with_roots(roots.clone());
+    let url = format!("https://localhost:{}", origin.port());
+    let (proxy, tunnels) = proxy();
+    for (way, connector) in [
+        direct(policy()),
+        unproxied(policy()),
+        through(proxy, policy(), false),
+    ] {
+        let (failure, dialled) = failures(&connector, &url);
+        assert_eq!(failure.kind(), ErrorKind::OriginCertificate, "{way}");
+        assert_eq!(failure.connect_stage(), Some(ConnectStage::Tls), "{way}");
+        assert_eq!(failure.dispatch(), Some(Dispatch::NotSent), "{way}");
+        assert!(failure.unprocessed(), "{way}");
+        assert!(
+            matches!(&dialled, ws::DialError::Certificate(e)
+                if e.kind() == failure.kind() && e.connect_stage() == failure.connect_stage()),
+            "{way} {dialled:?}"
+        );
+        for tls in [failure.tls(), dialled.tls()] {
+            let (peer, tls) = tls.unwrap();
+            assert_eq!(peer, TlsPeer::Origin, "{way}");
+            let reason = tls.certificate().unwrap().reason();
+            assert_eq!(*reason, CertificateReason::SelfSigned, "{way}");
+        }
+        // What the accessor says is the cause as well.
+        for (error, known) in [
+            (&failure as &(dyn StdError + 'static), failure.tls()),
+            (&dialled, dialled.tls()),
+        ] {
+            let stream = cause::<io::Error>(error).unwrap();
+            let tls = TlsError::of(stream).unwrap();
+            assert_eq!(Some(tls), known.map(|(_, tls)| tls), "{way}");
+        }
+        assert_eq!(dialled.tls(), failure.tls(), "{way}");
+        is_final(failure);
+    }
+    assert_eq!(tunnels.load(SeqCst), 2, "one each");
+}
+
+#[test]
+fn an_answer_that_does_not_come() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&lines);
+    let origin = serve(move |mut socket| {
+        let head = String::from_utf8(head(&mut socket)).unwrap();
+        let line = head.lines().next().unwrap_or_default().to_owned();
+        log.lock().unwrap().push(line);
+    });
+    let url = format!("http://localhost:{}", origin.port());
+    let (proxy, tunnels) = proxy();
+    let trust = TlsPolicy::default;
+    for (way, connector) in [
+        direct(trust()),
+        unproxied(trust()),
+        through(proxy, trust(), false),
+        // The WebSocket gets a tunnel here too, which this one does not make.
+        through(origin, trust(), true),
+    ] {
+        let (failure, dialled) = failures(&connector, &url);
+        assert_eq!(failure.kind(), ErrorKind::Truncated, "{way}");
+        assert_eq!(failure.connect_stage(), None, "{way}");
+        // All of it went out, and nobody knows what became of it.
+        assert_eq!(failure.dispatch(), Some(Dispatch::Sent), "{way}");
+        assert!(!failure.unprocessed(), "{way}");
+        assert_eq!(failure.connection_reused(), Some(false), "{way}");
+        assert_eq!(failure.tls(), None, "{way}");
+        let eof = cause::<PeerError>(&failure);
+        assert_eq!(eof, Some(&PeerError::UnexpectedEof), "{way} {failure:?}");
+        if way == "forwarded" {
+            let lines = lines.lock().unwrap();
+            let asked = [
+                format!("GET {url}/{SECRET} HTTP/1.1"),
+                format!("CONNECT {} HTTP/1.1", &url["http://".len()..]),
+            ];
+            assert_eq!(lines[lines.len() - 2..], asked);
+            let closed = cause::<straumr_proxy::Error>(&dialled);
+            assert!(
+                matches!(&dialled, ws::DialError::Connector(_))
+                    && matches!(closed, Some(straumr_proxy::Error::Closed)),
+                "{dialled:?}"
+            );
+        } else {
+            assert!(
+                matches!(&dialled, ws::DialError::Io(e)
+                    if e.kind() == ErrorKind::Truncated && e.connect_stage().is_none()),
+                "{way} {dialled:?}"
+            );
+        }
+        is_final(failure);
+    }
+    assert_eq!(tunnels.load(SeqCst), 2, "one each");
+}
+
+/// What a factory says is somebody else's text. It is the cause, and nobody else's
+/// message or `Debug` has it.
+#[test]
+fn a_tls_policy_that_cannot_be_used() {
+    let policy = || TlsPolicy::custom(|_, _| Err(io::Error::other(SECRET)));
+    let closed = ClosedPort::new();
+    for (way, connector) in [
+        direct(policy()),
+        unproxied(policy()),
+        through(closed.address(), policy(), false),
+    ] {
+        let client = BlockingClient::new(Config {
+            connector: Arc::clone(&connector),
+            ..Config::default()
+        });
+        let request = Request::get("https://origin.test/").unwrap();
+        let failure = client.send(request).err().unwrap();
+        let dialer = ws::Dialer::new().with_connector(connector);
+        let handshake = ws::ClientHandshake::template();
+        let dialled = ws::blocking::dial("wss://origin.test/", &handshake, &dialer);
+        let dialled = dialled.err().unwrap();
+        // Not a failed dial, though nobody could have been reached.
+        assert_eq!(failure.kind(), ErrorKind::TlsSetup, "{way}");
+        assert!(failure.unprocessed(), "{way}");
+        assert!(
+            matches!(&dialled, ws::DialError::TlsSetup(e)
+                if e.kind() == failure.kind() && e.connect_stage() == failure.connect_stage()),
+            "{way} {dialled:?}"
+        );
+        for error in [&failure as &(dyn StdError + 'static), &dialled] {
+            let mut next = error;
+            while !next.is::<io::Error>() {
+                let shown = format!("{next} {next:?} {next:#?}");
+                assert!(!shown.contains(SECRET), "{way} {shown}");
+                next = next.source().expect("the factory's error");
+            }
+            assert_eq!(next.to_string(), SECRET, "{way}");
+        }
+    }
+}

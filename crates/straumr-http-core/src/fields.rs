@@ -8,6 +8,7 @@ use crate::{
 /// The reason a caller-supplied request header is reserved. Available as
 /// the source of the HTTP client invalid request error during admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReservedHeader {
     Framing,
     HopByHop,
