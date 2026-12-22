@@ -59,6 +59,7 @@ pub use decoder::Decoder;
 pub use encoder::Encoder;
 
 use crate::h2::error::ErrorCode;
+use crate::redact::{Hidden, Name};
 
 /// The size RFC 7541 and RFC 9113 count for each field on top of its name
 /// and value.
@@ -169,18 +170,15 @@ impl<'a> HeaderField<'a> {
 
 impl fmt::Debug for HeaderField<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Values can be credentials; only their length is printed.
-        write!(
-            f,
-            "{}: <{} bytes>{}",
-            alloc::string::String::from_utf8_lossy(self.name),
-            self.value.len(),
-            if self.sensitive {
-                " (never indexed)"
-            } else {
-                ""
-            }
-        )
+        match Name(self.name).text() {
+            Some(name) => f.write_str(name)?,
+            None => Hidden(self.name).fmt(f)?,
+        }
+        write!(f, ": {:?}", Hidden(self.value))?;
+        if self.sensitive {
+            f.write_str(" (never indexed)")?;
+        }
+        Ok(())
     }
 }
 

@@ -18,9 +18,14 @@ pub enum DialError {
     /// of local ports is reported by the OS in the same way.
     NoRoute(io::Error),
     /// The name did not resolve, or the peer or the path to it failed. The
-    /// standard library reports a resolver that ran out of memory as any
-    /// other failed lookup, so that is here too.
+    /// standard library reports a resolver that ran out of memory or could not
+    /// answer for now as any other failed lookup, so those are here too.
     Unreachable(io::Error),
+    /// The system gave up waiting for an answer, from an address or from the
+    /// resolver. Whether there is anybody is not known, where a refusal says
+    /// that nobody listens. A host on the same network that is not there is
+    /// `Unreachable`, because the system says so.
+    Silent(io::Error),
     /// The time ran out before every address was tried, and no try that had
     /// begun gave a connection. It says nothing about those that were left.
     Expired,
@@ -31,6 +36,7 @@ impl DialError {
     fn connecting(e: io::Error) -> Self {
         match e.kind() {
             _ if exhausted(&e) => Self::Local(e),
+            io::ErrorKind::TimedOut => Self::Silent(e),
             // A firewall or a security policy on this host.
             io::ErrorKind::PermissionDenied => Self::Local(e),
             io::ErrorKind::AddrNotAvailable
@@ -44,6 +50,8 @@ impl DialError {
     pub(super) fn lookup(e: io::Error) -> Self {
         if exhausted(&e) {
             Self::Local(e)
+        } else if e.kind() == io::ErrorKind::TimedOut {
+            Self::Silent(e)
         } else {
             Self::Unreachable(e)
         }
@@ -51,14 +59,16 @@ impl DialError {
 
     /// How much this says when no address worked. A local failure leaves its
     /// address untried, so another address that was refused does not outweigh
-    /// it. An address without a route is outweighed by anything. Addresses
-    /// that were never tried outweigh those that failed.
+    /// it. An address without a route is outweighed by anything. One that was
+    /// silent outweighs one that refused: there may be somebody after all.
+    /// Addresses that were never tried outweigh those that failed.
     fn weight(&self) -> u8 {
         match self {
             Self::NoRoute(_) => 0,
             Self::Unreachable(_) => 1,
-            Self::Expired => 2,
-            Self::Local(_) => 3,
+            Self::Silent(_) => 2,
+            Self::Expired => 3,
+            Self::Local(_) => 4,
         }
     }
 
@@ -73,7 +83,7 @@ impl DialError {
 
     fn io(&self) -> Option<&io::Error> {
         match self {
-            Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) => Some(e),
+            Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) | Self::Silent(e) => Some(e),
             Self::Expired => None,
         }
     }
@@ -95,7 +105,10 @@ impl std::error::Error for DialError {
 impl From<DialError> for io::Error {
     fn from(e: DialError) -> Self {
         match e {
-            DialError::Local(e) | DialError::NoRoute(e) | DialError::Unreachable(e) => e,
+            DialError::Local(e)
+            | DialError::NoRoute(e)
+            | DialError::Unreachable(e)
+            | DialError::Silent(e) => e,
             DialError::Expired => Self::new(io::ErrorKind::TimedOut, e),
         }
     }
@@ -287,12 +300,13 @@ mod tests {
             DialError::Local(_) => "local",
             DialError::NoRoute(_) => "no route",
             DialError::Unreachable(_) => "unreachable",
+            DialError::Silent(_) => "silent",
             DialError::Expired => "expired",
         };
         for (kind, expected) in [
             (ConnectionRefused, "unreachable"),
             (HostUnreachable, "unreachable"),
-            (TimedOut, "unreachable"),
+            (TimedOut, "silent"),
             (AddrNotAvailable, "no route"),
             (NetworkUnreachable, "no route"),
             (NetworkDown, "no route"),
@@ -314,5 +328,9 @@ mod tests {
             class(DialError::lookup(io::Error::other("no such name"))),
             "unreachable"
         );
+        assert_eq!(class(DialError::lookup(TimedOut.into())), "silent");
+        // Callers that only see the I/O error can still tell.
+        let told = io::Error::from(DialError::connecting(TimedOut.into()));
+        assert_eq!(told.kind(), TimedOut);
     }
 }

@@ -15,7 +15,7 @@ use crate::{
     body::BodyToken,
     date::HttpDate,
     error::UsageError,
-    redact::{FieldName, FieldValue},
+    redact::{Hidden, Name},
     server::ServerConn,
 };
 
@@ -184,24 +184,19 @@ pub struct ResponseHeadRef<'a> {
     pub upgrade: Option<&'a str>,
 }
 
-/// Credential values (`authorization`, `proxy-authorization`, `cookie`,
-/// `set-cookie`) print as `<redacted N bytes>`, as in every other `Debug`
-/// of the crate.
+/// Shows the names of the fields and the length of every value, that of
+/// `upgrade` included.
 impl fmt::Debug for ResponseHeadRef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         struct Fields<'a>(&'a [(&'a str, &'a [u8])]);
         impl fmt::Debug for Fields<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_list()
-                    .entries(self.0.iter().map(|&(name, value)| {
-                        (
-                            FieldName(name.as_bytes()),
-                            FieldValue {
-                                name: name.as_bytes(),
-                                value,
-                            },
-                        )
-                    }))
+                    .entries(
+                        self.0
+                            .iter()
+                            .map(|&(name, value)| (Name(name.as_bytes()), Hidden(value))),
+                    )
                     .finish()
             }
         }
@@ -210,7 +205,7 @@ impl fmt::Debug for ResponseHeadRef<'_> {
             .field("fields", &Fields(self.fields))
             .field("body", &self.body)
             .field("close", &self.close)
-            .field("upgrade", &self.upgrade)
+            .field("upgrade", &self.upgrade.map(|p| Hidden(p.as_bytes())))
             .finish()
     }
 }

@@ -429,7 +429,11 @@ response has header names only.
 - Tests: roots that do not load reach no listener, direct and proxied; no descriptors
   left is `Local` on both paths; a wait for the pool names its stage; a shared dial
   failure.
-- Needs 5. Do STR-460 first, it is in the same function.
+- `DialError::Silent` is there already: the system gave up waiting, for an address or
+  the resolver. In straumr-proxy it stays `OriginDial` or `ProxyDial` with an I/O error of
+  the kind `TimedOut`, which `judge` reads, and never becomes `Timeout`: that one is
+  about a budget, and `marks_down` treats a shared one apart.
+- Needs 5.
 
 **7. The same event has the same name through a proxy.** Spar.
 - Closes ERR-21, ERR-22, ERR-25, ERR-36 for proxy and WebSocket, ERR-39, ERR-50,
@@ -496,9 +500,9 @@ response has header names only.
 
 **Independent fixes**, each mechanical, for whoever is in the crate: ERR-26 (ask the
 logger for each level that `emit` uses), ERR-45 (a type for stored heads beside the one
-for calls out of order), `WalkError` in ERR-13, ERR-67 (a policy for values in `Debug`,
-apart from the one for credential names), ERR-68 (`Debug` of a `WsUrl` without its
-query).
+for calls out of order), `WalkError` in ERR-13, ERR-68 (`Debug` of a `WsUrl` and
+of a `ServerHandshake` without target). ERR-67 is done: `Debug` in straumr-http-core shows
+names and lengths, and no value, target, reason phrase, payload or buffer.
 
 ## 3. Refused, with the evidence
 
@@ -544,7 +548,7 @@ query).
 | 19 | 6 | 63 | 7 | 61 | 4 |
 | 20 | 3, 5, 6, 10 | 64 | 2 | 62 | 4 |
 | 21 | 7 | 65 | 5 | 66 | 7 |
-| 67 | independent | 68 | independent | | |
+| 67 | done | 68 | independent | | |
 
 By the numbering of the reports. First report: 1 ERR-14; 2 ERR-9, 10; 3 ERR-31; 4
 ERR-7, 32; 5 ERR-25; 6 ERR-6; 7 ERR-16, 33; 8 ERR-33; 9 ERR-11; 10 ERR-34, 42; 11

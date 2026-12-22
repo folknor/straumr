@@ -388,6 +388,12 @@ const ROWS: &[Row] = &[
         &["GET /zero-writer HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
     Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], ..row("a reader declared empty that is not, asked once",
         &["GET /zero-reader HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], ..row("a 205 says that it is empty, and is",
+        &["GET /reset HTTP/1.1\nHost: a\n\nHEAD /reset-lie HTTP/1.1\nHost: a\n\nGET /reset-lie HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 205 Reset Content\ncontent-length: 0\nDATE\n\nHTTP/1.1 205 Reset Content\ncontent-length: 0\nDATE\n\nHTTP/1.1 500 Internal Server Error\ncontent-length: 16\nconnection: close\nDATE\ncontent-type: text/plain; charset=utf-8\n\nInvalid response", 3) },
+    Row { needs: Needs::WebBody, max_workers: 0, failures: &[(Phase::Response, ErrorKind::InvalidInput)],
+        ..row("a 205 of unknown length is a 500 before its body runs",
+        &["GET /reset-stream HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
     Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
         want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\nabcdef"),
         ..row("a stream that falls short", &["GET /short HTTP/1.1\nHost: a\n\n"], "", 1) },
@@ -861,6 +867,21 @@ fn app(row: &Row, calls: &Calls) -> App {
             }
         }
         Reply::reader(Response::new(FinalStatus::OK), Some(0), Once(false))
+    });
+    get("/reset", |_| {
+        Reply::writer(Response::new(FinalStatus::RESET_CONTENT), Some(0), |_| {
+            Ok(())
+        })
+    });
+    get("/reset-lie", |_| {
+        Reply::writer(Response::new(FinalStatus::RESET_CONTENT), Some(0), |out| {
+            out.write_all(b"x")
+        })
+    });
+    get("/reset-stream", |_| {
+        Reply::writer(Response::new(FinalStatus::RESET_CONTENT), None, |_| {
+            panic!("nobody gets this")
+        })
     });
     get("/zero-panic", |_| {
         Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| {

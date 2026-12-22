@@ -164,7 +164,8 @@ proptest! {
 
     #[test]
     fn prop_response_round_trip(
-        status in prop_oneof![200u16..=203, 205u16..=303, 305u16..=599],
+        // 204, 205 and 304 have no content.
+        status in prop_oneof![200u16..=203, 206u16..=303, 305u16..=599],
         headers in proptest::collection::vec((field_name(), field_value()), 0..8),
         body in proptest::collection::vec(any::<u8>(), 0..300),
         mode in body_mode(),

@@ -205,6 +205,10 @@ fn a_refused_response_leaves_no_trace() {
                 conn.send_headers(sid(3), status::OK, &body, true),
                 Err(SendError::Body)
             );
+            assert_eq!(
+                conn.send_headers(sid(3), status::RESET_CONTENT, &body, false),
+                Err(SendError::Body)
+            );
             let marked = StatusField {
                 status: status::EARLY_HINTS,
                 sensitive: true,
@@ -253,6 +257,48 @@ fn refused_trailers_leave_no_trace() {
             conn.send_trailers(stream, &[plain(b"x-a", b"1")]).unwrap();
         },
     );
+}
+
+/// RFC 9110 section 15.3.6 lets a server put no content in a 205, so its head
+/// ends the stream, as that of a 204 does. It may say that it is empty.
+/// `HEAD` is told what `GET` would be, and a successful `CONNECT` opens a
+/// tunnel, whose bytes are no content.
+#[test]
+fn a_205_ends_its_stream_unless_it_opens_a_tunnel() {
+    let section = |method, fields: &[HeaderField<'_>], end| {
+        Section::response(method, status::RESET_CONTENT.into(), fields, end)
+            .map(|(section, framing)| (section.end_stream(), framing))
+    };
+    let length = |n: &'static [u8]| [plain(b"content-length", n)];
+    for end in [false, true] {
+        for method in [Kind::Get, Kind::Head, Kind::Other] {
+            for fields in [&[][..], &length(b"0")] {
+                assert_eq!(
+                    section(method, fields, end),
+                    Ok((true, ResponseFraming::Empty))
+                );
+            }
+            assert_eq!(
+                section(method, &length(b"5"), end),
+                Err(SendError::Body),
+                "{method:?}"
+            );
+        }
+        assert_eq!(
+            section(Kind::Connect, &[], end),
+            Ok((end, ResponseFraming::Tunnel))
+        );
+        assert_eq!(
+            section(Kind::Connect, &length(b"0"), end),
+            Err(SendError::Field(Malformed::ContentLength))
+        );
+    }
+
+    let mut conn = server();
+    conn.send_headers(sid(1), status::RESET_CONTENT, &[], false)
+        .unwrap();
+    assert!(sent(&mut conn).1);
+    assert_eq!(conn.open_streams(), 3);
 }
 
 /// A section without a single field is still a block, and the next one.

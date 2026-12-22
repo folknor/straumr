@@ -263,14 +263,12 @@ impl<'a> ResponseHead<'a> {
     }
 }
 
-/// Shows status, reason, version, fields, and framing; the values of
-/// credential fields (`set-cookie` above all) are replaced by
-/// `<redacted N bytes>`.
+/// Shows the status, the version, the framing, the names of the fields and the
+/// lengths of their values. The reason is left out: it is the peer's own text.
 impl fmt::Debug for ResponseHead<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResponseHead")
             .field("status", &self.status())
-            .field("reason", &self.reason())
             .field("version", &self.version())
             .field("headers", &self.headers())
             .field("framing", &self.framing())

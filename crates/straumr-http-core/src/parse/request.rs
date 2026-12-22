@@ -4,7 +4,7 @@ use crate::{
     BodyFraming, HeaderValues, Headers, ListElements, Method, Persistence, TargetForm, Version,
     grammar::protocol_matches,
     headers::{find_header, header_values},
-    redact::Target,
+    redact::Hidden,
 };
 use core::fmt;
 
@@ -496,13 +496,13 @@ impl<'a> RequestHead<'a> {
     }
 }
 
-/// Shows method, target, version, fields, and framing; the query and the
-/// values of credential fields are replaced by `<redacted N bytes>`.
+/// Shows the method, the version, the framing, the names of the fields, and
+/// the lengths of the target and of the values.
 impl fmt::Debug for RequestHead<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestHead")
             .field("method", &self.method_str())
-            .field("target", &Target(self.target()))
+            .field("target", &Hidden(self.target().as_bytes()))
             .field("version", &self.version())
             .field("headers", &self.headers())
             .field("framing", &self.framing())

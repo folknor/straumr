@@ -237,7 +237,7 @@ pub enum UsageError {
     /// use the builder methods instead.
     ReservedHeader,
     /// A body was given for a status that cannot carry one (1xx, 204, 304,
-    /// or a 2xx to `CONNECT`).
+    /// or a 2xx to `CONNECT`), or a 205 was not declared empty.
     BodyNotAllowed,
     /// A streamed body's length differs from the `content_length` declared
     /// for it.

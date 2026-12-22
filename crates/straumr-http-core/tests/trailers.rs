@@ -523,8 +523,6 @@ fn test_header_list_quoted_commas_do_not_split_elements() {
     let list: Vec<&[u8]> = req.header_list("x-l").collect();
     assert_eq!(list, [&b"a=\"1,2\""[..], b"b", b"c=\"q\\\",x\""]);
     assert_eq!(req.header_list("missing").count(), 0);
-    // `Debug` of the list names its elements.
-    assert!(format!("{:?}", req.header_list("x-l")).contains("b"));
 }
 
 /// X-7: a quoted comma inside a `chunked` parameter keeps it one element,
@@ -539,29 +537,6 @@ fn test_transfer_encoding_quoted_parameter_still_refused() {
     );
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip;q=\"1,chunked\"\r\n\r\n";
     assert!(common::server_error(input).is_some());
-}
-
-/// `ClientEvent::Trailers` carries the same redaction as every other view.
-#[test]
-fn test_client_trailers_debug_redacts_credentials() {
-    let mut conn = ClientConn::new();
-    conn.set_report_trailers(true);
-    conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
-        .unwrap();
-    let _feed_result = conn.feed(
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nSet-Cookie: sid=s3cr3t\r\n\r\n",
-    );
-    loop {
-        match conn.poll().unwrap() {
-            ClientEvent::Trailers(t) => {
-                let shown = format!("{t:?}");
-                assert!(!shown.contains("s3cr3t"), "{shown}");
-                assert!(shown.contains("<redacted 10 bytes>"), "{shown}");
-            }
-            ClientEvent::ResponseEnd => break,
-            _ => {}
-        }
-    }
 }
 
 /// RFC 9110 section 6.5.1: `content-length`, `transfer-encoding`, and

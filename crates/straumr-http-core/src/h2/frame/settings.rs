@@ -206,9 +206,18 @@ impl fmt::Debug for Settings<'_> {
 }
 
 /// The parameters of a [`Settings`], in order.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SettingsIter<'a> {
     rest: &'a [u8],
+}
+
+/// Shows how many are left.
+impl fmt::Debug for SettingsIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsIter")
+            .field("left", &self.len())
+            .finish()
+    }
 }
 
 impl Iterator for SettingsIter<'_> {

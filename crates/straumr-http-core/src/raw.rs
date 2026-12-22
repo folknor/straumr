@@ -281,7 +281,7 @@ impl<'a> RequestHead<'a> {
 /// A request head that owns its bytes and spans: from
 /// [`RequestHead::to_owned`], or rebuilt from a passport's parts with
 /// [`from_parts`](Self::from_parts). `Debug` shows the head the way
-/// [`RequestHead`] does, credential values redacted.
+/// [`RequestHead`] does, without its values.
 ///
 /// # Examples
 ///

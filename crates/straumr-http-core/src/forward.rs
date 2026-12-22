@@ -51,9 +51,18 @@ fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
 /// assert_eq!(kept, ["X-Sum"]);
 /// # Ok::<(), std::io::Error>(())
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HopByHop<'a> {
     listed: Vec<Cow<'a, [u8]>>,
+}
+
+/// Shows how many names the message listed.
+impl core::fmt::Debug for HopByHop<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HopByHop")
+            .field("listed", &self.listed.len())
+            .finish()
+    }
 }
 
 impl<'a> HopByHop<'a> {

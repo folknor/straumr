@@ -44,7 +44,7 @@ enum Src {
 /// assert_eq!(list.get("custom-key"), Some(&b"custom-header"[..]));
 /// # Ok::<(), straumr_http_core::h2::HpackError>(())
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Decoder {
     table: Table,
     max_size: usize,
@@ -52,6 +52,17 @@ pub struct Decoder {
     /// update at or under this.
     must_shrink_to: Option<usize>,
     scratch: Vec<u8>,
+}
+
+/// Shows sizes, and nothing the table holds.
+impl core::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Decoder")
+            .field("table", &self.table)
+            .field("max_size", &self.max_size)
+            .field("must_shrink_to", &self.must_shrink_to)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Decoder {

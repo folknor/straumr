@@ -15,7 +15,7 @@ use crate::{
         scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
     },
     preface::is_h2_preface,
-    status::{HandOff, ResponseKind, response_kind, write_status_line},
+    status::{HandOff, ResponseKind, must_be_empty, response_kind, write_status_line},
     wire::{push_framing, push_last_chunk_with_trailers, write_field},
     write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef},
 };
@@ -62,7 +62,7 @@ pub enum ServerEvent<'a> {
     /// [`RequestEnd`](ServerEvent::RequestEnd): only with
     /// [`set_report_trailers(true)`](ServerConn::set_report_trailers) and a
     /// non-empty trailer section. They never change how the request was
-    /// framed. The values of credential fields are redacted in `Debug`.
+    /// framed. `Debug` shows the names of its fields and no values.
     Trailers(Headers<'a>),
     /// The request is complete. Send the response if it has not been sent.
     RequestEnd,
@@ -735,7 +735,8 @@ impl ServerConn {
     ///
     /// - the first error recorded by the [`Response`] builder;
     /// - [`UsageError::BodyNotAllowed`] for a body on 1xx, 204, 304, 101, or a
-    ///   2xx to `CONNECT`;
+    ///   2xx to `CONNECT`, and for a 205 declared as anything but empty (a
+    ///   [`Response::content_length`] of zero is), chunked included;
     /// - [`UsageError::UpgradeNotOffered`] for a 101 whose protocol the
     ///   request's `Upgrade` field did not offer;
     /// - [`UsageError::InvalidState`] when there is no request to answer, a
@@ -1343,6 +1344,15 @@ impl ServerConn {
         let kind = response_kind(self.answer_method(), status.as_status());
         let send_framing = matches!(kind, ResponseKind::Body | ResponseKind::Head);
         if !send_framing && !matches!(body, OutgoingBody::Empty | OutgoingBody::Full(0)) {
+            return Err(UsageError::BodyNotAllowed);
+        }
+        // One of unknown length is refused as well: that of a 205 is known.
+        if must_be_empty(kind, status.as_status())
+            && !matches!(
+                body,
+                OutgoingBody::Empty | OutgoingBody::Full(0) | OutgoingBody::Length(0)
+            )
+        {
             return Err(UsageError::BodyNotAllowed);
         }
         let mut persistence = self.response_persistence(kind, upgrade, spec.close())?;

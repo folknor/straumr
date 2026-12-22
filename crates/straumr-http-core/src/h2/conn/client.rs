@@ -255,7 +255,7 @@ impl Connection<Client> {
 /// };
 /// assert_eq!(head.path.unwrap().as_str(), "/index.html");
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RequestParts<'a> {
     /// The method (`CONNECT` sends no `:scheme` or `:path`).
     pub method: crate::Method,
@@ -269,6 +269,29 @@ pub struct RequestParts<'a> {
     pub fields: &'a [HeaderField<'a>],
     /// Which of the pseudo-fields to send never-indexed.
     pub marks: RequestMarks,
+}
+
+/// Shows the method, the scheme, the names of the fields and the marks. The
+/// authority and the path are the target, of which only the lengths are shown.
+impl core::fmt::Debug for RequestParts<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            method,
+            scheme,
+            authority,
+            path,
+            fields,
+            marks,
+        } = self;
+        f.debug_struct("RequestParts")
+            .field("method", method)
+            .field("scheme", scheme)
+            .field("authority", &Hidden(authority.as_str().as_bytes()))
+            .field("path", path)
+            .field("fields", fields)
+            .field("marks", marks)
+            .finish()
+    }
 }
 
 /// Which of a request's pseudo-fields are sent as never-indexed literals

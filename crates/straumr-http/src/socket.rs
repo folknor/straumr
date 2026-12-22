@@ -164,7 +164,8 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// The first address to accept wins. Another attempt joins whenever one fails
 /// or 250 ms pass, as in RFC 8305. If none does, a [`DialError::Local`] among
 /// the failures is the result, then a [`DialError::Expired`], then a
-/// [`DialError::Unreachable`].
+/// [`DialError::Silent`], then a [`DialError::Unreachable`]. Neither the order
+/// of the addresses nor that of their failures changes which of these it is.
 ///
 /// Past `cutoff` no further address is tried. It does not end the tries under
 /// way: the caller waits for it.
@@ -338,6 +339,8 @@ mod tests {
             Local,
             NoRoute,
             Refuse,
+            /// The system gives up on it.
+            Silence,
             Stall,
             Win,
         }
@@ -355,6 +358,7 @@ mod tests {
                     Local => Box::pin(ready(Err(DialError::Local(e())))),
                     NoRoute => Box::pin(ready(Err(DialError::NoRoute(e())))),
                     Refuse => Box::pin(ready(Err(DialError::Unreachable(e())))),
+                    Silence => Box::pin(ready(Err(DialError::Silent(e())))),
                     Stall => Box::pin(pending()),
                     Win => Box::pin(ready(Ok(()))),
                 }
@@ -366,7 +370,13 @@ mod tests {
         };
         const ALL: Wait = Wait::Peer { all_tried: true };
         const SOME: Wait = Wait::Peer { all_tried: false };
-        for steps in [&[Local, Refuse][..], &[Refuse, Local], &[NoRoute, Local]] {
+        for steps in [
+            &[Local, Refuse][..],
+            &[Refuse, Local],
+            &[NoRoute, Local],
+            &[Silence, Local],
+            &[Local, Silence],
+        ] {
             assert!(matches!(
                 run(steps),
                 (Some(Err(DialError::Local(_))), Wait::Local)
@@ -378,6 +388,17 @@ mod tests {
                 (Some(Err(DialError::Unreachable(_))), ALL)
             ));
         }
+        // One that refused does not speak for one that said nothing.
+        for steps in [
+            &[Silence][..],
+            &[Silence, Refuse],
+            &[Refuse, Silence],
+            &[Silence, NoRoute],
+            &[NoRoute, Refuse, Silence, Refuse],
+        ] {
+            assert!(matches!(run(steps), (Some(Err(DialError::Silent(_))), ALL)));
+        }
+        assert!(matches!(run(&[Silence, Win]), (Some(Ok(())), _)));
         assert!(matches!(
             run(&[NoRoute, NoRoute]),
             (Some(Err(DialError::NoRoute(_))), ALL)
@@ -414,13 +435,16 @@ mod tests {
         type Fail = fn() -> DialError;
         let local: Fail = || DialError::Local(io::Error::other("no socket"));
         let refused: Fail = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
+        let silent: Fail = || DialError::Silent(io::ErrorKind::TimedOut.into());
         // The time there is, how the first try fails, how many begin, and
         // what is reported.
         for (seconds, fail, tried, expected) in [
             (1, refused, 0, "expired"),
             (2, refused, 1, "expired"),
+            (2, silent, 1, "expired"),
             (2, local, 1, "local"),
             (60, refused, 2, "refused"),
+            (60, silent, 2, "silent"),
         ] {
             let started = Arc::new(Mutex::new(0));
             let heard = Arc::new(Mutex::new(Vec::new()));
@@ -450,6 +474,7 @@ mod tests {
                 DialError::Expired => "expired",
                 DialError::Local(_) => "local",
                 DialError::Unreachable(_) => "refused",
+                DialError::Silent(_) => "silent",
                 DialError::NoRoute(_) => "no route",
             };
             assert_eq!((got, *started.lock().unwrap()), (expected, tried));

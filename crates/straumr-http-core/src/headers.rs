@@ -3,7 +3,7 @@ use crate::{
     Span, UsageError,
     grammar::{ListSplit, is_h2c, list_elements},
     parse::scanner::Field,
-    redact::{FieldName, FieldValue},
+    redact::{Hidden, Name},
     wire::write_field,
 };
 use alloc::vec::Vec;
@@ -154,23 +154,16 @@ impl<'a> Iterator for Headers<'a> {
 
 impl ExactSizeIterator for Headers<'_> {}
 
-/// Shows the fields as `(name, value)` pairs; the values of credential
-/// fields (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`)
-/// are replaced by `<redacted N bytes>`.
+/// Shows the name of each field and the length of its value.
 impl fmt::Debug for Headers<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let head = self.head;
         f.debug_list()
-            .entries(self.fields.clone().map(|field| {
-                let name = field.name.get(head);
-                (
-                    FieldName(name),
-                    FieldValue {
-                        name,
-                        value: field.value.get(head),
-                    },
-                )
-            }))
+            .entries(
+                self.fields
+                    .clone()
+                    .map(|field| (Name(field.name.get(head)), Hidden(field.value.get(head)))),
+            )
             .finish()
     }
 }
@@ -232,12 +225,10 @@ impl<'a> Iterator for HeaderValues<'a, '_> {
     }
 }
 
+/// Shows the length of each value.
 impl fmt::Debug for HeaderValues<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = self.name;
-        f.debug_list()
-            .entries(self.clone().map(|value| FieldValue { name, value }))
-            .finish()
+        f.debug_list().entries(self.clone().map(Hidden)).finish()
     }
 }
 
@@ -281,12 +272,10 @@ impl<'a> Iterator for ListElements<'a, '_> {
     }
 }
 
+/// Shows the length of each element.
 impl fmt::Debug for ListElements<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = self.values.name;
-        f.debug_list()
-            .entries(self.clone().map(|value| FieldValue { name, value }))
-            .finish()
+        f.debug_list().entries(self.clone().map(Hidden)).finish()
     }
 }
 

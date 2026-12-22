@@ -83,7 +83,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind};
+use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, redact::Hidden};
 pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, Violation};
 use fields::ResponseFraming;
 pub use fields::{Scheme, StatusField};
@@ -371,9 +371,9 @@ pub enum ResetOrigin {
     Refused,
 }
 
-/// What [`Connection::poll`] reports.
+/// What [`Connection::poll`] reports. `Debug` shows the length of the data and
+/// of every field's value, and not what is in them.
 #[non_exhaustive]
-#[derive(Debug)]
 pub enum Event<'a> {
     /// A request head. `end_stream` means no body follows.
     Request {
@@ -491,6 +491,91 @@ pub enum Event<'a> {
     },
 }
 
+// Every field is named, so that a new one is decided on here.
+impl core::fmt::Debug for Event<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Request {
+                stream,
+                head,
+                fields,
+                scheme,
+                priority,
+                end_stream,
+            } => f
+                .debug_struct("Request")
+                .field("stream", stream)
+                .field("head", head)
+                .field("fields", fields)
+                .field("scheme", scheme)
+                .field("priority", priority)
+                .field("end_stream", end_stream)
+                .finish(),
+            Self::Priority { stream, priority } => f
+                .debug_struct("Priority")
+                .field("stream", stream)
+                .field("priority", priority)
+                .finish(),
+            Self::Data {
+                stream,
+                data,
+                end_stream,
+            } => f
+                .debug_struct("Data")
+                .field("stream", stream)
+                .field("data", &Hidden(data))
+                .field("end_stream", end_stream)
+                .finish(),
+            Self::Trailers { stream, fields } => f
+                .debug_struct("Trailers")
+                .field("stream", stream)
+                .field("fields", fields)
+                .finish(),
+            Self::Reset {
+                stream,
+                code,
+                origin,
+            } => f
+                .debug_struct("Reset")
+                .field("stream", stream)
+                .field("code", code)
+                .field("origin", origin)
+                .finish(),
+            Self::Rejected { stream, reason } => f
+                .debug_struct("Rejected")
+                .field("stream", stream)
+                .field("reason", reason)
+                .finish(),
+            Self::Writable { stream } => {
+                f.debug_struct("Writable").field("stream", stream).finish()
+            }
+            Self::GoAway { code } => f.debug_struct("GoAway").field("code", code).finish(),
+            Self::Response {
+                stream,
+                status,
+                fields,
+                end_stream,
+            } => f
+                .debug_struct("Response")
+                .field("stream", stream)
+                .field("status", status)
+                .field("fields", fields)
+                .field("end_stream", end_stream)
+                .finish(),
+            Self::Informational {
+                stream,
+                status,
+                fields,
+            } => f
+                .debug_struct("Informational")
+                .field("stream", stream)
+                .field("status", status)
+                .field("fields", fields)
+                .finish(),
+        }
+    }
+}
+
 /// A call the connection refused. Nothing was written.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,7 +590,7 @@ pub enum SendError {
     Status,
     /// A field name or value HTTP/2 cannot carry.
     Field(Malformed),
-    /// A body on a response that has none (`HEAD`, `204`, `304`), or more
+    /// A body on a response that has none (`HEAD`, `204`, `205`, `304`), or more
     /// or less body than its `content-length`.
     Body,
     /// The connection is closed.
@@ -670,7 +755,8 @@ pub type ClientConn = Connection<Client>;
 /// every budget; the server accepts requests and answers them with
 /// [`send_headers`](Connection::send_headers), the client opens them with
 /// [`send_request`](Connection::send_request).
-#[derive(Debug)]
+///
+/// `Debug` shows its state and how much it holds, and nothing of the messages.
 pub struct Connection<R: Role> {
     config: Config,
     state: State,
@@ -721,6 +807,26 @@ pub struct Connection<R: Role> {
     bdp: Option<bdp::Bdp>,
     /// The driver's clock, as of its last [`set_time`](Self::set_time).
     now: Option<std::time::Instant>,
+}
+
+impl<R: Role> core::fmt::Debug for Connection<R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Connection")
+            .field("client", &R::CLIENT)
+            .field("state", &self.state)
+            .field("streams", &self.streams.len())
+            .field("last_peer_stream", &self.last_peer_stream)
+            .field("next_stream", &self.next_stream)
+            .field("buffered", &self.input.len().saturating_sub(self.start))
+            .field("output", &self.out.len())
+            .field("send_window", &self.send_window)
+            .field("recv_window", &self.recv_window)
+            .field("peer", &self.peer)
+            .field("peer_goaway", &self.peer_goaway)
+            .field("error", &self.error)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An event that owns all it reports, so it can wait. One that lends a part

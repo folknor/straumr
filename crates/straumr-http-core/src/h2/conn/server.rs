@@ -284,10 +284,11 @@ impl Connection<Server> {
     /// [`HeaderField::sensitive`] forces never-indexed HPACK encoding, and so
     /// does [`StatusField::sensitive`] for the status.
     /// `end_stream` means no body follows,
-    /// it is forced for final responses to `HEAD` and for `204` and `304`,
+    /// it is forced for final responses to `HEAD` and for `204`, `205` and `304`,
     /// except that every successful `CONNECT` opens a tunnel. A tunnel
     /// carries DATA without a content length. Supplying `content-length`
-    /// on a tunnel, `1xx` or `204` is an error.
+    /// on a tunnel, `1xx` or `204` is an error, and so is one that is not zero
+    /// on a `205`.
     ///
     /// # Errors
     ///

@@ -22,17 +22,27 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## HTTP core
 
-## STR-490 - A 205 goes out with content
+## STR-530 - A connect refused for its own port counts as an unreachable peer
 
-RFC 9110 section 15.3.6 forbids a server to generate content in a 205.
-`response_kind` in `straumr-http-core/src/status.rs` takes one for an ordinary
-response, so `plan_response` in `server.rs` accepts it with a full or a streamed
-body, where it refuses a 204 with one (`BodyNotAllowed`). A 205 has no content but
-is framed like any other response, so it cannot simply be classed with the 204:
-it needs `content-length: 0` or an empty chunked body. Move: refuse a 205 whose
-declared body is not empty, for the server and the HTTP/2 side alike. To settle:
-whether one declared as chunked is refused as well, which nobody can judge before
-it ends. From reading, not run.
+`DialError::connecting` in `straumr-http/src/socket/connect.rs` makes every error it
+does not know `Unreachable`, `AddrInUse` among them. macOS gives that from `connect`
+before anything is sent if the pair of addresses and ports is still taken, by a
+connection in `TIME_WAIT` for one. Nothing was learnt about the peer, and straumr-proxy
+goes on to the next route or marks a proxy down for it. (Its own search for PAC scripts,
+where such an error would pass a server over, is not built on macOS.) Linux reports an
+exhausted port range as `AddrNotAvailable`, which is `NoRoute`. Move: classify it by
+itself, tested by kind like the others. To settle: `Local`, after which a proxy
+connector tries no other route, or `NoRoute`; whether another try with another port is
+better than either. From reading XNU and this crate, not run.
+
+## STR-531 - An HTTP/2 server is not told that its head ended the stream
+
+`ServerConn::send_headers` in `straumr-http-core/src/h2/conn/server.rs` ends the stream
+by itself for `HEAD`, 204, 205 and 304, whatever `end_stream` said, and returns `()`. A
+driver that goes on to `send_data` gets `Ended` or `UnknownStream`, or has to know the
+rule itself. The HTTP/1.1 side answers with a `BodyPlan`. Move: return what follows, an
+interim head, nothing, a body or a tunnel, so that a driver starts no producer in vain.
+From reading, not run.
 
 ## HTTP
 
@@ -109,18 +119,6 @@ is safe but useless. Move: read the text and run it with
 `CFNetworkExecuteProxyAutoConfigurationScript`. The output of `scutil --proxy` is
 split into lines here, which a script does not survive, so the settings would
 have to come from `CFNetworkCopySystemProxySettings`. From reading, not run.
-
-## STR-460 - A dial with several addresses forgets that one of them was silent
-
-`DialError::or` in `straumr-http/src/socket/connect.rs` keeps the first of two
-`Unreachable` errors. If one address refuses and another gets no answer until the
-system gives up (`TimedOut`), which one is told depends on their order.
-straumr-proxy takes a PAC server that refuses for one that is not there, and goes
-on to the next source, while one that is silent is an error (`judge` in
-`src/pac/script.rs`). With `pac_timeout` longer than the system's own patience a
-server with both kinds of address can so be passed over. With the default three
-seconds the deadline is first, and that is an error already. Move: silence
-outweighs a refusal in `weight`, or is a kind of its own. From reading, not run.
 
 ## SFTP
 

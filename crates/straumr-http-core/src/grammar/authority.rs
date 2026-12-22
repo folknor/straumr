@@ -84,8 +84,14 @@ impl OwnedAuthority {
 }
 
 /// Path and query, or the asterisk form for OPTIONS.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct OriginForm<'a>(&'a str);
+/// Shows the length: a path or a query can hold a token.
+impl core::fmt::Debug for OriginForm<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        crate::redact::Hidden(self.0.as_bytes()).fmt(f)
+    }
+}
 impl<'a> OriginForm<'a> {
     pub fn parse(path: &'a str) -> Option<Self> {
         (path == "*" || (path.starts_with('/') && super::is_target_chars(path.as_bytes())))

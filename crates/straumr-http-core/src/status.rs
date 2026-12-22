@@ -35,9 +35,6 @@ impl Status {
     pub const fn has_complete_representation(self) -> bool {
         matches!(response_kind(Kind::Get, self), ResponseKind::Body) && self.as_u16() != 206
     }
-    pub fn allows_body(self, method: &crate::Method) -> bool {
-        matches!(response_kind(Kind::from(method), self), ResponseKind::Body)
-    }
     pub fn hands_off(self, method: &crate::Method) -> bool {
         matches!(
             response_kind(Kind::from(method), self),
@@ -267,6 +264,17 @@ pub(crate) const fn response_kind(method: Kind, status: Status) -> ResponseKind 
     }
 }
 
+/// Whether a response has to be empty although it is framed like any other:
+/// a server generates no content in a 205 (RFC 9110 section 15.3.6). For
+/// `HEAD` too, which is told what `GET` would be. The bytes of a tunnel are no
+/// content. This binds whoever sends one. A receiver goes by the framing
+/// alone, since a peer that gets this wrong would otherwise have its content
+/// read as the next response.
+#[must_use]
+pub(crate) const fn must_be_empty(kind: ResponseKind, status: Status) -> bool {
+    status.as_u16() == 205 && !matches!(kind, ResponseKind::HandOff(_))
+}
+
 /// Begin an empty refusal. Append additional fields and a final CRLF.
 pub fn write_refusal_head<O: crate::Output + ?Sized>(out: &mut O, status: RefusalStatus) {
     write_status_line(out, status.as_status());
@@ -305,20 +313,30 @@ mod tests {
     }
 
     #[test]
-    fn test_status_allows_body_follows_rfc_9112_6_3() {
-        use crate::Method;
+    fn test_a_body_follows_as_rfc_9112_6_3_says() {
+        let framed = |status, method| {
+            let status = Status::new(status).unwrap();
+            response_kind(method, status) == ResponseKind::Body
+        };
         for status in 100..200 {
-            assert!(!Status::new(status).unwrap().allows_body(&Method::GET));
+            assert!(!framed(status, Kind::Get));
         }
-        for m in [Method::GET, Method::POST, "PURGE".parse().unwrap()] {
-            assert!(Status::new(200).unwrap().allows_body(&m));
-            assert!(!Status::new(204).unwrap().allows_body(&m));
-            assert!(!Status::new(304).unwrap().allows_body(&m));
-            assert!(Status::new(500).unwrap().allows_body(&m));
+        for method in [Kind::Get, Kind::Post, Kind::Other] {
+            assert!(framed(200, method));
+            assert!(!framed(204, method));
+            // It should have none, and is read like any other all the same.
+            assert!(framed(205, method));
+            assert!(!framed(304, method));
+            assert!(framed(500, method));
         }
-        assert!(!Status::new(500).unwrap().allows_body(&Method::HEAD));
-        assert!(!Status::new(299).unwrap().allows_body(&Method::CONNECT));
-        assert!(Status::new(300).unwrap().allows_body(&Method::CONNECT));
+        for status in [200, 205, 404, 500] {
+            assert!(!framed(status, Kind::Head));
+        }
+        for status in [200, 204, 205, 299] {
+            assert!(!framed(status, Kind::Connect));
+        }
+        assert!(framed(300, Kind::Connect));
+        assert!(framed(407, Kind::Connect));
     }
 
     #[test]

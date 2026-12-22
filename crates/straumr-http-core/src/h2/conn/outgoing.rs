@@ -12,7 +12,10 @@ use super::error::Malformed;
 use super::fields::{self, ResponseFraming};
 use super::{RequestMarks, RequestParts, Scheme, SendError, StatusField};
 use crate::h2::hpack::{Encoder, HeaderField};
-use crate::{method::Kind, status::response_kind};
+use crate::{
+    method::Kind,
+    status::{must_be_empty, response_kind},
+};
 
 /// A field section the peer may be sent.
 ///
@@ -116,7 +119,15 @@ impl<'a> Section<'a> {
             }
             Ok(())
         })?;
-        let framing = ResponseFraming::new(kind, length);
+        let framing = if must_be_empty(kind, status) {
+            // Asked here: the framing of a HEAD no longer says what it declared.
+            if length.is_some_and(|n| n > 0) {
+                return Err(SendError::Body);
+            }
+            ResponseFraming::Empty
+        } else {
+            ResponseFraming::new(kind, length)
+        };
         section.end_stream |= !informational && framing == ResponseFraming::Empty;
         if section.end_stream && framing.data_length().is_some_and(|n| n > 0) {
             return Err(SendError::Body);

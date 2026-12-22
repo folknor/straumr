@@ -1,59 +1,43 @@
-//! Redaction of credential-carrying field values in `Debug` output.
+//! What `Debug` shows of a message.
 //!
-//! A `{:?}` of a request in a log line must not print a session cookie or a
-//! bearer token. Every `Debug` implementation in the crate that shows field
-//! values goes through [`FieldValue`], which prints the value of a
-//! credential field as its length only. The accessors (`header`, `headers`,
-//! `header_value`) still return the real bytes; only formatting is affected,
-//! so redaction costs nothing unless `Debug` runs.
+//! `Debug` of a message, and of whatever holds or processes one, may show
+//! methods, field names, protocol metadata, lengths and counts. It shows no
+//! request target, reason phrase, field value, opaque payload or buffer. A
+//! list of the names that hold secrets would never be complete: a signed URL
+//! is in `Location`, the token in its path is in the target of the request
+//! that follows it, and an application names its own fields. The accessors
+//! return the real bytes, for a caller that has decided what to log.
 
 use core::fmt;
 
-use crate::fields::credential_bytes;
+use crate::grammar::is_token;
 
-/// A request target as `Debug` shows it: the path, and the query as its
-/// length only, since a query often carries a token or a signature.
-pub(crate) struct Target<'a>(pub(crate) &'a str);
+/// Text or bytes of a message, shown as their length.
+pub(crate) struct Hidden<'a>(pub(crate) &'a [u8]);
 
-impl fmt::Debug for Target<'_> {
+impl fmt::Debug for Hidden<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0.split_once('?') {
-            Some((path, query)) => {
-                write!(f, "\"{path}?<redacted {} bytes>\"", query.len())
-            }
-            None => fmt::Debug::fmt(self.0, f),
-        }
+        write!(f, "<{} bytes>", self.0.len())
     }
 }
 
-/// A field value as `Debug` shows it: a string when it is UTF-8, bytes
-/// otherwise, and `<redacted N bytes>` for a credential field.
-pub(crate) struct FieldValue<'a> {
-    pub(crate) name: &'a [u8],
-    pub(crate) value: &'a [u8],
-}
+/// The name of a field or pseudo-field. Not everything that is formatted has
+/// been checked, and what is no name is shown as its length.
+pub(crate) struct Name<'a>(pub(crate) &'a [u8]);
 
-impl fmt::Debug for FieldValue<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if credential_bytes(self.name) {
-            return write!(f, "<redacted {} bytes>", self.value.len());
-        }
-        match core::str::from_utf8(self.value) {
-            Ok(s) => fmt::Debug::fmt(s, f),
-            Err(_) => fmt::Debug::fmt(self.value, f),
-        }
+impl<'a> Name<'a> {
+    pub(crate) fn text(&self) -> Option<&'a str> {
+        is_token(self.0.strip_prefix(b":").unwrap_or(self.0))
+            .then(|| core::str::from_utf8(self.0).ok())
+            .flatten()
     }
 }
 
-/// A field name as `Debug` shows it.
-pub(crate) struct FieldName<'a>(pub(crate) &'a [u8]);
-
-impl fmt::Debug for FieldName<'_> {
+impl fmt::Debug for Name<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Names are tokens, so ASCII; anything else prints as bytes.
-        match core::str::from_utf8(self.0) {
-            Ok(s) => fmt::Debug::fmt(s, f),
-            Err(_) => fmt::Debug::fmt(self.0, f),
+        match self.text() {
+            Some(name) => fmt::Debug::fmt(name, f),
+            None => Hidden(self.0).fmt(f),
         }
     }
 }
@@ -65,77 +49,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_credential_bytes_any_case_matches_standard_and_custom_names() {
-        for name in [
-            &b"Authorization"[..],
-            b"PROXY-AUTHORIZATION",
-            b"cookie",
-            b"Set-Cookie",
-            b"X-Api-Key",
-            b"x-auth-token",
-            b"X-CSRF-Token",
-            b"x-session-id",
-            b"X-Client-Secret",
-            b"x-amz-signature",
-            b"www-authenticate",
+    fn a_name_is_shown_only_if_it_is_one() {
+        for (name, shown) in [
+            (&b"Location"[..], "\"Location\""),
+            (b":path", "\":path\""),
+            (b"", "<0 bytes>"),
+            (b":", "<1 bytes>"),
+            (b"::a", "<3 bytes>"),
+            (b"a: b", "<4 bytes>"),
+            (b"a\n", "<2 bytes>"),
+            (b"\xff", "<1 bytes>"),
         ] {
-            assert!(credential_bytes(name), "{name:?}");
+            assert_eq!(format!("{:?}", Name(name)), shown);
         }
-        for name in [
-            &b"accept"[..],
-            b"host",
-            b"content-type",
-            b"x-request-id",
-            b"keep-alive",
-            b"",
-        ] {
-            assert!(!credential_bytes(name), "{name:?}");
-        }
+        assert_eq!(format!("{:?}", Hidden(b"/reset/1")), "<8 bytes>");
     }
 
     #[test]
-    fn test_target_debug_redacts_the_query_only() {
-        assert_eq!(
-            format!("{:?}", Target("/cb?access_token=SECRET")),
-            "\"/cb?<redacted 19 bytes>\""
-        );
-        assert_eq!(format!("{:?}", Target("/plain")), "\"/plain\"");
-        assert_eq!(format!("{:?}", Target("*")), "\"*\"");
-    }
-
-    #[test]
-    fn test_field_value_credential_prints_length_only() {
-        let v = FieldValue {
-            name: b"Cookie",
-            value: b"sid=s3cr3t",
-        };
-        assert_eq!(format!("{v:?}"), "<redacted 10 bytes>");
-        let v = FieldValue {
-            name: b"accept",
-            value: b"text/html",
-        };
-        assert_eq!(format!("{v:?}"), "\"text/html\"");
-        let v = FieldValue {
-            name: b"x",
-            value: b"\xff",
-        };
-        assert_eq!(format!("{v:?}"), "[255]");
-    }
-
-    #[test]
-    fn test_field_block_debug_redacts_and_keeps_order() {
+    fn test_field_block_debug_keeps_order_and_hides_values() {
         let mut block = crate::headers::FieldBlock::default();
-        for (name, value) in [
-            ("set-cookie", "a=1"),
-            ("x-id", "7"),
-            ("authorization", "Basic eDp5"),
-        ] {
+        for (name, value) in [("set-cookie", "a=1"), ("x-id", "7"), ("location", "/a?b")] {
             block.push(name, value.as_bytes(), usize::MAX).unwrap();
         }
-        let shown = format!("{block:?}");
         assert_eq!(
-            shown,
-            "[(\"set-cookie\", <redacted 3 bytes>), (\"x-id\", \"7\"), (\"authorization\", <redacted 10 bytes>)]"
+            format!("{block:?}"),
+            "[(\"set-cookie\", <3 bytes>), (\"x-id\", <1 bytes>), (\"location\", <4 bytes>)]"
         );
     }
 }

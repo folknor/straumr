@@ -40,6 +40,7 @@ use core::fmt;
 pub use settings::{SettingId, SettingValues, Settings, SettingsIter, settings_frame};
 
 use crate::h2::error::{ErrorCode, FrameError};
+use crate::redact::Hidden;
 
 /// The length of a frame header.
 pub const HEADER_LEN: usize = 9;
@@ -303,8 +304,10 @@ impl Priority {
 /// Padding is kept as its length (`Some(n)` when the `PADDED` flag was set,
 /// with `n` bytes of padding), so a frame's flow-controlled length is
 /// [`flow_len`](Self::flow_len) and an encoded frame reads back the same.
+///
+/// `Debug` shows the length of every payload, and not what is in it.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Frame<'a> {
     /// `DATA`.
     Data {
@@ -413,6 +416,114 @@ pub enum Frame<'a> {
         /// The payload.
         payload: &'a [u8],
     },
+}
+
+// Every field is named, so that a new one is decided on here.
+impl fmt::Debug for Frame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Data {
+                stream,
+                end_stream,
+                data,
+                padding,
+            } => f
+                .debug_struct("Data")
+                .field("stream", stream)
+                .field("end_stream", end_stream)
+                .field("data", &Hidden(data))
+                .field("padding", padding)
+                .finish(),
+            Self::Headers {
+                stream,
+                end_stream,
+                end_headers,
+                priority,
+                fragment,
+                padding,
+            } => f
+                .debug_struct("Headers")
+                .field("stream", stream)
+                .field("end_stream", end_stream)
+                .field("end_headers", end_headers)
+                .field("priority", priority)
+                .field("fragment", &Hidden(fragment))
+                .field("padding", padding)
+                .finish(),
+            Self::Priority { stream, priority } => f
+                .debug_struct("Priority")
+                .field("stream", stream)
+                .field("priority", priority)
+                .finish(),
+            Self::RstStream { stream, code } => f
+                .debug_struct("RstStream")
+                .field("stream", stream)
+                .field("code", code)
+                .finish(),
+            Self::Settings(settings) => f.debug_tuple("Settings").field(settings).finish(),
+            Self::PushPromise {
+                stream,
+                end_headers,
+                promised,
+                fragment,
+                padding,
+            } => f
+                .debug_struct("PushPromise")
+                .field("stream", stream)
+                .field("end_headers", end_headers)
+                .field("promised", promised)
+                .field("fragment", &Hidden(fragment))
+                .field("padding", padding)
+                .finish(),
+            Self::Ping { ack, payload } => f
+                .debug_struct("Ping")
+                .field("ack", ack)
+                .field("payload", &Hidden(payload))
+                .finish(),
+            Self::GoAway {
+                last_stream,
+                code,
+                debug,
+            } => f
+                .debug_struct("GoAway")
+                .field("last_stream", last_stream)
+                .field("code", code)
+                .field("debug", &Hidden(debug))
+                .finish(),
+            Self::WindowUpdate { stream, increment } => f
+                .debug_struct("WindowUpdate")
+                .field("stream", stream)
+                .field("increment", increment)
+                .finish(),
+            Self::Continuation {
+                stream,
+                end_headers,
+                fragment,
+            } => f
+                .debug_struct("Continuation")
+                .field("stream", stream)
+                .field("end_headers", end_headers)
+                .field("fragment", &Hidden(fragment))
+                .finish(),
+            Self::PriorityUpdate { prioritized, field } => f
+                .debug_struct("PriorityUpdate")
+                .field("prioritized", prioritized)
+                .field("field", &Hidden(field))
+                .finish(),
+            Self::Unknown {
+                kind,
+                flags,
+                stream,
+                payload,
+            } => f
+                .debug_struct("Unknown")
+                .field("kind", kind)
+                .field("flags", flags)
+                .field("stream", stream)
+                .field("payload", &Hidden(payload))
+                .finish(),
+        }
+    }
 }
 
 impl Frame<'_> {

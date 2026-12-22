@@ -33,7 +33,7 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Table {
     bytes: Vec<u8>,
     /// Entries, newest first.
@@ -43,6 +43,17 @@ pub(crate) struct Table {
     base: usize,
     size: usize,
     max: usize,
+}
+
+/// Shows counts. `bytes` also holds what was evicted and not yet overwritten.
+impl core::fmt::Debug for Table {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Table")
+            .field("entries", &self.entries.len())
+            .field("size", &self.size)
+            .field("max", &self.max)
+            .finish()
+    }
 }
 
 impl Table {

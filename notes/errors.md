@@ -276,16 +276,10 @@ answer is still arriving.
 caller calls again, it goes straight to reading, and the proxy may still wait for the
 request.
 
-**ERR-67 - straumr-http-core prints URLs in the `Debug` of a head.** `FieldValue` in
-`redact.rs` hides only fields with the name of a credential, so a signed address in
-`Location` or `Referer` is printed, path and query. `Target` hides the query of a
-request target and not its path. Ordinary values are shown on purpose, and
-`tests/redaction.rs` pins it. The predicate for credential names also decides what
-HPACK indexes, so it is not the place for a change. From reading.
-
-**ERR-68 - `WsUrl` prints its query.** The type in straumr-ws's `url.rs` derives
-`Debug`, target included, where `ServerHandshake` leaves the query out because it can
-carry a token. From reading.
+**ERR-68 - `WsUrl` prints its path and query.** The type in straumr-ws's `url.rs` derives
+`Debug`, target included. `ServerHandshake` in `server/request.rs` leaves the query out,
+because it can carry a token, and prints the path, which can as well. straumr-http and
+straumr-http-core show neither, nor any field value. From reading.
 
 ---
 
