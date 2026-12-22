@@ -5,13 +5,14 @@ use crate::{
     auth::ConfiguredLogins,
     pac::{Engine, Pac, Source},
     target::RouteSlot,
-    tuning::Budget,
+    work::{Allowance, Flight, Runner},
 };
+use futures_lite::future::block_on;
 use std::{
     ffi::OsString,
     fmt,
-    sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 /// Environment variable used to select a proxy.
@@ -96,10 +97,7 @@ enum Kind {
     System(Box<System>),
 }
 type SettingsReader = dyn Fn(Duration) -> Result<Option<SystemSettings>> + Send + Sync;
-type SettingsRead = OnceLock<(
-    Instant,
-    std::result::Result<Option<SystemSettings>, Arc<Error>>,
-)>;
+type SettingsRead = Flight<std::result::Result<Option<SystemSettings>, Arc<Error>>>;
 
 struct System {
     /// `NO_PROXY` holds for the system's proxies too.
@@ -114,7 +112,8 @@ struct System {
 struct Inner {
     clock: Arc<dyn straumr_http::Clock>,
     kind: Kind,
-    engine: Engine,
+    engine: Arc<Engine>,
+    pool: Runner,
     timeout: Duration,
     logins: ConfiguredLogins,
 }
@@ -156,10 +155,6 @@ impl Resolver {
         &self.0.clock
     }
 
-    pub(crate) fn needs_worker(&self) -> bool {
-        matches!(self.0.kind, Kind::Pac(_) | Kind::System(_))
-    }
-
     fn plain(kind: Kind) -> Self {
         Options::default().build(kind)
     }
@@ -198,30 +193,51 @@ impl Resolver {
     /// This can run programs, fetch a script and resolve names. Keep it off
     /// an async executor. `ProxyConnector` does.
     pub fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
-        let mut routes = self.select(target)?;
+        block_on(self.lookup_with(target, &Runner::Caller))
+    }
+
+    /// The same with what blocks on the blocking pool. Only that needs a
+    /// place there: a route known without it is given at once. Dropped, this
+    /// starts nothing more; what it began for others too is finished.
+    pub(crate) async fn lookup_async(&self, target: &Target) -> Result<Vec<Route>> {
+        self.lookup_with(target, &self.0.pool).await
+    }
+
+    async fn lookup_with(&self, target: &Target, runner: &Runner) -> Result<Vec<Route>> {
+        let mut routes = self.select(target, runner).await?;
         self.0.logins.apply(&mut routes);
         Ok(routes)
     }
 
-    fn select(&self, target: &Target) -> Result<Vec<Route>> {
+    fn allowance(&self) -> Allowance {
+        Allowance::new(Arc::clone(&self.0.clock), self.0.timeout)
+    }
+
+    async fn select(&self, target: &Target, runner: &Runner) -> Result<Vec<Route>> {
         let inner = &*self.0;
-        let budget = Budget::new(Arc::clone(&inner.clock), inner.timeout);
+        let mut time = self.allowance();
         let routes = match &inner.kind {
             Kind::Fixed(routes) => routes.clone(),
             Kind::Table(table) => table.proxies.routes(&table.bypass, target, |slot| {
                 Error::InvalidEnvironment(variable(slot))
             })?,
-            Kind::Pac(source) => match inner.engine.evaluate(source, target, budget)? {
+            Kind::Pac(source) => match inner
+                .engine
+                .evaluate(source, target, runner, &mut time)
+                .await?
+            {
                 Pac::Routes(routes) => routes,
                 Pac::Unreachable => return Err(source.failure(crate::PacFailureCause::Unreachable)),
             },
             Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
-            Kind::System(system) => match self.settings_with_budget(&budget)? {
+            Kind::System(system) => match self.settings_with(runner, &mut time).await? {
                 Some(s) => {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::ProxySystemSettingsSelected(s.origin.into())
                     );
-                    inner.system(s, target, system.failure, budget)?
+                    inner
+                        .system(s, target, system.failure, runner, &mut time)
+                        .await?
                 }
                 None => vec![Route::Direct],
             },
@@ -256,10 +272,14 @@ impl Resolver {
 
     /// The system settings in use, read again once they are old enough.
     pub fn settings(&self) -> Result<Option<SystemSettings>> {
-        self.settings_with_budget(&Budget::new(Arc::clone(&self.0.clock), self.0.timeout))
+        block_on(self.settings_with(&Runner::Caller, &mut self.allowance()))
     }
 
-    fn settings_with_budget(&self, budget: &Budget) -> Result<Option<SystemSettings>> {
+    async fn settings_with(
+        &self,
+        runner: &Runner,
+        time: &mut Allowance,
+    ) -> Result<Option<SystemSettings>> {
         let Kind::System(system) = &self.0.kind else {
             return Ok(None);
         };
@@ -269,7 +289,7 @@ impl Resolver {
         let entry = {
             let now = self.0.clock.now();
             let mut read = crate::util::lock(&system.read);
-            if read.get().is_some_and(|(at, result)| {
+            if read.done().is_some_and(|(at, result)| {
                 let ttl = if result.is_err() {
                     Some(
                         system
@@ -279,43 +299,42 @@ impl Resolver {
                 } else {
                     system.refresh
                 };
-                ttl.is_some_and(|ttl| now.saturating_duration_since(*at) >= ttl)
+                ttl.is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
             }) {
                 *read = Arc::default();
             }
             Arc::clone(&read)
         };
-        let mut refreshed = false;
-        let (_, result) = entry.get_or_init(|| {
-            refreshed = true;
-            let result = (system.reader)(budget.remaining()).map_err(Arc::new);
-            (self.0.clock.now(), result)
-        });
-        if refreshed {
+        let reader = Arc::clone(&system.reader);
+        let read = entry.join(runner, time, move |budget| {
+            let result = reader(budget.remaining()).map_err(Arc::new);
             straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySettingsRefreshed {
                 succeeded: result.is_ok()
             });
-        }
-        match result {
+            result
+        });
+        match read.await {
             Ok(settings) => Ok(settings.clone()),
             Err(error) => Err(Error::SystemRead(Arc::clone(error))),
         }
     }
 }
 impl Inner {
-    fn system(
+    async fn system(
         &self,
         mut s: SystemSettings,
         target: &Target,
         failure: PacFailure,
-        budget: Budget,
+        runner: &Runner,
+        time: &mut Allowance,
     ) -> Result<Vec<Route>> {
         if s.auto_detect {
             // Without an engine there is no discovery, which is the same as
             // finding nothing.
             match self
                 .engine
-                .evaluate(&Source::Detect, target, budget.clone())
+                .evaluate(&Source::Detect, target, runner, time)
+                .await
             {
                 Ok(Pac::Routes(routes)) => return Ok(routes),
                 Ok(Pac::Unreachable) | Err(Error::MissingEngine) => {
@@ -332,7 +351,7 @@ impl Inner {
                 PacSource::Text(script) => Source::Text(script),
                 PacSource::Unreadable => return Err(Error::InvalidSystemSettings(s.origin)),
             };
-            match self.engine.evaluate(&source, target, budget)? {
+            match self.engine.evaluate(&source, target, runner, time).await? {
                 Pac::Routes(routes) => return Ok(routes),
                 Pac::Unreachable if failure == PacFailure::Error => {
                     return Err(source.failure(crate::PacFailureCause::Unreachable));
@@ -370,14 +389,15 @@ impl Options {
     fn build(self, kind: Kind) -> Resolver {
         Resolver(Arc::new(Inner {
             kind,
-            engine: Engine::new(
+            pool: Runner::pool(),
+            engine: Arc::new(Engine::new(
                 self.pac_timeout,
                 self.auto_logon,
                 #[cfg(feature = "pac")]
                 Arc::clone(&self.clock),
                 #[cfg(feature = "pac")]
                 self.pac_tuning,
-            ),
+            )),
             clock: self.clock,
             timeout: self.pac_timeout,
             logins: self.logins,
@@ -457,9 +477,13 @@ impl ResolverBuilder {
         self
     }
     /// For reading settings or getting a script, 3 seconds by default.
-    /// `Duration::MAX` turns it off. Such work goes on after the connection
-    /// that asked for it was given up, and only a few lookups run at once, so
-    /// without a limit a settings program that hangs can stop all of them.
+    /// `Duration::MAX` turns it off. Waiting for other lookups does not count.
+    ///
+    /// Such work goes on after the connection that asked for it was given up,
+    /// so that the next one finds the result. All connections of a resolver
+    /// share it, and a resolver can only take a few of the places that all
+    /// lookups of the process have. Without a limit, work that hangs keeps
+    /// its place, so enough resolvers with one can still stop the others.
     pub fn pac_timeout(mut self, timeout: Duration) -> Self {
         self.options.pac_timeout = timeout;
         self
@@ -564,6 +588,7 @@ fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
 mod tests {
     use super::*;
     use crate::Origin;
+    use std::time::Instant;
 
     fn show(result: Result<Vec<Route>>) -> String {
         match result {
@@ -777,6 +802,80 @@ mod tests {
         *clock.0.lock().unwrap() += crate::tuning::SETTINGS_FAILURE_TTL;
         assert!(resolver.settings().unwrap().is_none());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Everyone who joined a read gets its result, also when nothing is kept.
+    /// A route that needs no read is given meanwhile, on the same resolver.
+    #[test]
+    fn a_read_is_shared_and_only_what_needs_it_waits() {
+        use futures_lite::future::poll_once;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Mutex::new(hold);
+        let resolver = Resolver::builder()
+            .environment([("NO_PROXY", "near.example")])
+            .refresh(Some(Duration::ZERO))
+            .settings_reader(move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hold.lock().unwrap().recv().unwrap();
+                Ok(None)
+            })
+            .build();
+        let target = |host| Target::parse(&format!("http://{host}/")).unwrap();
+        let (far, near) = (target("far.example"), target("near.example"));
+        block_on(async {
+            let mut waiting: Vec<_> = (0..20)
+                .map(|_| Box::pin(resolver.lookup_async(&far)))
+                .collect();
+            for lookup in &mut waiting {
+                assert!(poll_once(lookup).await.is_none());
+            }
+            let direct = poll_once(resolver.lookup_async(&near)).await.unwrap();
+            assert_eq!(show(direct), "direct");
+            release.send(()).unwrap();
+            for lookup in waiting {
+                assert_eq!(show(lookup.await), "direct");
+            }
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The settings that name a script arrive after the caller has gone. They
+    /// are kept, and the script is not asked for that caller.
+    #[cfg(feature = "pac")]
+    #[test]
+    fn an_abandoned_read_does_not_go_on_to_the_script() {
+        use futures_lite::future::poll_once;
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Mutex::new(hold);
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let resolver = Resolver::builder()
+            .environment([("", ""); 0])
+            .settings_reader(move |_| {
+                entered_tx.send(()).unwrap();
+                hold.lock().unwrap().recv().unwrap();
+                let mut s = SystemSettings::new(Origin::Application);
+                s.pac = Some(PacSource::Text(
+                    "var n = 0; function FindProxyForURL(u, h) { return 'PROXY p:' + ++n; }".into(),
+                ));
+                Ok(Some(s))
+            })
+            .build();
+        let target = Target::parse("http://far.example/").unwrap();
+        block_on(async {
+            let mut lookups: Vec<_> = (0..5)
+                .map(|_| Box::pin(resolver.lookup_async(&target)))
+                .collect();
+            for lookup in &mut lookups {
+                assert!(poll_once(lookup).await.is_none());
+            }
+            entered.recv().unwrap();
+            drop(lookups);
+            release.send(()).unwrap();
+            assert_eq!(show(resolver.lookup_async(&target).await), "http://p:1");
+        });
+        assert!(entered.try_recv().is_err(), "the settings were read again");
     }
 
     #[test]

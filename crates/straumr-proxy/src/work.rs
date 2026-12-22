@@ -1,0 +1,435 @@
+//! The parts of a route lookup that block: where they run, what time they
+//! have, and how callers share one result.
+use crate::tuning::{Budget, LOOKUP_CAPACITY, LOOKUP_PLACES};
+use async_lock::{
+    Mutex as Gate, MutexGuardArc, OnceCell, Semaphore, SemaphoreGuard, SemaphoreGuardArc,
+};
+use futures_lite::future;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use straumr_http::Clock;
+
+// The blocking pool is shared with the rest of the application, which also
+// chooses its size. A place is held until the work returns, also when nobody
+// waits for it any more.
+static LOOKUPS: Semaphore = Semaphore::new(LOOKUP_CAPACITY);
+
+/// What is left of the time for one lookup, `Duration::MAX` without a limit.
+/// Only blocking work counts, one's own or shared. Waiting for a place or for
+/// a script's turn does not, so a busy process is not taken for a slow source.
+#[derive(Clone)]
+pub(crate) struct Allowance {
+    clock: Arc<dyn Clock>,
+    left: Duration,
+}
+
+impl Allowance {
+    pub(crate) fn new(clock: Arc<dyn Clock>, left: Duration) -> Self {
+        Self { clock, left }
+    }
+    #[cfg(feature = "pac")]
+    pub(crate) fn is_spent(&self) -> bool {
+        self.left.is_zero()
+    }
+    fn budget(&self) -> Budget {
+        Budget::new(Arc::clone(&self.clock), self.left)
+    }
+    fn charge(&mut self, spent: Duration) {
+        if let Some(left) = straumr_time::limit(self.left) {
+            self.left = left.saturating_sub(spent);
+        }
+    }
+}
+
+/// Where blocking work runs.
+pub(crate) enum Runner {
+    /// On the thread that asked, for the synchronous interface.
+    Caller,
+    /// On the blocking pool, with one of this resolver's own places and one
+    /// of the process. A resolver whose work hangs keeps its own places only.
+    Pool(Arc<Semaphore>),
+}
+
+/// What work that is done one at a time is claimed by.
+#[derive(Default)]
+pub(crate) struct Turn {
+    /// Held by the one caller for the pool that is getting its claim together.
+    admission: Gate<()>,
+    /// Held while the work runs, on the pool or on a caller's thread.
+    running: Arc<Gate<()>>,
+}
+
+/// The right to run a piece of blocking work, given back when it ends.
+pub(crate) struct Claim {
+    places: Option<(SemaphoreGuardArc, SemaphoreGuard<'static>)>,
+    _turn: Option<MutexGuardArc<()>>,
+}
+
+impl Runner {
+    pub(crate) fn pool() -> Self {
+        Self::Pool(Arc::new(Semaphore::new(LOOKUP_PLACES)))
+    }
+
+    #[cfg(any(windows, target_os = "macos", straumr_check_macos))]
+    pub(crate) async fn claim(&self) -> Claim {
+        let places = match self {
+            Self::Caller => None,
+            Self::Pool(own) => Some((own.acquire_arc().await, LOOKUPS.acquire().await)),
+        };
+        Claim {
+            places,
+            _turn: None,
+        }
+    }
+
+    /// The same for work that is done one at a time. Neither the turn nor a
+    /// place is kept while waiting for the other: a caller on its own thread
+    /// needs no place, so it must not wait for one that does.
+    pub(crate) async fn claim_turn(&self, turn: &Turn) -> Claim {
+        let Self::Pool(own) = self else {
+            return Claim {
+                places: None,
+                _turn: Some(turn.running.lock_arc().await),
+            };
+        };
+        // With two here, each could keep taking what the other one lacks. One
+        // alone only fails to get the turn when a caller's thread has it.
+        let _first = turn.admission.lock().await;
+        loop {
+            let running = turn.running.lock_arc().await;
+            if let Some(place) = own.try_acquire_arc()
+                && let Some(lookup) = LOOKUPS.try_acquire()
+            {
+                return Claim {
+                    places: Some((place, lookup)),
+                    _turn: Some(running),
+                };
+            }
+            drop(running);
+            let places = (own.acquire_arc().await, LOOKUPS.acquire().await);
+            if let Some(running) = turn.running.try_lock_arc() {
+                return Claim {
+                    places: Some(places),
+                    _turn: Some(running),
+                };
+            }
+        }
+    }
+}
+
+impl Claim {
+    /// Once this has been polled the work runs to its end, and the claim is
+    /// held till then, also when this is dropped. Work still queued on the
+    /// pool by then is dropped instead, when a thread gets to it.
+    pub(crate) async fn run<T: Send + 'static>(
+        self,
+        time: &mut Allowance,
+        work: impl FnOnce(&Budget) -> T + Send + 'static,
+    ) -> T {
+        let own = time.clone();
+        let pooled = self.places.is_some();
+        let timed = move || {
+            let _claim = self;
+            let start = own.clock.now();
+            let result = work(&own.budget());
+            (result, own.clock.now().saturating_duration_since(start))
+        };
+        let (result, spent) = if pooled {
+            blocking::unblock(timed).await
+        } else {
+            timed()
+        };
+        time.charge(spent);
+        result
+    }
+}
+
+struct Done<T> {
+    started: Instant,
+    at: Instant,
+    value: T,
+}
+
+/// Work with one result for every caller that joins, such as reading the
+/// settings. One caller has it run and the others wait without a thread or a
+/// place.
+///
+/// Work that has begun is finished and its result kept, also when every caller
+/// has given up. Ending it with the last caller would mean that callers with
+/// less time than the work takes never get a result, however often they ask.
+pub(crate) struct Flight<T> {
+    done: OnceCell<Done<T>>,
+    /// If the work ends without a result, because it was dropped or panicked,
+    /// the next caller has it run.
+    turn: Turn,
+}
+
+impl<T> Default for Flight<T> {
+    fn default() -> Self {
+        Self {
+            done: OnceCell::new(),
+            turn: Turn::default(),
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> Flight<T> {
+    /// The result and when it was there.
+    pub(crate) fn done(&self) -> Option<(Instant, &T)> {
+        self.done.get().map(|done| (done.at, &done.value))
+    }
+
+    pub(crate) async fn join(
+        self: &Arc<Self>,
+        runner: &Runner,
+        time: &mut Allowance,
+        work: impl FnOnce(&Budget) -> T + Send + 'static,
+    ) -> &T {
+        if let Some(done) = self.done.get() {
+            return &done.value;
+        }
+        let joined = time.clock.now();
+        // The result ends every wait, also the one for a place.
+        let published = async {
+            self.done.wait().await;
+            None
+        };
+        let claim = async { Some(runner.claim_turn(&self.turn).await) };
+        if let Some(claim) = future::or(published, claim).await
+            && self.done.get().is_none()
+        {
+            let (this, clock) = (Arc::clone(self), Arc::clone(&time.clock));
+            let fill = move |budget: &Budget| {
+                let started = clock.now();
+                let value = work(budget);
+                let at = clock.now();
+                // Only the holder of the claim gets here, and only once.
+                drop(this.done.set_blocking(Done { started, at, value }));
+            };
+            // Charged below, as for everyone.
+            claim.run(&mut time.clone(), fill).await;
+        }
+        let done = self.done.wait().await;
+        time.charge(done.at.saturating_duration_since(done.started.max(joined)));
+        &done.value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_lite::future::{block_on, poll_once};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    };
+
+    struct Manual(Mutex<Instant>);
+    impl Manual {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(Mutex::new(crate::tuning::monotonic_now())))
+        }
+        fn pass(&self, seconds: u64) {
+            *self.0.lock().unwrap() += Duration::from_secs(seconds);
+        }
+    }
+    impl Clock for Manual {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+            Box::pin(std::future::pending())
+        }
+    }
+    fn places(runner: &Runner) -> Arc<Semaphore> {
+        let Runner::Pool(places) = runner else {
+            panic!("no pool");
+        };
+        Arc::clone(places)
+    }
+
+    /// Any number of callers takes one place, and the result of work that all
+    /// of them gave up on is there for the next.
+    #[test]
+    fn callers_share_one_run_that_outlives_them() {
+        let runner = Runner::pool();
+        let free = places(&runner);
+        let flight = Arc::new(Flight::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started) = mpsc::channel();
+        let (release, hold) = mpsc::channel::<()>();
+        let hold = Arc::new(Mutex::new(hold));
+        let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
+        let time = Allowance::new(clock, Duration::MAX);
+        let work = || {
+            let (runs, started, hold) = (Arc::clone(&runs), started_tx.clone(), Arc::clone(&hold));
+            move |_: &Budget| {
+                runs.fetch_add(1, SeqCst);
+                started.send(()).unwrap();
+                hold.lock().unwrap().recv().unwrap();
+                7
+            }
+        };
+        block_on(async {
+            let mut times = vec![time.clone(); 40];
+            let mut callers: Vec<_> = times
+                .iter_mut()
+                .map(|time| Box::pin(flight.join(&runner, time, work())))
+                .collect();
+            for caller in &mut callers {
+                assert!(poll_once(caller).await.is_none());
+            }
+            started.recv().unwrap();
+            let left: Vec<_> = std::iter::from_fn(|| free.try_acquire_arc()).collect();
+            assert_eq!(left.len(), LOOKUP_PLACES - 1);
+            drop((left, callers));
+            release.send(()).unwrap();
+            assert_eq!(*flight.join(&runner, &mut time.clone(), work()).await, 7);
+        });
+        assert_eq!(runs.load(SeqCst), 1);
+    }
+
+    /// A caller that goes away before its work began, or whose work panics,
+    /// leaves it to the next.
+    #[test]
+    fn work_without_a_result_is_run_for_the_next() {
+        let runner = Runner::pool();
+        let free = places(&runner);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
+        let time = Allowance::new(clock, Duration::MAX);
+        let flight = Arc::new(Flight::default());
+        block_on(async {
+            let held: Vec<_> = std::iter::from_fn(|| free.try_acquire_arc()).collect();
+            let (mut a, mut b) = (time.clone(), time.clone());
+            let mut first = Box::pin(flight.join(&runner, &mut a, |_| 1));
+            let mut second = Box::pin(flight.join(&runner, &mut b, |_| 2));
+            assert!(poll_once(&mut first).await.is_none());
+            assert!(poll_once(&mut second).await.is_none());
+            drop(first);
+            // The synchronous interface needs no place, so it is not held up.
+            let other = Arc::new(Flight::default());
+            let mut c = time.clone();
+            let mut waiting = Box::pin(other.join(&runner, &mut c, |_| 3));
+            assert!(poll_once(&mut waiting).await.is_none());
+            let caller = &Runner::Caller;
+            assert_eq!(*other.join(caller, &mut time.clone(), |_| 4).await, 4);
+            // And its result is enough for one that still waits for a place.
+            assert_eq!(poll_once(waiting).await, Some(&4));
+            assert!(poll_once(&mut second).await.is_none());
+            drop(held);
+            assert_eq!(*second.await, 2);
+        });
+        let flight = Arc::new(Flight::default());
+        let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(flight.join(&runner, &mut time.clone(), |_| -> u8 { panic!("a reader") }));
+        }));
+        assert!(broken.is_err());
+        let next = async { *flight.join(&runner, &mut time.clone(), |_| 5).await };
+        assert_eq!(block_on(next), 5);
+    }
+
+    /// While one caller for the pool waits for a place the others wait for it,
+    /// not for places of their own.
+    #[test]
+    fn one_caller_at_a_time_gets_its_claim_together() {
+        let runner = Runner::pool();
+        let free = places(&runner);
+        let turn = Turn::default();
+        block_on(async {
+            let mut held: Vec<_> = std::iter::from_fn(|| free.try_acquire_arc()).collect();
+            let mut first = Box::pin(runner.claim_turn(&turn));
+            let mut second = Box::pin(runner.claim_turn(&turn));
+            assert!(poll_once(&mut first).await.is_none());
+            assert!(poll_once(&mut second).await.is_none());
+            // The turn itself is free meanwhile.
+            drop(Runner::Caller.claim_turn(&turn).await);
+            drop(held.pop());
+            assert!(poll_once(&mut second).await.is_none());
+            let claim = first.await;
+            drop(held);
+            assert!(poll_once(&mut second).await.is_none());
+            drop(claim);
+            drop(second.await);
+        });
+        let left: Vec<_> = std::iter::from_fn(|| free.try_acquire_arc()).collect();
+        assert_eq!(left.len(), LOOKUP_PLACES);
+    }
+
+    /// Work that a caller runs on its own thread takes no place meanwhile, and
+    /// wakes those that wait for it.
+    #[test]
+    fn work_on_a_callers_thread_takes_no_place() {
+        let runner = Runner::pool();
+        let free = places(&runner);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
+        let time = Allowance::new(clock, Duration::MAX);
+        let flight = Arc::new(Flight::default());
+        let (started_tx, started) = mpsc::channel();
+        let (release, hold) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                block_on(flight.join(&Runner::Caller, &mut time.clone(), move |_| {
+                    started_tx.send(()).unwrap();
+                    hold.recv().unwrap();
+                    1
+                }));
+            });
+            started.recv().unwrap();
+            let mut own = time.clone();
+            let mut waiting = Box::pin(flight.join(&runner, &mut own, |_| 2));
+            assert!(block_on(poll_once(&mut waiting)).is_none());
+            let left: Vec<_> = std::iter::from_fn(|| free.try_acquire_arc()).collect();
+            assert_eq!(left.len(), LOOKUP_PLACES);
+            release.send(()).unwrap();
+            assert_eq!(*block_on(waiting), 1);
+        });
+    }
+
+    /// Waiting for a place is free for everyone who joined.
+    /// The work itself is charged, from when the caller joined it.
+    #[test]
+    fn only_work_is_charged() {
+        let clock = Manual::new();
+        let runner = Runner::pool();
+        let free = places(&runner);
+        let time = Allowance::new(Arc::<Manual>::clone(&clock), Duration::from_secs(10));
+        let mut times = [time.clone(), time.clone()];
+        let mut late = time;
+        let (started_tx, started) = mpsc::channel();
+        let (release, hold) = mpsc::channel::<()>();
+        let flight = Arc::new(Flight::default());
+        let asked = Arc::new(Mutex::new(None));
+        block_on(async {
+            let held: Vec<_> = std::iter::from_fn(|| free.try_acquire_arc()).collect();
+            let [first, second] = &mut times;
+            let seen = Arc::clone(&asked);
+            let mut first = Box::pin(flight.join(&runner, first, move |budget| {
+                *seen.lock().unwrap() = Some(budget.remaining());
+                started_tx.send(()).unwrap();
+                hold.recv().unwrap();
+            }));
+            let mut second = Box::pin(flight.join(&runner, second, |_| ()));
+            assert!(poll_once(&mut first).await.is_none());
+            assert!(poll_once(&mut second).await.is_none());
+            clock.pass(60);
+            drop(held);
+            assert!(poll_once(&mut first).await.is_none());
+            started.recv().unwrap();
+            clock.pass(3);
+            let mut third = Box::pin(flight.join(&runner, &mut late, |_| ()));
+            assert!(poll_once(&mut third).await.is_none());
+            clock.pass(1);
+            release.send(()).unwrap();
+            first.await;
+            second.await;
+            third.await;
+        });
+        let seconds = Duration::from_secs;
+        assert_eq!(*asked.lock().unwrap(), Some(seconds(10)));
+        assert_eq!(times.map(|t| t.left), [seconds(6), seconds(6)]);
+        assert_eq!(late.left, seconds(9));
+    }
+}

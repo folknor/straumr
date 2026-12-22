@@ -6,6 +6,7 @@ use super::{Pac, Source, parse_pac_result};
 use crate::{
     Error, Result, Target,
     bypass::{Meter, contains, glob_within},
+    work::{Allowance, Flight, Runner, Turn},
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
@@ -16,7 +17,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -67,6 +68,9 @@ pub struct PacScript {
     text: Arc<str>,
     timeout: Duration,
     worker: Mutex<Worker>,
+    /// Held by a call of the resolver, so that the next one waits for the
+    /// script without a thread, and leaves the queue when given up.
+    turn: Turn,
     runtime: Runtime,
 }
 impl std::fmt::Debug for PacScript {
@@ -111,6 +115,7 @@ impl PacScript {
             text,
             timeout,
             worker,
+            turn: Turn::default(),
             runtime,
         })
     }
@@ -121,6 +126,21 @@ impl PacScript {
             target,
             Budget::new(Arc::clone(&self.runtime.clock), self.timeout),
         )
+    }
+
+    async fn find_on(
+        self: &Arc<Self>,
+        target: &Target,
+        runner: &Runner,
+        time: &mut Allowance,
+    ) -> Result<String> {
+        let claim = runner.claim_turn(&self.turn).await;
+        let (this, target) = (Arc::clone(self), target.clone());
+        claim
+            .run(time, move |budget| {
+                this.find_with_budget(&target, budget.clone())
+            })
+            .await
     }
 
     fn find_with_budget(&self, target: &Target, budget: Budget) -> Result<String> {
@@ -561,7 +581,7 @@ enum Loaded {
     Unreachable,
     Failed(crate::PacFailureCause),
 }
-type CachedScript = Arc<OnceLock<(Instant, Loaded)>>;
+type CachedScript = Arc<Flight<Loaded>>;
 pub(super) struct Cache {
     entries: Mutex<HashMap<Source, CachedScript>>,
     runtime: Runtime,
@@ -574,53 +594,72 @@ impl Cache {
         }
     }
 
-    pub fn evaluate(&self, source: &Source, target: &Target, budget: Budget) -> Result<Pac> {
+    fn entry(&self, source: &Source) -> Result<CachedScript> {
+        let mut cache = crate::util::lock(&self.entries);
+        let now = self.runtime.clock.now();
+        cache.retain(|_, entry| {
+            // Asked first: a load can end, and let go, in between.
+            let held = Arc::get_mut(entry).is_none();
+            match entry.done() {
+                Some((at, loaded)) => {
+                    now.saturating_duration_since(at)
+                        < match loaded {
+                            Loaded::Script(_) => self.runtime.tuning.script_ttl,
+                            _ => self.runtime.tuning.failure_ttl,
+                        }
+                }
+                // Every caller gave up before the script was asked for.
+                None => held,
+            }
+        });
+        if let Some(entry) = cache.get(source) {
+            return Ok(Arc::clone(entry));
+        }
+        if cache.len() >= limits::CACHED_SCRIPTS {
+            let oldest = cache
+                .iter()
+                .filter(|(_, entry)| Arc::strong_count(entry) == 1)
+                .filter_map(|(key, entry)| entry.done().map(|(at, _)| (at, key)))
+                .min_by_key(|(at, _)| *at)
+                .map(|(_, key)| key.clone())
+                .ok_or_else(|| {
+                    source.failure(crate::PacFailureCause::Evaluate(
+                        crate::ScriptFailure::CacheCapacity,
+                    ))
+                })?;
+            cache.remove(&oldest);
+        }
+        let entry = CachedScript::default();
+        cache.insert(source.clone(), Arc::clone(&entry));
+        Ok(entry)
+    }
+
+    pub async fn evaluate(
+        &self,
+        source: &Source,
+        target: &Target,
+        runner: &Runner,
+        time: &mut Allowance,
+    ) -> Result<Pac> {
         if matches!(source, Source::Text(text) if text.len() > limits::SCRIPT_BYTES) {
             return Err(source.failure(crate::PacFailureCause::Evaluate(
                 crate::ScriptFailure::TooLong,
             )));
         }
-        let entry = {
-            let mut cache = crate::util::lock(&self.entries);
-            let now = self.runtime.clock.now();
-            cache.retain(|_, entry| {
-                entry.get().is_none_or(|(at, loaded)| {
-                    now.saturating_duration_since(*at)
-                        < match loaded {
-                            Loaded::Script(_) => self.runtime.tuning.script_ttl,
-                            _ => self.runtime.tuning.failure_ttl,
-                        }
-                })
-            });
-            if let Some(entry) = cache.get(source) {
-                Arc::clone(entry)
-            } else {
-                if cache.len() >= limits::CACHED_SCRIPTS {
-                    let oldest = cache
-                        .iter()
-                        .filter(|(_, entry)| Arc::strong_count(entry) == 1)
-                        .filter_map(|(key, entry)| entry.get().map(|(at, _)| (at, key)))
-                        .min_by_key(|(at, _)| *at)
-                        .map(|(_, key)| key.clone())
-                        .ok_or_else(|| {
-                            source.failure(crate::PacFailureCause::Evaluate(
-                                crate::ScriptFailure::CacheCapacity,
-                            ))
-                        })?;
-                    cache.remove(&oldest);
-                }
-                let entry = CachedScript::default();
-                cache.insert(source.clone(), Arc::clone(&entry));
-                entry
-            }
-        };
-        let (_, loaded) = entry.get_or_init(|| {
-            let loaded = load_source(source, &budget, &self.runtime);
-            (self.runtime.clock.now(), loaded)
-        });
-        match loaded {
+        let entry = self.entry(source)?;
+        // Time that was spent before the load says nothing about the script,
+        // so it is no failure to keep, nor a network without one.
+        if entry.done().is_none() && time.is_spent() {
+            return Err(source.failure(crate::PacFailureCause::Evaluate(
+                crate::ScriptFailure::BudgetSpent,
+            )));
+        }
+        let (named, runtime) = (source.clone(), self.runtime.clone());
+        let load = move |budget: &Budget| load_source(&named, budget, &runtime);
+        match entry.join(runner, time, load).await {
             Loaded::Script(script) => script
-                .find_with_budget(target, budget)
+                .find_on(target, runner, time)
+                .await
                 .and_then(|answer| parse_pac_result(&answer))
                 .map(Pac::Routes)
                 .map_err(|error| match error {
@@ -777,6 +816,7 @@ fn fetch(location: &str, budget: &Budget) -> std::result::Result<Vec<u8>, FetchF
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_lite::future::{block_on, poll_once};
 
     fn run(body: &str, url: &str) -> Result<String> {
         let text = format!("function FindProxyForURL(url, host) {{ {body} }}");
@@ -790,14 +830,14 @@ mod tests {
         );
         let target = Target::parse("https://example.test/").unwrap();
         let timeout = Duration::from_secs(1);
+        let ask = |source: &Source| {
+            let mut time = Allowance::new(Arc::clone(&cache.runtime.clock), timeout);
+            block_on(cache.evaluate(source, &target, &Runner::Caller, &mut time))
+        };
         for i in 0..2 * limits::CACHED_SCRIPTS {
             let location = Source::Location(format!("invalid URL {i}"));
             assert!(matches!(
-                cache.evaluate(
-                    &location,
-                    &target,
-                    Budget::new(Arc::clone(&cache.runtime.clock), timeout)
-                ),
+                ask(&location),
                 Err(Error::PacLookup {
                     cause: crate::PacFailureCause::Fetch(crate::PacFetchFailure::Location),
                     ..
@@ -807,16 +847,110 @@ mod tests {
         assert_eq!(cache.entries.lock().unwrap().len(), limits::CACHED_SCRIPTS);
         let text = Source::Text(format!("invalid URL {}", 2 * limits::CACHED_SCRIPTS - 1));
         assert!(matches!(
-            cache.evaluate(
-                &text,
-                &target,
-                Budget::new(Arc::clone(&cache.runtime.clock), timeout)
-            ),
+            ask(&text),
             Err(Error::PacLookup {
                 cause: crate::PacFailureCause::Evaluate(crate::ScriptFailure::DoesNotLoad),
                 ..
             })
         ));
+    }
+
+    /// Callers that give up before a place is free leave no entry that keeps
+    /// other scripts out.
+    #[test]
+    fn abandoned_loads_do_not_fill_the_cache() {
+        let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+        let cache = Cache::new(Arc::clone(&clock), crate::PacTuning::default());
+        let target = Target::parse("https://example.test/").unwrap();
+        let none = Runner::Pool(Arc::new(async_lock::Semaphore::new(0)));
+        let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
+        let text = |i| {
+            Source::Text(format!(
+                "function FindProxyForURL(u, h) {{ return 'DIRECT'; }} // {i}"
+            ))
+        };
+        block_on(async {
+            for i in 0..=limits::CACHED_SCRIPTS {
+                let (source, mut time) = (text(i), time());
+                let ask = cache.evaluate(&source, &target, &none, &mut time);
+                assert!(poll_once(ask).await.is_none());
+            }
+            let source = text(limits::CACHED_SCRIPTS + 1);
+            let pool = Runner::pool();
+            let answer = cache.evaluate(&source, &target, &pool, &mut time()).await;
+            assert!(matches!(answer.unwrap(), Pac::Routes(_)));
+        });
+    }
+
+    /// A caller that gives up while another one has the script is not asked
+    /// for afterwards. The script counts its calls.
+    #[test]
+    fn an_abandoned_caller_leaves_the_queue() {
+        let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
+        let script = Arc::new(PacScript::new(text, Duration::from_secs(5)).unwrap());
+        let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+        let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
+        let target = Target::parse("https://example.test/").unwrap();
+        let pool = Runner::pool();
+        block_on(async {
+            let turn = Runner::Caller.claim_turn(&script.turn).await;
+            for _ in 0..3 {
+                let mut time = time();
+                assert!(
+                    poll_once(script.find_on(&target, &pool, &mut time))
+                        .await
+                        .is_none()
+                );
+            }
+            drop(turn);
+            let answer = script.find_on(&target, &pool, &mut time()).await;
+            assert_eq!(answer.unwrap(), "1");
+        });
+    }
+
+    /// The same behind a caller that has the script on its own thread, held
+    /// there by its clock.
+    #[test]
+    fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
+        struct Held(Mutex<Option<(Sender<()>, Receiver<()>)>>);
+        impl straumr_http::Clock for Held {
+            fn now(&self) -> Instant {
+                if let Some((entered, release)) = self.0.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    release.recv().unwrap();
+                }
+                crate::tuning::monotonic_now()
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
+        let limit = Duration::from_secs(5);
+        let script = Arc::new(PacScript::new(text, limit).unwrap());
+        let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+        let time = || Allowance::new(Arc::clone(&clock), limit);
+        let target = Target::parse("https://example.test/").unwrap();
+        let pool = Runner::pool();
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let held = Arc::new(Held(Mutex::new(Some((entered_tx, hold)))));
+        thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let mut time = Allowance::new(held, limit);
+                block_on(script.find_on(&target, &Runner::Caller, &mut time))
+            });
+            entered.recv().unwrap();
+            block_on(async {
+                let mut own = time();
+                let ask = script.find_on(&target, &pool, &mut own);
+                assert!(poll_once(ask).await.is_none());
+                release.send(()).unwrap();
+                assert_eq!(first.join().unwrap().unwrap(), "1");
+                let answer = script.find_on(&target, &pool, &mut time()).await;
+                assert_eq!(answer.unwrap(), "2");
+            });
+        });
     }
 
     #[test]

@@ -461,6 +461,178 @@ fn timeouts() {
     let c = through(&[&format!("http://{silent}"), "direct"]).with_timeout(Duration::from_secs(2));
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
 }
+/// The system's clock, moved ahead by hand, as for an executor held up.
+struct Ahead(std::sync::Mutex<Duration>);
+impl Ahead {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::default()))
+    }
+    fn jump(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+impl straumr_http::Clock for Ahead {
+    fn now(&self) -> Instant {
+        Instant::now() + *self.0.lock().unwrap()
+    }
+    fn sleep_until(&self, end: Instant) -> straumr_http::Sleep {
+        if self.now() >= end {
+            return Box::pin(std::future::ready(()));
+        }
+        let real = end - *self.0.lock().unwrap();
+        straumr_http::SystemClock.sleep_until(real)
+    }
+}
+/// The time ran out during the first route. The second is not dialled with
+/// none left, and not taken to be down for it.
+#[test]
+fn a_route_without_time_is_neither_dialled_nor_blamed() {
+    let origin = greeter();
+    let clock = Ahead::new();
+    let jump = Arc::clone(&clock);
+    let first = serve(move |mut s| {
+        head(&mut s);
+        jump.jump(Duration::from_secs(60));
+        drop(s);
+    });
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    second.set_nonblocking(true).unwrap();
+    let second_addr = second.local_addr().unwrap();
+    let (third, log) = proxy(Rules::default());
+    let routes = [first, second_addr, third].map(|a| format!("http://{a}"));
+    let c = through(&[&routes[0], &routes[1], &routes[2]]).with_clock(clock);
+    let e = c.connect_blocking(&at(origin)).unwrap_err();
+    assert!(matches!(e, Error::Timeout), "{e:?}");
+    let dialled = second.accept().map(|(_, from)| from);
+    assert_eq!(
+        dialled.as_ref().map_err(std::io::Error::kind).unwrap_err(),
+        std::io::ErrorKind::WouldBlock,
+        "{dialled:?}"
+    );
+    assert!(log.lock().unwrap().is_empty());
+}
+/// The time ran out while the TLS session was still being built. The proxy
+/// was not waited for, so it is still the first one asked.
+#[test]
+fn a_proxy_reached_too_late_is_not_blamed() {
+    use straumr_proxy::straumr_tls::tls::{
+        AlertDescription, CertificateVerifier, Config, PeerCertificates,
+    };
+    struct Any;
+    impl CertificateVerifier for Any {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            Ok(())
+        }
+    }
+    let origin = greeter();
+    let (server, _) = identity(&[]);
+    let (first, seen) = proxy(Rules {
+        tls: Some(server),
+        ..Rules::default()
+    });
+    let (second, passed_over) = proxy(Rules::default());
+    let clock = Ahead::new();
+    let jump = Arc::clone(&clock);
+    let late = std::sync::Once::new();
+    let policy = TlsPolicy::custom(move |name, offer| {
+        late.call_once(|| jump.jump(Duration::from_secs(60)));
+        Config::builder()
+            .os_rng()
+            .server_name(name)
+            .alpn(offer.iter().map(|p| p.to_vec()).collect())
+            .platform_verifier(Arc::new(Any))
+            .build()
+            .map_err(std::io::Error::other)
+    });
+    let first = format!("https://localhost:{}", first.port());
+    let c = through(&[&first, &format!("http://{second}")])
+        .with_proxy_tls(policy)
+        .with_clock(clock);
+    let e = c.connect_blocking(&at(origin)).unwrap_err();
+    assert!(matches!(e, Error::Timeout), "{e:?}");
+    talk(&mut c.connect_blocking(&at(origin)).unwrap());
+    assert!(passed_over.lock().unwrap().is_empty());
+    assert!(seen.lock().unwrap().iter().any(|l| !l.is_empty()));
+}
+/// The same with time left for the direct route: the share of the proxy ran
+/// out on this side, which is final. Nobody is dialled.
+#[test]
+fn a_share_spent_before_the_dial_dials_nobody() {
+    let clock = Ahead::new();
+    let jump = Arc::clone(&clock);
+    let policy = TlsPolicy::custom(move |name, _| {
+        jump.jump(Duration::from_secs(6));
+        straumr_proxy::straumr_tls::tls::Config::builder()
+            .os_rng()
+            .server_name(name)
+            .build()
+            .map_err(std::io::Error::other)
+    });
+    let quiet = [(); 2].map(|()| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    });
+    let [proxy, origin] = quiet.each_ref().map(|l| l.local_addr().unwrap());
+    let c = through(&[&format!("https://{proxy}"), "direct"])
+        .with_proxy_tls(policy)
+        .with_clock(clock);
+    let e = c.connect_blocking(&at(origin)).unwrap_err();
+    assert!(matches!(e, Error::Timeout), "{e:?}");
+    for listener in quiet {
+        let dialled = listener.accept().map(|(_, from)| from);
+        assert!(dialled.is_err(), "{dialled:?}");
+    }
+}
+/// The proxy's answer is read after the time is up. The next message, which
+/// can hold a password, is not sent.
+#[test]
+fn an_answer_that_comes_too_late_is_not_followed_up() {
+    let clock = Ahead::new();
+    let jump = Arc::clone(&clock);
+    let (tx, rest) = std::sync::mpsc::channel();
+    let addr = serve(move |mut s| {
+        let mut greeting = [0; 2];
+        s.read_exact(&mut greeting).unwrap();
+        s.read_exact(&mut vec![0; greeting[1].into()]).unwrap();
+        jump.jump(Duration::from_secs(60));
+        s.write_all(&[5, 2]).unwrap();
+        let mut rest = Vec::new();
+        drop(s.read_to_end(&mut rest));
+        tx.send(rest).unwrap();
+    });
+    let c = through(&[&format!("socks5h://u:p@{addr}")]).with_clock(clock);
+    let target = Target::new("x", "o.x", 1).unwrap();
+    let e = c.connect_blocking(&target).unwrap_err();
+    assert!(matches!(e, Error::Timeout), "{e:?}");
+    assert_eq!(rest.recv().unwrap(), b"");
+}
+/// A settings read hangs without a limit, and every connection that asked for
+/// it was given up. Another connector still gets its lookup done.
+#[test]
+fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
+    let (release, hang) = std::sync::mpsc::channel::<()>();
+    let hang = std::sync::Mutex::new(hang);
+    let with = |b: straumr_proxy::ResolverBuilder| {
+        let b = b.environment([("", ""); 0]).pac_timeout(Duration::MAX);
+        ProxyConnector::new(b.build()).with_timeout(Duration::from_millis(20))
+    };
+    let hung = with(Resolver::builder().settings_reader(move |_| {
+        hang.lock().unwrap().recv().unwrap();
+        Ok(None)
+    }));
+    let target = Target::new("smtp", "origin.example", 25).unwrap();
+    for _ in 0..40 {
+        let e = hung.connect_blocking(&target).unwrap_err();
+        assert!(matches!(e, Error::Timeout), "{e:?}");
+    }
+    let other = with(Resolver::builder().settings_reader(|_| Ok(None)));
+    let (tx, found) = std::sync::mpsc::channel();
+    thread::spawn(move || tx.send(block_on(other.check(&target))));
+    let found = found.recv_timeout(Duration::from_secs(5));
+    release.send(()).unwrap();
+    found.expect("no place for the lookup").unwrap();
+}
 /// With no limit, or the longest finite one, the peers are still waited for,
 /// and a route that fails still gives way to the next.
 #[test]

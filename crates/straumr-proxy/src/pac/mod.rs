@@ -1,8 +1,11 @@
 //! PAC scripts. Windows and macOS find, fetch and run them natively. Other
 //! systems need the `pac` feature.
 use crate::proxy::Vocabulary;
-use crate::{Error, Proxy, Result, Route, Scheme, Target};
-use std::time::Duration;
+use crate::{
+    Error, Proxy, Result, Route, Scheme, Target,
+    work::{Allowance, Runner},
+};
+use std::{sync::Arc, time::Duration};
 
 #[cfg(feature = "pac")]
 mod script;
@@ -131,41 +134,56 @@ impl Engine {
             scripts: script::Cache::new(clock, tuning),
         }
     }
-    pub fn evaluate(
-        &self,
+    pub async fn evaluate(
+        self: &Arc<Self>,
         source: &Source,
         target: &Target,
-        budget: crate::tuning::Budget,
+        runner: &Runner,
+        time: &mut Allowance,
     ) -> Result<Pac> {
         // Native auto-detection returns one result for the whole search.
         // Only the script engine sees the individual WPAD candidates.
         #[cfg(windows)]
         if !matches!(source, Source::Text(_)) {
             let url = match source {
-                Source::Location(url) => Some(url.as_str()),
+                Source::Location(url) => Some(url.clone()),
                 _ => None,
             };
-            return self
-                .session
-                .as_ref()
-                .ok_or(Error::NativePac(crate::NativePacFailure::WinHttpStart))
-                .and_then(|session| session.evaluate(url, target, self.auto_logon, &budget))
+            let (this, target) = (Arc::clone(self), target.clone());
+            let ask = move |budget: &crate::tuning::Budget| {
+                this.session
+                    .as_ref()
+                    .ok_or(Error::NativePac(crate::NativePacFailure::WinHttpStart))
+                    .and_then(|s| s.evaluate(url.as_deref(), &target, this.auto_logon, budget))
+            };
+            return runner
+                .claim()
+                .await
+                .run(time, ask)
+                .await
                 .map_err(|error| source.native_error(error));
         }
         #[cfg(all(not(windows), any(target_os = "macos", straumr_check_macos)))]
         if !matches!(source, Source::Text(_)) {
             let url = match source {
-                Source::Location(url) => Some(url.as_str()),
+                Source::Location(url) => Some(url.clone()),
                 _ => None,
             };
-            return crate::system::cfnetwork::evaluate(url, target, budget)
+            let target = target.clone();
+            return runner
+                .claim()
+                .await
+                .run(time, move |budget| {
+                    crate::system::cfnetwork::evaluate(url.as_deref(), &target, budget)
+                })
+                .await
                 .map_err(|error| source.native_error(error));
         }
         #[cfg(feature = "pac")]
-        return self.scripts.evaluate(source, target, budget);
+        return self.scripts.evaluate(source, target, runner, time).await;
         #[cfg(not(feature = "pac"))]
         {
-            let _ = (source, target, budget);
+            let _ = (source, target, runner, time);
             Err(Error::MissingEngine)
         }
     }

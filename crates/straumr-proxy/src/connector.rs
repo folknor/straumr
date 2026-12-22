@@ -16,16 +16,12 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 use straumr_http::Deadline;
-
-// The blocking pool is shared with the rest of the application. Hold the
-// permit until lookup actually returns, even if the caller has timed out.
-static LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::LOOKUP_CAPACITY);
 
 type Observer = dyn Fn(&Target, &Error) + Send + Sync;
 #[derive(Default)]
@@ -140,9 +136,9 @@ impl ProgressMark {
     }
 }
 
-/// What an attempt is waiting on right now. Unlike `Reach`, this goes back
-/// and forth: a reconnect prepares its TLS session again after an answer.
-/// A deadline that ends a wait on this side (a login permit, a login
+/// What an attempt was waiting on when its time ran out. Unlike `Reach`, this
+/// goes back and forth: a reconnect prepares its TLS session again after an
+/// answer. A deadline that ends a wait on this side (a login permit, a login
 /// provider, loading the TLS roots) says nothing about whether the proxy
 /// can be reached, so it never lets the next route be tried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,36 +147,128 @@ enum Phase {
     Network,
 }
 
-#[derive(Default)]
-struct PhaseMark(std::sync::atomic::AtomicBool);
+/// One route's share of the time, and what the attempt is waiting on. An
+/// executor that was held up polls the attempt once more after the time is
+/// up. That poll may see how the operation in flight ended, but it must not
+/// start another one, and whatever begins that late is no evidence about the
+/// peer: only a wait on the network that began in time is.
+struct Attempt {
+    clock: Arc<dyn straumr_http::Clock>,
+    end: Deadline,
+    waiting: AtomicU8,
+}
 
-impl PhaseMark {
-    fn set(&self, phase: Phase) {
-        self.0.store(phase == Phase::Network, Relaxed);
-    }
-    fn get(&self) -> Phase {
-        if self.0.load(Relaxed) {
-            Phase::Network
-        } else {
-            Phase::Local
+impl Attempt {
+    const LOCAL: u8 = 0;
+    const NETWORK: u8 = 1;
+    /// Something began after the time was up. It stays that way.
+    const LATE: u8 = 2;
+
+    fn new(clock: Arc<dyn straumr_http::Clock>, end: Deadline) -> Self {
+        Self {
+            clock,
+            end,
+            waiting: AtomicU8::new(Self::LOCAL),
         }
     }
-    /// Has a lookup or a dial keep this mark while it runs.
+    /// The only place the clock is read for an attempt. A lookup worker's
+    /// thread asks too, so the clock must not depend on the thread.
+    fn expired(&self) -> bool {
+        self.end.passed(self.clock.now())
+    }
+    /// Asked before each operation of the attempt.
+    fn start(&self) -> Result<()> {
+        self.admit(Self::LOCAL)
+    }
+    /// Asked before the first byte of each message to the proxy.
+    fn start_message(&self) -> Result<()> {
+        self.admit(Self::NETWORK)
+    }
+    fn admit(&self, waiting: u8) -> Result<()> {
+        if self.expired() {
+            self.waiting.store(Self::LATE, Relaxed);
+            return Err(Error::Timeout);
+        }
+        self.waiting.store(waiting, Relaxed);
+        Ok(())
+    }
+    /// Asked before more of a message is offered. What it waited on until now
+    /// is still what the time ran out on.
+    fn go_on(&self) -> Result<()> {
+        if self.expired() {
+            return Err(Error::Timeout);
+        }
+        Ok(())
+    }
+    fn local(&self) {
+        self.change(Self::NETWORK, Self::LOCAL);
+    }
+    /// A wait that already is on the network goes on, whatever the time.
+    fn network(&self) {
+        if self.waiting.load(Relaxed) == Self::LOCAL {
+            let next = if self.expired() {
+                Self::LATE
+            } else {
+                Self::NETWORK
+            };
+            self.change(Self::LOCAL, next);
+        }
+    }
+    /// A lookup's worker thread and the attempt never write at the same time:
+    /// the attempt waits for the worker.
+    fn change(&self, from: u8, to: u8) {
+        if self.waiting.load(Relaxed) == from {
+            self.waiting.store(to, Relaxed);
+        }
+    }
+    /// Has a lookup or a dial say what it waits on while it runs.
     fn waits(self: &Arc<Self>) -> Waits {
-        let mark = Arc::clone(self);
-        Waits::new(move |wait| {
-            mark.set(match wait {
-                Wait::Local => Phase::Local,
-                Wait::Network => Phase::Network,
-            });
+        let this = Arc::clone(self);
+        Waits::new(move |wait| match wait {
+            Wait::Local => this.local(),
+            Wait::Network => this.network(),
         })
+    }
+    /// An error with what it interrupted. The result of an operation that
+    /// began too late is not used, whatever it was.
+    fn judge(&self, error: Error) -> (Error, Phase) {
+        match self.waiting.load(Relaxed) {
+            Self::LOCAL => (error, Phase::Local),
+            Self::NETWORK => (error, Phase::Network),
+            _ => (Error::Timeout, Phase::Local),
+        }
+    }
+    /// Run the attempt until its end. The work is polled before the timer,
+    /// so an operation that ended in time is not taken for a silent one.
+    async fn run<T>(
+        &self,
+        work: impl Future<Output = Result<T>>,
+    ) -> std::result::Result<T, (Error, Phase)> {
+        let result = future::or(
+            async {
+                let work = async {
+                    self.start()?;
+                    work.await
+                };
+                work.await.map_err(|e| self.judge(e))
+            },
+            async {
+                self.clock.wait_until(self.end).await;
+                Err(self.judge(Error::Timeout))
+            },
+        )
+        .await;
+        match result {
+            // The work was done, so the timeout is no evidence about the peer.
+            Ok(_) if self.expired() => Err((Error::Timeout, Phase::Local)),
+            result => result,
+        }
     }
 }
 
-#[derive(Default)]
 struct AttemptProgress {
+    attempt: Arc<Attempt>,
     reach: Arc<ProgressMark>,
-    phase: Arc<PhaseMark>,
     /// The first refusal, while other addresses of the origin are tried.
     refusal: Option<Error>,
 }
@@ -215,17 +303,26 @@ impl Error {
     }
 }
 
+/// Run `f` until `end`. Once the time is up it is neither started nor polled.
 pub(crate) async fn until<T>(
     clock: &dyn straumr_http::Clock,
     end: Deadline,
     f: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let result = future::or(f, async {
+    let late = async {
         clock.wait_until(end).await;
         Err(Error::Timeout)
-    })
-    .await;
-    // An executor that was held up can find both ready.
+    };
+    let mut f = std::pin::pin!(f);
+    // The timer only wakes. It can be behind a clock that was moved.
+    let work = std::future::poll_fn(|cx| {
+        if end.passed(clock.now()) {
+            return Poll::Ready(Err(Error::Timeout));
+        }
+        f.as_mut().poll(cx)
+    });
+    let result = future::or(late, work).await;
+    // The time can run out during the poll that ends the work.
     if result.is_ok() && end.passed(clock.now()) {
         return Err(Error::Timeout);
     }
@@ -338,7 +435,7 @@ impl ProxyConnector {
     /// proxy has refused. Nothing is sent. A later connection looks its route
     /// up again and checks for itself.
     pub async fn check(&self, target: &Target) -> Result<()> {
-        match self.lookup(target).await?.first() {
+        match self.resolver.lookup_async(target).await?.first() {
             Some(Route::Proxy(p)) if self.shared.logins.refused(p) => {
                 Err(Error::AuthenticationRejected)
             }
@@ -395,18 +492,6 @@ impl ProxyConnector {
     pub(crate) fn deadline(&self) -> Deadline {
         Deadline::after(self.clock.now(), self.timeout)
     }
-    async fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
-        if !self.resolver.needs_worker() {
-            return self.resolver.lookup(target);
-        }
-        let (resolver, target) = (self.resolver.clone(), target.clone());
-        let permit = LOOKUPS.acquire().await;
-        blocking::unblock(move || {
-            let _permit = permit;
-            resolver.lookup(&target)
-        })
-        .await
-    }
     /// `address` replaces the resolved address of the origin. A proxy is
     /// asked for that address then.
     pub(crate) async fn open(
@@ -417,7 +502,8 @@ impl ProxyConnector {
         keepalive: Option<Duration>,
         plan: Plan,
     ) -> Result<Opened> {
-        let mut routes = until(self.clock.as_ref(), plan.end, self.lookup(target)).await?;
+        let lookup = self.resolver.lookup_async(target);
+        let mut routes = until(self.clock.as_ref(), plan.end, lookup).await?;
         self.shared
             .down
             .order(&mut routes, self.clock.now(), self.down_ttl);
@@ -427,7 +513,12 @@ impl ProxyConnector {
         };
         let mut last = Error::Timeout;
         for (index, route) in routes.iter().enumerate() {
-            let share = plan.share(self.clock.now(), routes.len() - index);
+            let now = self.clock.now();
+            let share = plan.share(now, routes.len() - index);
+            // Without time a route is not tried, so it has not failed either.
+            if share.end.passed(now) {
+                return Err(Error::Timeout);
+            }
             let failure = match self.attempt(route, &asked, reactor, keepalive, share).await {
                 Ok(opened) => return Ok(opened),
                 Err(failure) => failure,
@@ -452,27 +543,32 @@ impl ProxyConnector {
         keepalive: Option<Duration>,
         plan: Plan,
     ) -> std::result::Result<Opened, Failure> {
-        let mut seen = AttemptProgress::default();
-        let current = Arc::clone(&seen.phase);
+        let current = Arc::new(Attempt::new(Arc::clone(&self.clock), plan.end));
         let Route::Proxy(proxy) = route else {
             let work = async {
                 let waits = current.waits();
                 let list = resolve(&target.host(), target.port, &waits)
                     .await
                     .map_err(Error::origin_dial)?;
+                current.start()?;
                 let socket = dial(list, reactor, keepalive, &waits)
                     .await
                     .map_err(Error::origin_dial)?;
                 Ok((Tunnel(Inner::Tcp(socket)), None))
             };
-            return self
-                .timed(plan.end, &current, work)
+            return current
+                .run(work)
                 .await
                 .map_err(|(error, phase)| error.fallback(Reach::Dialing, None, phase));
         };
 
+        let mut seen = AttemptProgress {
+            attempt: Arc::clone(&current),
+            reach: Arc::default(),
+            refusal: None,
+        };
         let work = self.via_proxy(proxy, target, reactor, keepalive, plan.mode, &mut seen);
-        match self.timed(plan.end, &current, work).await {
+        match current.run(work).await {
             Ok(opened) => {
                 self.shared.down.recovered(proxy);
                 Ok(opened)
@@ -485,31 +581,6 @@ impl ProxyConnector {
                 }
                 Err(error.fallback(reach, seen.refusal, phase))
             }
-        }
-    }
-
-    /// Run one route's attempt until `end`. A failure comes with what the
-    /// attempt was waiting on, noted as it happens: by the time the race
-    /// returns, the mark may have moved on.
-    async fn timed<T>(
-        &self,
-        end: Deadline,
-        mark: &PhaseMark,
-        work: impl Future<Output = Result<T>>,
-    ) -> std::result::Result<T, (Error, Phase)> {
-        let result = future::or(
-            async { work.await.map_err(|error| (error, mark.get())) },
-            async {
-                self.clock.wait_until(end).await;
-                Err((Error::Timeout, mark.get()))
-            },
-        )
-        .await;
-        match result {
-            // An executor that was held up can find both ready. The work was
-            // done, so the timeout is no evidence about the peer.
-            Ok(_) if end.passed(self.clock.now()) => Err((Error::Timeout, Phase::Local)),
-            result => result,
         }
     }
 
@@ -536,10 +607,11 @@ impl ProxyConnector {
         }
         let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
-            let list = resolve(&bare(&target.host), target.port, &seen.phase.waits()).await;
-            seen.phase.set(Phase::Local);
+            let list = resolve(&bare(&target.host), target.port, &seen.attempt.waits())
+                .await
+                .map_err(Error::origin_dial)?;
+            seen.attempt.start()?;
             let list: Vec<_> = list
-                .map_err(Error::origin_dial)?
                 .into_iter()
                 .filter(|a| a.is_ipv4() || !v4)
                 .take(self.socks_addresses)
@@ -558,6 +630,8 @@ impl ProxyConnector {
         let mut left = targets.len();
         for target in &targets {
             left -= 1;
+            // Before the request is made: that can use up a Digest nonce count.
+            seen.attempt.start()?;
             let mut handshake = Handshake::selected(
                 proxy,
                 target,
@@ -591,8 +665,7 @@ impl ProxyConnector {
         }
         Err(Error::Invalid(crate::InvalidInput::TargetHost))
     }
-    /// A stream to the proxy itself. The phase is left at `Network`: what
-    /// follows is waiting on the proxy.
+    /// A stream to the proxy itself.
     async fn reach(
         &self,
         proxy: &Proxy,
@@ -605,36 +678,36 @@ impl ProxyConnector {
         // Built before the proxy is dialled, so a TLS setting that cannot be
         // used (roots that fail to load, a failing factory) reaches nobody
         // and is final.
-        seen.phase.set(Phase::Local);
+        seen.attempt.start()?;
         let session = if proxy.scheme == crate::Scheme::Https {
             let session = self.proxy_tls.client(&host, offer).await;
             Some(session.map_err(Error::ProxyTlsSetup)?)
         } else {
             None
         };
+        seen.attempt.start()?;
         seen.reach.advance(Reach::Dialing);
-        let waits = seen.phase.waits();
+        let waits = seen.attempt.waits();
         let list = resolve(&host, proxy.port, &waits)
             .await
             .map_err(Error::proxy_dial)?;
+        seen.attempt.start()?;
         let socket = dial(list, reactor, keepalive, &waits)
             .await
             .map_err(Error::proxy_dial)?;
-        // A dial that won after a local failure left the mark at `Local`.
-        seen.phase.set(Phase::Network);
         let Some(session) = session else {
             seen.reach.advance(Reach::ProxyReady);
             return Ok(Tunnel(Inner::Tcp(socket)));
         };
+        seen.attempt.start()?;
         let socket = Heard {
             socket,
             first_byte: Some(Arc::clone(&seen.reach)),
-            handshake: Some(Arc::clone(&seen.phase)),
+            handshake: Some(Arc::clone(&seen.attempt)),
         };
         match TlsPolicy::handshake(socket, session, offer).await {
             Ok(mut tls) => {
                 tls.get_mut().handshake = None;
-                seen.phase.set(Phase::Network);
                 seen.reach.advance(Reach::Answered);
                 Ok(Tunnel(Inner::Tls(Box::new(tls))))
             }
@@ -654,6 +727,8 @@ async fn negotiate(
     permit: &mut Option<Permit>,
 ) -> Result<Progress> {
     let mut flushed = true;
+    // Whether the message to write was begun.
+    let started = AtomicBool::new(false);
     std::future::poll_fn(|cx| {
         let io = std::cell::RefCell::new((&mut *io, cx));
         let permit = std::cell::RefCell::new(&mut *permit);
@@ -661,6 +736,11 @@ async fn negotiate(
             handshake,
             &mut flushed,
             |bytes, secret| {
+                if started.swap(true, Relaxed) {
+                    seen.attempt.go_on()?;
+                } else {
+                    seen.attempt.start_message()?;
+                }
                 if secret && let Some(permit) = permit.borrow_mut().as_mut() {
                     permit.sending()?;
                 }
@@ -678,6 +758,7 @@ async fn negotiate(
                 Pin::new(&mut **io).poll_read(cx, buf)
             },
             |settled| {
+                started.store(false, Relaxed);
                 seen.reach.advance(Reach::Answered);
                 if settled && let Some(permit) = permit.borrow_mut().as_mut() {
                     permit.answered();
@@ -736,27 +817,23 @@ struct Heard {
     socket: Socket,
     first_byte: Option<Arc<ProgressMark>>,
     /// Set until the handshake ends.
-    handshake: Option<Arc<PhaseMark>>,
+    handshake: Option<Arc<Attempt>>,
 }
 impl Heard {
     fn observe<T>(&self, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        let Some(phase) = &self.handshake else {
+        let Some(attempt) = &self.handshake else {
             return poll;
         };
         match poll {
             Poll::Pending => {
-                phase.set(Phase::Network);
+                attempt.network();
                 Poll::Pending
             }
+            // The driver tries again at once: nothing has ended.
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => Poll::Ready(Err(e)),
             Poll::Ready(result) => {
-                phase.set(Phase::Local);
-                Poll::Ready(result.map_err(|e| {
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        e
-                    } else {
-                        io::Error::new(e.kind(), Wire(e))
-                    }
-                }))
+                attempt.local();
+                Poll::Ready(result.map_err(|e| io::Error::new(e.kind(), Wire(e))))
             }
         }
     }
@@ -797,8 +874,12 @@ impl AsyncWrite for Heard {
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let flushed = Pin::new(&mut this.socket).poll_flush(cx);
-        this.observe(flushed)
+        match Pin::new(&mut this.socket).poll_flush(cx) {
+            // The driver flushes on every poll, with nothing written too. That
+            // does not end the wait for the proxy's answer.
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            flushed => this.observe(flushed),
+        }
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
@@ -1133,6 +1214,60 @@ mod tests {
             (bad, Handshake),
         ] {
             assert_eq!(fault(&error), expected, "{error:?}");
+        }
+    }
+
+    /// Only a wait on the network that began in time is evidence, and it stays
+    /// that when it is polled late. What begins late counts for nothing, not
+    /// even with a failure of its own.
+    #[test]
+    fn what_begins_too_late_is_no_evidence() {
+        struct Manual(std::sync::Mutex<Instant>);
+        impl straumr_http::Clock for Manual {
+            fn now(&self) -> Instant {
+                *self.0.lock().unwrap()
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let refused = || Error::ProxyDial(io::ErrorKind::ConnectionRefused.into());
+        // Whether each step comes before or after the end, and the verdict on
+        // a refusal and on a timeout.
+        let begin = |a: &Attempt| a.network();
+        let answered = |a: &Attempt| a.local();
+        let next = |a: &Attempt| drop(a.start());
+        let message = |a: &Attempt| drop(a.start_message());
+        let more = |a: &Attempt| drop(a.go_on());
+        type Do<'a> = &'a dyn Fn(&Attempt);
+        for (early, late, refusal, network) in [
+            (&[&begin as Do<'_>][..], &[][..], true, true),
+            (&[&begin], &[&begin], true, true),
+            (&[&begin], &[&answered], true, false),
+            (&[&begin], &[&answered, &begin], false, false),
+            (&[&begin, &next], &[&begin], false, false),
+            (&[&begin], &[&next], false, false),
+            (&[], &[&begin], false, false),
+            (&[], &[&begin, &answered], false, false),
+            (&[], &[], true, false),
+            (&[&begin, &next, &begin], &[], true, true),
+            // A message begun in time and never taken, and one begun late.
+            (&[&message], &[&more], true, true),
+            (&[&begin], &[&message], false, false),
+        ] as [(&[Do<'_>], &[Do<'_>], bool, bool); 12]
+        {
+            let start = crate::tuning::monotonic_now();
+            let clock = Arc::new(Manual(std::sync::Mutex::new(start)));
+            let second = Duration::from_secs(1);
+            let attempt =
+                Attempt::new(Arc::<Manual>::clone(&clock), Deadline::after(start, second));
+            early.iter().for_each(|step| step(&attempt));
+            *clock.0.lock().unwrap() += second;
+            late.iter().for_each(|step| step(&attempt));
+            let (error, phase) = attempt.judge(refused());
+            assert_eq!(matches!(error, Error::ProxyDial(_)), refusal);
+            assert_eq!(phase == Phase::Network, network);
+            assert!(attempt.start().is_err() && attempt.go_on().is_err());
         }
     }
 

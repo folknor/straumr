@@ -202,7 +202,7 @@ extern "C" fn answered(info: *mut c_void, list: Ref, error: Ref) {
     }));
 }
 /// Run a script on this thread, which must have no other run loop sources.
-fn run(script: &str, target: &str, budget: crate::tuning::Budget) -> Option<Vec<Entry>> {
+fn run(script: &str, target: &str, budget: &crate::tuning::Budget) -> Option<Vec<Entry>> {
     let (script, target) = (url(script)?, url(target)?);
     let mut answer: Answer = None;
     let info = ptr::from_mut(&mut answer);
@@ -244,7 +244,7 @@ fn run(script: &str, target: &str, budget: crate::tuning::Budget) -> Option<Vec<
 pub(crate) fn evaluate(
     script: Option<&str>,
     target: &Target,
-    budget: crate::tuning::Budget,
+    budget: &crate::tuning::Budget,
 ) -> Result<Pac> {
     let asked = target.pac_url();
     let found = match script {
@@ -274,7 +274,7 @@ pub(crate) fn evaluate(
             Entry::Script(Some(script)) => {
                 let asked = asked.clone();
                 let budget = budget.clone();
-                let answer = thread::spawn(move || run(&script, &asked, budget))
+                let answer = thread::spawn(move || run(&script, &asked, &budget))
                     .join()
                     .map_err(|_| Error::NativePac(crate::NativePacFailure::CfNetworkPanicked))?;
                 let Some(answer) = answer else {

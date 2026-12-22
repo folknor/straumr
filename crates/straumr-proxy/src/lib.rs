@@ -21,6 +21,7 @@ mod system;
 mod target;
 mod tuning;
 mod util;
+mod work;
 pub(crate) use straumr_http::tls;
 
 #[cfg(windows)]

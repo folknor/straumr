@@ -21,6 +21,9 @@ pub(crate) const LOGIN_CAPACITY: usize = 1024;
 pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);
 pub(crate) const DOWN_CAPACITY: usize = 1024;
 pub(crate) const LOOKUP_CAPACITY: usize = 16;
+/// Of those, for one resolver. More than one because WinHTTP and CFNetwork
+/// evaluate a script for several targets at once.
+pub(crate) const LOOKUP_PLACES: usize = 4;
 #[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
 pub(crate) const HELPER_READERS: usize = 16;
 #[cfg(any(target_os = "macos", straumr_check_macos))]
