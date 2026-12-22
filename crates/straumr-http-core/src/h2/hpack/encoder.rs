@@ -31,10 +31,11 @@ const NOT_WORTH_INDEXING: [&[u8]; 11] = [
 /// `SETTINGS_HEADER_TABLE_SIZE` (4096 until the peer says otherwise). A
 /// limit of 0 sends every field without the dynamic table.
 ///
-/// Fields are sent as an index when the static or dynamic table holds them,
-/// otherwise as a literal with incremental indexing unless they are
-/// sensitive, a credential, larger than half the table, or of a kind that
-/// rarely repeats. Strings are Huffman coded when that is shorter.
+/// A field that is marked sensitive, or whose name says it carries a
+/// credential, is always sent as a never-indexed literal, even when a table
+/// holds it. Any other field is sent as an index when the static or dynamic
+/// table holds it, otherwise as a literal with incremental indexing unless it
+/// is larger than half the table or of a kind that rarely repeats. Strings are Huffman coded when that is shorter.
 ///
 /// # Examples
 ///
@@ -106,20 +107,34 @@ impl Encoder {
         fields: impl IntoIterator<Item = HeaderField<'f>>,
         out: &mut Vec<u8>,
     ) {
+        let mut block = self.begin(out);
+        for field in fields {
+            block.field(field);
+        }
+    }
+
+    /// Starts a field block at the end of `out`: writes the size updates
+    /// that wait for one. The fields go through the writer, so none can be
+    /// encoded ahead of them.
+    pub(crate) fn begin<'b>(&'b mut self, out: &'b mut Vec<u8>) -> BlockWriter<'b> {
         if let Some((low, now)) = self.pending.take() {
             int::encode(low, 5, 0x20, out);
             if now != low {
                 int::encode(now, 5, 0x20, out);
             }
         }
-        for field in fields {
-            self.field(field, out);
-        }
+        BlockWriter { encoder: self, out }
     }
 
     fn field(&mut self, field: HeaderField<'_>, out: &mut Vec<u8>) {
         // Credential heuristics apply to regular fields. In particular,
         // :authority is routing information and is eligible for indexing.
+        // The name is scanned even when the table holds the field. A dynamic
+        // entry does prove that its name passed before, but the scan is
+        // cheap (skipping it on a hit took 1 to 2% off a loopback request
+        // with 32 fields, about the spread between runs), and this way the
+        // answer depends on the field alone. A static entry proves nothing:
+        // `authorization` with an empty value is one.
         let never =
             field.sensitive || (!field.name.starts_with(b":") && credential_bytes(field.name));
         let found = self.table.find(field.name, field.value);
@@ -148,6 +163,18 @@ impl Encoder {
         if index_it {
             self.table.insert(field.name, field.value);
         }
+    }
+}
+
+/// A field block being written: see [`Encoder::begin`].
+pub(crate) struct BlockWriter<'b> {
+    encoder: &'b mut Encoder,
+    out: &'b mut Vec<u8>,
+}
+
+impl BlockWriter<'_> {
+    pub(crate) fn field(&mut self, field: HeaderField<'_>) {
+        self.encoder.field(field, self.out);
     }
 }
 

@@ -55,7 +55,7 @@
 //! while let Some(event) = conn.poll()? {
 //!     if let Event::Request { stream, head, .. } = event {
 //!         assert_eq!(head.view().path(), "/hello");
-//!         conn.send_headers(stream, straumr_http_core::status::OK, &[("content-type", b"text/plain")], false)?;
+//!         conn.send_headers(stream, straumr_http_core::status::OK, &[HeaderField::new(b"content-type", b"text/plain")], false)?;
 //!         conn.send_data(stream, b"hi", true)?;
 //!         served += 1;
 //!     }
@@ -73,16 +73,18 @@ pub use client::{Probe, RequestParts};
 use sealed::Step;
 mod error;
 mod fields;
+mod outgoing;
 mod priority;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, status::response_kind};
+use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind};
 pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, Violation};
 use fields::ResponseFraming;
 pub use fields::Scheme;
+use outgoing::Section;
 pub use priority::PriorityParams;
 
 use crate::h2::error::{ErrorCode, FrameError};
@@ -659,10 +661,6 @@ pub struct Connection<R: Role> {
     synth: Vec<u8>,
     slots: Vec<FieldSpan>,
     limits: Limits,
-    scratch_fields: Vec<u8>,
-    /// Where each field's lowercased name sits in `scratch_fields`, and the
-    /// field's place in the caller's list.
-    scratch_spans: Vec<(usize, usize, usize)>,
     streams: BTreeMap<u32, Stream<R::StreamState>>,
     /// Streams this side reset lately, whose late frames are ignored.
     recent_resets: VecDeque<u32>,
@@ -762,8 +760,6 @@ impl<R: Role> Connection<R> {
                 .try_with_max_headers(synthetic_fields)
                 .unwrap()
                 .with_max_body(crate::BodyLimit(u64::MAX)),
-            scratch_fields: Vec::new(),
-            scratch_spans: Vec::new(),
             streams: BTreeMap::new(),
             recent_resets: VecDeque::new(),
             last_peer_stream: 0,
@@ -1673,6 +1669,18 @@ impl<R: Role> Connection<R> {
         self.release_connection(n);
     }
 
+    /// Encodes and writes a field section, the one way any goes out.
+    /// Returns whether it ended the stream.
+    fn write_section(&mut self, stream: StreamId, section: Section<'_>) -> bool {
+        let end_stream = section.end_stream();
+        let mut block = core::mem::take(&mut self.outbound);
+        block.clear();
+        section.encode(&mut self.encoder, &mut block);
+        self.write_block(stream, &block, end_stream);
+        self.outbound = block;
+        end_stream
+    }
+
     /// Writes a field block as `HEADERS` and as many `CONTINUATION` frames
     /// as the peer's maximum frame size needs.
     fn write_block(&mut self, stream: StreamId, block: &[u8], end_stream: bool) {
@@ -1779,7 +1787,8 @@ impl<R: Role> Connection<R> {
         Ok(n)
     }
 
-    /// Ends a response with trailers.
+    /// Ends this side of a stream with trailers. Names are lowercased, and
+    /// [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
     ///
     /// # Errors
     ///
@@ -1787,7 +1796,7 @@ impl<R: Role> Connection<R> {
     pub fn send_trailers(
         &mut self,
         stream: StreamId,
-        fields: &[(&str, &[u8])],
+        fields: &[HeaderField<'_>],
     ) -> Result<(), SendError> {
         if self.state == State::Closed {
             return Err(SendError::Closed);
@@ -1805,36 +1814,8 @@ impl<R: Role> Connection<R> {
         if s.send_length.is_some_and(|len| len != s.sent) {
             return Err(SendError::Body);
         }
-        let mut names = core::mem::take(&mut self.scratch_fields);
-        names.clear();
-        let mut spans = core::mem::take(&mut self.scratch_spans);
-        spans.clear();
-        for (i, (name, value)) in fields.iter().enumerate() {
-            let start = names.len();
-            names.extend(name.as_bytes().iter().map(u8::to_ascii_lowercase));
-            let lower = names.get(start..).unwrap_or_default();
-            if let Err(e) = fields::check_trailer(&HeaderField::new(lower, value)) {
-                self.scratch_fields = names;
-                self.scratch_spans = spans;
-                return Err(SendError::Field(e));
-            }
-            spans.push((start, names.len(), i));
-        }
-        let mut block = core::mem::take(&mut self.outbound);
-        block.clear();
-        self.encoder.encode(
-            spans.iter().map(|&(a, b, i)| {
-                HeaderField::new(
-                    names.get(a..b).unwrap_or_default(),
-                    fields.get(i).map_or(&[][..], |f| f.1),
-                )
-            }),
-            &mut block,
-        );
-        self.write_block(stream, &block, true);
-        self.outbound = block;
-        self.scratch_fields = names;
-        self.scratch_spans = spans;
+        let section = Section::trailers(fields)?;
+        let _ = self.write_section(stream, section);
         if let Some(s) = self.streams.get_mut(&stream.value()) {
             s.local_ended = true;
         }

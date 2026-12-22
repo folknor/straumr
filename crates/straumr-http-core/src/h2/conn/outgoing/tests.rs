@@ -1,0 +1,368 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::super::{Client, ClientConn, Config, Connection, Role, Server, ServerConn};
+use super::*;
+use crate::h2::frame::{self, Decoded, Frame, SettingId, StreamId};
+use crate::h2::hpack::{Decoder, HeaderList};
+use crate::status;
+
+fn sid(n: u32) -> StreamId {
+    StreamId::new(n).unwrap()
+}
+
+fn plain(name: &'static [u8], value: &'static [u8]) -> HeaderField<'static> {
+    HeaderField::new(name, value)
+}
+
+fn get<'a>(fields: &'a [HeaderField<'a>]) -> RequestParts<'a> {
+    RequestParts {
+        method: crate::Method::GET,
+        scheme: Scheme::Https,
+        authority: crate::Authority::parse("a.example").unwrap(),
+        path: crate::OriginForm::parse("/"),
+        fields,
+    }
+}
+
+/// Feeds `wire`, and drops the events and what is written in answer.
+fn feed<R: Role>(conn: &mut Connection<R>, wire: &[u8]) {
+    assert_eq!(conn.feed(wire), wire.len());
+    while conn.poll().unwrap().is_some() {}
+    conn.consume_output(conn.output().len());
+}
+
+fn settings<R: Role>(conn: &mut Connection<R>, params: &[(SettingId, u32)]) {
+    let mut wire = vec![];
+    frame::settings_frame(params, 16_384, &mut wire).unwrap();
+    feed(conn, &wire);
+}
+
+/// The peer empties its table and then allows 100 bytes, both of which the
+/// next block has to say first.
+fn resize<R: Role>(conn: &mut Connection<R>) {
+    let size = SettingId::HEADER_TABLE_SIZE;
+    settings(conn, &[(size, 0), (size, 100)]);
+}
+
+/// The two size updates [`resize`] leaves waiting.
+const RESIZED: &[u8] = b"\x20\x3f\x45";
+
+fn client() -> ClientConn {
+    let mut conn = Connection::<Client>::new(Config::new());
+    settings(&mut conn, &[]);
+    conn
+}
+
+/// A server with streams 1, 3, 5 and 7 open and nothing sent on them.
+fn server() -> ServerConn {
+    let mut conn = Connection::<Server>::new(Config::new());
+    let mut wire = frame::PREFACE.to_vec();
+    frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+    let mut encoder = Encoder::new(4096);
+    for stream in [1, 3, 5, 7] {
+        let mut block = vec![];
+        let request = get(&[]);
+        Section::request(&request, true)
+            .unwrap()
+            .0
+            .encode(&mut encoder, &mut block);
+        frame::encode(
+            &Frame::Headers {
+                stream: sid(stream),
+                end_stream: true,
+                end_headers: true,
+                priority: None,
+                fragment: &block,
+                padding: None,
+            },
+            16_384,
+            &mut wire,
+        )
+        .unwrap();
+    }
+    feed(&mut conn, &wire);
+    assert_eq!(conn.open_streams(), 4);
+    conn
+}
+
+/// Takes the output, which is one whole `HEADERS` frame: its field block and
+/// whether it ends the stream.
+fn sent<R: Role>(conn: &mut Connection<R>) -> (Vec<u8>, bool) {
+    let out = conn.output().to_vec();
+    conn.consume_output(out.len());
+    let Decoded::Frame {
+        frame:
+            Frame::Headers {
+                end_stream,
+                end_headers: true,
+                fragment,
+                ..
+            },
+        len,
+    } = frame::decode(&out, 16_384).unwrap()
+    else {
+        panic!("not a HEADERS frame: {out:?}")
+    };
+    assert_eq!(len, out.len());
+    (fragment.to_vec(), end_stream)
+}
+
+fn decode(decoder: &mut Decoder, block: &[u8]) -> HeaderList {
+    let mut list = HeaderList::new(4096);
+    decoder.decode(block, &mut list).unwrap();
+    list
+}
+
+/// Runs `refused` on one of two equal connections, then `valid` on both,
+/// twice. What the first sends must not show that anything was refused, with
+/// table size updates waiting and with a table still full of entries.
+fn refusal_leaves_no_trace<R: Role>(
+    open: impl Fn() -> Connection<R>,
+    refused: impl Fn(&mut Connection<R>),
+    valid: impl Fn(&mut Connection<R>, u32),
+) {
+    for resized in [false, true] {
+        let mut conns = [open(), open()];
+        let mut peer = Decoder::new(4096);
+        let mut both = |conns: &mut [Connection<R>; 2], round| {
+            conns.iter_mut().for_each(|conn| valid(conn, round));
+            assert_eq!(conns[0].output(), conns[1].output(), "round {round}");
+            let [block, _] = conns.each_mut().map(|conn| sent(conn).0);
+            let list = decode(&mut peer, &block);
+            assert_eq!(list.get("x-a"), Some(&b"1"[..]));
+            assert_eq!(peer.table_size(), conns[0].encoder.table_size());
+            // "x-a: 1" is small enough for the resized table too, so a
+            // refused section that had begun encoding would have left it.
+            assert!(peer.table_size() >= 36);
+            block
+        };
+        let _ = both(&mut conns, 0);
+        if resized {
+            conns.iter_mut().for_each(resize);
+        }
+
+        let table = conns[0].encoder.table_size();
+        assert_eq!(table == 0, resized);
+        conns[0].write_frame(&Frame::Ping {
+            ack: true,
+            payload: [7; 8],
+        });
+        let queued = conns[0].output().to_vec();
+        refused(&mut conns[0]);
+        assert_eq!(conns[0].output(), queued);
+        assert_eq!(conns[0].encoder.table_size(), table);
+        conns[0].consume_output(queued.len());
+
+        assert_eq!(both(&mut conns, 1).starts_with(RESIZED), resized);
+        assert!(!both(&mut conns, 2).starts_with(RESIZED));
+    }
+}
+
+#[test]
+fn a_refused_request_leaves_no_trace() {
+    refusal_leaves_no_trace(
+        client,
+        |conn| {
+            let bad = [plain(b"x-a", b"1"), plain(b"a b", b"1")];
+            assert_eq!(
+                conn.send_request(&get(&bad), true),
+                Err(SendError::Field(Malformed::FieldName))
+            );
+            let body = [plain(b"x-a", b"1"), plain(b"content-length", b"3")];
+            assert_eq!(conn.send_request(&get(&body), true), Err(SendError::Body));
+        },
+        |conn, _| {
+            let _ = conn
+                .send_request(&get(&[plain(b"x-a", b"1")]), true)
+                .unwrap();
+        },
+    );
+}
+
+#[test]
+fn a_refused_response_leaves_no_trace() {
+    refusal_leaves_no_trace(
+        server,
+        |conn| {
+            let bad = [plain(b"x-a", b"1"), plain(b"a b", b"1")];
+            assert_eq!(
+                conn.send_headers(sid(3), status::OK, &bad, true),
+                Err(SendError::Field(Malformed::FieldName))
+            );
+            let body = [plain(b"x-a", b"1"), plain(b"content-length", b"3")];
+            assert_eq!(
+                conn.send_headers(sid(3), status::OK, &body, true),
+                Err(SendError::Body)
+            );
+        },
+        |conn, round| {
+            let stream = sid(1 + 2 * round);
+            conn.send_headers(stream, status::OK, &[plain(b"x-a", b"1")], true)
+                .unwrap();
+        },
+    );
+}
+
+#[test]
+fn refused_trailers_leave_no_trace() {
+    let open = || {
+        let mut conn = server();
+        for stream in [1, 3, 5] {
+            conn.send_headers(sid(stream), status::OK, &[], false)
+                .unwrap();
+        }
+        conn.consume_output(conn.output().len());
+        conn
+    };
+    refusal_leaves_no_trace(
+        open,
+        |conn| {
+            let bad = [plain(b"x-a", b"1"), plain(b"vary", b"x")];
+            assert_eq!(
+                conn.send_trailers(sid(3), &bad),
+                Err(SendError::Field(Malformed::ForbiddenTrailer))
+            );
+        },
+        |conn, round| {
+            let stream = sid(1 + 2 * round);
+            conn.send_trailers(stream, &[plain(b"x-a", b"1")]).unwrap();
+        },
+    );
+}
+
+/// A section without a single field is still a block, and the next one.
+#[test]
+fn empty_trailers_carry_a_waiting_size_update() {
+    let mut conn = server();
+    for stream in [1, 3] {
+        conn.send_headers(sid(stream), status::OK, &[], false)
+            .unwrap();
+        conn.consume_output(conn.output().len());
+    }
+    conn.send_trailers(sid(1), &[]).unwrap();
+    assert_eq!(sent(&mut conn), (vec![], true));
+    resize(&mut conn);
+    conn.send_trailers(sid(3), &[]).unwrap();
+    assert_eq!(sent(&mut conn), (RESIZED.to_vec(), true));
+    assert_eq!(conn.open_streams(), 2);
+}
+
+/// The names trip no credential rule, so only the mark can keep them out of
+/// the table; it has to survive their lowercasing.
+#[test]
+fn a_sensitive_field_stays_so_in_every_section() {
+    let marked = [
+        HeaderField::sensitive(b"X-Private", b"1"),
+        plain(b"X-Public", b"2"),
+        HeaderField::sensitive(b"x-lower", b"3"),
+    ];
+    let check = |decoder: &mut Decoder, block: &[u8]| {
+        let list = decode(decoder, block);
+        let regular: Vec<_> = list.iter().filter(|f| f.name[0] != b':').collect();
+        assert_eq!(
+            regular,
+            [
+                HeaderField::sensitive(b"x-private", b"1"),
+                plain(b"x-public", b"2"),
+                HeaderField::sensitive(b"x-lower", b"3"),
+            ]
+        );
+    };
+    let public = b"x-public".len() + 1 + 32;
+
+    let mut conn = client();
+    let mut decoder = Decoder::new(4096);
+    let _ = conn.send_request(&get(&marked), true).unwrap();
+    check(&mut decoder, &sent(&mut conn).0);
+    let authority = b":authority".len() + b"a.example".len() + 32;
+    assert_eq!(conn.encoder.table_size(), authority + public);
+
+    let mut conn = server();
+    let mut decoder = Decoder::new(4096);
+    conn.send_headers(sid(1), status::OK, &marked, false)
+        .unwrap();
+    check(&mut decoder, &sent(&mut conn).0);
+    assert_eq!(conn.encoder.table_size(), public);
+    conn.send_trailers(sid(1), &marked).unwrap();
+    check(&mut decoder, &sent(&mut conn).0);
+    assert_eq!(conn.encoder.table_size(), public);
+}
+
+/// Which fault is reported when a section has two.
+#[test]
+fn the_first_fault_is_the_one_reported() {
+    let request = |fields: &[HeaderField<'_>], end| Section::request(&get(fields), end).err();
+    let response = |code: u16, fields: &[HeaderField<'_>], end| {
+        let code = crate::Status::new(code).unwrap();
+        Section::response(Kind::Get, code, fields, end).err()
+    };
+    let trailers = |fields: &[HeaderField<'_>]| Section::trailers(fields).err();
+    let field = |m| Some(SendError::Field(m));
+
+    assert_eq!(
+        request(&[plain(b"Host", b" a")], true),
+        field(Malformed::FieldValue)
+    );
+    assert_eq!(
+        request(
+            &[plain(b"content-length", b"x"), plain(b"connection", b"a")],
+            false
+        ),
+        field(Malformed::ContentLength)
+    );
+    assert_eq!(
+        request(
+            &[plain(b"content-length", b"3"), plain(b"te", b"gzip")],
+            true
+        ),
+        field(Malformed::Te)
+    );
+    assert_eq!(
+        request(&[plain(b"content-length", b"3")], true),
+        Some(SendError::Body)
+    );
+    // The path is refused before the fields are looked at.
+    let bad = [plain(b"a b", b"1")];
+    let star = RequestParts {
+        path: crate::OriginForm::parse("*"),
+        ..get(&bad)
+    };
+    assert_eq!(Section::request(&star, true).err(), field(Malformed::Path));
+
+    assert_eq!(
+        response(103, &[plain(b"a b", b"1")], true),
+        Some(SendError::Status)
+    );
+    assert_eq!(
+        response(204, &[plain(b"content-length", b" 0")], true),
+        field(Malformed::FieldValue)
+    );
+    assert_eq!(
+        response(204, &[plain(b"Content-Length", b"0")], true),
+        field(Malformed::ContentLength)
+    );
+    assert_eq!(
+        response(
+            200,
+            &[plain(b"content-length", b"3"), plain(b"te", b"trailers")],
+            true
+        ),
+        field(Malformed::Te)
+    );
+
+    assert_eq!(
+        trailers(&[plain(b"Content-Length", b"abc")]),
+        field(Malformed::ForbiddenTrailer)
+    );
+    // A body that is still owed comes before any field.
+    let mut conn = server();
+    let length = [plain(b"content-length", b"2")];
+    conn.send_headers(sid(1), status::OK, &length, false)
+        .unwrap();
+    assert_eq!(conn.send_data(sid(1), b"a", false), Ok(1));
+    assert_eq!(
+        conn.send_trailers(sid(1), &[plain(b"vary", b"x")]),
+        Err(SendError::Body)
+    );
+}

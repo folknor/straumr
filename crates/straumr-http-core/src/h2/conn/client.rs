@@ -203,90 +203,14 @@ impl Connection<Client> {
         if self.streams.len() >= limit {
             return Err(SendError::Busy);
         }
-        let method = request.method.as_str().as_bytes();
-        let request_method = Kind::from(&request.method);
-        let connect = request_method == Kind::Connect;
-        let authority = request.authority.as_str().as_bytes();
-        if connect && request.authority.endpoint().port.is_none() {
-            return Err(SendError::Field(Malformed::Authority));
-        }
-        let path = match (request_method, request.path) {
-            (Kind::Connect, None) => b"".as_slice(),
-            (Kind::Connect, Some(_)) | (_, None) => return Err(SendError::Field(Malformed::Path)),
-            (kind, Some(path)) if path.as_str() == "*" && kind != Kind::Options => {
-                return Err(SendError::Field(Malformed::Path));
-            }
-            (_, Some(path)) => path.as_str().as_bytes(),
-        };
-
-        let mut names = core::mem::take(&mut self.scratch_fields);
-        names.clear();
-        let mut spans = core::mem::take(&mut self.scratch_spans);
-        spans.clear();
-        let mut send_length = None;
-        for (i, field) in request.fields.iter().enumerate() {
-            let HeaderField { name, value, .. } = *field;
-            let start = names.len();
-            names.extend(name.iter().map(u8::to_ascii_lowercase));
-            let lower = names.get(start..).unwrap_or_default();
-            if let Err(e) = fields::check_regular(&HeaderField::new(lower, value)) {
-                self.scratch_fields = names;
-                self.scratch_spans = spans;
-                return Err(SendError::Field(e));
-            }
-            if lower == b"host" {
-                self.scratch_fields = names;
-                self.scratch_spans = spans;
-                return Err(SendError::Field(Malformed::Authority));
-            }
-            if lower == b"content-length" {
-                let length = crate::grammar::parse_decimal(value);
-                if send_length.is_some() || length.is_none() {
-                    self.scratch_fields = names;
-                    self.scratch_spans = spans;
-                    return Err(SendError::Field(Malformed::ContentLength));
-                }
-                send_length = length;
-            }
-            spans.push((start, names.len(), i));
-        }
-        if end_stream && send_length.is_some_and(|n| n > 0) {
-            self.scratch_fields = names;
-            self.scratch_spans = spans;
-            return Err(SendError::Body);
-        }
-        let scheme = request.scheme.as_str().as_bytes();
-        let mut pseudo: Vec<HeaderField<'_>> = Vec::with_capacity(4);
-        pseudo.push(HeaderField::new(b":method", method));
-        if !connect {
-            pseudo.push(HeaderField::new(b":scheme", scheme));
-        }
-        pseudo.push(HeaderField::new(b":authority", authority));
-        if !connect {
-            pseudo.push(HeaderField::new(b":path", path));
-        }
-        let mut block = core::mem::take(&mut self.outbound);
-        block.clear();
-        self.encoder.encode(
-            pseudo.into_iter().chain(spans.iter().map(|&(a, b, i)| {
-                let name = names.get(a..b).unwrap_or_default();
-                HeaderField {
-                    name,
-                    ..request.fields[i]
-                }
-            })),
-            &mut block,
-        );
-        self.write_block(stream, &block, end_stream);
-        self.outbound = block;
-        self.scratch_fields = names;
-        self.scratch_spans = spans;
+        let (section, send_length) = Section::request(request, end_stream)?;
+        let end_stream = self.write_section(stream, section);
         self.next_stream = self.next_stream.saturating_add(2);
         let s = Stream {
             peer_ended: false,
             local_ended: end_stream,
             role: ClientStream::default(),
-            method: request_method,
+            method: Kind::from(&request.method),
             content_length: None,
             received: 0,
             send_length,

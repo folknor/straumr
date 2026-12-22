@@ -27,7 +27,6 @@ says how they measure), with calibration figures from this host noted:
 | Finding | Benches | First reading |
 |---|---|---|
 | PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
-| PERF-180 | `http-send` | h2: 14 us per request with 8 fields, 20 us with 32 |
 
 ---
 
@@ -96,29 +95,3 @@ That is a new server mode, left out of the default-order change.
 
 Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
-
-## PERF-180 - The HPACK encoder scans every field name for credentials, even on a table hit
-
-`Encoder::field` in `straumr-http-core` (`h2/hpack/encoder.rs`) calls
-`credential_bytes` on every regular field not already marked sensitive, before
-it looks the field up. That tries 12 substrings at each position of the name,
-also when the field then goes out as one index byte.
-
-Measured by repeating the same scan (`fields::is_credential` over the request's
-fields) 20 times in the client's `Engine::begin`, under `http-send --protocol
-h2`: one walk takes about 0.63 us with 8 fields and 2.6 us with 32, of 13.7 and
-20.2 us per request. That estimates the encoder's own scan; a changed encoder
-was not measured. Servers pay it for response fields too.
-
-Move: look the field up first. An exact match in the dynamic table proves that
-the name passed the scan before, since the encoder inserts nothing else, so a
-field not marked sensitive can be sent as that index at once. What must hold:
-
-- A field marked sensitive is still a never-indexed literal, whatever the table
-  holds.
-- An exact match in the static table proves nothing (`authorization` with an
-  empty value is there), so it still needs the scan, or a rule per entry.
-- An indexed name is allowed for a sensitive field; its value is not.
-
-Test the same name and value sent ordinary, sensitive and ordinary again:
-representations, decoded sensitivity and table state.

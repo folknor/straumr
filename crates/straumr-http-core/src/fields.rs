@@ -45,38 +45,54 @@ impl std::fmt::Display for ReservedHeader {
 
 impl std::error::Error for ReservedHeader {}
 
-/// Name parts that mark a field as carrying a credential: the standard
-/// fields (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
-/// RFC 9110 sections 11.6.2 and 11.7.2, RFC 6265) and the usual custom
-/// ones (`x-api-key`, `x-auth-token`, `x-csrf-token`, `x-session-id`).
-/// Matched ASCII case-insensitively anywhere in the name; redacting a
-/// harmless field is cheaper than printing a secret.
-const CREDENTIAL_PARTS: &[&[u8]] = &[
-    b"auth",
-    b"cookie",
-    b"token",
-    b"secret",
-    b"key",
-    b"session",
-    b"password",
-    b"passwd",
-    b"csrf",
-    b"xsrf",
-    b"signature",
-    b"credential",
-];
-
 /// Whether a field named `name` carries credentials.
 pub fn is_credential(name: &http::HeaderName) -> bool {
     credential_bytes(name.as_str().as_bytes())
 }
 
-pub(crate) fn credential_bytes(name: &[u8]) -> bool {
-    CREDENTIAL_PARTS.iter().any(|part| {
-        name.windows(part.len())
-            .any(|w| w.eq_ignore_ascii_case(part))
-    })
+/// Whether any of these parts, in any case, is anywhere in `name`. They mark
+/// the standard credential fields (`authorization`, `proxy-authorization`,
+/// `cookie`, `set-cookie`, RFC 9110 sections 11.6.2 and 11.7.2, RFC 6265) and
+/// the usual custom ones (`x-api-key`, `x-auth-token`, `x-csrf-token`,
+/// `x-session-id`). Redacting a harmless field is cheaper than printing a
+/// secret.
+///
+/// The HPACK encoder asks this of each regular field not already marked
+/// sensitive. So there is one pass over the starting positions: the byte at
+/// each picks the few parts that can start there, and most bytes start none.
+pub(crate) fn credential_bytes(mut name: &[u8]) -> bool {
+    while let [first, rest @ ..] = name {
+        let found = match first.to_ascii_lowercase() {
+            b'a' => starts_with(name, b"auth"),
+            b'c' => {
+                starts_with(name, b"cookie")
+                    || starts_with(name, b"credential")
+                    || starts_with(name, b"csrf")
+            }
+            b'k' => starts_with(name, b"key"),
+            b'p' => starts_with(name, b"password") || starts_with(name, b"passwd"),
+            b's' => {
+                starts_with(name, b"secret")
+                    || starts_with(name, b"session")
+                    || starts_with(name, b"signature")
+            }
+            b't' => starts_with(name, b"token"),
+            b'x' => starts_with(name, b"xsrf"),
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+        name = rest;
+    }
+    false
 }
+
+fn starts_with(name: &[u8], part: &[u8]) -> bool {
+    name.get(..part.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(part))
+}
+
 /// The fields that are hop-by-hop whatever `Connection` lists: they describe
 /// this one connection (RFC 9110 section 7.6.1 names `Connection`,
 /// `Proxy-Connection`, `Keep-Alive`, `TE`, `Transfer-Encoding`, `Upgrade`;
@@ -231,4 +247,103 @@ pub(crate) fn check_request_field(
     }
     check_field(name, value, is_h1_managed_field(name))?;
     Ok(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The policy, written out apart from the scan that applies it.
+    const CREDENTIAL_PARTS: [&[u8]; 12] = [
+        b"auth",
+        b"cookie",
+        b"token",
+        b"secret",
+        b"key",
+        b"session",
+        b"password",
+        b"passwd",
+        b"csrf",
+        b"xsrf",
+        b"signature",
+        b"credential",
+    ];
+
+    fn by_definition(name: &[u8]) -> bool {
+        CREDENTIAL_PARTS.iter().any(|part| {
+            name.windows(part.len())
+                .any(|w| w.eq_ignore_ascii_case(part))
+        })
+    }
+
+    #[test]
+    fn each_credential_part_is_found_anywhere_and_whole_only() {
+        for part in CREDENTIAL_PARTS {
+            for (before, after) in [
+                ("", ""),
+                ("x-", ""),
+                ("", "-x"),
+                ("sskeauto", "z"),
+                ("\u{e9}", "\u{e9}"),
+            ] {
+                let name = [before.as_bytes(), part, after.as_bytes()].concat();
+                assert!(credential_bytes(&name), "{name:?}");
+                assert!(credential_bytes(&name.to_ascii_uppercase()), "{name:?}");
+            }
+            // Every offset, in every mix of case by one letter, among bytes
+            // that start the same part or are not text.
+            for filler in [part[0], b'-', 0xff] {
+                for before in 0..12 {
+                    for flipped in 0..part.len() {
+                        let mut name = vec![filler; before];
+                        name.extend_from_slice(part);
+                        name[before + flipped].make_ascii_uppercase();
+                        name.push(filler);
+                        assert!(credential_bytes(&name), "{name:?}");
+                    }
+                }
+            }
+            for cut in 0..part.len() {
+                assert_eq!(credential_bytes(&part[..cut]), by_definition(&part[..cut]));
+                let mut broken = part.to_vec();
+                broken[cut] = b'-';
+                assert_eq!(credential_bytes(&broken), by_definition(&broken));
+            }
+        }
+        for name in [
+            "ssession",
+            "ccookie",
+            "sSeSsIoN",
+            "cookiecsrf",
+            "passpasswd",
+        ] {
+            assert!(credential_bytes(name.as_bytes()), "{name}");
+        }
+        for name in ["", "accept", "content-type", "x-request-id", "traceparent"] {
+            assert!(!credential_bytes(name.as_bytes()), "{name}");
+        }
+    }
+
+    /// A stretch of a name: a part, a piece of one, or any bytes.
+    fn stretch() -> impl Strategy<Value = Vec<u8>> {
+        let part = || proptest::sample::select(CREDENTIAL_PARTS.to_vec());
+        prop_oneof![
+            part().prop_map(<[u8]>::to_vec),
+            part().prop_map(<[u8]>::to_ascii_uppercase),
+            (part(), 0..10usize).prop_map(|(p, n)| p[..n.min(p.len() - 1)].to_vec()),
+            (part(), 0..10usize).prop_map(|(p, n)| p[n.min(p.len() - 1)..].to_vec()),
+            proptest::collection::vec(any::<u8>(), 0..4),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn the_credential_scan_follows_its_definition(
+            stretches in proptest::collection::vec(stretch(), 0..4),
+        ) {
+            let name = stretches.concat();
+            prop_assert_eq!(credential_bytes(&name), by_definition(&name));
+        }
+    }
 }

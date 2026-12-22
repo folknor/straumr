@@ -141,6 +141,20 @@ The same reference covers only the first request of a connection
 (`reference_diff`). Later pipelined heads are compared across splits, and
 against it only for one fixed request after a trailer section.
 
+## STR-200 - A received HTTP/2 request loses its never-indexed marks
+
+`map_request` in `straumr-http-core` (`h2/conn/fields.rs`) writes a request's
+fields out as an HTTP/1.1 head and parses that, so the `OwnedRequestHead` in
+`Event::Request` cannot say which fields arrived never-indexed (RFC 7541
+section 6.2.3, which a forwarder must keep). The credential rule for names still
+covers the usual ones; a mark on any other name, such as `x-private`, is gone,
+and a proxy that forwards the request would index the value. Trailers and
+responses arrive as a `HeaderList` and keep it, and everything outgoing takes
+`HeaderField`, which carries it. Nothing in this tree forwards HTTP/2 requests
+today. Move: hand the marks out with the event. A list of names is not enough,
+since one name can come both ways; `cookie` fields are joined, but the name rule
+covers them. From reading, not run.
+
 ## STR-180 - An HTTP/1 connection is not free yet when its reader sees the end
 
 `Job::finish` in `straumr-http/src/session.rs` publishes the end of the body

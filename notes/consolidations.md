@@ -58,23 +58,4 @@ waited for in steps. Two sites are left:
 
 ---
 
-## HTTP
-
-## CON-180 - Three HTTP/2 writers each prepare an outgoing field section
-
-`send_request` (`h2/conn/client.rs`), `send_head` (`h2/conn/server.rs`) and
-`send_trailers` (`h2/conn/mod.rs`) in `straumr-http-core` each lowercase the
-names into scratch space, check every field, record spans, rebuild the fields
-for the encoder and put the scratch buffers back, on every error exit as well.
-Only the checks and the pseudo-fields differ. Move: one preparation for all
-three, with the checks passed in. All fields must be checked before the encoder
-runs, because encoding changes the HPACK table and cannot be undone.
-
-It could read from a closed set of borrowed sources, a slice or a `HeaderMap`
-with the generated fields, which would also remove the `Vec` the HTTP client
-collects per request. Not from any cloneable iterator: a clone may yield other
-fields the second time, so what was checked is not what is sent.
-
----
-
 ## SFTP

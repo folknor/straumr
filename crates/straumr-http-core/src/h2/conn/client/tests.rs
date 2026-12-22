@@ -252,7 +252,7 @@ fn test_request_and_response_round_trip() {
     s.send_headers(
         stream,
         crate::status::OK,
-        &[("content-type", b"text/plain")],
+        &[HeaderField::new(b"content-type", b"text/plain")],
         false,
     )
     .unwrap();
@@ -317,7 +317,7 @@ fn test_request_body_informational_and_trailers() {
     s.send_headers(
         stream,
         crate::status::EARLY_HINTS,
-        &[("link", b"</a.css>; rel=preload")],
+        &[HeaderField::new(b"link", b"</a.css>; rel=preload")],
         false,
     )
     .unwrap();
@@ -327,12 +327,13 @@ fn test_request_body_informational_and_trailers() {
     let pending = s.output().len();
     for name in ["Content-Length", "HOST", "Proxy-Authorization"] {
         assert_eq!(
-            s.send_trailers(stream, &[(name, b"1")]),
+            s.send_trailers(stream, &[HeaderField::new(name.as_bytes(), b"1")]),
             Err(SendError::Field(Malformed::ForbiddenTrailer))
         );
         assert_eq!(s.output().len(), pending);
     }
-    s.send_trailers(stream, &[("x-sum", b"1")]).unwrap();
+    s.send_trailers(stream, &[HeaderField::new(b"x-sum", b"1")])
+        .unwrap();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
         ce,
@@ -371,7 +372,7 @@ fn test_head_response_carries_no_body() {
     s.send_headers(
         stream,
         crate::status::OK,
-        &[("content-length", b"10")],
+        &[HeaderField::new(b"content-length", b"10")],
         false,
     )
     .unwrap();
@@ -402,7 +403,7 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
         s.send_headers(
             stream,
             crate::status::OK,
-            &[("Content-Length", b"0")],
+            &[HeaderField::new(b"Content-Length", b"0")],
             false
         ),
         Err(SendError::Field(Malformed::ContentLength))
@@ -450,12 +451,22 @@ fn test_early_no_content_does_not_end_the_request_upload() {
     pump(&mut c, &mut s);
     for status in [crate::status::EARLY_HINTS, crate::status::NO_CONTENT] {
         assert_eq!(
-            s.send_headers(stream, status, &[("content-length", b"0")], false),
+            s.send_headers(
+                stream,
+                status,
+                &[HeaderField::new(b"content-length", b"0")],
+                false
+            ),
             Err(SendError::Field(Malformed::ContentLength))
         );
     }
     assert_eq!(
-        s.send_headers(stream, crate::status::OK, &[("content-length", b"1")], true),
+        s.send_headers(
+            stream,
+            crate::status::OK,
+            &[HeaderField::new(b"content-length", b"1")],
+            true
+        ),
         Err(SendError::Body)
     );
     assert!(s.output().is_empty());
@@ -1037,7 +1048,8 @@ fn interleaved_outbound_headers_preserve_inbound_continuations() {
         assert_eq!(c.feed(&buf), buf.len());
         assert!(c.poll().unwrap().is_none());
         let second = c.send_request(&get("/private"), false).unwrap();
-        c.send_trailers(second, &[("x-extra", b"value")]).unwrap();
+        c.send_trailers(second, &[HeaderField::new(b"x-extra", b"value")])
+            .unwrap();
         buf.clear();
         frame::encode(
             &Frame::Continuation {
@@ -1304,7 +1316,7 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
     s.send_headers(
         stream,
         crate::status::OK,
-        &[("content-length", b"10")],
+        &[HeaderField::new(b"content-length", b"10")],
         false,
     )
     .unwrap();

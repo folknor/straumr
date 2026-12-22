@@ -311,3 +311,90 @@ fn test_header_list_wipe_and_debug() {
     assert!(list.is_empty());
     assert!(list.bytes.iter().all(|&b| b == 0));
 }
+
+/// Encodes one field, and checks that the peer decodes it alone, to the same
+/// name and value, and that both tables have the same size. Returns the block and the decoded
+/// mark.
+fn one(enc: &mut Encoder, dec: &mut Decoder, field: HeaderField<'_>) -> (Vec<u8>, bool) {
+    let mut block = vec![];
+    enc.encode([field], &mut block);
+    let mut list = HeaderList::new(4096);
+    dec.decode(&block, &mut list).unwrap();
+    assert_eq!(list.len(), 1);
+    let got = list.iter().next().unwrap();
+    assert_eq!((got.name, got.value), (field.name, field.value));
+    assert_eq!(enc.table_size(), dec.table_size());
+    (block, got.sensitive)
+}
+
+/// Whatever the table holds, a field marked sensitive goes out as a
+/// never-indexed literal and leaves the table alone.
+#[test]
+fn test_a_sensitive_field_ignores_what_the_table_holds() {
+    let (mut enc, mut dec) = (Encoder::new(4096), Decoder::new(4096));
+    let mut send = |field| {
+        let (block, sensitive) = one(&mut enc, &mut dec, field);
+        (block, sensitive, enc.table_size())
+    };
+    let name = b"x-private";
+    let (ordinary, secret) = (
+        HeaderField::new(name, b"a"),
+        HeaderField::sensitive(name, b"a"),
+    );
+    let size = ordinary.size();
+    let (block, sensitive, table) = send(ordinary);
+    assert_eq!((block[0], sensitive, table), (0x40, false, size));
+    // The value is written out, though entry 62 has it; its name may be used.
+    assert_eq!(send(secret), (b"\x1f\x2f\x01a".to_vec(), true, size));
+    assert_eq!(send(ordinary), (b"\xbe".to_vec(), false, size));
+
+    // A new value under a known name does not enter the table either: sent
+    // ordinary afterwards, it is still new.
+    let (block, sensitive, table) = send(HeaderField::sensitive(name, b"b"));
+    assert_eq!((block[0], sensitive, table), (0x1f, true, size));
+    let (block, sensitive, table) = send(HeaderField::new(name, b"b"));
+    assert_eq!((block[0], sensitive, table), (0x7e, false, 2 * size));
+
+    // Nor does an exact match in the static table override the mark.
+    let known = (b"accept-encoding", b"gzip, deflate");
+    let (block, sensitive, _) = send(HeaderField::sensitive(known.0, known.1));
+    assert_eq!((&block[..2], sensitive), (&b"\x1f\x01"[..], true));
+    let (block, sensitive, _) = send(HeaderField::new(known.0, known.1));
+    assert_eq!((block, sensitive), (vec![0x90], false));
+
+    // The exception for pseudo-fields is from the name rule, not the mark.
+    let (block, sensitive, table) = send(HeaderField::sensitive(b":authority", b"a"));
+    assert_eq!((block[0], sensitive, table), (0x11, true, 2 * size));
+    let (block, sensitive, _) = send(HeaderField::new(b":authority", b"a"));
+    assert_eq!((block[0], sensitive), (0x41, false));
+}
+
+/// The static table holds the standard credential fields with empty values,
+/// so an exact match there says nothing about the name.
+#[test]
+fn test_static_credential_names_are_never_indexed() {
+    let names: Vec<&[u8]> = tables::STATIC
+        .iter()
+        .map(|entry| entry.0)
+        .filter(|name| name[0] != b':' && crate::fields::credential_bytes(name))
+        .collect();
+    let want: [&[u8]; 6] = [
+        b"authorization",
+        b"cookie",
+        b"proxy-authenticate",
+        b"proxy-authorization",
+        b"set-cookie",
+        b"www-authenticate",
+    ];
+    assert_eq!(names, want);
+    let (mut enc, mut dec) = (Encoder::new(4096), Decoder::new(4096));
+    for name in want {
+        for value in [&b""[..], b"v", b"v"] {
+            let (block, sensitive) = one(&mut enc, &mut dec, HeaderField::new(name, value));
+            assert_eq!((block[0], sensitive), (0x1f, true));
+        }
+    }
+    assert_eq!(enc.table_size(), 0);
+    let (block, _) = one(&mut enc, &mut dec, HeaderField::new(b"authorization", b""));
+    assert_eq!(block, b"\x1f\x08\x00");
+}

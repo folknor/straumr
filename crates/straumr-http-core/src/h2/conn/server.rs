@@ -120,12 +120,15 @@ impl Connection<Server> {
                 stream,
                 reason: Rejection::HeadersTooLarge,
             });
-            let _send_head_result = self.send_head(
+            // Nothing here can be refused: the stream is new and the head
+            // has no regular fields.
+            let sent = self.send_head(
                 stream,
                 crate::status::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 &[],
                 true,
             );
+            debug_assert_eq!(sent, Ok(()));
             if !end_stream {
                 // Ask the client to stop sending the body (RFC 9113 8.1).
                 self.reset_for_peer(stream, ErrorCode::NO_ERROR, false)?;
@@ -220,7 +223,7 @@ impl Connection<Server> {
         &mut self,
         stream: StreamId,
         status: crate::Status,
-        fields: &[(&str, &[u8])],
+        fields: &[HeaderField<'_>],
         end_stream: bool,
     ) -> Result<(), SendError> {
         if self.state == State::Closed {
@@ -233,76 +236,11 @@ impl Connection<Server> {
         if s.role.sent_final {
             return Err(SendError::OutOfOrder);
         }
-        if status == 101 {
-            return Err(SendError::Status);
-        }
-        let informational = status.is_informational();
-        if informational && end_stream {
-            return Err(SendError::Status);
-        }
-        let kind = response_kind(s.method, status);
-
-        // Lowercase names into scratch space and check every field before
-        // anything is written.
-        let mut names = core::mem::take(&mut self.scratch_fields);
-        names.clear();
-        let mut spans = core::mem::take(&mut self.scratch_spans);
-        spans.clear();
-        let mut send_length = None;
-        for (i, (name, value)) in fields.iter().enumerate() {
-            let name = name.as_bytes();
-            let start = names.len();
-            names.extend(name.iter().map(u8::to_ascii_lowercase));
-            let lower = names.get(start..).unwrap_or_default();
-            let field = HeaderField::new(lower, value);
-            if let Err(e) = fields::check_response_field(&field) {
-                self.scratch_fields = names;
-                self.scratch_spans = spans;
-                return Err(SendError::Field(e));
-            }
-            if lower == b"content-length" {
-                let length = crate::grammar::parse_decimal(value);
-                if !kind.allows_framing_fields() || send_length.is_some() || length.is_none() {
-                    self.scratch_fields = names;
-                    self.scratch_spans = spans;
-                    return Err(SendError::Field(Malformed::ContentLength));
-                }
-                send_length = length;
-            }
-            spans.push((start, names.len(), i));
-        }
-        let framing = ResponseFraming::new(kind, send_length);
-        let end_stream = end_stream || (!informational && framing == ResponseFraming::Empty);
-        if end_stream && framing.data_length().is_some_and(|n| n > 0) {
-            self.scratch_fields = names;
-            self.scratch_spans = spans;
-            return Err(SendError::Body);
-        }
-        let status = status.as_u16();
-        let mut status_text = [0u8; 3];
-        status_text[0] = b'0' + u8::try_from(status / 100).map_err(|_| SendError::Status)?;
-        status_text[1] = b'0' + (status / 10 % 10) as u8;
-        status_text[2] = b'0' + (status % 10) as u8;
-        let mut block = core::mem::take(&mut self.outbound);
-        block.clear();
-        self.encoder.encode(
-            core::iter::once(HeaderField::new(b":status", &status_text)).chain(spans.iter().map(
-                |&(a, b, i)| {
-                    HeaderField::new(
-                        names.get(a..b).unwrap_or_default(),
-                        fields.get(i).map_or(&[][..], |f| f.1),
-                    )
-                },
-            )),
-            &mut block,
-        );
-        self.write_block(stream, &block, end_stream);
-        self.outbound = block;
-        self.scratch_fields = names;
-        self.scratch_spans = spans;
-
+        let (section, framing) = Section::response(s.method, status, fields, end_stream)?;
+        // The section may end the stream where the caller did not ask to.
+        let end_stream = self.write_section(stream, section);
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            if !informational {
+            if !status.is_informational() {
                 s.role.sent_final = true;
                 s.send_length = framing.data_length();
                 if framing == ResponseFraming::Tunnel {
@@ -344,6 +282,7 @@ impl Connection<Server> {
     /// Sends a response head (or an informational `1xx` head, which may
     /// come more than once before the final one). `fields` are regular
     /// fields. Names are lowercased and forbidden fields rejected.
+    /// [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
     /// `end_stream` means no body follows,
     /// it is forced for final responses to `HEAD` and for `204` and `304`,
     /// except that every successful `CONNECT` opens a tunnel. A tunnel
@@ -357,7 +296,7 @@ impl Connection<Server> {
         &mut self,
         stream: StreamId,
         status: crate::Status,
-        fields: &[(&str, &[u8])],
+        fields: &[HeaderField<'_>],
         end_stream: bool,
     ) -> Result<(), SendError> {
         self.send_head(stream, status, fields, end_stream)

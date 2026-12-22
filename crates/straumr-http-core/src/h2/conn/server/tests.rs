@@ -409,20 +409,25 @@ fn test_a_request_and_its_response() {
         conn.send_headers(
             sid(1),
             crate::status::OK,
-            &[("Connection", b"close")],
+            &[HeaderField::new(b"Connection", b"close")],
             false
         ),
         Err(SendError::Field(Malformed::ConnectionSpecific))
     );
     assert_eq!(
-        conn.send_headers(sid(1), crate::status::OK, &[("TE", b"trailers")], false),
+        conn.send_headers(
+            sid(1),
+            crate::status::OK,
+            &[HeaderField::new(b"TE", b"trailers")],
+            false
+        ),
         Err(SendError::Field(Malformed::Te))
     );
     assert_eq!(conn.output().len(), pending);
     conn.send_headers(
         sid(1),
         crate::status::OK,
-        &[("Content-Type", b"text/plain")],
+        &[HeaderField::new(b"Content-Type", b"text/plain")],
         false,
     )
     .unwrap();
@@ -953,21 +958,34 @@ fn test_head_and_bodiless_statuses_end_with_the_head() {
     conn.send_headers(
         sid(1),
         crate::status::OK,
-        &[("content-length", b"10")],
+        &[HeaderField::new(b"content-length", b"10")],
         false,
     )
     .unwrap();
     conn.send_headers(
         sid(3),
         crate::status::NOT_MODIFIED,
-        &[("content-length", b"25")],
+        &[HeaderField::new(b"content-length", b"25")],
         false,
     )
     .unwrap();
     let out = reader.read(&mut conn);
     assert!(
-        out.iter()
-            .all(|o| matches!(o, Out::Headers { end: true, .. })),
+        matches!(
+            out.as_slice(),
+            [
+                Out::Headers {
+                    stream: 1,
+                    end: true,
+                    ..
+                },
+                Out::Headers {
+                    stream: 3,
+                    end: true,
+                    ..
+                }
+            ]
+        ),
         "{out:?}"
     );
     assert_eq!(conn.open_streams(), 0);
@@ -991,25 +1009,35 @@ fn test_send_api_refusals() {
         Err(SendError::Status)
     );
     assert!(matches!(
-        conn.send_headers(sid(1), crate::status::OK, &[("a", b"x\r\ny")], false),
+        conn.send_headers(
+            sid(1),
+            crate::status::OK,
+            &[HeaderField::new(b"a", b"x\r\ny")],
+            false
+        ),
         Err(SendError::Field(_))
     ));
     assert!(matches!(
-        conn.send_headers(sid(1), crate::status::OK, &[("a b", b"x")], false),
+        conn.send_headers(
+            sid(1),
+            crate::status::OK,
+            &[HeaderField::new(b"a b", b"x")],
+            false
+        ),
         Err(SendError::Field(_))
     ));
     // Informational heads, then the final one.
     conn.send_headers(
         sid(1),
         crate::status::EARLY_HINTS,
-        &[("link", b"</a.css>; rel=preload")],
+        &[HeaderField::new(b"link", b"</a.css>; rel=preload")],
         false,
     )
     .unwrap();
     conn.send_headers(
         sid(1),
         crate::status::OK,
-        &[("content-length", b"2")],
+        &[HeaderField::new(b"content-length", b"2")],
         false,
     )
     .unwrap();
@@ -1093,8 +1121,13 @@ fn test_large_response_head_is_split_into_continuations() {
     let (mut conn, mut reader) = open(Config::new().encoder_table_size(0));
     let _ = run(&mut conn, &Client::bare().get(1, "/").take());
     let big = vec![b'v'; 40_000];
-    conn.send_headers(sid(1), crate::status::OK, &[("x-big", &big)], true)
-        .unwrap();
+    conn.send_headers(
+        sid(1),
+        crate::status::OK,
+        &[HeaderField::new(b"x-big", &big)],
+        true,
+    )
+    .unwrap();
     let out = reader.read(&mut conn);
     assert_eq!(out.len(), 1);
     let Out::Headers { fields, end, .. } = &out[0] else {
@@ -1670,7 +1703,7 @@ fn test_extended_connect_opens_a_tunnel() {
         conn.send_headers(
             sid(1),
             crate::status::OK,
-            &[("content-length", b"0")],
+            &[HeaderField::new(b"content-length", b"0")],
             false
         ),
         Err(SendError::Field(Malformed::ContentLength))
@@ -1848,4 +1881,78 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
         late(Config::new(), 20_000),
         [Ev::Error(ConnErrorKind::ControlFlood)]
     );
+}
+
+/// The connection's own `431` goes through the encoder like any head: it
+/// carries a waiting size update, and what it adds to the table is there
+/// for the next response.
+#[test]
+fn an_automatic_431_keeps_the_tables_in_step() {
+    for end in [true, false] {
+        let (mut conn, mut reader) = open(Config::new().max_header_list_size(200));
+        let mut c = Client::bare();
+        let mut wire = vec![];
+        let size = SettingId::HEADER_TABLE_SIZE;
+        frame::settings_frame(&[(size, 0), (size, 100)], 16_384, &mut wire).unwrap();
+        assert!(run(&mut conn, &wire).is_empty());
+        let _ = reader.read(&mut conn);
+        // From here the first block must begin with an update.
+        reader.dec.set_max_size(100);
+        // Both updates and the status added, then its entry by index.
+        let blocks: [&[u8]; 2] = [b"\x20\x3f\x45\x48\x03431", b"\xbe"];
+        for (stream, block) in [1, 3].into_iter().zip(blocks) {
+            let big = [b'a'; 300];
+            let evs = run(
+                &mut conn,
+                &c.headers(stream, &[(b":method", b"GET"), (b"x-big", &big)], end)
+                    .take(),
+            );
+            assert_eq!(
+                evs,
+                [Ev::Rejected {
+                    stream,
+                    reason: Rejection::HeadersTooLarge
+                }]
+            );
+            let Decoded::Frame {
+                frame: Frame::Headers { fragment, .. },
+                ..
+            } = frame::decode(conn.output(), 16_384).unwrap()
+            else {
+                panic!("no response head")
+            };
+            assert_eq!(fragment, block);
+            let mut want = vec![Out::Headers {
+                stream,
+                end: true,
+                fields: vec![(":status".into(), "431".into())],
+            }];
+            if !end {
+                want.push(Out::Rst {
+                    stream,
+                    code: ErrorCode::NO_ERROR,
+                });
+            }
+            assert_eq!(reader.read(&mut conn), want);
+            assert_eq!(reader.dec.table_size(), conn.encoder.table_size());
+            assert_eq!(conn.encoder.table_size(), 42);
+        }
+        let _ = run(&mut conn, &c.get(5, "/").take());
+        conn.send_headers(
+            sid(5),
+            crate::status::OK,
+            &[HeaderField::new(b"x-a", b"1")],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            reader.read(&mut conn),
+            [Out::Headers {
+                stream: 5,
+                end: true,
+                fields: vec![(":status".into(), "200".into()), ("x-a".into(), "1".into())]
+            }]
+        );
+        assert_eq!(reader.dec.table_size(), conn.encoder.table_size());
+    }
 }

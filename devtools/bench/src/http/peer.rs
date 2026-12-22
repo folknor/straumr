@@ -21,6 +21,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 use straumr_http_core::h2::conn::{self, Event, ServerConn};
 use straumr_http_core::h2::frame::StreamId;
+use straumr_http_core::h2::hpack::HeaderField;
 use straumr_server::blocking::{BodyError, Config, Decision, Server};
 use straumr_server::{ExchangeConfig, FinalStatus, HeadTimeouts, RequestHead, Response};
 
@@ -228,7 +229,7 @@ fn answer_h2(conn: &mut ServerConn, stream: StreamId) -> Result<(), Failure> {
     conn.send_headers(
         stream,
         straumr_http_core::status::OK,
-        &[("content-length", length.as_bytes())],
+        &[HeaderField::new(b"content-length", length.as_bytes())],
         false,
     )
     .map_err(|e| format!("response head: {e}"))?;
