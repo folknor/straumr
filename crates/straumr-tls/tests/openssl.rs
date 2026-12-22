@@ -58,6 +58,8 @@ enum Case {
     Normal,
     Legacy,
     Strict,
+    /// Strict by default alone, with TLS 1.3 offered as well.
+    StrictHybrid,
     Mutual,
     Retry,
     Resume,
@@ -92,15 +94,20 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     }
     let cfg = |server: bool| {
         let hybrid = !server
-            && (case == Case::Hybrid || (!v13 && case == Case::Mutual && !scheme.is_empty()));
+            && (matches!(case, Case::Hybrid | Case::StrictHybrid)
+                || (!v13 && case == Case::Mutual && !scheme.is_empty()));
         let suites = [code, 0x1301]
             .map(|id| straumr_tls::tls::SupportedCipherSuite::from_codepoint(id).unwrap());
-        Config::builder()
+        let builder = Config::builder()
             .os_rng()
             .versions(v, if hybrid { TLSv1_3 } else { v })
-            .require_extended_master_secret(case != Case::Legacy)
             .cipher_suites(if hybrid { &suites } else { &suites[..1] })
-            .alpn(vec![b"http/1.1".to_vec()])
+            .alpn(vec![b"http/1.1".to_vec()]);
+        if case == Case::StrictHybrid {
+            builder
+        } else {
+            builder.require_extended_master_secret(case != Case::Legacy)
+        }
     };
     for server in [false, true] {
         // Against s_client we listen; s_server binds a port of its own.
@@ -166,7 +173,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 cmd.args(["-sigalgs", scheme]);
             }
             match case {
-                Case::Legacy | Case::Strict => {
+                Case::Legacy | Case::Strict | Case::StrictHybrid => {
                     cmd.arg("-no_ems");
                 }
                 Case::Mutual if server => {
@@ -207,7 +214,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 std::thread::sleep(Duration::from_millis(10));
             };
             let mut builder = cfg(server);
-            if case != Case::Retry && case != Case::Hybrid {
+            if !matches!(case, Case::Retry | Case::Hybrid | Case::StrictHybrid) {
                 builder = builder.key_exchange_groups(&groups);
                 if v13 && !server {
                     builder = builder.key_shares(&[target]);
@@ -260,7 +267,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 ));
                 continue;
             }
-            if case == Case::Strict {
+            if matches!(case, Case::Strict | Case::StrictHybrid) {
                 let e = handshake.expect_err("missing EMS");
                 let cause = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
                 assert!(
@@ -453,7 +460,7 @@ fn openssl_extended() {
             Case::Mutual,
         );
     }
-    for case in [Case::Legacy, Case::Strict, Case::Hybrid] {
+    for case in [Case::Legacy, Case::Strict, Case::StrictHybrid, Case::Hybrid] {
         scenario(
             0xc02f,
             "ECDHE-RSA-AES128-GCM-SHA256",

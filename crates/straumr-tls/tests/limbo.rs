@@ -3,24 +3,159 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use straumr_tls::{
     der::pem_decode,
-    tls::{CertificatePolicy, CrlStore, Error, ReferenceName, RootCertStore},
+    tls::{CertificatePolicy, CrlStore, Error, ReferenceName, RootCertStore, StoreError},
     x509::{Certificate, Time},
 };
 
-fn validate(t: &Value) -> Result<(), Error> {
-    let mut roots = RootCertStore::new();
-    for a in t["trusted_certs"].as_array().unwrap() {
-        roots
-            .add_pem(a.as_str().unwrap())
-            .inspect_err(|error| {
-                std::eprintln!("{} trusted certificate refused: {error:?}", t["id"]);
-            })
-            .map_err(|_| Error::BadCertificate)?;
+/// Every root and CRL of the corpus that a store refuses to load: the case,
+/// the input and the reason. A case whose input was refused says nothing
+/// about the checks behind it, so a loader that began refusing more would
+/// pass for a verifier that rejects well. Pinned in both directions, like the
+/// verdicts in `limbo-policy.txt`.
+const REFUSED: &[(&str, &str, &str)] = &[
+    (
+        "rfc5280::aki::critical-aki",
+        "root 0",
+        "critical [2, 5, 29, 35]",
+    ),
+    (
+        "rfc5280::crl::crlnumber-critical",
+        "crl 0",
+        "Crl(Malformed)",
+    ),
+    (
+        "rfc5280::crl::crl-unknown-critical-extension",
+        "crl 0",
+        "Crl(UnsupportedAlgorithm)",
+    ),
+    (
+        "rfc5280::crl::entry-unknown-critical-extension",
+        "crl 0",
+        "Crl(UnsupportedAlgorithm)",
+    ),
+    (
+        "rfc5280::nc::invalid-ipv4-address",
+        "root 0",
+        "Certificate(Malformed)",
+    ),
+    (
+        "rfc5280::nc::invalid-ipv6-address",
+        "root 0",
+        "Certificate(Malformed)",
+    ),
+    (
+        "rfc5280::serial::negative",
+        "root 0",
+        "Certificate(Der(Malformed))",
+    ),
+    (
+        "rfc5280::ski::critical-ski",
+        "root 0",
+        "critical [2, 5, 29, 14]",
+    ),
+    (
+        "rfc5280::ca-empty-subject",
+        "root 0",
+        "Certificate(Malformed)",
+    ),
+    (
+        "rfc5280::unknown-critical-extension-root",
+        "root 0",
+        "critical [1, 3, 6, 1, 4, 1, 55738, 666, 1]",
+    ),
+    (
+        "rfc5280::unknown-critical-extension-unrelated-root",
+        "root 1",
+        "critical [1, 3, 6, 1, 4, 1, 55738, 666, 1]",
+    ),
+    (
+        "rfc5280::root-inconsistent-ca-extensions",
+        "root 0",
+        "Certificate(Malformed)",
+    ),
+    (
+        "rfc9881::ml-dsa-44",
+        "root 0",
+        "Certificate(UnsupportedAlgorithm)",
+    ),
+    (
+        "rfc9881::ml-dsa-65",
+        "root 0",
+        "Certificate(UnsupportedAlgorithm)",
+    ),
+    (
+        "rfc9881::ml-dsa-87",
+        "root 0",
+        "Certificate(UnsupportedAlgorithm)",
+    ),
+    (
+        "rfc9881::ml-dsa-44-bad-signature",
+        "root 0",
+        "Certificate(UnsupportedAlgorithm)",
+    ),
+    (
+        "rfc9881::ml-dsa-44-key-encipherment",
+        "root 0",
+        "Certificate(UnsupportedAlgorithm)",
+    ),
+    (
+        "rfc9881::ml-dsa-44-key-agreement",
+        "root 0",
+        "Certificate(UnsupportedAlgorithm)",
+    ),
+    (
+        "webpki::crl::crl-duplicate-revoked-serial",
+        "crl 0",
+        "Crl(Malformed)",
+    ),
+    (
+        "webpki::explicit-curve",
+        "root 0",
+        "Certificate(Der(UnexpectedTag { expected: 6, found: 48 }))",
+    ),
+    (
+        "webpki::forbidden-p192-root",
+        "root 0",
+        "Certificate(UnsupportedAlgorithm)",
+    ),
+    (
+        "webpki::forbidden-dsa-root",
+        "root 0",
+        "Certificate(UnsupportedAlgorithm)",
+    ),
+];
+
+fn refusal(error: &StoreError) -> String {
+    match error {
+        // Its `Debug` leaves the identifier out.
+        StoreError::UnsupportedCritical(extension) => format!("critical {:?}", extension.arcs()),
+        error => format!("{error:?}"),
     }
+}
+
+fn validate(t: &Value, refused: &mut Vec<(String, String, String)>) -> Result<(), Error> {
+    let mut refuse = |input: String, error: &StoreError| {
+        refused.push((t["id"].as_str().unwrap().into(), input, refusal(error)));
+    };
+    // The bundled and the installed roots load this way too: a refused root
+    // is left out, and the chain is judged on the others.
+    let mut roots = RootCertStore::new();
+    for (index, a) in t["trusted_certs"].as_array().unwrap().iter().enumerate() {
+        if let Err(error) = roots.add_pem(a.as_str().unwrap()) {
+            refuse(format!("root {index}"), &error);
+        }
+    }
+    // Going on without a CRL would accept what it revokes.
+    let mut complete = true;
     let mut crls = CrlStore::new();
-    for c in t["crls"].as_array().unwrap() {
-        crls.add_pem(c.as_str().unwrap())
-            .map_err(|_| Error::BadCertificate)?;
+    for (index, c) in t["crls"].as_array().unwrap().iter().enumerate() {
+        if let Err(error) = crls.add_pem(c.as_str().unwrap()) {
+            refuse(format!("crl {index}"), &error);
+            complete = false;
+        }
+    }
+    if !complete {
+        return Err(Error::BadCertificate);
     }
     let der = |c: &Value| {
         pem_decode(c.as_str().unwrap(), "CERTIFICATE").map_err(|_| Error::BadCertificate)
@@ -102,12 +237,13 @@ fn compare_limbo() {
         );
     }
     let mut unexpected = Vec::new();
+    let mut refused = Vec::new();
     let mut accepted = 0;
     let mut rejected = 0;
     let cases = json["testcases"].as_array().unwrap();
     for t in cases {
         let id = t["id"].as_str().unwrap();
-        let got = validate(t);
+        let got = validate(t, &mut refused);
         if got.is_ok() != (t["expected_result"] == "SUCCESS") {
             let outcome = if got.is_ok() {
                 accepted += 1;
@@ -126,6 +262,16 @@ fn compare_limbo() {
         "{} cases, {accepted} extra accepts, {rejected} extra rejects",
         cases.len()
     );
+    let refused: Vec<_> = refused
+        .iter()
+        .map(|(id, input, reason)| (id.as_str(), input.as_str(), reason.as_str()))
+        .collect();
+    let mut new_refusals = refused.clone();
+    new_refusals.retain(|entry| !REFUSED.contains(entry));
+    let mut gone = REFUSED.to_vec();
+    gone.retain(|entry| !refused.contains(entry));
     assert!(unexpected.is_empty(), "{unexpected:?}");
     assert!(known.is_empty(), "unobserved differences: {known:?}");
+    assert!(new_refusals.is_empty(), "newly refused: {new_refusals:#?}");
+    assert!(gone.is_empty(), "no longer refused: {gone:#?}");
 }

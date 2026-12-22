@@ -184,7 +184,7 @@ fn drivers_tell_certificate_failures_apart() {
     use straumr_tls::{
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::OsRng,
-        tls::{AlertDescription, Error, SigningKey},
+        tls::{AlertDescription, CertificatePolicy, Error, ReferenceName, SigningKey},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };
     let validity = Validity::new(
@@ -267,12 +267,21 @@ fn drivers_tell_certificate_failures_apart() {
                 .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key.clone()))
                 .build()
                 .unwrap();
+            let time = Time::utc(year, 1, 1, 0, 0, 0);
+            assert_eq!(
+                CertificatePolicy::new(roots.clone()).verify_server_chain(
+                    &[cert.to_der().to_vec()],
+                    &ReferenceName::parse(name).unwrap(),
+                    &time,
+                ),
+                Err(error.clone())
+            );
             let client = Config::builder()
                 .os_rng()
                 .versions(version, version)
                 .roots(roots)
                 .server_name(name)
-                .verification_time(Time::utc(year, 1, 1, 0, 0, 0))
+                .verification_time(time)
                 .build()
                 .unwrap();
             let mut server = Connection::server(&server).unwrap();

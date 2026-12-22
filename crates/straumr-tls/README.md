@@ -297,4 +297,5 @@ outside the source tree. Its SHA-256 is
 Run `LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls --release compare_limbo`.
 The test checks every outcome. Each divergence is recorded by ID,
 direction and reason in `tests/limbo-policy.txt`. Both new and disappearing
-differences fail the comparison.
+differences fail the comparison, and so does a change in which of the corpus's
+roots and CRLs a store refuses to load.

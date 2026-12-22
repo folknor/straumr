@@ -340,90 +340,131 @@ fn pki_alternate_paths_and_mutations() {
     }
 }
 
+/// Live handshakes with public servers. Each refusal happens in the handshake,
+/// so every server here must complete a modern one. The CA/Browser Forum has
+/// CAs keep a site with an expired certificate online.
 #[cfg(feature = "webpki-roots")]
 #[test]
-#[ignore = "public TLS interop"]
+#[ignore = "requires public internet"]
 fn pki_public_hosts() {
-    if !straumr_test_support::has_peer("openssl") {
-        return;
-    }
-    use std::{net::TcpStream, time::Duration};
+    use std::{
+        net::TcpStream,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
     use straumr_tls::{
         TlsStream,
-        tls::{Connection, Error},
+        tls::{
+            AlertDescription, CertificateVerification, CertificateVerifier, Connection, Error,
+            PeerCertificates,
+        },
     };
-    for (host, expected) in [
-        ("example.com", None),
-        ("www.rust-lang.org", None),
-        ("login.microsoftonline.com", None),
-        ("github.com", None),
-        ("expired.badssl.com", Some(Error::CertificateExpired)),
+
+    /// Judges again what the handshake accepted, and keeps the time it was
+    /// judged at.
+    struct Again(CertificatePolicy, Mutex<Vec<Option<Time>>>);
+    impl CertificateVerifier for Again {
+        fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            assert_eq!(peer.verification(), CertificateVerification::ChainAndName);
+            assert_eq!(peer.verify_server_with(&self.0), Ok(()));
+            // A time that is not kept fails the count below.
+            if let Ok(mut times) = self.1.lock() {
+                times.push(peer.verification_time().cloned());
+            }
+            Ok(())
+        }
+    }
+
+    let mozilla = RootCertStore::mozilla;
+    let expired = Some(Error::CertificateExpired);
+    for (host, name, roots, expected) in [
+        ("example.com", "example.com", mozilla(), None),
+        ("www.rust-lang.org", "www.rust-lang.org", mozilla(), None),
         (
-            "wrong.host.badssl.com",
+            "login.microsoftonline.com",
+            "login.microsoftonline.com",
+            mozilla(),
+            None,
+        ),
+        ("github.com", "github.com", mozilla(), None),
+        (
+            "global-root-g2-expired.chain-demos.digicert.com",
+            "global-root-g2-expired.chain-demos.digicert.com",
+            mozilla(),
+            expired.clone(),
+        ),
+        (
+            "digicert-tls-ecc-p384-root-g5-expired.chain-demos.digicert.com",
+            "digicert-tls-ecc-p384-root-g5-expired.chain-demos.digicert.com",
+            mozilla(),
+            expired,
+        ),
+        // Answers a name it does not serve with its own certificate.
+        (
+            "github.com",
+            "github.invalid",
+            mozilla(),
             Some(Error::CertificateNameMismatch),
         ),
-        ("self-signed.badssl.com", Some(Error::SelfSignedCertificate)),
+        (
+            "github.com",
+            "github.com",
+            RootCertStore::new(),
+            Some(Error::UnknownIssuer),
+        ),
     ] {
-        let tcp = TcpStream::connect((host, 443)).unwrap();
+        let tcp = TcpStream::connect((host, 443)).unwrap_or_else(|e| panic!("{host}: {e}"));
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let cfg = Config::builder()
             .os_rng()
-            .server_name(host)
-            .roots(RootCertStore::mozilla())
+            .server_name(name)
+            .roots(roots)
             .build()
             .unwrap();
-        match TlsStream::new(tcp, Connection::client(&cfg).unwrap()) {
-            Ok(s) => {
-                assert!(expected.is_none(), "{host}");
-                let leaf =
-                    Certificate::parse_der(s.connection().peer_certificates().unwrap().leaf())
-                        .unwrap();
-                eprintln!("{host} {:?}", leaf.issuer().unwrap().common_name);
-            }
-            Err(e) => {
-                eprintln!("{host}: {e:?}");
-                let error = e.get_ref().and_then(|e| e.downcast_ref::<Error>()).unwrap();
-                let expected = expected.expect("valid public host");
-                // The BadSSL TLS 1.2 servers omit EMS. Preserve the default
-                // refusal, then feed the actual chain to the verifier directly.
-                assert!(error == &Error::HandshakeFailure || error == &expected);
-                let output = straumr_test_support::require_peer("openssl")
-                    .args([
-                        "s_client",
-                        "-connect",
-                        &format!("{host}:443"),
-                        "-servername",
-                        host,
-                        "-showcerts",
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(output.status.success());
-                let text = String::from_utf8(output.stdout).unwrap();
-                let chain: Vec<_> = text
-                    .split_inclusive("-----END CERTIFICATE-----")
-                    .filter_map(|s| {
-                        s.find("-----BEGIN CERTIFICATE-----")
-                            .map(|i| Certificate::from_pem(&s[i..]).unwrap().to_der().to_vec())
-                    })
-                    .collect();
-                assert_eq!(
-                    cfg.server_policy().unwrap().verify_server_chain(
-                        &chain,
-                        &ReferenceName::parse(host).unwrap(),
-                        &Time::from_unix(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs()
-                        ),
-                    ),
-                    Err(expected),
-                    "{host}"
-                );
-            }
+        let again = Arc::new(Again(cfg.server_policy().unwrap(), Mutex::default()));
+        let cfg = cfg
+            .to_builder()
+            .certificate_verifier(Arc::<Again>::clone(&again))
+            .build()
+            .unwrap();
+        let handshake = TlsStream::new(tcp, Connection::client(&cfg).unwrap());
+        let times = again.1.lock().unwrap();
+        if let Some(expected) = expected {
+            let e = handshake.expect_err(host);
+            let error = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+            assert_eq!(error, Some(&expected), "{host} as {name}: {e:?}");
+            assert!(times.is_empty(), "{host} as {name}");
+            eprintln!("{host} as {name}: {expected:?}");
+            continue;
         }
+        let tls = handshake.unwrap_or_else(|e| panic!("{host}: {e:?}"));
+        let [Some(time)] = &times[..] else {
+            panic!("{host}: judged at {times:?}");
+        };
+        // The same chain on its own, at the time the handshake judged it.
+        let chain = tls.connection().peer_certificates().unwrap();
+        let leaf = Certificate::parse_der(chain.leaf()).unwrap();
+        let past = leaf.validity().unwrap().not_after.to_unix() + 1;
+        let check = |policy: &CertificatePolicy, name, time: &Time| {
+            policy.verify_server_chain(chain.as_slice(), &ReferenceName::parse(name).unwrap(), time)
+        };
+        assert_eq!(check(&again.0, host, time), Ok(()), "{host}");
+        assert_eq!(
+            check(&again.0, "github.invalid", time),
+            Err(Error::CertificateNameMismatch),
+            "{host}"
+        );
+        assert_eq!(
+            check(&again.0, host, &Time::from_unix(past)),
+            Err(Error::CertificateExpired),
+            "{host}"
+        );
+        // Which error depends on what else the server sent: an unusable copy
+        // of its root makes it `BadCertificate`.
+        let nobody = CertificatePolicy::new(RootCertStore::new());
+        assert!(check(&nobody, host, time).is_err(), "{host}");
+        eprintln!("{host} {:?}", leaf.issuer().unwrap().common_name);
     }
 }

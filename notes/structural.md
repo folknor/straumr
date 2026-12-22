@@ -36,3 +36,18 @@ what it does with a buffered reply (one that answers a failed upload has to stay
 buffered, and a 204 has no body), when a known length survives, how the check of
 a body declared empty goes through it, and whether the blocking server can still
 run a wrapped synchronous source in place. From reading, not run.
+
+## TLS
+
+## STR-420 - A CRL refused for an extension says its algorithm is unsupported
+
+In `straumr-tls/src/x509/crl.rs`, `validate_extensions` and the entry loop answer
+`Error::UnsupportedAlgorithm` for a delta CRL, an issuing distribution point and
+any unknown critical extension, so `CrlStore::add_der` reports "invalid CRL
+(unsupported X.509 algorithm)" for a CRL whose algorithm is fine. A root refused
+for the same reason gets `StoreError::UnsupportedCritical` with the identifier.
+Only the reason is wrong: the CRL is refused either way. Move: a typed refusal
+that carries the identifier and whether the list or an entry had it, and the two
+matching rows of `REFUSED` in the crate's `tests/limbo.rs`. The x509-limbo
+comparison shows it (`crl-unknown-critical-extension` and
+`entry-unknown-critical-extension`).

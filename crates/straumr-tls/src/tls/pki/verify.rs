@@ -813,15 +813,22 @@ mod tests {
             intermediate.to_der().to_vec(),
             expired_root.to_der().to_vec(),
         ];
-        Verifier::new(
-            &store,
-            &CrlStore::new(),
-            CheckTime::At(&now),
-            &policy(),
-            ChainPurpose::Server,
-        )
-        .verify(&chain)
-        .unwrap();
+        // Without the anchor the unusable copy is what there is to report.
+        for (store, expected) in [
+            (store, Ok(())),
+            (RootCertStore::new(), Err(Error::BadCertificate)),
+        ] {
+            let verdict = Verifier::new(
+                &store,
+                &CrlStore::new(),
+                CheckTime::At(&now),
+                &policy(),
+                ChainPurpose::Server,
+            )
+            .verify(&chain)
+            .map(|_| ());
+            assert_eq!(verdict, expected);
+        }
     }
 
     /// A trust anchor that appears only as an *intermediate* in the store (we
