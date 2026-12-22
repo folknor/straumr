@@ -879,13 +879,9 @@ fn driver_policy() {
             .part("file", Some("bad\r\nInjected"), "text/plain", Body::empty())
             .is_err()
     );
-    // Bound, so that nobody else gets the port, and not listening.
-    let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    let any = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-    held.bind(&any.into()).unwrap();
-    let dead = held.local_addr().unwrap().as_socket().unwrap();
+    let closed = straumr_test_support::ClosedPort::new();
     let error = BlockingClient::new(Config {
-        addresses: [("localhost".into(), dead)].into(),
+        addresses: [("localhost".into(), closed.address())].into(),
         ..Config::default()
     })
     .send(Request::get("https://localhost").unwrap())
@@ -893,6 +889,10 @@ fn driver_policy() {
     .unwrap();
     assert_eq!(error.kind(), ErrorKind::Connect, "{error:?}");
     assert_eq!(error.connect_stage(), Some(ConnectStage::Tcp));
+    let cause = std::error::Error::source(&error)
+        .and_then(|e| e.downcast_ref::<io::Error>())
+        .unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::ConnectionRefused);
     for name in [
         "content-length",
         "transfer-encoding",

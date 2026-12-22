@@ -295,12 +295,8 @@ mod tests {
     #[test]
     fn a_dead_address_gives_way() {
         let live = TcpListener::bind("127.0.0.1:0").unwrap();
-        // Bound, so that nobody else gets the port, and not listening.
-        let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
-        let held = held.unwrap();
-        let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        held.bind(&any.into()).unwrap();
-        let dead = held.local_addr().unwrap().as_socket().unwrap();
+        let closed = straumr_test_support::ClosedPort::new();
+        let dead = closed.address();
         let live = live.local_addr().unwrap();
         futures_lite::future::block_on(async {
             let start = Instant::now();
@@ -310,11 +306,17 @@ mod tests {
                 .unwrap();
             assert_eq!(s.into_std().unwrap().peer_addr().unwrap(), live);
             assert!(start.elapsed() < Duration::from_secs(5));
-            for list in [vec![dead], vec![]] {
-                assert!(matches!(
-                    dial(list, Driver::Blocking, None, &long(), &waits).await,
-                    Err(DialError::Unreachable(_))
-                ));
+            for (list, kind) in [
+                (vec![dead], io::ErrorKind::ConnectionRefused),
+                (vec![], io::ErrorKind::NotFound),
+            ] {
+                let error = dial(list, Driver::Blocking, None, &long(), &waits)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, DialError::Unreachable(e) if e.kind() == kind),
+                    "{error:?}"
+                );
             }
         });
         let a = |s: &str| s.parse().unwrap();
