@@ -38,10 +38,19 @@ impl H2Engine {
     }
 }
 
+#[cfg(test)]
+impl H2Engine {
+    /// No request can be opened from here on, and no event says so.
+    pub(super) fn use_up(&mut self) {
+        self.conn.shutdown();
+    }
+}
+
 impl Engine for H2Engine {
     type Key = StreamId;
     type Upload = StreamId;
     const PROTOCOL: Protocol = Protocol::Http2;
+    const RESET: Option<Retirement> = None;
 
     fn limit(&self) -> usize {
         self.limit.min(self.conn.stream_limit() as usize)
@@ -66,9 +75,11 @@ impl Engine for H2Engine {
         }
         self.conn.consume_output(n);
     }
-    fn reset(&mut self, key: StreamId) -> Option<Retirement> {
+    fn reset(&mut self, key: StreamId) {
         self.conn.reset(key, ErrorCode::CANCEL);
-        None
+    }
+    fn can_begin(&self) -> bool {
+        self.conn.can_open()
     }
     fn release(&mut self, key: StreamId, n: usize) {
         self.conn.release(key, n);

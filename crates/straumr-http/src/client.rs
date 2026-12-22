@@ -7,7 +7,7 @@ use crate::clock::{Alarm, Cutoff};
 use crate::limits::{BODY_BLOCK, BodyBudget, BodyFailure, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
-    session::{self, Entry, Reservation},
+    session::{self, Entry, Reservation, Slot, Slots},
 };
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
@@ -101,6 +101,9 @@ pub struct Config {
     pub ping_timeout: Duration,
     /// Idle connection retention. Set to `None` to disable reuse.
     pub idle_pool: Option<IdlePool>,
+    /// Connections to one origin that wait to be dialed, are being dialed,
+    /// take requests or still have one under way. One that is only closing no
+    /// longer counts.
     pub max_connections_per_host: usize,
     pub addresses: HashMap<String, SocketAddr>,
     pub connector: Arc<dyn Connector>,
@@ -270,13 +273,13 @@ impl Client {
             } else {
                 RoutePartition::Shared
             };
-        let (ticket, admission) = match self
+        let ticket = match self
             .pool
             .checkout(origin, partition, started, &deadline)
             .await?
         {
             Checkout::Reused(r) => return Ok(r),
-            Checkout::Dial(ticket, permit) => (ticket, permit),
+            Checkout::Dial(ticket) => ticket,
         };
         let target = Target {
             origin: host.clone(),
@@ -307,10 +310,7 @@ impl Client {
                 return Err(e);
             }
         };
-        let protocol = stream.protocol;
-        let (entry, r) = session::spawn(stream, Arc::clone(cfg), self.driver, admission)?;
-        ticket.checkin(entry, protocol)?;
-        Ok(r)
+        ticket.connected(stream, cfg, self.driver)
     }
 
     pub async fn send(&self, req: Request) -> Result<Response> {
@@ -354,11 +354,8 @@ impl Client {
             let reserve = self
                 .acquire(&admitted.host, end, admitted.route, &hop.origin)
                 .await?;
-            let pipe = Arc::new(session::Pipe::default());
-            hop.pipe = Some(Arc::clone(&pipe));
-            let (mut head, reader) = reserve
-                .start(admitted.request, admitted.host, end, pipe)
-                .await?;
+            hop.pipe = Some(reserve.pipe());
+            let (mut head, reader) = reserve.start(admitted.request, admitted.host, end).await?;
             let expected = sent.expected(&head)?;
             let redirect_refused = match hop.redirects.next(&sent, &hop.origin, &mut head)? {
                 RedirectStep::Final => None,

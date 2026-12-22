@@ -82,6 +82,11 @@ Reading a response through EOF gives its place on the connection back at
 once. Dropping one unread does the same when it ended with its headers: an
 HTTP/1.1 response without a body or with a zero
 `Content-Length`, or HTTP/2 headers that carry END_STREAM.
+Dropping any other response, or a request that is still being sent, frees its
+place at once too, or lets the next request replace the connection. Another
+caller can take that place first. At the client-wide cap a new connection
+waits, within the connect timeout, for one that is closing, if there is one
+that nobody else waits for.
 Holding an unread response also holds a reservation. The pool opens another
 connection on saturation until the per-origin or client-wide cap. At the
 origin limit the pool evicts the least recently used eligible origin.

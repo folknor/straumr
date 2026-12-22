@@ -62,6 +62,7 @@ impl Engine for H1Engine {
     type Key = ();
     type Upload = h1::BodyToken;
     const PROTOCOL: Protocol = Protocol::Http1;
+    const RESET: Option<Retirement> = Some(Retirement::Http1Reset);
 
     fn limit(&self) -> usize {
         1
@@ -104,9 +105,8 @@ impl Engine for H1Engine {
         self.out.consume(n);
     }
 
-    fn reset(&mut self, (): ()) -> Option<Retirement> {
+    fn reset(&mut self, (): ()) {
         self.out.clear();
-        Some(Retirement::Http1Reset)
     }
     fn stop_upload(&mut self) {
         self.out.clear();

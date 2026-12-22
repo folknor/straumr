@@ -764,6 +764,182 @@ fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
     t.join().unwrap();
 }
 
+/// The client drops the body of a redirect it follows and sends again at once.
+/// That must not be refused because its own connection is still in the way.
+#[test]
+fn driver_an_abandoned_response_makes_room_for_the_next_request() {
+    const ROUNDS: usize = 200;
+    for (per_host, total) in [(1, 256), (64, 1)] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let t = thread::spawn(move || {
+            let mut s = accept(&l);
+            for _ in 0..ROUNDS {
+                assert!(head(&mut s).starts_with("get / "));
+                s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 9\r\n\r\na")
+                    .unwrap();
+                assert_eq!(s.read(&mut [0]).unwrap(), 0);
+                s = accept(&l);
+                assert!(head(&mut s).starts_with("get /b "));
+                s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            }
+        });
+        let mut cfg = Config {
+            max_connections_per_host: per_host,
+            redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
+            total_timeout: Duration::from_secs(60),
+            ..setup()
+        };
+        cfg.limits.connections = total;
+        let c = BlockingClient::new(cfg);
+        for _ in 0..ROUNDS {
+            let r = c.send(Request::get(&url).unwrap()).unwrap();
+            assert_eq!(r.status, 204);
+        }
+        t.join().unwrap();
+    }
+
+    // HTTP/2 keeps the connection, and the stream's place is free.
+    let (url, t) = h2_peer(|s| {
+        for round in 0..200 {
+            if round > 0 {
+                while read_frame(s).0 != 1 {}
+            }
+            // 303 with Location: / and a body to come, then 204.
+            s.write_all(&frame(1, 4, round * 4 + 1, b"\x08\x03303\x6e\x01/"))
+                .unwrap();
+            while read_frame(s).0 != 1 {}
+            s.write_all(&frame(1, 5, round * 4 + 3, b"\x89")).unwrap();
+        }
+        drop(io::copy(s, &mut io::sink()));
+    });
+    let mut cfg = Config {
+        protocol: Protocol::Http2,
+        max_connections_per_host: 1,
+        redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
+        total_timeout: Duration::from_secs(60),
+        ..setup()
+    };
+    cfg.limits.h2_streams = 1;
+    let c = BlockingClient::new(cfg);
+    for _ in 0..200 {
+        let r = c.send(Request::get(&url).unwrap()).unwrap();
+        assert_eq!(r.status, 204);
+    }
+    drop(c);
+    t.join().unwrap();
+}
+
+/// A connection that has ended holds its slot until its socket is gone. A
+/// request in that moment waits for the slot.
+#[test]
+fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
+    use std::{
+        pin::Pin,
+        sync::{Mutex, mpsc},
+        task::{Context, Poll},
+    };
+    /// Answers one request and ends. Its drop takes until it is let go.
+    struct Closing {
+        reply: &'static [u8],
+        asked: bool,
+        dropping: mpsc::Sender<()>,
+        go: Arc<Mutex<mpsc::Receiver<()>>>,
+        open: Arc<AtomicUsize>,
+    }
+    impl futures_lite::AsyncRead for Closing {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            out: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.asked {
+                return Poll::Pending;
+            }
+            Poll::Ready(self.reply.read(out))
+        }
+    }
+    impl futures_lite::AsyncWrite for Closing {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.asked = true;
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            if self.dropping.send(()).is_ok() {
+                self.go.lock().unwrap().recv().unwrap_or_default();
+            }
+            self.open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    struct Dial(
+        mpsc::Sender<()>,
+        Arc<Mutex<mpsc::Receiver<()>>>,
+        Arc<AtomicUsize>,
+    );
+    impl Connector for Dial {
+        fn connect(&self, _: Target) -> Connect {
+            let before = self.2.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(before, 0, "two sockets with one connection allowed");
+            let io = Closing {
+                reply: b"HTTP/1.1 204 No Content\r\n\r\n",
+                asked: false,
+                dropping: self.0.clone(),
+                go: Arc::clone(&self.1),
+                open: Arc::clone(&self.2),
+            };
+            Box::pin(async { Ok(Transport::origin(io, Protocol::Http1)) })
+        }
+    }
+    let (dropping, closing) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let mut cfg = Config {
+        connector: Arc::new(Dial(dropping, Arc::new(Mutex::new(wait)), Arc::default())),
+        ..setup()
+    };
+    cfg.limits.connections = 1;
+    let c = BlockingClient::new(cfg);
+    let get = || Request::get("http://a.test/").unwrap();
+    c.send(get()).unwrap();
+    closing.recv().unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(T);
+        go.send(()).unwrap();
+    });
+    assert_eq!(c.send(get()).unwrap().status, 204);
+    release.join().unwrap();
+}
+
+/// The body is far larger than what the pump reads ahead, so it goes on only
+/// as the caller reads.
+#[test]
+fn driver_a_response_outlives_its_client() {
+    const LEN: usize = 4 << 20;
+    let (url, t) = server(|mut s| {
+        head(&mut s);
+        write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").unwrap();
+        s.write_all(&vec![b'x'; LEN]).unwrap();
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+    });
+    let c = BlockingClient::new(setup());
+    let r = c.send(Request::get(&url).unwrap()).unwrap();
+    drop(c);
+    thread::sleep(T);
+    assert_eq!(r.bytes().unwrap().len(), LEN);
+    t.join().unwrap();
+}
+
 #[test]
 fn manual_if_range_allows_a_full_response() {
     let (url, t) = server(|mut s| {

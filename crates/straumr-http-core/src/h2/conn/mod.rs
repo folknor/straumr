@@ -512,8 +512,8 @@ pub enum SendError {
     /// Client: the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is reached; send
     /// once a stream ends.
     Busy,
-    /// Client: the connection is going away (a `GOAWAY` either way); open a
-    /// new one.
+    /// Client: the connection is going away (a `GOAWAY` either way) or has
+    /// used every stream identifier; open a new one.
     GoingAway,
 }
 

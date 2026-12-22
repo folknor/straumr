@@ -108,7 +108,9 @@ pub struct ClientLimits {
     pub dns: crate::socket::DnsPool,
     /// Maximum bytes collected by response buffering helpers.
     pub buffered_body: BufferedBytes,
-    /// Maximum simultaneous connection pumps per client.
+    /// Maximum simultaneous connections per client. One counts from its dial
+    /// until its socket is closed, also while it no longer takes requests. A
+    /// request that needs the place of one that is closing waits for it.
     pub connections: usize,
 }
 

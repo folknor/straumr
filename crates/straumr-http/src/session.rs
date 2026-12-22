@@ -5,8 +5,7 @@ use crate::{
     clock::Alarm,
     limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL},
 };
-use async_channel::Receiver;
-use futures_lite::{AsyncRead, AsyncWrite, Stream};
+use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     collections::BTreeMap,
     pin::Pin,
@@ -21,18 +20,21 @@ use straumr_http_core::h2::frame::StreamId;
 
 mod http1;
 mod http2;
+mod slots;
 
-use pipe::{Capacity, Expiry, IdleSince, Job, Line};
+use pipe::{Capacity, Expiry, IdleSince, Job, Line, Next};
 pub(crate) use pipe::{Entry, Head, Pipe, Progress, Reservation};
+pub(crate) use slots::{Slot, Slots};
 
 mod pipe {
-    //! Admission permits and a single-producer, single-reader response pipe.
+    //! Admission to a connection, and a single-producer, single-reader
+    //! response pipe.
     use super::*;
     use async_channel::Sender;
     use futures_util::task::AtomicWaker;
     use std::{
         collections::VecDeque,
-        sync::{Mutex, atomic::AtomicUsize},
+        sync::{Mutex, PoisonError, atomic::AtomicUsize},
     };
 
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -45,22 +47,60 @@ mod pipe {
         Closed(Retirement),
     }
 
-    /// One lock over everything a reservation, a retirement and an expiry
-    /// decide from, so that each of them is a single step to the others.
+    /// One lock over everything that a reservation, an admission, an abandoned
+    /// exchange, a retirement and an expiry decide from, so that each of them
+    /// is a single step to the others.
     #[derive(Default)]
     struct Shared {
         state: ConnState,
-        /// Reservations, exchanges and unread bodies: what admission counts,
-        /// which also bounds the bodies callers hold on to.
+        /// Requests the pump has not taken yet. They own this capacity through
+        /// their places. [`Line`] belongs to the pump alone and empties the
+        /// queue for good when that goes away, which breaks the cycle.
+        queue: VecDeque<Job>,
+        /// What an admitted exchange does to the connection when its caller
+        /// gives it up, if it cannot be ended on its own.
+        abandoned: Option<Retirement>,
+        /// Such an exchange still waits for the pump to end it.
+        reap: bool,
+        /// Places that are not free: what admission counts, which also bounds
+        /// the bodies callers hold on to.
         used: usize,
         max: usize,
-        /// Reservations and exchanges only: what needs the wire. A complete
-        /// body still waiting for its reader does not.
+        /// Places that need the wire. A complete body still waiting for its
+        /// reader does not.
         leases: usize,
         /// Reservations ever made, wrapping. An idle period is known by the
         /// count it began at, so one that ended and began again between two
         /// looks is not taken for the first.
         made: u64,
+    }
+    impl Shared {
+        /// Returns what stage the place was at.
+        fn settle(&mut self, place: &Place, to: Stage) -> Stage {
+            let mut stage = place.stage.lock().unwrap_or_else(PoisonError::into_inner);
+            let from = std::mem::replace(&mut *stage, to);
+            self.used -= usize::from(from != Stage::Free && to == Stage::Free);
+            self.leases -= usize::from(from.on_wire() && !to.on_wire());
+            from
+        }
+        /// Settled here and not when the pump gets to answer it, so that a
+        /// caller giving up in between cannot cost the connection.
+        fn refuse(&mut self, job: &Job) {
+            job.place().pipe.dispatch.finish(Dispatch::NotSent);
+            self.settle(job.place(), Stage::Free);
+        }
+        /// The pump has nothing left to wait for and only has to run to its
+        /// end. This is for good: no place can be reserved any more.
+        fn leaving(&self) -> bool {
+            match self.state {
+                ConnState::Open => false,
+                ConnState::SingleUse(_) | ConnState::Draining(_) => self.leases == 0,
+                ConnState::Closed(_) => true,
+            }
+        }
+        fn idle(&self) -> bool {
+            self.state == ConnState::Open && self.used == 0
+        }
     }
 
     /// When the pump saw the wire fall idle, and at which reservation count.
@@ -86,27 +126,72 @@ mod pipe {
     }
     impl Capacity {
         fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
-            self.shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            self.shared.lock().unwrap_or_else(PoisonError::into_inner)
         }
         pub(super) fn set_max(&self, max: usize) {
             self.lock().max = max;
         }
-        pub(super) fn admit(&self) -> bool {
-            let state = &mut self.lock().state;
-            match *state {
-                ConnState::Open => true,
-                ConnState::SingleUse(reason) => {
-                    *state = ConnState::Draining(reason);
-                    true
-                }
-                ConnState::Draining(_) | ConnState::Closed(_) => false,
+        /// Takes the next request out of the queue. `room`: another head may be
+        /// encoded. A request that can never go out does not wait for that.
+        ///
+        /// Whoever gives up a request before this admits it can be sure that
+        /// nothing of it is sent, and the connection does not suffer.
+        pub(super) fn next(&self, now: Instant, room: bool) -> Next {
+            let mut shared = self.lock();
+            if shared.reap {
+                return Next::Reap;
             }
+            let Some(first) = shared.queue.front() else {
+                return Next::Idle;
+            };
+            let refusal = if first.end.passed(now) {
+                Some(ErrorKind::TotalTimeout)
+            } else if !shared.state.admits() {
+                Some(ErrorKind::NotSent)
+            } else {
+                None
+            };
+            if refusal.is_none() && !room {
+                return Next::Idle;
+            }
+            let Some(job) = shared.queue.pop_front() else {
+                return Next::Idle;
+            };
+            if let ConnState::SingleUse(reason) = shared.state {
+                shared.state = ConnState::Draining(reason);
+            }
+            if let Some(kind) = refusal {
+                shared.refuse(&job);
+                return Next::Refused(job, Error::new(kind));
+            }
+            shared.settle(job.place(), Stage::Admitted);
+            Next::Admitted(job)
+        }
+        /// Whether callers have given up exchanges since this was last asked.
+        /// Look for them after this, and [`Pipe::cancel`] shows every one.
+        pub(super) fn take_reap(&self) -> bool {
+            std::mem::take(&mut self.lock().reap)
+        }
+        /// Gives the request back if it can no longer go out.
+        fn push(&self, job: Job) -> Option<Job> {
+            let mut shared = self.lock();
+            if !shared.state.admits() {
+                shared.refuse(&job);
+                return Some(job);
+            }
+            shared.queue.push_back(job);
+            drop(shared);
+            self.wake.wake();
+            None
+        }
+        pub(super) fn leaving(&self) -> bool {
+            self.lock().leaving()
         }
         pub(super) fn drain(&self, reason: Retirement) {
             self.lock().state.drain(reason);
         }
+        /// Whether the pump is done once no exchange is active. Unlike for
+        /// `leaving`, requests may be queued: they are refused.
         pub(super) fn drained(&self) -> bool {
             let shared = self.lock();
             match shared.state {
@@ -142,19 +227,27 @@ mod pipe {
             shared.state.drain(Retirement::IdleTimeout);
             Expiry::Expired
         }
-        /// The reason, the first time only.
-        pub(super) fn close(&self, fallback: Retirement) -> Option<Retirement> {
-            let state = &mut self.lock().state;
-            let reason = match *state {
+        /// The reason, the first time only, and the requests that are left.
+        pub(super) fn close(&self, fallback: Retirement) -> (Option<Retirement>, VecDeque<Job>) {
+            let mut shared = self.lock();
+            let reason = match shared.state {
                 ConnState::Open => fallback,
                 ConnState::SingleUse(reason) | ConnState::Draining(reason) => reason,
-                ConnState::Closed(_) => return None,
+                ConnState::Closed(_) => return (None, VecDeque::new()),
             };
-            *state = ConnState::Closed(reason);
-            Some(reason)
+            shared.state = ConnState::Closed(reason);
+            let left = std::mem::take(&mut shared.queue);
+            for job in &left {
+                shared.refuse(job);
+            }
+            (Some(reason), left)
         }
     }
     impl ConnState {
+        /// Whether a request that has a reservation may still go out.
+        fn admits(self) -> bool {
+            matches!(self, Self::Open | Self::SingleUse(_))
+        }
         fn drain(&mut self, reason: Retirement) {
             match *self {
                 Self::Open => *self = Self::Draining(reason),
@@ -163,103 +256,174 @@ mod pipe {
             }
         }
     }
-    /// A place in the connection's capacity, until the body has been read.
-    struct Permit(Arc<Capacity>);
-    impl Drop for Permit {
-        fn drop(&mut self) {
-            self.0.lock().used -= 1;
+    /// How far an exchange has come, as far as its connection is concerned.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Stage {
+        /// Reserved, or queued. Nothing of it has been encoded.
+        Waiting,
+        Admitted,
+        /// Done with the wire. The caller still holds the response.
+        Read,
+        Free,
+    }
+    impl Stage {
+        fn on_wire(self) -> bool {
+            matches!(self, Self::Waiting | Self::Admitted)
         }
     }
-    /// A claim on the wire, from the reservation to the end of its exchange.
-    struct Lease(Arc<Capacity>);
+    /// One exchange's place in the capacity of its connection. The caller has
+    /// it through a [`Hold`] and the pump through a [`Lease`].
+    pub(super) struct Place {
+        cap: Arc<Capacity>,
+        pipe: Arc<Pipe>,
+        /// Changed only by [`Shared::settle`], under the capacity's lock.
+        stage: Mutex<Stage>,
+    }
+    #[cfg(test)]
+    impl Place {
+        pub(super) fn stage(&self) -> Stage {
+            *self.stage.lock().unwrap()
+        }
+    }
+    /// The pump's side of a place: the claim on the wire.
+    struct Lease(Arc<Place>);
     impl Drop for Lease {
         fn drop(&mut self) {
+            let cap = &self.0.cap;
             let last = {
-                let mut shared = self.0.lock();
-                shared.leases -= 1;
-                shared.leases == 0
+                let mut shared = cap.lock();
+                let on_wire = self.0.stage.lock().is_ok_and(|stage| stage.on_wire());
+                on_wire && {
+                    shared.settle(&self.0, Stage::Read);
+                    shared.leases == 0
+                }
             };
             if last {
-                self.0.wake.wake();
+                cap.wake.wake();
             }
         }
     }
+    /// The caller's side of a place, from the reservation until the response
+    /// has been read. Dropping it gives up the exchange, and that takes effect
+    /// here and not when the pump gets to it: a caller that goes on to send
+    /// again finds the place free, or the connection out of its way.
+    struct Hold(Arc<Place>);
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let Place { cap, pipe, .. } = &*self.0;
+            let mut withdrawn = None;
+            {
+                let mut shared = cap.lock();
+                match shared.settle(&self.0, Stage::Free) {
+                    Stage::Waiting => {
+                        pipe.dispatch.finish(Dispatch::NotSent);
+                        let mut jobs = shared.queue.iter();
+                        let at = jobs.position(|job| Arc::ptr_eq(job.place(), &self.0));
+                        withdrawn = at.and_then(|at| shared.queue.remove(at));
+                    }
+                    Stage::Admitted => {
+                        // Whoever gets the place next must not reach the peer
+                        // before the pump has ended this exchange.
+                        pipe.cancel.store(true, SeqCst);
+                        if let Some(reason) = shared.abandoned {
+                            shared.state.drain(reason);
+                        }
+                        shared.reap = true;
+                    }
+                    Stage::Read | Stage::Free => return,
+                }
+            }
+            cap.wake.wake();
+            // Last: a reader of the caller's can take its time to drop, or
+            // panic.
+            drop(withdrawn);
+        }
+    }
 
-    #[derive(Clone)]
+    /// The pool's side of a connection. Dropping it retires the connection,
+    /// which ends once the exchanges under way are over.
     pub(crate) struct Entry {
-        tx: Sender<Job>,
         cap: Arc<Capacity>,
     }
     impl Entry {
         pub(super) fn open(
             limit: usize,
             single: Option<Retirement>,
+            abandoned: Option<Retirement>,
         ) -> Result<(Self, Reservation, Line)> {
-            // Every queued job already holds a permit. Avoid allocating the
-            // configured stream ceiling up front for each new connection.
-            let (tx, rx) = async_channel::unbounded();
             let cap = Arc::new(Capacity::default());
             cap.set_max(limit);
-            let entry = Entry { tx, cap };
+            cap.lock().abandoned = abandoned;
+            let entry = Entry { cap };
+            let line = Line {
+                cap: entry.capacity(),
+            };
             let reservation = entry.reserve().ok_or(Error::new(ErrorKind::NotSent))?;
             if let Some(reason) = single {
                 entry.cap.lock().state = ConnState::SingleUse(reason);
             }
-            let line = Line {
-                cap: entry.capacity(),
-                rx: Box::pin(rx),
-            };
             Ok((entry, reservation, line))
         }
         pub(super) fn capacity(&self) -> Arc<Capacity> {
             Arc::clone(&self.cap)
         }
 
-        pub fn closed(&self) -> bool {
-            self.tx.is_closed()
+        /// The connection takes no more requests and has none under way.
+        pub fn leaving(&self) -> bool {
+            self.cap.leaving()
         }
         pub fn idle(&self) -> bool {
-            self.cap.lock().used == 0
+            self.cap.lock().idle()
+        }
+        #[cfg(test)]
+        pub fn counts(&self) -> (usize, usize) {
+            let shared = self.cap.lock();
+            (shared.used, shared.leases)
+        }
+        /// Neither idle nor leaving.
+        pub fn busy(&self) -> bool {
+            let shared = self.cap.lock();
+            !shared.idle() && !shared.leaving()
         }
         pub fn reserve(&self) -> Option<Reservation> {
             let mut shared = self.cap.lock();
-            if self.tx.is_closed() || shared.state != ConnState::Open || shared.used >= shared.max {
+            if shared.state != ConnState::Open || shared.used >= shared.max {
                 return None;
             }
             shared.used += 1;
             shared.leases += 1;
             shared.made = shared.made.wrapping_add(1);
             drop(shared);
-            Some(Reservation {
-                entry: self.clone(),
-                claim: Claim {
-                    permit: Arc::new(Permit(Arc::clone(&self.cap))),
-                    _lease: Lease(Arc::clone(&self.cap)),
-                },
-            })
+            Some(Reservation(Hold(Arc::new(Place {
+                cap: self.capacity(),
+                pipe: Arc::default(),
+                stage: Mutex::new(Stage::Waiting),
+            }))))
+        }
+    }
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            self.cap.drain(Retirement::PoolDropped);
+            self.cap.wake.wake();
         }
     }
 
     /// The pump's end of the job queue.
     pub(super) struct Line {
         cap: Arc<Capacity>,
-        pub(super) rx: Pin<Box<Receiver<Job>>>,
     }
     impl Line {
-        /// Admit no more, then answer what is still queued. A closed channel
-        /// keeps its messages for as long as a sender lives, and the pool and
-        /// the waiting callers hold senders.
+        /// Admit no more, then answer what is still queued.
         pub(super) fn close(&mut self, fallback: Retirement) {
-            if let Some(reason) = self.cap.close(fallback) {
+            let (reason, left) = self.cap.close(fallback);
+            if let Some(reason) = reason {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired {
                     reason
                 });
             }
-            self.rx.close();
             // The requests own readers of the caller's, whose drop can panic.
-            // Nobody may be left in the queue then, or without an answer.
-            let jobs: Vec<Job> = std::iter::from_fn(|| self.rx.try_recv().ok()).collect();
-            let requests: Vec<Request> = jobs
+            // Nobody may be left without an answer then.
+            let requests: Vec<Request> = left
                 .into_iter()
                 .map(|job| job.reject(Error::new(ErrorKind::NotSent)))
                 .collect();
@@ -273,16 +437,7 @@ mod pipe {
         }
     }
 
-    pub(crate) struct Reservation {
-        entry: Entry,
-        claim: Claim,
-    }
-    /// What an exchange holds of its connection. The permit is shared with
-    /// the response body.
-    struct Claim {
-        permit: Arc<Permit>,
-        _lease: Lease,
-    }
+    pub(crate) struct Reservation(Hold);
     pub(crate) struct Head {
         pub progress: Arc<Progress>,
         pub status: straumr_http_core::Status,
@@ -291,63 +446,70 @@ mod pipe {
         pub protocol: Protocol,
     }
     impl Reservation {
-        /// Counts who holds this place, without holding it.
         #[cfg(test)]
-        pub(super) fn holders(&self) -> Arc<dyn Fn() -> usize + Send + Sync> {
-            let permit = Arc::downgrade(&self.claim.permit);
-            Arc::new(move || permit.strong_count())
+        pub(super) fn place(&self) -> Arc<Place> {
+            Arc::clone(&self.0.0)
+        }
+        /// What tells the caller how far the request came if it fails.
+        pub fn pipe(&self) -> Arc<Pipe> {
+            Arc::clone(&self.0.0.pipe)
         }
         pub async fn start(
             self,
             req: Request,
             host: OriginHost,
             end: Deadline,
-            pipe: Arc<Pipe>,
         ) -> Result<(Head, Reader)> {
+            let Self(hold) = self;
             let (tx, rx) = async_channel::bounded(1);
-            let body = Incoming {
-                pipe: Arc::clone(&pipe),
-                _permit: Arc::clone(&self.claim.permit),
-            };
-            self.entry
-                .tx
-                .try_send(Job {
-                    req,
-                    host,
-                    end,
-                    delivery: Delivery {
-                        claim: self.claim,
-                        reply: Reply { tx, pipe },
+            let place = Arc::clone(&hold.0);
+            let job = Job {
+                delivery: Delivery {
+                    reply: Reply {
+                        tx,
+                        pipe: Arc::clone(&place.pipe),
                     },
-                })
-                .map_err(|_| Error::new(ErrorKind::NotSent))?;
+                    lease: Lease(place),
+                },
+                req,
+                host,
+                end,
+            };
+            if hold.0.cap.push(job).is_some() {
+                return Err(Error::new(ErrorKind::NotSent));
+            }
             let head = rx
                 .recv()
                 .await
                 .map_err(|_| Error::new(ErrorKind::Transport))??;
-            Ok((head, Box::new(body)))
+            Ok((head, Box::new(hold)))
         }
     }
+    /// What the pump can do about the queue.
+    pub(super) enum Next {
+        Idle,
+        /// Exchanges have been given up. End them first: the next request may
+        /// have the place of one, and a peer that counts streams must see the
+        /// old one end before the new one begins. The request stays queued,
+        /// since dropping what an exchange owns can panic.
+        Reap,
+        Refused(Job, Error),
+        Admitted(Job),
+    }
+    /// The caller is answered before the request, with any reader in it, drops.
     pub(super) struct Job {
+        pub(super) delivery: Delivery,
         pub(super) req: Request,
         pub(super) host: OriginHost,
         pub(super) end: Deadline,
-        pub(super) delivery: Delivery,
     }
     impl Job {
+        fn place(&self) -> &Arc<Place> {
+            &self.delivery.lease.0
+        }
         pub(super) fn pipe(&self) -> &Arc<Pipe> {
             &self.delivery.reply.pipe
         }
-        pub(super) fn abandoned(&self) -> bool {
-            self.delivery.reply.tx.is_closed()
-        }
-        /// The caller is gone. The connection comes first here too: dropping
-        /// the request can take time, or panic.
-        pub(super) fn dismiss(self) -> Request {
-            drop(self.delivery);
-            self.req
-        }
-        /// Answer the caller before the request, with any reader in it, drops.
         pub(super) fn reject(self, error: Error) -> Request {
             self.pipe().dispatch.finish(Dispatch::NotSent);
             let reply = self.delivery.release();
@@ -356,15 +518,15 @@ mod pipe {
         }
     }
 
-    /// The way back to the caller, and the claim that ends with it.
+    /// The way back to the caller, and the lease that ends with it.
     ///
-    /// A caller that sees the end can send again at once, so the claim goes
+    /// A caller that sees the end can send again at once, so the lease goes
     /// first: every last word is said by a [`Reply`] taken out with
     /// `release`. Whatever keeps the connection from being used again must be
     /// recorded in its [`Capacity`] before that. A delivery that is dropped
     /// keeps the same order by the order of its fields.
     pub(super) struct Delivery {
-        claim: Claim,
+        lease: Lease,
         reply: Reply,
     }
     struct Reply {
@@ -391,25 +553,18 @@ mod pipe {
         bytes: VecDeque<u8>,
         done: Option<Result<()>>,
     }
-    // Claim admission before encoding. A caller timing out while still
-    // waiting can claim it instead, preventing a later request write.
     #[derive(Default)]
     pub(crate) struct Progress {
         pub(crate) upload_complete: AtomicBool,
-        claimed: AtomicBool,
+        // Set as soon as it is certain. That nothing was sent is recorded
+        // wherever a request is refused or withdrawn from the queue.
         outcome: std::sync::OnceLock<Dispatch>,
     }
     impl Progress {
-        pub(super) fn claim(&self) -> bool {
-            !self.claimed.swap(true, SeqCst)
-        }
         pub(super) fn finish(&self, dispatch: Dispatch) {
             self.outcome.get_or_init(|| dispatch);
         }
         pub(crate) fn failure(&self) -> Dispatch {
-            if self.claim() {
-                self.finish(Dispatch::NotSent);
-            }
             self.outcome.get().copied().unwrap_or(Dispatch::MaybeSent)
         }
     }
@@ -427,7 +582,6 @@ mod pipe {
         data: Mutex<Buffer>,
         pub(super) cancel: AtomicBool,
         reader: AtomicWaker,
-        pub(super) pump: AtomicWaker,
     }
     #[cfg(test)]
     impl Pipe {
@@ -435,17 +589,7 @@ mod pipe {
             self.data.lock().unwrap().done.is_some()
         }
     }
-    struct Incoming {
-        pipe: Arc<Pipe>,
-        _permit: Arc<Permit>,
-    }
-    impl Drop for Incoming {
-        fn drop(&mut self) {
-            self.pipe.cancel.store(true, SeqCst);
-            self.pipe.pump.wake();
-        }
-    }
-    impl AsyncRead for Incoming {
+    impl AsyncRead for Hold {
         fn poll_read(
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -454,7 +598,7 @@ mod pipe {
             if out.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let p = &self.pipe;
+            let Place { cap, pipe: p, .. } = &*self.0;
             p.reader.register(cx.waker());
             let mut b = p
                 .data
@@ -469,15 +613,19 @@ mod pipe {
             let n = io::Read::read(&mut b.bytes, out)?;
             p.released.fetch_add(n, SeqCst);
             p.buffered.store(b.bytes.len(), SeqCst);
+            // The pump only wants to know of an exchange it still has.
+            let live = b.done.is_none();
             drop(b);
-            p.pump.wake();
+            if live {
+                cap.wake.wake();
+            }
             Poll::Ready(Ok(n))
         }
     }
 
     impl Delivery {
         fn release(self) -> Reply {
-            drop(self.claim);
+            drop(self.lease);
             self.reply
         }
         /// `head` is one the caller has not been given yet: the response ended
@@ -735,6 +883,8 @@ trait Engine: Send + 'static {
     type Key: Copy + Ord + Send;
     type Upload: Copy + Send;
     const PROTOCOL: Protocol;
+    /// Why a reset of one exchange retires the connection, if it does.
+    const RESET: Option<Retirement>;
     fn limit(&self) -> usize;
     // On an exclusive wire every read or write advances the same exchange.
     // Its unread pipe also bounds how far the pump may read ahead.
@@ -751,7 +901,11 @@ trait Engine: Send + 'static {
     ) -> Result<(Self::Key, Option<Self::Upload>)>;
     // `last`: the upload ends with these bytes, once all of them are taken.
     fn send(&mut self, upload: Self::Upload, bytes: &[u8], last: bool) -> Result<usize>;
-    fn reset(&mut self, key: Self::Key) -> Option<Retirement>;
+    fn reset(&mut self, key: Self::Key);
+    /// Whether `begin` can ever succeed again.
+    fn can_begin(&self) -> bool {
+        true
+    }
     fn stop_upload(&mut self) {}
     fn release(&mut self, _key: Self::Key, _n: usize) {}
     fn feed(&mut self, bytes: &[u8], idle: bool, now: Instant) -> Result<usize>;
@@ -796,24 +950,26 @@ impl<E: Engine> Session<E> {
     fn update_capacity(&self) {
         self.cap.set_max(self.wire.limit());
     }
+    /// Take one request from the queue. Returns whether anything was done.
+    fn take(&mut self, now: Instant) -> bool {
+        let room = self.wire.output().len() < BODY_BLOCK;
+        match self.cap.next(now, room) {
+            Next::Idle => return false,
+            // `tick` does it, before the queue is looked at again.
+            Next::Reap => {}
+            Next::Refused(job, error) => drop(job.reject(error)),
+            Next::Admitted(job) => self.admit(job, now),
+        }
+        true
+    }
     fn admit(&mut self, job: Job, now: Instant) {
-        let admitted = self.cap.admit();
-        if job.abandoned() || !job.pipe().dispatch.claim() {
-            drop(job.dismiss());
-            return;
-        }
-        let expired = job.end.passed(now);
-        if expired || !admitted {
-            let error = if expired {
-                Error::new(ErrorKind::TotalTimeout)
-            } else {
-                Error::new(ErrorKind::NotSent)
-            };
-            drop(job.reject(error));
-            return;
-        }
         let ahead = self.wire.output().len();
-        let (key, upload) = match self.wire.begin(&job.req, job.host.authority()) {
+        let begun = self.wire.begin(&job.req, job.host.authority());
+        // Also after a success, which can be the last one.
+        if !self.wire.can_begin() {
+            self.cap.drain(Retirement::StreamsExhausted);
+        }
+        let (key, upload) = match begun {
             Ok(k) => k,
             Err(e) => {
                 self.update_capacity();
@@ -861,10 +1017,11 @@ impl<E: Engine> Session<E> {
             } else {
                 result
             };
-            if (result.is_err() || x.stopped || x.upload.is_some())
-                && let Some(reason) = self.wire.reset(key)
-            {
-                self.cap.drain(reason);
+            if result.is_err() || x.stopped || x.upload.is_some() {
+                self.wire.reset(key);
+                if let Some(reason) = E::RESET {
+                    self.cap.drain(reason);
+                }
             }
             self.update_capacity();
             // A local HTTP/2 reset appends to the queue. Its HEADERS can
@@ -957,6 +1114,15 @@ impl<E: Engine> Session<E> {
     fn tick(&mut self, now: Instant) -> Result<Option<Deadline>> {
         let mut next = self.wire.tick(now)?;
         let mut failed = Vec::new();
+        if self.cap.take_reap() {
+            let given_up = |(&key, x): (&E::Key, &Exchange<E::Upload>)| {
+                x.job.pipe().cancel.load(SeqCst).then_some(key)
+            };
+            let given_up: Vec<E::Key> = self.active.iter().filter_map(given_up).collect();
+            for key in given_up {
+                self.end(key, None, Err(Error::new(ErrorKind::Transport)));
+            }
+        }
         for (&key, x) in &mut self.active {
             let pipe = x.job.pipe();
             let n = pipe.released.swap(0, SeqCst);
@@ -965,7 +1131,7 @@ impl<E: Engine> Session<E> {
                 x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
             }
             let (deadline, error) = x.deadline();
-            if pipe.cancel.load(SeqCst) || deadline.passed(now) {
+            if deadline.passed(now) {
                 failed.push((key, Error::new(error)));
                 continue;
             }
@@ -1008,7 +1174,6 @@ impl<E: Engine> Session<E> {
         use std::ops::Bound::{Excluded, Unbounded};
         let start = self.turn;
         let mut visit = |(&key, x): (&E::Key, &mut Exchange<E::Upload>)| {
-            x.job.pipe().pump.register(cx.waker());
             if x.job.pipe().cancel.load(SeqCst) {
                 changed = true;
                 return;
@@ -1057,11 +1222,13 @@ impl<E: Engine> Session<E> {
     }
 }
 
+/// `slot` comes first, to be dropped last: it counts the socket, also of a
+/// connection that cannot be used.
 pub(super) fn spawn(
+    slot: Slot,
     transport: Transport,
     cfg: Arc<Config>,
     driver: Driver,
-    admission: async_lock::SemaphoreGuardArc,
 ) -> Result<(Entry, Reservation)> {
     let single = if transport.forward.is_some() {
         Some(Retirement::ForwardProxy)
@@ -1073,25 +1240,26 @@ pub(super) fn spawn(
     match transport.protocol {
         Protocol::Http1 => {
             let wire = http1::H1Engine::new(&cfg, transport.forward)?;
-            launch(wire, transport.io, cfg, driver, admission, single)
+            launch(slot, wire, transport.io, cfg, driver, single)
         }
         Protocol::Http2 if transport.forward.is_some() => Err(Error::new(ErrorKind::Invalid)),
         Protocol::Http2 => {
             let wire = http2::H2Engine::new(&cfg, cfg.clock.now_on(driver));
-            launch(wire, transport.io, cfg, driver, admission, single)
+            launch(slot, wire, transport.io, cfg, driver, single)
         }
     }
 }
 
 fn launch<E: Engine>(
+    slot: Slot,
     wire: E,
     io: Box<dyn Duplex>,
     cfg: Arc<Config>,
     driver: Driver,
-    admission: async_lock::SemaphoreGuardArc,
     single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
-    let (entry, reservation, line) = Entry::open(wire.limit(), single)?;
+    let (entry, reservation, line) = Entry::open(wire.limit(), single, E::RESET)?;
+    slot.serve(entry.capacity());
     let session = Session {
         wire: Box::new(wire),
         active: BTreeMap::new(),
@@ -1100,11 +1268,13 @@ fn launch<E: Engine>(
         idle_since: None,
         turn: None,
     };
-    let work = Pump { line, session };
-    let task = async move {
-        let _admission = admission;
-        pump(work, io, driver).await;
+    let work = Pump {
+        line,
+        session,
+        io,
+        _slot: slot,
     };
+    let task = pump(work, driver);
     match driver {
         #[cfg(feature = "blocking")]
         Driver::Blocking => {
@@ -1122,14 +1292,22 @@ fn launch<E: Engine>(
 }
 
 /// Dropped as one when the task goes away: the line closes the connection to
-/// new requests before the session gives up the exchanges under way.
+/// new requests before the session gives up the exchanges under way, and the
+/// slot goes back once the socket is gone.
 struct Pump<E: Engine> {
     line: Line,
     session: Session<E>,
+    io: Box<dyn Duplex>,
+    _slot: Slot,
 }
 
-async fn pump<E: Engine>(mut work: Pump<E>, mut io: Box<dyn Duplex>, driver: Driver) {
-    let Pump { line, session: s } = &mut work;
+async fn pump<E: Engine>(mut work: Pump<E>, driver: Driver) {
+    let Pump {
+        line,
+        session: s,
+        io,
+        ..
+    } = &mut work;
     // The timer, and the deadline it is for.
     let mut alarm = Alarm::default();
     let mut awaited = Deadline::NEVER;
@@ -1145,7 +1323,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, mut io: Box<dyn Duplex>, driver: Dri
                 return Poll::Ready(Ok(()));
             };
             if s.readable() {
-                match Pin::new(&mut io).poll_read(cx, &mut buf) {
+                match Pin::new(&mut *io).poll_read(cx, &mut buf) {
                     Poll::Ready(Ok(n)) => {
                         s.received(&buf[..n], now)?;
                         if n == 0 {
@@ -1168,16 +1346,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, mut io: Box<dyn Duplex>, driver: Dri
                     Poll::Pending => {}
                 }
             }
-            if s.wire.output().len() < BODY_BLOCK {
-                match line.rx.as_mut().poll_next(cx) {
-                    Poll::Ready(Some(job)) => {
-                        s.admit(job, now);
-                        progress = true;
-                    }
-                    Poll::Ready(None) if s.active.is_empty() => return Poll::Ready(Ok(())),
-                    _ => {}
-                }
-            }
+            progress |= s.take(now);
             progress |= s.uploads(cx, now);
             if !s.wire.output().is_empty() {
                 s.wire.before_write().map_err(|e| {
@@ -1191,7 +1360,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, mut io: Box<dyn Duplex>, driver: Dri
                         e
                     }
                 })?;
-                match Pin::new(&mut io).poll_write(cx, s.wire.output()) {
+                match Pin::new(&mut *io).poll_write(cx, s.wire.output()) {
                     Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()));
                     }
@@ -1223,7 +1392,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, mut io: Box<dyn Duplex>, driver: Dri
                 }
             }
             if flush && s.wire.output().is_empty() {
-                match Pin::new(&mut io).poll_flush(cx) {
+                match Pin::new(&mut *io).poll_flush(cx) {
                     Poll::Ready(Ok(())) => flush = false,
                     Poll::Ready(Err(e)) => {
                         return Poll::Ready(Err(Error::with_source(
@@ -1266,42 +1435,37 @@ async fn pump<E: Engine>(mut work: Pump<E>, mut io: Box<dyn Duplex>, driver: Dri
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        pipe::{Place, Stage},
+        *,
+    };
 
     #[test]
     fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         for reason in [Retirement::ForwardProxy, Retirement::ReuseDisabled] {
-            let (entry, reservation, _line) = Entry::open(3, Some(reason)).unwrap();
+            let (entry, reservation, _line) = Entry::open(3, Some(reason), None).unwrap();
             let cap = entry.capacity();
             assert!(entry.reserve().is_none());
-            assert!(!cap.drained());
-            assert!(cap.admit());
-            assert!(!cap.admit());
+            // Looking at an empty queue does not use up the one request.
+            assert!(matches!(cap.next(Instant::now(), true), Next::Idle));
+            assert!(!cap.drained() && !cap.leaving() && entry.busy());
             drop(reservation);
-            assert!(cap.drained());
+            assert!(cap.drained() && cap.leaving() && !entry.busy());
             assert!(entry.reserve().is_none());
             cap.drain(Retirement::Http1NonPersistent);
-            assert_eq!(cap.close(Retirement::Failure), Some(reason));
-            assert_eq!(cap.close(Retirement::Failure), None);
+            assert_eq!(cap.close(Retirement::Failure).0, Some(reason));
+            assert_eq!(cap.close(Retirement::Failure).0, None);
         }
-        let (entry, reservation, _line) = Entry::open(2, None).unwrap();
+        let (entry, reservation, _line) = Entry::open(2, None, None).unwrap();
         let cap = entry.capacity();
         assert!(entry.reserve().is_some());
         cap.drain(Retirement::GoAway);
         assert!(entry.reserve().is_none());
-        assert!(!cap.admit());
+        assert!(cap.drained() && !cap.leaving(), "a request is on its way");
         drop(reservation);
-        assert_eq!(cap.close(Retirement::PeerClosed), Some(Retirement::GoAway));
-    }
-
-    #[test]
-    fn cancelled_before_admission_prevents_writes() {
-        let progress = Progress::default();
-        assert_eq!(progress.failure(), Dispatch::NotSent);
-        assert!(!progress.claim());
-        let admitted = Progress::default();
-        assert!(admitted.claim());
-        assert_eq!(admitted.failure(), Dispatch::MaybeSent);
+        assert!(cap.leaving());
+        let reason = cap.close(Retirement::PeerClosed).0;
+        assert_eq!(reason, Some(Retirement::GoAway));
     }
 
     #[derive(Default)]
@@ -1325,7 +1489,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.limits.h2_streams = 1;
         let wire = Box::new(engine(&cfg, now));
-        let (entry, first, line) = Entry::open(wire.limit(), None).unwrap();
+        let (entry, first, line) = Entry::open(wire.limit(), None, E::RESET).unwrap();
         let session = Session {
             wire,
             cfg: Arc::new(cfg),
@@ -1334,7 +1498,14 @@ mod tests {
             turn: None,
             idle_since: None,
         };
-        let work = Pump { line, session };
+        let slot = Slots::new(1).claim().unwrap();
+        slot.serve(entry.capacity());
+        let work = Pump {
+            line,
+            session,
+            io: Box::new(futures_lite::io::Cursor::new(Vec::new())),
+            _slot: slot,
+        };
         (Wired { entry, work, now }, first)
     }
     fn h1(cfg: &Config, _: Instant) -> http1::H1Engine {
@@ -1349,7 +1520,7 @@ mod tests {
     struct Call {
         pipe: Arc<Pipe>,
         sending: Sending,
-        holders: Arc<dyn Fn() -> usize + Send + Sync>,
+        place: Arc<Place>,
     }
     impl Call {
         fn answer(&mut self) -> Result<(Head, Reader)> {
@@ -1392,21 +1563,19 @@ mod tests {
             let url = "http://example.test/";
             let request = Request::new(Method::POST, url).unwrap().body(body);
             let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
-            let pipe = Arc::<Pipe>::default();
-            let holders = r.holders();
-            let mut sending: Sending = Box::pin(r.start(request, host, end, Arc::clone(&pipe)));
+            let (pipe, place) = (r.pipe(), r.place());
+            let mut sending: Sending = Box::pin(r.start(request, host, end));
             assert!(poll(&mut sending).is_pending());
             Call {
                 pipe,
                 sending,
-                holders,
+                place,
             }
         }
         /// One step of the pump, without the reading.
         fn step(&mut self) {
-            let job = self.work.line.rx.try_recv().unwrap();
             let s = &mut self.work.session;
-            s.admit(job, self.now);
+            assert!(s.take(self.now));
             s.uploads(&mut Context::from_waker(std::task::Waker::noop()), self.now);
             let n = s.wire.output().len();
             for x in s.active.values_mut() {
@@ -1422,13 +1591,13 @@ mod tests {
         fn received(&mut self, bytes: &[u8]) -> Result<()> {
             self.work.session.received(bytes, self.now)
         }
-        /// Runs `act`, which ends the exchange, and requires that the pump had
+        /// Runs `act`, in which the pump ends the exchange, and requires that it had
         /// let go of its place, and told the caller nothing, by the time the
         /// lease went. Returns whether the connection was retired by then.
         fn released_first(&mut self, call: &mut Call, act: impl FnOnce(&mut Self)) -> bool {
             struct Seen {
                 told: bool,
-                holders: usize,
+                stage: Stage,
                 retired: bool,
             }
             struct Witness {
@@ -1441,7 +1610,7 @@ mod tests {
                     let mut call = self.call.lock().unwrap();
                     let seen = Seen {
                         told: call.pipe.finished() || poll(&mut call.sending).is_ready(),
-                        holders: (call.holders)(),
+                        stage: call.place.stage(),
                         retired: self.cap.drained(),
                     };
                     assert!(self.seen.set(seen).is_ok(), "released twice");
@@ -1450,7 +1619,7 @@ mod tests {
             let away = Call {
                 pipe: Arc::clone(&call.pipe),
                 sending: Box::pin(std::future::pending()),
-                holders: Arc::clone(&call.holders),
+                place: Arc::clone(&call.place),
             };
             let witness = Arc::new(Witness {
                 call: std::sync::Mutex::new(std::mem::replace(call, away)),
@@ -1462,7 +1631,7 @@ mod tests {
             std::mem::swap(call, &mut witness.call.lock().unwrap());
             let seen = witness.seen.get().expect("the lease is still held");
             assert!(!seen.told, "told before the release");
-            assert_eq!(seen.holders, 1, "only the caller holds the place");
+            assert_eq!(seen.stage, Stage::Read, "only the caller holds the place");
             assert!(call.pipe.finished());
             seen.retired
         }
@@ -1551,9 +1720,8 @@ mod tests {
         let stuck = || {
             let (mut w, first) = wired(h1);
             let call = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
-            let job = w.work.line.rx.try_recv().unwrap();
             let s = &mut w.work.session;
-            s.admit(job, w.now);
+            assert!(s.take(w.now));
             let head = s.wire.output().len();
             s.uploads(&mut Context::from_waker(std::task::Waker::noop()), w.now);
             let x = s.active.get_mut(&()).unwrap();
@@ -1587,10 +1755,9 @@ mod tests {
         w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])
             .unwrap();
         let call = w.queue(first, Deadline::NEVER, Body::bytes(b"abcdefg"));
-        let job = w.work.line.rx.try_recv().unwrap();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let s = &mut w.work.session;
-        s.admit(job, w.now);
+        assert!(s.take(w.now));
         s.wire.consume(s.wire.output().len(), w.now);
         assert!(s.uploads(&mut cx, w.now));
         assert_eq!(s.wire.output(), b"\0\0\x03\0\0\0\0\0\x01abc");
@@ -1624,9 +1791,8 @@ mod tests {
         w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])
             .unwrap();
         let call = w.queue(first, Deadline::NEVER, Body::bytes(b"abcdefg"));
-        let job = w.work.line.rx.try_recv().unwrap();
         let s = &mut w.work.session;
-        s.admit(job, w.now);
+        assert!(s.take(w.now));
         s.uploads(&mut Context::from_waker(std::task::Waker::noop()), w.now);
         // `:status: 413`, and a body to come.
         let refusal = b"\0\0\x05\x01\x04\0\0\0\x01\x08\x03413";
@@ -1643,21 +1809,29 @@ mod tests {
 
     #[test]
     fn a_failed_connection_is_retired_before_its_exchange_is_released() {
-        // Refused before it was admitted: the connection itself is fine.
-        let (mut w, first) = wired(h1);
+        // Refused before it was admitted: the connection itself is fine, and
+        // the caller cannot harm it either by giving up just then.
+        let (w, first) = wired(h1);
         let mut call = w.queue(first, w.now.into(), Body::empty());
-        assert!(!w.released_first(&mut call, Wired::step));
-        assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+        let Next::Refused(job, error) = w.entry.capacity().next(w.now, true) else {
+            panic!("an expired request")
+        };
+        assert_eq!(call.place.stage(), Stage::Free);
+        assert!(poll(&mut call.sending).is_pending(), "told too early");
         assert_eq!(call.pipe.dispatch.failure(), Dispatch::NotSent);
+        assert!(w.entry.idle());
+        drop(job.reject(error));
+        assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+        assert!(w.entry.idle());
 
-        // Given up by the caller.
-        let reservation = w.entry.reserve().unwrap();
-        let mut call = w.sent(reservation, Body::empty());
-        call.pipe.cancel.store(true, SeqCst);
+        // The pump is out of time for it.
+        let (mut w, first) = wired(h1);
+        let mut call = w.sent(first, Body::empty());
         assert!(w.released_first(&mut call, |w| {
-            w.work.session.tick(w.now).unwrap();
+            let late = w.now + w.work.session.cfg.head_timeout;
+            w.work.session.tick(late).unwrap();
         }));
-        assert!(call.answer().is_err());
+        assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
         assert!(w.entry.reserve().is_none());
 
         // The response says that it is the last one.
@@ -1678,7 +1852,7 @@ mod tests {
             drop(std::mem::replace(&mut w.work, spare.work));
         }));
         assert_eq!(call.refusal(), ErrorKind::Transport);
-        assert!(w.entry.closed());
+        assert_eq!(w.entry.capacity().close(Retirement::GoAway).0, None);
     }
 
     /// Bytes behind the end condemn the connection, also when the core had no
@@ -1716,7 +1890,7 @@ mod tests {
             assert_eq!(body.len(), n);
             assert_eq!(Error::from(end.unwrap_err()).kind(), ErrorKind::Protocol);
             assert!(w.entry.reserve().is_none());
-            let retired = w.entry.capacity().close(Retirement::PoolDropped);
+            let retired = w.entry.capacity().close(Retirement::PoolDropped).0;
             assert_eq!(retired, Some(Retirement::Failure));
         }
     }
@@ -1739,26 +1913,223 @@ mod tests {
             assert_eq!(call.refusal(), ErrorKind::NotSent);
             assert_eq!(call.pipe.dispatch.failure(), Dispatch::NotSent);
         }
-        assert!(entry.closed() && entry.idle());
+        assert_eq!(entry.capacity().close(Retirement::GoAway).0, None);
+        assert_eq!(entry.counts(), (0, 0));
+        // Reserved in time and sent too late: nobody would ever answer it.
+        let (w, first) = wired(h1);
+        let Wired {
+            entry: _entry,
+            work,
+            now,
+        } = w;
+        drop(work);
+        let request = Request::get("http://example.test/").unwrap();
+        let host = OriginHost::from_url(request.url.clone()).unwrap();
+        let pipe = first.pipe();
+        let mut late: Sending = Box::pin(first.start(request, host, Deadline::at(now)));
+        let Poll::Ready(Err(error)) = poll(&mut late) else {
+            panic!("an answer")
+        };
+        assert_eq!(error.kind(), ErrorKind::NotSent);
+        assert_eq!(pipe.dispatch.failure(), Dispatch::NotSent);
     }
 
     /// Otherwise a reader that panics as it drops would free the place while
     /// the connection still looks open.
     #[test]
-    fn a_dismissed_request_drops_after_its_place_is_free() {
+    fn a_withdrawn_request_drops_after_its_place_is_free() {
         struct Calm(std::sync::OnceLock<bool>);
         impl std::task::Wake for Calm {
             fn wake(self: Arc<Self>) {
                 self.0.get_or_init(|| !std::thread::panicking());
             }
         }
-        let (mut w, first) = wired(h1);
-        drop(w.queue(first, Deadline::NEVER, body_bomb()));
+        let (w, first) = wired(h1);
+        let call = w.queue(first, Deadline::NEVER, body_bomb());
         let calm = Arc::new(Calm(std::sync::OnceLock::new()));
         w.work.session.cap.wake.register(&Arc::clone(&calm).into());
-        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.step()));
-        assert!(step.is_err());
+        let drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(call)));
+        assert!(drop.is_err());
         assert_eq!(calm.0.get(), Some(&true));
+        assert!(w.entry.idle());
+    }
+
+    #[test]
+    fn a_request_given_up_before_it_is_admitted_leaves_no_trace() {
+        let (mut w, mut reservation) = wired(h1);
+        for unsent in [true, false] {
+            let pipe = reservation.pipe();
+            if unsent {
+                drop(reservation);
+            } else {
+                drop(w.queue(reservation, Deadline::NEVER, Body::empty()));
+            }
+            assert_eq!(pipe.dispatch.failure(), Dispatch::NotSent);
+            assert!(w.entry.idle());
+            assert!(!w.work.session.take(w.now), "the queue is empty");
+            reservation = w.entry.reserve().unwrap();
+        }
+        let _call = w.sent(reservation, Body::empty());
+        assert_eq!(w.work.session.active.len(), 1);
+    }
+
+    /// Nothing here waits for the pump: the caller can send again at once.
+    #[test]
+    fn an_abandoned_h1_exchange_retires_its_connection_there_and_then() {
+        for answered in [false, true] {
+            let (mut w, first) = wired(h1);
+            let mut call = w.sent(first, Body::empty());
+            let mut reader = None;
+            if answered {
+                w.received(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+                    .unwrap();
+                reader = Some(call.answer().unwrap());
+            }
+            assert!(w.entry.busy());
+            let pipe = Arc::clone(&call.pipe);
+            drop((reader, call));
+            assert!(w.entry.leaving());
+            assert_eq!(pipe.dispatch.failure(), Dispatch::Sent);
+            assert_eq!(w.work.session.tick(w.now).unwrap(), None);
+            let reason = w.entry.capacity().close(Retirement::PoolDropped).0;
+            assert_eq!(reason, Some(Retirement::Http1Reset));
+        }
+        // Told in time that this was all, the caller costs nobody anything.
+        let (mut w, first) = wired(h1);
+        let mut call = w.sent(first, Body::empty());
+        w.received(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+            .unwrap();
+        drop(call.answer().unwrap());
+        assert!(w.entry.idle());
+    }
+
+    /// The place is free at once. Whoever gets it goes out only after the old
+    /// stream has ended, for a peer that allows no more than one.
+    #[test]
+    fn an_abandoned_h2_stream_ends_before_the_next_begins() {
+        let (mut w, first) = wired(http2::H2Engine::new);
+        // SETTINGS_MAX_CONCURRENT_STREAMS = 1.
+        w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1])
+            .unwrap();
+        drop(w.sent(first, Body::empty()));
+        assert!(w.entry.idle());
+        let second = w.entry.reserve().unwrap();
+        assert!(w.entry.reserve().is_none());
+        let call = w.queue(second, Deadline::NEVER, Body::empty());
+        let quiet = w.work.session.wire.output().len();
+        // The pump is past its tick when all of this happens.
+        let s = &mut w.work.session;
+        assert!(s.take(w.now));
+        assert_eq!(call.place.stage(), Stage::Waiting);
+        s.tick(w.now).unwrap();
+        assert!(s.active.is_empty());
+        assert!(s.take(w.now));
+        assert_eq!(call.place.stage(), Stage::Admitted);
+        let x = s.active.values().next().unwrap();
+        let out = &s.wire.output()[quiet..];
+        assert_eq!(&out[..13], b"\0\0\x04\x03\0\0\0\0\x01\0\0\0\x08");
+        assert_eq!((out[13 + 3], &out[13 + 5..13 + 9]), (1, &[0, 0, 0, 3][..]));
+        assert_eq!(x.span.ahead, quiet + 13);
+        assert!(w.entry.reserve().is_none(), "one place, given out once");
+    }
+
+    /// The reader of the exchange that is given up panics as it drops. The
+    /// request that has its place is still in the queue then.
+    #[test]
+    fn a_panic_ending_an_abandoned_exchange_loses_no_queued_request() {
+        let (mut w, first) = wired(http2::H2Engine::new);
+        drop(w.sent(first, body_bomb()));
+        let second = w.entry.reserve().unwrap();
+        let mut call = w.queue(second, Deadline::NEVER, Body::empty());
+        let Wired { entry, work, now } = w;
+        let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            // All of it, so that the unwinding drops the line too.
+            let mut work = { work };
+            assert!(work.session.take(now));
+            drop(work.session.tick(now));
+        }));
+        assert!(lost.is_err());
+        assert_eq!(call.refusal(), ErrorKind::NotSent);
+        assert_eq!(call.pipe.dispatch.failure(), Dispatch::NotSent);
+        assert!(entry.leaving());
+    }
+
+    /// The connection still has an exchange, and a peer that does not read.
+    #[test]
+    fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
+        let (mut w, first) = wired(http2::H2Engine::new);
+        w.entry.capacity().set_max(2);
+        let _busy = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+        let second = w.entry.reserve().unwrap();
+        let s = &mut w.work.session;
+        assert!(s.take(w.now));
+        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), w.now);
+        assert!(s.wire.output().len() >= BODY_BLOCK);
+        let mut call = w.queue(second, Deadline::NEVER, Body::empty());
+        let s = &mut w.work.session;
+        assert!(!s.take(w.now), "there is no room for it yet");
+        s.cap.drain(Retirement::GoAway);
+        assert!(s.take(w.now));
+        assert_eq!(call.refusal(), ErrorKind::NotSent);
+        assert_eq!(s.active.len(), 1);
+    }
+
+    #[test]
+    fn a_connection_that_can_open_no_more_streams_is_retired() {
+        // The request that finds out is not told before the pool can know.
+        let (mut w, first) = wired(http2::H2Engine::new);
+        w.work.session.wire.use_up();
+        let mut call = w.queue(first, Deadline::NEVER, Body::empty());
+        assert!(w.released_first(&mut call, |w| assert!(w.work.session.take(w.now))));
+        assert_eq!(call.refusal(), ErrorKind::NotSent);
+        assert!(w.entry.leaving());
+        let reason = w.entry.capacity().close(Retirement::PoolDropped).0;
+        assert_eq!(reason, Some(Retirement::StreamsExhausted));
+
+        // The last request that can go out does, and is the last.
+        let (mut w, first) = wired(|_, _| Last(false));
+        let call = w.sent(first, Body::empty());
+        assert_eq!(call.place.stage(), Stage::Admitted);
+        assert!(w.entry.reserve().is_none() && w.entry.busy());
+        drop(call);
+        assert!(w.entry.leaving());
+    }
+
+    /// Takes one request and can never take another.
+    struct Last(bool);
+    impl Engine for Last {
+        type Key = ();
+        type Upload = ();
+        const PROTOCOL: Protocol = Protocol::Http2;
+        const RESET: Option<Retirement> = None;
+        fn limit(&self) -> usize {
+            2
+        }
+        fn begin(
+            &mut self,
+            _: &Request,
+            _: straumr_http_core::Authority<'_>,
+        ) -> Result<((), Option<()>)> {
+            self.0 = true;
+            Ok(((), None))
+        }
+        fn can_begin(&self) -> bool {
+            !self.0
+        }
+        fn send(&mut self, (): (), _: &[u8], _: bool) -> Result<usize> {
+            Ok(0)
+        }
+        fn reset(&mut self, (): ()) {}
+        fn feed(&mut self, bytes: &[u8], _: bool, _: Instant) -> Result<usize> {
+            Ok(bytes.len())
+        }
+        fn poll(&mut self, _: bool) -> Result<Step<'_, ()>> {
+            Ok(Step::NeedInput)
+        }
+        fn output(&self) -> &[u8] {
+            &[]
+        }
+        fn consume(&mut self, _: usize, _: Instant) {}
     }
 
     #[test]
@@ -1768,7 +2139,7 @@ mod tests {
         let start = Instant::now();
         let step = Duration::from_secs(1);
         let wire = Box::new(http1::H1Engine::new(&cfg, None).unwrap());
-        let (entry, first, line) = Entry::open(wire.limit(), None).unwrap();
+        let (entry, first, _line) = Entry::open(wire.limit(), None, None).unwrap();
         let mut s = Session {
             wire,
             cfg,
@@ -1806,12 +2177,11 @@ mod tests {
             Request::get("http://example.test/").unwrap(),
             OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
             Deadline::at(late + timeout),
-            Arc::default(),
         ));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(send.as_mut().poll(&mut cx).is_pending());
         assert_eq!(s.tick(late).unwrap(), never);
-        s.admit(line.rx.try_recv().unwrap(), late);
+        assert!(s.take(late));
         assert_eq!(s.active.len(), 1);
 
         // The response is complete and unread. Its body still counts against
@@ -1839,7 +2209,7 @@ mod tests {
         cfg.validate().unwrap();
         let wire = Box::new(http2::H2Engine::new(&cfg, now));
         let prefix = wire.output().len();
-        let (entry, first, line) = Entry::open(wire.limit(), None).unwrap();
+        let (entry, first, _line) = Entry::open(wire.limit(), None, None).unwrap();
         let mut pump = Session {
             wire,
             cfg: Arc::new(cfg),
@@ -1859,11 +2229,10 @@ mod tests {
                 request,
                 OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
                 Deadline::after(now, Duration::from_secs(1)),
-                Arc::default(),
             ));
             assert!(receive.as_mut().poll(&mut cx).is_pending());
             readers.push(receive);
-            pump.admit(line.rx.try_recv().unwrap(), now);
+            assert!(pump.take(now));
         }
         assert_eq!(pump.active.len(), 40);
         assert!(entry.reserve().is_none());

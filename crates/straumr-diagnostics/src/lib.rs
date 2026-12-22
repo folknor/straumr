@@ -175,6 +175,8 @@ pub enum HttpRetirement {
     Http1Reset,
     Http1NonPersistent,
     GoAway,
+    /// Every HTTP/2 stream identifier has been used.
+    StreamsExhausted,
     IdleTimeout,
     PoolDropped,
     PeerClosed,

@@ -665,6 +665,29 @@ fn test_client_shutdown() {
     assert!(c.is_done());
 }
 
+#[test]
+fn test_the_last_stream_identifier_is_used_and_then_no_other() {
+    let mut c = ClientConn::new(Config::new());
+    assert!(c.can_open(), "before the peer's settings");
+    c.next_stream = StreamId::MAX.value();
+    assert!(c.can_open());
+    assert_eq!(c.send_request(&get("/last"), true), Ok(StreamId::MAX));
+    assert!(!c.can_open());
+    for _ in 0..2 {
+        assert_eq!(
+            c.send_request(&get("/none"), true),
+            Err(SendError::GoingAway)
+        );
+    }
+    assert_eq!(c.open_streams(), 1);
+
+    let (mut c, _) = pair(Config::new());
+    c.shutdown();
+    assert!(!c.can_open());
+    c.close(ErrorCode::NO_ERROR);
+    assert!(!c.can_open());
+}
+
 // ---- A misbehaving server, written by hand.
 
 /// A client past the settings exchange, with stream 1 open.

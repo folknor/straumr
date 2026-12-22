@@ -171,6 +171,25 @@ impl Connection<Client> {
         self.peer.max_concurrent_streams.unwrap_or(u32::MAX)
     }
 
+    /// Whether another request can ever be opened here. False is for good:
+    /// the connection was closed, there was a `GOAWAY` either way, or every
+    /// stream identifier has been used. The peer's limit on concurrent streams
+    /// does not count, since that passes ([`SendError::Busy`]). No event reports the last of these, so ask
+    /// after each [`send_request`](Self::send_request).
+    #[must_use]
+    pub fn can_open(&self) -> bool {
+        self.next_open().is_ok()
+    }
+
+    fn next_open(&self) -> Result<StreamId, SendError> {
+        match self.state {
+            State::Closed => Err(SendError::Closed),
+            State::Draining { .. } => Err(SendError::GoingAway),
+            _ if self.peer_goaway => Err(SendError::GoingAway),
+            _ => StreamId::new(self.next_stream).ok_or(SendError::GoingAway),
+        }
+    }
+
     /// Opens a stream with a request head; returns its identifier. Names
     /// are lowercased. Host and connection-specific fields are rejected.
     /// `end_stream` means
@@ -181,21 +200,14 @@ impl Connection<Client> {
     /// # Errors
     ///
     /// A [`SendError`]; nothing is written. [`SendError::Busy`] at the
-    /// peer's stream limit, [`SendError::GoingAway`] after a `GOAWAY`.
+    /// peer's stream limit, [`SendError::GoingAway`] after a `GOAWAY` or once
+    /// every stream identifier has been used.
     pub fn send_request(
         &mut self,
         request: &RequestParts<'_>,
         end_stream: bool,
     ) -> Result<StreamId, SendError> {
-        match self.state {
-            State::Closed => return Err(SendError::Closed),
-            State::Draining { .. } => return Err(SendError::GoingAway),
-            _ if self.peer_goaway => return Err(SendError::GoingAway),
-            _ => {}
-        }
-        let Some(stream) = StreamId::new(self.next_stream) else {
-            return Err(SendError::GoingAway);
-        };
+        let stream = self.next_open()?;
         let limit = self
             .peer
             .max_concurrent_streams
