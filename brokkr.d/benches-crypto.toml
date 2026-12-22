@@ -130,7 +130,7 @@ rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
 params.mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.op = { choices = ["keygen", "encapsulate", "decapsulate"], default = "keygen", help = "the operation" }
-params.param-set = { choices = ["ml-kem-768"], default = "ml-kem-768", help = "the parameter set (the public API has ML-KEM-768 only)" }
+params.param-set = { choices = ["ml-kem-768"], default = "ml-kem-768", help = "the parameter set measured by this bench (ML-KEM-768)" }
 params.count = { integer = "u64", min = 1, default = "3000000", help = "operations in the window (about a minute at the 19 to 24 us an operation took in calibration)" }
 
 [bench.ct-eq]

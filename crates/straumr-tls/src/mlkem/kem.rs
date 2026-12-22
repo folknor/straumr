@@ -1,90 +1,91 @@
-//! ML-KEM key encapsulation (FIPS 203 §6) - the Fujisaki-Okamoto wrapper
-//! around K-PKE, including the constant-time implicit rejection in
-//! decapsulation for ML-KEM-768.
+//! FIPS 203 §§6 and 7. Re-encryption calls the same operation as encapsulation.
 
-use super::{MlKem768, indcpa};
+use super::{EncapsKeyCheckError, Params, indcpa, poly};
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
 use crate::hash::{ExtendableOutput, Shake256, XofReader, sha3_256, sha3_512};
 use crate::{SharedSecret, Zeroizing};
 
-/// ML-KEM.KeyGen_internal (FIPS 203 Algorithm 16).
-pub(crate) fn keygen(d: &[u8; 32], z: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
-    debug_assert_eq!(ek.len(), MlKem768::ENCAPS_KEY_BYTES);
-    debug_assert_eq!(dk.len(), MlKem768::DECAPS_KEY_BYTES);
-
-    let pke_dk = MlKem768::PKE_SECRET_BYTES;
-    let pke_ek = MlKem768::ENCAPS_KEY_BYTES;
-
-    // K-PKE keygen writes ek (full ek_bytes) and dk_pke (first POLYBYTES·K of dk).
-    indcpa::keygen(d, ek, &mut dk[..pke_dk]);
-
-    // dk = dk_pke ‖ ek ‖ H(ek) ‖ z
-    dk[pke_dk..pke_dk + pke_ek].copy_from_slice(ek);
-    dk[pke_dk + pke_ek..pke_dk + pke_ek + 32].copy_from_slice(&sha3_256(ek));
-    let total = dk.len();
-    dk[total - 32..].copy_from_slice(z);
+pub(super) struct Parts<'a> {
+    pke: &'a [u8],
+    pub(super) ek: &'a [u8],
+    pub(super) hash: &'a [u8; 32],
+    z: &'a [u8; 32],
 }
 
-/// ML-KEM.Encaps_internal (FIPS 203 Algorithm 17). Writes the ciphertext to
-/// `ct` and returns the 32-byte shared secret. `hek` is `H(ek)`, which the
-/// encapsulation-key types compute once at construction.
-pub(crate) fn encaps(ek: &[u8], hek: &[u8; 32], m: &[u8; 32], ct: &mut [u8]) -> SharedSecret<32> {
-    debug_assert_eq!(ek.len(), MlKem768::ENCAPS_KEY_BYTES);
-    debug_assert_eq!(ct.len(), MlKem768::CIPHERTEXT_BYTES);
+impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
+    // Expanded key = dk_PKE ‖ ek ‖ H(ek) ‖ z (Algorithm 16).
+    pub(super) fn parts(dk: &[u8]) -> Parts<'_> {
+        let (pke, tail) = dk.split_at(Self::PKE_SECRET_BYTES);
+        let (ek, tail) = tail.split_at(Self::ENCAPS_KEY_BYTES);
+        let (hash, z) = tail.split_first_chunk().unwrap();
+        Parts {
+            pke,
+            ek,
+            hash,
+            z: z.try_into().unwrap(),
+        }
+    }
 
-    let mut g_in = Zeroizing::new([0u8; 64]);
-    g_in[..32].copy_from_slice(m);
-    g_in[32..].copy_from_slice(hek);
-    let g = Zeroizing::new(sha3_512(&g_in[..]));
-    let mut shared = SharedSecret(Zeroizing::new([0; 32]));
-    shared.copy_from_slice(&g[..32]);
-    let mut r = Zeroizing::new([0u8; 32]);
-    r.copy_from_slice(&g[32..]);
+    pub(super) fn keygen(d: &[u8; 32], z: &[u8; 32], dk: &mut [u8]) {
+        let (pke, tail) = dk.split_at_mut(Self::PKE_SECRET_BYTES);
+        let (ek, tail) = tail.split_at_mut(Self::ENCAPS_KEY_BYTES);
+        let (hash, rejection) = tail.split_at_mut(32);
+        Self::pke_keygen(d, ek, pke);
+        hash.copy_from_slice(&sha3_256(ek));
+        rejection.copy_from_slice(z);
+    }
 
-    indcpa::encrypt(ek, m, &r, ct);
+    pub(super) fn check_ek(ek: &[u8]) -> Result<(), EncapsKeyCheckError> {
+        // Only t̂ is a vector of polynomials. The trailing ρ is opaque.
+        if ek[..Self::PKE_SECRET_BYTES]
+            .chunks_exact(indcpa::POLYBYTES)
+            .all(poly::is_canonical)
+        {
+            Ok(())
+        } else {
+            Err(EncapsKeyCheckError)
+        }
+    }
 
-    shared
-}
+    pub(super) fn check_dk(dk: &[u8]) -> Result<(), EncapsKeyCheckError> {
+        let parts = Self::parts(dk);
+        if sha3_256(parts.ek) != *parts.hash {
+            return Err(EncapsKeyCheckError);
+        }
+        // A matching digest alone does not establish canonical coefficients.
+        Self::check_ek(parts.ek)
+    }
 
-/// ML-KEM.Decaps_internal (FIPS 203 Algorithm 18). The chosen shared secret is
-/// selected in constant time: the re-encryption check never branches on secret
-/// data, and the implicit-rejection value replaces `K'` via a masked copy.
-pub(crate) fn decaps(dk: &[u8], ct: &[u8]) -> SharedSecret<32> {
-    debug_assert_eq!(dk.len(), MlKem768::DECAPS_KEY_BYTES);
-    debug_assert_eq!(ct.len(), MlKem768::CIPHERTEXT_BYTES);
+    /// Algorithm 17. G(m ‖ H(ek)) supplies both the candidate key and coins.
+    pub(super) fn encaps<const C: usize>(
+        ek: &[u8],
+        hash: &[u8; 32],
+        m: &[u8; 32],
+        ct: &mut [u8; C],
+    ) -> SharedSecret<32> {
+        const { assert!(C == Self::CIPHERTEXT_BYTES) };
+        let mut input = Zeroizing::new([0; 64]);
+        input[..32].copy_from_slice(m);
+        input[32..].copy_from_slice(hash);
+        let g = Zeroizing::new(sha3_512(&input[..]));
+        let (key, coins) = g.split_at(32);
+        Self::encrypt(ek, m, coins.try_into().unwrap(), ct);
+        SharedSecret(Zeroizing::new(key.try_into().unwrap()))
+    }
 
-    let pke_dk = MlKem768::PKE_SECRET_BYTES;
-    let pke_ek = MlKem768::ENCAPS_KEY_BYTES;
-
-    let dk_pke = &dk[..pke_dk];
-    let ek = &dk[pke_dk..pke_dk + pke_ek];
-    let hek = &dk[pke_dk + pke_ek..pke_dk + pke_ek + 32];
-    let z = &dk[dk.len() - 32..];
-
-    let m_prime = Zeroizing::new(indcpa::decrypt(dk_pke, ct));
-
-    let mut g_in = Zeroizing::new([0u8; 64]);
-    g_in[..32].copy_from_slice(&m_prime[..]);
-    g_in[32..].copy_from_slice(hek);
-    let g = Zeroizing::new(sha3_512(&g_in[..]));
-    let mut k_prime = Zeroizing::new([0u8; 32]);
-    k_prime.copy_from_slice(&g[..32]);
-    let mut r_prime = Zeroizing::new([0u8; 32]);
-    r_prime.copy_from_slice(&g[32..]);
-
-    // K̄ ← J(z ‖ c) via SHAKE256 over the two slices.
-    let mut k_bar = Zeroizing::new([0u8; 32]);
-    let mut shake = Shake256::new();
-    shake.update(z);
-    shake.update(ct);
-    shake.finalize_xof().read(&mut k_bar[..]);
-
-    // Re-encrypt and compare in constant time; keep K' iff the ciphertext
-    // matches.
-    let mut ct_cmp = Zeroizing::new([0u8; MlKem768::CIPHERTEXT_BYTES]);
-    indcpa::encrypt(ek, &m_prime, &r_prime, &mut ct_cmp[..]);
-
-    let matches = ct.ct_eq(ct_cmp.as_slice());
-    k_bar.conditional_assign(&k_prime, matches);
-    SharedSecret(k_bar)
+    /// Algorithm 18. Always derive J(z ‖ c), compare the entire ciphertext
+    /// and select by mask. No validity flag escapes to the caller.
+    pub(super) fn decaps<const C: usize>(dk: &[u8], ct: &[u8; C]) -> SharedSecret<32> {
+        let parts = Self::parts(dk);
+        let message = Zeroizing::new(Self::decrypt(parts.pke, ct));
+        let mut comparison = Zeroizing::new([0; C]);
+        let candidate = Self::encaps::<C>(parts.ek, parts.hash, &message, &mut comparison);
+        let mut fallback = Zeroizing::new([0; 32]);
+        let mut shake = Shake256::new();
+        shake.update(parts.z);
+        shake.update(ct);
+        shake.finalize_xof().read(&mut fallback[..]);
+        fallback.conditional_assign(&candidate.0, ct.ct_eq(&comparison));
+        SharedSecret(fallback)
+    }
 }

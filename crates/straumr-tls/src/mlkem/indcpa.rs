@@ -1,6 +1,6 @@
 //! K-PKE - the IND-CPA public-key scheme underlying ML-KEM (FIPS 203 §5).
 //!
-//! The ML-KEM-768 parameter set determines the lengths of the key and
+//! The ML-KEM parameter set determines the lengths of the key and
 //! ciphertext slices and the fixed-size stack buffers.
 //!
 //! Operations are constant time in the secret key and message; the only
@@ -15,17 +15,17 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
-use super::MlKem768;
+use super::Params;
 use super::poly::{self, N, Poly};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{Avx2, Avx512f};
 #[cfg(target_arch = "x86_64")]
 use crate::hash::keccak_x4::{KeccakXn, LANES, LANES8, MAX_RATE, Permute};
 use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
-use crate::zeroize::Zeroize;
+use crate::{Zeroize, Zeroizing};
 
 /// Bytes per `ByteEncode₁₂` polynomial.
-pub(crate) const POLYBYTES: usize = 384;
+pub(super) const POLYBYTES: usize = 384;
 /// SHAKE128 rate, the matrix-XOF squeeze block (divisible by 3).
 const XOF_BLOCK: usize = 168;
 
@@ -124,99 +124,60 @@ fn gen_matrix<const K: usize>(seed: &[u8; 32], transposed: bool) -> [[Poly; K]; 
     a
 }
 
-/// Samples a CBD noise polynomial: `PRF_η(seed, nonce)` then `SamplePolyCBD_η`.
-/// The PRF output buffer is sized to `64·ETA` bytes; we use a worst-case
-/// `[u8; 192]` stack buffer (η ≤ 3) and slice it down.
-fn getnoise<const ETA: usize>(seed: &[u8; 32], nonce: u8) -> Poly {
-    let mut input = [0u8; 33];
+// Both parameter sets use η₁ = η₂ = 2. The required 128 bytes fit in
+// one SHAKE256 rate block (136 bytes).
+fn getnoise(seed: &[u8; 32], nonce: u8) -> Poly {
+    let mut input = Zeroizing::new([0; 33]);
     input[..32].copy_from_slice(seed);
     input[32] = nonce;
-    let mut buf = [0u8; 192];
-    let need = 64 * ETA;
-    shake256(&input, &mut buf[..need]);
-    let out = poly::cbd::<ETA>(&buf[..need]);
-    // Wipe the PRF input (a copy of the secret noise seed) and output (the
-    // raw bits the secret noise polynomial is read from) before they drop.
-    Zeroize::zeroize(&mut input);
-    Zeroize::zeroize(&mut buf);
-    out
+    let mut buf = Zeroizing::new([0; 128]);
+    shake256(&input[..], &mut buf[..]);
+    poly::cbd2(&buf)
 }
 
-/// `L` [`getnoise`] PRF streams squeezed in parallel by the `L`-way Keccak
-/// kernel: `PRF_η(seed, nonces[l])` then `SamplePolyCBD_η` per lane.
-/// Byte-identical to `L` scalar calls. The kernel is branch-free in the
-/// state, so the secret seed sees the same bitwise-only pipeline as the
-/// scalar sponge; all buffers holding key-derived bytes are wiped.
 #[cfg(target_arch = "x86_64")]
-fn getnoise_xn<P: Permute<L>, const ETA: usize, const L: usize>(
+fn getnoise_xn<P: Permute<L>, const L: usize>(
     kernel: P,
     seed: &[u8; 32],
-    nonces: [u8; L],
-) -> [Poly; L] {
-    /// The SHAKE256 rate.
-    const RATE: usize = 136;
-    let need = 64 * ETA;
-    debug_assert!(need <= 2 * RATE);
-
-    let mut msgs = [[0u8; 33]; L];
+    base: u8,
+    out: &mut [Poly; L],
+) {
+    let mut msgs = Zeroizing::new([[0; 33]; L]);
     for (l, msg) in msgs.iter_mut().enumerate() {
         msg[..32].copy_from_slice(seed);
-        msg[32] = nonces[l];
+        msg[32] = base + l as u8;
     }
-    let msgs_ref: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-    let mut x4 = KeccakXn::new(kernel, RATE, msgs_ref, 0x1F);
-
-    let mut bufs = [[0u8; 2 * RATE]; L];
-    let mut blocks = [[0u8; MAX_RATE]; L];
-    let mut off = 0;
-    while off < need {
-        x4.squeeze_blocks(&mut blocks);
-        let take = RATE.min(need - off);
-        for (buf, block) in bufs.iter_mut().zip(blocks.iter()) {
-            buf[off..off + take].copy_from_slice(&block[..take]);
-        }
-        off += RATE;
+    let refs: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
+    let mut xof = KeccakXn::new(kernel, 136, refs, 0x1f);
+    let mut blocks = Zeroizing::new([[0; MAX_RATE]; L]);
+    xof.squeeze_blocks(&mut blocks);
+    for (p, block) in out.iter_mut().zip(blocks.iter()) {
+        *p = poly::cbd2(block.first_chunk().unwrap());
     }
-    let out = core::array::from_fn(|l| poly::cbd::<ETA>(&bufs[l][..need]));
-
-    // Wipe everything derived from the secret noise seed: the PRF inputs,
-    // the sponge states, and the raw CBD bit buffers.
-    x4.zeroize();
-    Zeroize::zeroize(&mut msgs);
-    Zeroize::zeroize(&mut bufs);
-    Zeroize::zeroize(&mut blocks);
-    out
+    xof.zeroize();
 }
 
-/// Fills `out[i]` with the CBD noise polynomial `PRF_η(seed, base + i)`,
-/// batching PRF streams through the widest available Keccak kernel (8 on
-/// AVX-512, then 4 on AVX2, then a scalar remainder). Byte-identical to
-/// per-index [`getnoise`].
-fn fill_noise<const ETA: usize>(seed: &[u8; 32], base: u8, out: &mut [Poly]) {
+/// Both key generation and encryption start with 2K consecutive PRF streams.
+/// Encryption also needs one final scalar stream, with nonce 2K.
+fn fill_noise(seed: &[u8; 32], out: &mut [Poly]) {
     let mut idx = 0;
-
     #[cfg(target_arch = "x86_64")]
     {
         if let Some(kernel) = Avx512f::get() {
-            while idx + LANES8 <= out.len() {
-                let nonces = core::array::from_fn(|l| base + (idx + l) as u8);
-                let polys = getnoise_xn::<_, ETA, LANES8>(kernel, seed, nonces);
-                out[idx..idx + LANES8].copy_from_slice(&polys);
+            while let Some(batch) = out[idx..].first_chunk_mut::<LANES8>() {
+                getnoise_xn(kernel, seed, idx as u8, batch);
                 idx += LANES8;
             }
         }
         if let Some(kernel) = Avx2::get() {
-            while idx + LANES <= out.len() {
-                let nonces = core::array::from_fn(|l| base + (idx + l) as u8);
-                let polys = getnoise_xn::<_, ETA, LANES>(kernel, seed, nonces);
-                out[idx..idx + LANES].copy_from_slice(&polys);
+            while let Some(batch) = out[idx..].first_chunk_mut::<LANES>() {
+                getnoise_xn(kernel, seed, idx as u8, batch);
                 idx += LANES;
             }
         }
     }
-
     while idx < out.len() {
-        out[idx] = getnoise::<ETA>(seed, base + idx as u8);
+        out[idx] = getnoise(seed, idx as u8);
         idx += 1;
     }
 }
@@ -236,6 +197,11 @@ fn vec_inv_ntt<const K: usize>(v: &mut [Poly; K]) {
 }
 
 /// Accumulated pointwise product `Σ a[i] ∘ b[i]`, Barrett-reduced.
+/// One input has been NTT-reduced (|x| ≤ 1664), the other is at most
+/// 4095 even for imported secret coefficients. Montgomery reduction
+/// bounds each product by 1665 + 4095·1664/65536 < 1770, including
+/// the second multiplication by a centered twiddle. At most eight
+/// such terms per coefficient (two per component) fit in an i16.
 fn basemul_acc<const K: usize>(a: &[Poly; K], b: &[Poly; K]) -> Poly {
     let mut r = poly::poly_basemul(&a[0], &b[0]);
     for i in 1..K {
@@ -246,188 +212,134 @@ fn basemul_acc<const K: usize>(a: &[Poly; K], b: &[Poly; K]) -> Poly {
     r
 }
 
-/// K-PKE.KeyGen (FIPS 203 Algorithm 13). Writes `ek_PKE` to `ek` and
-/// `dk_PKE` to `dk`; sizes must be `POLYBYTES·K + 32` and `POLYBYTES·K`.
-pub(crate) fn keygen(d: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
-    debug_assert_eq!(ek.len(), MlKem768::ENCAPS_KEY_BYTES);
-    debug_assert_eq!(dk.len(), MlKem768::PKE_SECRET_BYTES);
+impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
+    /// K-PKE.KeyGen (FIPS 203 Algorithm 13). Writes `ek_PKE` to `ek` and
+    /// `dk_PKE` to `dk`; sizes must be `POLYBYTES·K + 32` and `POLYBYTES·K`.
+    pub(super) fn pke_keygen(d: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
+        assert_eq!(ek.len(), Self::ENCAPS_KEY_BYTES);
+        assert_eq!(dk.len(), Self::PKE_SECRET_BYTES);
 
-    // (ρ, σ) ← G(d ‖ k).
-    let mut g_in = [0u8; 33];
-    g_in[..32].copy_from_slice(d);
-    g_in[32] = MlKem768::K as u8;
-    let mut g = crate::hash::sha3_512(&g_in);
-    let mut rho = [0u8; 32];
-    rho.copy_from_slice(&g[..32]);
-    // ρ is public: it is serialized into `ek` (FIPS 203 Algorithm 13), so
-    // the rejection sampling of Â from it may branch on it.
-    crate::ct::declassify(&rho);
-    let mut sigma32 = [0u8; 32];
-    sigma32.copy_from_slice(&g[32..]);
+        // (ρ, σ) ← G(d ‖ k).
+        let mut g_in = [0u8; 33];
+        g_in[..32].copy_from_slice(d);
+        g_in[32] = K as u8;
+        let mut g = crate::hash::sha3_512(&g_in);
+        let mut rho = [0u8; 32];
+        rho.copy_from_slice(&g[..32]);
+        // ρ is public: it is serialized into `ek` (FIPS 203 Algorithm 13), so
+        // the rejection sampling of Â from it may branch on it.
+        crate::ct::declassify(&rho);
+        let mut sigma32 = [0u8; 32];
+        sigma32.copy_from_slice(&g[32..]);
 
-    let a = gen_matrix::<{ MlKem768::K }>(&rho, false);
+        let a = gen_matrix::<K>(&rho, false);
 
-    // s ‖ e is one run of 2K nonce-indexed PRF_η₁ streams; sampling them
-    // through a single flat slice lets `fill_noise` batch across the s/e
-    // boundary (e.g. one 4-way group for K = 2, one plus two scalar for K = 3).
-    let mut se = [[Poly::zero(); MlKem768::K]; 2];
-    fill_noise::<{ MlKem768::ETA1 }>(&sigma32, 0, se.as_flattened_mut());
-    let [mut s, mut e] = se;
-    vec_ntt(&mut s);
-    vec_ntt(&mut e);
+        let mut se = Zeroizing::new([[Poly::zero(); K]; 2]);
+        fill_noise(&sigma32, se.as_flattened_mut());
+        let [s, e] = &mut *se;
+        vec_ntt(s);
+        vec_ntt(e);
 
-    // t̂ = Â ∘ ŝ + ê.
-    let mut t = [Poly::zero(); MlKem768::K];
-    for i in 0..MlKem768::K {
-        t[i] = basemul_acc(&a[i], &s);
-        t[i].to_mont();
-        t[i].add(&e[i]);
-        t[i].reduce();
+        // t̂ = Â ∘ ŝ + ê.
+        let mut t = [Poly::zero(); K];
+        for i in 0..K {
+            t[i] = basemul_acc(&a[i], s);
+            t[i].to_mont();
+            t[i].add(&e[i]);
+            t[i].reduce();
+        }
+
+        // Serialize straight into the expanded key, including the secret ŝ.
+        let (public, seed) = ek.split_at_mut(Self::PKE_SECRET_BYTES);
+        seed.copy_from_slice(&rho);
+        for (p, dst) in t.iter().zip(public.as_chunks_mut::<POLYBYTES>().0) {
+            poly::encode(p, dst);
+        }
+        for (p, dst) in s.iter().zip(dk.as_chunks_mut::<POLYBYTES>().0) {
+            poly::encode(p, dst);
+        }
+
+        // Wipe the transient secrets: the G input (a copy of the seed `d`, which
+        // alone reconstructs the whole key), the G output, and the noise seed σ.
+        // ρ is public (it is serialized into `ek`).
+        Zeroize::zeroize(&mut g_in);
+        Zeroize::zeroize(&mut g);
+        Zeroize::zeroize(&mut sigma32);
     }
 
-    for i in 0..MlKem768::K {
-        ek[i * POLYBYTES..(i + 1) * POLYBYTES].copy_from_slice(&poly::to_bytes(&t[i]));
-    }
-    ek[MlKem768::PKE_SECRET_BYTES..].copy_from_slice(&rho);
+    /// K-PKE.Encrypt (FIPS 203 Algorithm 14). Writes the ciphertext into `ct`.
+    pub(super) fn encrypt(ek: &[u8], m: &[u8; 32], coins: &[u8; 32], ct: &mut [u8]) {
+        assert_eq!(ek.len(), Self::ENCAPS_KEY_BYTES);
+        assert_eq!(ct.len(), Self::CIPHERTEXT_BYTES);
 
-    for i in 0..MlKem768::K {
-        dk[i * POLYBYTES..(i + 1) * POLYBYTES].copy_from_slice(&poly::to_bytes(&s[i]));
-    }
+        let mut t = [Poly::zero(); K];
+        for i in 0..K {
+            t[i] = poly::from_bytes(&ek[i * POLYBYTES..(i + 1) * POLYBYTES]);
+        }
+        let mut rho = [0u8; 32];
+        rho.copy_from_slice(&ek[Self::PKE_SECRET_BYTES..]);
 
-    // Wipe the secret polynomials: the sampled `s ‖ e` pair and the NTT-domain
-    // copies of `s` (the private key itself) and `e` (which with the public
-    // `t̂` and `Â` gives `ŝ` back). `t̂` and `Â` are public.
-    wipe_polys(se.as_flattened_mut());
-    wipe_polys(&mut s);
-    wipe_polys(&mut e);
+        let mu = Zeroizing::new(poly::from_msg(m));
+        let at = gen_matrix::<K>(&rho, true);
 
-    // Wipe the transient secrets: the G input (a copy of the seed `d`, which
-    // alone reconstructs the whole key), the G output, and the noise seed σ.
-    // ρ is public (it is serialized into `ek`).
-    Zeroize::zeroize(&mut g_in);
-    Zeroize::zeroize(&mut g);
-    Zeroize::zeroize(&mut sigma32);
-}
+        let mut noise = Zeroizing::new([[Poly::zero(); K]; 2]);
+        fill_noise(coins, noise.as_flattened_mut());
+        let [sp, ep] = &mut *noise;
+        let epp = Zeroizing::new(getnoise(coins, (2 * K) as u8));
+        vec_ntt(sp);
 
-/// K-PKE.Encrypt (FIPS 203 Algorithm 14). Writes the ciphertext into `ct`.
-/// Sizes follow the ML-KEM-768 parameter set.
-pub(crate) fn encrypt(ek: &[u8], m: &[u8; 32], coins: &[u8; 32], ct: &mut [u8]) {
-    debug_assert_eq!(ek.len(), MlKem768::ENCAPS_KEY_BYTES);
-    debug_assert_eq!(ct.len(), MlKem768::CIPHERTEXT_BYTES);
+        // u = NTT⁻¹(Âᵀ ∘ r̂) + e₁.
+        let mut u = Zeroizing::new([Poly::zero(); K]);
+        for i in 0..K {
+            u[i] = basemul_acc(&at[i], sp);
+        }
+        vec_inv_ntt(&mut u);
+        for i in 0..K {
+            u[i].add(&ep[i]);
+            u[i].reduce();
+        }
 
-    let mut t = [Poly::zero(); MlKem768::K];
-    for i in 0..MlKem768::K {
-        t[i] = poly::from_bytes(&ek[i * POLYBYTES..(i + 1) * POLYBYTES]);
-    }
-    let mut rho = [0u8; 32];
-    rho.copy_from_slice(&ek[MlKem768::PKE_SECRET_BYTES..]);
+        // v = NTT⁻¹(t̂ᵀ ∘ r̂) + e₂ + μ.
+        let mut v = Zeroizing::new(basemul_acc(&t, sp));
+        v.inv_ntt();
+        v.add(&epp);
+        v.add(&mu);
+        v.reduce();
 
-    let mut mu = poly::from_msg(m);
-    let at = gen_matrix::<{ MlKem768::K }>(&rho, true);
-
-    // r̂ uses PRF_η₁ (nonces 0..K); e₁ ‖ e₂ is one run of K+1 PRF_η₂ streams
-    // (nonces K..2K+1), sampled through a flat slice so `fill_noise` can
-    // batch across the e₁/e₂ boundary (a full 4-way group for K = 3).
-    let mut sp = [Poly::zero(); MlKem768::K];
-    fill_noise::<{ MlKem768::ETA1 }>(coins, 0, &mut sp);
-    let mut ep_epp = [[Poly::zero(); MlKem768::K]; 2];
-    fill_noise::<{ MlKem768::ETA2 }>(
-        coins,
-        MlKem768::K as u8,
-        &mut ep_epp.as_flattened_mut()[..MlKem768::K + 1],
-    );
-    let mut ep = ep_epp[0];
-    let mut epp = ep_epp[1][0];
-
-    vec_ntt(&mut sp);
-
-    // u = NTT⁻¹(Âᵀ ∘ r̂) + e₁.
-    let mut u = [Poly::zero(); MlKem768::K];
-    for i in 0..MlKem768::K {
-        u[i] = basemul_acc(&at[i], &sp);
-    }
-    vec_inv_ntt(&mut u);
-    for i in 0..MlKem768::K {
-        u[i].add(&ep[i]);
-        u[i].reduce();
+        let du_b = Self::U_POLY_BYTES;
+        for i in 0..K {
+            poly::compress::<DU>(&u[i], &mut ct[i * du_b..(i + 1) * du_b]);
+        }
+        poly::compress::<DV>(&v, &mut ct[du_b * K..]);
     }
 
-    // v = NTT⁻¹(t̂ᵀ ∘ r̂) + e₂ + μ.
-    let mut v = basemul_acc(&t, &sp);
-    v.inv_ntt();
-    v.add(&epp);
-    v.add(&mu);
-    v.reduce();
+    /// K-PKE.Decrypt (FIPS 203 Algorithm 15). Returns the recovered message.
+    pub(super) fn decrypt(dk: &[u8], ct: &[u8]) -> [u8; 32] {
+        assert_eq!(dk.len(), Self::PKE_SECRET_BYTES);
+        assert_eq!(ct.len(), Self::CIPHERTEXT_BYTES);
 
-    let du_b = MlKem768::U_POLY_BYTES;
-    let dv_b = MlKem768::V_POLY_BYTES;
-    for i in 0..MlKem768::K {
-        poly::compress::<{ MlKem768::DU }>(&u[i], &mut ct[i * du_b..(i + 1) * du_b]);
-    }
-    poly::compress::<{ MlKem768::DV }>(&v, &mut ct[du_b * MlKem768::K..du_b * MlKem768::K + dv_b]);
+        let du_b = Self::U_POLY_BYTES;
 
-    // Wipe the encryption randomness (`r̂`, `e₁`, `e₂` - with the ciphertext
-    // they reveal the message) and the message polynomial `μ`; `u`/`v` are
-    // the uncompressed ciphertext, whose dropped low bits are the noise.
-    wipe_polys(&mut sp);
-    wipe_polys(ep_epp.as_flattened_mut());
-    wipe_polys(&mut ep);
-    wipe_polys(core::slice::from_mut(&mut epp));
-    wipe_polys(core::slice::from_mut(&mut mu));
-    wipe_polys(&mut u);
-    wipe_polys(core::slice::from_mut(&mut v));
-}
+        let mut u = Zeroizing::new([Poly::zero(); K]);
+        for i in 0..K {
+            poly::decompress::<DU>(&ct[i * du_b..(i + 1) * du_b], &mut u[i]);
+        }
+        let mut v = Poly::zero();
+        poly::decompress::<DV>(&ct[du_b * K..], &mut v);
 
-/// K-PKE.Decrypt (FIPS 203 Algorithm 15). Returns the recovered message.
-/// Sizes follow the ML-KEM-768 parameter set.
-pub(crate) fn decrypt(dk: &[u8], ct: &[u8]) -> [u8; 32] {
-    debug_assert_eq!(dk.len(), MlKem768::PKE_SECRET_BYTES);
-    debug_assert_eq!(ct.len(), MlKem768::CIPHERTEXT_BYTES);
+        let mut s = Zeroizing::new([Poly::zero(); K]);
+        for i in 0..K {
+            s[i] = poly::from_bytes(&dk[i * POLYBYTES..(i + 1) * POLYBYTES]);
+        }
 
-    let du_b = MlKem768::U_POLY_BYTES;
-    let dv_b = MlKem768::V_POLY_BYTES;
+        vec_ntt(&mut u);
+        let mut w = Zeroizing::new(basemul_acc(&s, &u));
+        w.inv_ntt();
 
-    let mut u = [Poly::zero(); MlKem768::K];
-    for i in 0..MlKem768::K {
-        poly::decompress::<{ MlKem768::DU }>(&ct[i * du_b..(i + 1) * du_b], &mut u[i]);
-    }
-    let mut v = Poly::zero();
-    poly::decompress::<{ MlKem768::DV }>(
-        &ct[du_b * MlKem768::K..du_b * MlKem768::K + dv_b],
-        &mut v,
-    );
-
-    let mut s = [Poly::zero(); MlKem768::K];
-    for i in 0..MlKem768::K {
-        s[i] = poly::from_bytes(&dk[i * POLYBYTES..(i + 1) * POLYBYTES]);
-    }
-
-    vec_ntt(&mut u);
-    let mut w = basemul_acc(&s, &u);
-    w.inv_ntt();
-
-    let mut m_poly = Poly::zero();
-    m_poly.sub(&v, &w);
-    m_poly.reduce();
-    let m = poly::to_msg(&m_poly);
-
-    // Wipe the private key polynomials, the `ŝᵀ ∘ û` product (secret-derived)
-    // and the recovered message polynomial; `û` is the transformed ciphertext,
-    // wiped alongside as it was consumed with `ŝ`.
-    wipe_polys(&mut s);
-    wipe_polys(core::slice::from_mut(&mut w));
-    wipe_polys(&mut u);
-    wipe_polys(core::slice::from_mut(&mut m_poly));
-    m
-}
-
-/// Zeroizes the coefficient memory of every polynomial in `v` before it
-/// drops, through [`crate::zeroize::Zeroize`]: volatile stores plus a
-/// compiler fence, so the writes cannot be eliminated as dead stores (same
-/// wipe pattern as the byte-buffer epilogues in this module).
-fn wipe_polys(v: &mut [Poly]) {
-    for p in v.iter_mut() {
-        Zeroize::zeroize(&mut p.c);
+        let mut m_poly = Zeroizing::new(Poly::zero());
+        m_poly.sub(&v, &w);
+        m_poly.reduce();
+        poly::to_msg(&m_poly)
     }
 }
 
@@ -435,7 +347,8 @@ fn wipe_polys(v: &mut [Poly]) {
 mod tests {
     use super::*;
 
-    const K_TEST: usize = MlKem768::K;
+    use super::super::{MlKem768, MlKem1024};
+    use crate::cpu::levels::at_every_level;
 
     #[test]
     fn minimal_cancellation() {
@@ -474,14 +387,20 @@ mod tests {
 
     #[test]
     fn cancellation_leaves_only_small_noise() {
-        // ML-KEM-768 K = 3.
-        let rho = [5u8; 32];
-        let a = gen_matrix::<K_TEST>(&rho, false);
-        let at = gen_matrix::<K_TEST>(&rho, true);
+        at_every_level("cancellation_leaves_only_small_noise", || {
+            cancellation_leaves_only_small_noise_rank::<3>();
+            cancellation_leaves_only_small_noise_rank::<4>();
+        });
+    }
 
-        let mut s = [Poly::zero(); K_TEST];
-        let mut sp = [Poly::zero(); K_TEST];
-        for i in 0..K_TEST {
+    fn cancellation_leaves_only_small_noise_rank<const K: usize>() {
+        let rho = [5u8; 32];
+        let a = gen_matrix::<K>(&rho, false);
+        let at = gen_matrix::<K>(&rho, true);
+
+        let mut s = [Poly::zero(); K];
+        let mut sp = [Poly::zero(); K];
+        for i in 0..K {
             for k in 0..N {
                 s[i].c[k] = (((i + k) % 5) as i16) - 2;
                 sp[i].c[k] = (((i + k + 2) % 5) as i16) - 2;
@@ -490,22 +409,22 @@ mod tests {
             sp[i].ntt();
         }
 
-        let mut t = [Poly::zero(); K_TEST];
-        for i in 0..K_TEST {
-            t[i] = basemul_acc::<K_TEST>(&a[i], &s);
+        let mut t = [Poly::zero(); K];
+        for i in 0..K {
+            t[i] = basemul_acc::<K>(&a[i], &s);
             t[i].to_mont();
         }
-        let mut v = basemul_acc::<K_TEST>(&t, &sp);
+        let mut v = basemul_acc::<K>(&t, &sp);
         v.inv_ntt();
 
-        let mut b = [Poly::zero(); K_TEST];
-        for i in 0..K_TEST {
-            b[i] = basemul_acc::<K_TEST>(&at[i], &sp);
+        let mut b = [Poly::zero(); K];
+        for i in 0..K {
+            b[i] = basemul_acc::<K>(&at[i], &sp);
             b[i].inv_ntt();
             b[i].reduce();
             b[i].ntt();
         }
-        let mut w = basemul_acc::<K_TEST>(&s, &b);
+        let mut w = basemul_acc::<K>(&s, &b);
         w.inv_ntt();
 
         let mut diff = Poly::zero();
@@ -515,16 +434,28 @@ mod tests {
         assert!(maxabs <= 1, "cancellation residual too large: {maxabs}");
     }
 
-    /// The (possibly 4-way-batched) `gen_matrix` must be byte-identical to
+    /// The batched `gen_matrix` must be byte-identical to
     /// the per-entry scalar oracle.
     #[test]
-    #[allow(clippy::needless_range_loop)]
     fn gen_matrix_matches_scalar_oracle() {
+        let ran = at_every_level(
+            "ML-KEM-768 matrix",
+            gen_matrix_matches_scalar_oracle_rank::<3>,
+        );
+        expect_keccak(&ran);
+        let ran = at_every_level(
+            "ML-KEM-1024 matrix",
+            gen_matrix_matches_scalar_oracle_rank::<4>,
+        );
+        expect_keccak(&ran);
+    }
+
+    fn gen_matrix_matches_scalar_oracle_rank<const K: usize>() {
         let seed = [0xa7u8; 32];
         for transposed in [false, true] {
-            let a = gen_matrix::<K_TEST>(&seed, transposed);
-            for i in 0..K_TEST {
-                for j in 0..K_TEST {
+            let a = gen_matrix::<K>(&seed, transposed);
+            for (i, row) in a.iter().enumerate() {
+                for (j, entry) in row.iter().enumerate() {
                     let (x, y) = if transposed {
                         (i as u8, j as u8)
                     } else {
@@ -532,7 +463,7 @@ mod tests {
                     };
                     let mut expect = Poly::zero();
                     gen_matrix_entry(&seed, x, y, &mut expect);
-                    assert_eq!(a[i][j].c, expect.c, "entry ({i},{j}) t={transposed}");
+                    assert_eq!(entry.c, expect.c, "entry ({i},{j}) t={transposed}");
                 }
             }
         }
@@ -540,11 +471,18 @@ mod tests {
 
     #[test]
     fn matrix_transpose_consistency() {
+        at_every_level("matrix_transpose_consistency", || {
+            matrix_transpose_consistency_rank::<3>();
+            matrix_transpose_consistency_rank::<4>();
+        });
+    }
+
+    fn matrix_transpose_consistency_rank<const K: usize>() {
         let seed = [3u8; 32];
-        let a = gen_matrix::<K_TEST>(&seed, false);
-        let at = gen_matrix::<K_TEST>(&seed, true);
-        for i in 0..K_TEST {
-            for j in 0..K_TEST {
+        let a = gen_matrix::<K>(&seed, false);
+        let at = gen_matrix::<K>(&seed, true);
+        for i in 0..K {
+            for j in 0..K {
                 assert_eq!(a[i][j].c, at[j][i].c, "a[{i}][{j}] != at[{j}][{i}]");
             }
         }
@@ -552,14 +490,44 @@ mod tests {
 
     #[test]
     fn kpke_roundtrip() {
-        let d = [7u8; 32];
-        let m = [0x42u8; 32];
-        let coins = [0x11u8; 32];
-        let mut ek = [0u8; MlKem768::ENCAPS_KEY_BYTES];
-        let mut dk = [0u8; MlKem768::PKE_SECRET_BYTES];
-        keygen(&d, &mut ek, &mut dk);
-        let mut ct = [0u8; MlKem768::CIPHERTEXT_BYTES];
-        encrypt(&ek, &m, &coins, &mut ct);
-        assert_eq!(decrypt(&dk, &ct), m);
+        macro_rules! roundtrip {
+            ($set:ident) => {{
+                let d = [7; 32];
+                let m = [0x42; 32];
+                let mut ek = [0; $set::ENCAPS_KEY_BYTES];
+                let mut dk = [0; $set::PKE_SECRET_BYTES];
+                $set::pke_keygen(&d, &mut ek, &mut dk);
+                let mut ct = [0; $set::CIPHERTEXT_BYTES];
+                $set::encrypt(&ek, &m, &[0x11; 32], &mut ct);
+                assert_eq!($set::decrypt(&dk, &ct), m);
+            }};
+        }
+        at_every_level("kpke", || {
+            roundtrip!(MlKem768);
+            roundtrip!(MlKem1024);
+        });
+    }
+
+    #[test]
+    fn noise_matches_scalar() {
+        let ran = at_every_level("ML-KEM noise", || {
+            for count in [6, 8] {
+                let seed = [0x39; 32];
+                let mut out = [Poly::zero(); 8];
+                fill_noise(&seed, &mut out[..count]);
+                for (i, p) in out[..count].iter().enumerate() {
+                    assert_eq!(p.c, getnoise(&seed, i as u8).c);
+                }
+            }
+        });
+        expect_keccak(&ran);
+    }
+
+    fn expect_keccak(ran: &crate::cpu::levels::Coverage) {
+        #[cfg(target_arch = "x86_64")]
+        ran.expect("haswell", "keccak_x4::avx2::keccak_p_x4")
+            .expect("avx512f-only", "keccak_x4::avx512::keccak_p_x8");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ran;
     }
 }

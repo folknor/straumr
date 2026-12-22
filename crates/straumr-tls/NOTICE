@@ -6,6 +6,14 @@ TLS negotiation and added CPU test masks, root loading and I/O integration.
 Pruned algorithms, formats and vectors outside the TLS and key-loading
 paths. Reworked feature detection, kernel guards and signer fd ownership.
 Moved Wycheproof to unit tests and added dispatch and hardware checks.
+Extended the local ML-KEM core to cover 768 and 1024 with shared validation,
+re-encryption and noise sampling. The five testdata/mlkem1024_*.kat files
+are purecrypto's selection of ACVP FIPS 203 records, copied unchanged.
+The National Institute of Standards and Technology provides the original
+vectors at https://github.com/usnistgov/ACVP-Server (gen-val/json-files).
+The operation records match 15c0f3deeefbfa8cb6cd32a99e1ca3b738c66bf0 and
+the key checks match ad33b3d9504491767f1aa76382464f3b3fa2359e.
+See LICENSES/ML-KEM-NIST.txt for the NIST notice.
 
 Connector integration adapted from https://github.com/algesten/ureq
 69f5491ddb278a709a815f902ba82f0a9c448a66, src/tls/rustls.rs.
@@ -17,6 +25,8 @@ Copyright Google Inc. and Wycheproof contributors, Apache-2.0
 (see LICENSES/Wycheproof-Apache-2.0). Converted by purecrypto to text.
 Filtered AES and RSA groups to retained key sizes and hashes.
 Each file header identifies its upstream JSON file and commit.
+The four ML-KEM-1024 suites at 3fa63dd0344abb611f1fb1d77e119938603ea230
+retain all cases in purecrypto's conversion.
 tools/wycheproof/convert.py is adapted from purecrypto's
 tools/wycheproof/convert.py at the commit above (MIT, see
 LICENSES/purecrypto-MIT): the include list is the retained files, and it
@@ -48,3 +58,33 @@ generator, src/tls/pki/public_suffix_list.py, and the matcher are ours.
 Source: https://github.com/publicsuffix/list, file public_suffix_list.dat,
 commit 12c041cdee5e0c1f58bbb79e9b5bb8866d556023, input SHA-256
 4354ae7182c0999108c563b45831db34692a7deb5c1721cff458be0be115eb0e.
+
+ML-DSA in src/mldsa adapted from Karpelès Lab Inc.'s purecrypto
+https://github.com/KarpelesLab/purecrypto commit 965061f748f8891731e45e747e82ee3830e65556
+Copyright (c) 2026 Karpelès Lab Inc. MIT, see LICENSES/purecrypto-MIT.
+Ported src/mldsa/{mod,field,reduce,encode,sample}.rs to runtime parameter
+sets, prepared keys, typed transforms, streaming verification, checked
+imports, guarded storage and fixed scans with one rejection decision.
+Adapted src/ct/valgrind.rs to test signing on Linux x86-64. The client
+request ABI comes from include/valgrind.h and memcheck/memcheck.h in
+https://sourceware.org/git/valgrind.git commit b50f9a09ca65cc983c934bd0f50059304f3e939f
+(3.27.1). Copyright (C) 2000-2017 Julian Seward.  All rights reserved.
+BSD-style terms for those headers in LICENSES/Valgrind-headers. The Rust
+transcription uses just the shadow-memory requests and running-state probe.
+
+ML-DSA vectors in testdata/mldsa, converted 2026-12-22 by convert.py.
+Inputs via https://github.com/loadingalias/rscrypto at
+3b17f007e27ca92d01eff0e17652ebe23d97e583, testdata/mldsa, data only.
+The National Institute of Standards and Technology (NIST) supplies the
+ACVP vectors from https://github.com/usnistgov/ACVP-Server commit
+975de31eb83d87039ec88934fdc47d8c312b892d, gen-val/json-files/ML-DSA-*-FIPS204.
+See the intact notice in LICENSES/ML-DSA-NIST.txt. Combined prompt and answer
+by group and case, decoded hex and formatted prehash inputs offline.
+The nine ML-DSA Wycheproof files come from https://github.com/C2SP/wycheproof
+commit 3fa63dd0344abb611f1fb1d77e119938603ea230, testvectors_v1.
+Copyright Google Inc. and Wycheproof contributors, Apache-2.0
+(see LICENSES/Wycheproof-Apache-2.0). Converted cases and flags to binary
+records with shared byte strings. full.bin holds both suites in the source
+checkout. sample.bin selects short examples from both for the CPU level tests.
+Only SHA-256 digests of RFC 9881 Appendix C key encodings are included
+(https://www.rfc-editor.org/rfc/rfc9881.html, IETF Trust, 2025).

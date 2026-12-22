@@ -179,3 +179,13 @@ macro_rules! kem_tests {
 }
 
 kem_tests!(Kem768: mlkem_768, mlkem_768_encaps, mlkem_768_keygen_seed, mlkem_768_semi_expanded_decaps);
+
+kem_set!(
+    Kem1024,
+    "ML-KEM-1024",
+    MlKem1024DecapsKey,
+    MlKem1024EncapsKey,
+    MlKem1024Ciphertext
+);
+
+kem_tests!(Kem1024: mlkem_1024, mlkem_1024_encaps, mlkem_1024_keygen_seed, mlkem_1024_semi_expanded_decaps);

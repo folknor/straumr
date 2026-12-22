@@ -3,9 +3,9 @@
 //! Coefficients are held as signed `i16` (the pq-crystals layout): reductions
 //! produce centered representatives and only the (de)serialization routines
 //! force the canonical `[0, q)` range. Multiplication uses the Montgomery and
-//! Barrett reductions and the length-256 negacyclic NTT. All routines are
-//! branch-free in their coefficient data, so secret polynomials leak nothing
-//! through timing.
+//! Barrett reductions and the length-256 negacyclic NTT. Secret coefficients
+//! do not control branches or memory addresses. The canonical encoding check
+//! and rejection sampling operate on public values.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -20,9 +20,9 @@
 )]
 
 /// The polynomial degree (number of coefficients).
-pub(crate) const N: usize = 256;
+pub(super) const N: usize = 256;
 /// The modulus `q`.
-pub(crate) const Q: i16 = 3329;
+pub(super) const Q: i16 = 3329;
 const Q32: i32 = Q as i32;
 /// `q⁻¹ mod 2¹⁶`.
 const QINV: i32 = 62209;
@@ -62,32 +62,32 @@ fn fqmul(a: i16, b: i16) -> i16 {
 
 /// A polynomial: 256 coefficients in Z_q.
 #[derive(Clone, Copy)]
-pub(crate) struct Poly {
-    pub(crate) c: [i16; N],
+pub(super) struct Poly {
+    pub(super) c: [i16; N],
 }
 
 impl Poly {
     /// The zero polynomial.
-    pub(crate) fn zero() -> Self {
+    pub(super) fn zero() -> Self {
         Poly { c: [0; N] }
     }
 
     /// `self += other`.
-    pub(crate) fn add(&mut self, other: &Poly) {
+    pub(super) fn add(&mut self, other: &Poly) {
         for i in 0..N {
             self.c[i] += other.c[i];
         }
     }
 
     /// `self = a - b`.
-    pub(crate) fn sub(&mut self, a: &Poly, b: &Poly) {
+    pub(super) fn sub(&mut self, a: &Poly, b: &Poly) {
         for i in 0..N {
             self.c[i] = a.c[i] - b.c[i];
         }
     }
 
     /// Barrett-reduces every coefficient toward the centered range.
-    pub(crate) fn reduce(&mut self) {
+    pub(super) fn reduce(&mut self) {
         for c in &mut self.c {
             *c = barrett_reduce(*c);
         }
@@ -96,7 +96,7 @@ impl Poly {
     /// Converts each coefficient into the Montgomery domain (`·2¹⁶ mod q`),
     /// in place (mirrors pq-crystals' `poly_tomont`).
     #[allow(clippy::wrong_self_convention)]
-    pub(crate) fn to_mont(&mut self) {
+    pub(super) fn to_mont(&mut self) {
         const F: i16 = 1353; // 2³² mod q
         for c in &mut self.c {
             *c = montgomery_reduce(*c as i32 * F as i32);
@@ -105,7 +105,7 @@ impl Poly {
 
     /// In-place forward NTT, leaving coefficients Barrett-reduced (matching
     /// pq-crystals' `poly_ntt`, so the result is safe to serialize).
-    pub(crate) fn ntt(&mut self) {
+    pub(super) fn ntt(&mut self) {
         let r = &mut self.c;
         let mut k = 1;
         let mut len = 128;
@@ -129,29 +129,31 @@ impl Poly {
     }
 
     /// In-place inverse NTT (output left in the Montgomery domain).
-    pub(crate) fn inv_ntt(&mut self) {
-        const F: i16 = 1441; // mont² / 128
-        let r = &mut self.c;
-        let mut k = 127;
-        let mut len = 2;
-        while len <= 128 {
-            let mut start = 0;
-            while start < 256 {
-                let zeta = ZETAS[k];
-                k -= 1;
-                let mut j = start;
-                while j < start + len {
-                    let t = r[j];
-                    r[j] = barrett_reduce(t + r[j + len]);
-                    r[j + len] -= t;
-                    r[j + len] = fqmul(zeta, r[j + len]);
-                    j += 1;
+    pub(super) fn inv_ntt(&mut self) {
+        // Fixed distances let the compiler vectorize each stage. There is
+        // one twiddle per group, in reverse order from ZETAS[127] to [1].
+        fn stage<const HALF: usize>(r: &mut [i16; N]) {
+            let groups = N / (2 * HALF);
+            let twiddles = ZETAS[groups..2 * groups].iter().rev();
+            for (group, &zeta) in r.chunks_exact_mut(2 * HALF).zip(twiddles) {
+                let (left, right) = group.split_at_mut(HALF);
+                for (a, b) in left.iter_mut().zip(right) {
+                    let t = *a;
+                    *a = barrett_reduce(t + *b);
+                    *b = fqmul(zeta, *b - t);
                 }
-                start = j + len;
             }
-            len <<= 1;
         }
-        for x in r.iter_mut() {
+        let r = &mut self.c;
+        stage::<2>(r);
+        stage::<4>(r);
+        stage::<8>(r);
+        stage::<16>(r);
+        stage::<32>(r);
+        stage::<64>(r);
+        stage::<128>(r);
+        const F: i16 = 1441; // mont² / 128
+        for x in r {
             *x = fqmul(*x, F);
         }
     }
@@ -165,7 +167,7 @@ fn basemul(r: &mut [i16], a: &[i16], b: &[i16], zeta: i16) {
 }
 
 /// Pointwise product in the NTT domain: `r = a ∘ b`.
-pub(crate) fn poly_basemul(a: &Poly, b: &Poly) -> Poly {
+pub(super) fn poly_basemul(a: &Poly, b: &Poly) -> Poly {
     let mut r = Poly::zero();
     for i in 0..N / 4 {
         let z = ZETAS[64 + i];
@@ -180,50 +182,27 @@ pub(crate) fn poly_basemul(a: &Poly, b: &Poly) -> Poly {
     r
 }
 
-/// Centered binomial sampling with parameter η, consuming `64·ETA` bytes of
-/// PRF output. Each coefficient is `popcount(a) − popcount(b)` over two
-/// adjacent η-bit groups, so the result lies in `[-ETA, ETA]`.
-///
-/// Branch-free and specialized per `ETA` ∈ {2, 3} (FIPS 203) by
-/// monomorphization: the bit groups are popcounted bit-sliced, a word at a
-/// time, instead of extracting each group through a bit offset.
-pub(crate) fn cbd<const ETA: usize>(buf: &[u8]) -> Poly {
-    debug_assert_eq!(buf.len(), 64 * ETA);
-    const { assert!(ETA == 2 || ETA == 3) };
+impl crate::Zeroize for Poly {
+    fn zeroize(&mut self) {
+        self.c.zeroize();
+    }
+}
+
+/// Centered binomial sampling with η = 2 for both parameter sets.
+pub(super) fn cbd2(buf: &[u8; 128]) -> Poly {
     let mut p = Poly::zero();
-    if ETA == 2 {
-        // Eight coefficients per 32-bit word: a bit-sliced popcount of each
-        // 2-bit group (`d` holds the eight (a, b) counts in 4-bit lanes).
-        for (word, out) in buf.chunks_exact(4).zip(p.c.chunks_exact_mut(8)) {
-            let t = u32::from_le_bytes(word.try_into().unwrap());
-            let d = (t & 0x5555_5555) + ((t >> 1) & 0x5555_5555);
-            for (j, c) in out.iter_mut().enumerate() {
-                let a = ((d >> (4 * j)) & 3) as i16;
-                let b = ((d >> (4 * j + 2)) & 3) as i16;
-                *c = a - b;
-            }
-        }
-    } else {
-        // Four coefficients per 24-bit group: popcount of each 3-bit group
-        // into 6-bit lanes.
-        for (bytes, out) in buf.chunks_exact(3).zip(p.c.chunks_exact_mut(4)) {
-            let t = bytes[0] as u32 | (bytes[1] as u32) << 8 | (bytes[2] as u32) << 16;
-            let d = (t & 0x0024_9249) + ((t >> 1) & 0x0024_9249) + ((t >> 2) & 0x0024_9249);
-            for (j, c) in out.iter_mut().enumerate() {
-                let a = ((d >> (6 * j)) & 7) as i16;
-                let b = ((d >> (6 * j + 3)) & 7) as i16;
-                *c = a - b;
-            }
+    // Eight coefficients per 32-bit word: a bit-sliced popcount of each
+    // 2-bit group (`d` holds the eight (a, b) counts in 4-bit lanes).
+    for (word, out) in buf.chunks_exact(4).zip(p.c.chunks_exact_mut(8)) {
+        let t = u32::from_le_bytes(word.try_into().unwrap());
+        let d = (t & 0x5555_5555) + ((t >> 1) & 0x5555_5555);
+        for (j, c) in out.iter_mut().enumerate() {
+            let a = ((d >> (4 * j)) & 3) as i16;
+            let b = ((d >> (4 * j + 2)) & 3) as i16;
+            *c = a - b;
         }
     }
     p
-}
-
-/// Back-compat shim for the η = 2 case (kept for the existing tests; new
-/// callers use `cbd::<ETA>` directly).
-#[cfg(test)]
-pub(crate) fn cbd2(buf: &[u8; 128]) -> Poly {
-    cbd::<2>(buf)
 }
 
 /// Forces `x` into `[0, q)` (adds q when the sign bit is set).
@@ -233,8 +212,7 @@ fn freeze(x: i16) -> i16 {
 }
 
 /// `ByteEncode₁₂`: serializes a polynomial to 384 bytes (12 bits/coefficient).
-pub(crate) fn to_bytes(p: &Poly) -> [u8; 384] {
-    let mut r = [0u8; 384];
+pub(super) fn encode(p: &Poly, r: &mut [u8; 384]) {
     for i in 0..N / 2 {
         let t0 = freeze(p.c[2 * i]) as u16;
         let t1 = freeze(p.c[2 * i + 1]) as u16;
@@ -242,16 +220,15 @@ pub(crate) fn to_bytes(p: &Poly) -> [u8; 384] {
         r[3 * i + 1] = ((t0 >> 8) | (t1 << 4)) as u8;
         r[3 * i + 2] = (t1 >> 4) as u8;
     }
-    r
 }
 
 /// FIPS 203 §7.2 modulus check: returns `true` iff every 12-bit
 /// coefficient of the 384-byte encoding is canonical, i.e. in `[0, q)`.
 /// Equivalent to the `ByteEncode₁₂(ByteDecode₁₂(t)) == t` round-trip of
 /// the standard (whose `ByteDecode₁₂` reduces mod q); checking directly
-/// avoids relying on [`from_bytes`] / [`to_bytes`], which do not reduce
+/// avoids relying on [`from_bytes`] / [`encode`], which do not reduce
 /// coefficients in `[q, 4096)` and would round-trip them unchanged.
-pub(crate) fn is_canonical(a: &[u8]) -> bool {
+pub(super) fn is_canonical(a: &[u8]) -> bool {
     debug_assert_eq!(a.len(), 384);
     for i in 0..N / 2 {
         let b0 = a[3 * i] as u16;
@@ -267,7 +244,7 @@ pub(crate) fn is_canonical(a: &[u8]) -> bool {
 }
 
 /// `ByteDecode₁₂`: parses a 384-byte polynomial (12 bits/coefficient).
-pub(crate) fn from_bytes(a: &[u8]) -> Poly {
+pub(super) fn from_bytes(a: &[u8]) -> Poly {
     debug_assert_eq!(a.len(), 384);
     let mut p = Poly::zero();
     for (bytes, out) in a.chunks_exact(3).zip(p.c.chunks_exact_mut(2)) {
@@ -281,7 +258,7 @@ pub(crate) fn from_bytes(a: &[u8]) -> Poly {
 }
 
 /// `Decompress₁`: expands a 32-byte message to a polynomial (0 or ⌈q/2⌋).
-pub(crate) fn from_msg(msg: &[u8; 32]) -> Poly {
+pub(super) fn from_msg(msg: &[u8; 32]) -> Poly {
     let mut p = Poly::zero();
     for (i, &byte) in msg.iter().enumerate() {
         for j in 0..8 {
@@ -296,7 +273,7 @@ pub(crate) fn from_msg(msg: &[u8; 32]) -> Poly {
 ///
 /// `floor(n / Q) == (n * Q_BARRETT_MUL) >> Q_BARRETT_SHIFT` for every
 /// `n` in the range used by [`to_msg`] (`n < 2*Q + Q/2`) and [`compress`]
-/// (`n < (Q-1) * 2^D + Q/2` for any `D ≤ 11`, which covers all FIPS 203
+/// (`n ≤ (Q-1) * 2^D + Q/2` for any `D ≤ 11`, which covers all FIPS 203
 /// `du`/`dv` values). Replacing the `/ Q` operator removes the only
 /// data-dependent integer division on a secret-derived value - on some
 /// ARM cores integer divide is variable-time, while a multiply + shift is
@@ -307,7 +284,7 @@ const Q_BARRETT_MUL: u64 = 2_580_335; // ceil(2^33 / 3329)
 const Q_BARRETT_SHIFT: u32 = 33;
 
 /// `Compress₁`: extracts the 32-byte message from a polynomial.
-pub(crate) fn to_msg(p: &Poly) -> [u8; 32] {
+pub(super) fn to_msg(p: &Poly) -> [u8; 32] {
     let mut msg = [0u8; 32];
     for (i, byte) in msg.iter_mut().enumerate() {
         for j in 0..8 {
@@ -324,9 +301,9 @@ pub(crate) fn to_msg(p: &Poly) -> [u8; 32] {
 /// `ByteEncode_D(Compress_D(p))`: packs N coefficients into `N·D/8` bytes,
 /// little-endian within the bitstream. Constant time over `p`'s coefficients.
 /// Supported D: 4, 5, 10, 11 (all FIPS 203 values for `du` / `dv`).
-pub(crate) fn compress<const D: usize>(p: &Poly, out: &mut [u8]) {
-    debug_assert_eq!(out.len(), N * D / 8);
-    const { assert!(D >= 1 && D <= 12) };
+pub(super) fn compress<const D: usize>(p: &Poly, out: &mut [u8]) {
+    assert_eq!(out.len(), N * D / 8);
+    const { assert!(matches!(D, 4 | 5 | 10 | 11)) };
     let mask: u64 = (1u64 << D) - 1;
     // Eight coefficients pack into exactly `D` bytes: accumulate their
     // `D`-bit fields little-endian in a u128 and write the low `D` bytes.
@@ -344,9 +321,9 @@ pub(crate) fn compress<const D: usize>(p: &Poly, out: &mut [u8]) {
 }
 
 /// `Decompress_D(ByteDecode_D(c))`: inverse of [`compress`].
-pub(crate) fn decompress<const D: usize>(input: &[u8], p: &mut Poly) {
-    debug_assert_eq!(input.len(), N * D / 8);
-    const { assert!(D >= 1 && D <= 12) };
+pub(super) fn decompress<const D: usize>(input: &[u8], p: &mut Poly) {
+    assert_eq!(input.len(), N * D / 8);
+    const { assert!(matches!(D, 4 | 5 | 10 | 11)) };
     let mask: u128 = (1u128 << D) - 1;
     for (bytes, coeffs) in input.chunks_exact(D).zip(p.c.chunks_exact_mut(8)) {
         let mut le = [0u8; 16];
@@ -361,20 +338,19 @@ pub(crate) fn decompress<const D: usize>(input: &[u8], p: &mut Poly) {
 
 /// Rejection sampling of a polynomial in the NTT domain from XOF output
 /// (`SampleNTT`). Returns the number of coefficients filled (≤ remaining).
-pub(crate) fn rej_uniform(coeffs: &mut [i16], buf: &[u8]) -> usize {
+/// Only the returned prefix is initialized with accepted values. A rejected
+/// public candidate leaves the cursor in place for the next store.
+pub(super) fn rej_uniform(coeffs: &mut [i16], buf: &[u8]) -> usize {
     let mut ctr = 0;
-    let mut pos = 0;
-    while ctr < coeffs.len() && pos + 3 <= buf.len() {
-        let val0 = (buf[pos] as u16 | ((buf[pos + 1] as u16) << 8)) & 0xfff;
-        let val1 = ((buf[pos + 1] as u16 >> 4) | ((buf[pos + 2] as u16) << 4)) & 0xfff;
-        pos += 3;
-        if val0 < Q as u16 {
-            coeffs[ctr] = val0 as i16;
-            ctr += 1;
-        }
-        if ctr < coeffs.len() && val1 < Q as u16 {
-            coeffs[ctr] = val1 as i16;
-            ctr += 1;
+    for &[a, b, c] in buf.as_chunks::<3>().0 {
+        let lo = u16::from(a) | (u16::from(b & 15) << 8);
+        let hi = u16::from(b >> 4) | (u16::from(c) << 4);
+        for x in [lo, hi] {
+            if ctr == coeffs.len() {
+                return ctr;
+            }
+            coeffs[ctr] = x as i16;
+            ctr += usize::from(x < Q as u16);
         }
     }
     ctr
@@ -410,7 +386,9 @@ mod tests {
         for (i, c) in p.c.iter_mut().enumerate() {
             *c = (i % Q as usize) as i16;
         }
-        let q = from_bytes(&to_bytes(&p));
+        let mut bytes = [0; 384];
+        encode(&p, &mut bytes);
+        let q = from_bytes(&bytes);
         for i in 0..N {
             assert_eq!(freeze(p.c[i]), q.c[i], "coeff {i}");
         }
@@ -421,31 +399,15 @@ mod tests {
     /// range used by `to_msg` (D = 1) and `compress` (D = 4, 5, 10, 11 are
     /// the FIPS 203 values for `du` and `dv`). One bad row would silently
     /// flip a message bit or a ciphertext bit.
-    // The D = 11 sample set is a heap vector; the code under test is not.
     #[test]
     fn barrett_div_matches_division() {
-        for d in [1u32, 4, 5, 10, 11] {
-            let coeff_max = (Q as u64) - 1;
-            let nmax = (coeff_max << d) + (Q as u64 / 2);
-            // Spot-check the boundary values and a stride; exhaustive sweep
-            // is too slow for the D = 11 range under cfg(test).
-            let mut samples: alloc::vec::Vec<u64> = (0..=nmax.min(50_000)).collect();
-            if nmax > 50_000 {
-                let step = nmax / 8192;
-                let mut x = 50_000u64;
-                while x <= nmax {
-                    samples.push(x);
-                    samples.push(x + 1);
-                    samples.push(x.saturating_sub(1));
-                    x = x.saturating_add(step);
-                }
-                samples.push(nmax);
-            }
-            for n in samples {
-                let want = n / Q as u64;
-                let got = (n * Q_BARRETT_MUL) >> Q_BARRETT_SHIFT;
-                assert_eq!(got, want, "D={d} n={n}");
-            }
+        // D = 11 bounds the numerators for all smaller widths as well.
+        for n in 0..=(((Q as u64 - 1) << 11) + Q as u64 / 2) {
+            assert_eq!(
+                (n * Q_BARRETT_MUL) >> Q_BARRETT_SHIFT,
+                n / Q as u64,
+                "n={n}"
+            );
         }
     }
 
@@ -527,6 +489,74 @@ mod tests {
 
         for (k, &e) in expected.iter().enumerate() {
             assert_eq!(freeze(prod.c[k]), e, "coeff {k}");
+        }
+    }
+
+    #[test]
+    fn inverse_matches_sequential_twiddles() {
+        fn reference(poly: &mut Poly) {
+            const F: i16 = 1441; // mont² / 128
+            let r = &mut poly.c;
+            let mut k = 127;
+            let mut len = 2;
+            while len <= 128 {
+                let mut start = 0;
+                while start < 256 {
+                    let zeta = ZETAS[k];
+                    k -= 1;
+                    let mut j = start;
+                    while j < start + len {
+                        let t = r[j];
+                        r[j] = barrett_reduce(t + r[j + len]);
+                        r[j + len] -= t;
+                        r[j + len] = fqmul(zeta, r[j + len]);
+                        j += 1;
+                    }
+                    start = j + len;
+                }
+                len <<= 1;
+            }
+            for x in r.iter_mut() {
+                *x = fqmul(*x, F);
+            }
+        }
+        let mut state = 0x486ea123u32;
+        for _ in 0..64 {
+            let mut p = Poly::zero();
+            for c in &mut p.c {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *c = barrett_reduce((state >> 16) as i16);
+            }
+            let mut expected = p;
+            reference(&mut expected);
+            p.inv_ntt();
+            assert_eq!(p.c, expected.c);
+        }
+    }
+
+    #[test]
+    fn public_sampling_keeps_the_ordered_prefix() {
+        let mut block = [0u8; 168];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = (i * 79 + 137) as u8;
+        }
+        // Decode as a stream of bits independently of the pair decoder.
+        let expected: alloc::vec::Vec<_> = (0..112)
+            .map(|i| {
+                let mut x = 0i16;
+                for j in 0..12 {
+                    let bit = i * 12 + j;
+                    x |= i16::from((block[bit / 8] >> (bit % 8)) & 1) << j;
+                }
+                x
+            })
+            .filter(|&x| x < Q)
+            .collect();
+        for capacity in 0..=N {
+            let mut coeffs = [0; N];
+            let count = rej_uniform(&mut coeffs[..capacity], &block);
+            assert_eq!(count, capacity.min(expected.len()));
+            assert_eq!(coeffs[..count], expected[..count]);
         }
     }
 }
