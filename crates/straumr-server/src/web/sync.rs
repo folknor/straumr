@@ -1,13 +1,16 @@
 //! Synchronous handlers, layers and body producers. A thread that may block,
 //! the connection's own or a worker, runs them in place. Anything else hands
-//! them to a worker once per request.
+//! them to a worker, and what is nested in one stays there.
 use super::{
     App, ContextInfo, Incoming, Next, Packet, Producer, Reader, Reply, Request, Task, drive::BLOCK,
 };
 use crate::{BodyLimit, Response};
 use futures_lite::{future::block_on, io::Cursor};
 use std::{
+    cell::Cell,
     io::{self, Write},
+    marker::PhantomData,
+    num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -54,17 +57,63 @@ impl Workers {
             .ok()
             .map(|_| Permit(std::sync::Arc::<_>::clone(self)))
     }
-    /// Nested calls stay on the first worker and take no further permit.
-    fn run(
-        self: &Arc<Self>,
+    /// Run a synchronous part of a request: in place where the chain has
+    /// leave to block, otherwise on a worker of its own. Decided at the first
+    /// poll, because a layer can hand the future to another thread.
+    async fn run(
+        self: Arc<Self>,
         req: Request,
+        leave: Leave,
         job: impl FnOnce(Request) -> Reply + Send + 'static,
-    ) -> Task<Reply> {
-        if req.inline {
-            return Box::pin(async move { job(req) });
+    ) -> Reply {
+        if leave.holds() {
+            return job(req);
         }
-        launch(self.permit(), req, job)
+        let Some(permit) = self.permit() else {
+            return unavailable();
+        };
+        launch(permit, req, job).await
     }
+}
+fn unavailable() -> Reply {
+    Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into()
+}
+
+thread_local! {
+    /// The innermost [`scoped`] call of this thread that is still running.
+    static SCOPE: Cell<Option<NonZeroU64>> = const { Cell::new(None) };
+}
+/// Leave for a chain of layers to block: it holds on the thread of the
+/// [`scoped`] call that gave it, until that call returns. Moved to any other
+/// thread, or found again later on the same one, it is void.
+///
+/// The owner of the scope can still spend its own thread badly. A layer that
+/// drives a runtime of its own right there, and has the rest of the chain
+/// spawned on that, holds up this runtime as any blocking call would.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Leave(Option<NonZeroU64>);
+impl Leave {
+    /// That of the call in progress on this thread, if any.
+    pub fn here() -> Self {
+        Self(SCOPE.get())
+    }
+    fn holds(self) -> bool {
+        self.0.is_some() && self.0 == SCOPE.get()
+    }
+}
+/// Run `call` on a thread that belongs to it, and so may block: a connection's
+/// own, a worker, or that of somebody who called a blocking function.
+pub(crate) fn scoped<T>(call: impl FnOnce(Leave) -> T) -> T {
+    static IDS: AtomicU64 = AtomicU64::new(1);
+    struct Restore(Option<NonZeroU64>, PhantomData<*const ()>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPE.set(self.0);
+        }
+    }
+    let scope = NonZeroU64::new(IDS.fetch_add(1, Ordering::Relaxed));
+    let _outer = Restore(SCOPE.replace(scope), PhantomData);
+    call(Leave(scope))
 }
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -89,9 +138,12 @@ pub struct Threads(Arc<Pool>);
 struct Pool {
     idle_timeout: Duration,
     /// Threads waiting for work, each with the way to hand it some, newest
-    /// last.
+    /// last. One that waits and is not listed belongs to a [`Reserved`].
     spare: Mutex<Vec<(u64, mpsc::Sender<Job>)>>,
     ids: AtomicU64,
+    /// No thread can be started, as on a system that has run out of them.
+    #[cfg(test)]
+    barren: std::sync::atomic::AtomicBool,
 }
 impl Default for Threads {
     /// Idle threads end after ten seconds.
@@ -105,7 +157,13 @@ impl Threads {
             idle_timeout: idle_timeout.min(crate::time::MAX_OS_TIMEOUT),
             spare: Mutex::default(),
             ids: AtomicU64::new(0),
+            #[cfg(test)]
+            barren: false.into(),
         }))
+    }
+    #[cfg(test)]
+    pub(super) fn set_barren(&self, barren: bool) {
+        self.0.barren.store(barren, Ordering::Relaxed);
     }
     /// The process-wide default, for work no server drives.
     pub(crate) fn shared() -> Self {
@@ -115,66 +173,85 @@ impl Threads {
     fn spare(&self) -> MutexGuard<'_, Vec<(u64, mpsc::Sender<Job>)>> {
         self.0.spare.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Take an idle thread, or start one, without giving it anything to do
+    /// yet. Only that can fail.
+    pub(crate) fn reserve(&self) -> io::Result<Reserved> {
+        let spare = self.spare().pop();
+        let worker = match spare {
+            Some(worker) => worker,
+            None => self.start()?,
+        };
+        Ok(Reserved {
+            threads: self.clone(),
+            worker: Some(worker),
+        })
+    }
+    fn start(&self) -> io::Result<(u64, mpsc::Sender<Job>)> {
+        #[cfg(test)]
+        if self.0.barren.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        let (threads, own) = (self.clone(), tx.clone());
+        crate::spawn_named("straumr-worker", move || threads.work(id, &own, &rx))?;
+        Ok((id, tx))
+    }
     /// Hand `job` to an idle thread, or start one. When no thread can be
     /// started the job comes back unstarted with the error.
     pub(crate) fn submit(&self, job: Job) -> Result<(), (Job, io::Error)> {
-        let mut job = job;
-        {
-            // Sending under the lock tells a spare thread that times out
-            // whether it was picked.
-            let mut spare = self.spare();
-            while let Some((_, tx)) = spare.pop() {
-                match tx.send(job) {
-                    Ok(()) => return Ok(()),
-                    Err(mpsc::SendError(back)) => job = back,
-                }
+        match self.reserve() {
+            Ok(thread) => {
+                thread.run(job);
+                Ok(())
             }
-        }
-        // Handed over this way so that a failed spawn gives it back.
-        let first = Arc::new(Mutex::new(Some(job)));
-        let handed = Arc::clone(&first);
-        let threads = self.clone();
-        let spawned = crate::spawn_named("straumr-worker", move || {
-            let job = handed.lock().unwrap_or_else(PoisonError::into_inner).take();
-            drop(handed);
-            if let Some(job) = job {
-                threads.work(job);
-            }
-        });
-        match spawned {
-            Ok(_) => Ok(()),
-            Err(error) => match first.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                Some(job) => Err((job, error)),
-                // The thread started after all and took it.
-                None => Ok(()),
-            },
+            Err(error) => Err((job, error)),
         }
     }
     /// A thread of the pool: run jobs until none comes for a while. A
     /// panicking job ends its thread, which was in no idle list at the time.
-    fn work(self, mut job: Job) {
-        let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
+    fn work(self, id: u64, own: &mpsc::Sender<Job>, jobs: &mpsc::Receiver<Job>) {
+        /// Between looks at whether a reservation was given up. It keeps a
+        /// pool with no idle time at all from spinning.
+        const RESERVED: Duration = Duration::from_secs(1);
+        let mut wait = self.0.idle_timeout;
         loop {
-            job();
-            self.spare().push((id, tx.clone()));
-            job = match rx.recv_timeout(self.0.idle_timeout) {
-                Ok(job) => job,
-                Err(_) => {
-                    let mut spare = self.spare();
-                    match spare.iter().position(|(i, _)| *i == id) {
-                        Some(at) => {
-                            spare.remove(at);
-                            return;
-                        }
-                        // Picked just now: the job was sent under the lock.
-                        None => match rx.try_recv() {
-                            Ok(job) => job,
-                            Err(_) => return,
-                        },
-                    }
-                }
-            };
+            if let Ok(job) = jobs.recv_timeout(wait) {
+                job();
+                self.spare().push((id, own.clone()));
+                wait = self.0.idle_timeout;
+                continue;
+            }
+            let mut spare = self.spare();
+            if let Some(at) = spare.iter().position(|(i, _)| *i == id) {
+                spare.remove(at);
+                return;
+            }
+            // Reserved: its job is on the way, or it will be listed again.
+            wait = self.0.idle_timeout.max(RESERVED);
+        }
+    }
+}
+/// A thread that waits for one job. Dropped without one, it is idle again at
+/// once, and does not even wake up for it.
+pub(crate) struct Reserved {
+    threads: Threads,
+    worker: Option<(u64, mpsc::Sender<Job>)>,
+}
+impl Reserved {
+    pub fn run(mut self, job: Job) {
+        if let Some((_, tx)) = self.worker.take() {
+            // The thread cannot be gone: it ends only while it is listed as
+            // idle, or by the panic of a job it has.
+            let sent = tx.send(job).is_ok();
+            debug_assert!(sent, "a reserved thread ended");
+        }
+    }
+}
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.threads.spare().push(worker);
         }
     }
 }
@@ -213,88 +290,104 @@ pub(crate) struct Offload {
     pub ambient: Ambient,
 }
 impl Offload {
-    /// Reserve the worker before the head is sent. A 200 cannot be taken back
-    /// once its body turns out to have nobody to write it.
-    pub fn admit(self) -> Option<Admitted> {
-        Some(Admitted {
-            permit: self.workers.permit()?,
-            threads: self.threads,
-            info: self.info,
+    /// Reserve the worker before the head is sent, its place under the limit
+    /// and its thread. A 200 cannot be taken back once its body turns out to
+    /// have nobody to write it. [`WouldBlock`](io::ErrorKind::WouldBlock)
+    /// says that every place is taken.
+    pub fn admit(self) -> io::Result<Admitted> {
+        let permit = self.workers.permit().ok_or(io::ErrorKind::WouldBlock)?;
+        let thread = self
+            .threads
+            .reserve()
+            .inspect_err(|error| no_thread(&self.info, error))?;
+        Ok(Admitted {
+            thread,
+            permit,
             ambient: self.ambient,
         })
     }
 }
-/// An offload with its worker reserved, not started yet.
+/// An offload with its worker reserved, not started yet. Given up, the thread
+/// goes back first: whoever gets the place then finds it.
 pub(crate) struct Admitted {
+    thread: Reserved,
     permit: Permit,
-    threads: Threads,
-    info: ContextInfo,
     ambient: Ambient,
+}
+fn no_thread(info: &ContextInfo, error: &io::Error) {
+    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
+        id: info.id,
+        listener: info.listener,
+        phase: straumr_diagnostics::ServerPhase::Spawn,
+        kind: error.kind(),
+    });
 }
 
 /// A worker keeps its permit until the call returns, even if nobody waits.
-fn launch(
-    permit: Option<Permit>,
-    mut req: Request,
+async fn launch(
+    permit: Permit,
+    req: Request,
     job: impl FnOnce(Request) -> Reply + Send + 'static,
-) -> Task<Reply> {
+) -> Reply {
+    let threads = req.threads.clone().unwrap_or_else(Threads::shared);
+    let thread = match threads.reserve() {
+        Ok(thread) => thread,
+        Err(error) => {
+            no_thread(&req.info, &error);
+            return unavailable();
+        }
+    };
     let (tx, rx) = async_channel::bounded(1);
-    if let Some(permit) = permit {
-        req.inline = true;
-        let id = req.info.id;
-        let listener = req.info.listener;
-        let threads = req.threads.clone().unwrap_or_else(Threads::shared);
-        // Async handlers inside a synchronous layer still need their runtime.
-        let ambient = Ambient::here();
-        let work = move || {
-            if !tx.is_closed() {
-                let reply = catch_unwind(AssertUnwindSafe(|| job(req)));
-                // A keep-alive peer may issue its next request immediately.
-                drop(permit);
-                let panicked = reply.is_err();
-                let sent = tx.try_send(reply);
-                if panicked {
-                    if sent.is_err() {
-                        // The exchange went on without it, after a request
-                        // timeout for one, so nobody else can report this.
-                        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPanicked {
-                            id,
-                            listener,
-                            phase: straumr_diagnostics::ServerPhase::Handler,
-                        });
-                    }
-                    // Whatever the handler left in this thread's locals goes
-                    // with the thread. The panic itself has been handed on.
-                    resume_unwind(Box::new(()));
+    let (id, listener) = (req.info.id, req.info.listener);
+    // Async handlers inside a synchronous layer still need their runtime.
+    let ambient = Ambient::here();
+    let work = move || {
+        if !tx.is_closed() {
+            let reply = catch_unwind(AssertUnwindSafe(|| job(req)));
+            // A keep-alive peer may issue its next request immediately.
+            drop(permit);
+            let panicked = reply.is_err();
+            let sent = tx.try_send(reply);
+            if panicked {
+                if sent.is_err() {
+                    // The exchange went on without it, after a request
+                    // timeout for one, so nobody else can report this.
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPanicked {
+                        id,
+                        listener,
+                        phase: straumr_diagnostics::ServerPhase::Handler,
+                    });
                 }
+                // Whatever the handler left in this thread's locals goes
+                // with the thread. The panic itself has been handed on.
+                resume_unwind(Box::new(()));
             }
-        };
-        if let Err((_, error)) = threads.submit(Box::new(move || ambient.run(work))) {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
-                id,
-                listener,
-                phase: straumr_diagnostics::ServerPhase::Spawn,
-                kind: error.kind(),
-            });
         }
+    };
+    thread.run(Box::new(move || ambient.run(work)));
+    match rx.recv().await {
+        Ok(Ok(reply)) => reply,
+        // As if it had run in place, or been async: the panic belongs to
+        // the connection, which reports it and ends.
+        Ok(Err(panic)) => resume_unwind(panic),
+        // No worker ever ran it.
+        Err(_) => unavailable(),
     }
-    Box::pin(async move {
-        match rx.recv().await {
-            Ok(Ok(reply)) => reply,
-            // As if it had run in place, or been async: the panic belongs to
-            // the connection, which reports it and ends.
-            Ok(Err(panic)) => resume_unwind(panic),
-            // No worker ever ran it.
-            Err(_) => Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into(),
-        }
-    })
 }
 
 /// The rest of the chain, for a synchronous layer.
 pub struct SyncNext(Next);
 impl SyncNext {
+    /// Everything synchronous in the rest of the chain runs on this thread,
+    /// which waits for it in any case, and needs no further worker. Only an
+    /// async layer that moves the request to a task or thread of its own
+    /// takes it out of here.
     pub fn run(self, req: Request) -> Reply {
-        block_on(self.0.run(req))
+        scoped(|leave| {
+            let Self(mut next) = self;
+            next.leave = leave;
+            block_on(next.run(req))
+        })
     }
 }
 
@@ -303,7 +396,8 @@ impl App {
     /// [`Reply`], or an [`io::Result`] of either, so `?` works.
     ///
     /// On [`blocking::Server`](super::blocking::Server) it runs on the
-    /// connection's thread. Other drivers run it on a worker thread, up to
+    /// connection's thread, unless a layer has moved the request away from
+    /// it. Other drivers run it on a worker thread, up to
     /// [`max_workers`](Self::max_workers) at once, and answer 503 beyond that.
     ///
     /// ```
@@ -324,11 +418,32 @@ impl App {
         limit: BodyLimit,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) {
+        self.synchronous(method, path, limit, None, handler);
+    }
+    fn synchronous<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        slots: Option<Arc<Workers>>,
+        handler: impl Fn(Request) -> R + Send + Sync + 'static,
+    ) {
         let workers = std::sync::Arc::<_>::clone(&self.workers);
         let handler = Arc::new(handler);
-        let call = move |req| {
-            let handler = Arc::clone(&handler);
-            workers.run(req, move |req| handler(req).into())
+        let call = move |req, leave| -> Task<Reply> {
+            let (workers, handler) = (Arc::clone(&workers), Arc::clone(&handler));
+            let slots = slots.clone();
+            Box::pin(async move {
+                let slot = match slots.map(|slots| slots.permit()) {
+                    Some(None) => return unavailable(),
+                    slot => slot,
+                };
+                let job = move |req| {
+                    let _slot = slot;
+                    handler(req).into()
+                };
+                workers.run(req, leave, job).await
+            })
         };
         self.routes.insert_app(
             method,
@@ -353,20 +468,7 @@ impl App {
         handler: impl Fn(Request) -> Reply + Send + Sync + 'static,
     ) {
         let slots = Arc::new(Workers::new(parallel));
-        let workers = std::sync::Arc::<_>::clone(&self.workers);
-        let handler = Arc::new(handler);
-        self.route(method, path, limit, move |req| -> Task<Reply> {
-            let Some(slot) = slots.permit() else {
-                return Box::pin(async {
-                    Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into()
-                });
-            };
-            let handler = Arc::clone(&handler);
-            workers.run(req, move |req| {
-                let _slot = slot;
-                handler(req)
-            })
-        });
+        self.synchronous(method, path, limit, Some(slots), handler);
     }
     /// A layer written as a plain function. Call [`SyncNext::run`] for the
     /// reply of the remaining chain, or return early without it.
@@ -385,7 +487,9 @@ impl App {
     ///
     /// Outside [`blocking::Server`](super::blocking::Server) the rest of the
     /// request moves to one worker thread, under
-    /// [`max_workers`](Self::max_workers).
+    /// [`max_workers`](Self::max_workers). An async layer behind this one that
+    /// moves the request on, to a task of its own for one, moves it off that
+    /// thread: a synchronous handler then needs a worker of its own.
     pub fn sync_layer<R: Into<Reply>>(
         &mut self,
         layer: impl Fn(Request, SyncNext) -> R + Send + Sync + 'static,
@@ -393,20 +497,23 @@ impl App {
         let workers = std::sync::Arc::<_>::clone(&self.workers);
         let layer = Arc::new(layer);
         self.layers.push(Arc::new(move |req, next| {
-            let layer = Arc::clone(&layer);
-            workers.run(req, move |req| layer(req, SyncNext(next)).into())
+            let (workers, layer) = (Arc::clone(&workers), Arc::clone(&layer));
+            let leave = next.leave;
+            Box::pin(workers.run(req, leave, move |req| layer(req, SyncNext(next)).into()))
         }));
     }
     /// Maximum concurrent offloaded synchronous handlers, layers and body
     /// sources for this app. The blocking server runs synchronous handlers,
-    /// layers and uncompressed writers inline. The default is 256.
+    /// layers and uncompressed writers inline, but for requests that a layer
+    /// moves to another thread. The default is 256.
     pub fn max_workers(&mut self, limit: usize) {
         self.workers.limit.store(limit, Ordering::Relaxed);
     }
-    /// [`call`](Self::call) without an executor, on this thread.
-    pub fn call_blocking(&self, mut req: Request) -> Reply {
-        req.inline = true;
-        block_on(self.call(req))
+    /// [`call`](Self::call) without an executor, on this thread. Handlers and
+    /// layers that are synchronous run on it too and need no worker, as with
+    /// [`SyncNext::run`].
+    pub fn call_blocking(&self, req: Request) -> Reply {
+        scoped(|leave| block_on(self.serve(req, leave)))
     }
 }
 
@@ -472,11 +579,10 @@ impl Write for PipeWriter {
     }
 }
 /// Run a producer on a pooled thread, one block ahead of the reader.
-pub(super) fn pipe(producer: Producer, admitted: Admitted) -> io::Result<Reader> {
+pub(super) fn pipe(producer: Producer, admitted: Admitted) -> Reader {
     let Admitted {
+        thread,
         permit,
-        threads,
-        info,
         ambient,
     } = admitted;
     let (tx, rx) = async_channel::bounded(1);
@@ -496,23 +602,15 @@ pub(super) fn pipe(producer: Producer, admitted: Admitted) -> io::Result<Reader>
         drop(permit);
         drop(out.tx.send_blocking(end.map(|()| Vec::new())));
     };
-    if let Err((_, error)) = threads.submit(Box::new(move || ambient.run(work))) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
-            id: info.id,
-            listener: info.listener,
-            phase: straumr_diagnostics::ServerPhase::Spawn,
-            kind: error.kind(),
-        });
-        return Err(error);
-    }
-    Ok(Box::new(Incoming {
+    thread.run(Box::new(move || ambient.run(work)));
+    Box::new(Incoming {
         back: Some(back_tx),
         pull: false,
         data: Box::pin(rx),
         pending: false,
         ended: false,
         current: Cursor::new(Vec::new()),
-    }))
+    })
 }
 
 pub(super) struct FailedReader(pub(super) io::ErrorKind);
@@ -622,6 +720,125 @@ mod tests {
                 assert_eq!(rx.recv().unwrap(), called.map(|rt| rt.handle().id()));
             }
         }
+    }
+
+    /// A runtime may drive its tasks on a thread that once was allowed to
+    /// block, but no longer is.
+    #[test]
+    fn leave_to_block_ends_with_the_call_that_gave_it() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::default();
+        app.layer(|req, next| async move {
+            drop(tokio::spawn(next.run(req)));
+            Response::new(FinalStatus::NO_CONTENT).into()
+        });
+        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
+            tx.send(seen().0).unwrap();
+            Response::new(FinalStatus::OK)
+        });
+        let ran_on = runtime().block_on(async {
+            app.call_blocking(Request::new(head(), Vec::new()));
+            loop {
+                tokio::task::yield_now().await;
+                if let Ok(thread) = rx.try_recv() {
+                    break thread;
+                }
+            }
+        });
+        assert_ne!(ran_on, std::thread::current().id());
+    }
+
+    #[test]
+    fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
+        let threads = Threads::new(Duration::ZERO);
+        let reserved = threads.reserve().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(threads.spare().is_empty());
+        let (tx, rx) = mpsc::channel();
+        reserved.run(Box::new(move || tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&threads.0) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "still there");
+            std::thread::yield_now();
+        }
+        assert!(threads.spare().is_empty());
+    }
+
+    #[test]
+    fn a_thread_reserved_in_vain_is_free_again_at_once() {
+        let threads = Threads::new(Duration::from_secs(60));
+        let reserved = threads.reserve().unwrap();
+        threads.set_barren(true);
+        assert!(threads.reserve().is_err());
+        drop(reserved);
+        let (tx, rx) = mpsc::channel();
+        let again = threads.reserve().expect("the same thread");
+        again.run(Box::new(move || tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    /// Whether a layer passes on the request it got or another like it, the
+    /// limit is that of the app that is called.
+    #[test]
+    fn another_app_is_called_under_its_own_limit() {
+        let mut inner = App::default();
+        inner.max_workers(0);
+        inner.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
+            Response::new(FinalStatus::OK)
+        });
+        inner.route(Method::POST, "/", BodyLimit(0), |_| async {
+            Reply::writer(Response::new(FinalStatus::OK), None, |_| {
+                panic!("no worker")
+            })
+        });
+        let inner = Arc::new(inner);
+        let mut outer = App::default();
+        outer.sync_layer(move |req, _| match req.head.view().header("x-lend") {
+            Some(_) => inner.call_blocking(req),
+            None => block_on(inner.call(req)),
+        });
+        let ask = |line: &str| {
+            let wire = format!("{line} / HTTP/1.1\r\nHost: a\r\n");
+            let ask = |more: &str| {
+                let out = block_on(outer.exchange(
+                    format!("{wire}{more}\r\n").as_bytes(),
+                    crate::web::Config::default(),
+                ));
+                String::from_utf8(out.unwrap()).unwrap()
+            };
+            (ask(""), ask("X-Lend: 1\r\n"))
+        };
+        let (counted, lent) = ask("GET");
+        assert!(counted.starts_with("HTTP/1.1 503"), "{counted}");
+        assert!(lent.starts_with("HTTP/1.1 200"), "{lent}");
+        // So is the body of a reply that is passed on.
+        let (counted, lent) = ask("POST");
+        assert!(counted.starts_with("HTTP/1.1 503"), "{counted}");
+        assert!(lent.starts_with("HTTP/1.1 503"), "{lent}");
+    }
+
+    #[test]
+    fn a_route_slot_is_taken_when_the_handler_is_due() {
+        let held = std::sync::atomic::AtomicBool::new(true);
+        let mut app = App::default();
+        app.layer(move |req, next| {
+            let hold = held.swap(false, Ordering::Relaxed);
+            async move {
+                let rest = next.run(req);
+                if hold {
+                    futures_lite::future::pending::<()>().await;
+                }
+                rest.await
+            }
+        });
+        app.sync_route(Method::GET, "/", BodyLimit(0), 1, |_| {
+            Response::new(FinalStatus::OK).into()
+        });
+        let mut held = Box::pin(app.call(Request::new(head(), Vec::new())));
+        assert!(block_on(futures_lite::future::poll_once(&mut held)).is_none());
+        let reply = app.call_blocking(Request::new(head(), Vec::new()));
+        assert_eq!(reply.response().status(), 200);
     }
 
     #[test]

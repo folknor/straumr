@@ -644,7 +644,8 @@ impl Server {
         let threads = Threads::new(self.worker_idle_timeout);
         let mut id = 0u64;
         tokio::pin!(shutdown);
-        let mut pending = AdmissionQueue::new(self.admission);
+        let mut pending =
+            AdmissionQueue::new(self.admission, self.config.transport.connection_timeout);
         let mut retries = vec![AcceptBackoff::default(); listeners.len()];
         let mut cursor = 0;
         let result = loop {

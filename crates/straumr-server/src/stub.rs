@@ -352,6 +352,7 @@ impl Stub {
                             straumr_diagnostics::Event::ServerStubFailed { kind: error.kind() }
                         );
                     }
+                    || {}
                 })
                 .map(drop)
         })?;

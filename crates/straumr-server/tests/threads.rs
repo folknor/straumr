@@ -989,3 +989,146 @@ fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
     assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
     server.finish();
 }
+
+#[test]
+fn connection_timeout_ends_the_waits_of_a_silent_peer() {
+    use straumr_server::blocking::{Cancelled, FailureCause};
+    let (tx, events) = mpsc::sync_channel(8);
+    let mut server = Server::new(parked(std::sync::Arc::default())).with_events(tx);
+    server.config.transport.connection_timeout = Some(SHORT * 2);
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 1;
+    server.admission.admission_timeout = Duration::from_secs(3600);
+    let server = Running::start(server);
+    let mut session = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    let start = Instant::now();
+    // The session never uses its stream again.
+    assert!(session.read().is_err());
+    assert!(start.elapsed() < TIME / 2, "the session outlived its time");
+    assert!(matches!(
+        events.recv_timeout(TIME).unwrap(),
+        ListenerEvent::Failure {
+            phase: Phase::Connection,
+            cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
+            ..
+        }
+    ));
+    // Its slot is free again.
+    drop(straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap());
+    server.finish();
+}
+
+#[test]
+fn connection_timeout_ends_the_wait_for_a_slot() {
+    let mut app = App::default();
+    let (entered, seen) = mpsc::channel();
+    app.blocking_route(
+        straumr_server::Method::GET,
+        "/hold",
+        BodyLimit(0),
+        move |req| {
+            entered.send(()).unwrap();
+            // Nobody can interrupt this, so the slot stays taken.
+            assert!(req.info.wait_stop(TIME * 2));
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        },
+    );
+    let (tx, events) = mpsc::sync_channel(8);
+    let mut server = Server::new(app).with_events(tx);
+    server.config.transport.connection_timeout = Some(SHORT);
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 1;
+    server.admission.admission_timeout = Duration::from_secs(3600);
+    let server = Running::start(server);
+    let mut busy = server.connect();
+    busy.write_all(&get("/hold")).unwrap();
+    seen.recv_timeout(TIME).unwrap();
+    let mut waiting = server.connect();
+    assert_eq!(waiting.read(&mut [0; 8]).unwrap(), 0);
+    assert!(matches!(
+        events.recv_timeout(TIME).unwrap(),
+        ListenerEvent::Rejected { id: 2, .. }
+    ));
+    server.finish();
+}
+
+/// The connection's thread is a different one after each wait, and may block
+/// every time.
+#[test]
+fn the_blocking_server_needs_no_worker_whatever_thread_it_is_on() {
+    let mut app = App::default();
+    app.max_workers(0);
+    app.sync_layer(|req, next| next.run(req));
+    app.layer(|req, next| async move { next.run(req).await });
+    app.sync_layer(|req, next| next.run(req));
+    app.blocking_route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(10),
+        |req| -> io::Result<Response> {
+            Ok(Response::new(straumr_server::FinalStatus::OK)
+                .body(req.body.blocking().collect(BodyLimit(10))?))
+        },
+    );
+    let server = Running::start(Server::new(app));
+    let mut peer = server.connect();
+    for (request, status) in [
+        (
+            &b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"[..],
+            "200",
+        ),
+        (
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
+            "200",
+        ),
+        (b"GET /missing HTTP/1.1\r\nHost: a\r\n\r\n", "404"),
+        (
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc",
+            "200",
+        ),
+    ] {
+        thread::sleep(Duration::from_millis(30));
+        peer.write_all(request).unwrap();
+        let reply = head(&mut peer);
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status}")), "{reply}");
+    }
+    peer.read_exact(&mut [0; 3]).unwrap();
+    server.finish();
+}
+
+/// Also without a listener, and on a stream of the caller's own.
+#[test]
+fn a_silent_source_ends_with_its_budget_or_the_connection() {
+    use straumr_server::web::{Config, ContextInfo, serve_connection};
+    for (silence, total) in [(SHORT, None), (TIME * 4, Some(SHORT))] {
+        let mut app = App::default();
+        app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+            Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, Silent)
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.write_all(&get("/")).unwrap();
+        let mut cfg = Config {
+            silence,
+            ..Config::default()
+        };
+        cfg.transport.connection_timeout = total;
+        let start = Instant::now();
+        let stream = listener.accept().unwrap().0;
+        let error = serve_connection(stream, &app, cfg, ContextInfo::default())
+            .err()
+            .expect("the source never ends");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() >= SHORT && start.elapsed() < TIME);
+    }
+}
+struct Silent;
+impl futures_lite::AsyncRead for Silent {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+}

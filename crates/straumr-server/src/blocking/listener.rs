@@ -278,6 +278,12 @@ impl ShutdownHandle {
         evicted.len()
     }
 
+    /// Whether a stop or an eviction shut the read side of this connection.
+    pub(crate) fn woken(&self, id: u64) -> bool {
+        let state = self.lock();
+        state.stopped.is_some() || state.active.get(&id).is_some_and(|e| e.evicted)
+    }
+
     pub fn active(&self) -> usize {
         self.lock().active.len()
     }
@@ -492,8 +498,14 @@ impl Slot {
 
     /// Whether a stop or an eviction shut the read side of a socket.
     pub fn woken(&self) -> bool {
-        let state = self.stop().lock();
-        state.stopped.is_some() || state.active.get(&self.id).is_some_and(|e| e.evicted)
+        self.stop().woken(self.id)
+    }
+    /// The handle to ask [`ShutdownHandle::woken`] once the slot may belong to
+    /// another thread. Holding on to the slot itself would keep it taken, and
+    /// could hide a panic over there from its last owner.
+    #[cfg(feature = "web")]
+    pub fn handle(&self) -> ShutdownHandle {
+        self.stop().clone()
     }
 
     pub fn stopping(&self) -> bool {
@@ -640,6 +652,7 @@ impl Server {
                 Err(error) if !slot.stopping() => slot.failure(slot.current(), error),
                 Err(_) => {}
             }
+            || {}
         })
     }
 
@@ -648,8 +661,7 @@ impl Server {
         let listen = Listen {
             sources: vec![Source::Tcp(self.listener, self.security)],
             events: self.events,
-            tcp: config.transport.tcp,
-            write_timeout: config.transport.write_timeout,
+            transport: config.transport,
             admission: config.admission,
         };
         (listen, config)
@@ -676,16 +688,18 @@ struct Waiting {
 pub(crate) struct Listen {
     pub sources: Vec<Source>,
     pub events: Events,
-    pub tcp: crate::TcpOptions,
-    pub write_timeout: Duration,
+    pub transport: crate::TransportConfig,
     pub admission: crate::Admission,
 }
 
 impl Listen {
     /// Run until stopped, then drain. Returns the connections left over.
-    pub fn serve(
+    /// Each connection gets a thread for `run` and then for what that returns,
+    /// which may take the slot along to other threads: this one has let go of
+    /// it by then. The last to hold it reports a panic, so nobody else may.
+    pub fn serve<N: FnOnce()>(
         self,
-        run: impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static,
+        run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<usize> {
         let stop = self.events.stop.clone();
         let _guard = Guard(stop.clone());
@@ -707,8 +721,11 @@ impl Listen {
         result.map(|()| survivors)
     }
 
-    fn accept(&self, run: impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static) -> io::Result<()> {
-        let mut waiting = AdmissionQueue::new(self.admission);
+    fn accept<N: FnOnce()>(
+        &self,
+        run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        let mut waiting = AdmissionQueue::new(self.admission, self.transport.connection_timeout);
         let result = self.accept_loop(&Arc::new(run), &mut waiting);
         for peer in waiting.drain() {
             self.reject(peer.id, peer.origin.peer);
@@ -716,9 +733,9 @@ impl Listen {
         result
     }
 
-    fn accept_loop(
+    fn accept_loop<N: FnOnce()>(
         &self,
-        run: &Arc<impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static>,
+        run: &Arc<impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static>,
         waiting: &mut AdmissionQueue<Waiting>,
     ) -> io::Result<()> {
         for bound in &self.sources {
@@ -744,15 +761,17 @@ impl Listen {
         };
         while stop.lock().stopped.is_none() {
             loop {
+                // Counted first: that may wait for a lock, and nobody whose
+                // time is up meanwhile may be let in.
+                let free = self.admission.max_connections.saturating_sub(stop.active());
                 for peer in waiting.expire(stop.now()) {
                     self.reject(peer.id, peer.origin.peer);
                 }
-                let free = self.admission.max_connections.saturating_sub(stop.active());
                 let Some(peer) = waiting.admit(free) else {
                     break;
                 };
                 // Only this loop adds slots. Workers can only release them.
-                let blocked = self.admit(peer, run);
+                let blocked = self.admit(peer, run, waiting);
                 debug_assert!(blocked.is_none());
             }
             let count = stop.evict(waiting, self.admission.max_connections);
@@ -789,7 +808,7 @@ impl Listen {
                 let origin_start = origin.start;
                 let mut next = Some(Waiting { id, socket, origin });
                 if waiting.is_empty() {
-                    next = next.and_then(|peer| self.admit(peer, run));
+                    next = next.and_then(|peer| self.admit(peer, run, waiting));
                 }
                 if let Some(next) = next
                     && waiting.push(origin_start, next).is_err()
@@ -799,7 +818,7 @@ impl Listen {
             }
             if quiet {
                 #[cfg(not(any(unix, windows)))]
-                stop.pause(self.admission.accept_poll_interval.get());
+                self.pause(self.admission.accept_poll_interval.get(), waiting);
                 #[cfg(any(unix, windows))]
                 {
                     let now = stop.now();
@@ -855,6 +874,15 @@ impl Listen {
         Ok(())
     }
 
+    /// Pause the accept loop, but not past the end of anybody's wait.
+    fn pause(&self, delay: Duration, waiting: &AdmissionQueue<Waiting>) {
+        let stop = &self.events.stop;
+        let delay = waiting
+            .next_deadline(stop.now())
+            .map_or(delay, |left| left.min(delay));
+        stop.pause(delay);
+    }
+
     fn reject(&self, id: u64, peer: Peer) {
         let rejected = &self.events.stop.0.rejected;
         let total = rejected.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -863,10 +891,11 @@ impl Listen {
     }
 
     /// Start a connection. Hands the peer back while there is no slot.
-    fn admit(
+    fn admit<N: FnOnce()>(
         &self,
         peer: Waiting,
-        run: &Arc<impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static>,
+        run: &Arc<impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static>,
+        waiting: &AdmissionQueue<Waiting>,
     ) -> Option<Waiting> {
         {
             let mut state = self.events.stop.lock();
@@ -905,10 +934,11 @@ impl Listen {
             events: self.events.clone(),
             phase: Mutex::new(Phase::Setup),
         };
-        if let Err(error) = slot.socket().setup(self.tcp, self.write_timeout) {
+        let transport = &self.transport;
+        if let Err(error) = slot.socket().setup(transport.tcp, transport.write_timeout) {
             slot.failure(Phase::Setup, error);
             drop(slot);
-            self.events.stop.pause(self.admission.accept_retry);
+            self.pause(self.admission.accept_retry, waiting);
             return None;
         }
         let peer = origin.peer;
@@ -918,7 +948,10 @@ impl Listen {
             // Drop application state before releasing registration on unwind too.
             let slot = Arc::new(slot);
             let worker = worker;
-            worker(&slot, origin);
+            let then = worker(&slot, origin);
+            drop(worker);
+            drop(slot);
+            then();
         });
         if let Err(error) = spawned {
             self.events.emit(ListenerEvent::Failure {
@@ -929,7 +962,7 @@ impl Listen {
                 cause: FailureCause::Internal,
                 error,
             });
-            self.events.stop.pause(self.admission.accept_retry);
+            self.pause(self.admission.accept_retry, waiting);
         }
         None
     }

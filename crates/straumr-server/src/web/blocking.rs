@@ -51,13 +51,13 @@
 use super::{
     App, Body, Config, ContextInfo, Reply, Request, Source, Upgrade, Upgraded,
     drive::{Wire, drive},
-    park::{Poller, Reason},
+    park::{Poller, Times},
 };
 use crate::{
     ServerConn,
     blocking::{
-        BodyError, ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
-        endpoint::{self, Endpoint, Security},
+        BodyError, Cancelled, ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
+        endpoint::{self, Security},
         listener::{Events, Listen, Origin, Slot},
         transport::{Socket, Transport},
     },
@@ -213,11 +213,13 @@ impl Server {
         let result = Listen {
             sources: self.places,
             events: self.events,
-            tcp: self.config.transport.tcp,
-            write_timeout: self.config.transport.write_timeout,
+            transport: self.config.transport,
             admission: self.admission,
         }
-        .serve(move |slot, origin| worker.start(slot, origin));
+        .serve(move |slot, origin| {
+            let connection = worker.start(slot, origin);
+            move || connection.run()
+        });
         poller.finish();
         drop(watcher.join());
         result
@@ -235,8 +237,9 @@ struct Worker {
 }
 
 impl Worker {
-    /// Serve a connection that was just admitted, on its first thread.
-    fn start(self: &Arc<Self>, slot: &Arc<Slot>, origin: Origin) {
+    /// A connection that was just admitted, to be run on its first thread. It
+    /// holds the slot itself from here on, wherever it goes.
+    fn start(self: &Arc<Self>, slot: &Arc<Slot>, origin: Origin) -> Exec {
         let cell = Arc::new(ParkCell::default());
         let (worker, owned, inner) = (
             std::sync::Arc::<_>::clone(self),
@@ -256,13 +259,19 @@ impl Worker {
             future,
             cell,
             poller: std::sync::Arc::<_>::clone(&self.poller),
-            key: slot.id,
+            slot: std::sync::Arc::<_>::clone(slot),
         }
-        .run(None);
     }
 
     async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> io::Result<()> {
-        let link = Socket::open(slot, self.config.transport, self.admission, origin.start)?;
+        let link = Socket::open(
+            slot,
+            self.config.transport,
+            self.admission,
+            origin.start,
+            self.config.silence,
+        )?;
+        let (total, read_slice) = (link.total(), link.io.read_slice());
         let mut info = ContextInfo {
             peer: origin.peer,
             id: slot.id,
@@ -274,19 +283,11 @@ impl Worker {
             tls: link.stream.info().cloned(),
             ..ContextInfo::default()
         };
-        let read_slice = self
-            .config
-            .transport
-            .read_slice
-            .get()
-            .min(crate::time::MAX_OS_TIMEOUT);
         let mut wire = Direct {
             link: Some(link),
             head: true,
             cell,
             idle_buffer_timeout: self.config.idle_buffer_timeout,
-            silence: self.config.silence,
-            read_slice,
         };
         let done = drive(&mut wire, &self.app, self.config, &mut info, &self.threads).await?;
         let Some((leftover, upgrade)) = done else {
@@ -318,7 +319,8 @@ impl Worker {
                     poller: Arc::downgrade(&self.poller),
                 };
                 let session = open(up(stream), notify)?;
-                parked(slot, session, rung, cell).await
+                let clock = self.config.transport.clocks.monotonic;
+                parked(slot, session, rung, cell, (total, clock)).await
             }
             Upgrade::State(_) => unreachable!("refused before the 101"),
         }
@@ -326,39 +328,51 @@ impl Worker {
 }
 
 /// Call a session whenever it has something to do, and park it in between.
+/// It holds the stream, so the time of the connection is watched here as well.
 async fn parked(
     slot: &Slot,
     mut session: Box<dyn Session>,
     rung: Arc<AtomicBool>,
     cell: &ParkCell,
+    (end, clock): (Deadline, fn() -> Instant),
 ) -> io::Result<()> {
     let mut event = Event::Readable;
     let mut told = false;
+    // What there is to tell without waiting, whatever a wake was for.
+    let due = |told: &mut bool| {
+        if !*told && slot.stopping() {
+            *told = true;
+            Some(Event::Stopping)
+        } else {
+            rung.swap(false, Ordering::AcqRel)
+                .then_some(Event::Notified)
+        }
+    };
+    let in_time = || {
+        end.left(clock())
+            .inspect_err(|_| slot.phase(Phase::Connection))
+            .map_err(|_| Cancelled::ConnectionDeadline)
+    };
     loop {
+        in_time()?;
         if let Next::Close = session.on(event)? {
             return Ok(());
         }
-        if !told && slot.stopping() {
-            told = true;
-            event = Event::Stopping;
-            continue;
-        }
-        if rung.swap(false, Ordering::AcqRel) {
-            event = Event::Notified;
-            continue;
-        }
-        let ask = Ask {
-            socket: slot.socket().clone(),
-            deadline: None,
-            rung: Some(std::sync::Arc::<_>::clone(&rung)),
-        };
-        event = match Parking::new(cell, ask).await {
-            Reason::Stopping if !told => {
-                told = true;
-                Event::Stopping
-            }
-            Reason::Notified if rung.swap(false, Ordering::AcqRel) => Event::Notified,
-            _ => Event::Readable,
+        event = if let Some(event) = due(&mut told) {
+            event
+        } else {
+            // The call took its time. No need to find another thread to say so.
+            in_time()?;
+            let ask = Ask {
+                times: Times {
+                    wake: None,
+                    end: end.end(),
+                },
+                rung: Some(std::sync::Arc::<_>::clone(&rung)),
+                told,
+            };
+            Parking(cell, Some(ask)).await;
+            due(&mut told).unwrap_or(Event::Readable)
         };
     }
 }
@@ -367,7 +381,8 @@ async fn parked(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// The peer sent something, or went away. The first call is one of
-    /// these too, for what came with the upgrade.
+    /// these too, for what came with the upgrade. Now and then there is
+    /// nothing to read after all.
     Readable,
     /// Somebody rang its [`Notify`].
     Notified,
@@ -420,46 +435,31 @@ impl Notify {
 
 /// What a connection that waits asks of its executor.
 struct Ask {
-    socket: Endpoint,
-    deadline: Option<Instant>,
-    /// Rung while it was being parked.
+    times: Times,
+    /// Whatever ended the wait before it began: this was rung, or the
+    /// connection was woken by a stop or an eviction it has not been `told` of.
     rung: Option<Arc<AtomicBool>>,
+    told: bool,
 }
 #[derive(Default)]
-struct ParkCell(Mutex<Parks>);
-#[derive(Default)]
-struct Parks {
-    ask: Option<Ask>,
-    reason: Option<Reason>,
-}
+struct ParkCell(Mutex<Option<Ask>>);
 impl ParkCell {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Parks> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Ask>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 /// Pending once, while the connection waits on the poller, which then hands
 /// it to a thread again.
-struct Parking<'a> {
-    cell: &'a ParkCell,
-    ask: Option<Ask>,
-}
-impl<'a> Parking<'a> {
-    fn new(cell: &'a ParkCell, ask: Ask) -> Self {
-        Self {
-            cell,
-            ask: Some(ask),
-        }
-    }
-}
+struct Parking<'a>(&'a ParkCell, Option<Ask>);
 impl Future for Parking<'_> {
-    type Output = Reason;
-    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Reason> {
-        match self.ask.take() {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        match self.1.take() {
             Some(ask) => {
-                self.cell.lock().ask = Some(ask);
+                *self.0.lock() = Some(ask);
                 Poll::Pending
             }
-            None => Poll::Ready(self.cell.lock().reason.take().unwrap_or(Reason::Ready)),
+            None => Poll::Ready(()),
         }
     }
 }
@@ -471,11 +471,24 @@ struct Exec {
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
     cell: Arc<ParkCell>,
     poller: Arc<Poller>,
-    key: u64,
+    // Dropped last, like the reference of every worker.
+    slot: Arc<Slot>,
 }
-struct Signal {
+pub(super) struct Signal {
     thread: thread::Thread,
     woken: AtomicBool,
+}
+impl Signal {
+    pub(super) fn here() -> Arc<Self> {
+        Arc::new(Self {
+            thread: thread::current(),
+            woken: AtomicBool::new(false),
+        })
+    }
+    /// Whether it was woken since the last time this was asked.
+    pub(super) fn take(&self) -> bool {
+        self.woken.swap(false, Ordering::AcqRel)
+    }
 }
 impl Wake for Signal {
     fn wake(self: Arc<Self>) {
@@ -487,46 +500,46 @@ impl Wake for Signal {
     }
 }
 impl Exec {
-    fn run(mut self, reason: Option<Reason>) {
-        if reason.is_some() {
-            self.cell.lock().reason = reason;
-        }
-        let signal = Arc::new(Signal {
-            thread: thread::current(),
-            woken: AtomicBool::new(false),
-        });
+    /// The connection owns the thread for as long as this takes, so its
+    /// synchronous code may run in place.
+    fn run(self) {
+        super::sync::scoped(|_| self.advance());
+    }
+    fn advance(mut self) {
+        let signal = Signal::here();
         let waker = Waker::from(std::sync::Arc::<_>::clone(&signal));
         let mut cx = Context::from_waker(&waker);
         loop {
             if self.future.as_mut().poll(&mut cx).is_ready() {
                 return;
             }
-            let ask = self.cell.lock().ask.take();
-            if let Some(Ask {
-                socket,
-                deadline,
-                rung,
-            }) = ask
-            {
-                let (poller, key) = (std::sync::Arc::<_>::clone(&self.poller), self.key);
+            let ask = self.cell.lock().take();
+            if let Some(Ask { times, rung, told }) = ask {
+                let poller = std::sync::Arc::<_>::clone(&self.poller);
+                let (id, handle) = (self.slot.id, self.slot.handle());
                 poller.park(
-                    key,
-                    socket,
-                    deadline,
-                    Box::new(move |why| self.run(Some(why))),
+                    id,
+                    self.slot.socket().clone(),
+                    times,
+                    Box::new(move |_| self.run()),
                 );
-                if rung.is_some_and(|rung| rung.load(Ordering::Acquire)) {
-                    poller.notify(key);
+                // Whoever came before the registration found nobody to wake.
+                // By now another thread may have the connection, and at worst
+                // it is woken once for nothing.
+                if rung.is_some_and(|rung| rung.load(Ordering::Acquire))
+                    || (!told && handle.woken(id))
+                {
+                    poller.notify(id);
                 }
                 return;
             }
-            if !signal.woken.swap(false, Ordering::AcqRel) {
+            if !signal.take() {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerExecutorFallback {
-                    id: self.key,
+                    id: self.slot.id,
                 });
                 loop {
                     thread::park();
-                    if signal.woken.swap(false, Ordering::AcqRel) {
+                    if signal.take() {
                         break;
                     }
                 }
@@ -542,8 +555,6 @@ struct Direct<'a> {
     head: bool,
     cell: &'a ParkCell,
     idle_buffer_timeout: Duration,
-    silence: Duration,
-    read_slice: Duration,
 }
 impl Direct<'_> {
     fn link(&mut self) -> &mut Socket<Transport> {
@@ -582,16 +593,16 @@ impl Wire for Direct<'_> {
                 shrink();
                 shrink_at = None;
             }
-            let deadline = [d.end(), shrink_at, self.link().connection_end()]
-                .into_iter()
-                .flatten()
-                .min();
+            let ends = [d.end(), self.link().total().end()];
             let ask = Ask {
-                socket: self.slot().socket().clone(),
-                deadline,
+                times: Times {
+                    wake: shrink_at,
+                    end: ends.into_iter().flatten().min(),
+                },
                 rung: None,
+                told: false,
             };
-            Parking::new(self.cell, ask).await;
+            Parking(self.cell, Some(ask)).await;
         }
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
@@ -609,24 +620,7 @@ impl Wire for Direct<'_> {
                 }
             }
         }
-        let deadline = Deadline::new(self.link().now(), self.silence);
-        let signal = Arc::new(Signal {
-            thread: thread::current(),
-            woken: AtomicBool::new(false),
-        });
-        let waker = Waker::from(std::sync::Arc::<_>::clone(&signal));
-        let mut cx = Context::from_waker(&waker);
-        let reader = r.reader();
-        loop {
-            let link = self.link();
-            let left = deadline.left(link.now())?.min(link.remaining()?);
-            if let Poll::Ready(result) = Pin::new(&mut **reader).poll_read(&mut cx, b) {
-                return result;
-            }
-            if !signal.woken.swap(false, Ordering::AcqRel) {
-                thread::park_timeout(left.min(self.read_slice));
-            }
-        }
+        self.link().pull(r, b)
     }
     async fn exchange(
         &mut self,
@@ -655,7 +649,7 @@ impl Wire for Direct<'_> {
             Box::new(Borrowed(std::sync::Arc::<_>::clone(&lease.0))),
             state,
         );
-        let reply = app.call(req).await;
+        let reply = app.serve(req, self.leave()).await;
         let upload = lease.recall().expect("lent above");
         self.link = Some(upload.link);
         *c = upload.conn;

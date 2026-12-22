@@ -99,8 +99,6 @@ pub struct Request {
     pub body: Body,
     pub info: ContextInfo,
     pub params: Params,
-    /// This thread may block: it is the connection's own or a worker.
-    inline: bool,
     route_unknown_expectations: bool,
     /// Where offloaded work runs: the serving driver's, or one set by the
     /// caller. None means the process-wide default.
@@ -123,7 +121,6 @@ impl Request {
             body: Body::from(data),
             info: ContextInfo::default(),
             params: Params::default(),
-            inline: false,
             route_unknown_expectations: false,
             threads: None,
         }

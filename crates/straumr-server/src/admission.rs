@@ -30,8 +30,13 @@ pub(crate) struct AdmissionQueue<T> {
 }
 
 impl<T> AdmissionQueue<T> {
-    pub(crate) fn new(config: Admission) -> Self {
-        let capacity = if config.max_connections == 0 || config.admission_timeout.is_zero() {
+    /// Both budgets count from acceptance, so whichever is shorter ends the
+    /// wait, and the oldest waiter is always the next to expire.
+    pub(crate) fn new(config: Admission, connection_timeout: Option<Duration>) -> Self {
+        let timeout = connection_timeout.map_or(config.admission_timeout, |total| {
+            total.min(config.admission_timeout)
+        });
+        let capacity = if config.max_connections == 0 || timeout.is_zero() {
             0
         } else {
             config.max_pending
@@ -39,7 +44,7 @@ impl<T> AdmissionQueue<T> {
         Self {
             waiting: VecDeque::new(),
             capacity,
-            timeout: config.admission_timeout,
+            timeout,
         }
     }
 
@@ -115,20 +120,26 @@ mod tests {
     fn queue_is_bounded_fifo_and_expires_at_deadline() {
         let now = Instant::now();
         let step = Duration::from_millis(10);
-        let mut queue = AdmissionQueue::new(Admission {
-            max_connections: 1,
-            max_pending: 2,
-            admission_timeout: step * 2,
-            ..Admission::default()
-        });
-        assert_eq!(queue.push(now, 1), Ok(()));
-        assert_eq!(queue.push(now + step, 2), Ok(()));
-        assert_eq!(queue.push(now + step, 3), Err(3));
-        assert_eq!(queue.evict_wanted(1), 1);
-        assert_eq!(queue.admit(0), None);
-        assert_eq!(queue.next_deadline(now + step), Some(step));
-        assert_eq!(queue.expire(now + step * 2).collect::<Vec<_>>(), [1]);
-        assert_eq!(queue.admit(1), Some(2));
+        // The shorter budget counts, whichever it is.
+        for (admission, connection) in [(2, None), (2, Some(3)), (3, Some(2))] {
+            let config = Admission {
+                max_connections: 1,
+                max_pending: 2,
+                admission_timeout: step * admission,
+                ..Admission::default()
+            };
+            let mut queue = AdmissionQueue::new(config, connection.map(|n| step * n));
+            assert_eq!(queue.push(now, 1), Ok(()));
+            assert_eq!(queue.push(now + step, 2), Ok(()));
+            assert_eq!(queue.push(now + step, 3), Err(3));
+            assert_eq!(queue.evict_wanted(1), 1);
+            assert_eq!(queue.admit(0), None);
+            assert_eq!(queue.next_deadline(now + step), Some(step));
+            assert_eq!(queue.expire(now + step * 2).collect::<Vec<_>>(), [1]);
+            assert_eq!(queue.admit(1), Some(2));
+        }
+        let mut queue = AdmissionQueue::new(Admission::default(), Some(Duration::ZERO));
+        assert_eq!(queue.push(now, 1), Err(1));
     }
 
     #[test]

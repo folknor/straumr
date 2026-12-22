@@ -12,7 +12,14 @@ use crate::{
 };
 use futures_lite::future::{block_on, or};
 use futures_lite::{AsyncReadExt, io::Cursor};
-use std::{any::Any, future::Future, io, pin::Pin};
+use std::{
+    any::Any,
+    future::Future,
+    io,
+    pin::Pin,
+    task::{self, Poll, Waker},
+    thread,
+};
 use std::{num::NonZeroUsize, time::Duration};
 use straumr_http_core::BodyLength;
 
@@ -31,7 +38,7 @@ pub struct Config {
     /// Parser events between cooperative yields on the async upload path.
     pub upload_yield_every: NonZeroUsize,
     /// Per-read silence budget for Tokio response sources and asynchronous
-    /// sources on the blocking server. Send heartbeats more often than this.
+    /// sources on the blocking drivers. Send heartbeats more often than this.
     pub silence: Duration,
 }
 impl Default for Config {
@@ -95,6 +102,15 @@ pub(crate) trait Wire {
     /// Whether the driver may block, so that producers can write through it.
     fn inline(&self) -> bool {
         false
+    }
+    /// The same for the application's synchronous code. Ask for every request:
+    /// a connection that has waited may be on another thread.
+    fn leave(&self) -> sync::Leave {
+        if self.inline() {
+            sync::Leave::here()
+        } else {
+            sync::Leave::default()
+        }
     }
     /// Whether this driver can deliver this kind of handoff. Check before
     /// committing a switching response.
@@ -162,6 +178,28 @@ impl<S: Stream> Socket<S> {
                 None,
                 (info.id, info.listener),
             ),
+            silence: cfg.silence,
+        }
+    }
+}
+impl<S> Socket<S> {
+    /// Read from an asynchronous source on this thread, for as long as it may
+    /// be silent and the connection has time.
+    pub(super) fn pull(&self, source: &mut Source, buf: &mut [u8]) -> io::Result<usize> {
+        let deadline = Deadline::new(self.io.now(), self.silence);
+        let signal = blocking::Signal::here();
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut cx = task::Context::from_waker(&waker);
+        let reader = source.reader();
+        loop {
+            self.io.left(deadline)?;
+            if let Poll::Ready(result) = Pin::new(&mut **reader).poll_read(&mut cx, buf) {
+                return result;
+            }
+            if !signal.take() {
+                let left = self.io.left(deadline)?;
+                thread::park_timeout(left.min(self.io.read_slice()));
+            }
         }
     }
 }
@@ -174,6 +212,9 @@ impl<S: Stream> Wire for Socket<S> {
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         self.io.close(&mut self.stream, unread)
+    }
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
+        self.pull(r, b)
     }
 }
 struct Memory<'a>(&'a [u8], Vec<u8>);
@@ -489,7 +530,8 @@ async fn expect_eof(w: &mut impl Wire, source: &mut Source) -> io::Result<()> {
 
 /// Why a reply's head did not go out.
 enum Unsent {
-    /// Every worker its body could run on is taken.
+    /// There is no worker for its body: all are taken, or the system has no
+    /// thread to give.
     Busy,
     /// It cannot be sent as it is. The client gets a 500 instead.
     Refused(io::Error),
@@ -502,7 +544,7 @@ enum Unsent {
 /// worker, check that a body declared empty is, commit. A reply that cannot
 /// be sent anyway takes no worker and runs none of the application's code,
 /// and nothing that was found out here can still refuse the head. The worker
-/// is a permit under the app's limit: its thread starts after the head.
+/// is a place under the app's limit and a thread that waits for the body.
 async fn commit(
     w: &mut impl Wire,
     c: &mut ServerConn,
@@ -518,7 +560,7 @@ async fn commit(
     {
         if source.offloads(w.inline()) {
             let offload = reply.offload.take().expect("set by App::call");
-            admitted = Some(offload.admit().ok_or(Unsent::Busy)?);
+            admitted = Some(offload.admit().map_err(|_| Unsent::Busy)?);
         }
         // For length zero the head itself completes the download.
         if reply.response.outgoing_body() == crate::OutgoingBody::Length(0) {
@@ -783,7 +825,6 @@ pub(crate) async fn drive(
         req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
         req.info = info.clone();
         req.threads = Some(threads.clone());
-        req.inline = w.inline();
         w.phase(Phase::Handler);
         let framing = req.head.view().framing();
         let state = Arc::new(UploadState::wire(
@@ -792,7 +833,7 @@ pub(crate) async fn drive(
             now,
         ));
         let mut reply = if framing == crate::BodyFraming::None {
-            app.call(req).await
+            app.serve(req, w.leave()).await
         } else {
             let _settle = Settle(Arc::clone(&state));
             w.exchange(&mut c, app, cfg, req, Arc::clone(&state))
@@ -823,5 +864,46 @@ pub(crate) async fn drive(
             w.close(discard).await?;
             return Ok(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BodyLimit, FinalStatus, Method, Response};
+
+    /// The head promises a body, so whoever writes that has to be there first.
+    #[test]
+    fn a_body_whose_thread_cannot_be_started_is_a_503() {
+        let mut app = App::default();
+        app.max_workers(1);
+        let threads = Threads::new(Duration::ZERO);
+        threads.set_barren(true);
+        let later = threads.clone();
+        app.route(Method::GET, "/:nth", BodyLimit(0), move |req| {
+            // By the second request there is a thread again, and the only
+            // place under the limit has to be free for it.
+            later.set_barren(req.param("nth").unwrap().as_str() == "1");
+            async {
+                Reply::writer(Response::new(FinalStatus::OK), Some(2), |out| {
+                    out.write_all(b"ok")
+                })
+            }
+        });
+        let get = b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n";
+        let mut wire = Memory(get, Vec::new());
+        let mut info = ContextInfo::default();
+        block_on(drive(
+            &mut wire,
+            &app,
+            Config::default(),
+            &mut info,
+            &threads,
+        ))
+        .unwrap();
+        let out = String::from_utf8(wire.1).unwrap();
+        assert!(out.starts_with("HTTP/1.1 503 "), "{out}");
+        assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 1, "{out}");
+        assert!(out.ends_with("\r\n\r\nok"), "{out}");
     }
 }

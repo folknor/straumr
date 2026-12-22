@@ -354,13 +354,13 @@ impl Reply {
                 done,
             })),
             source => Source::Transform(Box::new(move |admitted| {
-                Ok(Box::new(Encoded {
-                    source: source.start(admitted)?,
+                Box::new(Encoded {
+                    source: source.start(admitted),
                     codec,
                     left,
                     output,
                     done,
-                }))
+                })
             })),
         };
         // The rest of the reply stays, above all where its body may run.

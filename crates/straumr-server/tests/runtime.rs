@@ -939,3 +939,54 @@ async fn total_deadline_preempts_the_first_read() {
     .unwrap();
     assert!(matches!(result,Err(e) if e.kind()==io::ErrorKind::TimedOut));
 }
+
+/// A synchronous layer runs on a worker, which may block. An asynchronous one
+/// behind it can move the request to a thread of the runtime, which may not.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_that_leaves_its_worker_takes_no_leave_to_block_along() {
+    let app = |handle: tokio::runtime::Handle, sync: bool| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::default();
+        if sync {
+            app.sync_layer(|req, next| next.run(req));
+        }
+        app.layer(move |req, next| {
+            let handle = handle.clone();
+            async move { handle.spawn(next.run(req)).await.unwrap() }
+        });
+        app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+            tx.send(std::thread::current().id()).unwrap();
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        });
+        (app, rx)
+    };
+    let (executor, handle) = (
+        std::thread::current().id(),
+        tokio::runtime::Handle::current(),
+    );
+    let (mut moved, ran_on) = app(handle.clone(), true);
+    let out = moved.exchange(GET, Config::default()).await.unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 204"));
+    assert_ne!(ran_on.try_recv().unwrap(), executor);
+    // The layer waits on the only worker, so the handler has none.
+    moved.max_workers(1);
+    let out = moved.exchange(GET, Config::default()).await.unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 503"));
+    assert!(ran_on.try_recv().is_err());
+
+    // The thread of a connection may block as well.
+    let (app, ran_on) = app(handle, false);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = blocking::Server::new(app).tcp(listener);
+    let stop = server.shutdown_handle();
+    let task = std::thread::spawn(move || server.serve());
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    peer.write_all(GET).await.unwrap();
+    let mut status = [0; 12];
+    peer.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 204");
+    assert_ne!(ran_on.try_recv().unwrap(), executor);
+    stop.shutdown();
+    assert_eq!(task.join().unwrap().unwrap(), 0);
+}

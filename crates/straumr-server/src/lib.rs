@@ -94,9 +94,11 @@ pub struct TransportConfig {
     /// Time for everything a connection does, from its acceptance on: waiting
     /// for a slot, a TLS handshake, every exchange and an upgrade. The only
     /// budget that also covers the time the server itself takes to get to the
-    /// peer. It ends no wait by itself in two places: a peer without a slot
-    /// is let go after `admission_timeout`, and a parked session of the
-    /// blocking web server finds out when it next uses its stream.
+    /// peer. It ends every wait for the peer, in the admission queue as well
+    /// as in a parked session. On the Tokio listeners it also cuts off async
+    /// handlers and upgrades. Application code on a thread cannot be
+    /// interrupted. It finds out when it next uses the connection. If that is
+    /// the connection's own thread, the slot stays taken until it returns.
     pub connection_timeout: Option<Duration>,
     pub read_slice: NonZeroDuration,
     /// The blocking server and the stub allow this for a whole final
@@ -167,7 +169,8 @@ pub struct Admission {
     pub max_connections: usize,
     /// Accepted peers that may wait for a connection slot. Zero disables queuing.
     pub max_pending: usize,
-    /// Time an accepted peer may wait for a slot.
+    /// Time an accepted peer may wait for a slot, if `connection_timeout` is
+    /// not shorter.
     pub admission_timeout: Duration,
     /// Time to complete the TLS handshake, or the accept hook of the Tokio
     /// listeners. It starts once the connection has its slot and is taken up

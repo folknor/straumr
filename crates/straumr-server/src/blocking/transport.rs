@@ -32,7 +32,7 @@ impl Conn {
         }
     }
 
-    pub(super) fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Instant {
         (self.config.clocks.monotonic)()
     }
 
@@ -69,7 +69,7 @@ impl Conn {
         }
     }
 
-    pub(super) fn remaining(&self) -> Result<Duration, Cancelled> {
+    pub(crate) fn remaining(&self) -> Result<Duration, Cancelled> {
         let drain = match self.slot() {
             Some(slot) => slot.remaining(self.drain)?,
             None => Duration::MAX,
@@ -158,6 +158,15 @@ impl Conn {
             }
         }
         self.attempt(stream, deadline, false, Write::flush)
+    }
+
+    /// The longest a read may go without looking at anything else.
+    #[cfg(feature = "web")]
+    pub(crate) fn read_slice(&self) -> Duration {
+        self.config
+            .read_slice
+            .get()
+            .min(crate::time::MAX_OS_TIMEOUT)
     }
 
     pub(crate) fn write_deadline(&self) -> Deadline {
@@ -381,6 +390,8 @@ impl Conn {
 pub(crate) struct Socket<S> {
     pub stream: S,
     pub(crate) io: Conn,
+    /// Budget for each read of an asynchronous response source.
+    pub(crate) silence: Duration,
 }
 #[cfg(feature = "web")]
 impl Socket<Transport> {
@@ -389,10 +400,15 @@ impl Socket<Transport> {
         cfg: TransportConfig,
         admission: crate::Admission,
         start: Instant,
+        silence: Duration,
     ) -> io::Result<Self> {
         let io = Conn::new(cfg, admission.drain_timeout, start, Some(slot), (0, 0));
         let stream = Transport::open(&io, slot, admission.handshake_timeout)?;
-        Ok(Self { stream, io })
+        Ok(Self {
+            stream,
+            io,
+            silence,
+        })
     }
     pub fn slot(&self) -> &Slot {
         self.io.slot().expect("admitted connection")
@@ -403,8 +419,9 @@ impl Socket<Transport> {
     pub fn remaining(&self) -> Result<Duration, Cancelled> {
         self.io.remaining()
     }
-    pub fn connection_end(&self) -> Option<Instant> {
-        self.io.total.end()
+    /// When `connection_timeout` ends the connection.
+    pub fn total(&self) -> Deadline {
+        self.io.total
     }
     pub fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         let mut reads = crate::PROBE_READS;

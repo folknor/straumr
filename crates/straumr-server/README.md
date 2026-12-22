@@ -70,7 +70,9 @@ separate keep-alive wait for the first byte. On every driver the time for the
 first head starts when the server is ready to read it. Waiting for a slot has
 `admission_timeout`, and a TLS handshake has `handshake_timeout`, which starts
 once the connection has its slot. Only `connection_timeout` counts from
-acceptance and covers all of them. Take a `shutdown_handle()`
+acceptance and covers all of them. It ends every wait for the peer, also that
+of a session between two messages, but not application code that is running on
+a thread. Take a `shutdown_handle()`
 before serving to stop a blocking listener from another thread.
 
 The configurable monotonic clock measures elapsed time and deadlines.
@@ -150,8 +152,8 @@ HTTP/1.1 and end at connection close on HTTP/1.0.
 `Reply::events` does the same for server-sent events. When the driver must
 offload these sources, they share the application's `App::max_workers`
 limit with synchronous handlers and middleware. The worker is reserved before
-the head goes out, so a reply that finds none is a 503 rather than a 200
-without its body.
+the head goes out, with its thread, so a reply that finds none is a 503 rather
+than a 200 without its body.
 
 An upload counts as read once the handler has every byte of its declared
 length, or has read a chunked body to EOF. A reply sent before that closes the
@@ -183,7 +185,10 @@ With `tokio`, the same `App` runs on tasks. `route` takes async handlers.
 Blocking handlers work here too, on worker threads, and `route` works on the
 blocking server for futures that need no Tokio. Work that moves to a worker
 thread enters the runtime its request was called in, here as well as under
-`App::exchange` and `App::call`. The second argument stops the
+`App::exchange` and `App::call`. A synchronous layer and the synchronous code
+behind it share one worker, unless an async layer in between moves the request
+to a task of its own. The rest then runs where that task does, and its
+synchronous code needs a worker of its own. The second argument stops the
 server when it completes, and active requests then get `drain_timeout` to
 finish. Pass an array or vector of TCP listeners to `Server::tcp` to share
 admission and shutdown. For mixed transports, pass `runtime::Listener`
@@ -362,7 +367,8 @@ any allocator:
   the app. A pooled thread that has had nothing to do for the server's
   `worker_idle_timeout` (ten seconds by default) ends. Work no server drives,
   such as `App::call` from your own code, uses a process-wide pool unless
-  given one with `Request::set_threads`.
+  given one with `Request::set_threads`. A thread reserved for a body whose
+  head is being sent does not end meanwhile.
 
 A request handed to a worker thread is still freed there, and a reply
 crosses back. If a profile of a busy service shows glibc's `malloc` and

@@ -13,7 +13,7 @@ pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 pub(super) type SyncReader = Box<dyn io::Read + Send>;
 pub(super) type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 #[cfg(feature = "compression")]
-type SourceTransform = Box<dyn FnOnce(sync::Admitted) -> io::Result<Reader> + Send>;
+type SourceTransform = Box<dyn FnOnce(sync::Admitted) -> Reader + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
 type Opening = Box<
     dyn FnOnce(
@@ -43,9 +43,9 @@ impl Source {
         }
     }
     /// Start the body on the worker reserved for it.
-    pub(super) fn start(self, admitted: sync::Admitted) -> io::Result<Reader> {
+    pub(super) fn start(self, admitted: sync::Admitted) -> Reader {
         let producer = match self {
-            Self::Async(reader) => return Ok(reader),
+            Self::Async(reader) => return reader,
             Self::Blocking(mut reader) => {
                 Box::new(move |out: &mut dyn io::Write| {
                     let copied = io::copy(&mut reader, out);
@@ -60,18 +60,10 @@ impl Source {
         };
         sync::pipe(producer, admitted)
     }
-    pub(super) fn into_async(self, admitted: Option<sync::Admitted>) -> Reader {
-        let started = match (self, admitted) {
-            (Self::Async(reader), _) => return reader,
-            (source, Some(admitted)) => source.start(admitted),
-            (_, None) => Err(io::ErrorKind::WouldBlock.into()),
-        };
-        started.unwrap_or_else(|error| Box::new(sync::FailedReader(error.kind())))
-    }
     /// Swap an offloaded source for the reader of its running producer.
     pub(super) fn launch(&mut self, admitted: sync::Admitted) {
         let empty = Self::Async(Box::new(futures_lite::io::empty()));
-        *self = Self::Async(std::mem::replace(self, empty).into_async(Some(admitted)));
+        *self = Self::Async(std::mem::replace(self, empty).start(admitted));
     }
     /// The same for a body declared empty, which is checked before the head.
     /// The first byte settles it, so nothing may wait for a second. A panic
@@ -281,8 +273,8 @@ impl Reply {
     /// On [`blocking::Server`] it runs on the connection's thread. Other
     /// drivers give it a thread, which learns from a failing write that the
     /// peer has left, so write a heartbeat during quiet periods. With every
-    /// one of [`App::max_workers`](super::App::max_workers) busy the client
-    /// gets a 503 instead.
+    /// one of [`App::max_workers`](super::App::max_workers) busy, or no thread
+    /// to be had from the system, the client gets a 503 instead.
     ///
     /// ```
     /// use std::io::Write;
@@ -414,12 +406,11 @@ impl Reply {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
                 Box::new(Cursor::new(self.response.take_body().unwrap())) as Reader
             }
-            ReplyBody::Stream(source) => {
-                let admitted = source
-                    .offloads(false)
-                    .then(|| self.offload.unwrap_or_else(own).admit());
-                source.into_async(admitted.flatten())
-            }
+            ReplyBody::Stream(Source::Async(reader)) => reader,
+            ReplyBody::Stream(source) => match self.offload.unwrap_or_else(own).admit() {
+                Ok(admitted) => source.start(admitted),
+                Err(error) => Box::new(sync::FailedReader(error.kind())),
+            },
         }
     }
     #[cfg(feature = "json")]
