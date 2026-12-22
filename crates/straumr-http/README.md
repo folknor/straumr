@@ -104,7 +104,9 @@ callers can reuse a buffer with `chunk_into`.
 
 `Config::limits` sets request, response and connection limits.
 `BlockingClient::try_new` and `Client::try_tokio` report invalid settings at
-construction. The convenience constructors panic on invalid settings.
+construction, each named by an `InvalidSetting` in the error's source. That
+covers the limits of both protocols, whichever is selected. The convenience
+constructors panic on invalid settings.
 `Config::resolver` supplies DNS for built-in direct connections with no
 pinned address. Routed connectors can supply their own DNS policy.
 Direct connections use `ClientLimits::attempt_delay` (250 ms by default)
@@ -160,6 +162,12 @@ credentials and custom headers across origins, and returns the original
 response when following would require replaying a stream or sending a body
 to another origin. A 308 without Location remains a response.
 `retry_after` takes the caller's clock.
+
+Set `Request::never_index_target` when the URL is itself a credential, such as
+a signed download URL. Over HTTP/2 the path, the query and the authority are
+then sent as never-indexed literals, which this request adds to no compression
+table and which a proxy has to forward the same way. The setting follows
+redirects. It does not hide the URL from anyone.
 
 Classify failures with `Error::kind()`. For a failed request, `origin()`
 identifies the failing hop without credentials, path or query. On HTTP/2,

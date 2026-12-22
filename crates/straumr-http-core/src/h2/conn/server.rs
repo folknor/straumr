@@ -124,7 +124,7 @@ impl Connection<Server> {
             // has no regular fields.
             let sent = self.send_head(
                 stream,
-                crate::status::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                crate::status::REQUEST_HEADER_FIELDS_TOO_LARGE.into(),
                 &[],
                 true,
             );
@@ -221,7 +221,7 @@ impl Connection<Server> {
     fn send_head(
         &mut self,
         stream: StreamId,
-        status: crate::Status,
+        status: StatusField,
         fields: &[HeaderField<'_>],
         end_stream: bool,
     ) -> Result<(), SendError> {
@@ -239,7 +239,7 @@ impl Connection<Server> {
         // The section may end the stream where the caller did not ask to.
         let end_stream = self.write_section(stream, section);
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            if !status.is_informational() {
+            if !status.status.is_informational() {
                 s.role.sent_final = true;
                 s.send_length = framing.data_length();
                 if framing == ResponseFraming::Tunnel {
@@ -281,7 +281,8 @@ impl Connection<Server> {
     /// Sends a response head (or an informational `1xx` head, which may
     /// come more than once before the final one). `fields` are regular
     /// fields. Names are lowercased and forbidden fields rejected.
-    /// [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
+    /// [`HeaderField::sensitive`] forces never-indexed HPACK encoding, and so
+    /// does [`StatusField::sensitive`] for the status.
     /// `end_stream` means no body follows,
     /// it is forced for final responses to `HEAD` and for `204` and `304`,
     /// except that every successful `CONNECT` opens a tunnel. A tunnel
@@ -294,11 +295,11 @@ impl Connection<Server> {
     pub fn send_headers(
         &mut self,
         stream: StreamId,
-        status: crate::Status,
+        status: impl Into<StatusField>,
         fields: &[HeaderField<'_>],
         end_stream: bool,
     ) -> Result<(), SendError> {
-        self.send_head(stream, status, fields, end_stream)
+        self.send_head(stream, status.into(), fields, end_stream)
     }
 }
 

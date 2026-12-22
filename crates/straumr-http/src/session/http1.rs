@@ -36,25 +36,17 @@ pub(super) struct H1Engine {
 }
 
 impl H1Engine {
-    pub(super) fn new(cfg: &Config, forward: Option<Box<dyn ForwardProxy>>) -> Result<Self> {
-        let mut conn = h1::ClientConn::with_limits(
-            h1::Limits::new()
-                .with_max_body(straumr_http_core::BodyLimit(u64::MAX))
-                .try_with_max_header_bytes(cfg.limits.h1_response_head_bytes)
-                .map_err(|_| Error::new(ErrorKind::Invalid))?
-                .try_with_max_headers(cfg.limits.h1_response_fields)
-                .map_err(|_| Error::new(ErrorKind::Invalid))?
-                .with_max_interim(cfg.limits.interim),
-        );
+    pub(super) fn new(cfg: &Settings, forward: Option<Box<dyn ForwardProxy>>) -> Self {
+        let mut conn = h1::ClientConn::with_limits(cfg.h1);
         conn.set_report_informational(true);
-        Ok(Self {
+        Self {
             conn,
             forward,
             out: Output::default(),
             forward_head: 0,
             read_ahead: cfg.limits.h1_read_ahead,
             bare: false,
-        })
+        }
     }
 }
 
@@ -243,7 +235,7 @@ mod tests {
 
     #[test]
     fn idle_http1_accepts_eof_but_rejects_unsolicited_bytes() {
-        let mut wire = H1Engine::new(&Config::default(), None).unwrap();
+        let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
         let now = Instant::now();
         assert_eq!(
             wire.feed(b"x", true, now).unwrap_err().kind(),

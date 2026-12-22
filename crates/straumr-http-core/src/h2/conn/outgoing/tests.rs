@@ -22,6 +22,7 @@ fn get<'a>(fields: &'a [HeaderField<'a>]) -> RequestParts<'a> {
         authority: crate::Authority::parse("a.example").unwrap(),
         path: crate::OriginForm::parse("/"),
         fields,
+        marks: RequestMarks::default(),
     }
 }
 
@@ -171,6 +172,14 @@ fn a_refused_request_leaves_no_trace() {
             );
             let body = [plain(b"x-a", b"1"), plain(b"content-length", b"3")];
             assert_eq!(conn.send_request(&get(&body), true), Err(SendError::Body));
+            let marked = RequestParts {
+                marks: ALL,
+                ..get(&bad)
+            };
+            assert_eq!(
+                conn.send_request(&marked, true),
+                Err(SendError::Field(Malformed::FieldName))
+            );
         },
         |conn, _| {
             let _ = conn
@@ -194,6 +203,14 @@ fn a_refused_response_leaves_no_trace() {
             assert_eq!(
                 conn.send_headers(sid(3), status::OK, &body, true),
                 Err(SendError::Body)
+            );
+            let marked = StatusField {
+                status: status::EARLY_HINTS,
+                sensitive: true,
+            };
+            assert_eq!(
+                conn.send_headers(sid(3), marked, &bad, false),
+                Err(SendError::Field(Malformed::FieldName))
             );
         },
         |conn, round| {
@@ -289,13 +306,67 @@ fn a_sensitive_field_stays_so_in_every_section() {
     assert_eq!(conn.encoder.table_size(), public);
 }
 
+const ALL: RequestMarks = RequestMarks {
+    method: true,
+    scheme: true,
+    authority: true,
+    path: true,
+};
+
+/// A marked pseudo-field is a never-indexed literal whatever the tables hold:
+/// `GET`, `https`, `/` and `200` are in the static one, and the first request
+/// puts the authority in the dynamic one, unless the peer allows none. It adds
+/// nothing to the table, and unmarked the same fields are indices again.
+#[test]
+fn a_marked_pseudo_field_ignores_the_tables() {
+    for size in [0, 4096] {
+        let mut conn = client();
+        let mut decoder = Decoder::new(4096);
+        settings(&mut conn, &[(SettingId::HEADER_TABLE_SIZE, size)]);
+        let mut send = |marks| {
+            let request = RequestParts { marks, ..get(&[]) };
+            let _ = conn.send_request(&request, true).unwrap();
+            let block = sent(&mut conn).0;
+            let marks: Vec<_> = decode(&mut decoder, &block)
+                .iter()
+                .map(|f| f.sensitive)
+                .collect();
+            (block.len(), marks, conn.encoder.table_size())
+        };
+        let (_, marks, table) = send(RequestMarks::default());
+        assert_eq!((marks, table == 0), (vec![false; 4], size == 0));
+        let (_, marks, after) = send(ALL);
+        assert_eq!((marks, after), (vec![true; 4], table));
+        let (len, marks, after) = send(RequestMarks::default());
+        assert_eq!((marks, after), (vec![false; 4], table));
+        assert_eq!(len == 4, size > 0, "an index for each field");
+    }
+
+    let mut conn = server();
+    let mut decoder = Decoder::new(4096);
+    let entry = b":status".len() + b"103".len() + 32;
+    for (stream, status, sensitive, table) in [
+        (1, status::OK, true, 0),
+        (3, status::EARLY_HINTS, true, 0),
+        (3, status::EARLY_HINTS, false, entry),
+        (3, status::EARLY_HINTS, true, entry),
+        (3, status::OK, false, entry),
+    ] {
+        let field = StatusField { status, sensitive };
+        conn.send_headers(sid(stream), field, &[], false).unwrap();
+        let list = decode(&mut decoder, &sent(&mut conn).0);
+        assert_eq!(list.iter().next().map(|f| f.sensitive), Some(sensitive));
+        assert_eq!(conn.encoder.table_size(), table);
+    }
+}
+
 /// Which fault is reported when a section has two.
 #[test]
 fn the_first_fault_is_the_one_reported() {
     let request = |fields: &[HeaderField<'_>], end| Section::request(&get(fields), end).err();
     let response = |code: u16, fields: &[HeaderField<'_>], end| {
         let code = crate::Status::new(code).unwrap();
-        Section::response(Kind::Get, code, fields, end).err()
+        Section::response(Kind::Get, code.into(), fields, end).err()
     };
     let trailers = |fields: &[HeaderField<'_>]| Section::trailers(fields).err();
     let field = |m| Some(SendError::Field(m));

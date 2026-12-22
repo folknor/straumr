@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     body::Reader,
+    client::Settings,
     clock::Alarm,
     limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL},
 };
@@ -940,7 +941,7 @@ fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
 struct Session<E: Engine> {
     wire: Box<E>,
     active: BTreeMap<E::Key, Exchange<E::Upload>>,
-    cfg: Arc<Config>,
+    cfg: Arc<Settings>,
     cap: Arc<Capacity>,
     idle_since: Option<IdleSince>,
     turn: Option<E::Key>,
@@ -1227,7 +1228,7 @@ impl<E: Engine> Session<E> {
 pub(super) fn spawn(
     slot: Slot,
     transport: Transport,
-    cfg: Arc<Config>,
+    cfg: Arc<Settings>,
     driver: Driver,
 ) -> Result<(Entry, Reservation)> {
     let single = if transport.forward.is_some() {
@@ -1239,7 +1240,7 @@ pub(super) fn spawn(
     };
     match transport.protocol {
         Protocol::Http1 => {
-            let wire = http1::H1Engine::new(&cfg, transport.forward)?;
+            let wire = http1::H1Engine::new(&cfg, transport.forward);
             launch(slot, wire, transport.io, cfg, driver, single)
         }
         Protocol::Http2 if transport.forward.is_some() => Err(Error::new(ErrorKind::Invalid)),
@@ -1254,7 +1255,7 @@ fn launch<E: Engine>(
     slot: Slot,
     wire: E,
     io: Box<dyn Duplex>,
-    cfg: Arc<Config>,
+    cfg: Arc<Settings>,
     driver: Driver,
     single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
@@ -1484,10 +1485,11 @@ mod tests {
         work: Pump<E>,
         now: Instant,
     }
-    fn wired<E: Engine>(engine: impl FnOnce(&Config, Instant) -> E) -> (Wired<E>, Reservation) {
+    fn wired<E: Engine>(engine: impl FnOnce(&Settings, Instant) -> E) -> (Wired<E>, Reservation) {
         let now = Instant::now();
         let mut cfg = Config::default();
         cfg.limits.h2_streams = 1;
+        let cfg = Settings::new(cfg).unwrap();
         let wire = Box::new(engine(&cfg, now));
         let (entry, first, line) = Entry::open(wire.limit(), None, E::RESET).unwrap();
         let session = Session {
@@ -1508,8 +1510,11 @@ mod tests {
         };
         (Wired { entry, work, now }, first)
     }
-    fn h1(cfg: &Config, _: Instant) -> http1::H1Engine {
-        http1::H1Engine::new(cfg, None).unwrap()
+    fn h1(cfg: &Settings, _: Instant) -> http1::H1Engine {
+        http1::H1Engine::new(cfg, None)
+    }
+    fn h2(cfg: &Settings, now: Instant) -> http2::H2Engine {
+        http2::H2Engine::new(cfg, now)
     }
     fn poll(sending: &mut Sending) -> Poll<Result<(Head, Reader)>> {
         sending
@@ -1657,7 +1662,7 @@ mod tests {
     /// the client itself does when it follows a redirect.
     #[test]
     fn the_connection_is_free_before_a_head_without_content_is_told() {
-        fn check<E: Engine>(engine: impl FnOnce(&Config, Instant) -> E, responses: &[&[u8]]) {
+        fn check<E: Engine>(engine: impl FnOnce(&Settings, Instant) -> E, responses: &[&[u8]]) {
             let (mut w, mut reservation) = wired(engine);
             for response in responses {
                 let mut call = w.sent(reservation, Body::empty());
@@ -1679,7 +1684,7 @@ mod tests {
         );
         // SETTINGS, then HEADERS with END_STREAM and `:status: 204`.
         check(
-            http2::H2Engine::new,
+            h2,
             &[
                 &[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89],
                 &[0, 0, 1, 1, 5, 0, 0, 0, 3, 0x89],
@@ -1750,7 +1755,7 @@ mod tests {
 
     #[test]
     fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
-        let (mut w, first) = wired(http2::H2Engine::new);
+        let (mut w, first) = wired(h2);
         // SETTINGS_INITIAL_WINDOW_SIZE = 3, before the stream is opened.
         w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])
             .unwrap();
@@ -1787,7 +1792,7 @@ mod tests {
 
     #[test]
     fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
-        let (mut w, first) = wired(http2::H2Engine::new);
+        let (mut w, first) = wired(h2);
         w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])
             .unwrap();
         let call = w.queue(first, Deadline::NEVER, Body::bytes(b"abcdefg"));
@@ -2007,7 +2012,7 @@ mod tests {
     /// stream has ended, for a peer that allows no more than one.
     #[test]
     fn an_abandoned_h2_stream_ends_before_the_next_begins() {
-        let (mut w, first) = wired(http2::H2Engine::new);
+        let (mut w, first) = wired(h2);
         // SETTINGS_MAX_CONCURRENT_STREAMS = 1.
         w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1])
             .unwrap();
@@ -2037,7 +2042,7 @@ mod tests {
     /// request that has its place is still in the queue then.
     #[test]
     fn a_panic_ending_an_abandoned_exchange_loses_no_queued_request() {
-        let (mut w, first) = wired(http2::H2Engine::new);
+        let (mut w, first) = wired(h2);
         drop(w.sent(first, body_bomb()));
         let second = w.entry.reserve().unwrap();
         let mut call = w.queue(second, Deadline::NEVER, Body::empty());
@@ -2057,7 +2062,7 @@ mod tests {
     /// The connection still has an exchange, and a peer that does not read.
     #[test]
     fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
-        let (mut w, first) = wired(http2::H2Engine::new);
+        let (mut w, first) = wired(h2);
         w.entry.capacity().set_max(2);
         let _busy = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
         let second = w.entry.reserve().unwrap();
@@ -2077,7 +2082,7 @@ mod tests {
     #[test]
     fn a_connection_that_can_open_no_more_streams_is_retired() {
         // The request that finds out is not told before the pool can know.
-        let (mut w, first) = wired(http2::H2Engine::new);
+        let (mut w, first) = wired(h2);
         w.work.session.wire.use_up();
         let mut call = w.queue(first, Deadline::NEVER, Body::empty());
         assert!(w.released_first(&mut call, |w| assert!(w.work.session.take(w.now))));
@@ -2134,11 +2139,11 @@ mod tests {
 
     #[test]
     fn idle_expiry_never_retires_a_reserved_connection() {
-        let cfg = Arc::new(Config::default());
+        let cfg = Arc::new(Settings::new(Config::default()).unwrap());
         let timeout = cfg.idle_pool.unwrap().timeout.get();
         let start = Instant::now();
         let step = Duration::from_secs(1);
-        let wire = Box::new(http1::H1Engine::new(&cfg, None).unwrap());
+        let wire = Box::new(http1::H1Engine::new(&cfg, None));
         let (entry, first, _line) = Entry::open(wire.limit(), None, None).unwrap();
         let mut s = Session {
             wire,
@@ -2206,7 +2211,7 @@ mod tests {
         let now = Instant::now();
         let mut cfg = Config::default();
         cfg.limits.h2_streams = 40;
-        cfg.validate().unwrap();
+        let cfg = Settings::new(cfg).unwrap();
         let wire = Box::new(http2::H2Engine::new(&cfg, now));
         let prefix = wire.output().len();
         let (entry, first, _line) = Entry::open(wire.limit(), None, None).unwrap();

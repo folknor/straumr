@@ -231,6 +231,21 @@ impl Error {
         }
     }
 }
+
+/// The setting a client was refused for, named by its path in
+/// [`Config`](crate::Config), such as `limits.h2_streams`. It is the source
+/// of the [`ErrorKind::Invalid`] that
+/// [`Config::validate`](crate::Config::validate) and the client constructors
+/// give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidSetting(pub &'static str);
+impl std::fmt::Display for InvalidSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the client setting {} is out of range", self.0)
+    }
+}
+impl std::error::Error for InvalidSetting {}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "HTTP {:?}", self.kind())

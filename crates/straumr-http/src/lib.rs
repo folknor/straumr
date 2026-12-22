@@ -101,7 +101,7 @@ mod error;
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
-pub use error::{ConnectStage, Dispatch, Error, ErrorKind, Result, SocksReply};
+pub use error::{ConnectStage, Dispatch, Error, ErrorKind, InvalidSetting, Result, SocksReply};
 #[cfg(all(
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")

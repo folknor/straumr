@@ -1,5 +1,5 @@
 mod policy;
-use straumr_http_core::h2;
+use straumr_http_core::{self as h1, h2};
 mod pool;
 
 use super::*;
@@ -88,6 +88,7 @@ pub struct Config {
     pub limits: crate::ClientLimits,
     pub clock: Arc<dyn Clock>,
     pub protocol: Protocol,
+    /// Not zero: every request needs a connection.
     pub connect_timeout: Duration,
     pub head_timeout: Duration,
     pub idle_timeout: Duration,
@@ -98,12 +99,13 @@ pub struct Config {
     /// of a second.
     pub tcp_keepalive: Option<Duration>,
     pub ping_interval: Option<NonZeroDuration>,
+    /// Not zero while `ping_interval` sends any pings.
     pub ping_timeout: Duration,
     /// Idle connection retention. Set to `None` to disable reuse.
     pub idle_pool: Option<IdlePool>,
     /// Connections to one origin that wait to be dialed, are being dialed,
     /// take requests or still have one under way. One that is only closing no
-    /// longer counts.
+    /// longer counts. At least 1.
     pub max_connections_per_host: usize,
     pub addresses: HashMap<String, SocketAddr>,
     pub connector: Arc<dyn Connector>,
@@ -142,29 +144,94 @@ impl std::fmt::Debug for Config {
     }
 }
 impl Config {
-    /// Check client settings before constructing a client.
+    /// Check client settings before constructing a client. A refusal is
+    /// [`ErrorKind::Invalid`] and has an [`InvalidSetting`] as its source.
+    ///
+    /// Each setting has to be usable by itself, for HTTP/1.1 and HTTP/2 alike
+    /// and whatever `protocol` asks for, since a connector can return either.
+    /// A request that the settings together leave no room for is refused when
+    /// it is sent.
     pub fn validate(&self) -> Result<()> {
-        if self.limits.origins == 0
-            || self.limits.connections == 0
-            || self.limits.h2_streams == 0
-            || u32::try_from(self.limits.h2_streams).is_err()
-            || ![
-                self.limits.h2_stream_window,
-                self.limits.h2_connection_window,
-            ]
-            .into_iter()
-            .all(|n| (65_535..=h2::frame::MAX_WINDOW).contains(&n))
-            || self.limits.h1_read_ahead == 0
-            || self.max_connections_per_host == 0
-            // Whatever `protocol` asks for: a connector can return HTTP/2.
-            || (self
-                .ping_interval
-                .is_some_and(|interval| straumr_time::limit(interval.get()).is_some())
-                && self.ping_timeout.is_zero())
-        {
-            return Err(Error::new(ErrorKind::Invalid));
+        self.derive().map(drop)
+    }
+
+    /// The core's limits, if every setting is valid.
+    fn derive(&self) -> Result<h1::Limits> {
+        let invalid = |setting| Error::with_source(ErrorKind::Invalid, InvalidSetting(setting));
+        let limits = &self.limits;
+        let windows = 65_535..=h2::frame::MAX_WINDOW;
+        let pings = self
+            .ping_interval
+            .is_some_and(|interval| straumr_time::limit(interval.get()).is_some());
+        // The least a response can have.
+        let status = h2::hpack::HeaderField::new(b":status", b"200").size();
+        for (setting, valid) in [
+            ("limits.origins", limits.origins > 0),
+            ("limits.connections", limits.connections > 0),
+            // The shortest URL there is.
+            ("limits.url_bytes", limits.url_bytes >= "http://a/".len()),
+            ("limits.h1_read_ahead", limits.h1_read_ahead > 0),
+            (
+                "limits.h2_response_header_list_size",
+                limits.h2_response_header_list_size as usize >= status,
+            ),
+            (
+                "limits.h2_streams",
+                limits.h2_streams > 0 && u32::try_from(limits.h2_streams).is_ok(),
+            ),
+            (
+                "limits.h2_stream_window",
+                windows.contains(&limits.h2_stream_window),
+            ),
+            (
+                "limits.h2_connection_window",
+                windows.contains(&limits.h2_connection_window),
+            ),
+            (
+                "max_connections_per_host",
+                self.max_connections_per_host > 0,
+            ),
+            ("connect_timeout", !self.connect_timeout.is_zero()),
+            // The one pair: together these would end a connection whose
+            // requests are doing well.
+            ("ping_timeout", !(pings && self.ping_timeout.is_zero())),
+        ] {
+            if !valid {
+                return Err(invalid(setting));
+            }
         }
-        Ok(())
+        h1::Limits::new()
+            .with_max_body(h1::BodyLimit(u64::MAX))
+            .with_max_interim(limits.interim)
+            .try_with_max_header_bytes(limits.h1_response_head_bytes)
+            .map_err(|_| invalid("limits.h1_response_head_bytes"))?
+            .try_with_max_headers(limits.h1_response_fields)
+            .map_err(|_| invalid("limits.h1_response_fields"))
+    }
+}
+
+/// A configuration that has been found valid, with the core's limits worked
+/// out from it. Nothing can change it, so starting HTTP/1.1 on a connection
+/// that has been made finds no limit it cannot use.
+pub(crate) struct Settings {
+    config: Config,
+    pub(crate) h1: h1::Limits,
+}
+
+impl Settings {
+    pub(crate) fn new(config: Config) -> Result<Self> {
+        Ok(Self {
+            h1: config.derive()?,
+            config,
+        })
+    }
+}
+
+impl std::ops::Deref for Settings {
+    type Target = Config;
+
+    fn deref(&self) -> &Config {
+        &self.config
     }
 }
 
@@ -227,7 +294,7 @@ impl Hop {
 
 #[derive(Clone)]
 pub struct Client {
-    cfg: Arc<Config>,
+    cfg: Arc<Settings>,
     pool: Arc<Pool>,
     driver: Driver,
 }
@@ -247,7 +314,7 @@ impl Client {
         Self::new(cfg, Driver::Tokio)
     }
     fn new(cfg: Config, driver: Driver) -> Result<Self> {
-        cfg.validate()?;
+        let cfg = Settings::new(cfg)?;
         Ok(Self {
             pool: Arc::new(Pool::new(&cfg)),
             cfg: Arc::new(cfg),

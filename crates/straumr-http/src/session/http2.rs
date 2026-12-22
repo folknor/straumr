@@ -130,6 +130,11 @@ impl Engine for H2Engine {
                     authority: host,
                     path: straumr_http_core::OriginForm::parse(path),
                     fields: &fields,
+                    marks: conn::RequestMarks {
+                        authority: r.never_index_target,
+                        path: r.never_index_target,
+                        ..conn::RequestMarks::default()
+                    },
                 },
                 empty,
             )
@@ -169,13 +174,13 @@ impl Engine for H2Engine {
             } => Step::Exchange(
                 stream,
                 ExchangeEvent::Head {
-                    status,
+                    status: status.status,
                     headers: HeaderMap::try_from(fields).map_err(header_error)?,
                     end: end_stream,
                 },
             ),
             Event::Informational { stream, status, .. } => {
-                Step::Exchange(stream, ExchangeEvent::Interim(status))
+                Step::Exchange(stream, ExchangeEvent::Interim(status.status))
             }
             Event::Data {
                 stream,
@@ -401,5 +406,41 @@ mod tests {
                 HeaderField::new(b"x-custom", b"public"),
             ]
         );
+    }
+
+    #[test]
+    fn a_url_is_sent_never_indexed_when_asked() {
+        let now = Instant::now();
+        for never in [false, true] {
+            let mut engine = H2Engine::new(&Config::default(), now);
+            engine.consume(engine.output().len(), now);
+            let mut request = Request::get("https://example.com/a?signature=b").unwrap();
+            request.never_index_target = never;
+            let host = OriginHost::from_url(request.url.clone()).unwrap();
+            engine.begin(&request, host.authority()).unwrap();
+            let Decoded::Frame {
+                frame: Frame::Headers { fragment, .. },
+                ..
+            } = frame::decode(engine.output(), 16384).unwrap()
+            else {
+                panic!("expected HEADERS");
+            };
+            let mut list = HeaderList::new(4096);
+            Decoder::new(4096).decode(fragment, &mut list).unwrap();
+            let target = |name, value| HeaderField {
+                name,
+                value,
+                sensitive: never,
+            };
+            assert_eq!(
+                list.iter().collect::<Vec<_>>(),
+                [
+                    HeaderField::new(b":method", b"GET"),
+                    HeaderField::new(b":scheme", b"https"),
+                    target(b":authority", b"example.com"),
+                    target(b":path", b"/a?signature=b"),
+                ]
+            );
+        }
     }
 }

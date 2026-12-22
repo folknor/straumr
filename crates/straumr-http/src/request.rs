@@ -14,6 +14,16 @@ pub struct Request {
     pub redirects: Option<Redirect>,
     /// Override the default decoded response size for this redirect chain.
     pub decoded_limit: Option<DecodedBytes>,
+    /// Over HTTP/2, send `:path`, which includes the query, and `:authority`
+    /// as never-indexed literals (RFC 7541 section 7.1.3). A proxy that
+    /// forwards them has to keep them so. For a URL that is itself a
+    /// credential, such as a signed one. What an earlier request left in a
+    /// table stays there.
+    ///
+    /// It stays set for every redirect that is followed, and a redirect whose
+    /// `Location` arrived marked that way sets it. It changes nothing on
+    /// HTTP/1.1, and nothing about who sees the URL.
+    pub never_index_target: bool,
 }
 pub(crate) struct DebugHeaders<'a>(pub(crate) &'a HeaderMap);
 
@@ -54,6 +64,7 @@ impl Request {
             expect_continue: false,
             redirects: None,
             decoded_limit: None,
+            never_index_target: false,
         })
     }
     pub fn get(url: &str) -> Result<Self> {

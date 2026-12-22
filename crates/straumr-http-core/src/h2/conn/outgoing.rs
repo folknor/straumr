@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use super::error::Malformed;
 use super::fields::{self, ResponseFraming};
-use super::{RequestParts, Scheme, SendError};
+use super::{RequestMarks, RequestParts, Scheme, SendError, StatusField};
 use crate::h2::hpack::{Encoder, HeaderField};
 use crate::{method::Kind, status::response_kind};
 
@@ -33,9 +33,10 @@ enum Pseudo<'a> {
         authority: &'a str,
         /// The scheme and path, which `CONNECT` does not have.
         target: Option<(Scheme, &'a str)>,
+        marks: RequestMarks,
     },
-    /// The status, in digits.
-    Response([u8; 3]),
+    /// The status, in digits, and whether it is never indexed.
+    Response([u8; 3], bool),
     Trailers,
 }
 
@@ -62,6 +63,7 @@ impl<'a> Section<'a> {
                 method: request.method.as_str(),
                 authority: request.authority.as_str(),
                 target,
+                marks: request.marks,
             },
             fields: request.fields,
             name: Vec::new(),
@@ -86,10 +88,11 @@ impl<'a> Section<'a> {
     /// final and no body can follow.
     pub(super) fn response(
         method: Kind,
-        status: crate::Status,
+        field: StatusField,
         fields: &'a [HeaderField<'a>],
         end_stream: bool,
     ) -> Result<(Self, ResponseFraming), SendError> {
+        let StatusField { status, sensitive } = field;
         let informational = status.is_informational();
         if status == 101 || (informational && end_stream) {
             return Err(SendError::Status);
@@ -98,7 +101,10 @@ impl<'a> Section<'a> {
         let code = status.as_u16();
         let digit = |n: u16| b'0' + (n % 10) as u8;
         let mut section = Self {
-            pseudo: Pseudo::Response([digit(code / 100), digit(code / 10), digit(code)]),
+            pseudo: Pseudo::Response(
+                [digit(code / 100), digit(code / 10), digit(code)],
+                sensitive,
+            ),
             fields,
             name: Vec::new(),
             end_stream,
@@ -163,22 +169,30 @@ impl<'a> Section<'a> {
         // Begun even for a section without fields: a table size change goes
         // out with the next block, whatever is in it.
         let mut block = encoder.begin(out);
+        let mut pseudo = |name, value, sensitive| {
+            block.field(HeaderField {
+                name,
+                value,
+                sensitive,
+            });
+        };
         match &self.pseudo {
             Pseudo::Request {
                 method,
                 authority,
                 target,
+                marks,
             } => {
-                block.field(HeaderField::new(b":method", method.as_bytes()));
+                pseudo(b":method", method.as_bytes(), marks.method);
                 if let Some((scheme, _)) = target {
-                    block.field(HeaderField::new(b":scheme", scheme.as_str().as_bytes()));
+                    pseudo(b":scheme", scheme.as_str().as_bytes(), marks.scheme);
                 }
-                block.field(HeaderField::new(b":authority", authority.as_bytes()));
+                pseudo(b":authority", authority.as_bytes(), marks.authority);
                 if let Some((_, path)) = target {
-                    block.field(HeaderField::new(b":path", path.as_bytes()));
+                    pseudo(b":path", path.as_bytes(), marks.path);
                 }
             }
-            Pseudo::Response(status) => block.field(HeaderField::new(b":status", status)),
+            Pseudo::Response(status, sensitive) => pseudo(b":status", status, *sensitive),
             Pseudo::Trailers => {}
         }
         for &field in self.fields {

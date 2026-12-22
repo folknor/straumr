@@ -323,11 +323,33 @@ impl ResponseFraming {
     }
 }
 
+/// A response's status as HTTP/2 sends it: the `:status` pseudo-field.
+///
+/// A [`Status`](crate::Status) converts into one without a mark, for a
+/// response made here. The one a client connection reports goes on to
+/// [`ServerConn::send_headers`](super::ServerConn::send_headers) as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusField {
+    /// The status.
+    pub status: crate::Status,
+    /// Never indexed: see [`HeaderField::sensitive`].
+    pub sensitive: bool,
+}
+
+impl From<crate::Status> for StatusField {
+    fn from(status: crate::Status) -> Self {
+        Self {
+            status,
+            sensitive: false,
+        }
+    }
+}
+
 /// Checks the leading `:status`, regular fields and response framing.
 pub(super) fn check_response(
     list: &HeaderList,
     method: Kind,
-) -> Result<(crate::Status, ResponseFraming), Malformed> {
+) -> Result<(StatusField, ResponseFraming), Malformed> {
     let mut status = None;
     let mut regular = false;
     let mut content_length = None;
@@ -349,7 +371,11 @@ pub(super) fn check_response(
                 .filter(|v| digits && *v != 101)
                 .and_then(crate::Status::new);
             let code = value.ok_or(Malformed::Status)?;
-            status = Some((code, response_kind(method, code)));
+            let field = StatusField {
+                status: code,
+                sensitive: f.sensitive,
+            };
+            status = Some((field, response_kind(method, code)));
             continue;
         }
         regular = true;
@@ -362,11 +388,11 @@ pub(super) fn check_response(
             }
         }
     }
-    let (code, kind) = status.ok_or(Malformed::Status)?;
-    if code.is_informational() && content_length.is_some() {
+    let (field, kind) = status.ok_or(Malformed::Status)?;
+    if field.status.is_informational() && content_length.is_some() {
         return Err(Malformed::Status);
     }
-    Ok((code, ResponseFraming::new(kind, content_length)))
+    Ok((field, ResponseFraming::new(kind, content_length)))
 }
 
 #[cfg(test)]

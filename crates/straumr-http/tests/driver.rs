@@ -1886,3 +1886,182 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         .unwrap();
     assert_eq!(cause.kind(), io::ErrorKind::NotFound);
 }
+
+/// Each setting is refused by itself, for both protocols, by its name. The
+/// value next to it is accepted.
+#[test]
+fn driver_refuses_a_setting_that_no_request_can_work_with() {
+    type Set = fn(&mut Config, usize);
+    fn narrow(n: usize) -> u32 {
+        u32::try_from(n).unwrap()
+    }
+    const WINDOW: usize = (1 << 31) - 1;
+    let cases: [(&str, Set, &[usize], &[usize]); 12] = [
+        ("limits.origins", |c, n| c.limits.origins = n, &[0], &[1]),
+        (
+            "limits.connections",
+            |c, n| c.limits.connections = n,
+            &[0],
+            &[1],
+        ),
+        (
+            "limits.url_bytes",
+            |c, n| c.limits.url_bytes = n,
+            &[0, 8],
+            &[9],
+        ),
+        (
+            "limits.h1_read_ahead",
+            |c, n| c.limits.h1_read_ahead = n,
+            &[0],
+            &[1],
+        ),
+        (
+            "limits.h1_response_head_bytes",
+            |c, n| c.limits.h1_response_head_bytes = n,
+            &[0, 1, (16 << 20) + 1],
+            &[2, 16 << 20],
+        ),
+        (
+            "limits.h1_response_fields",
+            |c, n| c.limits.h1_response_fields = n,
+            &[65_537],
+            &[0, 65_536],
+        ),
+        (
+            "limits.h2_response_header_list_size",
+            |c, n| c.limits.h2_response_header_list_size = narrow(n),
+            &[0, 41],
+            &[42, u32::MAX as usize],
+        ),
+        (
+            "limits.h2_streams",
+            |c, n| c.limits.h2_streams = n,
+            &[0],
+            &[1],
+        ),
+        (
+            "limits.h2_stream_window",
+            |c, n| c.limits.h2_stream_window = narrow(n),
+            &[65_534, WINDOW + 1],
+            &[65_535, WINDOW],
+        ),
+        (
+            "limits.h2_connection_window",
+            |c, n| c.limits.h2_connection_window = narrow(n),
+            &[65_534, WINDOW + 1],
+            &[65_535, WINDOW],
+        ),
+        (
+            "max_connections_per_host",
+            |c, n| c.max_connections_per_host = n,
+            &[0],
+            &[1],
+        ),
+        (
+            "connect_timeout",
+            |c, n| c.connect_timeout = Duration::from_nanos(n as u64),
+            &[0],
+            &[1],
+        ),
+    ];
+    for protocol in [Protocol::Http1, Protocol::Http2] {
+        for (name, set, refused, accepted) in &cases {
+            let with = |n| {
+                let mut cfg = Config {
+                    protocol,
+                    ..setup()
+                };
+                set(&mut cfg, n);
+                cfg
+            };
+            for &n in *refused {
+                assert!(with(n).validate().is_err(), "{name} = {n}");
+                let error = BlockingClient::try_new(with(n)).err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::Invalid);
+                let source = std::error::Error::source(&error).unwrap();
+                assert_eq!(
+                    source.downcast_ref::<InvalidSetting>(),
+                    Some(&InvalidSetting(name))
+                );
+            }
+            for &n in *accepted {
+                with(n).validate().unwrap();
+                assert!(BlockingClient::try_new(with(n)).is_ok());
+            }
+        }
+    }
+    let name = |cfg: &Config| {
+        let error = cfg.validate().unwrap_err();
+        std::error::Error::source(&error)
+            .and_then(|e| e.downcast_ref::<InvalidSetting>())
+            .copied()
+    };
+    let mut cfg = setup();
+    cfg.ping_timeout = Duration::ZERO;
+    assert_eq!(name(&cfg), Some(InvalidSetting("ping_timeout")));
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut cfg = setup();
+        cfg.limits.h2_streams = u32::MAX as usize;
+        cfg.validate().unwrap();
+        cfg.limits.h2_streams += 1;
+        assert_eq!(name(&cfg), Some(InvalidSetting("limits.h2_streams")));
+    }
+}
+
+/// The smallest limits on a response head leave room for the smallest head,
+/// and for nothing more.
+#[test]
+fn driver_smallest_response_heads_fit() {
+    use straumr_http_core::PeerError;
+    let h1 = |bytes: Option<usize>, fields: Option<usize>, response: &'static [u8]| {
+        let mut cfg = setup();
+        if let Some(n) = bytes {
+            cfg.limits.h1_response_head_bytes = n;
+        }
+        if let Some(n) = fields {
+            cfg.limits.h1_response_fields = n;
+        }
+        exchange(cfg, |s| drop(s.write_all(response)))
+    };
+    let bare = b"HTTP/1.1 200 OK\r\n\r\nhi";
+    let field = b"HTTP/1.1 200 OK\r\na: b\r\n\r\nhi";
+    assert_eq!(h1(Some(2), Some(0), bare).unwrap(), b"hi");
+    assert_eq!(h1(None, None, field).unwrap(), b"hi");
+    for (bytes, fields, cause) in [
+        (Some(2), None, PeerError::HeadersTooLarge),
+        (None, Some(0), PeerError::TooManyHeaders),
+    ] {
+        let error = h1(bytes, fields, field).unwrap_err();
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(source.downcast_ref::<PeerError>(), Some(&cause));
+    }
+
+    // `:status: 204`, and then `a: b` beside it.
+    for (block, fits) in [(&b"\x89"[..], true), (b"\x89\x00\x01a\x01b", false)] {
+        let (url, peer) = h2_peer(move |s| {
+            s.write_all(&frame(1, 5, 1, block)).unwrap();
+            drop(io::copy(s, &mut io::sink()));
+        });
+        let mut cfg = Config {
+            protocol: Protocol::Http2,
+            ..setup()
+        };
+        cfg.limits.h2_response_header_list_size = 42;
+        let client = BlockingClient::new(cfg);
+        let result = client.send(Request::get(&url).unwrap());
+        if fits {
+            assert_eq!(result.unwrap().status, 204);
+        } else {
+            let error = result.err().unwrap();
+            let source = std::error::Error::source(&error).unwrap();
+            assert_eq!(
+                source.downcast_ref::<h2::conn::Rejection>(),
+                Some(&h2::conn::Rejection::HeadersTooLarge)
+            );
+        }
+        drop(client);
+        peer.join().unwrap();
+    }
+}

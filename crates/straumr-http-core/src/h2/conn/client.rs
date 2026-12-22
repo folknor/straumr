@@ -95,7 +95,7 @@ impl Connection<Client> {
             Ok(v) => v,
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };
-        if status.is_informational() {
+        if status.status.is_informational() {
             if end_stream {
                 return reject(self, Rejection::Malformed(Malformed::Status));
             }
@@ -243,7 +243,7 @@ impl Connection<Client> {
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::h2::{conn::{RequestParts, Scheme}, hpack::HeaderField};
+/// use straumr_http_core::h2::{conn::{RequestMarks, RequestParts, Scheme}, hpack::HeaderField};
 ///
 /// let head = RequestParts {
 ///     method: straumr_http_core::Method::GET,
@@ -251,6 +251,7 @@ impl Connection<Client> {
 ///     authority: straumr_http_core::Authority::parse("example.com").unwrap(),
 ///     path: straumr_http_core::OriginForm::parse("/index.html"),
 ///     fields: &[HeaderField::new(b"accept", b"text/html")],
+///     marks: RequestMarks::default(),
 /// };
 /// assert_eq!(head.path.unwrap().as_str(), "/index.html");
 /// ```
@@ -266,6 +267,50 @@ pub struct RequestParts<'a> {
     pub path: Option<crate::OriginForm<'a>>,
     /// Regular fields. [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
     pub fields: &'a [HeaderField<'a>],
+    /// Which of the pseudo-fields to send never-indexed.
+    pub marks: RequestMarks,
+}
+
+/// Which of a request's pseudo-fields are sent as never-indexed literals
+/// (RFC 7541 section 6.2.3), as [`HeaderField::sensitive`] does for a regular
+/// field. None are by default.
+///
+/// Without a mark this side's encoder still never adds `:path` to its dynamic
+/// table, but may add `:authority`. A mark also tells every proxy on the way
+/// not to add the field to its own table.
+///
+/// A mark on a field the request does not have, such as the path of a
+/// `CONNECT`, has no effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestMarks {
+    /// `:method`.
+    pub method: bool,
+    /// `:scheme`.
+    pub scheme: bool,
+    /// `:authority`.
+    pub authority: bool,
+    /// `:path`, which includes the query.
+    pub path: bool,
+}
+
+impl RequestMarks {
+    /// The marks of a received request, which a proxy has to keep: `fields`
+    /// is the section [`Event::Request`] lends. A mark on `host` counts for
+    /// the authority, since both go on as the one `:authority`.
+    #[must_use]
+    pub fn received(fields: &HeaderList) -> Self {
+        let mut marks = Self::default();
+        for field in fields.iter().filter(|field| field.sensitive) {
+            match field.name {
+                b":method" => marks.method = true,
+                b":scheme" => marks.scheme = true,
+                b":authority" | b"host" => marks.authority = true,
+                b":path" => marks.path = true,
+                _ => {}
+            }
+        }
+        marks
+    }
 }
 
 #[cfg(test)]

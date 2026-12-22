@@ -71,7 +71,7 @@
 mod bdp;
 mod client;
 mod server;
-pub use client::{Probe, RequestParts};
+pub use client::{Probe, RequestMarks, RequestParts};
 use sealed::Step;
 mod error;
 mod fields;
@@ -85,7 +85,7 @@ use alloc::vec::Vec;
 use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind};
 pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, Violation};
 use fields::ResponseFraming;
-pub use fields::Scheme;
+pub use fields::{Scheme, StatusField};
 use outgoing::Section;
 pub use priority::PriorityParams;
 
@@ -397,8 +397,8 @@ pub enum Event<'a> {
         /// that mark ([`HeaderField::sensitive`], RFC 7541 section 6.2.3),
         /// without those meant for one hop only. To send them on with
         /// [`RequestParts`], leave out `host` too: the authority has its own
-        /// place there. A mark on a pseudo-field is reported here, but
-        /// `RequestParts` cannot carry it on.
+        /// place there. [`RequestMarks::received`] takes over the marks on
+        /// the pseudo-fields `RequestParts` can send.
         ///
         /// Borrowed until the next call; clone the list to keep it.
         fields: &'a HeaderList,
@@ -472,8 +472,8 @@ pub enum Event<'a> {
     Response {
         /// The stream.
         stream: StreamId,
-        /// The status.
-        status: crate::Status,
+        /// The status, to be forwarded as it is: it keeps its mark.
+        status: StatusField,
         /// The fields, checked by RFC 9113 section 8.
         fields: &'a HeaderList,
         /// No body follows.
@@ -483,8 +483,8 @@ pub enum Event<'a> {
     Informational {
         /// The stream.
         stream: StreamId,
-        /// The status, `100` to `199` (never `101`).
-        status: crate::Status,
+        /// The status, `100` to `199` (never `101`), with its mark.
+        status: StatusField,
         /// The fields, `:status` first.
         fields: &'a HeaderList,
     },
@@ -626,12 +626,12 @@ mod sealed {
         },
         Response {
             stream: StreamId,
-            status: crate::Status,
+            status: StatusField,
             end_stream: bool,
         },
         Informational {
             stream: StreamId,
-            status: crate::Status,
+            status: StatusField,
         },
     }
 }

@@ -87,17 +87,30 @@ impl BodyBudget {
 /// Resource limits for client requests, responses, and connection admission.
 #[derive(Clone, Debug)]
 pub struct ClientLimits {
+    /// Origins a client keeps connections for. At least 1.
     pub origins: usize,
     pub request_fields: usize,
+    /// Longest request URL, without its fragment. At least 9, the length of
+    /// `http://a/`.
     pub url_bytes: usize,
     pub request_field_bytes: usize,
-    /// HTTP/1 field-line bytes in one response head, subject to core bounds.
+    /// Bytes of the field lines in one HTTP/1.1 response head and of the empty
+    /// line after them. The range is that of
+    /// [`Limits::try_with_max_header_bytes`](straumr_http_core::Limits::try_with_max_header_bytes).
     pub h1_response_head_bytes: usize,
+    /// Fields in one HTTP/1.1 response head. The range is that of
+    /// [`Limits::try_with_max_headers`](straumr_http_core::Limits::try_with_max_headers).
     pub h1_response_fields: usize,
     /// Maximum informational responses per request on HTTP/1.1 and HTTP/2.
     pub interim: u16,
+    /// Size of one HTTP/2 response head, counting 32 bytes for each field
+    /// beside its name and value. At least 42, which `:status` alone takes.
     pub h2_response_header_list_size: u32,
+    /// Bytes of an HTTP/1.1 response body read before the caller asks for them.
+    /// At least 1.
     pub h1_read_ahead: usize,
+    /// Requests at once on one HTTP/2 connection, if the peer allows as many,
+    /// in 1..=2^32-1.
     pub h2_streams: usize,
     /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
     pub h2_stream_window: u32,
@@ -110,7 +123,8 @@ pub struct ClientLimits {
     pub buffered_body: BufferedBytes,
     /// Maximum simultaneous connections per client. One counts from its dial
     /// until its socket is closed, also while it no longer takes requests. A
-    /// request that needs the place of one that is closing waits for it.
+    /// request that needs the place of one that is closing waits for it. At
+    /// least 1.
     pub connections: usize,
 }
 

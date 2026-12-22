@@ -113,6 +113,7 @@ pub(super) struct Sent {
     retry: Option<Body>,
     expect_continue: bool,
     head_timeout: Option<Duration>,
+    never_index_target: bool,
     decode: decode::Plan,
 }
 
@@ -126,6 +127,7 @@ impl Admitted {
             retry: req.body.replay(),
             expect_continue: req.expect_continue,
             head_timeout: req.head_timeout,
+            never_index_target: req.never_index_target,
             decode: self.decode.clone(),
         }
     }
@@ -260,6 +262,9 @@ impl RedirectPolicy {
             resume: None,
             redirects: None,
             decoded_limit: Some(sent.decoded_limit),
+            // The new URL can hold what was protected in the old one, or in
+            // the field it came in.
+            never_index_target: sent.never_index_target || location.is_sensitive(),
         };
         Ok(RedirectStep::Follow {
             request,
@@ -588,6 +593,51 @@ mod tests {
             req = request;
         }
         assert!(policy.left_origin);
+    }
+
+    #[test]
+    fn a_target_kept_out_of_tables_stays_so_in_every_redirect() {
+        let marked = |mut request: Request| {
+            request.never_index_target = true;
+            request
+        };
+        let post = |body| Request::new(Method::POST, URL).unwrap().body(body);
+        for (request, status, location) in [
+            (get(), 302, "/b"),
+            (get(), 302, "https://other.test/?signature=c"),
+            (post(Body::bytes(b"x")), 303, "/b"),
+            (post(Body::bytes(b"x")), 307, "/b"),
+        ] {
+            let next = step(&mut follow(), marked(request), status, &[location]);
+            let Ok(RedirectStep::Follow { request, .. }) = next else {
+                panic!()
+            };
+            assert!(request.never_index_target);
+        }
+
+        // A marked Location starts it, and the hops after that keep it.
+        let mut policy = RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(4).unwrap()));
+        let mut request = get();
+        for (sensitive, expected) in [(false, false), (true, true), (true, true), (false, true)] {
+            let admitted =
+                RequestPolicy::admit(request, &Config::default(), policy.left_origin).unwrap();
+            let sent = admitted.sent();
+            let mut location = HeaderValue::from_static("https://other.test/?signature=c");
+            location.set_sensitive(sensitive);
+            let mut head = session::Head {
+                progress: Arc::default(),
+                status: straumr_http_core::status::FOUND,
+                headers: HeaderMap::from_iter([(LOCATION, location)]),
+                request_headers: admitted.request.headers,
+                protocol: Protocol::Http2,
+            };
+            let next = policy.next(&sent, &sent.url.origin(), &mut head);
+            let Ok(RedirectStep::Follow { request: next, .. }) = next else {
+                panic!()
+            };
+            assert_eq!(next.never_index_target, expected);
+            request = next;
+        }
     }
 
     #[test]

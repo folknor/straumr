@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use straumr_fuzz_engine::Target;
 use straumr_http_core::h2::{
-    conn::{self, ClientConn, Event, RequestParts, Scheme, ServerConn},
+    conn::{self, ClientConn, Event, RequestMarks, RequestParts, Scheme, ServerConn},
     hpack::{Decoder, HeaderList},
 };
 use straumr_proxy::{Bypass, Dialect, Handshake, Proxy, Step, parse_pac_result};
@@ -210,6 +210,7 @@ fn h2_client(data: &[u8]) {
         authority: straumr_http_core::Authority::parse("example.com").unwrap(),
         path: straumr_http_core::OriginForm::parse("/"),
         fields: &[],
+        marks: RequestMarks::default(),
     };
     let _outcome = c.send_request(&get, true);
     let _outcome = c.send_request(&get, false);

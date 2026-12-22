@@ -112,7 +112,7 @@ impl DialTicket<'_> {
     pub fn connected(
         self,
         transport: Transport,
-        cfg: &Arc<Config>,
+        cfg: &Arc<Settings>,
         driver: Driver,
     ) -> Result<Reservation> {
         // Dropped from the last to the first.
@@ -339,6 +339,9 @@ mod tests {
         Arc::new(Url::parse(&format!("https://{host}/")).unwrap().origin())
     }
 
+    fn settings(cfg: &Config) -> Arc<Settings> {
+        Arc::new(Settings::new(cfg.clone()).unwrap())
+    }
     fn deadline(cfg: &Config) -> Cutoff<&dyn Clock> {
         Cutoff::new(
             Deadline::after(Instant::now(), Duration::from_secs(1)),
@@ -469,7 +472,7 @@ mod tests {
             let transport =
                 Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
             let reservation = ticket
-                .connected(transport, &Arc::new(cfg.clone()), Driver::Tokio)
+                .connected(transport, &settings(&cfg), Driver::Tokio)
                 .unwrap();
             if idle_pool.is_some() {
                 assert!(matches!(waiter.await, Ok(Checkout::Reused(_))));
@@ -499,7 +502,7 @@ mod tests {
             };
             let transport =
                 Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
-            let connected = ticket.connected(transport, &Arc::new(cfg.clone()), Driver::Tokio);
+            let connected = ticket.connected(transport, &settings(&cfg), Driver::Tokio);
             drop(connected.unwrap());
             let mut first = std::pin::pin!(pool.checkout(&b, Shared, now, &end));
             assert!(poll_once(&mut first).await.is_none());
@@ -542,7 +545,7 @@ mod tests {
         };
         let transport =
             Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
-        let connected = ticket.connected(transport, &Arc::new(cfg.clone()), Driver::Tokio);
+        let connected = ticket.connected(transport, &settings(&cfg), Driver::Tokio);
         drop(connected.unwrap());
         let mut first = Box::pin(pool.checkout(&b, Shared, now, &end));
         assert!(poll_once(&mut first).await.is_none(), "waits for the slot");
@@ -635,7 +638,7 @@ mod tests {
             let transport =
                 Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
             let reservation = ticket
-                .connected(transport, &Arc::new(cfg.clone()), Driver::Tokio)
+                .connected(transport, &settings(&cfg), Driver::Tokio)
                 .unwrap();
             let other = if same_host { &a } else { &b };
             let err = pool.checkout(other, Shared, now, &end).await.err().unwrap();
