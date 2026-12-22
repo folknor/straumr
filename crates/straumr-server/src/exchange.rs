@@ -371,7 +371,8 @@ struct UploadFlow {
     left: Option<u64>,
     /// Every declared byte was delivered, or the end was seen.
     read: bool,
-    /// The exchange has moved on to its reply. In-process bodies stay open.
+    /// The exchange has moved on to its reply, or the application has dropped
+    /// the body. In-process bodies stay open.
     closed: bool,
 }
 
@@ -444,12 +445,17 @@ impl UploadState {
         flow.read |= n == 0 || flow.left == Some(0);
         Ok(())
     }
-    /// The application has answered. What it did not read, it cannot read
-    /// any more, and the state no longer changes.
+    /// The application has answered, or let go of the body. What it did not
+    /// read, it cannot read any more, and the state no longer changes: what
+    /// the peer does from here on is not held against the request.
     pub fn close(&self) {
         if self.total.is_some() {
             self.flow().closed = true;
         }
+    }
+    /// Whether anybody can still want the rest.
+    pub fn closed(&self) -> bool {
+        self.flow().closed
     }
     pub fn finished(&self) -> bool {
         self.failure().is_none() && self.flow().read
@@ -505,17 +511,27 @@ impl UploadPump {
                 }
                 Ok(UploadStep::Data(bytes))
             }
-            ServerEvent::NeedInput if std::mem::take(&mut self.expect) => Ok(UploadStep::Continue(
-                Deadline::after(now, self.write).min(self.total),
-            )),
-            ServerEvent::NeedInput => Ok(UploadStep::Read(
-                Deadline::after(now, self.window).min(self.total),
-            )),
+            ServerEvent::NeedInput => self.need(now),
             ServerEvent::RequestEnd => Ok(UploadStep::End),
             _ => Err(BodyError::Invariant),
         }
     }
-    pub fn interim(conn: &mut ServerConn) -> io::Result<Vec<u8>> {
+    /// What to do for the parser once it has asked for input, with its time
+    /// counted from now. Asking changes nothing, so whoever may not wait can
+    /// leave it to somebody else.
+    pub fn need(&self, now: Instant) -> Result<UploadStep<'static>, BodyError> {
+        if self.total.passed(now) {
+            return Err(BodyError::Timeout);
+        }
+        Ok(if self.expect {
+            UploadStep::Continue(Deadline::after(now, self.write).min(self.total))
+        } else {
+            UploadStep::Read(Deadline::after(now, self.window).min(self.total))
+        })
+    }
+    /// The interim response, to be sent now. It is asked for no more.
+    pub fn interim(&mut self, conn: &mut ServerConn) -> io::Result<Vec<u8>> {
+        self.expect = false;
         let mut out = Vec::new();
         conn.send_continue(&mut out).map_err(io::Error::other)?;
         Ok(out)

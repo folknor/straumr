@@ -1,9 +1,9 @@
-use super::{Params, Reply, ReplyBody, Request, Source, Threads, cors, sync};
+use super::{Params, Reply, ReplyBody, Request, Threads, cors, sync};
 use crate::{BodyLimit, Response, router::Router};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-type Handler = Arc<dyn Fn(Request, sync::Leave) -> Task<Reply> + Send + Sync>;
+type Handler = Arc<dyn Fn(Request, sync::Leave, sync::Whose) -> Task<Reply> + Send + Sync>;
 type Layer = Arc<dyn Fn(Request, Next) -> Task<Reply> + Send + Sync>;
 /// The remainder of the middleware chain. The first registered layer runs first.
 pub struct Next {
@@ -13,18 +13,35 @@ pub struct Next {
     /// to the request, which a layer may replace, or give to another app with
     /// a limit of its own.
     pub(super) leave: sync::Leave,
+    /// Where a synchronous body of the reply runs if somebody has to start it
+    /// on a worker. It belongs to the chain for the same reason.
+    pub(super) offload: sync::Offload,
 }
 impl Next {
-    pub fn run(mut self, req: Request) -> impl Future<Output = Reply> + Send {
+    pub fn run(mut self, mut req: Request) -> impl Future<Output = Reply> + Send {
         // The request moves into the boxed task now, so the returned future
         // holds a pointer rather than a second copy of the request.
         let upload = Arc::clone(&req.body.state);
-        let task = match self.layers.next() {
-            Some(layer) => layer(req, self),
-            None => (self.handler)(req, self.leave),
+        // A layer may have chosen other threads, or replaced the request with
+        // one that has none.
+        match &req.threads {
+            Some(threads) => self.offload.threads = threads.clone(),
+            None => req.threads = Some(self.offload.threads.clone()),
+        }
+        let (task, offload) = match self.layers.next() {
+            Some(layer) => {
+                let offload = self.offload.clone();
+                (layer(req, self), offload)
+            }
+            None => (
+                (self.handler)(req, self.leave, self.offload.whose),
+                self.offload,
+            ),
         };
         async move {
             let mut reply = task.await;
+            // Before any layer sees it, since one may start the body itself.
+            reply.attach(offload);
             // Logging middleware runs before App::call makes its final override.
             if let Some(error) = upload.failure() {
                 reply.failure = Some(super::RequestFailure::Upload(error.cause()));
@@ -72,7 +89,7 @@ impl App {
             path,
             RouteEntry {
                 limit,
-                handler: Arc::new(move |req, _| Box::pin(handler(req))),
+                handler: Arc::new(move |req, _, _| Box::pin(handler(req))),
             },
         );
     }
@@ -95,7 +112,6 @@ impl App {
     }
     /// A call whose synchronous code may run wherever `leave` holds.
     pub(super) async fn serve(&self, mut req: Request, leave: sync::Leave) -> Reply {
-        let ambient = sync::Ambient::here();
         let head = req.head.view();
         let refusal = crate::exchange::expectation_refusal(&head, req.route_unknown_expectations);
         if refusal.is_none()
@@ -105,25 +121,30 @@ impl App {
             return reply.into();
         }
         let upload = Arc::clone(&req.body.state);
-        let next =
-            match refusal.map_or_else(|| self.dispatch(&mut req, leave), |r| Err(Box::new(r))) {
-                Ok(next) => next,
+        let handler: Handler =
+            match refusal.map_or_else(|| self.dispatch(&mut req), |r| Err(Box::new(r))) {
+                Ok(handler) => handler,
                 Err(response) => {
                     // Logging and request taps also see misses. No layer may
                     // demand an upload we refused at its head.
-                    req.body.source = None;
-                    Next {
-                        layers: self.layers.clone().into_iter(),
-                        handler: Arc::new(move |_, _| {
-                            let response = (*response).clone();
-                            Box::pin(async move { response.into() })
-                        }),
-                        leave,
-                    }
+                    req.body.refuse();
+                    Arc::new(move |_, _, _| {
+                        let response = (*response).clone();
+                        Box::pin(async move { response.into() })
+                    })
                 }
             };
-        let info = req.info.clone();
-        let threads = req.threads.clone();
+        let next = Next {
+            layers: self.layers.clone().into_iter(),
+            handler,
+            leave,
+            offload: sync::Offload {
+                workers: Arc::clone(&self.workers),
+                threads: req.threads.clone().unwrap_or_else(Threads::shared),
+                whose: (&req.info).into(),
+                ambient: sync::Ambient::here(),
+            },
+        };
         let mut reply = next.run(req).await;
         // Everything below, and the driver after it, sees the upload as it is
         // now, whoever still holds the body.
@@ -142,18 +163,6 @@ impl App {
             reply.failure = Some(super::RequestFailure::Upload(failure.cause()));
             reply.response = reply.response.close();
         }
-        if let ReplyBody::Stream(source) = &reply.body
-            && !matches!(source, Source::Async(_))
-            // A reply passed on from another app keeps that one's limit.
-            && reply.offload.is_none()
-        {
-            reply.offload = Some(sync::Offload {
-                workers: Arc::clone(&self.workers),
-                threads: threads.unwrap_or_else(Threads::shared),
-                info,
-                ambient,
-            });
-        }
         self.decorate(reply)
     }
     pub(super) fn decorate(&self, mut reply: Reply) -> Reply {
@@ -162,11 +171,7 @@ impl App {
         }
         reply
     }
-    pub(super) fn dispatch(
-        &self,
-        req: &mut Request,
-        leave: sync::Leave,
-    ) -> Result<Next, Box<Response>> {
+    fn dispatch(&self, req: &mut Request) -> Result<Handler, Box<Response>> {
         let head = req.head.view();
         if head.header("content-encoding").is_some() {
             return Err(Box::new(Response::new(
@@ -181,10 +186,6 @@ impl App {
             .map_err(|_| Box::new(Response::new(crate::FinalStatus::CONTENT_TOO_LARGE)))?;
         req.body.budget = budget;
         req.params = Params::from_captures(matched.params);
-        Ok(Next {
-            layers: self.layers.clone().into_iter(),
-            handler: std::sync::Arc::clone(handler),
-            leave,
-        })
+        Ok(std::sync::Arc::clone(handler))
     }
 }

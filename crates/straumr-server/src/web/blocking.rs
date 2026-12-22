@@ -3,7 +3,8 @@
 //! A connection has a thread while it has work: a request, its upload, its
 //! streamed reply, a session taken over. Synchronous handlers
 //! ([`App::blocking_route`]) may block as they like. Async ones work too, as
-//! long as they need no particular runtime. Between requests, and before the
+//! long as they need no particular runtime. One that waits for more of its
+//! upload has a second thread do that. Between requests, and before the
 //! first, a connection waits on a readiness poller instead (epoll, kqueue, or
 //! `poll` where neither exists) and costs its socket and its parked state.
 //! So does a [`Reply::session`](super::Reply::session) between its events,
@@ -50,6 +51,7 @@
 //! has its socket shut. Running code cannot be interrupted otherwise.
 use super::{
     App, Body, Config, ContextInfo, Reply, Request, Source, Upgrade, Upgraded,
+    body::Feed,
     drive::{Wire, drive},
     park::{Poller, Times},
 };
@@ -64,7 +66,7 @@ use crate::{
     exchange::{UploadPump, UploadState, UploadStep},
     time::Deadline,
 };
-use futures_lite::AsyncRead;
+use futures_lite::Stream as _;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::{
@@ -77,7 +79,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Wake, Waker, ready},
     thread,
     time::{Duration, Instant},
 };
@@ -560,7 +562,7 @@ impl Exec {
 }
 
 /// The wire of a connection whose thread may block. During an exchange the
-/// request body holds the link, so whoever reads the body reads the socket.
+/// request body holds the link.
 struct Direct<'a> {
     link: Option<Socket<Transport>>,
     head: bool,
@@ -657,12 +659,15 @@ impl Wire for Direct<'_> {
         };
         let lease = Lease(Arc::new(Lent {
             upload: Mutex::new(Some(upload)),
-            recalled: AtomicBool::new(false),
+            state: Arc::clone(&state),
         }));
-        req.body = Body::new(
-            Box::new(Borrowed(std::sync::Arc::<_>::clone(&lease.0))),
-            state,
-        );
+        let borrowed = Borrowed {
+            lent: Arc::clone(&lease.0),
+            threads: req.threads.clone().unwrap_or_else(super::Threads::shared),
+            whose: (&req.info).into(),
+            waiting: None,
+        };
+        req.body = Body::new(Box::new(borrowed), state);
         let reply = app.serve(req, self.leave()).await;
         let upload = lease.recall().expect("lent above");
         self.link = Some(upload.link);
@@ -716,32 +721,37 @@ impl Upload {
     fn fail(&self, failure: BodyError) -> io::Error {
         self.state.fail(failure)
     }
-    fn lost(&mut self, phase: Phase, error: io::Error) -> io::Error {
-        let kind = error.kind();
+    fn lost(&mut self, phase: Phase, error: io::Error) {
         // A cancellation has named its own phase already.
         if !crate::exchange::cancelled(&error) {
             self.link.slot().phase(phase);
         }
         self.broken = Some(error);
-        kind.into()
     }
-    fn read(&mut self, out: &mut [u8], recalled: &AtomicBool) -> io::Result<usize> {
+    /// None if the peer has to be waited for, which [`wait`](Self::wait) does,
+    /// here or elsewhere.
+    fn read(&mut self, out: &mut [u8]) -> Option<io::Result<usize>> {
         if self.ended || out.is_empty() {
-            return Ok(0);
+            return Some(Ok(0));
+        }
+        if self.state.closed() {
+            return Some(Err(ErrorKind::UnexpectedEof.into()));
         }
         if let Some(error) = &self.broken {
-            return Err(error.kind().into());
+            return Some(Err(error.kind().into()));
+        }
+        if let Some(failure) = self.state.failure() {
+            return Some(Err(failure.error()));
         }
         if self.at < self.rest.len() {
             let n = out.len().min(self.rest.len() - self.at);
             out[..n].copy_from_slice(&self.rest[self.at..self.at + n]);
             self.at += n;
-            return Ok(n);
+            return Some(Ok(n));
         }
         loop {
-            let start = self.link.now();
-            match self.pump.poll(&mut self.conn, start) {
-                Err(e) => return Err(self.fail(e)),
+            match self.pump.poll(&mut self.conn, self.link.now()) {
+                Err(e) => return Some(Err(self.fail(e))),
                 Ok(UploadStep::Data([])) => {}
                 Ok(UploadStep::Data(bytes)) => {
                     let n = out.len().min(bytes.len());
@@ -749,29 +759,46 @@ impl Upload {
                     self.rest.clear();
                     self.rest.extend_from_slice(&bytes[n..]);
                     self.at = 0;
-                    return Ok(n);
+                    return Some(Ok(n));
                 }
                 Ok(UploadStep::End) => {
                     self.ended = true;
-                    return Ok(0);
+                    return Some(Ok(0));
                 }
-                Ok(UploadStep::Read(d)) => self.receive(recalled, start, d)?,
-                Ok(UploadStep::Continue(d)) => {
-                    UploadPump::interim(&mut self.conn)
-                        .and_then(|out| self.link.write(&out, d))
-                        .map_err(|e| self.lost(Phase::Continue, e))?;
-                }
+                Ok(UploadStep::Read(_) | UploadStep::Continue(_)) => return None,
             }
         }
     }
-    fn receive(&mut self, recalled: &AtomicBool, start: Instant, end: Deadline) -> io::Result<()> {
+    /// Get the parser more input, blocking. The next [`read`](Self::read)
+    /// finds that, or the failure. What this takes is counted from here, not
+    /// from when it was found necessary.
+    fn wait(&mut self) {
+        while !self.state.closed() {
+            let start = self.link.now();
+            match self.pump.need(start) {
+                Err(e) => drop(self.fail(e)),
+                Ok(UploadStep::Continue(d)) => {
+                    let sent = self.pump.interim(&mut self.conn);
+                    if let Err(e) = sent.and_then(|out| self.link.write(&out, d)) {
+                        self.lost(Phase::Continue, e);
+                    } else {
+                        continue;
+                    }
+                }
+                Ok(UploadStep::Read(d)) => self.receive(start, d),
+                Ok(UploadStep::Data(_) | UploadStep::End) => unreachable!("not a need"),
+            }
+            return;
+        }
+    }
+    fn receive(&mut self, start: Instant, end: Deadline) {
         let buf = self.conn.read_buf();
         let result = if buf.is_empty() {
             Err(io::Error::other("parser input full"))
         } else {
             let given_up = std::cell::Cell::new(false);
             let gone = || {
-                recalled.load(Ordering::Acquire).then(|| {
+                self.state.closed().then(|| {
                     given_up.set(true);
                     ErrorKind::UnexpectedEof.into()
                 })
@@ -780,7 +807,7 @@ impl Upload {
             if given_up.get() {
                 // The handler is done. The connection is not, unlike after an
                 // error of the socket's own at the same moment.
-                return Err(ErrorKind::UnexpectedEof.into());
+                return;
             }
             result
         };
@@ -791,30 +818,42 @@ impl Upload {
             Ok(n) => {
                 self.conn.commit(n);
             }
-            Err(e) if crate::exchange::phase_timeout(&e) => {
-                return Err(self.fail(BodyError::read(e)));
-            }
-            Err(e) => return Err(self.lost(Phase::Body, e)),
+            Err(e) if crate::exchange::phase_timeout(&e) => drop(self.fail(BodyError::read(e))),
+            Err(e) => self.lost(Phase::Body, e),
         }
-        Ok(())
     }
 }
 
 struct Lent {
     upload: Mutex<Option<Upload>>,
-    recalled: AtomicBool,
+    state: Arc<UploadState>,
 }
 impl Lent {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Upload>> {
-        self.upload.lock().unwrap_or_else(PoisonError::into_inner)
+        self.upload.lock().unwrap_or_else(|poisoned| {
+            // Bytes may be gone from the socket that never got to the parser,
+            // so nothing that follows them can be trusted.
+            self.upload.clear_poison();
+            let mut upload = poisoned.into_inner();
+            if let Some(upload) = &mut *upload {
+                upload.lost(
+                    Phase::Body,
+                    io::Error::other("a read of the upload panicked"),
+                );
+            }
+            upload
+        })
     }
 }
 /// Takes the connection back when the handler is done or unwinds. A body that
 /// outlives its handler then fails, also in the middle of a read.
 struct Lease(Arc<Lent>);
 impl Lease {
+    /// Whoever waits for the peer notices within a read slice that the state
+    /// is closed. Output that has begun is finished first, within its own
+    /// time: half a Continue or half a TLS record would end the connection.
     fn recall(&self) -> Option<Upload> {
-        self.0.recalled.store(true, Ordering::Release);
+        self.0.state.close();
         self.0.lock().take()
     }
 }
@@ -823,17 +862,61 @@ impl Drop for Lease {
         self.recall();
     }
 }
-struct Borrowed(Arc<Lent>);
-impl AsyncRead for Borrowed {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+/// The body's side of a [`Lent`] connection. Whoever polls it may be the
+/// thread of a runtime, or drive something else besides, a timeout for one,
+/// so a poll never waits for the peer. It has a thread of the server do that.
+/// The connection's own would not do: a synchronous handler may be holding it
+/// until this very body has been read somewhere else.
+///
+/// That thread takes no place under the app's worker limit, as the
+/// connection's takes none. At most one waits for each connection, which
+/// admission bounds, and a refusal would break off an upload half way.
+struct Borrowed {
+    lent: Arc<Lent>,
+    threads: super::Threads,
+    whose: super::sync::Whose,
+    /// Closed as soon as a thread that waits for the peer is done. Nobody
+    /// else touches the connection until then, the lock would block.
+    waiting: Option<Pin<Box<async_channel::Receiver<()>>>>,
+}
+impl Feed for Borrowed {
+    fn poll_feed(
+        &mut self,
+        cx: &mut Context<'_>,
         buf: &mut [u8],
+        blocks: bool,
     ) -> Poll<io::Result<usize>> {
-        Poll::Ready(match &mut *self.0.lock() {
-            Some(upload) => upload.read(buf, &self.0.recalled),
-            None => Err(ErrorKind::UnexpectedEof.into()),
-        })
+        loop {
+            if let Some(waiting) = &mut self.waiting {
+                ready!(waiting.as_mut().poll_next(cx));
+                self.waiting = None;
+            }
+            if let Some(upload) = &mut *self.lent.lock() {
+                if let Some(result) = upload.read(buf) {
+                    return Poll::Ready(result);
+                }
+                if blocks {
+                    upload.wait();
+                    continue;
+                }
+            } else {
+                return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
+            }
+            let thread = self.threads.reserve().map_err(|error| {
+                super::sync::no_thread(self.whose, &error);
+                io::Error::other(error)
+            })?;
+            let (done, waiting) = async_channel::bounded(1);
+            let lent = Arc::clone(&self.lent);
+            thread.run(Box::new(move || {
+                if let Some(upload) = &mut *lent.lock() {
+                    upload.wait();
+                }
+                // The lock is free by now, for whoever this wakes.
+                drop(done);
+            }));
+            self.waiting = Some(Box::pin(waiting));
+        }
     }
 }
 

@@ -359,7 +359,7 @@ impl Driver {
                 Ok(UploadStep::Continue(d)) => {
                     self.io.phase(Phase::Continue);
                     // A partial interim response forbids any final response.
-                    self.io.output(stream, d, &[&UploadPump::interim(conn)?])?;
+                    self.io.output(stream, d, &[&pump.interim(conn)?])?;
                     self.io.phase(Phase::Body);
                 }
             }

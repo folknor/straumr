@@ -857,6 +857,60 @@ fn limited_routes_share_the_app_offload_budget() {
     server.finish();
 }
 
+/// A layer that reads the body itself has to start it, on any driver.
+#[test]
+fn a_layer_that_wraps_a_body_stays_under_the_worker_limit() {
+    fn writer() -> Reply {
+        Reply::writer(
+            Response::new(straumr_server::FinalStatus::OK),
+            None,
+            |out| out.write_all(b"escaped"),
+        )
+    }
+    let mut app = App::default();
+    app.layer(|req, next| async move {
+        let reply = next.run(req).await;
+        if reply.response().status() != 200 {
+            return reply;
+        }
+        match reply.into_reader() {
+            Ok(reader) => {
+                Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, reader)
+            }
+            Err(error) => error.into(),
+        }
+    });
+    // What a layer makes in place of the handler is no different, also where
+    // there is no handler.
+    app.layer(|req, next| async move {
+        if req.head.view().target() == "/body" {
+            return next.run(req).await;
+        }
+        writer()
+    });
+    app.route(
+        straumr_server::Method::GET,
+        "/body",
+        BodyLimit(0),
+        |_| async { writer() },
+    );
+    let ask = |app: &App, path: &str| {
+        let out = futures_lite::future::block_on(app.exchange(&get(path), Default::default()));
+        String::from_utf8(out.unwrap()).unwrap()
+    };
+    for path in ["/body", "/missing"] {
+        app.max_workers(0);
+        let out = ask(&app, path);
+        assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+        app.max_workers(1);
+        assert!(ask(&app, path).contains("escaped"));
+    }
+    app.max_workers(0);
+    let server = Running::start(Server::new(app));
+    assert!(server.ask(&get("/body")).starts_with("HTTP/1.1 503"));
+    server.finish();
+}
+
 #[cfg(feature = "compression")]
 #[test]
 fn compressed_writer_requires_a_worker_before_the_head() {

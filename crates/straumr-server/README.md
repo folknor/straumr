@@ -163,7 +163,9 @@ HTTP/1.1 and end at connection close on HTTP/1.0.
 offload these sources, they share the application's `App::max_workers`
 limit with synchronous handlers and middleware. The worker is reserved before
 the head goes out, with its thread, so a reply that finds none is a 503 rather
-than a 200 without its body.
+than a 200 without its body. A layer that takes a reply's body with
+`Reply::into_reader` starts it there and then, under the same limit, and passes
+the error on to give the same 503.
 
 An upload counts as read once the handler has every byte of its declared
 length, or has read a chunked body to EOF. A reply sent before that closes the
@@ -193,7 +195,10 @@ app.blocking_route(straumr_server::Method::GET, "/events", BodyLimit(0), |req| {
 
 With `tokio`, the same `App` runs on tasks. `route` takes async handlers.
 Blocking handlers work here too, on worker threads, and `route` works on the
-blocking server for futures that need no Tokio. Work that moves to a worker
+blocking server for futures that need no Tokio. Reading a request body there
+never blocks the task or timer beside it, also in a runtime of your own that
+the request was given to: a second thread of the server waits for the peer.
+`Body::blocking` reads on the thread that calls it. Work that moves to a worker
 thread enters the runtime its request was called in, here as well as under
 `App::exchange` and `App::call`. A synchronous layer and the synchronous code
 behind it share one worker, unless an async layer in between moves the request

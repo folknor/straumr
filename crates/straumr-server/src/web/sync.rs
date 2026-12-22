@@ -8,20 +8,24 @@ use crate::{
     BodyLimit, Response,
     time::{Deadline, MAX_WAIT},
 };
-use futures_lite::{future::block_on, io::Cursor};
+use futures_lite::{AsyncRead, Stream as _, future::block_on, io::Cursor};
 use std::{
+    any::Any,
     cell::Cell,
     io::{self, Write},
     marker::PhantomData,
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
+use straumr_diagnostics::ServerPhase;
 
 /// Counts running synchronous calls against a limit, without a queue. The
 /// limit is the app's, not a server's: every server sharing the app shares
@@ -67,6 +71,7 @@ impl Workers {
         self: Arc<Self>,
         req: Request,
         leave: Leave,
+        whose: Whose,
         job: impl FnOnce(Request) -> Reply + Send + 'static,
     ) -> Reply {
         if leave.holds() {
@@ -75,10 +80,10 @@ impl Workers {
         let Some(permit) = self.permit() else {
             return unavailable();
         };
-        launch(permit, req, job).await
+        launch(permit, req, whose, job).await
     }
 }
-fn unavailable() -> Reply {
+pub(super) fn unavailable() -> Reply {
     Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into()
 }
 
@@ -337,24 +342,23 @@ impl Ambient {
 /// Where a reply's synchronous body runs when the wire cannot run it in
 /// place: under the app's permits, on the serving driver's threads, in the
 /// runtime its request was called in.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Offload {
     pub workers: Arc<Workers>,
     pub threads: Threads,
-    pub info: ContextInfo,
+    pub whose: Whose,
     pub ambient: Ambient,
 }
 impl Offload {
     /// Reserve the worker before the head is sent, its place under the limit
     /// and its thread. A 200 cannot be taken back once its body turns out to
-    /// have nobody to write it. [`WouldBlock`](io::ErrorKind::WouldBlock)
-    /// says that every place is taken.
+    /// have nobody to write it. The error's cause is a [`NoWorker`].
     pub fn admit(self) -> io::Result<Admitted> {
-        let permit = self.workers.permit().ok_or(io::ErrorKind::WouldBlock)?;
-        let thread = self
-            .threads
-            .reserve()
-            .inspect_err(|error| no_thread(&self.info, error))?;
+        let permit = self.workers.permit().ok_or(NoWorker(None))?;
+        let thread = self.threads.reserve().map_err(|error| {
+            no_thread(self.whose, &error);
+            NoWorker(Some(error))
+        })?;
         Ok(Admitted {
             thread,
             permit,
@@ -369,62 +373,189 @@ pub(crate) struct Admitted {
     permit: Permit,
     ambient: Ambient,
 }
-fn no_thread(info: &ContextInfo, error: &io::Error) {
+pub(super) fn no_thread(whose: Whose, error: &io::Error) {
     straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
-        id: info.id,
-        listener: info.listener,
+        id: whose.id,
+        listener: whose.listener,
         phase: straumr_diagnostics::ServerPhase::Spawn,
         kind: error.kind(),
     });
+}
+/// The connection that work on another thread is reported for. It comes from
+/// the call, not from a request that a layer has put in the place of its own.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Whose {
+    id: u64,
+    listener: usize,
+}
+impl From<&ContextInfo> for Whose {
+    fn from(info: &ContextInfo) -> Self {
+        Self {
+            id: info.id,
+            listener: info.listener,
+        }
+    }
+}
+
+/// There is no worker to run a synchronous body: as many run as
+/// [`App::max_workers`] allows, or the system has no thread to give, which is
+/// then the [`source`](std::error::Error::source). It is the cause of the
+/// [`io::Error`] from [`Reply::into_reader`], and a handler or layer that
+/// returns that error answers 503.
+#[derive(Debug)]
+pub struct NoWorker(Option<io::Error>);
+impl std::fmt::Display for NoWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match &self.0 {
+            None => "every worker of the application is taken",
+            Some(_) => "no thread could be started for a worker",
+        })
+    }
+}
+impl std::error::Error for NoWorker {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.as_ref().map(|error| error as _)
+    }
+}
+impl From<NoWorker> for io::Error {
+    fn from(error: NoWorker) -> Self {
+        let kind = match &error.0 {
+            None => io::ErrorKind::WouldBlock,
+            Some(error) => error.kind(),
+        };
+        Self::new(kind, error)
+    }
+}
+
+/// A panic caught on a worker, on its way to whoever waits for the work. It
+/// belongs to the connection, which reports it and ends. If it never gets
+/// there, because the exchange went on without it after a request timeout for
+/// one, it reports itself wherever it is dropped.
+pub(super) struct Panicked {
+    payload: Option<Box<dyn Any + Send>>,
+    whose: Whose,
+    phase: ServerPhase,
+}
+impl Panicked {
+    /// As if the work had run in place. Whoever catches it from here on has
+    /// heard of it.
+    fn resume(mut self) -> ! {
+        resume_unwind(self.payload.take().expect("taken only here"))
+    }
+}
+impl Drop for Panicked {
+    fn drop(&mut self) {
+        let Some(payload) = self.payload.take() else {
+            return;
+        };
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPanicked {
+            id: self.whose.id,
+            listener: self.whose.listener,
+            phase: self.phase,
+        });
+        // It is the application's, and this may run in the middle of another
+        // panic, where a second one would end the process.
+        if let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            std::mem::forget(again);
+        }
+    }
+}
+/// Do a job on a worker for whoever has the other end of `tx`, unless nobody
+/// does any more. A panic ends the thread, once it has been handed on.
+fn perform<T>(
+    tx: async_channel::Sender<Result<T, Panicked>>,
+    permit: Permit,
+    whose: Whose,
+    phase: ServerPhase,
+    job: impl FnOnce() -> T,
+) {
+    if tx.is_closed() {
+        return;
+    }
+    let done = catch_unwind(AssertUnwindSafe(job)).map_err(|payload| Panicked {
+        payload: Some(payload),
+        whose,
+        phase,
+    });
+    // A keep-alive peer may issue its next request immediately.
+    drop(permit);
+    let panicked = done.is_err();
+    drop(tx.try_send(done));
+    drop(tx);
+    if panicked {
+        // Whatever the job left in this thread's locals goes with the thread.
+        resume_unwind(Box::new(()));
+    }
+}
+
+/// An error from a source that nobody can ask again. An asynchronous reader
+/// may not return these two kinds, which would call for another try.
+pub(super) fn terminal(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => io::Error::other(error),
+        _ => error,
+    }
+}
+/// The outcome of a [`check`], read as an empty body.
+struct Checked(Pin<Box<async_channel::Receiver<Checking>>>);
+type Checking = Result<io::Result<()>, Panicked>;
+impl AsyncRead for Checked {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(match ready!(self.0.as_mut().poll_next(cx)) {
+            Some(Ok(checked)) => checked.map(|()| 0).map_err(terminal),
+            Some(Err(panic)) => panic.resume(),
+            None => Err(io::ErrorKind::UnexpectedEof.into()),
+        })
+    }
+}
+/// Run a body that should turn out empty on its worker, and return a reader
+/// that ends once it has. `whose` reply it is may not be the call the worker
+/// was reserved in.
+pub(super) fn check(
+    admitted: Admitted,
+    whose: Whose,
+    job: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> Reader {
+    let Admitted {
+        thread,
+        permit,
+        ambient,
+    } = admitted;
+    let (tx, rx) = async_channel::bounded(1);
+    thread.run(Box::new(move || {
+        ambient.run(|| perform(tx, permit, whose, ServerPhase::Response, job));
+    }));
+    Box::new(Checked(Box::pin(rx)))
 }
 
 /// A worker keeps its permit until the call returns, even if nobody waits.
 async fn launch(
     permit: Permit,
     req: Request,
+    whose: Whose,
     job: impl FnOnce(Request) -> Reply + Send + 'static,
 ) -> Reply {
     let threads = req.threads.clone().unwrap_or_else(Threads::shared);
     let thread = match threads.reserve() {
         Ok(thread) => thread,
         Err(error) => {
-            no_thread(&req.info, &error);
+            no_thread(whose, &error);
             return unavailable();
         }
     };
     let (tx, rx) = async_channel::bounded(1);
-    let (id, listener) = (req.info.id, req.info.listener);
     // Async handlers inside a synchronous layer still need their runtime.
     let ambient = Ambient::here();
-    let work = move || {
-        if !tx.is_closed() {
-            let reply = catch_unwind(AssertUnwindSafe(|| job(req)));
-            // A keep-alive peer may issue its next request immediately.
-            drop(permit);
-            let panicked = reply.is_err();
-            let sent = tx.try_send(reply);
-            if panicked {
-                if sent.is_err() {
-                    // The exchange went on without it, after a request
-                    // timeout for one, so nobody else can report this.
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPanicked {
-                        id,
-                        listener,
-                        phase: straumr_diagnostics::ServerPhase::Handler,
-                    });
-                }
-                // Whatever the handler left in this thread's locals goes
-                // with the thread. The panic itself has been handed on.
-                resume_unwind(Box::new(()));
-            }
-        }
-    };
-    thread.run(Box::new(move || ambient.run(work)));
+    thread.run(Box::new(move || {
+        ambient.run(|| perform(tx, permit, whose, ServerPhase::Handler, || job(req)));
+    }));
     match rx.recv().await {
         Ok(Ok(reply)) => reply,
-        // As if it had run in place, or been async: the panic belongs to
-        // the connection, which reports it and ends.
-        Ok(Err(panic)) => resume_unwind(panic),
+        Ok(Err(panic)) => panic.resume(),
         // No worker ever ran it.
         Err(_) => unavailable(),
     }
@@ -485,7 +616,7 @@ impl App {
     ) {
         let workers = std::sync::Arc::<_>::clone(&self.workers);
         let handler = Arc::new(handler);
-        let call = move |req, leave| -> Task<Reply> {
+        let call = move |req, leave, whose| -> Task<Reply> {
             let (workers, handler) = (Arc::clone(&workers), Arc::clone(&handler));
             let slots = slots.clone();
             Box::pin(async move {
@@ -497,7 +628,7 @@ impl App {
                     let _slot = slot;
                     handler(req).into()
                 };
-                workers.run(req, leave, job).await
+                workers.run(req, leave, whose, job).await
             })
         };
         self.routes.insert_app(
@@ -553,8 +684,10 @@ impl App {
         let layer = Arc::new(layer);
         self.layers.push(Arc::new(move |req, next| {
             let (workers, layer) = (Arc::clone(&workers), Arc::clone(&layer));
-            let leave = next.leave;
-            Box::pin(workers.run(req, leave, move |req| layer(req, SyncNext(next)).into()))
+            let (leave, whose) = (next.leave, next.offload.whose);
+            Box::pin(workers.run(req, leave, whose, move |req| {
+                layer(req, SyncNext(next)).into()
+            }))
         }));
     }
     /// Maximum concurrent offloaded synchronous handlers, layers and body
@@ -668,18 +801,6 @@ pub(super) fn pipe(producer: Producer, admitted: Admitted) -> Reader {
     })
 }
 
-pub(super) struct FailedReader(pub(super) io::ErrorKind);
-
-impl futures_lite::io::AsyncRead for FailedReader {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-        _: &mut [u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::task::Poll::Ready(Err(self.0.into()))
-    }
-}
-
 #[cfg(all(test, feature = "tokio", feature = "compression"))]
 mod tests {
     use super::*;
@@ -769,11 +890,64 @@ mod tests {
                     compress
                 );
                 let mut bytes = Vec::new();
-                b.block_on(async { reply.into_reader().read_to_end(&mut bytes).await })
+                b.block_on(async { reply.into_reader().unwrap().read_to_end(&mut bytes).await })
                     .unwrap();
                 assert!(!bytes.is_empty());
                 assert_eq!(rx.recv().unwrap(), called.map(|rt| rt.handle().id()));
             }
+        }
+    }
+
+    /// Neither of the two may come out of a reader, where they mean to ask
+    /// again.
+    #[test]
+    fn an_empty_body_ends_with_whatever_its_producer_returns() {
+        use io::ErrorKind::{InvalidData, Other};
+        let run = |result: io::Result<()>| {
+            let offload = Offload {
+                workers: Arc::default(),
+                threads: Threads::default(),
+                whose: Whose::default(),
+                ambient: Ambient::here(),
+            };
+            let mut reader = check(offload.admit().unwrap(), Whose::default(), || result);
+            block_on(reader.read(&mut [0]))
+        };
+        assert_eq!(run(Ok(())).unwrap(), 0);
+        for (kind, seen) in [
+            (io::ErrorKind::WouldBlock, Other),
+            (io::ErrorKind::Interrupted, Other),
+            (InvalidData, InvalidData),
+        ] {
+            assert_eq!(run(Err(kind.into())).unwrap_err().kind(), seen);
+        }
+    }
+
+    /// A layer can replace the request, but not where the app's work runs,
+    /// unless it says so.
+    #[test]
+    fn a_replaced_request_stays_on_the_threads_of_its_call() {
+        for chosen in [None, Some(Threads::default())] {
+            let ours = Threads::default();
+            let set = chosen.clone();
+            let mut app = App::default();
+            app.layer(move |_, next| {
+                let mut req = Request::new(head(), Vec::new());
+                req.threads.clone_from(&set);
+                next.run(req)
+            });
+            app.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
+                Reply::writer(Response::new(FinalStatus::OK), None, |_| Ok(()))
+            });
+            let mut req = Request::new(head(), Vec::new());
+            req.set_threads(ours.clone());
+            let reply = block_on(app.call(req));
+            let runs = reply.offload.as_ref().unwrap().threads.clone();
+            let started = |threads: &Threads| threads.0.ids.load(Ordering::Relaxed);
+            assert_eq!(started(&ours), u64::from(chosen.is_none()));
+            let expected = chosen.as_ref().unwrap_or(&ours);
+            assert_eq!(started(expected), 1);
+            assert!(Arc::ptr_eq(&runs.0, &expected.0));
         }
     }
 
@@ -957,7 +1131,7 @@ mod tests {
             })
         });
         let reply = block_on(app.call(Request::new(head(), Vec::new()))).compress(&head().view());
-        let error = block_on(reply.into_reader().read(&mut [0])).unwrap_err();
+        let error = reply.into_reader().err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
 }

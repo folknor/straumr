@@ -57,7 +57,7 @@ mod park;
 mod sync;
 pub use crate::blocking::StopToken;
 pub use drive::{Config, Upgraded, serve_connection};
-pub use sync::{SyncNext, Threads};
+pub use sync::{NoWorker, SyncNext, Threads};
 #[cfg(any(feature = "compression", feature = "files"))]
 pub mod coding;
 #[cfg(feature = "compression")]
@@ -101,7 +101,8 @@ pub struct Request {
     pub params: Params,
     route_unknown_expectations: bool,
     /// Where offloaded work runs: the serving driver's, or one set by the
-    /// caller. None means the process-wide default.
+    /// caller. None means those of the chain of layers it is given to, or the
+    /// process-wide default.
     threads: Option<Threads>,
 }
 impl std::fmt::Debug for Request {

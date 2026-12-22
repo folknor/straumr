@@ -395,7 +395,7 @@ impl Upload {
                         }
                     }
                     Ok(UploadStep::Continue(d)) => {
-                        if let Err(e) = w.write(&UploadPump::interim(c)?, d).await {
+                        if let Err(e) = w.write(&self.pump.interim(c)?, d).await {
                             w.phase(Phase::Continue);
                             return Err(e);
                         }
@@ -556,7 +556,7 @@ enum Unsent {
 async fn commit(
     w: &mut impl Wire,
     c: &mut ServerConn,
-    clocks: crate::Clocks,
+    site: &Site<'_>,
     reply: &mut Reply,
     out: &mut Vec<u8>,
 ) -> Result<(BodyPlan, Option<sync::Admitted>), Unsent> {
@@ -567,21 +567,15 @@ async fn commit(
         && prepared.streams()
     {
         if source.offloads(w.inline()) {
-            let offload = reply.offload.take().expect("set by App::call");
+            let offload = reply.offload.take().expect("set by Next::run");
             admitted = Some(offload.admit().map_err(|_| Unsent::Busy)?);
         }
         // For length zero the head itself completes the download.
         if reply.response.outgoing_body() == crate::OutgoingBody::Length(0) {
-            let panicked = admitted.take().map(|a| source.launch_empty(a));
-            let checked = expect_eof(w, source).await;
-            if let Some(panic) = panicked.and_then(|p| {
-                p.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-            }) {
-                std::panic::resume_unwind(panic);
+            if let Some(admitted) = admitted.take() {
+                source.launch_empty(admitted, site.info.into());
             }
-            checked.map_err(|error| {
+            expect_eof(w, source).await.map_err(|error| {
                 if crate::exchange::cancelled(&error) {
                     Unsent::Gone(error)
                 } else {
@@ -591,7 +585,10 @@ async fn commit(
         }
     }
     out.clear();
-    Ok((prepared.commit(Some(&clocks.date()), out), admitted))
+    Ok((
+        prepared.commit(Some(&site.cfg.transport.clocks.date()), out),
+        admitted,
+    ))
 }
 
 /// Settles the upload however its exchange ends, also when the connection's
@@ -644,7 +641,7 @@ async fn answer(
     let clocks = cfg.transport.clocks;
     let out = &mut bufs.wire;
     let sent = if taken {
-        commit(w, c, clocks, &mut reply, out).await
+        commit(w, c, site, &mut reply, out).await
     } else {
         Err(Unsent::Refused(crate::HandoffRefused.into()))
     };

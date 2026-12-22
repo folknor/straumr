@@ -406,7 +406,8 @@ mod tests {
                 reply.response().header_value("content-encoding"),
                 Some(&b"gzip"[..])
             );
-            let error = block_on(reply.into_reader().read_to_end(&mut Vec::new())).unwrap_err();
+            let error =
+                block_on(reply.into_reader().unwrap().read_to_end(&mut Vec::new())).unwrap_err();
             assert_eq!(error.kind(), expected);
         }
     }

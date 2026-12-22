@@ -15,6 +15,7 @@ use tokio::{
 };
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const SHORT: Duration = Duration::from_millis(75);
+const LONG: Duration = Duration::from_secs(5);
 
 #[tokio::test(flavor = "current_thread")]
 async fn slow_reader_silence_and_truncation() {
@@ -723,25 +724,561 @@ async fn zero_linger_still_finishes_the_response() {
     assert!(response.starts_with(b"HTTP/1.1 403 "));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn handler_panic_reports_connection_identity() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+/// The connections that panicked, by the listener number of each test. Call it
+/// before the panic as well, so that somebody listens.
+fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
+    use std::sync::{Mutex, Once};
     use straumr_diagnostics::{Event, ServerPhase};
+    static SEEN: Mutex<Vec<(usize, u64, ServerPhase)>> = Mutex::new(Vec::new());
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        straumr_diagnostics::set_observer(|event| {
+            if let Event::ServerPanicked {
+                id,
+                listener,
+                phase,
+            } = event
+            {
+                SEEN.lock().unwrap().push((listener, id, phase));
+            }
+        })
+        .expect("test observer is the only observer in this binary");
+    });
+    let seen = SEEN.lock().unwrap();
+    let ours = seen.iter().filter(|(at, ..)| *at == listener);
+    ours.map(|&(_, id, phase)| (id, phase)).collect()
+}
 
-    const LISTENER: usize = 453;
-    static PANICKED: AtomicU64 = AtomicU64::new(0);
-    straumr_diagnostics::set_observer(|event| {
-        if let Event::ServerPanicked {
-            id,
-            listener: LISTENER,
-            phase: ServerPhase::Handler,
-        } = event
-        {
-            PANICKED.store(id, Ordering::Relaxed);
+/// A call of its own, not a server's, whose waker says when it was woken.
+fn polled(
+    call: impl Future<Output = Reply>,
+) -> (
+    std::pin::Pin<Box<impl Future<Output = Reply>>>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    use std::sync::{Arc, mpsc};
+    struct Rung(mpsc::Sender<()>);
+    impl std::task::Wake for Rung {
+        fn wake(self: Arc<Self>) {
+            let _heard = self.0.send(());
+        }
+    }
+    let (tx, rung) = mpsc::channel();
+    let waker = Arc::new(Rung(tx)).into();
+    let mut call = Box::pin(call);
+    let first = call
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(first.is_pending());
+    (call, rung)
+}
+fn request(id: u64, listener: usize) -> Request {
+    let mut conn = straumr_http_core::ServerConn::new();
+    assert_eq!(conn.feed(GET), GET.len());
+    let straumr_http_core::ServerEvent::Request(head) = conn.poll().unwrap() else {
+        panic!("request")
+    };
+    let mut request = Request::new(head.to_owned(), Vec::new());
+    (request.info.id, request.info.listener) = (id, listener);
+    request
+}
+
+#[test]
+fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
+    use std::sync::{Mutex, mpsc};
+    use straumr_diagnostics::ServerPhase;
+    const LISTENER: usize = 454;
+    static BOMB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Dropped with the panic nobody took.
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("test payload panic");
+        }
+    }
+    assert_eq!(panics(LISTENER), []);
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (entered, running) = mpsc::channel();
+    let mut app = App::default();
+    app.blocking_route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        move |_| -> Response {
+            entered.send(()).unwrap();
+            gate.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv()
+                .unwrap();
+            if BOMB.load(std::sync::atomic::Ordering::SeqCst) {
+                std::panic::panic_any(Bomb);
+            }
+            panic!("test handler panic")
+        },
+    );
+    // A layer that makes a request of its own does not hide the connection.
+    app.layer(|req, next| {
+        let id = req.info.id;
+        BOMB.store(id == 2, std::sync::atomic::Ordering::SeqCst);
+        next.run(request(0, 0))
+    });
+    let mut expected = Vec::new();
+    for id in 0..3 {
+        let (call, rung) = polled(app.call(request(id, LISTENER)));
+        // Before that, nobody would run it for a waiter that has left.
+        running.recv_timeout(LONG).unwrap();
+        if id == 0 {
+            // It is told of the panic, and leaves before it looks.
+            release.send(()).unwrap();
+            rung.recv_timeout(LONG).unwrap();
+            drop(call);
+        } else {
+            drop(call);
+            release.send(()).unwrap();
+        }
+        expected.push((id, ServerPhase::Handler));
+        let start = std::time::Instant::now();
+        while panics(LISTENER).len() < expected.len() {
+            assert!(start.elapsed() < LONG, "nobody reports {id}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(panics(LISTENER), expected);
+    }
+}
+
+/// The connection ends while a worker looks at a body that should be empty.
+/// The report names it, whatever request the reply was made for.
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_panic_of_an_empty_body_is_reported_for_its_connection() {
+    const LISTENER: usize = 455;
+    assert_eq!(panics(LISTENER), []);
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let (entered, running) = async_channel::bounded(1);
+    let mut inner = App::default();
+    inner.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        let (entered, gate) = (entered.clone(), std::sync::Arc::clone(&gate));
+        async move {
+            let head = Response::new(straumr_server::FinalStatus::OK);
+            Reply::writer(head, Some(0), move |_| {
+                entered.send_blocking(()).unwrap();
+                gate.lock().unwrap().recv().unwrap();
+                panic!("test producer panic")
+            })
+        }
+    });
+    let inner = std::sync::Arc::new(inner);
+    let mut app = App::default();
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        let inner = std::sync::Arc::clone(&inner);
+        async move { inner.call(request(0, 0)).await }
+    });
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    peer.write_all(GET).await.unwrap();
+    let mut info = ContextInfo::default();
+    (info.id, info.listener) = (7, LISTENER);
+    let serving = tokio::spawn(async move {
+        let done = runtime::serve_connection(stream, &app, Config::default(), info).await;
+        done.map(drop)
+    });
+    timeout(LONG, running.recv()).await.unwrap().unwrap();
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    assert_eq!(panics(LISTENER), []);
+    release.send(()).unwrap();
+    timeout(LONG, async {
+        while panics(LISTENER).is_empty() {
+            sleep(Duration::from_millis(1)).await;
         }
     })
-    .expect("test observer is the only observer in this binary");
+    .await
+    .expect("nobody reports it");
+    let response = straumr_diagnostics::ServerPhase::Response;
+    assert_eq!(panics(LISTENER), [(7, response)]);
+}
 
+/// An application on the blocking server that gives requests to a runtime of
+/// its own. One thread runs that, so nothing may wait for the peer on it.
+struct Moved {
+    runtime: tokio::runtime::Handle,
+    peer: std::net::TcpStream,
+    stop: straumr_server::blocking::ShutdownHandle,
+    serving: std::thread::JoinHandle<io::Result<usize>>,
+    /// Keeps the runtime going.
+    driven: oneshot::Sender<()>,
+    driver: std::thread::JoinHandle<()>,
+}
+impl Moved {
+    fn start(patience: Duration, app: impl FnOnce(tokio::runtime::Handle) -> App) -> Self {
+        let own = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = own.handle().clone();
+        let (driven, end) = oneshot::channel();
+        let driver = std::thread::spawn(move || {
+            own.block_on(async { drop(end.await) });
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(LONG)).unwrap();
+        let app = app(runtime.clone());
+        let mut server = blocking::Server::new(app).tcp(listener);
+        server.config.upload_timeout = patience;
+        let stop = server.shutdown_handle();
+        let serving = std::thread::spawn(move || server.serve());
+        Self {
+            runtime,
+            peer,
+            stop,
+            serving,
+            driven,
+            driver,
+        }
+    }
+    /// The runtime gets to its other tasks.
+    fn runs(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.spawn(async move { tx.send(()) });
+        rx.recv_timeout(LONG).expect("the runtime is held up");
+    }
+    fn send(&mut self, bytes: &[u8]) {
+        std::io::Write::write_all(&mut self.peer, bytes).unwrap();
+    }
+    /// The answer and nothing else. The connection stays, or it ends there.
+    fn expect(&mut self, status: &str, body: &str) {
+        let mut out = Vec::new();
+        while !out.ends_with(format!("\r\n\r\n{body}").as_bytes()) {
+            let mut byte = [0];
+            if let Err(error) = std::io::Read::read_exact(&mut self.peer, &mut byte) {
+                panic!("{error}: {}", String::from_utf8_lossy(&out));
+            }
+            out.push(byte[0]);
+        }
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+    }
+    fn finish(self) {
+        self.stop.shutdown();
+        assert_eq!(self.serving.join().unwrap().unwrap(), 0);
+        drop(self.driven);
+        self.driver.join().unwrap();
+    }
+}
+/// `task`, and word of it once it waits for something for the first time.
+async fn waiting<T>(tx: std::sync::mpsc::Sender<()>, task: impl Future<Output = T>) -> T {
+    let mut task = std::pin::pin!(task);
+    let mut tx = Some(tx);
+    std::future::poll_fn(|cx| {
+        let polled = task.as_mut().poll(cx);
+        if polled.is_pending()
+            && let Some(tx) = tx.take()
+        {
+            let _heard = tx.send(());
+        }
+        polled
+    })
+    .await
+}
+const UPLOAD: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\n";
+
+#[test]
+fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
+    // An async layer moves it, or the route alone does.
+    for layered in [true, false] {
+        let (tx, reads) = std::sync::mpsc::channel();
+        let mut moved = Moved::start(LONG * 2, |handle| {
+            let mut app = App::default();
+            if layered {
+                let handle = handle.clone();
+                app.layer(move |req, next| {
+                    let task = handle.spawn(next.run(req));
+                    async { task.await.unwrap() }
+                });
+            }
+            app.route(
+                straumr_server::Method::POST,
+                "/",
+                BodyLimit(6),
+                move |req| {
+                    let read = waiting(tx.clone(), req.body.collect(BodyLimit(6)));
+                    let task = handle.spawn(read);
+                    async {
+                        let body = task.await.unwrap().unwrap();
+                        Response::new(straumr_server::FinalStatus::OK)
+                            .body(body)
+                            .into()
+                    }
+                },
+            );
+            app
+        });
+        // Twice, since all of the body was read.
+        for _ in 0..2 {
+            moved.send(UPLOAD);
+            reads.recv_timeout(LONG).expect("the read blocks");
+            moved.runs();
+            moved.send(b"abc");
+            std::thread::sleep(SHORT);
+            moved.runs();
+            moved.send(b"def");
+            moved.expect("200", "abcdef");
+        }
+        moved.finish();
+    }
+}
+
+/// Whoever reads elsewhere must not need the connection's thread, which may
+/// be the one that waits for it.
+#[test]
+fn a_synchronous_handler_can_wait_for_a_body_read_elsewhere() {
+    let (tx, reads) = std::sync::mpsc::channel();
+    let mut moved = Moved::start(LONG * 2, |handle| {
+        let mut app = App::default();
+        app.blocking_route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(6),
+            move |req| {
+                let read = waiting(tx.clone(), req.body.collect(BodyLimit(6)));
+                let body = futures_lite::future::block_on(handle.spawn(read)).unwrap()?;
+                io::Result::Ok(Response::new(straumr_server::FinalStatus::OK).body(body))
+            },
+        );
+        app
+    });
+    moved.send(UPLOAD);
+    reads.recv_timeout(LONG).expect("the read blocks");
+    moved.runs();
+    moved.send(b"abcdef");
+    moved.expect("200", "abcdef");
+    moved.finish();
+}
+
+/// Its silence is the peer's fault only while somebody wants the rest.
+#[test]
+fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
+    let mut moved = Moved::start(SHORT * 4, |handle| {
+        let mut app = App::default();
+        app.route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(6),
+            move |req| {
+                let task = handle.spawn(async move {
+                    let mut body = req.body;
+                    let mut buf = [0; 6];
+                    let read = futures_lite::AsyncReadExt::read(&mut body, &mut buf);
+                    assert!(timeout(SHORT, read).await.is_err());
+                    drop(body);
+                    sleep(SHORT * 6).await;
+                });
+                async {
+                    task.await.unwrap();
+                    Response::text(straumr_server::FinalStatus::OK, "early").into()
+                }
+            },
+        );
+        app
+    });
+    moved.send(UPLOAD);
+    moved.expect("200", "early");
+    moved.finish();
+}
+
+/// The thread that polls a body may have other things to look after, also
+/// where nothing has been moved.
+#[test]
+fn a_body_read_can_race_something_else_on_the_blocking_server() {
+    let (cancel, cancelled) = async_channel::bounded::<()>(1);
+    let mut moved = Moved::start(LONG * 2, |_| {
+        let mut app = App::default();
+        app.route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(6),
+            move |req| {
+                let cancelled = cancelled.clone();
+                async move {
+                    let (mut body, mut buf) = (req.body, [0; 6]);
+                    let read = futures_lite::AsyncReadExt::read(&mut body, &mut buf);
+                    let first = futures_lite::future::or(async { read.await.ok() }, async {
+                        cancelled.recv().await.ok();
+                        None
+                    });
+                    let first = first.await;
+                    assert_eq!(first, None);
+                    // The read goes on, for whoever asks next.
+                    let rest = body.blocking().collect(BodyLimit(6));
+                    Response::new(straumr_server::FinalStatus::OK)
+                        .body(rest.unwrap())
+                        .into()
+                }
+            },
+        );
+        app
+    });
+    moved.send(UPLOAD);
+    std::thread::sleep(SHORT);
+    cancel.send_blocking(()).unwrap();
+    std::thread::sleep(SHORT);
+    moved.send(b"abcdef");
+    moved.expect("200", "abcdef");
+    moved.finish();
+}
+
+/// An app that is called by a layer ends the upload with its reply, whoever
+/// still reads it, and before the exchange is over.
+#[test]
+fn an_upload_ends_with_the_app_it_was_given_to() {
+    let mut moved = Moved::start(LONG * 2, |handle| {
+        let (tx, readers) = async_channel::bounded(1);
+        let mut inner = App::default();
+        inner.route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(6),
+            move |req| {
+                let (begun, reads) = std::sync::mpsc::channel();
+                let read = handle.spawn(waiting(begun, req.body.collect(BodyLimit(6))));
+                let tx = tx.clone();
+                async move {
+                    tx.send(read).await.unwrap();
+                    reads.recv_timeout(LONG).expect("the read blocks");
+                    Response::text(straumr_server::FinalStatus::OK, "early").into()
+                }
+            },
+        );
+        let inner = std::sync::Arc::new(inner);
+        let mut app = App::default();
+        app.route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(6),
+            move |req| {
+                let (inner, readers) = (std::sync::Arc::clone(&inner), readers.clone());
+                async move {
+                    let reply = inner.call(req).await;
+                    let read = readers.recv().await.unwrap().await.unwrap();
+                    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                    reply
+                }
+            },
+        );
+        app
+    });
+    let start = std::time::Instant::now();
+    moved.send(UPLOAD);
+    moved.expect("200", "early");
+    assert!(start.elapsed() < LONG);
+    moved.finish();
+}
+
+/// It has polled the body already, so a thread waits for the peer when an app
+/// without a route for the request takes the body away.
+#[test]
+fn a_refused_body_is_no_longer_waited_for() {
+    let mut moved = Moved::start(SHORT * 4, |_| {
+        let mut inner = App::default();
+        inner.layer(|mut req, _| async move {
+            std::thread::sleep(SHORT * 6);
+            let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut [0; 6]).await;
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            Response::text(straumr_server::FinalStatus::OK, "fallback").into()
+        });
+        let inner = std::sync::Arc::new(inner);
+        let mut app = App::default();
+        app.route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(6),
+            move |mut req| {
+                let inner = std::sync::Arc::clone(&inner);
+                async move {
+                    let mut buf = [0; 6];
+                    let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut buf);
+                    let first = futures_lite::future::poll_once(read).await;
+                    assert!(first.is_none());
+                    inner.call(req).await
+                }
+            },
+        );
+        app
+    });
+    moved.send(UPLOAD);
+    moved.expect("200", "fallback");
+    moved.finish();
+}
+
+/// What the read took from the socket may be lost, so the rest is not taken
+/// for the body. The clock is the application's, and can panic.
+#[test]
+fn a_connection_does_not_outlive_a_panic_in_a_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    fn clock() -> std::time::Instant {
+        if std::thread::current().name() == Some("straumr-worker")
+            && ARMED.swap(false, Ordering::SeqCst)
+        {
+            panic!("test clock panic");
+        }
+        std::time::Instant::now()
+    }
+    let (tx, reads) = std::sync::mpsc::channel();
+    let mut app = App::default();
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(6),
+        move |req| {
+            let read = waiting(tx.clone(), req.body.collect(BodyLimit(6)));
+            async {
+                assert!(read.await.is_err());
+                Response::new(straumr_server::FinalStatus::OK).into()
+            }
+        },
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    peer.set_read_timeout(Some(LONG)).unwrap();
+    let (events, failures) = std::sync::mpsc::sync_channel(8);
+    let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
+    server.config.transport.clocks.monotonic = clock;
+    let stop = server.shutdown_handle();
+    let serving = std::thread::spawn(move || server.serve());
+    std::io::Write::write_all(&mut peer, UPLOAD).unwrap();
+    reads.recv_timeout(LONG).unwrap();
+    std::thread::sleep(SHORT);
+    ARMED.store(true, Ordering::SeqCst);
+    std::io::Write::write_all(&mut peer, b"abc").unwrap();
+    let mut out = Vec::new();
+    // Closed or reset, with nothing said.
+    if let Err(error) = std::io::Read::read_to_end(&mut peer, &mut out) {
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+    assert_eq!(String::from_utf8_lossy(&out), "");
+    let failure = failures.recv_timeout(LONG).unwrap();
+    assert!(
+        matches!(
+            &failure,
+            straumr_server::blocking::ListenerEvent::Failure {
+                phase: straumr_server::blocking::Phase::Body,
+                error,
+                ..
+            } if error.kind() == io::ErrorKind::Other
+        ),
+        "{failure:?}"
+    );
+    assert!(!ARMED.load(Ordering::SeqCst));
+    stop.shutdown();
+    assert_eq!(serving.join().unwrap().unwrap(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn handler_panic_reports_connection_identity() {
+    const LISTENER: usize = 453;
+    assert_eq!(panics(LISTENER), []);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
@@ -761,7 +1298,8 @@ async fn handler_panic_reports_connection_identity() {
         .unwrap();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    assert_eq!(PANICKED.load(Ordering::Relaxed), 1);
+    let handler = straumr_diagnostics::ServerPhase::Handler;
+    assert_eq!(panics(LISTENER), [(1, handler)]);
 }
 
 #[tokio::test(flavor = "current_thread")]

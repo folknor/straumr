@@ -1,4 +1,4 @@
-use super::{Reader, drive};
+use super::drive;
 use crate::{
     BodyLimit,
     blocking::BodyError,
@@ -69,12 +69,44 @@ impl AsyncRead for Incoming {
     }
 }
 
+/// Where the bytes of a request body come from.
+pub(super) trait Feed: Send {
+    /// As [`AsyncRead::poll_read`]. With `blocks` the caller waits for the
+    /// result on a thread of its own, so the peer may be waited for right here.
+    fn poll_feed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+        blocks: bool,
+    ) -> Poll<io::Result<usize>>;
+}
+impl<R: AsyncRead + Unpin + Send> Feed for R {
+    fn poll_feed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+        _: bool,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self).poll_read(cx, buf)
+    }
+}
+
 /// Owned futures-io reader, suitable for forwarding directly to straumr-http.
+/// It never blocks the thread that polls it, whichever that is.
 pub struct Body {
-    pub(super) source: Option<Reader>,
+    pub(super) source: Option<Box<dyn Feed>>,
     pub(super) budget: BodyBudget,
     pub(super) known: Option<u64>,
     pub(super) state: Arc<UploadState>,
+    /// Set for good by [`blocking`](Self::blocking).
+    blocks: bool,
+}
+impl Drop for Body {
+    /// Nobody can ask for the rest, so nobody waits for it any longer, and a
+    /// peer that is late with it has not failed the request.
+    fn drop(&mut self) {
+        self.state.close();
+    }
 }
 impl AsyncRead for Body {
     fn poll_read(
@@ -82,18 +114,21 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        if self.source.is_none() {
+            return Poll::Ready(if buf.is_empty() || self.state.finished() {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            });
+        }
         if !self.state.open(!buf.is_empty())? {
             return Poll::Ready(Ok(0));
         }
         let cap = self.budget.read_size(buf.len());
-        let n = ready!(
-            Pin::new(
-                self.source
-                    .as_mut()
-                    .ok_or(io::ErrorKind::PermissionDenied)?
-            )
-            .poll_read(cx, &mut buf[..cap])
-        )?;
+        let blocks = self.blocks;
+        let source = self.source.as_mut();
+        let source = source.ok_or(io::ErrorKind::PermissionDenied)?;
+        let n = ready!(source.poll_feed(cx, &mut buf[..cap], blocks))?;
         if self.budget.take(n).is_err() {
             return Poll::Ready(Err(self.state.fail(BodyError::TooLarge)));
         }
@@ -110,18 +145,25 @@ impl From<Vec<u8>> for Body {
     }
 }
 impl Body {
-    pub(super) fn new(source: Reader, state: Arc<UploadState>) -> Self {
+    pub(super) fn new(source: Box<dyn Feed>, state: Arc<UploadState>) -> Self {
         Self {
             source: Some(source),
             budget: BodyBudget::streaming(BodyLimit(u64::MAX)),
             known: None,
             state,
+            blocks: false,
         }
+    }
+    /// Take the body away from whoever holds it, as if they had dropped it.
+    pub(super) fn refuse(&mut self) {
+        self.state.close();
+        self.source = None;
     }
     /// Read synchronously, in a synchronous handler or layer, or on a thread
     /// of your own. Never block the task driving a Tokio connection, which
     /// supplies this reader's input.
-    pub fn blocking(self) -> BlockingBody {
+    pub fn blocking(mut self) -> BlockingBody {
+        self.blocks = true;
         BlockingBody(self)
     }
     /// Collect only up to the route limit and the caller's independent cap.

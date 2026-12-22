@@ -471,7 +471,7 @@ fn disk_variants_and_traversal() {
         b"br"
     );
     let mut out = vec![];
-    block_on(reply.into_reader().read_to_end(&mut out)).unwrap();
+    block_on(reply.into_reader().unwrap().read_to_end(&mut out)).unwrap();
     assert_eq!(out, b"ro");
     let original = serve("");
     let date =
@@ -539,7 +539,7 @@ fn independent_codecs() {
             reply.response().header_value("content-encoding").unwrap(),
             coding.as_bytes()
         );
-        block_on(reply.into_reader().read_to_end(&mut out)).unwrap();
+        block_on(reply.into_reader().unwrap().read_to_end(&mut out)).unwrap();
         assert!(out.len() < data.len() / 10);
         let mut cmd = straumr_test_support::require_peer(tool)
             .arg("-dc")
@@ -616,7 +616,7 @@ fn reject_bombs_before_admission() {
             reader,
         )
         .compress(&h.view());
-        block_on(reply.into_reader().read_to_end(&mut bomb)).unwrap();
+        block_on(reply.into_reader().unwrap().read_to_end(&mut bomb)).unwrap();
         assert!(bomb.len() < 65536);
         let mut req=format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Encoding: {coding}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",bomb.len()).into_bytes();
         req.extend(bomb);
@@ -778,7 +778,6 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
 
 #[test]
 fn synchronous_response_sources_share_the_apps_worker_limit() {
-    use futures_lite::AsyncReadExt;
     use std::io::{self, Cursor};
 
     let mut app = App::default();
@@ -797,7 +796,8 @@ fn synchronous_response_sources_share_the_apps_worker_limit() {
     );
     block_on(async {
         let reply = app.call(Request::new(head(""), Vec::new())).await;
-        let error = reply.into_reader().read(&mut [0]).await.unwrap_err();
+        let error = reply.into_reader().err().unwrap();
+        assert!(error.get_ref().unwrap().is::<NoWorker>());
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     });
 }

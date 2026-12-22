@@ -1,12 +1,7 @@
-use super::{ContextInfo, Threads, Upgraded, blocking, sync};
+use super::{Threads, Upgraded, blocking, sync};
 use crate::Response;
 use futures_lite::{AsyncRead, io::Cursor};
-use std::{
-    any::Any,
-    io,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{any::Any, io, sync::Arc};
 use straumr_http_core::BodyLength;
 
 pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
@@ -65,15 +60,15 @@ impl Source {
         let empty = Self::Async(Box::new(futures_lite::io::empty()));
         *self = Self::Async(std::mem::replace(self, empty).start(admitted));
     }
-    /// The same for a body declared empty, which is checked before the head.
-    /// The first byte settles it, so nothing may wait for a second. A panic
-    /// is left in the returned place: no head is out yet, so it ends the
-    /// connection as it would have in place.
-    pub(super) fn launch_empty(&mut self, admitted: sync::Admitted) -> Panicked {
-        let panicked = Panicked::default();
+    /// Have the worker check that a body declared empty is, which is done
+    /// before the head. The first byte settles it, so nothing may wait for a
+    /// second. No head is out yet, so a panic ends the connection as it would
+    /// have in place. `whose` connection it is may differ from what the worker
+    /// was reserved for, if the reply comes from another app.
+    pub(super) fn launch_empty(&mut self, admitted: sync::Admitted, whose: sync::Whose) {
         let empty = Self::Async(Box::new(futures_lite::io::empty()));
-        let check: Producer = match std::mem::replace(self, empty) {
-            Self::Blocking(mut reader) => Box::new(move |_| {
+        *self = Self::Async(match std::mem::replace(self, empty) {
+            Self::Blocking(mut reader) => sync::check(admitted, whose, move || {
                 loop {
                     match reader.read(&mut [0]) {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -83,22 +78,9 @@ impl Source {
                     }
                 }
             }),
-            Self::Push(producer) => Box::new(move |_| run_empty(producer)),
-            other => {
-                *self = other;
-                self.launch(admitted);
-                return panicked;
-            }
-        };
-        let left = Arc::clone(&panicked);
-        *self = Self::Push(Box::new(move |out| {
-            catch_unwind(AssertUnwindSafe(|| check(out))).unwrap_or_else(|panic| {
-                *left.lock().unwrap_or_else(PoisonError::into_inner) = Some(panic);
-                Err(io::ErrorKind::Other.into())
-            })
-        }));
-        self.launch(admitted);
-        panicked
+            Self::Push(producer) => sync::check(admitted, whose, move || run_empty(producer)),
+            other => other.start(admitted),
+        });
     }
     pub(super) fn reader(&mut self) -> &mut Reader {
         match self {
@@ -107,8 +89,6 @@ impl Source {
         }
     }
 }
-/// What a producer on another thread panicked with.
-pub(super) type Panicked = Arc<Mutex<Option<Box<dyn Any + Send>>>>;
 /// Run a producer that announced an empty body.
 pub(super) fn run_empty(producer: Producer) -> io::Result<()> {
     struct Nothing {
@@ -179,9 +159,17 @@ impl From<Response> for Reply {
     }
 }
 /// A 500, or the 400, 408 or 413 of a request body that could not be read.
-/// Logging layers find the cause in [`Reply::error`].
+/// Logging layers find the cause in [`Reply::error`]. A [`NoWorker`](super::NoWorker)
+/// is no failure of the handler: it gives the 503 without a cause that every
+/// other part of a request gives that finds no worker.
 impl From<io::Error> for Reply {
     fn from(error: io::Error) -> Self {
+        if error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<sync::NoWorker>)
+        {
+            return sync::unavailable();
+        }
         let mut reply = Self::from(Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR));
         reply.error = Some(error);
         reply
@@ -200,6 +188,16 @@ impl Reply {
             error: None,
             failure: None,
             offload: None,
+        }
+    }
+    /// Say where a synchronous body runs. A reply passed on from another app
+    /// keeps that one's limit.
+    pub(super) fn attach(&mut self, offload: sync::Offload) {
+        if let ReplyBody::Stream(source) = &self.body
+            && !matches!(source, Source::Async(_))
+            && self.offload.is_none()
+        {
+            self.offload = Some(offload);
         }
     }
     fn invalid(message: &'static str) -> Self {
@@ -267,11 +265,14 @@ impl Reply {
     }
     /// Write the body from a closure, which runs once the head is accepted. Bytes
     /// leave in blocks, or earlier with `flush`. If the closure fails, panics
-    /// or writes another length than `len`, the client sees a cut-off body.
-    /// HEAD requests never run it.
+    /// or writes another length than `len`, the client sees a cut-off body. One
+    /// declared empty runs before the head, so the client gets a 500 instead.
+    /// HEAD requests never run it, unless a layer has asked for it with
+    /// [`into_reader`](Self::into_reader), which always takes a thread.
     ///
-    /// On [`blocking::Server`] it runs on the connection's thread. Other
-    /// drivers give it a thread, which learns from a failing write that the
+    /// On [`blocking::Server`] it runs on the connection's thread, unless the
+    /// reply is compressed. It gets a thread of its own then, as it does on
+    /// other drivers, which learns from a failing write that the
     /// peer has left, so write a heartbeat during quiet periods. With every
     /// one of [`App::max_workers`](super::App::max_workers) busy, or no thread
     /// to be had from the system, the client gets a 503 instead.
@@ -396,25 +397,50 @@ impl Reply {
         });
         Self::handoff(response, Upgrade::Session(open))
     }
-    pub fn into_reader(mut self) -> impl AsyncRead + Unpin + Send {
+    /// Take the body out, to be read right here. This starts a synchronous
+    /// one now, whatever the request's method was, so a layer that only passes a reply on should
+    /// leave it alone.
+    ///
+    /// A synchronous body needs a worker for that, also on
+    /// [`blocking::Server`]. It counts against
+    /// [`App::max_workers`](super::App::max_workers) of the app the reply came
+    /// through, and a synchronous layer that calls this may hold one of those
+    /// already. A reply that has not been through an app yet has the
+    /// process-wide workers, 256 of them. Without a worker the error has
+    /// [`NoWorker`](super::NoWorker) as its cause and turns into a 503 as a
+    /// reply:
+    ///
+    /// ```
+    /// use straumr_server::{Response, web::{App, Reply}};
+    ///
+    /// let mut app = App::default();
+    /// app.layer(|req, next| async move {
+    ///     let reply = next.run(req).await;
+    ///     if reply.response().status() != 200 {
+    ///         return reply;
+    ///     }
+    ///     match reply.into_reader() {
+    ///         Ok(reader) => Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, reader),
+    ///         Err(error) => error.into(),
+    ///     }
+    /// });
+    /// ```
+    pub fn into_reader(mut self) -> io::Result<impl AsyncRead + Unpin + Send> {
         static WORKERS: std::sync::LazyLock<Arc<sync::Workers>> =
             std::sync::LazyLock::new(Arc::default);
         let own = || sync::Offload {
             workers: Arc::clone(&WORKERS),
             threads: Threads::shared(),
-            info: ContextInfo::default(),
+            whose: sync::Whose::default(),
             ambient: sync::Ambient::here(),
         };
-        match self.body {
+        Ok(match self.body {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
                 Box::new(Cursor::new(self.response.take_body().unwrap())) as Reader
             }
             ReplyBody::Stream(Source::Async(reader)) => reader,
-            ReplyBody::Stream(source) => match self.offload.unwrap_or_else(own).admit() {
-                Ok(admitted) => source.start(admitted),
-                Err(error) => Box::new(sync::FailedReader(error.kind())),
-            },
-        }
+            ReplyBody::Stream(source) => source.start(self.offload.unwrap_or_else(own).admit()?),
+        })
     }
     #[cfg(feature = "json")]
     pub fn json(

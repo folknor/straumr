@@ -133,7 +133,7 @@ mod compression {
         )
         .compress(&h.view());
         let mut out = Vec::with_capacity(64 * 1024);
-        let mut reader = reply.into_reader();
+        let mut reader = reply.into_reader().unwrap();
         match take {
             None => {
                 block_on(reader.read_to_end(&mut out)).unwrap();
