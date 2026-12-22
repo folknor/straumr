@@ -511,12 +511,13 @@ mod http {
                 s.write_all(b"llo").unwrap();
                 s.close().unwrap();
             });
-            let connector = if mode == "explicitly insecure" {
-                TlsConnector::with_roots(RootCertStore::new())
-                    .dangerously_accept_invalid_certificates()
+            let config = ClientConfig::builder(ClientPolicy::public());
+            let config = if mode == "explicitly insecure" {
+                config.dangerously_accept_invalid_certificates()
             } else {
-                TlsConnector::with_roots(roots)
+                config.roots(roots)
             };
+            let connector = TlsConnector::new(&config.build().unwrap()).unwrap();
             let response = agent(connector).get(&url).call();
             if mode == "handshake" {
                 assert!(matches!(
@@ -541,7 +542,8 @@ mod http {
     #[test]
     #[ignore = "requires public internet"]
     fn public_https() {
-        let a = agent(TlsConnector::default());
+        let config = ClientConfig::builder(ClientPolicy::public()).roots(RootCertStore::mozilla());
+        let a = agent(TlsConnector::new(&config.build().unwrap()).unwrap());
         for url in ["https://example.com/", "https://www.rust-lang.org/"] {
             assert!(a.get(url).call().unwrap().status().is_success());
         }

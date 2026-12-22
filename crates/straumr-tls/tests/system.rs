@@ -134,7 +134,7 @@ mod http {
     use std::sync::Arc;
     use straumr_tls::{
         TlsConnector,
-        tls::{CertificateVerifier, PeerCertificates, VerifierError},
+        tls::{CertificateVerifier, ClientConfigBuilder, PeerCertificates, VerifierError},
     };
     use ureq::{
         Agent,
@@ -144,6 +144,12 @@ mod http {
         },
     };
 
+    fn trusting(trust: &SystemTrust) -> ClientConfigBuilder {
+        ClientConfig::builder(ClientPolicy::public()).system_trust(trust)
+    }
+    fn connector(config: ClientConfigBuilder) -> TlsConnector {
+        TlsConnector::new(&config.build().unwrap()).unwrap()
+    }
     fn get(connector: TlsConnector, url: &str) -> Result<String, ureq::Error> {
         let config = Agent::config_builder()
             .proxy(None)
@@ -168,14 +174,14 @@ mod http {
         let (port, der, peer) = serve();
         let trust = SystemTrust::with_extra_roots([der]).unwrap();
         let url = format!("https://localhost:{port}/");
-        let body = get(TlsConnector::with_system_trust(&trust), &url);
+        let body = get(connector(trusting(&trust)), &url);
         assert_eq!(body.unwrap(), "hello");
         peer.join().unwrap();
 
         let (port, _, peer) = serve();
         let trust = SystemTrust::new().unwrap();
         let url = format!("https://localhost:{port}/");
-        let error = refusal(get(TlsConnector::with_system_trust(&trust), &url));
+        let error = refusal(get(connector(trusting(&trust)), &url));
         assert_eq!(
             error
                 .certificate()
@@ -190,13 +196,13 @@ mod http {
     #[cfg(target_os = "linux")]
     #[test]
     fn system_ureq_hostname_exemption() {
-        // Clones built in either order keep their own answer.
+        // The two keep their own answers, whichever is asked first.
         for lax_first in [true, false] {
             let (port, der, peer) = serve_on("127.0.0.2");
             let (second, der2, peer2) = serve_on("127.0.0.2");
             let trust = SystemTrust::with_extra_roots([der, der2]).unwrap();
-            let strict = TlsConnector::with_system_trust(&trust);
-            let lax = strict.clone().dangerously_accept_invalid_hostnames();
+            let strict = connector(trusting(&trust));
+            let lax = connector(trusting(&trust).dangerously_accept_invalid_hostnames());
             assert!(format!("{lax:?}").contains("any_hostname: true"));
             assert!(format!("{strict:?}").contains("any_hostname: false"));
             let ask = |connector: &TlsConnector, port| {
@@ -230,8 +236,9 @@ mod http {
         }
         let (port, _, peer) = serve();
         let url = format!("https://localhost:{port}/");
-        let connector = TlsConnector::with_platform_verifier(Arc::new(Broken));
-        let error = refusal(get(connector, &url));
+        let broken = ClientConfig::builder(ClientPolicy::public());
+        let broken = connector(broken.platform_verifier(Arc::new(Broken)));
+        let error = refusal(get(broken, &url));
         assert!(matches!(error, Error::VerifierUnavailable(_)), "{error:?}");
         assert_eq!(error.certificate(), None);
         peer.join().unwrap();
@@ -242,10 +249,7 @@ mod http {
     fn system_public_hosts() {
         let trust = SystemTrust::new().unwrap();
         for host in ["example.com", "www.rust-lang.org"] {
-            let body = get(
-                TlsConnector::with_system_trust(&trust),
-                &format!("https://{host}/"),
-            );
+            let body = get(connector(trusting(&trust)), &format!("https://{host}/"));
             assert!(body.unwrap().contains('<'), "{host}");
         }
     }

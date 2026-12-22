@@ -159,6 +159,68 @@ pub(crate) fn algid_oid(der: &[u8]) -> Result<Vec<u64>, Error> {
     Ok(parse_oid(algid.read_oid()?)?)
 }
 
+/// Whether the signature that this DER `AlgorithmIdentifier` names rests on MD2, MD4, MD5 or
+/// SHA-1, in RSASSA-PSS also as the mask. It does not have to be one that this crate can
+/// verify, and one that nobody here has heard of is not broken.
+pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
+    const PKCS1: [u64; 6] = [1, 2, 840, 113549, 1, 1];
+    // Those of the OSI implementors' workshop, still found in old certificates.
+    const OIW: [u64; 5] = [1, 3, 14, 3, 2];
+    const DSA_WITH_SHA1: [u64; 6] = [1, 2, 840, 10040, 4, 3];
+    const ECDSA_WITH_SHA1: [u64; 6] = [1, 2, 840, 10045, 4, 1];
+    let mut r = Reader::new(der);
+    let mut algid = r.read_sequence()?;
+    r.finish()?;
+    let oid = parse_oid(algid.read_oid()?)?;
+    if oid == oid::ID_RSASSA_PSS {
+        let mut params = algid.read_sequence()?;
+        algid.finish()?;
+        return pss_uses_broken_hash(&mut params);
+    }
+    if !algid.is_empty() {
+        algid.read_element()?;
+    }
+    algid.finish()?;
+    Ok(match oid.split_last() {
+        Some((last, arc)) if *arc == PKCS1 => matches!(last, 2..=5),
+        Some((last, arc)) if *arc == OIW => matches!(last, 2..=4 | 13 | 15 | 27 | 29),
+        _ => oid == DSA_WITH_SHA1 || oid == ECDSA_WITH_SHA1,
+    })
+}
+
+/// A field that is left out stands for SHA-1 (RFC 4055 §3.1).
+fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
+    const DIGESTS: [u64; 5] = [1, 2, 840, 113549, 2];
+    let broken = |algid: &[u8]| -> Result<bool, Error> {
+        let oid = algid_oid(algid)?;
+        Ok(oid == oid::ID_SHA1
+            || matches!(oid.split_last(), Some((2 | 4 | 5, arc)) if *arc == DIGESTS))
+    };
+    let mut field = |number| -> Result<Option<&[u8]>, Error> {
+        if params.peek_tag() == Some(tag::context(number)) {
+            Ok(Some(params.read_tlv(tag::context(number))?))
+        } else {
+            Ok(None)
+        }
+    };
+    let (message, mask) = (field(0)?, field(1)?);
+    for number in [2, 3] {
+        field(number)?;
+    }
+    if !params.is_empty() {
+        return Err(Error::Malformed);
+    }
+    let (Some(message), Some(mask)) = (message, mask) else {
+        return Ok(true);
+    };
+    let mut r = Reader::new(mask);
+    let mut mask = r.read_sequence()?;
+    r.finish()?;
+    // Another mask than MGF1 has no such digest.
+    let mgf1 = parse_oid(mask.read_oid()?)? == oid::ID_MGF1;
+    Ok(broken(message)? || (mgf1 && broken(mask.read_element()?)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

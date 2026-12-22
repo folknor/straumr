@@ -171,6 +171,13 @@ impl Certificate {
         }
     }
 
+    /// Whether its signature rests on SHA-1 or something older. It fails for one whose
+    /// algorithm cannot be told, and asks for nothing else of the certificate.
+    pub(crate) fn signed_with_broken_hash(&self) -> Result<bool, Error> {
+        self.check_signature_algid_consistent()?;
+        crate::x509::sigalg::uses_broken_hash(self.outer_signature_algid_der()?)
+    }
+
     /// The certificate issuer.
     pub fn issuer(&self) -> Result<DistinguishedName, Error> {
         let mut seq = self.tbs_after_algid()?;

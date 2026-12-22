@@ -161,6 +161,10 @@ impl SessionEngine for ServerSelector {
     /// Before the ClientHello resolved the version there is no engine (and
     /// no key): the alert goes out as a plaintext record.
     fn abort(&mut self, description: AlertDescription) {
+        // Nothing may follow a goodbye.
+        if self.pending.is_none() {
+            return;
+        }
         self.end_with(&super::super::Alert::fatal(description));
     }
     /// Still handshaking: the buffering window is part of it.
@@ -266,7 +270,13 @@ impl SessionEngine for ClientSelector {
             return Err(Error::InappropriateState);
         };
         c.read_tls(wire);
-        c.process_new_packets()?;
+        if let Err(error) = c.process_new_packets() {
+            // One read can have the hello and what came to be refused after it.
+            if c.negotiated_cipher_suite().is_some() || c.hello_retry_request_seen() {
+                self.keep_tls13();
+            }
+            return Err(error);
+        }
         if c.downgrade_requested() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsServerSelected12);
             // Server selected TLS 1.2: build a 1.2 engine adopting our sent

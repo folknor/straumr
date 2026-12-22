@@ -392,6 +392,19 @@ impl ClientConfig {
         &self.engines.offer
     }
 
+    /// Fails with [`ConfigError::ManualSigner`] if somebody has to answer
+    /// [`Connection::signature_request`](super::Connection::signature_request) by hand as soon
+    /// as a server asks for a certificate. A [`TlsStream`](crate::TlsStream) does not, so
+    /// whoever dials for one asks this first.
+    pub fn check_automatic_signing(&self) -> Result<(), ConfigError> {
+        match &self.settings.identity {
+            Some(identity) if identity.is_external() && identity.signer().is_none() => {
+                Err(ConfigError::ManualSigner)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// What the built-in verification checks a server against. `None` where it
     /// does not judge servers: under
     /// [`ClientConfigBuilder::platform_verifier`] and
@@ -781,13 +794,12 @@ impl Versions {
 /// none.
 ///
 /// It comes from the `build` of [`ClientConfigBuilder`] and [`ServerConfigBuilder`],
-/// [`ClientPolicy::offer`], [`Identity::new`], [`Identity::with_signer`] and
+/// [`ClientPolicy::offer`], [`Identity::new`], [`Identity::with_signer`],
+/// [`ClientConfig::check_automatic_signing`], the ureq connector and
 /// [`RecordSizeLimit::new`]. A connection cannot fail for any of it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ConfigError {
-    /// The connector has neither bundled nor explicit trust.
-    MissingTrust,
     /// The reference identity is neither a DNS name nor an IP address.
     InvalidServerName,
     /// The policy leaves no usable group for the enabled versions.
@@ -840,8 +852,34 @@ pub enum ConfigError {
     IdentityChainEmpty,
     /// The certificates of the [`Identity`] do not fit into a message.
     IdentityChainTooLarge,
-    /// The leaf certificate of the [`Identity`] cannot be read.
-    IdentityLeaf(crate::x509::Error),
+    /// A certificate of the [`Identity`], counted from the leaf at zero, cannot be read. Of
+    /// the others than the leaf that is only about how they are signed.
+    IdentityCertificate {
+        index: usize,
+        cause: crate::x509::Error,
+    },
+    /// This certificate of the [`Identity`] is signed with SHA-1, MD5 or something older, and
+    /// not by itself. That it did is known only if this crate can check it, which of these it
+    /// can for RSA with SHA-1 alone. A root can always be left out. A server may not send one to clients that do not ask for it (RFC 8446
+    /// section 4.4.2.2), and nobody should accept it.
+    IdentityWeakSignature { index: usize },
+    /// The leaf certificate of the [`Identity`] says what its key is for, and signing is not
+    /// among it. Every handshake here is signed.
+    IdentityKeyUsage,
+    /// The policy does not permit the signature on this certificate of the [`Identity`], by
+    /// the issuer that the chain shows, and the chain has no other way around it. A peer with
+    /// the same policy would refuse it. Whoever trusts the leaf as itself does not need its
+    /// issuers, and what is not in the chain is not judged.
+    IdentityIssuerNotPermitted { index: usize },
+    /// The [`Identity`] has a [`SigningKey::External`](super::SigningKey::External), and what
+    /// was to use the configuration drives connections by itself. A
+    /// [`HandshakeSigner`](super::HandshakeSigner) does for that.
+    ManualSigner,
+    /// A connector for any server was given an [`Identity`]. Each of them could ask for it,
+    /// wherever a redirect leads.
+    ConnectorIdentity,
+    /// A connector for HTTP/1.1 was given another ALPN protocol.
+    ConnectorAlpn,
     /// The public key that a [`HandshakeSigner`](super::HandshakeSigner)
     /// declares cannot be read.
     SignerKey(crate::x509::Error),
@@ -859,14 +897,37 @@ impl core::fmt::Display for ConfigError {
             ConfigError::StapledOcspEmpty => "the stapled OCSP response is empty",
             ConfigError::IdentityChainEmpty => "the identity has no certificate",
             ConfigError::IdentityChainTooLarge => "the certificates of the identity are too large",
-            ConfigError::IdentityLeaf(_) => "the leaf certificate of the identity cannot be read",
+            ConfigError::IdentityCertificate { index, .. } => {
+                return write!(f, "certificate {index} of the identity cannot be read");
+            }
+            ConfigError::IdentityWeakSignature { index } => {
+                return write!(
+                    f,
+                    "certificate {index} of the identity is signed with a broken hash"
+                );
+            }
+            ConfigError::IdentityKeyUsage => {
+                "the leaf certificate of the identity does not permit its key to sign"
+            }
+            ConfigError::IdentityIssuerNotPermitted { index } => {
+                return write!(
+                    f,
+                    "the policy does not permit the issuer of certificate {index} of the identity"
+                );
+            }
+            ConfigError::ManualSigner => {
+                "the identity needs a caller that signs, and there is none"
+            }
+            ConfigError::ConnectorIdentity => {
+                "a connector for any server cannot have a client identity"
+            }
+            ConfigError::ConnectorAlpn => "the connector speaks http/1.1 alone",
             ConfigError::SignerKey(_) => "the public key of the handshake signer cannot be read",
             ConfigError::IdentityKeyMismatch => {
                 "the signing key does not match the public key of the leaf certificate"
             }
             ConfigError::StaplesTooLarge => "the stapled CRL and OCSP response are too large",
             ConfigError::InvalidServerName => "invalid TLS server name",
-            ConfigError::MissingTrust => "enable webpki-roots or provide explicit trust",
             ConfigError::NoUsableGroups => "no usable key-exchange group",
             ConfigError::NoUsableVersions => "no TLS version is left",
             ConfigError::NotInProfile(setting) => setting.why_not(),
@@ -895,7 +956,7 @@ impl core::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::StapledCrl(cause) => Some(cause),
-            Self::IdentityLeaf(cause) | Self::SignerKey(cause) => Some(cause),
+            Self::IdentityCertificate { cause, .. } | Self::SignerKey(cause) => Some(cause),
             _ => None,
         }
     }

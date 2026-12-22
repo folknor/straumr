@@ -33,6 +33,7 @@ fn leaf() -> Vec<u8> {
 /// What a device does when it is asked.
 #[derive(Clone)]
 enum Does {
+    Signs(Vec<u8>),
     Refuses(Error),
     Waits,
     FailsLater(Error),
@@ -65,6 +66,7 @@ struct Op(Does);
 impl SignOp for Op {
     fn resume(&mut self) -> Result<SignProgress, Error> {
         match &self.0 {
+            Does::Signs(bytes) => Ok(SignProgress::Done(bytes.clone())),
             Does::FailsLater(error) => Err(error.clone()),
             _ => Ok(SignProgress::Pending),
         }
@@ -201,9 +203,9 @@ fn a_manual_signature_can_be_given_after_drive_has_asked() {
 /// Nobody asks a device for a signature that cannot be sent any more, or goes on asking.
 #[test]
 fn a_goodbye_withdraws_the_request() {
-    for started in [false, true] {
+    for (started, at_server) in [(false, true), (true, true), (false, false), (true, false)] {
         let (identity, asked) = device(Does::Waits);
-        let (mut conn, _) = suspended(identity, true);
+        let (mut conn, _) = suspended(identity, at_server);
         if started {
             assert!(matches!(conn.drive(), Ok(Step::WantSigner(None))));
         }
@@ -215,5 +217,39 @@ fn a_goodbye_withdraws_the_request() {
         let late = conn.provide_signature(vec![0; 64]);
         assert_eq!(late, Err(Error::InappropriateState));
         assert!(conn.pop().unwrap().is_empty());
+    }
+}
+
+/// Nothing that is not a signature of this handshake by the key of the leaf goes out: from
+/// another key, over other bytes, no signature at all, or more than a message can hold.
+#[test]
+fn a_wrong_signature_stays_here() {
+    let other = crate::test_util::p384_key(b"other");
+    for at_server in [true, false] {
+        let wrong = |message: &[u8]| {
+            [
+                other.sign::<Sha384>(message).unwrap().to_der(),
+                key()
+                    .sign::<Sha384>(b"of another handshake")
+                    .unwrap()
+                    .to_der(),
+                vec![0x30, 0],
+                Vec::new(),
+                vec![0x33; 65535],
+                vec![0x33; 65536],
+            ]
+        };
+        for at in 0..6 {
+            let (mut conn, mut peer) = suspended(manual(), at_server);
+            let request = conn.signature_request().unwrap();
+            let bytes = wrong(&request.message)[at].clone();
+            let error = conn.provide_signature(bytes);
+            assert_eq!(error, Err(Error::OwnSignatureInvalid));
+            told_internal_error(&mut conn, &mut peer);
+        }
+        let (identity, _) = device(Does::Signs(wrong(b"whatever")[0].clone()));
+        let (mut conn, mut peer) = suspended(identity, at_server);
+        assert_eq!(conn.drive().err(), Some(Error::OwnSignatureInvalid));
+        told_internal_error(&mut conn, &mut peer);
     }
 }

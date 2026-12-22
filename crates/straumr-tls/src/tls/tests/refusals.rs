@@ -202,8 +202,9 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
     ] {
         for required in [false, true] {
             let v = ProtocolVersion::TLSv1_2;
-            let client = unverifying_client(v, v)
-                .identity(Identity::new(chain.clone(), SigningKey::Ecdsa(key.clone())).unwrap());
+            // `Identity::new` refuses the one that contradicts itself.
+            let shown = Identity::unchecked(chain.clone(), SigningKey::Ecdsa(key.clone()));
+            let client = unverifying_client(v, v).identity(shown);
             // It signs under the same policy.
             let server = server_builder(v, v, vec![own.clone()], SigningKey::Ecdsa(key.clone()))
                 .client_auth(ClientAuth::new(roots_of(&chain[0]), required))

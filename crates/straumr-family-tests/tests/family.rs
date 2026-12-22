@@ -26,7 +26,9 @@ fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(10)))
         .build();
-    TlsConnector::with_roots(roots).agent(config)
+    let tls = tls::ClientConfig::builder(tls::ClientPolicy::public()).roots(roots);
+    let tls = TlsConnector::new(&tls.build().unwrap()).unwrap();
+    tls.agent(config)
 }
 
 fn app() -> App {

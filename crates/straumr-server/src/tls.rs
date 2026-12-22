@@ -195,7 +195,11 @@ impl Identity {
                 tls::ConfigError::IdentityChainTooLarge => {
                     IdentityField::Certificate(largest.unwrap_or(0))
                 }
-                // The leaf cannot be read.
+                tls::ConfigError::IdentityCertificate { index, .. }
+                | tls::ConfigError::IdentityWeakSignature { index } => {
+                    IdentityField::Certificate(index)
+                }
+                // The leaf may not sign.
                 _ => IdentityField::Certificate(0),
             };
             identity_input(field, error)

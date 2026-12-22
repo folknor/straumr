@@ -1,22 +1,19 @@
 //! ureq 3 transport for use after TCP, a proxy tunnel or a custom transport.
-use crate::tls::config::{NameCheck, PlatformVerifier, ServerAuth};
+use crate::tls::config::{NameCheck, ServerAuth};
 use crate::{
     TlsStream,
     stream::{invalid, transport_error},
-    tls::{
-        CertificateVerifier, ClientConfig, ClientPolicy, Connection, HandshakeInfo, IssuerPolicy,
-        ReferenceName, RootCertStore,
-    },
+    tls::{ClientConfig, ConfigError, Connection, HandshakeInfo, ReferenceName},
 };
 use alloc::{boxed::Box, sync::Arc, vec};
 use std::{
     fmt,
     io::{self, Read, Write},
-    sync::{Mutex, OnceLock},
+    sync::Mutex,
 };
 use ureq::{
     Agent, Error, Timeout,
-    unversioned::resolver::DefaultResolver,
+    unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
     unversioned::transport::{
         Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, TcpConnector, Transport,
         TransportAdapter,
@@ -24,18 +21,18 @@ use ureq::{
     },
 };
 
-/// Uses Mozilla roots by default. Native and custom trust are explicit.
-#[derive(Clone, Default)]
+/// TLS for ureq, as the last of a chain of connectors.
+///
+/// Everything about it is in the [`ClientConfig`]: whom it trusts, what it offers, its clock.
+/// Whoever has one has settings that can be used, so nothing about them is left to be found
+/// once there is a connection.
+///
+/// It goes to every server that a URL, a redirect or a proxy leads to, and so do an exemption
+/// or a verifier in the configuration.
+#[derive(Clone)]
 pub struct TlsConnector {
-    trust: Trust,
-    allow_legacy_ems: bool,
-    policy: ClientPolicy,
-    /// In place of the rule in `policy`, if it was set.
-    issuers: Option<IssuerPolicy>,
+    config: ClientConfig,
     observer: Option<Arc<Observer>>,
-    /// The configuration every connection starts from, built on first use and
-    /// shared by clones. Each connection only adds its server name.
-    base: Arc<OnceLock<ClientConfig>>,
 }
 
 type Observer = dyn Fn(&Secured<'_>) + Send + Sync;
@@ -53,62 +50,63 @@ pub struct Secured<'a> {
     pub handshake: HandshakeInfo,
 }
 
-#[derive(Clone, Default)]
-struct Trust {
-    auth: ServerAuth,
-    roots: Option<RootCertStore>,
-}
 impl fmt::Debug for TlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let auth = &self.config.settings.server_auth;
         f.debug_struct("TlsConnector")
-            .field(
-                "insecure",
-                &matches!(self.trust.auth, ServerAuth::Dangerous),
-            )
-            .field(
-                "any_hostname",
-                &(self.trust.auth.name_check() == NameCheck::Exempt),
-            )
+            .field("insecure", &matches!(auth, ServerAuth::Dangerous))
+            .field("any_hostname", &(auth.name_check() == NameCheck::Exempt))
             .finish_non_exhaustive()
     }
 }
 impl TlsConnector {
-    /// Builds a ureq agent with the default resolver and TCP followed by TLS.
+    /// Connects with `config`, whose server name is replaced by that in the URL.
+    ///
+    /// Without ALPN protocols in it `http/1.1` is offered. With any other than that it is
+    /// [`ConfigError::ConnectorAlpn`]. One with an identity is
+    /// [`ConfigError::ConnectorIdentity`]: it would authenticate to whatever server asks.
+    ///
+    /// ```
+    /// # #[cfg(feature = "webpki-roots")] {
+    /// use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, RootCertStore}};
+    /// let config = ClientConfig::builder(ClientPolicy::public())
+    ///     .roots(RootCertStore::mozilla())
+    ///     .build()?;
+    /// let agent = TlsConnector::new(&config)?
+    ///     .agent(ureq::Agent::config_builder().proxy(None).build());
+    /// # }
+    /// # Ok::<(), straumr_tls::tls::ConfigError>(())
+    /// ```
+    pub fn new(config: &ClientConfig) -> Result<Self, ConfigError> {
+        if config.settings.identity.is_some() {
+            return Err(ConfigError::ConnectorIdentity);
+        }
+        let http = crate::ALPN_HTTP_11;
+        if config.alpn_protocols().iter().any(|name| name != http) {
+            return Err(ConfigError::ConnectorAlpn);
+        }
+        let config = config.to_builder().alpn(vec![http.to_vec()]).build()?;
+        Ok(Self {
+            config,
+            observer: None,
+        })
+    }
+
+    /// Builds a ureq agent with the default resolver and TCP followed by TLS. An `https` URL
+    /// whose host cannot be verified as a name or an address fails before it is looked up.
     ///
     /// Set `config` with `proxy(None)` for direct requests. For proxy tunnels
     /// or custom transports, chain this connector after the appropriate
-    /// transport and construct the agent with `Agent::with_parts`.
+    /// transport and construct the agent with `Agent::with_parts`. Such a host is then
+    /// refused once the chain comes to this connector.
     pub fn agent(self, config: ureq::config::Config) -> Agent {
         Agent::with_parts(
             config,
             ().chain(TcpConnector::default()).chain(self),
-            DefaultResolver::default(),
+            NamedHosts(DefaultResolver::default()),
         )
     }
 
-    /// Set to false only for legacy peers. Disables exporters if the TLS 1.2
-    /// handshake completes without EMS.
-    pub fn require_extended_master_secret(mut self, required: bool) -> Self {
-        self.allow_legacy_ems = !required;
-        self.base = Arc::default();
-        self
-    }
-    /// Which versions, groups, suites and signatures to permit, in place of
-    /// [`ClientPolicy::public`]. One that cannot be used fails every request with
-    /// `InvalidInput`.
-    pub fn with_policy(mut self, policy: ClientPolicy) -> Self {
-        self.policy = policy;
-        self.base = Arc::default();
-        self
-    }
-    /// Decide which keys the issuers of a server's certificate may have, see
-    /// [`ClientPolicy::issuers`]. It counts instead of the rule in the policy, whichever
-    /// is set first.
-    pub fn issuer_policy(mut self, policy: IssuerPolicy) -> Self {
-        self.issuers = Some(policy);
-        self.base = Arc::default();
-        self
-    }
     /// Calls `observer` after every handshake that this connector and its later
     /// clones complete, for example to see which key-exchange group a server
     /// chose. It runs on the thread of the request, which waits for it.
@@ -120,98 +118,40 @@ impl TlsConnector {
         self.observer = Some(Arc::new(observer));
         self
     }
-    pub fn with_roots(roots: RootCertStore) -> Self {
-        Self {
-            trust: Trust {
-                roots: Some(roots),
-                ..Trust::default()
-            },
-            ..Self::default()
-        }
-    }
-    /// Delegate trust to the platform as in
-    /// [`ClientConfigBuilder::platform_verifier`](crate::tls::ClientConfigBuilder::platform_verifier).
-    pub fn with_platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
-        Self::delegating(PlatformVerifier::Opaque(verifier))
-    }
-    pub(crate) fn delegating(verifier: PlatformVerifier) -> Self {
-        Self {
-            trust: Trust {
-                auth: ServerAuth::Platform(verifier, NameCheck::Required),
-                roots: None,
-            },
-            ..Self::default()
-        }
-    }
-    /// Disables server authentication, allowing active interception.
-    pub fn dangerously_accept_invalid_certificates(self) -> Self {
-        Self {
-            trust: Trust {
-                auth: ServerAuth::Dangerous,
-                roots: None,
-            },
-            base: Arc::default(),
-            ..self
-        }
-    }
-    /// Accept certificates issued for another name, from every server this
-    /// connector reaches, redirects included. The rest of the trust chosen
-    /// before still counts, see
-    /// [`ClientConfigBuilder::dangerously_accept_invalid_hostnames`](crate::tls::ClientConfigBuilder::dangerously_accept_invalid_hostnames).
-    ///
-    /// After `dangerously_accept_invalid_certificates` there is no trust left
-    /// to keep, so every certificate is refused.
-    pub fn dangerously_accept_invalid_hostnames(self) -> Self {
-        let roots = match &self.trust.auth {
-            // `None` would mean the Mozilla roots, which nobody chose.
-            ServerAuth::Dangerous => Some(RootCertStore::new()),
-            _ => self.trust.roots,
-        };
-        Self {
-            trust: Trust {
-                auth: self.trust.auth.exempt_name(),
-                roots,
-            },
-            base: Arc::default(),
-            ..self
-        }
-    }
+}
 
-    fn base(&self) -> io::Result<&ClientConfig> {
-        if let Some(config) = self.base.get() {
-            return Ok(config);
+/// Whom the server at `uri` has to be.
+fn reference_name(uri: &ureq::http::Uri) -> Result<ReferenceName, Error> {
+    let host = uri
+        .host()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // URI brackets denote IPv6 only. Never turn bracketed input into DNS.
+    match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(ip) => ip
+            .parse::<core::net::Ipv6Addr>()
+            .ok()
+            .map(|ip| ReferenceName::Ip(ip.into())),
+        None => ReferenceName::parse(host),
+    }
+    .ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, ConfigError::InvalidServerName).into()
+    })
+}
+
+/// Looks up no host for TLS that could not be verified afterwards.
+#[derive(Debug)]
+struct NamedHosts(DefaultResolver);
+impl Resolver for NamedHosts {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, Error> {
+        if uri.scheme() == Some(&ureq::http::uri::Scheme::HTTPS) {
+            reference_name(uri)?;
         }
-        let policy = match &self.issuers {
-            Some(issuers) => self.policy.clone().issuers(issuers.clone()),
-            None => self.policy.clone(),
-        };
-        let cfg = ClientConfig::builder(policy)
-            .require_extended_master_secret(!self.allow_legacy_ems)
-            .alpn(vec![crate::ALPN_HTTP_11.to_vec()]);
-        let cfg = match &self.trust.auth {
-            ServerAuth::Dangerous => cfg.dangerously_accept_invalid_certificates(),
-            ServerAuth::Platform(v, _) => cfg.delegate(v.clone()),
-            ServerAuth::Builtin(_) => match &self.trust.roots {
-                Some(r) => cfg.roots(r.clone()),
-                #[cfg(feature = "webpki-roots")]
-                None => cfg.roots(RootCertStore::mozilla()),
-                #[cfg(not(feature = "webpki-roots"))]
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        crate::tls::ConfigError::MissingTrust,
-                    ));
-                }
-            },
-        };
-        let cfg = match self.trust.auth.name_check() {
-            NameCheck::Required => cfg,
-            NameCheck::Exempt => cfg.dangerously_accept_invalid_hostnames(),
-        };
-        let built = cfg
-            .build()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        Ok(self.base.get_or_init(|| built))
+        self.0.resolve(uri, config, timeout)
     }
 }
 
@@ -226,25 +166,8 @@ impl<T: Transport> Connector<T> for TlsConnector {
         if !d.needs_tls() || t.is_tls() {
             return Ok(Some(t.boxed()));
         }
-        let host = d
-            .uri
-            .host()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // URI brackets denote IPv6 only. Never turn bracketed input into DNS.
-        let name = match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            Some(ip) => ip
-                .parse::<core::net::Ipv6Addr>()
-                .ok()
-                .map(|ip| crate::tls::ReferenceName::Ip(ip.into())),
-            None => crate::tls::ReferenceName::parse(host),
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                crate::tls::ConfigError::InvalidServerName,
-            )
-        })?;
-        let cfg = self.base()?.with_server_name(name.clone());
+        let name = reference_name(d.uri)?;
+        let cfg = self.config.with_server_name(name.clone());
         // Errors stay as ureq and callers recognise them (a timeout, a
         // certificate error to downcast); wrapping them to add the host
         // would hide both, so the host is the caller's to add.
@@ -390,86 +313,82 @@ impl Transport for Secure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::{ClientPolicy, Identity, IssuerPolicy, SigningKey};
 
-    /// Narrowing "any certificate" to "any name" leaves no trust, and in
-    /// particular not the bundled roots, which nobody chose.
+    fn trusting_nobody() -> crate::tls::ClientConfigBuilder {
+        ClientConfig::builder(ClientPolicy::public())
+    }
+
+    /// Nothing that was decided about trust is added to or lost, an empty store included.
     #[test]
-    fn hostname_exemption_gains_no_roots() {
-        let narrowed = TlsConnector::default()
+    fn the_configuration_decides() {
+        let build = |builder: crate::tls::ClientConfigBuilder| {
+            TlsConnector::new(&builder.build().unwrap()).unwrap()
+        };
+        let connector = build(trusting_nobody().issuers(IssuerPolicy::refuse_p256()));
+        let config = &connector.config;
+        assert!(config.settings.roots.is_empty());
+        assert_eq!(
+            config.settings.server_auth.name_check(),
+            NameCheck::Required
+        );
+        assert_eq!(
+            config.engines.common.issuer_policy,
+            IssuerPolicy::refuse_p256()
+        );
+        assert_eq!(config.alpn_protocols(), [crate::ALPN_HTTP_11]);
+        // Any name, but still from nobody.
+        let lax = trusting_nobody()
             .dangerously_accept_invalid_certificates()
             .dangerously_accept_invalid_hostnames();
-        let config = narrowed.base().unwrap();
-        assert!(config.settings.roots.is_empty());
-        assert!(matches!(
-            config.settings.server_auth,
-            ServerAuth::Builtin(NameCheck::Exempt)
-        ));
-        let widened = narrowed.dangerously_accept_invalid_certificates();
-        let config = widened.base().unwrap();
-        assert!(matches!(config.settings.server_auth, ServerAuth::Dangerous));
+        let lax = build(lax);
+        assert!(lax.config.settings.roots.is_empty());
+        assert!(alloc::format!("{lax:?}").contains("insecure: false, any_hostname: true"));
+        let unchecked = build(trusting_nobody().dangerously_accept_invalid_certificates());
+        assert!(alloc::format!("{unchecked:?}").contains("insecure: true"));
     }
 
-    /// What is chosen later about the trust keeps the rule for issuers.
     #[test]
-    fn the_issuer_policy_stays() {
-        let strict = || {
-            TlsConnector::with_roots(RootCertStore::new())
-                .issuer_policy(IssuerPolicy::refuse_p256())
+    fn a_connector_for_any_server_speaks_http1_and_shows_nobody_an_identity() {
+        let refusal = |builder: crate::tls::ClientConfigBuilder| {
+            TlsConnector::new(&builder.build().unwrap()).err()
         };
-        let rule = |config: &ClientConfig| config.engines.common.issuer_policy.clone();
-        for connector in [
-            strict(),
-            strict().with_policy(ClientPolicy::public().issuers(IssuerPolicy::accept_p256())),
-            strict().require_extended_master_secret(false),
-            strict().dangerously_accept_invalid_hostnames(),
-            strict().dangerously_accept_invalid_certificates(),
+        let http1 = || crate::ALPN_HTTP_11.to_vec();
+        let alpn = Some(ConfigError::ConnectorAlpn);
+        for (protocols, expected) in [
+            (vec![], None),
+            (vec![http1()], None),
+            (vec![b"h2".to_vec()], alpn.clone()),
+            (vec![b"h2".to_vec(), http1()], alpn),
         ] {
-            let config = connector.base().unwrap();
-            assert_eq!(rule(config), IssuerPolicy::refuse_p256());
-            // A changed clone has a configuration of its own.
-            let lax = connector.clone().issuer_policy(IssuerPolicy::accept_p256());
-            let changed = lax.base().unwrap();
-            assert_eq!(rule(changed), IssuerPolicy::accept_p256());
-            assert_eq!(rule(config), IssuerPolicy::refuse_p256());
+            assert_eq!(refusal(trusting_nobody().alpn(protocols)), expected);
         }
+        let (cert, key) = crate::x509::Certificate::loopback_server(
+            &crate::x509::Validity::new(
+                crate::x509::Time::utc(2024, 1, 1, 0, 0, 0),
+                crate::x509::Time::utc(2034, 1, 1, 0, 0, 0),
+            ),
+            &[],
+        )
+        .unwrap();
+        let own = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
+        let expected = Some(ConfigError::ConnectorIdentity);
+        assert_eq!(refusal(trusting_nobody().identity(own)), expected);
     }
-    /// The policy decides what is offered, also for a connector that was used before, and one
-    /// that cannot be used fails before anything is said to a server.
-    #[test]
-    fn a_policy_replaces_the_offer() {
-        use crate::tls::{ConfigError, NamedGroup, PolicySetting};
-        let connector = TlsConnector::with_roots(RootCertStore::new());
-        let offer = |connector: &TlsConnector| connector.base().unwrap().offer().groups.clone();
-        assert_eq!(offer(&connector).len(), 4);
-        let private = connector.clone().with_policy(ClientPolicy::private());
-        assert_eq!(offer(&private), [NamedGroup::X25519MlKem768]);
-        assert_eq!(offer(&connector).len(), 4);
-        // No rule was set for the connector, so that of the policy stays.
-        let rule = &private.base().unwrap().engines.common.issuer_policy;
-        assert_eq!(*rule, IssuerPolicy::refuse_p256());
 
-        for (refused, setting) in [
-            (
-                private.clone().issuer_policy(IssuerPolicy::accept_p256()),
-                PolicySetting::Issuers,
-            ),
-            (
-                private.clone().require_extended_master_secret(false),
-                PolicySetting::ExtendedMasterSecret,
-            ),
-            (
-                private.clone().dangerously_accept_invalid_certificates(),
-                PolicySetting::UncheckedCertificates,
-            ),
-            (
-                private.dangerously_accept_invalid_hostnames(),
-                PolicySetting::UncheckedNames,
-            ),
-        ] {
-            let error = refused.base().err().unwrap();
+    /// Known before the lookup, which would say something else or find somebody.
+    #[test]
+    fn a_host_that_cannot_be_verified_is_not_looked_up() {
+        let connector = TlsConnector::new(&trusting_nobody().build().unwrap()).unwrap();
+        let config = Agent::config_builder().proxy(None).build();
+        for url in ["https://1.2.3/", "https://0x7f000001/"] {
+            let error = connector.clone().agent(config.clone()).get(url).call();
+            let Err(Error::Io(error)) = error else {
+                panic!("{url}: {error:?}")
+            };
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            let cause = error.get_ref().unwrap().downcast_ref::<ConfigError>();
-            assert_eq!(cause, Some(&ConfigError::NotInProfile(setting)));
+            let cause = error.get_ref().unwrap().downcast_ref();
+            assert_eq!(cause, Some(&ConfigError::InvalidServerName), "{url}");
         }
     }
 }

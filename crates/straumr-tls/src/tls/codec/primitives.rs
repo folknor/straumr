@@ -109,7 +109,7 @@ impl SignatureScheme {
     }
 
     /// rsa_pkcs1_sha256 (RFC 8446 §4.4.3 forbids in `CertificateVerify`,
-    /// retained for the wire-level rejection check in [`Self::is_rsa_pkcs1`]).
+    /// retained for the wire-level rejection check in `is_rsa_pkcs1`).
     pub const RSA_PKCS1_SHA256: Self = Self(0x0401);
     /// ecdsa_secp256r1_sha256.
     pub const ECDSA_SECP256R1_SHA256: Self = Self(0x0403);

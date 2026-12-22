@@ -3,12 +3,13 @@
 use super::codec::SignatureScheme;
 use super::config::ConfigError;
 use super::crypto::SigKind;
+use super::shown::ShownChain;
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
 use crate::ec::BoxedEcdsaPrivateKey;
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
-use crate::x509::{AnyPublicKey, Certificate};
+use crate::x509::{AnyPublicKey, Certificate, KeyUsageBit};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -80,6 +81,7 @@ pub struct Identity {
     signer: Option<Arc<dyn HandshakeSigner>>,
     /// The key of the leaf, with the restrictions that it has there.
     leaf: AnyPublicKey,
+    shown: Arc<ShownChain>,
     /// Signs under this whatever anybody permits or asks for.
     #[cfg(test)]
     insists: Option<SignatureScheme>,
@@ -97,12 +99,21 @@ impl Identity {
     /// * there is a leaf and no certificate is empty
     ///   ([`ConfigError::IdentityChainEmpty`]), and all of them fit a message
     ///   ([`ConfigError::IdentityChainTooLarge`]);
-    /// * the leaf can be read ([`ConfigError::IdentityLeaf`]). The others are sent as they
-    ///   are;
+    /// * the leaf can be read, and of the others how they are signed
+    ///   ([`ConfigError::IdentityCertificate`]);
+    /// * the leaf lets its key sign, if it says what the key is for
+    ///   ([`ConfigError::IdentityKeyUsage`]);
+    /// * none is signed with SHA-1, MD5 or older
+    ///   ([`ConfigError::IdentityWeakSignature`]). One that signed itself is exempt, as a root
+    ///   at the end can be. A root that an older one signed is not, and can be left out;
     /// * `key` is that of the leaf ([`ConfigError::IdentityKeyMismatch`]). Differences
     ///   in encoding do not matter, as between `id-RSASSA-PSS` and `rsaEncryption`. A
-    ///   [`SigningKey::External`] says nothing of its key, so there only the peer can
-    ///   find out.
+    ///   [`SigningKey::External`] says nothing of its key, so there the first signature
+    ///   shows it.
+    ///
+    /// Whether the policy permits the issuers in the chain is for `build` to say, see
+    /// [`ConfigError::IdentityIssuerNotPermitted`]. A signature by an algorithm that this crate
+    /// does not know is no fault.
     ///
     /// A peer can take less than fits a message. This crate reads 64 certificates and
     /// 128 KiB at most.
@@ -149,15 +160,27 @@ impl Identity {
             return Err(ConfigError::IdentityChainTooLarge);
         }
         let chain = CertChain::new(chain).ok_or(ConfigError::IdentityChainEmpty)?;
-        let certificate =
-            Certificate::parse_der(chain.leaf()).map_err(ConfigError::IdentityLeaf)?;
+        let unreadable = |index| move |cause| ConfigError::IdentityCertificate { index, cause };
+        let shown = ShownChain::of(chain.as_slice());
+        for (index, der) in chain.as_slice().iter().enumerate() {
+            let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
+            let broken = certificate.signed_with_broken_hash();
+            if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
+                return Err(ConfigError::IdentityWeakSignature { index });
+            }
+        }
+        let certificate = Certificate::parse_der(chain.leaf()).map_err(unreadable(0))?;
+        let usage = certificate.key_usage().map_err(unreadable(0))?;
+        if !usage.permits(KeyUsageBit::DigitalSignature) {
+            return Err(ConfigError::IdentityKeyUsage);
+        }
         let leaf = certificate
             .subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)
-            .map_err(ConfigError::IdentityLeaf)?;
+            .map_err(unreadable(0))?;
         if let Some(public) = public
             && !certificate
                 .subject_public_key_matches(public)
-                .map_err(ConfigError::IdentityLeaf)?
+                .map_err(unreadable(0))?
         {
             return Err(ConfigError::IdentityKeyMismatch);
         }
@@ -166,6 +189,7 @@ impl Identity {
             key,
             signer,
             leaf,
+            shown: Arc::new(shown),
             #[cfg(test)]
             insists: None,
         })
@@ -188,6 +212,30 @@ impl Identity {
 
     pub(crate) fn signer(&self) -> Option<&Arc<dyn HandshakeSigner>> {
         self.signer.as_ref()
+    }
+
+    pub(crate) fn shown(&self) -> &ShownChain {
+        &self.shown
+    }
+
+    /// The key that a peer checks the handshake with. `None` for one that means to be
+    /// caught.
+    pub(crate) fn leaf_key(&self) -> Option<&AnyPublicKey> {
+        #[cfg(test)]
+        if self.insists.is_some() {
+            return None;
+        }
+        Some(&self.leaf)
+    }
+
+    /// The certificate whose issuer, as the chain shows it, `policy` does not permit. Neither
+    /// end can authenticate with less than it asks for.
+    pub(crate) fn forbidden_issuer(&self, policy: &SignaturePolicy) -> Option<usize> {
+        #[cfg(test)]
+        if self.insists.is_some() {
+            return None;
+        }
+        self.shown.forbidden_by(policy)
     }
 
     /// The suites of TLS 1.2 that the leaf goes with.
@@ -228,6 +276,7 @@ impl Identity {
     #[cfg(test)]
     pub(crate) fn unchecked(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         Self {
+            shown: Arc::new(ShownChain::of(&chain)),
             chain: CertChain::new(chain).unwrap(),
             leaf: key.public_key().unwrap(),
             key,
@@ -246,6 +295,7 @@ impl Identity {
     ) -> Self {
         let leaf = crate::test_util::p384_key(b"hostile").public_key();
         Self {
+            shown: Arc::new(ShownChain::of(&chain)),
             chain: CertChain::new(chain).unwrap(),
             key: SigningKey::External {
                 schemes: alloc::vec![scheme],
@@ -310,10 +360,12 @@ mod tests {
         );
         assert!(matches!(
             of(vec![vec![0x30, 0]], &right),
-            Some(ConfigError::IdentityLeaf(_))
+            Some(ConfigError::IdentityCertificate { index: 0, .. })
         ));
-        // Nobody reads an intermediate before it is sent.
-        assert_eq!(of(vec![leaf, vec![0x30, 0]], &right), None);
+        assert!(matches!(
+            of(vec![leaf, vec![0x30, 0]], &right),
+            Some(ConfigError::IdentityCertificate { index: 1, .. })
+        ));
     }
 
     /// A device that cannot read its public key back.

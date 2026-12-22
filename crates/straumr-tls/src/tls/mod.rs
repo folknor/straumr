@@ -26,6 +26,7 @@ pub(crate) mod plan;
 mod policy;
 pub(crate) mod refusal;
 mod secret;
+mod shown;
 mod signer;
 mod version;
 

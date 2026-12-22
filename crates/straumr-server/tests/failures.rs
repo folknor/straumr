@@ -1254,8 +1254,12 @@ fn an_identity_says_which_part_is_wrong() {
     for (chain, field) in [
         (Vec::new(), IdentityField::Certificate(0)),
         (
-            vec![leaf.clone(), leaf, Vec::new()],
+            vec![leaf.clone(), leaf.clone(), Vec::new()],
             IdentityField::Certificate(2),
+        ),
+        (
+            vec![leaf.clone(), b"secret".to_vec()],
+            IdentityField::Certificate(1),
         ),
         (vec![b"secret".to_vec()], IdentityField::Certificate(0)),
         (vec![another], IdentityField::LeafAndKey),

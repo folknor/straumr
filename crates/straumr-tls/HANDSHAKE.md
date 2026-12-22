@@ -105,7 +105,17 @@ key as well.
 
 A TLS 1.2 client sends its certificates only if the server listed the algorithms they
 are signed with, as [RFC 5246 section 7.4.4](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4.4)
-has it. Self-signed ones are exempt.
+has it. Self-signed ones are exempt. A TLS 1.2 server sends its chain although the client's
+list lacks an algorithm in it, and there it departs from section 7.4.2: it has no other
+chain, the client may hold the issuer or the leaf already, and one that cannot check it refuses it. The
+list still decides what the server signs the handshake with.
+
+What this side shows is looked at before there is a peer. An `Identity` has no certificate
+signed with SHA-1 or something older, unless that signed itself, and its leaf lets the key
+sign. When a configuration is built, the issuers that the chain shows are held to the
+policy, for one good path to its end. Issuers that are not in the chain, or whose algorithm
+this crate does not know, are not judged. A signature from outside of this crate is verified under the
+key of the leaf before it is sent.
 
 Check `peer_certificates()` for the credentials presented, once the handshake has
 completed.
@@ -187,8 +197,7 @@ the next data they send. So there is no telling when a silent peer follows.
 
 Both roles require EMS by default in TLS 1.2. A missing extension gives
 `Error::ExtendedMasterSecretRequired`. For a known legacy peer only, set
-`require_extended_master_secret(false)` on the builder of its configuration or the ureq
-`TlsConnector`. The client still sends the extension. There is no automatic
+`require_extended_master_secret(false)` on the builder of its configuration. The client still sends the extension. There is no automatic
 retry. Certificate checks and the version range remain independent.
 
 Use `Connection::extended_master_secret()` after the handshake. A result

@@ -200,20 +200,6 @@ impl ClientConfigBuilder {
     }
 }
 
-#[cfg(feature = "ureq")]
-impl crate::TlsConnector {
-    /// Authenticate servers as this machine would. A ureq timeout cannot
-    /// interrupt a native trust evaluation, see [`SystemTrust`].
-    pub fn with_system_trust(trust: &SystemTrust) -> Self {
-        match &trust.0 {
-            Backend::Platform(verifier) => {
-                Self::delegating(PlatformVerifier::System(Arc::clone(verifier)))
-            }
-            Backend::BuiltIn { roots, .. } => Self::with_roots(roots.clone()),
-        }
-    }
-}
-
 /// A root the caller supplied.
 #[cfg(any(windows, target_os = "macos", test))]
 struct Extra {

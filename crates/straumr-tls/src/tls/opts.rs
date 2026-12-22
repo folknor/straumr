@@ -7,11 +7,11 @@ use super::SigningKey;
 use super::codec::SignatureScheme;
 use super::config::{CertificateVerification, ChainStatus, Common, NameCheck};
 use super::{
-    CertificateVerifier, ClientAuth, Clock, CrlStore, Identity, IssuerPolicy, KeyLog,
+    CertificateVerifier, ClientAuth, Clock, CrlStore, Error, Identity, IssuerPolicy, KeyLog,
     RecordSizeLimit, RootCertStore,
 };
-use crate::signature_registry::SignaturePolicy;
-use crate::x509::Time;
+use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, operation};
+use crate::x509::{AnyPublicKey, Time};
 #[cfg(test)]
 use crate::{ec::BoxedEcdsaPrivateKey, rsa::BoxedRsaPrivateKey};
 use alloc::{sync::Arc, vec::Vec};
@@ -130,42 +130,12 @@ pub(crate) struct EngineIdentity {
     pub(crate) schemes13: Vec<SignatureScheme>,
     /// See [`chain_is_listed`](Self::chain_is_listed). `None` within if nothing that a
     /// server lists would do.
-    needed: std::sync::OnceLock<Option<Vec<SignatureScheme>>>,
+    needed: Option<Vec<SignatureScheme>>,
+    /// The key of the leaf. `None` only in tests, for one that signs with another key.
+    leaf: Option<AnyPublicKey>,
     /// Signs with the first scheme it has, whatever the peer offered.
     #[cfg(test)]
     insists: bool,
-}
-
-/// The schemes for the signatures on the certificates of `chain`.
-fn needed_schemes(chain: &[Vec<u8>]) -> Option<Vec<SignatureScheme>> {
-    use crate::rsa::RsaPolicy;
-    use crate::x509::Certificate;
-    // All of a certificate has to be readable. Its outer algorithm alone could name one that
-    // it does not have inside.
-    let certs = chain.iter().map(|der| Certificate::parse_der(der).ok());
-    let certs: Vec<Certificate> = certs.collect::<Option<_>>()?;
-    let key = |cert: &Certificate| {
-        cert.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
-            .ok()
-    };
-    let mut needed = Vec::new();
-    for cert in &certs {
-        // The names alone are the same in a certificate for the next key of a CA.
-        if cert.is_self_issued() == Ok(true)
-            && key(cert).is_some_and(|own| cert.verify_signature_with(&own).is_ok())
-        {
-            continue;
-        }
-        let name = cert.issuer_der().ok()?;
-        let mut above = certs.iter().filter(|c| c.subject_der() == Ok(name));
-        let signer = above.find_map(|c| key(c).filter(|k| cert.verify_signature_with(k).is_ok()));
-        let algorithm = cert.signature_algorithm().ok()?;
-        needed.extend(crate::signature_registry::tls12_names(
-            &algorithm,
-            signer.as_ref(),
-        )?);
-    }
-    Some(needed)
 }
 
 impl EngineIdentity {
@@ -175,7 +145,8 @@ impl EngineIdentity {
             schemes13: identity.schemes(ProtocolVersion::TLSv1_3, policy),
             chain: identity.chain().clone(),
             key: identity.key().clone(),
-            needed: std::sync::OnceLock::new(),
+            needed: identity.shown().schemes(),
+            leaf: identity.leaf_key().cloned(),
             #[cfg(test)]
             insists: identity.insists(),
         }
@@ -188,9 +159,10 @@ impl EngineIdentity {
         Self {
             schemes12: key.schemes(ProtocolVersion::TLSv1_2, Some(form)),
             schemes13: key.schemes(ProtocolVersion::TLSv1_3, Some(form)),
+            needed: super::shown::ShownChain::of(chain.as_slice()).schemes(),
+            leaf: None,
             chain,
             key,
-            needed: std::sync::OnceLock::new(),
             insists: false,
         }
     }
@@ -238,13 +210,40 @@ impl EngineIdentity {
         own.iter().copied().find(|s| offered.contains(s))
     }
 
+    /// Whether `signature`, which came from outside of this crate, is by the key of the leaf.
+    /// A peer would find out as well, but from a faulty one it can learn the key. What the
+    /// signer was shown is no evidence of what it was asked, so `scheme` and `content` come
+    /// from the handshake.
+    pub(crate) fn check_own_signature(
+        &self,
+        scheme: SignatureScheme,
+        content: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        let Some(leaf) = &self.leaf else {
+            return if cfg!(test) {
+                Ok(())
+            } else {
+                Err(Error::OwnSignatureInvalid)
+            };
+        };
+        // Only TLS 1.3 waits for one. Whether the policy permits it was settled when the
+        // scheme was chosen. The message has 16 bits for the length.
+        let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)
+            .filter(|algorithm| operation(Use::Handshake, algorithm.id(), leaf).is_some())
+            .filter(|_| u16::try_from(signature.len()).is_ok())
+            .ok_or(Error::OwnSignatureInvalid)?;
+        algorithm
+            .verify(leaf, content, signature)
+            .map_err(|_| Error::OwnSignatureInvalid)
+    }
+
     /// Whether a TLS 1.2 server listed what every certificate is signed with (RFC 5246
     /// §7.4.4). One that cannot be read or named is not listed. Those that signed
     /// themselves are exempt: such a signature vouches for nothing, and servers with a
     /// pin on one accept it without having listed it.
     pub(crate) fn chain_is_listed(&self, listed: &[SignatureScheme]) -> bool {
-        let needed = self.needed.get_or_init(|| needed_schemes(self.chain()));
-        needed
+        self.needed
             .as_ref()
             .is_some_and(|needed| needed.iter().all(|scheme| listed.contains(scheme)))
     }

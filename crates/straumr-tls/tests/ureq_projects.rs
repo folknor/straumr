@@ -12,8 +12,8 @@ use std::{
 use straumr_tls::{
     TlsConnector, TlsStream,
     tls::{
-        Connection, Error as TlsError, Identity, NamedGroup, RootCertStore, ServerConfig,
-        ServerPolicy,
+        ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity, NamedGroup,
+        RootCertStore, ServerConfig, ServerPolicy,
     },
 };
 use ureq::{
@@ -37,6 +37,12 @@ fn config() -> ConfigBuilder<ureq::typestate::AgentScope> {
         .proxy(None)
         .timeout_global(Some(GUARD))
         .http_status_as_error(false)
+}
+
+/// A connector with nothing but these roots.
+fn trusting(roots: RootCertStore) -> TlsConnector {
+    let config = ClientConfig::builder(ClientPolicy::public()).roots(roots);
+    TlsConnector::new(&config.build().unwrap()).unwrap()
 }
 
 fn agent(config: ureq::config::Config, tls: TlsConnector) -> Agent {
@@ -184,7 +190,7 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
         tls.write_all(OK).unwrap();
         tls.close().unwrap();
     });
-    let (tls, seen) = observed(TlsConnector::with_roots(roots));
+    let (tls, seen) = observed(trusting(roots));
     let client = Agent::with_parts(
         config().build(),
         ().chain(TcpConnector::default()).chain(tls),
@@ -218,7 +224,7 @@ fn ureq_projects_json_and_status() {
         .unwrap();
         tls.close().unwrap();
     });
-    let client = agent(config().build(), TlsConnector::with_roots(roots));
+    let client = agent(config().build(), trusting(roots));
     // The TLS crate disables ureq default features. Serialize via serde_json.
     let mut response = client
         .post(format!("{url}/v1/heartbeat"))
@@ -270,7 +276,7 @@ fn ureq_projects_form_and_header_limit() {
             .user_agent("ureq-project-test")
             .max_response_header_size(512)
             .build(),
-        TlsConnector::with_roots(roots),
+        trusting(roots),
     );
     let mut response = client
         .post(format!("{url}/token"))
@@ -344,7 +350,7 @@ fn ureq_projects_streams() {
         config()
             .timeout_await_100(Some(Duration::from_secs(1)))
             .build(),
-        TlsConnector::with_roots(roots),
+        trusting(roots),
     );
     let mut upload = Cursor::new(CHUNK)
         .chain(Cursor::new(CHUNK))
@@ -395,7 +401,7 @@ fn ureq_projects_upload_without_a_100() {
     });
     let client = agent(
         config().timeout_await_100(Some(DEADLINE)).build(),
-        TlsConnector::with_roots(roots),
+        trusting(roots),
     );
     let mut response = client
         .post(url)
@@ -472,7 +478,7 @@ fn ureq_projects_hear_of_a_record_that_was_not_sent() {
             config().build(),
             ().chain(TcpConnector::default())
                 .chain(Sticky(std::sync::Arc::clone(&told)))
-                .chain(TlsConnector::with_roots(roots)),
+                .chain(trusting(roots)),
             DefaultResolver::default(),
         );
         let mut response = client.get(&url).call().unwrap();
@@ -527,7 +533,7 @@ fn ureq_projects_gzip() {
         tls.write_all(GZIP).unwrap();
         tls.close().unwrap();
     });
-    let client = agent(config().build(), TlsConnector::with_roots(roots));
+    let client = agent(config().build(), trusting(roots));
     let response = client.get(&url).call().unwrap();
     let mut bytes = Vec::new();
     response
@@ -561,14 +567,13 @@ fn ureq_projects_redirects_and_pooling() {
                 tls.write_all(OK).unwrap();
                 tls.close().unwrap();
             });
-            // The observer stays when the trust is changed after it.
-            let (tls, seen) = observed(TlsConnector::with_roots(roots));
+            let (tls, seen) = observed(trusting(roots));
             let client = agent(
                 config()
                     .max_redirects(if follow { 3 } else { 0 })
                     .max_idle_connections(if reuse { 1 } else { 0 })
                     .build(),
-                tls.dangerously_accept_invalid_hostnames(),
+                tls,
             );
             let mut response = client.get(format!("{url}/start")).call().unwrap();
             if !follow {
@@ -594,7 +599,7 @@ fn ureq_reports_a_retry_on_another_port() {
         let classic = ServerConfig::builder(policy, cfg.identity().clone());
         ok_peer(listener, &classic.build().unwrap());
     });
-    let (tls, seen) = observed(TlsConnector::with_roots(roots));
+    let (tls, seen) = observed(trusting(roots));
     let response = agent(config().build(), tls).get(&url).call().unwrap();
     assert_eq!(response.status(), 200);
     task.join().unwrap();
@@ -621,7 +626,7 @@ fn ureq_projects_proxy_connect() {
         tls.close().unwrap();
     });
     let proxy = ureq::Proxy::new(&url.replacen("https:", "http:", 1)).unwrap();
-    let (tls, seen) = observed(TlsConnector::with_roots(roots));
+    let (tls, seen) = observed(trusting(roots));
     let client = agent(config().proxy(Some(proxy)).build(), tls);
     assert_eq!(
         client
@@ -677,7 +682,7 @@ fn ureq_projects_errors_and_trust() {
         } else {
             (url, RootCertStore::new(), CertificateReason::SelfSigned)
         };
-        let error = agent(config().build(), TlsConnector::with_roots(roots))
+        let error = agent(config().build(), trusting(roots))
             .get(url)
             .call()
             .unwrap_err();
@@ -687,8 +692,11 @@ fn ureq_projects_errors_and_trust() {
     }
 
     let (url, _, _, task) = peer(ok_peer);
-    let insecure =
-        TlsConnector::with_roots(RootCertStore::new()).dangerously_accept_invalid_certificates();
+    let insecure = ClientConfig::builder(ClientPolicy::public())
+        .dangerously_accept_invalid_certificates()
+        .build()
+        .unwrap();
+    let insecure = TlsConnector::new(&insecure).unwrap();
     assert_eq!(
         agent(config().build(), insecure)
             .get(url.replace("localhost", "127.0.0.1"))
@@ -702,7 +710,7 @@ fn ureq_projects_errors_and_trust() {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     drop(socket);
-    let error = agent(config().build(), TlsConnector::default())
+    let error = agent(config().build(), trusting(RootCertStore::new()))
         .get(format!("https://{addr}/"))
         .call()
         .unwrap_err();
@@ -717,9 +725,13 @@ fn ureq_projects_errors_and_trust() {
 #[test]
 fn ureq_projects_linux_roots_with_extra() {
     use straumr_tls::SystemTrust;
+    let trusted = |system: &SystemTrust| {
+        let config = ClientConfig::builder(ClientPolicy::public()).system_trust(system);
+        TlsConnector::new(&config.build().unwrap()).unwrap()
+    };
     let (url, _, _, task) = peer(reject_peer);
     let system = SystemTrust::new().unwrap();
-    let error = agent(config().build(), TlsConnector::with_system_trust(&system))
+    let error = agent(config().build(), trusted(&system))
         .get(url)
         .call()
         .unwrap_err();
@@ -732,7 +744,7 @@ fn ureq_projects_linux_roots_with_extra() {
 
     let (url, _, der, task) = peer(ok_peer);
     let system = SystemTrust::with_extra_roots([der]).unwrap();
-    let mut response = agent(config().build(), TlsConnector::with_system_trust(&system))
+    let mut response = agent(config().build(), trusted(&system))
         .get(url)
         .call()
         .unwrap();
@@ -817,7 +829,7 @@ fn ureq_projects_transport_timeouts() {
                 cfg,
                 ().chain(TcpConnector::default())
                     .chain(IdleTransport)
-                    .chain(TlsConnector::with_roots(roots)),
+                    .chain(trusting(roots)),
                 DefaultResolver::default(),
             );
             let response = client.get(&url).call();

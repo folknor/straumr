@@ -181,7 +181,31 @@ fn nothing_follows_a_goodbye_before_the_hello() {
     let mut server = server(BOTH);
     server.close().unwrap();
     assert_eq!(server.feed(&alert([7, 7])), Err(Error::InappropriateState));
+    server.abort_with_alert(A::InternalError).unwrap();
     assert_eq!(answers(&mut server), [[1, 0]]);
+
+    let mut server = self::server(BOTH);
+    server.close().unwrap();
+    server.abort_with_alert(A::InternalError).unwrap();
+    assert_eq!(answers(&mut server), [[1, 0]]);
+}
+
+/// What was settled before a refusal stays settled, however the bytes were cut.
+#[test]
+fn a_version_is_known_beside_a_refusal_in_the_same_read() {
+    for whole in [true, false] {
+        let config = ClientConfig::builder(ClientPolicy::public()).server_name("opening.example");
+        let mut client = Connection::client(&config.build().unwrap()).unwrap();
+        let mut server = server(BOTH);
+        server.feed(&client.pop().unwrap()).unwrap();
+        let flight = server.pop().unwrap();
+        let hello = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
+        let mut parts = flight.chunks(if whole { flight.len() } else { hello });
+        let error = parts.find_map(|part| client.feed(part).err()).unwrap();
+        assert!(error.certificate().is_some(), "{error:?}");
+        assert_eq!(client.negotiated_version(), Some(TLSv1_3));
+        assert!(client.pending_output() > 0);
+    }
 }
 
 /// A client that gives up on the answer to its offer has agreed on no version.

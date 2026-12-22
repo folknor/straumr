@@ -1277,6 +1277,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             .pending_flight
             .take()
             .ok_or(Error::InappropriateState)?;
+        let identity = &self.config.identity;
+        identity.check_own_signature(pf.scheme, &pf.content, signature)?;
         self.emit_certificate_verify(pf.scheme, signature);
         self.finish_server_flight(pf.suite, pf.shts, pf.chts, pf.ks, pf.ch_random)
     }

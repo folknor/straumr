@@ -752,6 +752,8 @@ impl ClientConnection {
     /// Queues a `close_notify`.
     pub fn send_close_notify(&mut self) {
         self.core.send_close_notify();
+        // The rest of a flight that waits for a signature could not follow it.
+        self.pending_flight = None;
         if self.core.received_close_notify() {
             self.close(CloseReason::Graceful);
         }
@@ -1614,6 +1616,10 @@ impl ClientConnection {
             .pending_flight
             .take()
             .ok_or(Error::InappropriateState)?;
+        let identity = self.config.common.identity.as_deref();
+        identity
+            .ok_or(Error::InappropriateState)?
+            .check_own_signature(pf.scheme, &pf.content, signature)?;
         self.emit_client_certificate_verify(pf.scheme, signature);
         self.finish_client_flight(pf.suite, pf.cats, pf.sats)
     }
@@ -2615,8 +2621,12 @@ mod tests {
     fn provide_signature_after_failure_does_not_resurrect_connection() {
         let suspended = |seed: &[u8]| {
             let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
+            let scheme = SignatureScheme(0x0403);
+            let own =
+                crate::tls::opts::EngineIdentity::with_external(vec![vec![0x30, 0]], vec![scheme]);
             let mut client = ClientConnection::new(
-                ClientConfig::trusting(RootCertStore::new()),
+                ClientConfig::trusting(RootCertStore::new())
+                    .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(own))),
                 host("h"),
                 &mut rng,
             )
@@ -2693,7 +2703,8 @@ mod tests {
         check_dead(&mut client, CloseReason::Failed);
         assert!(client.write_tls().is_empty(), "nothing may be emitted");
 
-        // Control: while genuinely suspended, the signature is accepted.
+        // Control: while genuinely suspended, the signature is accepted. No key is known for
+        // this identity, so nobody asks whose it is.
         let mut client = suspended(b"sig-live");
         assert!(client.provide_signature(&[0x33; 64]).is_ok());
         assert!(client.is_handshake_complete());

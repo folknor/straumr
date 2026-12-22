@@ -1,4 +1,5 @@
 use std::time::Duration;
+use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::args()
@@ -8,7 +9,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(10)))
         .build();
-    let agent = straumr_tls::TlsConnector::default().agent(config);
+    let tls = ClientConfig::builder(ClientPolicy::public()).roots(RootCertStore::mozilla());
+    let agent = straumr_tls::TlsConnector::new(&tls.build()?)?.agent(config);
     print!("{}", agent.get(url).call()?.body_mut().read_to_string()?);
     Ok(())
 }

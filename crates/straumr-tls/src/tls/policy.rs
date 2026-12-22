@@ -275,8 +275,14 @@ impl Requested {
             return Err(fault.clone());
         }
         let issuers = self.resolved_issuers()?;
+        let versions = self.versions_for(identity)?;
+        // Not by the rule for issuers. That is about the anchors of whoever checks, and
+        // nobody here knows those of the peer.
+        if let Some(index) = identity.and_then(|id| id.forbidden_issuer(&self.signatures)) {
+            return Err(ConfigError::IdentityIssuerNotPermitted { index });
+        }
         let plan = plan(&Wanted {
-            versions: self.versions_for(identity)?,
+            versions,
             groups: &self.groups,
             suites: self.suites.as_deref(),
             signatures: &self.signatures,
@@ -499,9 +505,10 @@ impl ServerPolicy {
     }
 
     /// For clients of our own: TLS 1.3, X25519MLKEM768 and P-384 certificates. Its own leaf
-    /// has to have such a key too. Who issued that is not looked at here. A client with
-    /// [`ClientPolicy::private`] wants P-384 of every issuer on the path to an anchor of its
-    /// own, and only a leaf that it trusts as itself has none.
+    /// has to have such a key too, and so do the issuers that its chain shows. A client with
+    /// [`ClientPolicy::private`] wants that of every issuer on the path to an anchor of its
+    /// own, and only a leaf that it trusts as itself has none. The issuers of such a leaf
+    /// need not be sent.
     pub fn private() -> Self {
         Self::new(Profile::Private)
     }

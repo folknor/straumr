@@ -156,10 +156,14 @@ impl TlsPolicy {
     /// setting that cannot be used, and no peer's fault.
     ///
     /// A factory may offer fewer protocols, or none. One that offers another is
-    /// [`UnofferedProtocol`], whichever the server would have chosen.
+    /// [`UnofferedProtocol`], whichever the server would have chosen. A client identity
+    /// whose signature the caller would have to provide by hand is
+    /// [`ConfigError::ManualSigner`](straumr_tls::tls::ConfigError::ManualSigner), since the
+    /// drivers have nobody to ask. One with a `HandshakeSigner` is fine.
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<TlsSession> {
         let session = async {
             let config = self.config(name, offer).await?;
+            config.check_automatic_signing().map_err(unusable)?;
             let asked = |p: &Vec<u8>| offer.contains(&p.as_slice());
             if !config.alpn_protocols().iter().all(asked) {
                 return Err(io::Error::new(
@@ -442,6 +446,43 @@ mod tests {
                 if let Some(error) = error {
                     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
                     assert!(error.get_ref().unwrap().is::<UnofferedProtocol>());
+                }
+            }
+        }
+    }
+
+    /// Whether the server would have asked for the certificate or not, nobody could sign.
+    #[test]
+    fn a_key_that_nobody_can_ask_is_refused_before_there_is_a_peer() {
+        use straumr_tls::tls::{ConfigError, HandshakeSigner, LocalSigner};
+        let valid = Validity::new(Time::from_unix(0), Time::from_unix(1 << 32));
+        let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
+        let chain = vec![cert.to_der().to_vec()];
+        let signer = LocalSigner::new(SigningKey::Ecdsa(key.clone()));
+        let manual = SigningKey::External {
+            schemes: signer.schemes(),
+        };
+        for (identity, refused) in [
+            (Identity::new(chain.clone(), manual), true),
+            (
+                Identity::with_signer(chain.clone(), Arc::new(signer)),
+                false,
+            ),
+            (Identity::new(chain, SigningKey::Ecdsa(key)), false),
+        ] {
+            let identity = identity.unwrap();
+            let policy = TlsPolicy::custom(move |name, _| {
+                let config = ClientConfig::builder(ClientPolicy::public()).server_name(name);
+                config.identity(identity.clone()).build().map_err(unusable)
+            });
+            for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
+                let session = futures_lite::future::block_on(policy.client("a.test", &[]));
+                let error = session.err();
+                assert_eq!(error.is_some(), refused);
+                if let Some(error) = error {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                    let cause = error.get_ref().unwrap().downcast_ref();
+                    assert_eq!(cause, Some(&ConfigError::ManualSigner));
                 }
             }
         }

@@ -3,6 +3,7 @@
 
 use super::options::*;
 use crate::ec::BoxedEcdsaPrivateKey;
+use crate::tls::Identity;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
     CertificatePolicy, ClientConfigBuilder, Connection, Error, ProtocolVersion, RootCertStore,
@@ -117,7 +118,10 @@ enum Says {
 
 /// A server that sends `chain`, with a response on each entry that has one.
 fn server(chain: Vec<Vec<u8>>, key: &SigningKey, staples: Vec<Option<Vec<u8>>>) -> ServerConfig {
-    let mut server = server_builder(V13, V13, chain, key.clone());
+    // Some have a certificate that is none, which `Identity::new` would refuse.
+    let leaf = vec![chain[0].clone()];
+    let shown = Identity::unchecked(chain, key.clone());
+    let mut server = server_builder(V13, V13, leaf, key.clone()).identity(shown);
     server.settings.chain_ocsp_responses = staples;
     server.build().unwrap()
 }

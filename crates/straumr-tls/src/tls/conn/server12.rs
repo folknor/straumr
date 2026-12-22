@@ -706,6 +706,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         {
             return Err(Error::NothingInCommon(Negotiated::Group));
         }
+        // The list decides what this server signs with. That its certificates should be
+        // signed with something listed as well (§7.4.2) is not held up: there is no other
+        // chain to send, a client that cannot check this one refuses it, and one that has
+        // the issuer or the leaf already goes on. Nothing broken gets this far, since no
+        // identity shows such a signature, by SHA-1 say, unless it is a self-signed one's own.
+        //
         // Without signature_algorithms RFC 5246 §7.4.1.4.1 defaults
         // to SHA-1, which this profile does not support.
         let offered = offered.ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))?;

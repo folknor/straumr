@@ -60,6 +60,7 @@ on.
 | Whose failure a dial was | the dial, as a `DialError` |
 | What became of a change over SFTP | one entry in the client, from before the request goes out until the call that asked has returned |
 | Whose failure ended a connection of the server | the operation that failed (`FailureCause`) |
+| Whether an error is a signer's | `Connection::drive` in straumr-tls, around its two calls of the signer |
 | What a certificate verifier's answer means | `run_certificate_verifier` in straumr-tls |
 
 ## Streams
@@ -98,8 +99,9 @@ that it is not known. A login provider, a body's reader or a TLS factory can fai
 TLS error of another connection, which is why nothing searches for one.
 
 A connection cannot fail over its configuration. What is wrong with one is a `ConfigError`, of
-the constructor of the identity or the limit that is at fault by itself, and of `build` for how
-the policy, the identity and the trust go together. What is left for
+the constructor of the identity or the limit that is at fault by itself, of `build` for how
+the policy, the identity and the trust go together, and of whatever cannot work with the
+configuration it was given, such as the ureq connector. What is left for
 `Connection::client` is a missing server name and a failure of the entropy source, and
 `Connection::server` cannot fail.
 
