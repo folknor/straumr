@@ -131,6 +131,10 @@ impl Engine {
             scripts: script::Cache::new(clock, tuning),
         }
     }
+    #[cfg(all(test, feature = "pac", not(any(windows, target_os = "macos"))))]
+    pub fn searched(&self, failure: Option<crate::PacFailureCause>) {
+        self.scripts.searched(failure);
+    }
     pub async fn evaluate(
         self: &Arc<Self>,
         source: &Source,

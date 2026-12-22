@@ -1,7 +1,7 @@
 //! PAC scripts on the Boa engine. Each script has its own thread, so one that
 //! does not finish is left behind and its caller goes on.
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-use super::wpad;
+use super::wpad::{self, Candidate};
 use super::{Pac, Source, parse_pac_result};
 use crate::{
     Error, Result, Target,
@@ -10,8 +10,10 @@ use crate::{
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
-    js_string, object::builtins::JsFunction,
+    error::EngineError, js_string, object::builtins::JsFunction,
 };
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -24,8 +26,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::tuning::{answer, pac as limits};
+use crate::tuning::{NoAnswer, answer, pac as limits};
+use crate::{PacFailureCause as Cause, ScriptFailure};
 use straumr_http::Cutoff;
+
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+use std::{
+    pin::Pin,
+    sync::atomic::{AtomicU8, Ordering::SeqCst},
+    task::{Context as TaskContext, Poll, ready},
+};
 
 /// The date and time functions, which follow Chromium.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -204,8 +214,13 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Que
             RUNTIME.set(runtime);
             work(&text, worker_budget, &ready_tx, &rx);
         })
-        .map_err(Error::Io)?;
-    answer(budget, &ready).map_err(|_| Error::Script(crate::ScriptFailure::LoadTimeout))??;
+        .map_err(|_| Error::Script(ScriptFailure::WorkerStart))?;
+    answer(budget, &ready).map_err(|why| {
+        Error::Script(match why {
+            NoAnswer::Expired => ScriptFailure::LoadTimeout,
+            NoAnswer::Gone => ScriptFailure::Engine,
+        })
+    })??;
     Ok(tx)
 }
 fn work(
@@ -218,8 +233,8 @@ fn work(
     arm(budget);
     let mut context = match load(text) {
         Ok(context) => context,
-        Err(_) => {
-            drop(ready.try_send(Err(Error::Script(crate::ScriptFailure::DoesNotLoad))));
+        Err(why) => {
+            drop(ready.try_send(Err(Error::Script(why))));
             return;
         }
     };
@@ -241,7 +256,27 @@ fn entry(context: &mut Context) -> JsResult<JsFunction> {
         .and_then(JsFunction::from_object)
         .ok_or_else(|| JsError::from_opaque(JsValue::undefined()))
 }
-fn load(text: &str) -> JsResult<Context> {
+/// `DoesNotLoad` is about the text alone. Whatever else ended the load would
+/// have ended that of a good script too.
+fn load(text: &str) -> std::result::Result<Context, ScriptFailure> {
+    let mut context = engine().map_err(|_| ScriptFailure::Engine)?;
+    let loaded = context
+        .eval(Code::from_bytes(text))
+        .and_then(|_| entry(&mut context));
+    let Err(error) = loaded else {
+        return Ok(context);
+    };
+    // First: what a host function throws can be caught, and lead to another
+    // failure further on.
+    let shortage = BUDGET.with_borrow(|budget| budget.as_ref().and_then(|b| b.shortage));
+    Err(shortage.unwrap_or_else(|| match error.as_engine() {
+        Some(EngineError::RuntimeLimit(_)) => ScriptFailure::Limit,
+        Some(_) => ScriptFailure::Engine,
+        None => ScriptFailure::DoesNotLoad,
+    }))
+}
+/// All that a script finds there.
+fn engine() -> JsResult<Context> {
     let mut context = Context::default();
     let vm_limits = context.runtime_limits_mut();
     vm_limits.set_loop_iteration_limit(limits::LOOP_ITERATIONS);
@@ -259,8 +294,6 @@ fn load(text: &str) -> JsResult<Context> {
         )?;
     }
     context.eval(Code::from_bytes(PRELUDE))?;
-    context.eval(Code::from_bytes(text))?;
-    entry(&mut context)?;
     Ok(context)
 }
 /// None is a value that is not a string, which browsers count as a failure.
@@ -418,6 +451,9 @@ struct WorkBudget {
     /// passed. Besides that only a glob checks it while it matches, and a DNS
     /// lookup before and after. The others end their work first.
     deadline: Cutoff,
+    /// Why a host function could not do its work, if one could not. The script
+    /// is not to blame for what it makes of that.
+    shortage: Option<ScriptFailure>,
 }
 thread_local! {
     /// Of the one script that runs on this thread.
@@ -442,7 +478,16 @@ fn arm(deadline: Cutoff) {
         steps: limits::GLOB_STEPS,
         lookups: limits::LOOKUPS_PER_CALL,
         deadline,
+        shortage: None,
     }));
+}
+/// Note that a host function had to do without something.
+fn fell_short() {
+    BUDGET.with_borrow_mut(|budget| {
+        if let Some(budget) = budget {
+            budget.shortage.get_or_insert(ScriptFailure::Limit);
+        }
+    });
 }
 /// Run `work` against this call's budget; None from it means spent.
 fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> JsResult<T> {
@@ -453,10 +498,20 @@ fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> JsResult<T> {
     };
     BUDGET.with_borrow_mut(|budget| {
         let budget = budget.as_mut().ok_or_else(exhausted)?;
-        if budget.deadline.expired() {
-            return Err(exhausted());
-        }
-        work(budget).ok_or_else(exhausted)
+        let done = if budget.deadline.expired() {
+            None
+        } else {
+            work(budget)
+        };
+        done.ok_or_else(|| {
+            let why = if budget.deadline.expired() {
+                ScriptFailure::LoadTimeout
+            } else {
+                ScriptFailure::Limit
+            };
+            budget.shortage = Some(why);
+            exhausted()
+        })
     })
 }
 /// The PAC reference's dotted quad: four groups of one to three digits, each
@@ -548,24 +603,34 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
     })?;
     NAMES.with_borrow_mut(|names| {
         if names.len() >= limits::CACHED_NAMES {
+            fell_short();
             return Ok(Vec::new());
         }
-        let slot = DNS_LOOKUPS
-            .try_acquire()
-            .ok_or_else(|| JsError::from_opaque(JsValue::undefined()))?;
+        let unable = || {
+            fell_short();
+            JsError::from_opaque(JsValue::undefined())
+        };
+        let slot = DNS_LOOKUPS.try_acquire().ok_or_else(unable)?;
         let (tx, rx) = async_channel::bounded(1);
         let name = host.to_string();
-        let spawned = thread::Builder::new().spawn(move || {
-            let _slot = slot;
-            let list = (name.as_str(), 0)
-                .to_socket_addrs()
-                .map_or_else(|_| Vec::new(), |l| l.map(|a| a.ip()).collect());
-            drop(tx.try_send(list));
-        });
-        let list = spawned
-            .ok()
-            .and_then(|_| answer(&wait, &rx).ok())
-            .unwrap_or_default();
+        thread::Builder::new()
+            .spawn(move || {
+                let _slot = slot;
+                let list = (name.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(|l| l.map(|a| a.ip()).collect());
+                drop(tx.try_send(list));
+            })
+            .map_err(|_| unable())?;
+        // To the script, a name that is not found in time does not exist.
+        let list: Vec<_> = match answer(&wait, &rx) {
+            Ok(Ok(list)) => list,
+            Ok(Err(e)) if !lookup_broke(&e) => Vec::new(),
+            _ => {
+                fell_short();
+                Vec::new()
+            }
+        };
         // An exhausted evaluation deadline must never produce a false DNS predicate.
         spend(|_| Some(()))?;
         let at = RUNTIME.with_borrow(|runtime| runtime.clock.now());
@@ -581,16 +646,61 @@ fn own_address(v6: bool) -> Option<IpAddr> {
     } else {
         ("0.0.0.0:0", "192.0.2.1:9")
     };
-    let socket = UdpSocket::bind(bind).ok()?;
-    socket.connect(peer).ok()?;
-    Some(socket.local_addr().ok()?.ip())
+    let ask = || {
+        let socket = UdpSocket::bind(bind)?;
+        socket.connect(peer)?;
+        socket.local_addr()
+    };
+    use std::io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkDown, NetworkUnreachable};
+    match ask() {
+        Ok(address) => Some(address.ip()),
+        // There is no route, and so no address.
+        Err(e)
+            if matches!(
+                e.kind(),
+                AddrNotAvailable | HostUnreachable | NetworkDown | NetworkUnreachable
+            ) =>
+        {
+            None
+        }
+        // It is not known. A host without IPv6 can end here as well, which
+        // matters only to a script that then does not load.
+        Err(_) => {
+            fell_short();
+            None
+        }
+    }
+}
+/// Whether the system could not look up a name, where it says so. Unix has a code
+/// only for a failure of its own and not for a name that does not exist. Windows
+/// has one for everything: these are WSAEMFILE and WSAENOBUFS.
+fn lookup_broke(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::OutOfMemory
+        || e.raw_os_error()
+            .is_some_and(|code| !cfg!(windows) || matches!(code, 10024 | 10055))
 }
 
 enum Loaded {
     Script(Arc<PacScript>),
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+    /// No way to the script, or none on this network.
     Unreachable,
-    Failed(crate::PacFailureCause),
+    Failed(Cause),
+    /// The time was up, and part of it had gone to something else, such as the
+    /// first reading of the settings. Whoever asks next tries again.
+    Hurried(Cause),
+}
+impl Loaded {
+    fn on(self, whole: bool) -> Self {
+        match self {
+            Self::Failed(
+                why @ (Cause::Fetch(crate::PacFetchFailure::Deadline)
+                | Cause::Discovery(crate::WpadFailure::Deadline)
+                | Cause::Evaluate(ScriptFailure::LoadTimeout)),
+            ) if !whole => Self::Hurried(why),
+            loaded => loaded,
+        }
+    }
 }
 type CachedScript = Arc<Flight<Loaded>>;
 pub(super) struct Cache {
@@ -616,6 +726,7 @@ impl Cache {
                     now.saturating_duration_since(at)
                         < match loaded {
                             Loaded::Script(_) => self.runtime.tuning.script_ttl,
+                            Loaded::Hurried(_) => Duration::ZERO,
                             _ => self.runtime.tuning.failure_ttl,
                         }
                 }
@@ -645,6 +756,15 @@ impl Cache {
         Ok(entry)
     }
 
+    /// As if a search had ended this way: with this failure, or with nothing.
+    #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+    pub fn searched(&self, failure: Option<Cause>) {
+        let entry = self.entry(&Source::Detect).unwrap();
+        let mut time = Allowance::new(Arc::clone(&self.runtime.clock), Duration::MAX);
+        let loaded = move |_: &Cutoff| failure.map_or(Loaded::Unreachable, Loaded::Failed);
+        futures_lite::future::block_on(entry.join(&Runner::Caller, &mut time, loaded));
+    }
+
     pub async fn evaluate(
         &self,
         source: &Source,
@@ -666,7 +786,8 @@ impl Cache {
             )));
         }
         let (named, runtime) = (source.clone(), self.runtime.clone());
-        let load = move |budget: &Cutoff| load_source(&named, budget, &runtime);
+        let whole = time.is_whole();
+        let load = move |budget: &Cutoff| load_source(&named, budget, &runtime).on(whole);
         match entry.join(runner, time, load).await {
             Loaded::Script(script) => script
                 .find_on(target, runner, time)
@@ -679,43 +800,94 @@ impl Cache {
                 }),
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
             Loaded::Unreachable => Ok(Pac::Unreachable),
-            Loaded::Failed(why) => Err(source.failure(*why)),
+            Loaded::Failed(why) | Loaded::Hurried(why) => Err(source.failure(*why)),
         }
     }
 }
 fn load_source(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
-    let loaded = |text: &str| match PacScript::load(text, budget.left(), budget, runtime.clone()) {
-        Ok(script) => Loaded::Script(Arc::new(script)),
-        Err(Error::Script(why)) => Loaded::Failed(crate::PacFailureCause::Evaluate(why)),
-        Err(_) => Loaded::Failed(crate::PacFailureCause::Evaluate(
-            crate::ScriptFailure::DoesNotLoad,
-        )),
-    };
     match source {
-        Source::Text(text) => loaded(text),
+        Source::Text(text) => load_text(text, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-        Source::Location(url) => match fetch(url, budget) {
-            Ok(bytes) => loaded(&decode(bytes)),
-            Err(FetchFailure::Unreachable) => Loaded::Unreachable,
-            Err(FetchFailure::Failed(why)) => Loaded::Failed(crate::PacFailureCause::Fetch(why)),
-        },
-        // Nobody named this script, so whatever answers without one on a
-        // guessed address is no failure.
+        Source::Location(url) => load_named(url, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-        Source::Detect => wpad::discover(budget)
-            .iter()
-            .find_map(|url| {
-                if let Ok(bytes) = fetch(url, budget)
-                    && let script @ Loaded::Script(_) = loaded(&decode(bytes))
-                {
-                    return Some(script);
-                }
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
-                None
-            })
-            .unwrap_or(Loaded::Unreachable),
+        Source::Detect => search(wpad::discover(budget), budget, runtime),
         #[cfg(all(not(test), any(windows, target_os = "macos")))]
         Source::Location(_) | Source::Detect => unreachable!("native PAC handles remote sources"),
+    }
+}
+fn load_text(text: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
+    match PacScript::load(text, budget.left(), budget, runtime.clone()) {
+        Ok(script) => Loaded::Script(Arc::new(script)),
+        Err(Error::Script(why)) => Loaded::Failed(Cause::Evaluate(why)),
+        Err(_) => Loaded::Failed(Cause::Evaluate(ScriptFailure::Engine)),
+    }
+}
+/// Somebody said that the script is there: the settings, the application or
+/// the lease of this network.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn load_named(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
+    match fetch(url, budget) {
+        Ok(document) => load_text(&decode(document.bytes), budget, runtime),
+        Err(failure) => failure.into(),
+    }
+}
+/// The first candidate that is not known to be absent decides, as script or as
+/// error. A nearer one that could not be judged may have the script that this
+/// machine is meant to use, and one behind it may say `DIRECT` instead.
+///
+/// So a guessed host that swallows what it is sent fails the lookup. It looks
+/// the same whether it is the script's server behind a broken path or an
+/// address of the office asked for from home.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn search(
+    candidates: impl IntoIterator<Item = wpad::Found>,
+    budget: &Cutoff,
+    runtime: &Runtime,
+) -> Loaded {
+    for candidate in candidates {
+        let loaded = match candidate {
+            Err(why) => Loaded::Failed(Cause::Discovery(why)),
+            Ok(Candidate::Lease(url)) if !wpad::fetchable(&url) => {
+                Loaded::Failed(Cause::Fetch(crate::PacFetchFailure::Location))
+            }
+            Ok(Candidate::Lease(url)) => load_named(&url, budget, runtime),
+            Ok(Candidate::Guess(url)) => load_guessed(&url, budget, runtime),
+        };
+        if !matches!(loaded, Loaded::Unreachable) {
+            return loaded;
+        }
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
+    }
+    // Every candidate is judged, so the time does not matter any more.
+    Loaded::Unreachable
+}
+/// Nobody said that there is a script at this address, so its host can have
+/// nothing to do with one. `Unreachable` if it says so, or gives something
+/// else, also at the end of a redirect: a host that takes every name sends
+/// everybody to its front page.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
+    use straumr_http::StatusCode;
+    let document = match fetch(url, budget) {
+        Ok(document) => document,
+        // Every other status says no, not now or not to you, and not that
+        // there is nothing.
+        Err(FetchFailure::Status(
+            StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::MISDIRECTED_REQUEST,
+        )) => return Loaded::Unreachable,
+        Err(failure) => return failure.into(),
+    };
+    let text = decode(document.bytes);
+    match load_text(&text, budget, runtime) {
+        // `OK` runs and throws, and a typo makes a script no JavaScript, so
+        // neither says which one is a script. The name of its function does.
+        // What is missed is a broken script that nowhere spells that name.
+        Loaded::Failed(Cause::Evaluate(ScriptFailure::DoesNotLoad))
+            if !document.declared && !text.contains("FindProxyForURL") =>
+        {
+            Loaded::Unreachable
+        }
+        loaded => loaded,
     }
 }
 /// UTF-8, or else Latin-1.
@@ -727,19 +899,195 @@ fn decode(bytes: Vec<u8>) -> String {
     }
 }
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+struct Document {
+    bytes: Vec<u8>,
+    /// Whether the server says that it is a PAC script.
+    declared: bool,
+}
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
 enum FetchFailure {
+    /// There was no way to a server, or it hung up without a word.
     Unreachable,
+    /// The server answered with this status.
+    Status(straumr_http::StatusCode),
     Failed(crate::PacFetchFailure),
+}
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+impl From<FetchFailure> for Loaded {
+    fn from(failure: FetchFailure) -> Self {
+        Self::Failed(Cause::Fetch(match failure {
+            FetchFailure::Unreachable => return Self::Unreachable,
+            FetchFailure::Status(_) => crate::PacFetchFailure::Refused,
+            FetchFailure::Failed(why) => why,
+        }))
+    }
+}
+
+/// What became of the connections of a fetch. The errors of HTTP do not say it:
+/// half a head and none at all are one kind, and a request that was not handed
+/// over yet does not learn why its connection ended.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+#[derive(Clone, Default)]
+struct Line(Arc<AtomicU8>);
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+impl Line {
+    const HUNG_UP: u8 = 1;
+    /// The peer sent something, or the connection failed in a way that is not
+    /// the peer's hanging up. It stays that way.
+    const OTHER: u8 = 2;
+
+    fn note<T>(&self, result: &std::io::Result<T>) {
+        use std::io::ErrorKind::*;
+        // An error with a cause of its own is that of TLS, where somebody spoke.
+        let hung_up = result.as_ref().err().is_some_and(|e| {
+            e.get_ref().is_none()
+                && matches!(
+                    e.kind(),
+                    ConnectionReset
+                        | ConnectionAborted
+                        | BrokenPipe
+                        | UnexpectedEof
+                        | NotConnected
+                        | WriteZero
+                )
+        });
+        match result {
+            Ok(_) => {}
+            Err(e) if e.kind() == Interrupted => {}
+            Err(_) if hung_up => self.mark(Self::HUNG_UP),
+            Err(_) => self.mark(Self::OTHER),
+        }
+    }
+    fn mark(&self, what: u8) {
+        self.0.fetch_max(what, SeqCst);
+    }
+    /// Without a word, and seen to be so.
+    fn hung_up(&self) -> bool {
+        self.0.load(SeqCst) == Self::HUNG_UP
+    }
+}
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+struct Listening {
+    connector: crate::http::HttpConnector,
+    line: Line,
+}
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+struct Heard {
+    io: Box<dyn straumr_http::Duplex>,
+    line: Line,
+}
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+impl straumr_http::Connector for Listening {
+    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect {
+        let (connect, line) = (self.connector.connect(target), self.line.clone());
+        Box::pin(async move {
+            let transport = connect.await?;
+            let io = transport.io;
+            Ok(straumr_http::Transport {
+                io: Box::new(Heard { io, line }),
+                ..transport
+            })
+        })
+    }
+    /// The connector ends at the deadline by itself.
+    fn connect_until<'a>(
+        &'a self,
+        target: straumr_http::Target,
+        _: Option<&'a dyn straumr_http::Resolver>,
+        _: &'a straumr_http::ClientLimits,
+    ) -> straumr_http::ConnectUntil<'a> {
+        self.connect(target)
+    }
+}
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+impl AsyncRead for Heard {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = ready!(Pin::new(&mut self.io).poll_read(cx, buf));
+        match result {
+            Ok(0) if buf.is_empty() => {}
+            Ok(0) => self.line.mark(Line::HUNG_UP),
+            Ok(_) => self.line.mark(Line::OTHER),
+            Err(_) => self.line.note(&result),
+        }
+        Poll::Ready(result)
+    }
+}
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+impl AsyncWrite for Heard {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = ready!(Pin::new(&mut self.io).poll_write(cx, buf));
+        self.line.note(&result);
+        Poll::Ready(result)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let result = ready!(Pin::new(&mut self.io).poll_flush(cx));
+        self.line.note(&result);
+        Poll::Ready(result)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let result = ready!(Pin::new(&mut self.io).poll_close(cx));
+        self.line.note(&result);
+        Poll::Ready(result)
+    }
+}
+
+/// Only what is known to be no way to a script is `Unreachable`, since that
+/// lets everyone who shares the cached result go past the script. The time is
+/// not looked at again: a late wakeup could turn a server that refused into one
+/// that was slow.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
+    use std::error::Error as _;
+    use straumr_http::ErrorKind;
+    let failed = FetchFailure::Failed;
+    let hop = error
+        .source()
+        .and_then(|source| source.downcast_ref::<straumr_http::Error>())
+        .unwrap_or(error);
+    let own = hop
+        .source()
+        .and_then(|source| source.downcast_ref::<Error>());
+    let silent = match own {
+        Some(Error::Timeout) => true,
+        // The system gave up on an address that did not answer.
+        Some(Error::OriginDial(e)) => e.kind() == std::io::ErrorKind::TimedOut,
+        _ => hop.kind() == ErrorKind::TotalTimeout,
+    };
+    if silent {
+        return failed(crate::PacFetchFailure::Deadline);
+    }
+    // A server that answered said where to go on.
+    if error.redirected()
+        || matches!(
+            error.kind(),
+            ErrorKind::Redirect | ErrorKind::RedirectAfterDispatch
+        )
+    {
+        return failed(crate::PacFetchFailure::Redirect);
+    }
+    let ended = matches!(
+        error.kind(),
+        ErrorKind::Truncated | ErrorKind::Transport | ErrorKind::NotSent
+    );
+    if ended && hung_up || own.is_some_and(Error::unreachable) {
+        return FetchFailure::Unreachable;
+    }
+    failed(crate::PacFetchFailure::Failed)
 }
 
 /// Fetch directly, without proxy credentials.
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchFailure> {
-    use crate::http::HttpConnector;
-    use FetchFailure::{Failed, Unreachable};
-    use std::error::Error as _;
-    use straumr_http::ErrorKind;
-    use straumr_http::{BlockingClient, Config, Redirect, Request};
+fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, FetchFailure> {
+    use FetchFailure::Failed;
+    use straumr_http::{BlockingClient, Config, ErrorKind, Redirect, Request, http::header};
     if budget.expired() {
         return Err(Failed(crate::PacFetchFailure::Deadline));
     }
@@ -759,14 +1107,21 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchF
         if bytes.len() > limits::SCRIPT_BYTES {
             return Err(Failed(crate::PacFetchFailure::TooLong));
         }
-        return Ok(bytes);
+        return Ok(Document {
+            bytes,
+            declared: false,
+        });
     }
     let connector =
         crate::ProxyConnector::new(crate::Resolver::direct()).with_timeout(Duration::MAX);
+    let line = Line::default();
     // Give send_within the original cutoff and the client the same clock Arc.
     // Restarting the time left would add any delay before the request starts.
     let client = BlockingClient::new(Config {
-        connector: Arc::new(HttpConnector::new(connector)),
+        connector: Arc::new(Listening {
+            connector: crate::http::HttpConnector::new(connector),
+            line: line.clone(),
+        }),
         clock: Some(Arc::clone(budget.clock())),
         // The budget is the only limit, also when it is long or off.
         connect_timeout: Duration::MAX,
@@ -774,56 +1129,45 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Vec<u8>, FetchF
         idle_timeout: Duration::MAX,
         total_timeout: Duration::MAX,
         redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::REDIRECTS).unwrap()),
-        decode: false,
         body_limit: limits::SCRIPT_BYTES as u64,
         idle_pool: None,
         ..Config::default()
     });
     let request = Request::get(location).map_err(|_| Failed(crate::PacFetchFailure::Location))?;
-    let response = match client.send_within(request, budget) {
-        Ok(response) => response,
-        Err(error) => {
-            // Classify the HTTP error without checking the time again. A late
-            // wakeup could turn an unreachable server into a timeout and
-            // prevent fallback for everyone who shares the cached result.
-            let source = error.source();
-            return Err(match error.kind() {
-                ErrorKind::RedirectAfterDispatch => Failed(crate::PacFetchFailure::Redirect),
-                ErrorKind::Truncated => Unreachable,
-                ErrorKind::Transport
-                    if source
-                        .and_then(|source| source.downcast_ref::<std::io::Error>())
-                        .is_some_and(|error| {
-                            use std::io::ErrorKind::*;
-                            matches!(
-                                error.kind(),
-                                ConnectionReset
-                                    | ConnectionAborted
-                                    | BrokenPipe
-                                    | UnexpectedEof
-                                    | NotConnected
-                                    | WriteZero
-                            )
-                        }) =>
-                {
-                    Unreachable
-                }
-                _ if source
-                    .and_then(|source| source.downcast_ref::<Error>())
-                    .is_some_and(Error::unreachable) =>
-                {
-                    Unreachable
-                }
-                _ => Failed(crate::PacFetchFailure::Failed),
-            });
-        }
-    };
+    let response = client
+        .send_within(request, budget)
+        .map_err(|error| judge(&error, line.hung_up()))?;
     if response.status != straumr_http::StatusCode::OK {
-        return Err(Failed(crate::PacFetchFailure::Refused));
+        return Err(FetchFailure::Status(response.status));
     }
-    response
-        .bytes()
-        .map_err(|_| Failed(crate::PacFetchFailure::Failed))
+    // What the client decoded it does not list any more.
+    let coded = response
+        .headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|b| *b == b','))
+        .map(<[u8]>::trim_ascii)
+        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"));
+    if coded {
+        return Err(Failed(crate::PacFetchFailure::Failed));
+    }
+    let declared = response
+        .headers
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .filter_map(|value| value.as_bytes().split(|b| *b == b';').next())
+        .any(|kind| {
+            kind.trim_ascii()
+                .eq_ignore_ascii_case(b"application/x-ns-proxy-autoconfig")
+        });
+    let bytes = response.bytes().map_err(|error| {
+        Failed(match error.kind() {
+            ErrorKind::TotalTimeout => crate::PacFetchFailure::Deadline,
+            ErrorKind::Limit => crate::PacFetchFailure::TooLong,
+            _ => crate::PacFetchFailure::Failed,
+        })
+    })?;
+    Ok(Document { bytes, declared })
 }
 
 #[cfg(test)]
@@ -1154,6 +1498,438 @@ mod tests {
                 );
             }
         }
+    }
+
+    const PAC: &str = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+    fn plain(status: &str, fields: &str, body: &str) -> Vec<u8> {
+        let length = body.len();
+        format!("HTTP/1.1 {status}\r\n{fields}Content-Length: {length}\r\n\r\n{body}").into()
+    }
+    /// Gives each path its reply and closes, or keeps quiet at `/silent`.
+    fn answering(replies: Vec<(String, Vec<u8>)>) -> crate::testing::Server {
+        use std::io::{BufRead, BufReader, Write};
+        let mut quiet = Vec::new();
+        crate::testing::Server::new(move |peer| {
+            let mut peer = BufReader::new(peer);
+            let head: Vec<_> = (&mut peer)
+                .lines()
+                .map_while(std::result::Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            let path = head
+                .first()
+                .and_then(|line| line.split(' ').nth(1))
+                .unwrap_or_default();
+            if path == "/silent" {
+                quiet.push(peer);
+            } else if let Some((_, reply)) = replies.iter().find(|(p, _)| p == path) {
+                drop(peer.get_mut().write_all(reply));
+            }
+        })
+    }
+    fn verdict(loaded: &Loaded) -> String {
+        match loaded {
+            Loaded::Script(_) => "script".into(),
+            Loaded::Unreachable => "absent".into(),
+            Loaded::Failed(why) => format!("{why:?}"),
+            Loaded::Hurried(why) => format!("hurried {why:?}"),
+        }
+    }
+    fn within(time: Duration) -> (Cutoff, Runtime) {
+        let runtime = Runtime::default();
+        (Cutoff::after(Arc::clone(&runtime.clock), time), runtime)
+    }
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// What a server says is judged by who named the address. A guess may meet
+    /// a server that has nothing to do with it, and only one that says so, or
+    /// that gives something else than a script, lets the search go on.
+    #[test]
+    fn an_answer_is_judged_by_who_named_the_address() {
+        const REFUSED: &str = "Fetch(Refused)";
+        const FAILED: &str = "Fetch(Failed)";
+        const REDIRECT: &str = "Fetch(Redirect)";
+        const BROKEN: &str = "Evaluate(DoesNotLoad)";
+        const LIMIT: &str = "Evaluate(Limit)";
+        const PAC_TYPE: &str = "Content-Type: Application/x-ns-proxy-autoconfig; a=b\r\n";
+        const GZIP: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 43, 205, 75, 46, 201, 204, 207, 83, 112, 203,
+            204, 75, 9, 40, 202, 175, 168, 116, 203, 47, 10, 13, 242, 209, 40, 213, 81, 200, 208,
+            84, 168, 86, 40, 74, 45, 41, 45, 202, 83, 80, 119, 241, 12, 114, 117, 14, 81, 183, 86,
+            168, 5, 0, 115, 161, 240, 85, 51, 0, 0, 0,
+        ];
+        let dead = crate::testing::Server::new(drop).address();
+        let ok = |body: &str| plain("200 OK", "", body);
+        let to = |place: &str| plain("302 Found", &format!("Location: {place}\r\n"), "");
+        let gzipped = [
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ",
+            GZIP.len().to_string().as_bytes(),
+            b"\r\n\r\n",
+            GZIP,
+        ]
+        .concat();
+        let mut cases = vec![
+            ("script", ok(PAC), "script", "script"),
+            // It never spells the name, and works.
+            (
+                "computed",
+                ok("this['FindProxyFor' + 'URL'] = function () { return 'DIRECT'; }"),
+                "script",
+                "script",
+            ),
+            ("gzip", gzipped, "script", "script"),
+            (
+                "identity",
+                plain("200 OK", "Content-Encoding: identity\r\n", PAC),
+                "script",
+                "script",
+            ),
+            (
+                "unknown-coding",
+                plain("200 OK", "Content-Encoding: x\r\n", "x"),
+                FAILED,
+                FAILED,
+            ),
+            // Not a script, though the second parses and throws.
+            ("page", ok("<html>welcome</html>"), "absent", BROKEN),
+            ("word", ok("OK"), "absent", BROKEN),
+            ("nothing", ok(""), "absent", BROKEN),
+            // A script, and broken.
+            ("syntax", ok("function FindProxyForURL( {"), BROKEN, BROKEN),
+            ("throws", ok(&format!("{PAC} throw 1;")), BROKEN, BROKEN),
+            ("declared", plain("200 OK", PAC_TYPE, "x"), BROKEN, BROKEN),
+            (
+                "declared-second",
+                plain("200 OK", &format!("Content-Type: a/b\r\n{PAC_TYPE}"), "x"),
+                BROKEN,
+                BROKEN,
+            ),
+            // Stopped by a limit of this side, so nobody knows what it was.
+            ("deep", ok("function f() { f(); } f();"), LIMIT, LIMIT),
+            (
+                "glob",
+                ok("shExpMatch('a'.repeat(7000000), '*' + 'a'.repeat(900000) + '?b*');"),
+                LIMIT,
+                LIMIT,
+            ),
+            (
+                "caught",
+                ok(
+                    "try { shExpMatch('a'.repeat(7000000), '*' + 'a'.repeat(900000) + '?b*'); }
+                    catch (e) {} throw 1;",
+                ),
+                LIMIT,
+                LIMIT,
+            ),
+            ("closes", Vec::new(), "absent", "absent"),
+            (
+                "half-a-head",
+                b"HTTP/1.1 200 OK\r\nContent-Le".to_vec(),
+                FAILED,
+                FAILED,
+            ),
+            (
+                "half-a-body",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nx".to_vec(),
+                FAILED,
+                FAILED,
+            ),
+            (
+                "too-long",
+                ok(&" ".repeat(limits::SCRIPT_BYTES + 1)),
+                "Fetch(TooLong)",
+                "Fetch(TooLong)",
+            ),
+            ("not-http", b"SSH-2.0-x\r\n".to_vec(), FAILED, FAILED),
+            ("to-script", to("/script"), "script", "script"),
+            ("to-page", to("/page"), "absent", BROKEN),
+            ("to-404", to("/404"), "absent", REFUSED),
+            ("to-503", to("/503"), REFUSED, REFUSED),
+            ("to-closes", to("/closes"), REDIRECT, REDIRECT),
+            (
+                "to-dead",
+                to(&format!("http://{dead}/")),
+                REDIRECT,
+                REDIRECT,
+            ),
+            ("to-itself", to("/to-itself"), REDIRECT, REDIRECT),
+        ];
+        const STATUSES: [&str; 14] = [
+            "404", "410", "421", "204", "206", "302", "400", "401", "403", "407", "408", "429",
+            "500", "503",
+        ];
+        for (i, status) in STATUSES.into_iter().enumerate() {
+            let guess = if i < 3 { "absent" } else { REFUSED };
+            // A script in the body of a refusal is not taken.
+            let reply = match status {
+                "204" => b"HTTP/1.1 204 X\r\n\r\n".to_vec(),
+                _ => plain(&format!("{status} X"), "", PAC),
+            };
+            cases.push((status, reply, guess, REFUSED));
+        }
+        let server = answering(
+            cases
+                .iter()
+                .map(|(path, reply, ..)| (format!("/{path}"), reply.clone()))
+                .collect(),
+        );
+        for (path, _, guess, lease) in &cases {
+            let url = format!("http://{}/{path}", server.address());
+            for (candidate, expected) in [
+                (Candidate::Guess(url.clone()), guess),
+                (Candidate::Lease(url.clone()), lease),
+            ] {
+                let (budget, runtime) = within(LONG);
+                let loaded = search([Ok(candidate)], &budget, &runtime);
+                assert_eq!(verdict(&loaded), *expected, "{path}, {guess} for a guess");
+            }
+            // A script that somebody named is judged as a leased one.
+            let (budget, runtime) = within(LONG);
+            let loaded = load_source(&Source::Location(url), &budget, &runtime);
+            assert_eq!(verdict(&loaded), *lease, "{path}");
+        }
+    }
+
+    /// A connection that ends without an answer is no way to a server only if
+    /// that is all there was to it.
+    #[test]
+    fn only_a_bare_failure_without_an_answer_is_unreachable() {
+        use std::{
+            collections::VecDeque,
+            io::{Error as Io, ErrorKind::*, Result},
+        };
+        use straumr_http::{Error as Http, ErrorKind};
+        struct Peer(VecDeque<Result<usize>>);
+        impl AsyncRead for Peer {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+                _: &mut [u8],
+            ) -> Poll<Result<usize>> {
+                Poll::Ready(self.0.pop_front().unwrap())
+            }
+        }
+        impl AsyncWrite for Peer {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+                _: &[u8],
+            ) -> Poll<Result<usize>> {
+                Poll::Ready(self.0.pop_front().unwrap())
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        use futures_lite::{AsyncReadExt, AsyncWriteExt};
+        let tls = || Io::new(UnexpectedEof, straumr_tls::tls::Error::Truncated);
+        const FAILED: &str = "Fetch(Failed)";
+        // What the connection does, and what a request makes of its end that
+        // was already on its way or still waiting.
+        for (events, expected) in [
+            (vec![], FAILED),
+            (vec![Ok(0)], "absent"),
+            (vec![Err(ConnectionReset.into())], "absent"),
+            (vec![Err(Interrupted.into()), Ok(0)], "absent"),
+            (vec![Ok(1), Ok(0)], FAILED),
+            (vec![Ok(1), Err(ConnectionReset.into())], FAILED),
+            (vec![Err(tls())], FAILED),
+            (vec![Err(tls()), Ok(0)], FAILED),
+            (vec![Err(OutOfMemory.into())], FAILED),
+        ] {
+            let line = Line::default();
+            let steps = events.len();
+            let io = Box::new(Peer(events.into()));
+            let mut heard = Heard {
+                io,
+                line: line.clone(),
+            };
+            for _ in 0..steps {
+                drop(block_on(heard.read(&mut [0])));
+            }
+            for kind in [
+                ErrorKind::NotSent,
+                ErrorKind::Truncated,
+                ErrorKind::Transport,
+            ] {
+                let failure = judge(&Http::new(kind), line.hung_up());
+                assert_eq!(verdict(&failure.into()), expected, "{kind:?}");
+            }
+            assert_eq!(
+                verdict(&judge(&Http::new(ErrorKind::Protocol), true).into()),
+                FAILED
+            );
+        }
+        // The reset can also be met by the request.
+        let line = Line::default();
+        let mut heard = Heard {
+            io: Box::new(Peer([Err(BrokenPipe.into()), Ok(1)].into())),
+            line: line.clone(),
+        };
+        assert!(block_on(heard.write(b"x")).is_err());
+        assert!(line.hung_up());
+        // But an answer that is there counts.
+        assert_eq!(block_on(heard.read(&mut [0])).unwrap(), 1);
+        assert!(!line.hung_up());
+
+        let dial = |e| Http::with_source(ErrorKind::Connect, e);
+        for (error, expected) in [
+            (dial(Error::OriginDial(ConnectionRefused.into())), "absent"),
+            // By the system, in a lookup with more time than that has patience.
+            (dial(Error::OriginDial(TimedOut.into())), "Fetch(Deadline)"),
+            (dial(Error::LocalSocket(OutOfMemory.into())), FAILED),
+            (
+                Http::with_source(
+                    ErrorKind::RedirectAfterDispatch,
+                    Http::new(ErrorKind::TotalTimeout),
+                ),
+                "Fetch(Deadline)",
+            ),
+        ] {
+            assert_eq!(verdict(&judge(&error, false).into()), expected, "{error:?}");
+        }
+    }
+
+    /// A lookup that had spent part of its time elsewhere says little about how
+    /// long a server takes, so only those who shared it get its failure.
+    #[test]
+    fn a_failure_in_a_hurry_is_not_kept() {
+        struct Manual(Mutex<Instant>);
+        impl straumr_http::Clock for Manual {
+            fn now(&self) -> Instant {
+                *self.0.lock().unwrap()
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let server = answering(vec![("/script".into(), plain("200 OK", "", PAC))]);
+        let clock = Arc::new(Manual(Mutex::new(crate::tuning::monotonic_now())));
+        let cache = Cache::new(Arc::<Manual>::clone(&clock), crate::PacTuning::default());
+        let target = Target::parse("https://example.test/").unwrap();
+        let source = Source::Location(format!("http://{}/script", server.address()));
+        let late = Cause::Fetch(crate::PacFetchFailure::Deadline);
+        for (whole, kept) in [(false, false), (true, true)] {
+            let entry = cache.entry(&source).unwrap();
+            let mut time = Allowance::new(Arc::<Manual>::clone(&clock), LONG);
+            let load = move |_: &Cutoff| Loaded::Failed(late).on(whole);
+            block_on(entry.join(&Runner::Caller, &mut time, load));
+            drop(entry);
+            let mut time = Allowance::new(Arc::<Manual>::clone(&clock), LONG);
+            assert!(time.is_whole());
+            let ask = cache.evaluate(&source, &target, &Runner::Caller, &mut time);
+            assert_eq!(block_on(ask).is_err(), kept);
+            cache.entries.lock().unwrap().clear();
+        }
+        // What is no matter of time is kept in any case.
+        let broken = Loaded::Failed(Cause::Evaluate(ScriptFailure::DoesNotLoad));
+        assert!(matches!(broken.on(false), Loaded::Failed(_)));
+    }
+
+    #[test]
+    fn a_name_that_does_not_exist_is_no_fault_of_the_system() {
+        let missing = ("name.invalid", 0).to_socket_addrs().unwrap_err();
+        assert!(!lookup_broke(&missing), "{missing:?}");
+        let code = if cfg!(windows) { 10024 } else { 24 };
+        assert!(lookup_broke(&std::io::Error::from_raw_os_error(code)));
+    }
+
+    /// The search ends at the first candidate that is not known to be absent,
+    /// and never gets to a script behind it.
+    #[test]
+    fn the_first_candidate_that_is_not_absent_decides() {
+        use crate::WpadFailure::{Domain, Lease};
+        let server = answering(vec![
+            ("/script".into(), plain("200 OK", "", PAC)),
+            ("/404".into(), plain("404 X", "", "")),
+            ("/503".into(), plain("503 X", "", "")),
+        ]);
+        let at = |path: &str| format!("http://{}/{path}", server.address());
+        let guess = |path| Ok(Candidate::Guess(at(path)));
+        let lease = |url: &str| Ok(Candidate::Lease(url.into()));
+        let port = server.address().port();
+        for (candidates, expected) in [
+            (vec![], "absent"),
+            (vec![guess("404"), guess("closes")], "absent"),
+            (
+                vec![guess("404"), guess("closes"), guess("script")],
+                "script",
+            ),
+            (vec![guess("503"), guess("script")], "Fetch(Refused)"),
+            (vec![lease(&at("404")), guess("script")], "Fetch(Refused)"),
+            (vec![lease(&at("closes")), guess("script")], "script"),
+            (vec![Err(Lease), guess("script")], "Discovery(Lease)"),
+            (vec![guess("script"), Err(Domain)], "script"),
+            (vec![guess("404"), Err(Domain)], "Discovery(Domain)"),
+            (
+                vec![lease("file:///etc/hosts"), guess("script")],
+                "Fetch(Location)",
+            ),
+            (
+                vec![lease("http:/x/p.pac"), guess("script")],
+                "Fetch(Location)",
+            ),
+            (
+                vec![lease(&format!("http:///127.0.0.1:{port}/script"))],
+                "Fetch(Location)",
+            ),
+            (vec![lease(&at("script").replace("http", "HTTP"))], "script"),
+        ] {
+            let (budget, runtime) = within(LONG);
+            assert_eq!(verdict(&search(candidates, &budget, &runtime)), expected);
+        }
+    }
+
+    /// A host that swallows what it is sent may have the script, so the search
+    /// ends in an error there, as for a script that is named.
+    #[test]
+    fn silence_is_not_absence() {
+        let server = answering(vec![("/script".into(), plain("200 OK", "", PAC))]);
+        let at = |path| format!("http://{}/{path}", server.address());
+        let (budget, runtime) = within(Duration::from_millis(300));
+        let candidates = ["silent", "script"].map(|path| Ok(Candidate::Guess(at(path))));
+        let loaded = search(candidates, &budget, &runtime);
+        assert_eq!(verdict(&loaded), "Fetch(Deadline)");
+        // Nor is it a verdict on an address that no time was left for.
+        let next = || [Ok(Candidate::Guess(at("script")))];
+        assert_eq!(
+            verdict(&search(next(), &budget, &runtime)),
+            "Fetch(Deadline)"
+        );
+    }
+
+    /// Every candidate was judged in time, and the time ends after that.
+    #[test]
+    fn time_that_ends_after_the_last_candidate_changes_nothing() {
+        struct Manual(Mutex<Instant>);
+        impl straumr_http::Clock for Manual {
+            fn now(&self) -> Instant {
+                *self.0.lock().unwrap()
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let server = answering(vec![("/404".into(), plain("404 X", "", ""))]);
+        let clock = Arc::new(Manual(Mutex::new(crate::tuning::monotonic_now())));
+        let runtime = Runtime {
+            clock: Arc::<Manual>::clone(&clock),
+            tuning: crate::PacTuning::default(),
+        };
+        let budget = Cutoff::after(Arc::clone(&runtime.clock), LONG);
+        let mut left = Some(format!("http://{}/404", server.address()));
+        let candidates = std::iter::from_fn(|| {
+            let next = left.take().map(|url| Ok(Candidate::Guess(url)));
+            if next.is_none() {
+                *clock.0.lock().unwrap() += LONG;
+            }
+            next
+        });
+        assert_eq!(verdict(&search(candidates, &budget, &runtime)), "absent");
+        assert!(budget.expired());
     }
 
     #[test]

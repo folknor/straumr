@@ -115,8 +115,8 @@ A script sees the origin of a secure URL only, and never a query. When the
 system's script cannot be reached the manual proxies and then a direct route
 are used, as in browsers. `PacFailure::Error` forbids that. A script that
 fails, answers with nothing usable, or comes from a server that fails TLS is
-always an error. So is one that the settings name and that gives no answer in
-time, and on macOS every failure of CFNetwork that does not say there was no way to a script:
+always an error. So is one that gives no answer in time, and on macOS every
+failure of CFNetwork that does not say there was no way to a script:
 `NativePacFailure::CfNetwork` has its code. A reachable PAC server that
 redirects to an unreachable destination also returns an error with the `pac`
 engine. CFNetwork and WinHTTP do not tell that apart from a server that is
@@ -131,6 +131,30 @@ discovery it uses `/proc/sys/kernel/hostname` or `/etc/hostname`, plus the first
 `search` or `domain` value in `/etc/resolv.conf` when needed. On systems without
 those hostname files, only DHCP discovery is available. PAC DNS helpers use
 the system resolver and `myIpAddress` uses the local routing table.
+
+It asks the locations in the DHCP lease first, then `wpad` in the domains of
+this host from the nearest up. The search goes on only past a location that is
+known to have no script, and ends without one when there are no more:
+
+- its name does not resolve, nothing listens there, there is no route, or the
+  connection ends before a byte of an answer. A resolver that fails for the
+  moment cannot be told from a name that does not exist;
+- for a guessed `wpad` host, also a status of 404, 410 or 421, and a document
+  that is no PAC script: it does not load, never says `FindProxyForURL` and is
+  not served as `application/x-ns-proxy-autoconfig`.
+
+Everything else is an error, and no later location, named script, manual proxy
+or direct route is used in its place: a location that does not answer in time,
+another status, TLS that fails, a redirect that leads nowhere, a script that
+does not load, a leased location that cannot be used, and a lease or a domain
+that cannot be read (`PacFailureCause::Discovery`). So the lookups that reach
+discovery fail where a `wpad` name leads to a host that swallows packets, such
+as one of the office resolved from home, or where a wildcard DNS record leads it
+to a server that answers unknown hosts with 400 or 403, or sends them to HTTPS
+with a certificate for another name. The remedy is to turn discovery off, in the
+settings of the machine or as `SystemSettings::auto_detect`. An `nmcli` that is
+missing or says that NetworkManager does not run has no lease, and so does one
+that fails with exit code 1, which it gives where there is no message bus.
 
 ## Logins
 

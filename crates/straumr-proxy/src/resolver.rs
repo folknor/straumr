@@ -1004,6 +1004,47 @@ mod tests {
         let routes = r.lookup(&target).unwrap();
         assert!(matches!(&routes[0], Route::Proxy(p) if !p.has_credentials()));
     }
+    /// Only a search that found nothing goes on to the named script, the manual
+    /// proxies and a direct route. One that failed reaches none of them,
+    /// whatever is to happen when the named script cannot be reached.
+    #[cfg(all(feature = "pac", not(any(windows, target_os = "macos"))))]
+    #[test]
+    fn a_failed_discovery_has_no_successor() {
+        use crate::{PacDiscovery, PacFailureCause, WpadFailure};
+        const TEXT: &str = "function FindProxyForURL(u, h) { return 'PROXY named:1'; }";
+        let target = Target::parse("https://a.x/").unwrap();
+        for policy in [PacFailure::NextSource, PacFailure::Error] {
+            for (named, manual, next) in [
+                (true, true, "http://named:1"),
+                (false, true, "http://manual:1"),
+                (false, false, "direct"),
+            ] {
+                let mut s = SystemSettings::new(Origin::Application);
+                s.auto_detect = true;
+                s.pac = named.then(|| PacSource::Text(TEXT.into()));
+                if manual {
+                    s.proxies.https = ProxySlot::Set(Proxy::parse("manual:1").unwrap());
+                }
+                for failure in [None, Some(PacFailureCause::Discovery(WpadFailure::Lease))] {
+                    let resolver = Resolver::builder()
+                        .environment([("", ""); 0])
+                        .settings(s.clone())
+                        .pac_failure(policy)
+                        .build();
+                    resolver.0.engine.searched(failure);
+                    let routes = resolver.lookup(&target);
+                    match failure {
+                        None => assert_eq!(show(routes), next),
+                        Some(why) => assert!(matches!(
+                            routes,
+                            Err(Error::PacLookup { discovery: PacDiscovery::Wpad, cause })
+                                if cause == why
+                        )),
+                    }
+                }
+            }
+        }
+    }
     #[cfg(all(unix, not(target_os = "macos"), not(feature = "pac")))]
     #[test]
     fn a_script_without_an_engine() {

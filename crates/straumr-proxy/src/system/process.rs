@@ -17,11 +17,24 @@ static READERS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning
 
 /// Standard output in the C locale. None when the program is missing or says
 /// it failed, which is how they report that there is nothing to read. An
-/// error when it does not end by `end` or prints something unreadable.
+/// error when it does not end by `end`, is ended by a signal or prints
+/// something unreadable.
+#[cfg(unix)]
 pub(crate) fn run(
     program: &'static str,
     args: &[&str],
     end: &Cutoff,
+) -> Result<Option<Zeroizing<String>>> {
+    run_unless(program, args, end, |_| true)
+}
+
+/// The same where only some exit codes say that there is nothing to read. Any
+/// other one is an error.
+pub(crate) fn run_unless(
+    program: &'static str,
+    args: &[&str],
+    end: &Cutoff,
+    nothing: impl FnOnce(i32) -> bool,
 ) -> Result<Option<Zeroizing<String>>> {
     let fail = |cause| Error::SettingsProgram { program, cause };
     if end.expired() {
@@ -50,7 +63,7 @@ pub(crate) fn run(
     };
     let (tx, rx) = async_channel::bounded(1);
     // Not joined: a grandchild can hold the pipe open past the kill.
-    thread::spawn(move || {
+    let reader = thread::Builder::new().spawn(move || {
         let _slot = slot;
         // Read directly into one wiped allocation, including on a read error
         // or when the caller drops its receiver before the child exits.
@@ -66,9 +79,11 @@ pub(crate) fn run(
         }
         drop(tx.try_send((out, len)));
     });
-    let out = answer(end, &rx).map_err(|why| match why {
-        NoAnswer::Gone => Failure::ReadOutput,
-        NoAnswer::Expired => Failure::Deadline,
+    let out = reader.map_err(Failure::Spawn).and_then(|_| {
+        answer(end, &rx).map_err(|why| match why {
+            NoAnswer::Gone => Failure::ReadOutput,
+            NoAnswer::Expired => Failure::Deadline,
+        })
     });
     let result = out.and_then(|out| {
         loop {
@@ -91,8 +106,10 @@ pub(crate) fn run(
     if len == HELPER_OUTPUT {
         return Err(fail(Failure::OutputLimit));
     }
-    if !status.success() {
-        return Ok(None);
+    match status.code() {
+        Some(0) => {}
+        Some(code) if nothing(code) => return Ok(None),
+        code => return Err(fail(Failure::Exit(code))),
     }
     std::str::from_utf8(&out[..len])
         .map(|text| Some(Zeroizing::new(text.to_owned())))
@@ -165,6 +182,15 @@ mod tests {
                 .is_none()
         );
         assert!(run("straumr-no-such-program", &[], long).unwrap().is_none());
+        for (script, code) in [("exit 3", Some(3)), ("kill -9 $$", None)] {
+            let end = Cutoff::after(Arc::new(SystemClock), long);
+            let result = super::run_unless("sh", &["-c", script], &end, |code| code == 1);
+            assert!(matches!(
+                result,
+                Err(Error::SettingsProgram { cause: Failure::Exit(c), .. }) if c == code
+            ));
+        }
+        assert!(run("sh", &["-c", "kill -9 $$"], long).is_err());
         assert!(matches!(
             run("sh", &["-c", "printf '\\377'"], long),
             Err(Error::SettingsProgram {

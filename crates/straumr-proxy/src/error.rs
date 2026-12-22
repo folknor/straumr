@@ -183,6 +183,8 @@ pub enum PacDiscovery {
 #[non_exhaustive]
 pub enum PacFailureCause {
     Unreachable,
+    /// Discovery could not find out where to look.
+    Discovery(WpadFailure),
     Fetch(PacFetchFailure),
     Evaluate(ScriptFailure),
     Native(NativePacFailure),
@@ -192,6 +194,7 @@ impl fmt::Display for PacFailureCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unreachable => f.write_str("the script cannot be reached"),
+            Self::Discovery(why) => write!(f, "discovery: {why}"),
             Self::Fetch(why) => write!(f, "fetch: {why}"),
             Self::Evaluate(why) => write!(f, "evaluation: {why}"),
             Self::Native(why) => why.fmt(f),
@@ -354,6 +357,12 @@ reasons! {
         Stopped => "the script stopped",
         LoadTimeout => "the script takes too long to load",
         WorkerCapacity => "script worker capacity exhausted",
+        WorkerStart => "the thread for the script could not be started",
+        /// The script went over a limit of the engine or its functions while it
+        /// was loaded, or this host could not do what a function was asked for,
+        /// such as looking up a name in time. Whether it works is not known.
+        Limit => "a limit was reached while the script was loaded",
+        Engine => "the script engine failed",
         DoesNotLoad => "the script does not load",
         Threw => "the script failed",
         NotText => "the script did not answer with text",
@@ -364,7 +373,16 @@ reasons! {
 }
 
 reasons! {
-    /// Why a named PAC script could not be fetched.
+    /// Why discovery could not find out where this network has its PAC script.
+    WpadFailure {
+        Deadline => "the DHCP lease was not read in time",
+        Lease => "the DHCP lease cannot be read",
+        Domain => "the domain of this host cannot be read",
+    }
+}
+
+reasons! {
+    /// Why a PAC script could not be fetched.
     PacFetchFailure {
         Deadline => "the fetch deadline expired",
         Location => "script location",
@@ -444,6 +462,8 @@ pub enum SettingsProgramFailure {
     Deadline,
     OutputLimit,
     InvalidUtf8,
+    /// It ended with this exit code, or by a signal if there is none.
+    Exit(Option<i32>),
     Unavailable,
 }
 
@@ -458,6 +478,8 @@ impl fmt::Display for SettingsProgramFailure {
             Self::Deadline => "did not finish within the deadline",
             Self::OutputLimit => "output limit exceeded",
             Self::InvalidUtf8 => "output is not UTF-8",
+            Self::Exit(Some(code)) => return write!(f, "failed with exit code {code}"),
+            Self::Exit(None) => "was ended by a signal",
             Self::Unavailable => "did not return settings",
         })
     }

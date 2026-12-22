@@ -35,7 +35,7 @@ pub use crate::drive::{Progress, drive};
 pub use crate::error::{
     Error, HttpViolation, InvalidInput, Invariant, Misuse, NativeErrorDomain, NativePacFailure,
     NtlmViolation, PacDiscovery, PacFailureCause, PacFetchFailure, ProxyTlsFault, ProxyViolation,
-    Result, ScriptFailure, SettingsProgramFailure, SocksViolation, UnsupportedFeature,
+    Result, ScriptFailure, SettingsProgramFailure, SocksViolation, UnsupportedFeature, WpadFailure,
 };
 pub use crate::handshake::{Handshake, Limits, Step};
 #[cfg(feature = "http-connector")]

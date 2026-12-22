@@ -1,6 +1,7 @@
 //! Where WPAD looks: the URL in the DHCP lease, then `wpad` in the domains
 //! this machine is in.
-use crate::system::process::run;
+use crate::{Error, SettingsProgramFailure, WpadFailure, system::process::run_unless};
+use std::io;
 
 /// Whether the search must stop at `domain`. Anyone could register
 /// `wpad.co.uk` and serve every machine under it a PAC script, so the search
@@ -14,80 +15,223 @@ fn stops_at(domain: &str) -> bool {
         domain.split('.').count() < 3
     }
 }
-/// Parent domains, nearest first, up to the first public suffix.
+/// Parent domains, nearest first, up to the first public suffix. In ASCII, as
+/// they are asked for and as the list has them. None if there cannot be a host
+/// `wpad` in them.
 fn domains(fqdn: &str) -> Vec<String> {
-    let fqdn = fqdn.trim_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = fqdn.split('.').collect();
+    let Some((_, domain)) = fqdn.trim_matches('.').split_once('.') else {
+        return Vec::new();
+    };
+    let Ok(url::Host::Domain(domain)) = url::Host::parse(domain) else {
+        return Vec::new();
+    };
+    let labels: Vec<&str> = domain.split('.').collect();
     if labels.iter().any(|label| label.is_empty()) {
         return Vec::new();
     }
-    (1..labels.len())
+    (0..labels.len())
         .map(|i| labels[i..].join("."))
         .take_while(|domain| !stops_at(domain))
         .collect()
 }
-/// DHCP option 252 in `nmcli -t -f DHCP4,DHCP6 device show`.
+/// The URI scheme a text begins with.
+fn scheme(text: &str) -> Option<&str> {
+    let (scheme, _) = text.split_once(':')?;
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.');
+    (scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(allowed))
+        .then_some(scheme)
+}
+/// Whether a leased location is one a script can be fetched from. A lease does
+/// not get to name a file of this machine. The URL parser would make up for
+/// slashes that are missing or too many, also with a tab between them, and a
+/// typo is no location.
+pub(super) fn fetchable(location: &str) -> bool {
+    let web = scheme(location)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
+    let place = location
+        .split_once(':')
+        .and_then(|(_, rest)| rest.strip_prefix("//"));
+    let clean = !location.contains(|c: char| c.is_whitespace() || c.is_control());
+    web && clean
+        && place.is_some_and(|p| !p.starts_with(['/', '\\']))
+        && url::Url::parse(location).is_ok()
+}
+/// DHCP option 252 in `nmcli -t -f DHCP4,DHCP6 device show`. Administrators
+/// lease a blank or a word to keep Windows from asking on, so only a value
+/// with a scheme names a script. That one may still be unusable.
 fn leased(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|line| {
             let (key, rest) = line.split_once(':')?;
             let (name, value) = rest.split_once('=')?;
-            let value = value.trim().trim_matches('"').replace("\\:", ":");
+            let value = value.replace("\\:", ":");
+            let value = value.trim().trim_matches('"').trim();
             let known = ["wpad", "wpad_url", "private_252", "option_252"];
-            let url = value.starts_with("http://") || value.starts_with("https://");
-            (key.contains(".OPTION[") && url && known.contains(&name.trim())).then_some(value)
+            (key.contains(".OPTION[") && known.contains(&name.trim()) && scheme(value).is_some())
+                .then(|| value.to_owned())
         })
         .collect()
 }
+fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
+    let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
+    // 8 is a NetworkManager that does not run. 1 can be any failure, but it is
+    // also what a machine without a message bus gives, which has no lease to
+    // read there and never will. Taken for an error it would fail every lookup.
+    let output = run_unless("nmcli", &args, end, |code| matches!(code, 1 | 8));
+    match output {
+        Ok(output) => Ok(output.map_or_else(Vec::new, |out| leased(&out))),
+        Err(Error::SettingsProgram {
+            cause: SettingsProgramFailure::Deadline,
+            ..
+        }) => Err(WpadFailure::Deadline),
+        Err(_) => Err(WpadFailure::Lease),
+    }
+}
+
 // These files are the portable backend's hostname sources. If the local
 // hostname lacks a domain, the first configured search domain supplies it.
-fn fqdn() -> Option<String> {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-        .ok()?;
+fn fqdn(read: impl Fn(&str) -> io::Result<Vec<u8>>) -> io::Result<Option<String>> {
+    // Another line of a file may hold anything.
+    let text = |path| match read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let name = match text("/proc/sys/kernel/hostname")? {
+        Some(name) => Some(name),
+        None => text("/etc/hostname")?,
+    };
+    let Some(name) = name else {
+        return Ok(None);
+    };
     let name = name.trim();
     if name.contains('.') {
-        return Some(name.into());
+        return Ok(Some(name.into()));
     }
-    let resolv = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+    let resolv = text("/etc/resolv.conf")?.unwrap_or_default();
     let domain = resolv.lines().find_map(|line| {
         let mut words = line.split_whitespace();
         matches!(words.next()?, "search" | "domain").then(|| words.next())?
-    })?;
-    Some(format!("{name}.{domain}"))
+    });
+    Ok(domain.map(|domain| format!("{name}.{domain}")))
+}
+fn guesses(name: Option<&str>) -> Vec<String> {
+    domains(name.unwrap_or_default())
+        .into_iter()
+        .map(|d| format!("http://wpad.{d}/wpad.dat"))
+        .collect()
 }
 
-pub(super) fn discover(end: &straumr_http::Cutoff) -> Vec<String> {
-    let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
-    let dhcp = run("nmcli", &args, end).ok().flatten();
-    candidates(
-        fqdn().as_deref(),
-        dhcp.as_ref().map_or("", |out| out.as_str()),
-    )
+/// An address that may have the script, by who named it.
+pub(super) enum Candidate {
+    /// The network did, for this very purpose.
+    Lease(String),
+    /// Nobody did.
+    Guess(String),
 }
+pub(super) type Found = Result<Candidate, WpadFailure>;
 
-fn candidates(name: Option<&str>, dhcp: &str) -> Vec<String> {
-    let mut urls = leased(dhcp);
-    urls.extend(
-        domains(name.unwrap_or_default())
-            .into_iter()
-            .map(|d| format!("http://wpad.{d}/wpad.dat")),
-    );
-    urls
+/// Where to look, the nearest first. Nothing is read before the search gets to
+/// it, so that a source that fails does not matter behind a script.
+pub(super) fn discover(end: &straumr_http::Cutoff) -> impl Iterator<Item = Found> {
+    let domain = || {
+        fqdn(|path| std::fs::read(path))
+            .map(|name| guesses(name.as_deref()))
+            .map_err(|_| WpadFailure::Domain)
+    };
+    in_order(|| leases(end), domain)
+}
+fn in_order(
+    leases: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
+    guesses: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
+) -> impl Iterator<Item = Found> {
+    fn each(
+        read: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
+        kind: fn(String) -> Candidate,
+    ) -> impl Iterator<Item = Found> {
+        std::iter::once_with(read).flat_map(move |list| {
+            let (list, failure) = match list {
+                Ok(list) => (list, None),
+                Err(why) => (Vec::new(), Some(Err(why))),
+            };
+            list.into_iter()
+                .map(move |url| Ok(kind(url)))
+                .chain(failure)
+        })
+    }
+    each(leases, Candidate::Lease).chain(each(guesses, Candidate::Guess))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn dhcp_precedes_candidates_from_the_host_domain() {
-        let dhcp = "DHCP4.OPTION[1]:wpad = http://lease.example/wpad.dat";
-        let leased = "http://lease.example/wpad.dat";
-        assert_eq!(candidates(None, dhcp), [leased]);
-        let all = candidates(Some("machine.office.corp.example.com"), dhcp);
-        assert_eq!(all[0], leased);
-        assert_eq!(all[1], "http://wpad.office.corp.example.com/wpad.dat");
+    fn sources_are_read_in_order_and_only_when_needed() {
+        let read = std::cell::Cell::new(false);
+        let lease = "http://lease.example/wpad.dat";
+        let mut found = in_order(
+            || Ok(vec![lease.into()]),
+            || {
+                read.set(true);
+                Ok(guesses(Some("machine.office.corp.example.com")))
+            },
+        );
+        assert!(matches!(found.next(), Some(Ok(Candidate::Lease(url))) if url == lease));
+        assert!(!read.get());
+        assert!(matches!(
+            found.next(),
+            Some(Ok(Candidate::Guess(url))) if url == "http://wpad.office.corp.example.com/wpad.dat"
+        ));
+        let failing: Vec<_> = in_order(|| Err(WpadFailure::Lease), || Err(WpadFailure::Domain))
+            .map(Result::err)
+            .collect();
+        assert_eq!(
+            failing,
+            [Some(WpadFailure::Lease), Some(WpadFailure::Domain)]
+        );
+    }
+
+    /// Only a file that is not there says nothing. One that cannot be read may
+    /// hold the domain.
+    #[test]
+    fn a_domain_that_cannot_be_read_is_an_error() {
+        const PROC: &str = "/proc/sys/kernel/hostname";
+        const ETC: &str = "/etc/hostname";
+        const RESOLV: &str = "/etc/resolv.conf";
+        type File = (&'static str, Result<&'static [u8], io::ErrorKind>);
+        let denied = Err(io::ErrorKind::PermissionDenied);
+        for (files, expected) in [
+            (&[][..], Ok(None)),
+            (
+                &[(PROC, Ok(&b"pc.a.x\n"[..])), (RESOLV, denied)],
+                Ok(Some("pc.a.x")),
+            ),
+            (&[(ETC, Ok(b"pc.a.x"))], Ok(Some("pc.a.x"))),
+            (&[(PROC, Ok(b"pc"))], Ok(None)),
+            (
+                &[
+                    (PROC, Ok(b"pc")),
+                    (RESOLV, Ok(b"# \xe9\nnameserver ::1\nsearch a.x b.x\n")),
+                ],
+                Ok(Some("pc.a.x")),
+            ),
+            (&[(PROC, denied), (ETC, Ok(b"pc.a.x"))], Err(())),
+            (&[(ETC, denied)], Err(())),
+            (&[(PROC, Ok(b"pc")), (RESOLV, denied)], Err(())),
+        ] as [(&[File], Result<Option<&str>, ()>); 8]
+        {
+            let name = fqdn(|path| {
+                let file = files.iter().find(|(name, _)| *name == path);
+                let content = file.map_or(Err(io::ErrorKind::NotFound), |(_, content)| *content);
+                content.map(<[u8]>::to_vec).map_err(io::Error::from)
+            });
+            assert_eq!(
+                name.map_err(|_| ()),
+                expected.map(|n| n.map(String::from)),
+                "{files:?}"
+            );
+        }
     }
 
     #[cfg(feature = "public-suffix")]
@@ -106,6 +250,11 @@ mod tests {
             domains("pc.city.kawasaki.jp"),
             ["city.kawasaki.jp", "kawasaki.jp"]
         );
+        // The list has the suffix in ASCII.
+        assert_eq!(
+            domains("pc.Example.\u{516c}\u{53f8}.cn"),
+            ["example.xn--55qx5d.cn"]
+        );
         for none in [
             "pc.com",
             "pc",
@@ -115,6 +264,9 @@ mod tests {
             "pc.ca.us",
             "pc.foo.kawasaki.jp",
             "pc..example.com",
+            "pc.\u{fffd}.example.com",
+            "pc.example.com/extra",
+            "pc.192.0.2.1",
         ] {
             assert!(domains(none).is_empty(), "{none}");
         }
@@ -131,15 +283,42 @@ mod tests {
         }
     }
     #[test]
-    fn leases() {
+    fn a_leased_value_with_a_scheme_is_a_location() {
         let output = "DHCP4.OPTION[1]:domain_name = http://not/this\n\
             DHCP4.OPTION[2]:wpad = http://wpad.corp/wpad.dat\n\
             DHCP4.OPTION[3]:wpad = \n\
+            DHCP4.OPTION[4]:wpad = none\n\
+            DHCP4.OPTION[5]:wpad = \" \"\n\
+            DHCP4.OPTION[6]:wpad = file\\:///etc/passwd\n\
             DHCP6.OPTION[1]:private_252 = https\\://p.corp/p.pac\n\
             IP4.ADDRESS[1]:10.0.0.5/24\n";
         assert_eq!(
-            leased(output),
-            ["http://wpad.corp/wpad.dat", "https://p.corp/p.pac"]
+            super::leased(output),
+            [
+                "http://wpad.corp/wpad.dat",
+                "file:///etc/passwd",
+                "https://p.corp/p.pac"
+            ]
         );
+    }
+    #[test]
+    fn only_a_whole_web_address_is_fetched() {
+        for (location, expected) in [
+            ("http://p.corp/p.pac", true),
+            ("HTTPS://p.corp:8443", true),
+            ("http://[::1]/", true),
+            ("file:///etc/passwd", false),
+            ("ftp://p.corp/p.pac", false),
+            ("http:/p.corp/p.pac", false),
+            ("http:p.corp/p.pac", false),
+            ("http:///p.corp/p.pac", false),
+            ("http://\\p.corp/p.pac", false),
+            ("http://\t/p.corp/p.pac", false),
+            ("http://p.corp/p p.pac", false),
+            ("http://", false),
+            ("p.corp:8080", false),
+        ] {
+            assert_eq!(fetchable(location), expected, "{location}");
+        }
     }
 }
